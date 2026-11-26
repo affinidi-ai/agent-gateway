@@ -7767,18 +7767,39 @@ async fn proxy_charged_request(
                 .is_some())
             && method == "POST"
             && !body_bytes.is_empty();
-        let vp_domain = crate::identity::vc_issuer::request_vp_domain(inject_vp, &state.surface.target.endpoint);
-        match vc_issuer
-            .create_agent_identity_presentation_with_binding(
-                &result.did,
-                &result.identity_fields,
-                wb,
-                None,
-                vp_domain.as_deref(),
-                &state.key_scope(),
-            )
-            .await
+        let vp_domain = if inject_vp
+            && state
+                .surface
+                .target
+                .endpoint
+                .starts_with("proxy://")
         {
+            Some(
+                crate::identity::VpDomain::label(crate::identity::VpLabel::Proxy)
+                    .as_str()
+                    .to_string(),
+            )
+        } else {
+            crate::identity::vc_issuer::request_vp_domain(inject_vp, &state.surface.target.endpoint)
+        };
+        let final_vp = if inject_vp && vp_domain.is_none() {
+            Err(anyhow::anyhow!(
+                "the Target {} has no origin to name as the presentation's receiver",
+                loggable::url(&target_url)
+            ))
+        } else {
+            vc_issuer
+                .create_agent_identity_presentation_with_binding(
+                    &result.did,
+                    &result.identity_fields,
+                    wb,
+                    None,
+                    vp_domain.as_deref(),
+                    &state.key_scope(),
+                )
+                .await
+        };
+        match final_vp {
             Ok(final_vp_jwt) => {
                 // 1. inject into outbound body (replaces the slot if any existed)
                 if inject_vp {
@@ -13327,18 +13348,23 @@ async fn handle_fabric_request_inner(
                 .map(|b| b.inbound_credentials.clone())
                 .unwrap_or_default();
             let chain_len = chained_credentials.len();
-            match vc_issuer
-                .create_agent_identity_presentation_chained(
-                    &result.did,
-                    &result.identity_fields,
-                    fabric_workload_binding,
-                    None,
-                    Some(remote_gateway_did.as_str()),
-                    chained_credentials,
-                    &state.key_scope(),
-                )
-                .await
-            {
+            let fabric_vp = match crate::identity::VpDomain::did(&remote_gateway_did) {
+                Some(peer) => {
+                    vc_issuer
+                        .create_agent_identity_presentation_chained(
+                            &result.did,
+                            &result.identity_fields,
+                            fabric_workload_binding,
+                            None,
+                            Some(peer.as_str()),
+                            chained_credentials,
+                            &state.key_scope(),
+                        )
+                        .await
+                }
+                None => Err(anyhow::anyhow!("the peer's Connection Point address {remote_gateway_did} is not a DID")),
+            };
+            match fabric_vp {
                 Ok(vp_jwt) => {
                     channel_info!(
                         config_id,
@@ -17516,7 +17542,7 @@ async fn inject_backend_agent_vp(
                 &protected_meta_field,
                 protected_strip_raw,
                 mcp_metadata_context,
-                None,
+                Some(crate::identity::VpDomain::label(crate::identity::VpLabel::Answer).as_str()),
                 &state.key_scope(),
             )
             .await
@@ -17530,7 +17556,7 @@ async fn inject_backend_agent_vp(
                 &vc_issuer,
                 channel_name,
                 inbound_chained_vcs.clone(),
-                None,
+                Some(crate::identity::VpDomain::label(crate::identity::VpLabel::Answer).as_str()),
                 &state.key_scope(),
             )
             .await

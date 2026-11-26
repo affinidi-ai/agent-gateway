@@ -598,6 +598,39 @@ async fn signed_agent_presentation_about(
     }
 }
 
+/// The proof `domain` of every presentation in `value`, read inside the JSON
+/// text a `verifiablePresentation` carries; `None` for a proof without one.
+pub fn presentation_domains(value: &serde_json::Value) -> Vec<Option<String>> {
+    let mut found = Vec::new();
+    match value {
+        serde_json::Value::String(text) => {
+            if let Ok(decoded @ serde_json::Value::Object(_)) = serde_json::from_str::<serde_json::Value>(text) {
+                found.extend(presentation_domains(&decoded));
+            }
+        }
+        serde_json::Value::Array(values) => values
+            .iter()
+            .for_each(|value| found.extend(presentation_domains(value))),
+        serde_json::Value::Object(map) => {
+            if map.contains_key("verifiableCredential")
+                && let Some(proof) = map.get("proof")
+            {
+                found.push(
+                    proof
+                        .get("domain")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string),
+                );
+            }
+            map.iter()
+                .filter(|(key, _)| key.as_str() != "verifiableCredential")
+                .for_each(|(_, value)| found.extend(presentation_domains(value)));
+        }
+        _ => {}
+    }
+    found
+}
+
 /// Installs on `issuer` a key directory where the surface `surface_id` signs
 /// through a trust agent connection that does not exist, so what that surface
 /// issues fails while every other scope signs as before.

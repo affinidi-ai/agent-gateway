@@ -5338,7 +5338,26 @@ async fn step_inject_trusted_identity(
         &ctx.virtual_channel
             .target_endpoint,
     )
-    .await;
+    .await
+    .or_else(|| {
+        ctx.virtual_channel
+            .target_endpoint
+            .starts_with("proxy://")
+            .then(|| {
+                crate::identity::VpDomain::label(crate::identity::VpLabel::Proxy)
+                    .as_str()
+                    .to_string()
+            })
+    })
+    .ok_or_else(|| {
+        OutboundPipelineError::IdentityInjectionFailed(format!(
+            "the destination {} names no receiver for the presentation",
+            loggable::url(
+                &ctx.virtual_channel
+                    .target_endpoint
+            )
+        ))
+    })?;
     let key_scope = crate::vta::key_directory::KeyScope::serving(
         &ctx.surface,
         ctx.active_variant_id
@@ -5372,7 +5391,7 @@ async fn step_inject_trusted_identity(
                 workload_binding,
                 vc_issuer,
                 channel_name,
-                target_domain.as_deref(),
+                Some(target_domain.as_str()),
                 &key_scope,
             )
             .await
@@ -5411,7 +5430,7 @@ async fn step_inject_trusted_identity(
                 &protected_meta_field,
                 protected_strip_raw,
                 ctx.mcp_metadata_context,
-                target_domain.as_deref(),
+                Some(target_domain.as_str()),
                 &key_scope,
             )
             .await

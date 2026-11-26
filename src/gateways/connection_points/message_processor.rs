@@ -3512,6 +3512,17 @@ async fn active_sender_peer(message: &ReceivedMessage) -> Option<crate::gateways
     }
 }
 
+/// The receiver an answer's presentation names: the forward request's
+/// authenticated sender, which admission matched to a paired peer's
+/// Connection Point DID.
+fn fabric_answer_receiver(message: &ReceivedMessage) -> anyhow::Result<crate::identity::VpDomain> {
+    message
+        .from_did
+        .as_deref()
+        .and_then(crate::identity::VpDomain::did)
+        .ok_or_else(|| anyhow::anyhow!("the forward request names no sender DID to receive the answer's presentation"))
+}
+
 /// The gateway store under the message's storage root.
 async fn message_gateway_store(message: &ReceivedMessage) -> Result<crate::gateways::FileSystemGatewayStore, String> {
     let storage_root =
@@ -8136,7 +8147,10 @@ async fn process_charged_forward_request(
                                     active_variant_id.as_deref(),
                                 );
                                 // Use protocol-specific injection (RESPONSE functions, not request functions!)
-                                let inject_result = if surface_protocol == crate::config::ChannelProtocol::Mcp {
+                                let answer_receiver = fabric_answer_receiver(&message);
+                                let inject_result = if let Err(refused) = &answer_receiver {
+                                    Err(anyhow::anyhow!("{refused}"))
+                                } else if surface_protocol == crate::config::ChannelProtocol::Mcp {
                                     let (gw2_meta_field, gw2_strip_raw) = resolved_surface
                                         .protected_identity()
                                         .and_then(|c| {
@@ -8159,7 +8173,10 @@ async fn process_charged_forward_request(
                                         &gw2_meta_field,
                                         gw2_strip_raw,
                                         mcp_metadata_context,
-                                        message.from_did.as_deref(),
+                                        answer_receiver
+                                            .as_ref()
+                                            .ok()
+                                            .map(crate::identity::VpDomain::as_str),
                                         &key_scope,
                                     )
                                     .await
@@ -8173,7 +8190,10 @@ async fn process_charged_forward_request(
                                         vc_issuer,
                                         channel_id,
                                         Vec::new(),
-                                        message.from_did.as_deref(),
+                                        answer_receiver
+                                            .as_ref()
+                                            .ok()
+                                            .map(crate::identity::VpDomain::as_str),
                                         &key_scope,
                                     )
                                     .await
@@ -11856,6 +11876,56 @@ mod tests {
             authcrypt_metadata(),
         )
         .with_context("agent_surface_storage_path", storage_context(storage_root))
+    }
+
+    /// The presentation in an answer over Fabric names the Connection Point
+    /// DID that sent the request, and a request with no sender gets none.
+    #[tokio::test]
+    async fn the_fabric_answer_presentation_names_the_sender_of_the_request() {
+        let temp = tempfile::tempdir().unwrap();
+        let (issuer, _issuer_dir) = crate::identity::test_helpers::test_vc_issuer().await;
+        let identity_fields =
+            std::collections::HashMap::from([("agentIdentity".to_string(), serde_json::json!({"name": "backend"}))]);
+        let agent_did = issuer
+            .issue_or_get_credential(identity_fields.clone(), None, None, None)
+            .await
+            .unwrap()
+            .did;
+        let identity_uri = crate::config::AFFINIDI_AGENT_IDENTITY_EXTENSION;
+        let answer = bytes::Bytes::from(
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {"message": {
+                "role": "agent", "parts": [], "extensions": [identity_uri], "metadata": {identity_uri: {"name": "backend"}}
+            }}})
+            .to_string(),
+        );
+        let request = make_forward_request_msg(temp.path(), Some("did:peer:2.sender-connection-point"), "ch");
+        let receiver = fabric_answer_receiver(&request).unwrap();
+
+        let (signed, _) = crate::a2a::extensions::inject_vp_into_a2a_response(
+            &answer,
+            &agent_did,
+            &identity_fields,
+            None,
+            &std::sync::Arc::new(issuer),
+            "ch",
+            Vec::new(),
+            Some(receiver.as_str()),
+            &Default::default(),
+        )
+        .await
+        .unwrap()
+        .expect("the answer carries the identity extension");
+
+        assert_eq!(
+            crate::identity::test_helpers::presentation_domains(&serde_json::from_slice(&signed).unwrap()),
+            vec![Some("did:peer:2.sender-connection-point".to_string())]
+        );
+        for sender in [None, Some(""), Some("not-a-did")] {
+            assert!(
+                fabric_answer_receiver(&make_forward_request_msg(temp.path(), sender, "ch")).is_err(),
+                "{sender:?}"
+            );
+        }
     }
 
     #[tokio::test]
