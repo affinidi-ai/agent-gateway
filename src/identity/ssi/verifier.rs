@@ -41,6 +41,10 @@ pub struct VpVerificationResult {
     /// array of strings), empty when it names none.
     pub domains: Vec<String>,
     pub challenge: Option<String>,
+    /// When the presentation stops being valid: the earliest expiry across its proofs, each proof
+    /// expiring at its `expires`, or at its `created` plus the VP lifetime when it has none.
+    #[allow(unused)]
+    pub expires_at: DateTime<Utc>,
 }
 
 #[async_trait]
@@ -250,6 +254,8 @@ fn verify_vc_lifetime(vc: &Value) -> Result<()> {
     Ok(())
 }
 
+/// How far a VP proof's `created` may be ahead of this gateway's clock, and how far its `expires`
+/// may run past the VP lifetime from now.
 const VP_CLOCK_SKEW_SECONDS: i64 = 120;
 
 fn proof_domains(proof: &Value) -> Result<Vec<String>> {
@@ -269,7 +275,9 @@ fn proof_domains(proof: &Value) -> Result<Vec<String>> {
     }
 }
 
-fn verify_vp_proof_lifetime(proof: &Value) -> Result<()> {
+/// Checks one VP proof's lifetime and returns when it expires: its `expires`, or its `created`
+/// plus the VP lifetime when it has none.
+fn verify_vp_proof_lifetime(proof: &Value) -> Result<DateTime<Utc>> {
     let now = Utc::now();
     let skew = Duration::seconds(VP_CLOCK_SKEW_SECONDS);
 
@@ -311,7 +319,7 @@ fn verify_vp_proof_lifetime(proof: &Value) -> Result<()> {
                 );
             }
         }
-        return Ok(());
+        return Ok(expires_dt);
     }
 
     // Proofs without expires are bounded by their signed created timestamp instead.
@@ -325,11 +333,11 @@ fn verify_vp_proof_lifetime(proof: &Value) -> Result<()> {
     if created_dt > now + skew {
         anyhow::bail!("VP proof is created in the future (created: {})", created);
     }
-    if now > created_dt + Duration::minutes(VP_LIFETIME_MINUTES) {
+    let expires_dt = created_dt + Duration::minutes(VP_LIFETIME_MINUTES);
+    if now > expires_dt {
         anyhow::bail!("VP proof has expired (created: {}, no expires)", created);
     }
-
-    Ok(())
+    Ok(expires_dt)
 }
 
 /// Notes a credential that names a status list. The gateway does not resolve
@@ -933,8 +941,9 @@ impl LocalVerifier {
             anyhow::bail!("VP verifiableCredential must be an object or array");
         };
 
-        // Reject a stale presentation before doing any signature work: the
-        // proof's own `expires`, falling back to its signed `created` time.
+        // Reject a stale or far-future presentation before doing any signature
+        // work: the proof's own `expires`, falling back to its signed `created`
+        // time, each capped against this gateway's clock.
         //
         // Normalised through `proofs_of` so the three unsigned shapes are one
         // case: absent, `"proof": []`, and a `proof` that is neither object nor
@@ -943,8 +952,9 @@ impl LocalVerifier {
         // Every proof is bounded, so adding a second, stale proof cannot buy a
         // presentation more life than its shortest one allows.
         let proofs = proofs_of(presentation, "VP")?;
+        let mut expires_at = DateTime::<Utc>::MAX_UTC;
         for proof in &proofs {
-            verify_vp_proof_lifetime(proof)?;
+            expires_at = expires_at.min(verify_vp_proof_lifetime(proof)?);
         }
 
         let resolver = CompositeResolver::new(self.did_cache.clone());
@@ -1043,6 +1053,7 @@ impl LocalVerifier {
                 .collect(),
             domains,
             challenge,
+            expires_at,
         })
     }
 }
@@ -1840,14 +1851,45 @@ mod tests {
     }
 
     #[test]
+    fn proof_lifetime_accepts_expires_within_the_cap() {
+        let expires = Utc::now() + Duration::minutes(VP_LIFETIME_MINUTES) + Duration::seconds(60);
+        let expires_at = verify_vp_proof_lifetime(&json!({ "expires": expires.to_rfc3339() })).unwrap();
+        assert_eq!(expires_at, expires);
+    }
+
+    #[tokio::test]
+    async fn verify_vp_returns_lifetime_after_created_for_a_trust_agent_proof() {
+        let f = fixture().await;
+        let (vp, _) = bound_presentation(None, None).await;
+        assert!(
+            vp["proof"]
+                .get("expires")
+                .is_none(),
+            "a trust agent proof carries no expires"
+        );
+        let created: DateTime<Utc> = vp["proof"]["created"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+
+        let result = verify(&f, &vp)
+            .await
+            .expect("a trust agent proof within its lifetime verifies");
+
+        assert_eq!(result.expires_at, created + Duration::minutes(VP_LIFETIME_MINUTES));
+    }
+
+    #[test]
     fn proof_lifetime_rejects_malformed_expires() {
         assert!(verify_vp_proof_lifetime(&json!({ "expires": "not-a-date" })).is_err());
     }
 
     #[test]
     fn proof_lifetime_without_expires_is_bounded_by_created() {
-        let fresh = (Utc::now() - Duration::minutes(1)).to_rfc3339();
-        verify_vp_proof_lifetime(&json!({ "created": fresh })).unwrap();
+        let fresh = Utc::now() - Duration::minutes(1);
+        let expires_at = verify_vp_proof_lifetime(&json!({ "created": fresh.to_rfc3339() })).unwrap();
+        assert_eq!(expires_at, fresh + Duration::minutes(VP_LIFETIME_MINUTES));
 
         let stale = (Utc::now() - Duration::minutes(VP_LIFETIME_MINUTES + 1)).to_rfc3339();
         let err = verify_vp_proof_lifetime(&json!({ "created": stale })).unwrap_err();
@@ -1898,6 +1940,7 @@ mod tests {
             .unwrap();
         assert!(expires > Utc::now());
         assert!(expires <= Utc::now() + Duration::minutes(VP_LIFETIME_MINUTES));
+        assert_eq!(result.expires_at, expires);
     }
 
     #[tokio::test]
