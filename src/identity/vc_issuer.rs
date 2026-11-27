@@ -796,6 +796,37 @@ impl VCIssuer {
         Ok(config.proxy_did.clone())
     }
 
+    /// The gateway DID and the DIDs its stored DID document also names it by:
+    /// the document's `id` (the parallel `did:web` of a `did:webvh` gateway)
+    /// and its `alsoKnownAs` entries.
+    pub async fn gateway_dids(&self) -> Vec<String> {
+        let (did, storage_path) = {
+            let config = self.config.read().await;
+            (config.proxy_did.clone(), config.storage_path.clone())
+        };
+        let mut dids = vec![did];
+        if let Ok(Some(document)) = crate::storage::did_artifacts::read_did_document(&storage_path).await
+            && let Ok(document) = serde_json::from_str::<serde_json::Value>(&document)
+        {
+            dids.extend(
+                document
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string),
+            );
+            dids.extend(
+                document
+                    .get("alsoKnownAs")
+                    .and_then(serde_json::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_string),
+            );
+        }
+        dids
+    }
+
     /// The gateway's public JWKS (Ed25519 signing key, private `d` component
     /// stripped). Lets a standard OAuth resource server verify STS-issued tokens
     /// via a `jwks_uri` without resolving the gateway DID document.
@@ -2642,6 +2673,21 @@ impl VCIssuer {
             raw_credentials: result.raw_credentials,
             domains: result.domains,
         })
+    }
+
+    /// [`Self::verify_agent_presentation_full`] for a site that expects its
+    /// presentations to name one of `receivers`; a presentation naming none
+    /// fails with a [`crate::identity::VpDomainRefusal`].
+    pub async fn verify_agent_presentation_for_receivers(
+        &self,
+        vp_input: &str,
+        receivers: &crate::identity::ExpectedReceivers,
+    ) -> Result<VerifiedAgentPresentation> {
+        let verified = self
+            .verify_agent_presentation_full(vp_input)
+            .await?;
+        receivers.check(&verified.domains)?;
+        Ok(verified)
     }
 
     #[allow(dead_code)]
@@ -5621,6 +5667,53 @@ mod tests {
     fn vp_audience_accepts_a_list_that_names_this_gateway() {
         let domains = vec!["https://target.example".to_string(), "did:example:cp".to_string()];
         assert!(ensure_vp_audience(&domains, Some("did:example:cp"), false).is_ok());
+    }
+
+    /// What verifying a signed presentation bound to `domain` (none for an
+    /// unbound one) at a site expecting `receivers` gives: `Ok` or the domain
+    /// refusal.
+    async fn domain_outcome(
+        domain: Option<&str>,
+        receivers: &crate::identity::ExpectedReceivers,
+    ) -> Result<(), Option<crate::identity::VpDomainRefusal>> {
+        let signed = match domain {
+            Some(domain) => crate::identity::test_helpers::signed_agent_presentation_bound_to(domain).await,
+            None => crate::identity::test_helpers::signed_agent_presentation().await,
+        };
+        signed
+            .issuer
+            .verify_agent_presentation_for_receivers(
+                &signed
+                    .presentation
+                    .to_string(),
+                receivers,
+            )
+            .await
+            .map(|verified| assert_eq!(verified.holder_did, signed.holder_did))
+            .map_err(|e| {
+                e.downcast_ref::<crate::identity::VpDomainRefusal>()
+                    .copied()
+            })
+    }
+
+    #[tokio::test]
+    async fn a_presentation_is_verified_only_for_a_receiver_it_names() {
+        use crate::identity::{ExpectedReceivers, VpDomainRefusal};
+        let ours = ExpectedReceivers::dids(["did:web:receiver.example"]);
+        for (domain, outcome) in [
+            (Some("did:web:receiver.example"), Ok(())),
+            (Some("did:web:other.example"), Err(Some(VpDomainRefusal::Wrong))),
+            (None, Err(Some(VpDomainRefusal::Missing))),
+            (Some("urn:agent-gateway:label:answer"), Err(Some(VpDomainRefusal::Label))),
+            (Some("receiver.example"), Err(Some(VpDomainRefusal::Unparseable))),
+        ] {
+            assert_eq!(domain_outcome(domain, &ours).await, outcome, "{domain:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unchecked_site_verifies_a_presentation_without_a_domain() {
+        assert_eq!(domain_outcome(None, &crate::identity::ExpectedReceivers::Unchecked).await, Ok(()));
     }
 
     #[test]

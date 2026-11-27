@@ -2720,6 +2720,7 @@ async fn step_extract_protocol_context_with_versions(
             &untraced_audit_facts(ctx),
             None,
             None,
+            &crate::identity::ExpectedReceivers::Unchecked,
         )
         .await
         .map_err(|error| {

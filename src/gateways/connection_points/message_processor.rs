@@ -2991,6 +2991,7 @@ async fn enrich_and_evaluate_surface_policies(
                 config_id,
                 Some(peer_issuers),
                 recipient_did,
+                &crate::identity::ExpectedReceivers::Unchecked,
             )
             .await;
             let binding_trace_id = crate::observability::policy_audit::current_span_trace_id();
@@ -5552,6 +5553,7 @@ async fn process_charged_forward_request(
         body_bytes = http_policy.cap_legacy_initialize(body_bytes, &classification, config_id, None);
         mcp_verified_binding = match crate::protocols::extensions::verify_mcp_metadata_identity(
             &body_bytes, GLOBAL_VC_ISSUER.get(), &audit_facts, Some(&peer_issuers), Some(receiving_did),
+            &crate::identity::ExpectedReceivers::Unchecked,
         ).await {
             Ok(binding) => binding,
             Err(error) => {

@@ -378,6 +378,21 @@ impl PresentationSigner {
             .await
     }
 
+    /// A [`Self::present_own_credential_with`] whose proof also names `receiver` as its audience.
+    pub async fn present_own_credential_with_receiver(
+        &self,
+        times: ProofTimes,
+        receiver: &str,
+    ) -> Value {
+        let credential = self
+            .signer
+            .sign_credential(&self.signer.did)
+            .await;
+        self.signer
+            .sign_presentation_for(vec![credential], times, Some(receiver))
+            .await
+    }
+
     /// A presentation signed by this caller for authentication, of a credential another issuer, whose
     /// key is listed for every purpose, issued to it.
     pub async fn present_credential_from_another_issuer(&self) -> Value {
@@ -386,6 +401,19 @@ impl PresentationSigner {
             .await;
         self.signer
             .sign_presentation(vec![credential])
+            .await
+    }
+
+    /// A [`Self::present_credential_from_another_issuer`] whose proof names `receiver` as its audience.
+    pub async fn present_credential_from_another_issuer_addressed_to(
+        &self,
+        receiver: &str,
+    ) -> Value {
+        let credential = peer_signer()
+            .sign_credential(&self.signer.did)
+            .await;
+        self.signer
+            .sign_presentation_for(vec![credential], ProofTimes::ExpiresIn(Duration::minutes(5)), Some(receiver))
             .await
     }
 }
