@@ -205,7 +205,7 @@ impl BodyRefusal {
 /// The top-level `id` of `body`, when exactly one key folds to `id` and it is
 /// spelled exactly. serde keeps the last of duplicate keys, so a duplicated
 /// `id` has no single value to echo.
-fn unambiguous_id(body: &[u8]) -> Option<Value> {
+pub(crate) fn unambiguous_id(body: &[u8]) -> Option<Value> {
     let TopLevelIds(mut ids) = serde_json::from_slice(body).ok()?;
     match (ids.pop(), ids.is_empty()) {
         (Some((key, id)), true) if key == "id" => Some(id),
@@ -283,6 +283,13 @@ pub fn single_object_refusal(body: &[u8]) -> Option<BodyRefusal> {
     None
 }
 
+/// Whether `body` holds an object, at any depth, with two keys that are equal
+/// or differ only in case, which parsers read differently (see
+/// [`single_object_refusal`]). `body` must already be known to be JSON.
+pub fn has_ambiguous_keys(body: &[u8]) -> bool {
+    serde_json::from_slice::<UniqueKeys>(body).is_err()
+}
+
 /// JSON-RPC envelope fields the gateway reads.
 const ENVELOPE_FIELDS: &[&str] = &["jsonrpc", "id", "method", "params"];
 
@@ -318,7 +325,7 @@ fn has_case_variant_field(request: &serde_json::Map<String, Value>) -> bool {
 
 /// Whether `object` has a key that folds to one of `fields` but is not
 /// spelled exactly like it.
-fn has_case_variant_of(
+pub(crate) fn has_case_variant_of(
     object: &serde_json::Map<String, Value>,
     fields: &[&str],
 ) -> bool {
@@ -329,7 +336,7 @@ fn has_case_variant_of(
             let folded = fold_case(key);
             fields
                 .iter()
-                .any(|field| folded == *field)
+                .any(|field| folded == fold_case(field))
         })
 }
 
@@ -421,7 +428,7 @@ impl<'de> serde::de::Visitor<'de> for UniqueKeys {
 /// `key` under case folding. Folding goes through upper then lower case, so
 /// `ſ` (U+017F) and the Kelvin sign (U+212A) match `s` and `k`, as they do in
 /// Go's `encoding/json`.
-fn fold_case(key: &str) -> String {
+pub(crate) fn fold_case(key: &str) -> String {
     key.chars()
         .flat_map(char::to_uppercase)
         .flat_map(char::to_lowercase)

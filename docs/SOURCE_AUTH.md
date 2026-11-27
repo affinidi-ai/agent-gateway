@@ -208,16 +208,40 @@ Both identity rules follow from the caller: `from_jwt_claim` needs a verified JW
 `from_api_key` identity those of an API key method. A caller authenticated by any other method,
 or whose credential failed on a public Access Point, is served with no inbound identity, on direct
 requests and Fabric send: none is derived from its credential or taken from its request body,
-`input.agent.did` and the trust-registry claims its body makes are absent from policy input, and
-the identity binding VP and identity credential it puts in its request, or that Header Metadata
-Mapping copies from its headers, are removed before the Target, in a single request or each
-request of a batch, from every A2A message location (`params.message`, `message`, the bare body,
-`result.status.message`, `result.message` and `result`). A body the gateway cannot read to remove them (not JSON, or nested
-deeper than it parses) is refused with `400` and a JSON-RPC parse error (`-32700`), even with A2A
-validation `off`. The extension URIs that name them stay, since they also ask for the responding
-agent's credential, and other metadata the caller sends, such as a trust-registry `agent_did`, is
-forwarded unsigned as it came. On a direct request, a body that carries no proof is forwarded byte
-for byte; Fabric send carries every caller's body as a JSON value, as it always has. Policy tells
+`input.agent.did` and the trust-registry claims its body makes are absent from policy input,
+the raw identity payload, identity proofs and trust-registry claims in the message `metadata`
+(`input.a2a.message.metadata`) or MCP `_meta` (`input.mcp.params._meta`, which also loses
+`agentIdentity` and `didwebvhIdentity`) are absent too, in any letter case of their keys, and
+the raw identity payload, identity binding VP and identity credential it puts in its request (and, in an
+MCP `_meta`, `agentIdentity` and `didwebvhIdentity`), or
+that Header Metadata Mapping copies from its headers, are removed before the Target, in a single
+request or each request of a batch, from every A2A message location (`params.message`, `message`,
+the bare body, `result.status.message`, `result.message` and `result`). A body the gateway cannot
+read to remove them (not JSON, or nested deeper than it parses) is refused with `400` and a
+JSON-RPC parse error (`-32700`), even with A2A validation `off`. So is an A2A or AP2 body with
+duplicate or case-variant keys at any depth, or with a lone case variant of `params`, `message`,
+`metadata`, `status` or `result` (`Metadata`), or of an identity proof key inside `metadata`, with
+`400` and an invalid request error (`-32600`): a parser that keeps the first of two `metadata`
+members, or reads `Metadata` as `metadata`, would read a proof the gateway removed from the last or
+never found. The same holds for a lone `Params`, `Result`, `_META` or proof key of an MCP body
+(the proof keys, including `agentIdentity` and `didwebvhIdentity`, under `_meta`,
+`params._meta` and `result._meta`). A caller whose own credential
+the inbound identity reads is refused for the same bodies, as to the identity credential key it
+has removed; only its unreadable bodies are forwarded as they came. Keys that merely differ in
+case elsewhere, such as in tool arguments or a data part, are refused only when two of them
+collide. Each refusal is recorded as a `request_rejected` audit event, with reason
+`invalid_envelope` for the parse error and `invalid_request_shape` for the invalid request error.
+What an MCP POST gets depends on where it is refused: a collision, a lone `Params` or
+`params._META` is refused at admission first, as `invalid_envelope` (a legacy MCP POST gets HTTP
+`200` with `-32600`, a modern one `400` with `-32600` or `-32602`), and only a top-level `_META`,
+a `Result`, or a differently cased proof key inside `_meta` reaches this check. It records
+`invalid_request_shape` and answers as admission does: a legacy POST HTTP `200` with `-32600` and
+a null `id`, a modern one `400` with `-32600`, echoing the request `id`. A filter for these
+refusals therefore needs both reasons. The recorded `rpc_error_code` tells this refusal from a malformed A2A message: `-32600` for ambiguous keys, `-32602` for malformed A2A fields. The extension URIs that name
+them stay, since they also ask for the responding agent's credential, and other metadata the
+caller sends, such as a trust-registry `agent_did`, is forwarded unsigned as it came. On a direct
+request, a body that carries no proof is forwarded byte for byte; Fabric send carries every
+caller's body as a JSON value, as it always has. Policy tells
 these callers apart by
 `input.source_auth.method` and `key_name`. Fabric receive does not read these identities; the
 request body sets the caller there.
