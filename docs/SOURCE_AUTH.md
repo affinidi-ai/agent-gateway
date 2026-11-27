@@ -1724,14 +1724,20 @@ gateway:
 | On an answer sent back over Fabric | The calling gateway's Connection Point DID the request came from |
 | Sent to an `http` or `https` Target, by an Access Point or a Transit Point | The Target's origin (`scheme://host[:port]`) |
 | Minted only for the audit log (`consent_required`, `consent_granted`, and a direct request's presentation the surface does not inject) | `urn:affinidi:audit-only`, which no gateway accepts |
-| On a public agent card, in a direct answer, or to any other Target | None |
+| In a direct answer to a caller | The reserved label `urn:agent-gateway:label:answer` |
+| Sent to a `proxy://` Transit Point destination or Target (one of the gateway's own MCP Proxies) | The reserved label `urn:agent-gateway:label:proxy` |
+| On a public agent card, or to any other Target | None |
+
+A label names no receiver: a verifier that expects a receiver refuses a presentation naming one.
 
 Every verifier refuses a presentation whose `domain` is `urn:affinidi:audit-only`. Over Fabric,
 where the gateway knows the recipient, a presentation's `domain` must name the Connection Point
-DID the request was received on (for an answer, the one the request was sent from). On a direct
-request, at the STS token endpoint, and on a fetched agent card the gateway has no recipient DID
-to compare, so it accepts any other `domain`. A presentation with no `domain`, from a gateway or
-client that sets none, is still accepted. A refused presentation is refused with the fixed error
+DID the request was received on (for an answer, the one the request was sent from). At an Access
+Point and at the STS token endpoint the receivers a presentation must name are built from
+configuration (see [Identity presentation receiver and single
+use](#identity-presentation-receiver-and-single-use)); on a fetched agent card the gateway has no
+recipient DID to compare, so it accepts any other `domain`. Over Fabric a presentation with no
+`domain`, from a gateway or client that sets none, is still accepted. A refused presentation is refused with the fixed error
 `VP is not addressed to this gateway` and logged with up to four of its domains (128 characters
 each) and the recipient DID; the request is then treated as one whose presentation failed, and
 an answer to an Access Point with a managed identity whose Target is `fabric://`, or to a Transit
@@ -1760,19 +1766,18 @@ relayed, so every presentation must be addressed to this gateway when it names a
 `require_addressed_presentations` on, one from a `trusted_issuer_dids` issuer with no `domain` is
 still refused.
 
-Accepted risk: binding is partial. A presentation with no `domain` is accepted everywhere, and
-the gateway itself mints such presentations on public agent cards and direct answers, so a copy
-of one can be presented to any gateway within its lifetime. Direct paths and the STS token
-endpoint accept any `domain` but the audit-only one, so a copy a Target received can be
-presented to them, and so can the copy the audit log keeps of a presentation injected into a
-request to an `http` or `https` Target, which is bound to that Target. The audit log keeps that
-Target-bound copy even when a surface that injects finds no place for it in the request, such as
-an A2A `tasks/get` with no message. A request to a Target that is not `http` or `https` (for
-example `proxy://`) carries a presentation with no `domain`. With
+Accepted risk: binding is partial. Over Fabric a presentation with no `domain` is accepted, and
+the gateway itself mints such presentations on public agent cards, so a copy of one can be
+presented to a paired gateway within its lifetime. The audit log keeps the copy of a presentation
+injected into a request to an `http` or `https` Target, which is bound to that Target and
+accepted by no Access Point of this gateway unless the Target shares its origin. The audit log
+keeps that Target-bound copy even when a surface that injects finds no place for it in the
+request, such as an A2A `tasks/get` with no message. A request to a Target that is not `http` or
+`https` and not `proxy://` carries a presentation with no `domain`. With
 `require_addressed_presentations` off, the default, a Fabric connection
-admits a presentation from an issuer trusted for it that is addressed to another gateway. There
-is no replay cache: any presentation can be presented again to its own audience until it
-expires.
+admits a presentation from an issuer trusted for it that is addressed to another gateway. A
+presentation is accepted once at one gateway only while its record lasts, which is in memory (see
+[Identity presentation receiver and single use](#identity-presentation-receiver-and-single-use)).
 
 ### A missing identity on the public agent card
 
@@ -1792,6 +1797,57 @@ only after that card carried an identity, after the surface changes, or after a 
 reload or restart. An agent that publishes no identity, such as a Microsoft Foundry agent, stays
 discoverable. Its messages are still refused while the slot reads the identity from the response.
 See [`PROTOCOLS.md`](PROTOCOLS.md#generated-agent-cards) for which cards qualify and the codes.
+
+### Identity presentation receiver and single use
+
+An Access Point and the STS token endpoint accept a presentation only when its proof's `domain`, a
+string or an array, names a receiver they expect, built from configuration and never from the
+`Host` header or the envelope's `to`. Over Fabric the check in [Who an identity presentation is
+for](#who-an-identity-presentation-is-for) applies.
+
+| Where | Expected receivers | Refused with |
+| --- | --- | --- |
+| Access Point | The origins of the inbound listeners' `external_urls`. None configured refuses every presentation. | `422` |
+| Token exchange ([`STS.md`](STS.md)) | The gateway DID and the DIDs its DID document also names it by (`alsoKnownAs`) | `invalid_grant` |
+
+A missing `domain`, a reserved label and another receiver are all refused there. At an Access
+Point only a wrong `domain` refuses the request; a presentation that fails verification for another
+reason (signature, issuer, lifetime) still leaves the request without a caller identity. Origins
+are compared as `external_urls` writes them, so a gateway behind a proxy whose `external_urls`
+differ from the URL its senders use refuses every presentation sent to that URL: keep `external_urls`
+complete. Surfaces that share one origin cannot be told apart by `domain`.
+
+Each presentation is used once. At admission, before the payment charge and before the request is
+forwarded, free requests included, the gateway claims the proofs of the request's presentations.
+The key is the SHA-256 of the proof's `proofValue` (of its `jws` for a JWS proof), and a record
+lives 5 minutes plus 2 x 120 seconds. A request that verifies the same presentation twice makes one
+claim. A request that stops for consent ends before the claim.
+
+| Refusal | Access Point and Fabric request | Fabric answer | Token exchange |
+| --- | --- | --- | --- |
+| The presentation was already used | `422` | `502` | `invalid_grant`, "VP subject_token was already used" |
+| The holder is over its limit | `429` | `502` | `temporarily_unavailable` (`429`) |
+| The record is full or cannot be written | `503` | `502` | `temporarily_unavailable` (`503`) |
+
+The claim is released, so a paid resend with the same presentation is accepted, when the request
+ends in a `402`, `429` or `503` that took no money, when its payment is revoked, and when nothing
+was sent to the Target. A Fabric message admitted but never answered releases it too, and is
+accepted again on redelivery. Refusals are `request_rejected` audit records (reason
+`extension_rejected`); the token exchange logs and counts them only.
+
+Records are kept in this node's memory. They are not journaled, so a restart forgets them, and a
+Standby node that becomes Active does not have the records of the node it replaces. Only the
+`disk` [single-use store](CONFIGURATION_REFERENCE.md#single-use-store) backend is supported: with
+`dynamodb` the records stay in memory, nothing is written to the table and the gateway logs one
+warning. More than one Active node is not covered.
+
+The limits are fixed, with no setting: 250,000 records in total (`503`) and 25,000 per holder DID
+within 420 seconds (`429`). Both refuse when reached. The holder is counted by DID, so each DID has
+its own count; on Fabric receive it is the managed agent's DID, which all of a peer surface's
+requests share. The total is shared by every Access Point and flow on the node, and at the limit
+each answers `503` until records expire. Inbound rate limiting is the only other bound on how fast
+presentations arrive. The refusals are counted in
+[`agent_gateway_vp_presentation_refused_total`](OBSERVABILITY.md#presentation-refusal-metrics).
 
 ### `from_api_key` on the inbound slot
 
