@@ -2666,6 +2666,7 @@ impl VCIssuer {
             .map(str::to_string);
 
         Ok(VerifiedAgentPresentation {
+            presented: crate::identity::ssi::vp_replay::Presented::new(&result.holder_did, result.replay_keys),
             holder_did: result.holder_did,
             subject_id,
             issuer_did,
@@ -2738,6 +2739,8 @@ pub struct VerifiedAgentPresentation {
     pub raw_credentials: Vec<serde_json::Value>,
     /// The audiences the presentation's proof names in `domain`.
     pub domains: Vec<String>,
+    /// The presentation's proofs, for the request's replay claim.
+    pub presented: crate::identity::ssi::vp_replay::Presented,
 }
 
 #[cfg(test)]
