@@ -7,6 +7,10 @@
 # alone would not show; more means this number is out of date.
 passed = 52
 
+# message is a text the suite's message for the test holds, or a list when the
+# entry's tests or outcomes have several. A listed test whose message holds
+# none of them has another cause than the entry gives, and fails the run.
+
 [[expected]]
 tests = [
     "tests.mandatory.protocol.test_message_send_method::test_message_send_continue_task",
@@ -15,6 +19,7 @@ tests = [
     "tests.optional.capabilities.test_message_send_capabilities::test_message_send_continue_with_contextid",
 ]
 outcome = "fail"
+message = ["is in terminal state: completed", "Task cannot be canceled - current state: TaskState.completed"]
 reason = "The bundled agent finishes every task at once, and the a2a-sdk refuses a further message or a cancel for a finished task; the test needs a task that is still running."
 
 [[expected]]
@@ -22,4 +27,5 @@ tests = [
     "tests.mandatory.protocol.test_a2a_v030_new_methods.TestMethodMappingCompliance::test_core_method_mapping_compliance",
 ]
 outcome = "fail"
+message = "failed on jsonrpc: 'id'"
 reason = "The suite's method-mapping check fails on the bundled agent's replies with a KeyError for 'id'."

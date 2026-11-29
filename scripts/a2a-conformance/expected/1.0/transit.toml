@@ -6,14 +6,20 @@
 # The suite reaches the Transit Point without the trailing slash it normally
 # adds (plugins/tck_plugin.py), so the first entry is the only one the slash causes.
 
+# message is a text the suite's message for the test holds, or a list when the
+# entry's tests or outcomes have several. A listed test whose message holds
+# none of them has another cause than the entry gives, and fails the run.
+
 [[expected]]
 test = "harness.entry_point::accepts_trailing_slash"
 outcome = "fail"
+message = "without slash: HTTP 200; with slash: HTTP 404"
 reason = "A Transit Point serves its path and any path below it, but a bare trailing slash matches neither route, so the request gets 404 with an empty body. The Access Point matches on the channel prefix and picks the surface afterwards, so it accepts both spellings, as the agent does."
 
 [[expected]]
 test = "harness.agent_card::interfaces_are_served"
 outcome = "fail"
+message = "not served: HTTP+JSON at"
 reason = "The rewritten card keeps the agent's HTTP+JSON and GRPC interfaces and points them at the gateway's JSON-RPC endpoint, which serves neither binding (docs/PROTOCOLS.md, Current limitations: Per-interface routing)."
 
 [[expected]]
@@ -25,4 +31,5 @@ tests = [
     "jsonrpc.test_sse_streaming.TestSseSubscribeToTask::test_subscribe_first_event_is_task",
 ]
 outcome = ["skip", "fail"]
-reason = "A Transit Point buffers an A2A event stream until the agent closes it (docs/PROTOCOLS.md, Current limitations: Streaming over Fabric and on Transit Points), so SubscribeToTask on a running task delivers no event within the suite's stream timeout. The suite usually skips the test then; timing decides whether it fails it instead."
+message = ["timed out", "received no events", "returned no events"]
+reason = "A Transit Point buffers an A2A event stream until the agent closes it (docs/PROTOCOLS.md, Current limitations: Streaming over Fabric and on Transit Points), so SubscribeToTask on a running task delivers no event within the suite's stream timeout. The suite usually skips the test then; timing decides whether it fails it instead. The suite words an error the gateway answers itself (application/problem+json, whatever the status) as a stream with no events as well, so the two texts about no events cannot tell such an error from the buffering; the gateway log can."

@@ -169,15 +169,29 @@ through the gateway is a difference: the suite skips a test when the call it
 depends on did not work. The run also fails on a listed entry that no longer
 applies, so a baseline cannot keep an entry the gateway has outgrown.
 
-A message is compared as the suite's report gives it, not as it is cut for
-display; the 0.3 suite's pytest shortens a long one itself. UUIDs, the ids the
-1.0 suite makes for itself, object addresses and loopback URLs with their
-paths are masked first, since they change from one call or target to the
-next. The check sees only what the message says: a gateway failure that the
-suite words like the agent's own still counts as the agent's. An agent target
-is not scored on the message of a listed failure: its baseline says in words
-why each test fails, and a failure that changes its cause while the test keeps
-failing is not seen there.
+A listed entry stands for one cause, on every target. It names a text the
+suite's message for the test holds, and a listed test whose message no longer
+holds it is not the listed entry: the run fails and shows the new message. So a
+test that keeps failing, or keeps being skipped, cannot change to a cause whose
+message holds none of its entry's texts.
+
+A message is compared with the direct run's as the suite's report gives it,
+not as it is cut for display; the 0.3 suite's pytest shortens a long one
+itself. UUIDs, the ids the 1.0 suite makes for itself, object addresses and
+loopback URLs with their paths are masked first, since they change from one
+call or target to the next. Both checks see only what the message says: a
+gateway failure that the suite words like the agent's own still counts as the
+agent's, and a new cause whose message still holds an entry's text still
+counts as that entry. Two entries are known to be open in that way, and each
+says so in its `reason`:
+
+- The 1.0 suite reads an error the gateway answers itself
+  (`application/problem+json`) to a streaming call as a stream with no events,
+  the words it also has for a Transit Point that buffers the stream.
+- The 0.3 suite's transport client turns any HTTP error or failed connection
+  into `-32603`, and the failing assertion reports only that code, so
+  `got -32603` is all the message says for the HTTP 400 of `validation: full`
+  and for any other failure of that request.
 
 `probes.py` adds two checks the suite does not make, scored the same way:
 
@@ -189,19 +203,33 @@ failing is not seen there.
 ## Baselines
 
 `expected/<version>/<target>.toml`. Each entry names one `test` or several
-`tests`, the `outcome`, and the `reason`: the cause, not a restatement of the
-failure. An outcome that depends on timing is a list. A forwarding target's
-entry for a test that has the direct run's outcome for another reason gives
-that outcome. An agent's baseline lists
-failures only and sets `passed`, the number of tests that pass; the run fails
-until it is updated when that number changes in either direction.
+`tests`, the `outcome`, the `message` and the `reason`: the cause, not a
+restatement of the failure. An outcome that depends on timing is a list.
+`message` is a text the suite's message holds, in the same case and with each
+run of whitespace in the message read as one space; copy it from the run's
+"not in the baseline" line or from `gaps.md`. Where the outcome is the same
+both ways, both show the direct run's message beside the target's, and the
+text is looked for in the target's only. They show `*` for a masked id or URL
+and `...` where a long message is cut, and neither is in the message itself.
+It is one stretch of the message, so pick the words that name the cause
+(`got -32601`), as many as tell it from another cause, and no id or URL, which
+change from run to run. It is a list when the entry's tests or outcomes have
+several texts, and any test of the entry may then hold any of them: tests
+whose texts stand for causes of different weight belong in entries of their
+own. Only an entry that lists a pass alone has no `message`, and a pass that
+is listed with other outcomes is not held to it. A forwarding target's entry
+for a test that has the direct run's outcome for another reason gives that
+outcome. An agent's baseline lists failures only and sets `passed`, the number
+of tests that pass; the run fails until it is updated when that number changes
+in either direction.
 
 ```toml
 [[expected]]
 tests = [
     "jsonrpc.test_sse_streaming.TestSseSubscribeToTask::test_subscribe_first_event_is_task",
 ]
-outcome = "skip"
+outcome = ["skip", "fail"]
+message = ["timed out", "received no events", "returned no events"]
 reason = "A Transit Point buffers an A2A event stream until the agent closes it ..."
 ```
 

@@ -18,13 +18,16 @@ target that is an agent in its own right is scored on its own results:
                  one call or target to the next is masked: it then fails or
                  is skipped for a reason the direct run does not have
 
-An agent target is not scored on the message of a listed failure. A listed
-entry that no longer happens fails the run too, so a baseline cannot
-keep an entry the gateway has outgrown. Outcomes are pass, fail, skip and
-xfail (a SHOULD-level check the suite reports without failing the run). A
-test that passes directly and is skipped through the gateway is a difference:
-the suite skips a test when the call it depends on did not work. An entry
-whose outcome depends on timing lists each outcome it can have.
+A listed entry names its outcome and, unless that is a pass, a text the
+suite's message for it holds, on every target. A listed test whose message
+holds none of its entry's texts is no longer the listed entry: it fails the
+run, as an entry that no longer happens does, so a baseline cannot keep an
+entry the gateway has outgrown. Outcomes are pass, fail, skip and xfail (a
+SHOULD-level check the suite reports without failing the run). A test that
+passes directly and is skipped through the gateway is a difference: the suite
+skips a test when the call it depends on did not work. An entry whose outcome
+depends on timing lists each outcome it can have, and each text its message
+can then hold.
 
 With --report the differences are written to a Markdown file and the exit code
 is 0 unless results or a baseline could not be read.
@@ -65,9 +68,19 @@ class Result:
 class Expected:
     outcomes: tuple[str, ...]
     reason: str
+    messages: tuple[str, ...]
 
     def __str__(self) -> str:
         return ' or '.join(self.outcomes)
+
+    def admits(self, result: Result) -> bool:
+        """Whether the result is the listed one: a listed outcome and, unless it is a pass, a message that holds a listed text.
+
+        The text is looked for in the whole message, unmasked, with its whitespace collapsed.
+        """
+        if result.outcome not in self.outcomes:
+            return False
+        return result.outcome == 'pass' or any(text in result.message for text in self.messages)
 
 
 @dataclass(frozen=True)
@@ -176,10 +189,13 @@ def load_results(directory: Path) -> dict[str, Result]:
 def load_baseline(path: Path, is_agent: bool) -> Baseline:
     """Read a baseline: [[expected]] entries naming one `test` or several `tests` that share a reason.
 
-    `outcome` is one outcome, or a list when timing decides between several. An
-    agent's baseline lists failures only and must set `passed`, the number of
-    tests that pass; a forwarding target's baseline may be absent, which means
-    no differences.
+    `outcome` is one outcome, or a list when timing decides between several.
+    `message` is a text the suite's message holds, or a list when the entry's
+    tests or outcomes have several; an entry needs it unless it lists a pass
+    alone, which has no message. A message is read with its whitespace
+    collapsed, so a text written any other way could never be found in one. An agent's baseline lists failures only and
+    must set `passed`, the number of tests that pass; a forwarding target's
+    baseline may be absent, which means no differences.
     """
     if not path.exists():
         if is_agent:
@@ -201,17 +217,22 @@ def load_baseline(path: Path, is_agent: bool) -> Baseline:
     expected: dict[str, Expected] = {}
     for entry in entries:
         tests = entry.get('tests', [entry['test']] if 'test' in entry else [])
-        outcome, reason = entry.get('outcome'), entry.get('reason')
+        outcome, reason, message = entry.get('outcome'), entry.get('reason'), entry.get('message', [])
         outcomes = tuple(outcome) if isinstance(outcome, list) else (outcome,)
+        messages = tuple(message) if isinstance(message, list) else (message,)
         named = isinstance(tests, list) and bool(tests) and all(isinstance(test, str) for test in tests)
         known = bool(outcomes) and all(item in allowed for item in outcomes)
         reason = reason.strip() if isinstance(reason, str) else ''
         if not named or ('test' in entry and 'tests' in entry) or not known or not reason:
             raise ValueError(f'{path}: each entry needs test or tests, outcome ({", ".join(allowed)}) and reason: {entry}')
+        worded = all(isinstance(item, str) and item and item == collapse(item) for item in messages)
+        if not worded or bool(messages) != (outcomes != ('pass',)):
+            raise ValueError(f"{path}: each entry needs message, a text the suite's message holds or a list of them, "
+                             f'written with single spaces and none at either end, unless it lists a pass alone: {entry}')
         for test in tests:
             if test in expected:
                 raise ValueError(f'{path}: {test} is listed twice')
-            expected[test] = Expected(outcomes, reason)
+            expected[test] = Expected(outcomes, reason, messages)
     return Baseline(expected, passed)
 
 
@@ -243,7 +264,7 @@ def score(is_agent: bool, results: dict[str, Result], direct: dict[str, Result],
     for test, (before, result) in found.items():
         entry = expected.get(test)
         direct_message = before.message if before.outcome == result.outcome else None
-        if entry is not None and result.outcome in entry.outcomes:
+        if entry is not None and entry.admits(result):
             listed.append(Difference(test, before.outcome, result, entry.reason, direct_message))
         else:
             unlisted.append(Difference(test, before.outcome, result, None, direct_message))
@@ -252,6 +273,9 @@ def score(is_agent: bool, results: dict[str, Result], direct: dict[str, Result],
             stale.append(f'{test}: listed as {entry}, but it no longer differs')
         elif found[test][1].outcome not in entry.outcomes:
             stale.append(f'{test}: listed as {entry}, but it is now {found[test][1].outcome}')
+        elif not entry.admits(found[test][1]):
+            texts = ' or '.join(f'"{text}"' for text in entry.messages)
+            stale.append(f'{test}: listed as {entry} with a message that holds {texts}, but the suite now says something else')
     return listed, unlisted, stale
 
 

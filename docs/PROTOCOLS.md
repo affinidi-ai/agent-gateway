@@ -866,10 +866,11 @@ scored on its own failures.
 | `transit` | A2A Transit Point on the outbound listener, same agent | Against `direct` |
 | `a2a-proxy` | A2A Access Point whose Target is an A2A proxy over a Direct Line stand-in | On its own failures |
 
-Each entry in `scripts/a2a-conformance/expected/<version>/` names a test, its outcome and the
-cause. A run fails on a difference that is not listed and on a listed entry that no longer
-applies, and an agent's baseline also records how many tests pass. The baselines are the record;
-this table summarises their causes:
+Each entry in `scripts/a2a-conformance/expected/<version>/` names a test, its outcome, the cause
+and, unless the outcome is a pass, a text the suite's message for it holds. A run fails on a
+difference that is not listed, on a listed test whose message no longer holds that text, and on a
+listed entry that no longer applies, and an agent's baseline also records how many tests pass. The
+baselines are the record; this table summarises their causes:
 
 | Target | Suite | Difference | Cause |
 | --- | --- | --- | --- |

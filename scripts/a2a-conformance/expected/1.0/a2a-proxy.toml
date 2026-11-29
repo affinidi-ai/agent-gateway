@@ -13,6 +13,10 @@
 # alone would not show; more means this number is out of date.
 passed = 38
 
+# message is a text the suite's message for the test holds, or a list when the
+# entry's tests or outcomes have several. A listed test whose message holds
+# none of them has another cause than the entry gives, and fails the run.
+
 [[expected]]
 tests = [
     "agent_card.test_agent_card_caching.TestAgentCardCacheControl::test_cache_control_has_max_age",
@@ -20,6 +24,11 @@ tests = [
     "agent_card.test_agent_card_caching.TestAgentCardETag::test_etag_present",
 ]
 outcome = "fail"
+message = [
+    "should include a Cache-Control header",
+    "should include max-age directive",
+    "should include an ETag header",
+]
 reason = "The Access Point sends neither Cache-Control nor ETag with any agent card it serves, generated or rewritten (CARD-CACHE-001, CARD-CACHE-002)."
 
 [[expected]]
@@ -31,6 +40,7 @@ tests = [
     "core_operations.test_artifacts.TestTextArtifact::test_task_has_text_artifact[jsonrpc]",
 ]
 outcome = "fail"
+message = ["Response contains no artifacts", "Expected text 'Direct message response'"]
 reason = "Not a finding: the Direct Line stand-in answers every text with one text reply, so the A2A proxy returns a message and never a task with artifacts or the fixed text these checks read."
 
 [[expected]]
@@ -38,6 +48,7 @@ tests = [
     "core_operations.test_requirements::test_must_requirement[CORE-SEND-003-jsonrpc]",
 ]
 outcome = "fail"
+message = "Expected error code -32005 (ContentTypeNotSupportedError), got -32602"
 reason = "The A2A proxy answers a non-text part with InvalidParams (-32602); A2A 1.0 names ContentTypeNotSupportedError (-32005) for it (CORE-SEND-003)."
 
 [[expected]]
@@ -45,6 +56,7 @@ tests = [
     "core_operations.test_requirements::test_must_requirement[CORE-MULTI-001a-jsonrpc]",
 ]
 outcome = "fail"
+message = "must include 'contextId'"
 reason = "The A2A proxy reply carries no contextId when the caller sent none; A2A 1.0 has the agent generate one and return it (CORE-MULTI-001a)."
 
 [[expected]]
@@ -52,6 +64,7 @@ tests = [
     "core_operations.test_requirements::test_must_requirement[CORE-MULTI-004-jsonrpc]",
 ]
 outcome = "fail"
+message = "Expected TaskNotFoundError but operation succeeded"
 reason = "The A2A proxy ignores taskId, so a message naming a task that does not exist is answered instead of refused with TaskNotFoundError (CORE-MULTI-004)."
 
 [[expected]]
@@ -73,4 +86,5 @@ tests = [
     "jsonrpc.test_error_codes.TestJsonRpcErrorCodeMappings::test_unsupported_operation_error",
 ]
 outcome = "fail"
+message = ["got -32601", "got MethodNotFoundError (-32601)", "Unsupported A2A method"]
 reason = "The A2A proxy serves SendMessage only and answers every other A2A method with MethodNotFound (-32601). A2A 1.0 expects the error of the operation: TaskNotFoundError (-32001) for an unknown task, PushNotificationNotSupportedError (-32003) for push configuration, UnsupportedOperationError (-32004) for streaming and the extended card; ListTasks has no error to fall back on."

@@ -26,10 +26,13 @@ JUNIT = """<testsuites><testsuite>
 NO_PROBES = '[]'
 BOTH_WAYS = '(fail both ways, for another reason)'
 SLASH_PROBE = [{'test': 'harness.entry_point::accepts_trailing_slash', 'outcome': 'fail', 'message': 'HTTP 404'}]
+SAID = 'the suite said so'
+HOLDS = ('said so',)
+EXPECTED = Path(__file__).resolve().parent / 'expected'
 
 
 def results(**outcomes: str) -> dict[str, Result]:
-    return {test: Result(outcome) for test, outcome in outcomes.items()}
+    return {test: Result(outcome, '' if outcome == 'pass' else SAID) for test, outcome in outcomes.items()}
 
 
 def testcase(name: str, outcome: str = 'pass') -> str:
@@ -145,13 +148,13 @@ class Results(unittest.TestCase):
 class AgentScoring(unittest.TestCase):
     def test_a_listed_failure_is_expected_and_a_skip_is_not_a_failure(self):
         direct = results(a='pass', b='fail', c='skip')
-        listed, unlisted, stale = check_results.score(True, direct, direct, {'b': Expected(('fail',), 'agent bug')})
+        listed, unlisted, stale = check_results.score(True, direct, direct, {'b': Expected(('fail',), 'agent bug', HOLDS)})
         self.assertEqual([item.test for item in listed], ['b'])
         self.assertEqual((unlisted, stale), ([], []))
 
     def test_an_unlisted_failure_and_a_listed_test_that_now_passes_both_fail_the_run(self):
         direct = results(a='pass', b='fail')
-        listed, unlisted, stale = check_results.score(True, direct, direct, {'a': Expected(('fail',), 'old')})
+        listed, unlisted, stale = check_results.score(True, direct, direct, {'a': Expected(('fail',), 'old', HOLDS)})
         self.assertEqual(listed, [])
         self.assertEqual([item.test for item in unlisted], ['b'])
         self.assertEqual(stale, ['a: listed as fail, but it no longer differs'])
@@ -179,15 +182,15 @@ class GatewayScoring(unittest.TestCase):
 
     def test_a_listed_difference_passes_only_with_the_listed_outcome(self):
         gateway = results(a='fail', b='fail', c='pass', d='skip')
-        listed, unlisted, stale = check_results.score(False, gateway, self.DIRECT, {'a': Expected(('fail',), 'why')})
+        listed, unlisted, stale = check_results.score(False, gateway, self.DIRECT, {'a': Expected(('fail',), 'why', HOLDS)})
         self.assertEqual(([item.reason for item in listed], unlisted, stale), (['why'], [], []))
-        listed, unlisted, stale = check_results.score(False, gateway, self.DIRECT, {'a': Expected(('skip',), 'why')})
+        listed, unlisted, stale = check_results.score(False, gateway, self.DIRECT, {'a': Expected(('skip',), 'why', HOLDS)})
         self.assertEqual(listed, [])
         self.assertEqual([item.test for item in unlisted], ['a'])
         self.assertEqual(stale, ['a: listed as skip, but it is now fail'])
 
     def test_an_entry_whose_outcome_depends_on_timing_accepts_each_listed_outcome(self):
-        either = {'a': Expected(('skip', 'fail'), 'buffered stream')}
+        either = {'a': Expected(('skip', 'fail'), 'buffered stream', HOLDS)}
         for outcome in ('skip', 'fail'):
             gateway = results(a=outcome, b='fail', c='pass', d='skip')
             listed, unlisted, stale = check_results.score(False, gateway, self.DIRECT, either)
@@ -253,21 +256,77 @@ class GatewayScoring(unittest.TestCase):
 
     def test_a_listed_difference_of_reason_passes_until_the_reasons_agree_again(self):
         direct = {'a': Result('fail', 'the agent accepts an unsupported media type')}
-        entry = {'a': Expected(('fail',), 'the gateway refuses the part first')}
+        entry = {'a': Expected(('fail',), 'the gateway refuses the part first', ('HTTP 415',))}
         listed, unlisted, stale = check_results.score(False, {'a': Result('fail', 'HTTP 415 from the gateway')}, direct, entry)
         self.assertEqual(([item.reason for item in listed], unlisted, stale), (['the gateway refuses the part first'], [], []))
         listed, unlisted, stale = check_results.score(False, direct, direct, entry)
         self.assertEqual((listed, unlisted, stale), ([], [], ['a: listed as fail, but it no longer differs']))
 
-    def test_an_agent_target_is_not_scored_on_the_reason_of_a_listed_failure(self):
+    def test_a_listed_difference_passes_only_with_a_message_that_holds_the_listed_text(self):
+        direct = results(a='pass')
+        buffered = {'a': Expected(('skip', 'fail'), 'buffered stream', ('timed out',))}
+        for outcome in ('skip', 'fail'):
+            with self.subTest(outcome=outcome):
+                gateway = {'a': Result(outcome, 'SubscribeToTask returned error: timed out')}
+                listed, unlisted, stale = check_results.score(False, gateway, direct, buffered)
+                self.assertEqual(([item.test for item in listed], unlisted, stale), (['a'], [], []))
+                gateway = {'a': Result(outcome, 'SubscribeToTask returned error: Internal error')}
+                listed, unlisted, stale = check_results.score(False, gateway, direct, buffered)
+                self.assertEqual(listed, [])
+                self.assertEqual([(item.test, item.result.message) for item in unlisted],
+                                 [('a', 'SubscribeToTask returned error: Internal error')])
+                self.assertEqual(stale, ['a: listed as skip or fail with a message that holds "timed out", '
+                                         'but the suite now says something else'])
+
+    def test_an_entry_accepts_a_message_that_holds_any_of_its_texts(self):
+        direct = results(a='pass')
+        entry = {'a': Expected(('fail',), 'buffered stream', ('timed out', 'received no events'))}
+        for message in ('Stream 0 subscribe failed: timed out', 'Stream 1 received no events'):
+            with self.subTest(message=message):
+                listed, unlisted, stale = check_results.score(False, {'a': Result('fail', message)}, direct, entry)
+                self.assertEqual(([item.test for item in listed], unlisted, stale), (['a'], [], []))
+        _, unlisted, stale = check_results.score(False, {'a': Result('fail', 'Timed out')}, direct, entry)
+        self.assertEqual([item.test for item in unlisted], ['a'])
+        self.assertEqual(stale, ['a: listed as fail with a message that holds "timed out" or "received no events", '
+                                 'but the suite now says something else'])
+
+    def test_the_listed_text_is_looked_for_in_the_whole_message_as_the_suite_gave_it(self):
+        direct = results(a='pass')
+        start = 'x' * check_results.MESSAGE_LIMIT
+        gateway = {'a': Result('fail', f'{start} Task daeea35f-f00f-43d2-9109-9a0db0db13f9 is in terminal state')}
+        for holds, admitted in ((('is in terminal state',), True), (('Task daeea35f',), True), (('Task * is',), False)):
+            with self.subTest(holds=holds):
+                listed, unlisted, _ = check_results.score(False, gateway, direct, {'a': Expected(('fail',), 'why', holds)})
+                self.assertEqual((len(listed), len(unlisted)), (1, 0) if admitted else (0, 1))
+
+    def test_a_listed_pass_has_no_message_to_hold_a_text(self):
+        gateway = results(a='pass', b='pass', c='pass', d='skip')
+        listed, unlisted, stale = check_results.score(False, gateway, self.DIRECT, {'b': Expected(('pass',), 'fixed', ())})
+        self.assertEqual(([item.test for item in listed], unlisted, stale), (['b'], [], []))
+
+    def test_an_entry_that_lists_a_pass_among_other_outcomes_holds_only_the_others_to_its_text(self):
+        either = {'b': Expected(('pass', 'fail'), 'timing', ('timed out',))}
+        direct = {'b': Result('fail', 'the agent refused')}
+        for result, admitted in ((Result('pass'), True), (Result('fail', 'the call timed out'), True),
+                                 (Result('fail', 'HTTP 500'), False)):
+            with self.subTest(result=result):
+                listed, unlisted, _ = check_results.score(False, {'b': result}, direct, either)
+                self.assertEqual((len(listed), len(unlisted)), (1, 0) if admitted else (0, 1))
+
+    def test_an_agent_target_is_scored_on_the_message_of_a_listed_failure(self):
         direct = {'a': Result('fail', 'the agent accepts an unsupported media type')}
-        proxy = {'a': Result('fail', 'got -32602')}
-        listed, unlisted, stale = check_results.score(True, proxy, direct, {'a': Expected(('fail',), 'InvalidParams')})
+        entry = {'a': Expected(('fail',), 'InvalidParams', ('got -32602',))}
+        listed, unlisted, stale = check_results.score(True, {'a': Result('fail', 'expected -32005, got -32602')}, direct, entry)
         self.assertEqual(([(item.test, item.direct_message) for item in listed], unlisted, stale), ([('a', None)], [], []))
+        listed, unlisted, stale = check_results.score(True, {'a': Result('fail', 'HTTP 500')}, direct, entry)
+        self.assertEqual(listed, [])
+        self.assertEqual([(item.test, item.result.message) for item in unlisted], [('a', 'HTTP 500')])
+        self.assertEqual(stale, ['a: listed as fail with a message that holds "got -32602", '
+                                 'but the suite now says something else'])
 
 
 class Baselines(unittest.TestCase):
-    ENTRY = '[[expected]]\ntest = "a"\noutcome = "fail"\nreason = "r"\n'
+    ENTRY = '[[expected]]\ntest = "a"\noutcome = "fail"\nmessage = "m"\nreason = "r"\n'
 
     def load(self, text: str, is_agent: bool = False) -> Baseline:
         with tempfile.TemporaryDirectory() as directory:
@@ -276,30 +335,57 @@ class Baselines(unittest.TestCase):
             return check_results.load_baseline(path, is_agent)
 
     def test_reads_entries_and_treats_a_missing_forwarding_baseline_as_empty(self):
-        loaded = self.load('[[expected]]\ntest = "a"\noutcome = "skip"\nreason = "buffered stream"\n')
-        self.assertEqual(loaded, Baseline({'a': Expected(('skip',), 'buffered stream')}))
+        loaded = self.load('[[expected]]\ntest = "a"\noutcome = "skip"\nmessage = "timed out"\nreason = "buffered stream"\n')
+        self.assertEqual(loaded, Baseline({'a': Expected(('skip',), 'buffered stream', ('timed out',))}))
         self.assertEqual(check_results.load_baseline(Path('/nonexistent/target.toml'), False), Baseline())
 
     def test_an_outcome_can_be_a_list(self):
-        loaded = self.load('[[expected]]\ntest = "a"\noutcome = ["skip", "fail"]\nreason = "timing"\n')
-        self.assertEqual(loaded.expected, {'a': Expected(('skip', 'fail'), 'timing')})
+        loaded = self.load('[[expected]]\ntest = "a"\noutcome = ["skip", "fail"]\nmessage = "timed out"\nreason = "timing"\n')
+        self.assertEqual(loaded.expected, {'a': Expected(('skip', 'fail'), 'timing', ('timed out',))})
+
+    def test_a_message_can_be_a_list_of_texts(self):
+        loaded = self.load('[[expected]]\ntest = "a"\noutcome = "fail"\nmessage = ["timed out", "no events"]\nreason = "r"\n')
+        self.assertEqual(loaded.expected, {'a': Expected(('fail',), 'r', ('timed out', 'no events'))})
+
+    def test_refuses_an_entry_that_does_not_name_the_text_of_its_message(self):
+        for message in ('', 'message = ""\n', 'message = "  "\n', 'message = []\n', 'message = ["m", ""]\n', 'message = 5\n',
+                        'message = [["m"]]\n', 'message = "timed  out"\n', 'message = " timed out"\n',
+                        'message = "timed out "\n', 'message = "timed\\nout"\n'):
+            for outcome in ('"fail"', '["pass", "skip"]'):
+                text = f'[[expected]]\ntest = "a"\noutcome = {outcome}\n{message}reason = "r"\n'
+                with self.subTest(text=text), self.assertRaises(ValueError):
+                    self.load(text)
+
+    def test_an_entry_that_lists_a_pass_alone_names_no_text(self):
+        loaded = self.load('[[expected]]\ntest = "a"\noutcome = "pass"\nreason = "the gateway answers it"\n')
+        self.assertEqual(loaded.expected, {'a': Expected(('pass',), 'the gateway answers it', ())})
+        with self.assertRaises(ValueError):
+            self.load('[[expected]]\ntest = "a"\noutcome = "pass"\nmessage = "m"\nreason = "r"\n')
+
+    def test_the_baselines_of_both_suites_can_be_read(self):
+        paths = sorted(EXPECTED.glob('*/*.toml'))
+        self.assertEqual(len(paths), 10)
+        for path in paths:
+            with self.subTest(path=path):
+                loaded = check_results.load_baseline(path, path.stem in ('direct', 'a2a-proxy'))
+                self.assertTrue(loaded.expected)
 
     def test_one_entry_can_name_several_tests_that_share_a_reason(self):
-        loaded = self.load('[[expected]]\ntests = ["a", "b"]\noutcome = "skip"\nreason = "buffered stream"\n')
-        shared = Expected(('skip',), 'buffered stream')
+        loaded = self.load('[[expected]]\ntests = ["a", "b"]\noutcome = "skip"\nmessage = "timed out"\nreason = "buffered"\n')
+        shared = Expected(('skip',), 'buffered', ('timed out',))
         self.assertEqual(loaded.expected, {'a': shared, 'b': shared})
 
     def test_refuses_an_entry_without_a_reason_an_unknown_outcome_or_a_duplicate(self):
         for text in (
-            '[[expected]]\noutcome = "fail"\nreason = "r"\n',
-            '[[expected]]\ntest = "a"\ntests = ["b"]\noutcome = "fail"\nreason = "r"\n',
-            '[[expected]]\ntests = ["a", "a"]\noutcome = "fail"\nreason = "r"\n',
-            '[[expected]]\ntests = "ab"\noutcome = "fail"\nreason = "r"\n',
-            '[[expected]]\ntest = "a"\noutcome = "fail"\n',
-            '[[expected]]\ntest = "a"\noutcome = "fail"\nreason = "  "\n',
-            '[[expected]]\ntest = "a"\noutcome = "broken"\nreason = "r"\n',
-            '[[expected]]\ntest = "a"\noutcome = ["fail", "broken"]\nreason = "r"\n',
-            '[[expected]]\ntest = "a"\noutcome = []\nreason = "r"\n',
+            '[[expected]]\noutcome = "fail"\nmessage = "m"\nreason = "r"\n',
+            '[[expected]]\ntest = "a"\ntests = ["b"]\noutcome = "fail"\nmessage = "m"\nreason = "r"\n',
+            '[[expected]]\ntests = ["a", "a"]\noutcome = "fail"\nmessage = "m"\nreason = "r"\n',
+            '[[expected]]\ntests = "ab"\noutcome = "fail"\nmessage = "m"\nreason = "r"\n',
+            '[[expected]]\ntest = "a"\noutcome = "fail"\nmessage = "m"\n',
+            '[[expected]]\ntest = "a"\noutcome = "fail"\nmessage = "m"\nreason = "  "\n',
+            '[[expected]]\ntest = "a"\noutcome = "broken"\nmessage = "m"\nreason = "r"\n',
+            '[[expected]]\ntest = "a"\noutcome = ["fail", "broken"]\nmessage = "m"\nreason = "r"\n',
+            '[[expected]]\ntest = "a"\noutcome = []\nmessage = "m"\nreason = "r"\n',
             self.ENTRY + self.ENTRY,
         ):
             with self.subTest(text=text), self.assertRaises(ValueError):
@@ -309,18 +395,18 @@ class Baselines(unittest.TestCase):
         for text in (
             'expected = "a"\n',
             'expected = [1]\n',
-            '[expected]\ntest = "a"\noutcome = "fail"\nreason = "r"\n',
-            '[[expected]]\ntest = "a"\noutcome = "fail"\nreason = 5\n',
-            '[[expected]]\ntest = 5\noutcome = "fail"\nreason = "r"\n',
-            '[[expected]]\ntest = "a"\noutcome = 5\nreason = "r"\n',
-            '[[expected]]\ntest = "a"\noutcome = [["fail"]]\nreason = "r"\n',
+            '[expected]\ntest = "a"\noutcome = "fail"\nmessage = "m"\nreason = "r"\n',
+            '[[expected]]\ntest = "a"\noutcome = "fail"\nmessage = "m"\nreason = 5\n',
+            '[[expected]]\ntest = 5\noutcome = "fail"\nmessage = "m"\nreason = "r"\n',
+            '[[expected]]\ntest = "a"\noutcome = 5\nmessage = "m"\nreason = "r"\n',
+            '[[expected]]\ntest = "a"\noutcome = [["fail"]]\nmessage = "m"\nreason = "r"\n',
         ):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 self.load(text)
 
     def test_an_agent_baseline_sets_passed_and_lists_failures_only(self):
         self.assertEqual(self.load('passed = 7\n' + self.ENTRY, is_agent=True),
-                         Baseline({'a': Expected(('fail',), 'r')}, 7))
+                         Baseline({'a': Expected(('fail',), 'r', ('m',))}, 7))
         with self.assertRaises(ValueError):
             self.load('passed = 7\n' + self.ENTRY.replace('"fail"', '"skip"'), is_agent=True)
         with self.assertRaises(FileNotFoundError):
@@ -328,7 +414,7 @@ class Baselines(unittest.TestCase):
 
     def test_a_baseline_refuses_a_key_it_does_not_know(self):
         for text, is_agent in (('passed = 7\nminimum_passed = 5\n', True), ('pased = 7\n', False),
-                               ('[[expect]]\ntest = "a"\noutcome = "fail"\nreason = "r"\n', False)):
+                               ('[[expect]]\ntest = "a"\noutcome = "fail"\nmessage = "m"\nreason = "r"\n', False)):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 self.load(text, is_agent=is_agent)
 
@@ -350,7 +436,8 @@ class Baselines(unittest.TestCase):
 
 
 class Main(unittest.TestCase):
-    LISTED = '[[expected]]\ntest = "card::test_etag"\noutcome = "fail"\nreason = "the gateway rebuilds the card"\n'
+    LISTED = ('[[expected]]\ntest = "card::test_etag"\noutcome = "fail"\nmessage = "no ETag"\n'
+              'reason = "the gateway rebuilds the card"\n')
 
     def setUp(self):
         self.work = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -442,7 +529,8 @@ class Main(unittest.TestCase):
         limit = check_results.MESSAGE_LIMIT
         report = self.work / 'gaps.md'
         direct, gateway = 'no ETag ' + 'y' * limit, 'HTTP 500 ' + 'x' * limit
-        code, output = self.other_reason(direct, gateway, self.LISTED, '--report', str(report))
+        listed = self.LISTED.replace('"no ETag"', '"HTTP 500"')
+        code, output = self.other_reason(direct, gateway, listed, '--report', str(report))
         self.assertEqual(code, 0)
         self.assertIn('PASS  access-point: 1 passed, 1 failed, 0 skipped, 0 xfail; 1 expected difference(s) from direct', output)
         text = report.read_text()
@@ -479,6 +567,25 @@ class Main(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn(f'card::test_etag {BOTH_WAYS}: HTTP 500 (directly: no message)', output)
 
+    def test_fails_when_a_listed_difference_has_another_message_than_the_baseline_names(self):
+        code, output = self.access_point('fail', self.LISTED.replace('"no ETag"', '"timed out"'))
+        self.assertEqual(code, 1)
+        self.assertIn('FAIL  access-point: 0 passed, 1 failed, 0 skipped, 0 xfail; 0 expected difference(s) from direct', output)
+        self.assertIn('not in the baseline: card::test_etag (pass -> fail): no ETag', output)
+        self.assertIn('stale baseline entry: card::test_etag: listed as fail with a message that holds "timed out", '
+                      'but the suite now says something else', output)
+
+    def test_an_agent_target_fails_when_a_listed_failure_has_another_message(self):
+        self.baseline('direct', 'passed = 2\n')
+        self.suite('direct', testcase('test_etag'), testcase('test_get'))
+        self.suite('a2a-proxy', testcase('test_etag', 'fail'), testcase('test_get'))
+        self.baseline('a2a-proxy', 'passed = 1\n' + self.LISTED.replace('"no ETag"', '"got -32601"'))
+        code, output = self.main('direct,a2a-proxy', '--agents', 'a2a-proxy')
+        self.assertEqual(code, 1)
+        self.assertIn('FAIL  a2a-proxy: 1 passed, 1 failed, 0 skipped, 0 xfail; 0 expected failure(s)', output)
+        self.assertIn('not in the baseline: card::test_etag (fail): no ETag', output)
+        self.assertIn('listed as fail with a message that holds "got -32601"', output)
+
     def test_fails_on_a_baseline_entry_that_no_longer_applies(self):
         code, output = self.access_point('pass', self.LISTED)
         self.assertEqual(code, 1)
@@ -494,7 +601,7 @@ class Main(unittest.TestCase):
 
     def test_report_mode_still_fails_on_a_baseline_it_cannot_read(self):
         report = self.work / 'gaps.md'
-        code, output = self.access_point('fail', '[[expected]]\ntest = "card::test_etag"\n', '--report', str(report))
+        code, output = self.access_point('fail', self.LISTED.replace('message = "no ETag"\n', ''), '--report', str(report))
         self.assertEqual(code, 1)
         self.assertIn('FAIL  access-point', output)
         self.assertFalse(report.exists())
