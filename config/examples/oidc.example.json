@@ -29,5 +29,13 @@
     "backchannel": true,
     "rp_initiated": true,
     "post_logout_redirect_uri": "https://agent-gateway-1.example.com/?signed_out=1"
+  },
+  "login_throttle": {
+    "per_ip": {
+      "requests": 10,
+      "window_secs": 60
+    },
+    "max_failed_sign_ins": 10,
+    "lockout_secs": 900
   }
 }

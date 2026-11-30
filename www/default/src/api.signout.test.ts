@@ -158,6 +158,59 @@ test('a session that expired just before the browser leaves does not reload over
   expect(reload).not.toHaveBeenCalled();
 });
 
+/** Answer the next logout only when the test calls the returned function. */
+const holdNextLogout = () => {
+  let release: (answer: Response) => void = () => {};
+  fetchMock.mockReturnValueOnce(
+    new Promise<Response>(resolve => {
+      release = resolve;
+    })
+  );
+  return (answer: Response) => release(answer);
+};
+
+test('a session expiring while the sign-out is still ending it neither reloads nor reports it', async () => {
+  const answerSignOut = holdNextLogout();
+  fetchMock.mockResolvedValue(response('{}'));
+
+  const signingOut = sessionManager.signOut();
+  sessionManager.expireSession();
+  await Promise.resolve();
+  answerSignOut(response(JSON.stringify({ end_session_url: PROVIDER_SIGN_OUT })));
+
+  await expect(signingOut).resolves.toBe(true);
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  expect(sessionManager.didSessionExpire()).toBe(false);
+  expect(reload).not.toHaveBeenCalled();
+  expect(assign).toHaveBeenCalledWith(PROVIDER_SIGN_OUT);
+});
+
+test('a session that expired just before a sign-out does not reload while the sign-out is pending', async () => {
+  fetchMock.mockResolvedValueOnce(response('{}'));
+  const answerSignOut = holdNextLogout();
+  const logout = jest.spyOn(sessionManager, 'logout');
+
+  sessionManager.expireSession();
+  const signingOut = sessionManager.signOut();
+  await logout.mock.results[0].value;
+  await Promise.resolve();
+  expect(reload).not.toHaveBeenCalled();
+
+  answerSignOut(response('{}'));
+  await expect(signingOut).resolves.toBe(false);
+  expect(reload).not.toHaveBeenCalled();
+});
+
+test('a sign-out that stays in the dashboard lets a later expiry reload', async () => {
+  answer('{}');
+  await expect(sessionManager.signOut()).resolves.toBe(false);
+
+  sessionManager.expireSession();
+
+  await waitFor(() => expect(reload).toHaveBeenCalled());
+  expect(sessionManager.didSessionExpire()).toBe(true);
+});
+
 test('a page restored from the back-forward cache after leaving for the provider reloads', async () => {
   answer(JSON.stringify({ end_session_url: PROVIDER_SIGN_OUT }));
   await sessionManager.signOut();

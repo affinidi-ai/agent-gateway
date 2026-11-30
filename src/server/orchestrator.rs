@@ -2035,7 +2035,7 @@ pub async fn run_axum_proxy(
                     })?;
                 crate::source_auth::client_ip::warn_if_login_throttle_shares_one_limit(
                     "oidc sign-in",
-                    &crate::auth::oidc::throttle::request_budget(),
+                    &crate::auth::oidc::throttle::request_budget(&oidc_config.login_throttle),
                     &network_config.client_ip,
                 );
                 let (storage, session_manager) = initialize_sso_user_stores(&bootstrap_config).await?;

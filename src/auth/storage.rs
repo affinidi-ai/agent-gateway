@@ -87,6 +87,22 @@ pub enum SignInMethod {
     Saml,
 }
 
+/// An approval of a deleted user's kept record that did not ask to restore it. The record is left
+/// as it was: whoever approved it may not have seen the delete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UserDeleted;
+
+impl std::fmt::Display for UserDeleted {
+    fn fmt(
+        &self,
+        f: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        f.write_str("the user was deleted, and approving them again needs an explicit restore")
+    }
+}
+
+impl std::error::Error for UserDeleted {}
+
 /// The result of a delete: the outcome, and whether this call changed the record. A delete of a
 /// record that is already kept changes nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,23 +260,33 @@ impl PasskeyStorage {
         }
     }
 
-    /// Update a user's role and status by id. Approving a kept record gives it a seat back, so the
-    /// user limit is checked against the count taken under the same guard every creator holds.
+    /// Update a user's role and status by id, and return whether the update restored a deleted
+    /// user's kept record. Approving a kept record restores it only with `restore`; without it the
+    /// update is refused with [`UserDeleted`] and nothing changes, also when the delete landed
+    /// after the caller read the record. `restore` changes nothing on a record that is not
+    /// deleted or with another status, and another status leaves a kept record deleted. A restore
+    /// gives the record a seat back, so the user limit is checked against the count taken under
+    /// the same guard every creator holds.
     pub async fn update_user(
         &self,
         user_id: &str,
         role: Option<UserRole>,
         status: Option<UserStatus>,
+        restore: bool,
         limits: &crate::config::LimitsConfig,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let _user_write_guard = self.user_write_guard().await;
         let mut user_data = self
             .load_user_by_id(user_id)
             .await?
             .ok_or_else(|| anyhow::anyhow!("User not found"))?;
 
+        let mut restored = false;
         if let Some(new_status) = status {
             if new_status == UserStatus::Approved && user_data.deleted_at.is_some() {
+                if !restore {
+                    return Err(anyhow::Error::new(UserDeleted));
+                }
                 limits
                     .check_can_add(
                         "users",
@@ -269,6 +295,7 @@ impl PasskeyStorage {
                     )
                     .map_err(anyhow::Error::new)?;
                 user_data.deleted_at = None;
+                restored = true;
             }
             user_data.status = new_status;
         }
@@ -278,7 +305,8 @@ impl PasskeyStorage {
         user_data.updated_at = chrono::Utc::now();
 
         self.save_user(&user_data)
-            .await
+            .await?;
+        Ok(restored)
     }
 
     /// Record a sign-in on the stored record of an approved user. Returns `None` when the record
@@ -586,7 +614,8 @@ impl PasskeyStorage {
 #[cfg(test)]
 mod tests {
     use super::{
-        DeleteOutcome, DeleteResult, OidcIdentity, PasskeyStorage, SignInMethod, UserData, UserRole, UserStatus,
+        DeleteOutcome, DeleteResult, OidcIdentity, PasskeyStorage, SignInMethod, UserData, UserDeleted, UserRole,
+        UserStatus,
     };
     use crate::config::{LimitDefinition, LimitExceeded, LimitsConfig};
     use tempfile::tempdir;
@@ -1229,7 +1258,7 @@ mod tests {
             .await;
         let role_update = tokio::time::timeout(
             wait,
-            storage.update_user("oidc-1", None, Some(UserStatus::Disabled), &LimitsConfig::default()),
+            storage.update_user("oidc-1", None, Some(UserStatus::Disabled), false, &LimitsConfig::default()),
         )
         .await;
         let profile_update = tokio::time::timeout(
@@ -1314,10 +1343,9 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn approving_a_kept_record_clears_the_deleted_marker() {
-        let dir = tempdir().unwrap();
-        let storage = storage(dir.path()).await;
+    /// A store holding the deleted OIDC user `oidc-1`'s kept record.
+    async fn storage_with_a_kept_record(dir: &std::path::Path) -> PasskeyStorage {
+        let storage = storage(dir).await;
         storage
             .save_user(&oidc_user("oidc-1"))
             .await
@@ -1326,17 +1354,95 @@ mod tests {
             .delete_user("oidc-1")
             .await
             .unwrap();
-
         storage
-            .update_user("oidc-1", None, Some(UserStatus::Approved), &LimitsConfig::default())
+    }
+
+    #[tokio::test]
+    async fn restoring_a_kept_record_clears_the_deleted_marker() {
+        let dir = tempdir().unwrap();
+        let storage = storage_with_a_kept_record(dir.path()).await;
+
+        let restored = storage
+            .update_user("oidc-1", None, Some(UserStatus::Approved), true, &LimitsConfig::default())
             .await
             .unwrap();
 
+        assert!(restored);
         let approved = stored(&storage, "oidc-1")
             .await
             .unwrap();
         assert_eq!(approved.status, UserStatus::Approved);
         assert!(approved.deleted_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn approving_a_kept_record_without_a_restore_is_refused_and_changes_nothing() {
+        let dir = tempdir().unwrap();
+        let storage = storage_with_a_kept_record(dir.path()).await;
+        let kept = stored(&storage, "oidc-1")
+            .await
+            .unwrap();
+
+        let refused = storage
+            .update_user(
+                "oidc-1",
+                Some(UserRole::Administrator),
+                Some(UserStatus::Approved),
+                false,
+                &LimitsConfig::default(),
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(refused.downcast_ref::<UserDeleted>(), Some(&UserDeleted), "{refused:?}");
+        let after = stored(&storage, "oidc-1")
+            .await
+            .unwrap();
+        assert_eq!((after.status, after.role), (kept.status, kept.role));
+        assert_eq!(after.deleted_at, kept.deleted_at);
+        assert_eq!(after.updated_at, kept.updated_at);
+    }
+
+    #[tokio::test]
+    async fn a_restore_of_a_record_that_is_not_deleted_is_an_ordinary_update() {
+        let dir = tempdir().unwrap();
+        let storage = storage(dir.path()).await;
+        let mut disabled = oidc_user("oidc-1");
+        disabled.status = UserStatus::Disabled;
+        storage
+            .save_user(&disabled)
+            .await
+            .unwrap();
+
+        let restored = storage
+            .update_user("oidc-1", None, Some(UserStatus::Approved), true, &users_limit(0))
+            .await
+            .unwrap();
+
+        assert!(!restored, "nothing was deleted");
+        let approved = stored(&storage, "oidc-1")
+            .await
+            .unwrap();
+        assert_eq!(approved.status, UserStatus::Approved);
+        assert!(approved.deleted_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_restore_with_another_status_leaves_the_kept_record_deleted() {
+        let dir = tempdir().unwrap();
+        let storage = storage_with_a_kept_record(dir.path()).await;
+
+        let restored = storage
+            .update_user("oidc-1", None, Some(UserStatus::New), true, &LimitsConfig::default())
+            .await
+            .unwrap();
+
+        assert!(!restored);
+        let kept = stored(&storage, "oidc-1")
+            .await
+            .unwrap();
+        assert_eq!(kept.status, UserStatus::New);
+        assert!(kept.deleted_at.is_some());
     }
 
     #[tokio::test]
@@ -1388,7 +1494,7 @@ mod tests {
         let storage = storage_with_a_kept_record_and_one_other_user(dir.path()).await;
 
         let refused = storage
-            .update_user("oidc-1", None, Some(UserStatus::Approved), &users_limit(1))
+            .update_user("oidc-1", None, Some(UserStatus::Approved), true, &users_limit(1))
             .await
             .unwrap_err();
 
@@ -1411,7 +1517,7 @@ mod tests {
         let storage = storage_with_a_kept_record_and_one_other_user(dir.path()).await;
 
         storage
-            .update_user("oidc-1", None, Some(UserStatus::Approved), &users_limit(2))
+            .update_user("oidc-1", None, Some(UserStatus::Approved), true, &users_limit(2))
             .await
             .unwrap();
 
@@ -1428,11 +1534,11 @@ mod tests {
         let storage = storage_with_a_kept_record_and_one_other_user(dir.path()).await;
 
         storage
-            .update_user("oidc-1", Some(UserRole::PowerUser), Some(UserStatus::Disabled), &users_limit(1))
+            .update_user("oidc-1", Some(UserRole::PowerUser), Some(UserStatus::Disabled), false, &users_limit(1))
             .await
             .unwrap();
         storage
-            .update_user("plain", None, Some(UserStatus::Approved), &users_limit(1))
+            .update_user("plain", None, Some(UserStatus::Approved), false, &users_limit(1))
             .await
             .unwrap();
 
@@ -1458,7 +1564,13 @@ mod tests {
         }
 
         storage
-            .update_user("second", Some(UserRole::PowerUser), Some(UserStatus::Approved), &LimitsConfig::default())
+            .update_user(
+                "second",
+                Some(UserRole::PowerUser),
+                Some(UserStatus::Approved),
+                false,
+                &LimitsConfig::default(),
+            )
             .await
             .unwrap();
 

@@ -8,6 +8,7 @@ import {
   keptAccountDetail,
   keptAccountLabel,
   rejectSuccessMessage,
+  userUpdateBody,
 } from './userDelete';
 
 describe('keptAccountLabel', () => {
@@ -34,7 +35,9 @@ describe('DELETE_USER_TITLE', () => {
 
   it('says the access tokens the user holds are revoked', () => {
     expect(DELETE_USER_TITLE).toContain('Access tokens bound to the user');
-    expect(DELETE_USER_TITLE).toContain('created or rotated for others');
+    expect(DELETE_USER_TITLE).toContain(
+      'tokens for others whose secret the user created or last rotated, are revoked'
+    );
   });
 });
 
@@ -47,16 +50,36 @@ describe('keptAccountDetail', () => {
 });
 
 describe('isDeletedKeptUser', () => {
-  const oidc = { issuer: 'https://idp.example.com', subject: 'sub-1' };
-
-  it('is true for a disabled user bound to a provider account', () => {
-    expect(isDeletedKeptUser({ status: 'disabled', oidc })).toBe(true);
-    expect(isDeletedKeptUser({ status: 'disabled', saml_id: 'saml-1' })).toBe(true);
+  it('follows the deleted flag the gateway reports', () => {
+    expect(isDeletedKeptUser({ deleted: true })).toBe(true);
+    expect(isDeletedKeptUser({ deleted: false })).toBe(false);
+    expect(isDeletedKeptUser({})).toBe(false);
   });
 
-  it('is false for a user who is approved again or has no provider account', () => {
-    expect(isDeletedKeptUser({ status: 'approved', oidc })).toBe(false);
-    expect(isDeletedKeptUser({ status: 'disabled' })).toBe(false);
+  it('is false for a user who is only disabled, even one bound to a provider account', () => {
+    const disabled = {
+      status: 'disabled',
+      deleted: false,
+      oidc: { issuer: 'https://idp.example.com', subject: 'sub-1' },
+    };
+    expect(isDeletedKeptUser(disabled)).toBe(false);
+  });
+});
+
+describe('userUpdateBody', () => {
+  const form = { role: 'user', status: 'approved', first_name: 'Ada' };
+
+  it('asks to restore a deleted record the administrator approves', () => {
+    expect(userUpdateBody({ deleted: true }, form)).toEqual({ ...form, restore: true });
+  });
+
+  it('never asks to restore a record that was not deleted, or one left unapproved', () => {
+    expect(userUpdateBody({ deleted: false }, form)).toEqual(form);
+    expect(userUpdateBody({}, form)).toEqual(form);
+    expect(userUpdateBody(null, form)).toEqual(form);
+    expect(userUpdateBody({ deleted: true }, { ...form, status: 'disabled' })).not.toHaveProperty(
+      'restore'
+    );
   });
 });
 

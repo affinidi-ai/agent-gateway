@@ -281,7 +281,11 @@ Deleting a user keeps an OIDC or SAML user's record disabled under their provide
 that stays mounted), which the Users list and Edit User page pass only for a user whose
 `sign_in_method` is `oidc` or `saml`, naming that method; success messages follow the outcome
 and name the method too, and all of this wording lives in
-`utils/userDelete.ts`. See _User delete_ in
+`utils/userDelete.ts`. The user API's `deleted` marks a kept record; only `PUT /v1/users/{user_id}`
+with `"status": "approved"` and `"restore": true` brings one back, an approval without it answers
+`409` (`user_deleted`), and the Edit User page sends `restore` only for a record it loaded with
+`deleted` and saves as Approved, and shows deleted wording only while `deleted` is `true`. See
+_User delete_ in
 [`www/default/AGENTS.md`](www/default/AGENTS.md#user-delete) and
 [`docs/CONFIGURATION_REFERENCE.md`](docs/CONFIGURATION_REFERENCE.md#deleting-an-oidc-or-saml-user).
 

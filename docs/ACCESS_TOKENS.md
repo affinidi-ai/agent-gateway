@@ -68,7 +68,10 @@ from those. That is the person who created the token, or who rotated it if it wa
 token someone else rotated keeps working, and one the deleted person rotated is revoked. A
 service account's token the deleted person holds stops working, so another administrator
 creates or rotates one. When the tokens cannot be revoked the delete answers `500` and changes
-nothing. Approving the kept record of a deleted OIDC or SAML user again revokes any token still
+nothing. The tokens are revoked before the user record is written, so a deleted user never keeps
+a working token: a delete that fails after revoking them, because the user record cannot be
+written, answers `500` and leaves the tokens revoked and the user in place, and retrying the
+delete completes it. Restoring the kept record of a deleted OIDC or SAML user revokes any token still
 bound to them and ends their earlier sessions, so none comes back (see
 [Deleting an OIDC or SAML user](CONFIGURATION_REFERENCE.md#deleting-an-oidc-or-saml-user)).
 
@@ -78,6 +81,9 @@ Operator advice:
   tokens but not another user's.
 - On a suspected leak, revoke the parent token instead of rotating it. Revoke cascades to
   descendants, while rotation does not touch them.
+- Before deleting a person, have an administrator rotate the service account tokens whose
+  secret that person created or last rotated, and hand the new secrets to the services, since
+  the delete revokes those tokens.
 
 ## Feature scopes
 

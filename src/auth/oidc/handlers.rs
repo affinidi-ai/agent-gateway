@@ -77,13 +77,14 @@ impl OidcState {
         terms_manager: Arc<crate::terms::TermsManager>,
         egress: ProviderEgress,
     ) -> Self {
+        let throttle = SignInThrottle::new(&config.login_throttle);
         Self {
             config: Arc::new(config),
             discovery: Discovery::new(egress.clone()),
             jwks: JwksClient::new(),
             egress,
             pending: PendingSignIns::default(),
-            throttle: SignInThrottle::default(),
+            throttle,
             seen_logout_tokens: SeenLogoutTokens::default(),
             storage,
             session_manager,
@@ -151,7 +152,7 @@ impl Refusal {
     }
 
     /// `401` for a code the provider refused (`invalid_grant`): the code is the one thing a
-    /// caller sends that could be a guess. `400` for a sign-in start that is not a page the browser
+    /// caller sends that could be a guess. `400` for a sign-in request that is not a page the browser
     /// opens, a sign-in link naming another provider, an unknown or unbound `state` or a callback
     /// without a code; `502` for an ID token that did not
     /// verify, which comes from the provider and never from the caller; `403` for an account the
@@ -214,7 +215,7 @@ impl IntoResponse for Refusal {
         let mut response = sign_in_error_page(self.status(), self.title(), &self.message());
         let headers = response.headers_mut();
         // On a mismatch the cookie belongs to a newer sign-in in this browser, which must still
-        // be able to finish, and a start that is not a navigation may come from another site.
+        // be able to finish, and a request that is not a navigation may come from another site.
         if !matches!(self, Self::BindingMismatch | Self::NotNavigation)
             && let Ok(clear) = HeaderValue::from_str(&clear_oidc_state_cookie())
         {
@@ -240,10 +241,22 @@ pub struct OidcLoginQuery {
     pub next: Option<String>,
 }
 
+/// The refusal of a sign-in request the browser says is not a page it opens (`Sec-Fetch-Dest`
+/// present and other than `document`), such as an image or frame another site embeds. Every
+/// sign-in route asks this before the request counts against the sign-in budget, so another site
+/// cannot spend a visitor's budget; a browser that sends no such header is served.
+pub(super) fn not_navigation(headers: &HeaderMap) -> Option<Response> {
+    let destination = headers
+        .get(SEC_FETCH_DEST)
+        .filter(|destination| destination.as_bytes() != b"document")?;
+    let destination = String::from_utf8_lossy(destination.as_bytes());
+    let detail = format!("Sec-Fetch-Dest is {}", loggable::untrusted(&destination));
+    Some(refused(Refusal::NotNavigation, None, detail).into_response())
+}
+
 /// Start an OIDC sign-in. `next` is kept as the return target only when the return-target
-/// allowlist admits it; otherwise the browser lands on `/`. A request the browser says is not a
-/// page it opens (`Sec-Fetch-Dest` other than `document`), such as an image or frame another site
-/// embeds, is refused before it counts against the sign-in budget.
+/// allowlist admits it; otherwise the browser lands on `/`. A request that is not a page the
+/// browser opens is refused ([`not_navigation`]).
 /// GET /oidc/login
 pub async fn oidc_login(
     State(oidc): State<Arc<OidcState>>,
@@ -251,13 +264,8 @@ pub async fn oidc_login(
     headers: HeaderMap,
     Query(query): Query<OidcLoginQuery>,
 ) -> Response {
-    if let Some(destination) = headers
-        .get(SEC_FETCH_DEST)
-        .filter(|destination| destination.as_bytes() != b"document")
-    {
-        let destination = String::from_utf8_lossy(destination.as_bytes());
-        let detail = format!("Sec-Fetch-Dest is {}", loggable::untrusted(&destination));
-        return refused(Refusal::NotNavigation, None, detail).into_response();
+    if let Some(refusal) = not_navigation(&headers) {
+        return refusal;
     }
     if let Some(throttled) = throttled(&oidc, client_ip.map(|Extension(ClientIp(ip))| ip)) {
         return throttled;
@@ -340,7 +348,9 @@ pub struct CallbackParams {
 }
 
 /// Finish an OIDC sign-in: check the browser binding, exchange the code, verify the ID token,
-/// apply `required_claims` and `role_mapping`, and hand the new session to the dashboard.
+/// apply `required_claims` and `role_mapping`, and hand the new session to the dashboard. A
+/// request that is not a page the browser opens is refused ([`not_navigation`]) and leaves the
+/// sign-in waiting.
 /// GET /oidc/callback
 pub async fn oidc_callback(
     Extension(metric_store): Extension<Option<Arc<MetricsStore>>>,
@@ -349,6 +359,9 @@ pub async fn oidc_callback(
     headers: HeaderMap,
     Query(params): Query<CallbackParams>,
 ) -> Response {
+    if let Some(refusal) = not_navigation(&headers) {
+        return refusal;
+    }
     let client = client_ip.map(|Extension(ClientIp(ip))| ip);
     if let Some(throttled) = throttled(&oidc, client) {
         return throttled;

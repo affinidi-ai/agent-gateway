@@ -8,12 +8,13 @@ use std::sync::Arc;
 use axum::{
     Extension, Form,
     extract::State,
+    http::HeaderMap,
     response::{IntoResponse, Response},
 };
 use serde::Deserialize;
 use url::{Position, Url};
 
-use super::handlers::{OidcState, Refusal, refused, start_sign_in, throttled};
+use super::handlers::{OidcState, Refusal, not_navigation, refused, start_sign_in, throttled};
 use crate::auth::sign_in_pages::is_allowed_return_target;
 use crate::source_auth::client_ip::ClientIp;
 
@@ -30,12 +31,17 @@ pub struct InitiateParams {
 
 /// GET or POST /oidc/initiate. `Form` reads the query string of a `GET` and the body of a `POST`,
 /// a form the provider's page submits cross-site, so the route is behind no same-origin check.
-/// It spends the client's sign-in budget like `/oidc/login`.
+/// It spends the client's sign-in budget like `/oidc/login`, and like it refuses a request that
+/// is not a page the browser opens ([`not_navigation`]); a submitted form is one.
 pub async fn oidc_initiate(
     State(oidc): State<Arc<OidcState>>,
     client_ip: Option<Extension<ClientIp>>,
+    headers: HeaderMap,
     Form(params): Form<InitiateParams>,
 ) -> Response {
+    if let Some(refusal) = not_navigation(&headers) {
+        return refusal;
+    }
     if let Some(throttled) = throttled(&oidc, client_ip.map(|Extension(ClientIp(ip))| ip)) {
         return throttled;
     }

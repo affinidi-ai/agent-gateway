@@ -19,7 +19,7 @@ const keptSignInMethod = (user: DeletableUser): KeptSignInMethod | undefined =>
     : undefined;
 
 export const DELETE_USER_TITLE =
-  'Delete user. A user who signs in through OpenID Connect or SAML is disabled and kept instead, so they cannot sign in until an administrator approves them again. Access tokens bound to the user, and tokens the user created or rotated for others, are revoked.';
+  'Delete user. A user who signs in through OpenID Connect or SAML is disabled and kept instead, so they cannot sign in until an administrator approves them again. Access tokens bound to the user, and tokens for others whose secret the user created or last rotated, are revoked.';
 
 export const DELETE_USER_SUCCESS = 'User deleted successfully';
 
@@ -31,7 +31,7 @@ export const KEPT_ACCOUNT_HEADING = 'Deleted:';
 export const PROVIDER_ACCOUNT_HEADING = 'Provider account:';
 
 export const DELETED_USER_NOTICE =
-  'This user was deleted. Their account stays refused at sign-in until an administrator approves them again.';
+  'This user was deleted. Their account stays refused at sign-in until an administrator restores them: choose Approved and save.';
 
 export interface KeptAccount {
   oidc?: { issuer: string; subject: string };
@@ -50,8 +50,21 @@ export const keptAccountLabel = (user: KeptAccount): string | null => {
 
 export const keptAccountDetail = (label: string): string => `kept disabled for the ${label}`;
 
-export const isDeletedKeptUser = (user: KeptAccount & { status: string }): boolean =>
-  user.status === 'disabled' && keptAccountLabel(user) !== null;
+/** A deleted user's kept record, as the gateway reports it: never a user who is only disabled. */
+export const isDeletedKeptUser = (user: { deleted?: boolean }): boolean => user.deleted === true;
+
+/**
+ * The `PUT /users/{user_id}` body for `form`. It asks the gateway to restore the user only when
+ * the record the page loaded was deleted and the administrator chose Approved; the gateway refuses
+ * any other approval of a deleted record, so one deleted after the page loaded stays deleted.
+ */
+export const userUpdateBody = <T extends { status: string }>(
+  loaded: { deleted?: boolean } | null,
+  form: T
+): T & { restore?: true } =>
+  loaded && isDeletedKeptUser(loaded) && form.status === 'approved'
+    ? { ...form, restore: true }
+    : form;
 
 export const deleteConfirmNotice = (user: DeletableUser, compact = false): string | undefined => {
   const method = keptSignInMethod(user);

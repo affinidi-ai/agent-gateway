@@ -39,6 +39,8 @@ pub struct User {
     /// How the user signs in, so the dashboard can say what deleting them does. It names the kind
     /// of account only, never the account itself.
     pub sign_in_method: SignInMethod,
+    /// Whether this is a deleted user's kept record, which only a restore brings back.
+    pub deleted: bool,
 }
 
 /// Response of `DELETE /v1/users/{user_id}`.
@@ -49,7 +51,8 @@ pub struct DeleteUserResponse {
 
 impl From<UserData> for User {
     fn from(user: UserData) -> Self {
-        let kept = user.deleted_at.is_some() || user.username == user.user_id;
+        let deleted = user.deleted_at.is_some();
+        let kept = deleted || user.username == user.user_id;
         let sign_in_method = user.sign_in_method();
         Self {
             username: user.username,
@@ -69,6 +72,7 @@ impl From<UserData> for User {
             oidc: user.oidc.filter(|_| kept),
             saml_id: user.saml_id.filter(|_| kept),
             sign_in_method,
+            deleted,
         }
     }
 }
@@ -78,6 +82,10 @@ impl From<UserData> for User {
 pub struct UpdateUserRequest {
     pub role: Option<UserRole>,
     pub status: Option<UserStatus>,
+    /// With `status: approved`, bring back a deleted user's kept record. Without it such an
+    /// approval is refused, since whoever sent it may not have seen the delete.
+    #[serde(default)]
+    pub restore: bool,
     pub first_name: Option<String>,
     pub last_name: Option<String>,
     pub email: Option<String>,
@@ -130,6 +138,7 @@ mod tests {
     fn a_user_who_was_not_deleted_does_not_expose_their_provider_accounts() {
         let user = User::from(user_data());
 
+        assert!(!user.deleted);
         assert_eq!(user.username, "alice");
         assert_eq!(user.email.as_deref(), Some("alice@example.com"));
         assert!(user.oidc.is_none());
@@ -146,6 +155,7 @@ mod tests {
         let user = User::from(data);
 
         let json = serde_json::to_value(&user).unwrap();
+        assert_eq!(json["deleted"], true);
         assert_eq!(json["oidc"]["issuer"], "https://idp.example.com");
         assert_eq!(json["oidc"]["subject"], "sub-1");
         assert_eq!(json["saml_id"], "saml-1");
@@ -158,6 +168,7 @@ mod tests {
 
         let user = User::from(data);
 
+        assert!(!user.deleted, "a restored record is no longer deleted");
         assert_eq!(
             user.oidc
                 .map(|oidc| oidc.subject)

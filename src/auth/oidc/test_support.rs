@@ -17,7 +17,8 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use super::config::{
-    ClaimNames, ClientSecret, LogoutSettings, OidcConfig, RoleMapping, TokenEndpointAuthMethod, ValueMatcher,
+    ClaimNames, ClientSecret, LogoutSettings, OidcConfig, RoleMapping, SignInLimits, TokenEndpointAuthMethod,
+    ValueMatcher,
 };
 use super::discovery::ProviderMetadata;
 use super::egress::ProviderEgress;
@@ -152,6 +153,7 @@ pub fn config_for(issuer: &str) -> OidcConfig {
             unmapped: None,
         },
         logout: LogoutSettings::default(),
+        login_throttle: SignInLimits::default(),
     }
 }
 

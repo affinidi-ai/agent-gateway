@@ -13,6 +13,7 @@ import {
   isDeletedKeptUser,
   keptAccountLabel,
   type SignInMethod,
+  userUpdateBody,
 } from '../utils/userDelete';
 
 interface User {
@@ -32,6 +33,7 @@ interface User {
   oidc?: { issuer: string; subject: string };
   saml_id?: string;
   sign_in_method?: SignInMethod;
+  deleted?: boolean;
 }
 
 interface UserForm {
@@ -90,14 +92,14 @@ const EditUserPage: React.FC = () => {
     async (e: React.FormEvent) => {
       e.preventDefault();
       setError('');
-      await run(() => apiClient.put(`/users/${userId}`, form), {
+      await run(() => apiClient.put(`/users/${userId}`, userUpdateBody(user, form)), {
         successMessage: 'User updated!',
         redirectTo: '/users',
         onError: setError,
         errorMessage: 'Failed to update user',
       });
     },
-    [form, run, userId]
+    [form, run, user, userId]
   );
 
   useEffect(() => {

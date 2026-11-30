@@ -723,8 +723,8 @@ form-action 'none'; frame-ancestors 'none'`.
 Read only when `auth_mode = "oidc"` ([`OidcConfig`](../src/auth/oidc/config.rs)); see
 [`oidc.example.json`](../config/examples/oidc.example.json) for an example. Human users then sign
 in to the dashboard at one OpenID provider, with no passkeys and no registration. A field the file
-does not define, at the top level or inside `claims`, `role_mapping` or `logout`, stops startup, so
-a misspelt `required_claims` cannot pass unnoticed.
+does not define, at the top level or inside `claims`, `role_mapping`, `logout` or `login_throttle`,
+stops startup, so a misspelt `required_claims` cannot pass unnoticed.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
@@ -736,7 +736,7 @@ a misspelt `required_claims` cannot pass unnoticed.
 | `redirect_uri` | Required | The callback URL registered at the provider, verbatim: the dashboard's public origin and the API prefix, for example `https://gateway.example.com/api/oidc/callback`. `https`, and never derived from a request. Its origin is the dashboard's, which a sign-in link's `target_link_uri` and `logout.post_logout_redirect_uri` must share. |
 | `scopes` | `["openid", "profile", "email"]` | Must include `openid`. Add any scope the provider needs before it puts the role and tenant claims in the ID token. |
 | `id_token_signing_algs` | `["ES256"]` | The algorithms an ID token may be signed with: any of `ES256`, `ES384`, `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512` and `EdDSA`. `none` and `HS*` are refused. |
-| `claims` | `preferred_username`, `email`, `given_name`, `family_name` | Which claim fills `username`, `email`, `first_name` and `last_name`. Display data only. |
+| `claims` | `preferred_username`, `email`, `given_name`, `family_name` | Which claim fills `username`, `email`, `first_name` and `last_name`. Display data only. A sign-in whose ID token leaves out the email, first or last name claim, or sends it blank, keeps the stored value, such as one the user set through `PUT /v1/profile`. |
 | `required_claims` | Required, at least one, unless `allow_any_account` is `true` | Claim name to the values allowed, each a string, a boolean, or a `regex:` pattern: the token passes when each named claim is present and matches one of its values (the claim itself, or any element when it is an array). Types must match, so `true` does not match the string `"true"`; list both for a provider that sends the string. For example `{"org_id": ["org_123"], "email_verified": [true]}`. Any other value type, or a blank value, stops startup, and so does a file with no entry. `iss`, `aud` and `azp` never count as an entry: they are tied to the issuer and `client_id`, so they cannot name a tenant. List the exact tenant identifier the provider puts in the token, such as `org_id`, `tid` or `hd`. Startup logs the names of the entries that list only exact values, a notice when every entry mixes exact values with patterns or booleans, and a warning when every entry is a boolean or a pattern, since either matches accounts of every tenant. |
 | `allow_any_account` | `false` | Set to `true` to start with no `required_claims`, so every account at the provider that `role_mapping` maps can sign in. Startup logs a warning with `event = "oidc_tenant_binding_disabled"` and the issuer, and refuses the file unless `role_mapping.unmapped` is `deny`. Only for a provider that serves a single tenant. It changes nothing when `required_claims` is set. |
 | `role_mapping.claim` | Required | The top-level claim carrying the role values (a string or an array of strings), matched by its exact name. Nested claims are not read. |
@@ -745,6 +745,10 @@ a misspelt `required_claims` cannot pass unnoticed.
 | `logout.backchannel` | `true` | Serve `POST /oidc/backchannel-logout`, where the provider ends dashboard sessions when someone signs out there (back-channel logout). With `false` the route answers `404`. |
 | `logout.rp_initiated` | `true` | Signing out of the dashboard also signs the person out at the provider (RP-initiated logout), when its discovery document publishes an `end_session_endpoint`. With `false` the sign-out ends the dashboard session only. |
 | `logout.post_logout_redirect_uri` | None | Where the provider sends the browser after that sign-out: an absolute URL on the origin of `redirect_uri`, registered at the provider and sent as written, for example `https://gateway.example.com/?signed_out=1`, where the login page says "You have signed out.". `https` (plain `http` only as for `issuer`), with no fragment or user information; another origin stops startup. Without it the provider shows its own signed-out page. |
+| `login_throttle.per_ip.requests` | `10` | The sign-in requests one client may send per window, to `/oidc/login`, `/oidc/initiate` and `/oidc/callback` together; at least `1`. See _Throttling_ below. |
+| `login_throttle.per_ip.window_secs` | `60` | How long that budget lasts, in seconds: `1` to `3600`. |
+| `login_throttle.max_failed_sign_ins` | `10` | Callbacks whose code the provider refused, within `lockout_secs`, that lock the client out of sign-in; at least `2`, so one stale code never does. |
+| `login_throttle.lockout_secs` | `900` | How long a lockout lasts, and how long a refused code is counted, in seconds: `1` to `86400`. |
 
 Each OIDC sign-in sets the user's role again from the ID token, in both directions, and there is
 no primary administrator: a mapping that sends an unexpected value to `administrator` grants full
@@ -766,7 +770,7 @@ for it after the person has left the organisation.
 
 | Route | Purpose |
 | --- | --- |
-| `GET /oidc/login?next=` | Public. Sends the browser to the provider to sign in. `next` is kept only when it is a return target a sign-in may send the browser to (the dashboard root, the CLI authorize path or the new access token form; see [`CAPABILITIES.md`](CAPABILITIES.md#managing-the-gateway)); otherwise the browser lands on `/`. A request whose `Sec-Fetch-Dest` header is present and not `document`, such as an image or frame another site embeds, gets a readable `400` page (`not_navigation`) before it counts against the sign-in budget, and leaves the binding cookie as it is; a browser that sends no such header is served |
+| `GET /oidc/login?next=` | Public. Sends the browser to the provider to sign in. `next` is kept only when it is a return target a sign-in may send the browser to (the dashboard root, the CLI authorize path or the new access token form; see [`CAPABILITIES.md`](CAPABILITIES.md#managing-the-gateway)); otherwise the browser lands on `/` |
 | `GET`, `POST /oidc/initiate` | Public. The provider's sign-in link (third-party-initiated login): starts a sign-in as `/oidc/login` does |
 | `GET /oidc/callback` | Public. The `redirect_uri`: verifies the sign-in and opens a session |
 | `POST /oidc/backchannel-logout` | Public, carrying a logout token the provider signed. Ends the sessions of a sign-out at the provider. Served unless `logout.backchannel` is `false` |
@@ -821,7 +825,9 @@ for it after the person has left the organisation.
   `claims.username` claim, the email and `sub` that no other user has and that is no user's id,
   the user's own included (a claim over 255 characters is skipped); when every one of them is
   held, the sign-in is refused with `403` (`username_taken`) and no user is created. Every sign-in sets
-  the username, email, first and last name, and role again from the ID token. A user who is not approved is refused even with a valid ID token.
+  the username and role again from the ID token, and the email, first and last name from the
+  claims it carries: a claim the token leaves out, or sends blank, keeps the stored value, such
+  as one the user set through `PUT /v1/profile`. A user who is not approved is refused even with a valid ID token.
   Deleting an OIDC user keeps a disabled record under their provider account, so their next
   sign-in is refused rather than creating a new user; see
   [Deleting an OIDC or SAML user](#deleting-an-oidc-or-saml-user).
@@ -847,14 +853,25 @@ for it after the person has left the organisation.
   1,024 characters and are a return target a sign-in may send the browser to (as for `next`); a
   relative `target_link_uri` or any other value opens `/`. Every link starts a fresh sign-in, even
   in a browser with a session.
+- **Pages only.** `/oidc/login`, `/oidc/initiate` and `/oidc/callback` answer only a page the
+  browser opens. A request whose `Sec-Fetch-Dest` header is present and not `document`, such as
+  an image or frame another site embeds, gets a readable `400` page (`not_navigation`) before it
+  counts against the sign-in budget, and leaves the binding cookie and a sign-in under way as they
+  are, so another site cannot spend a visitor's budget or end their sign-in. A browser that sends
+  no such header is served, and a form the provider's page posts to `/oidc/initiate` is a
+  `document`.
 - **Throttling.** Always on, per client (an IPv4 address or an IPv6 /64, taken from
   `X-Forwarded-For` only from `client_ip.trusted_proxies`): `/oidc/login`, `/oidc/initiate` and
   `/oidc/callback` share a budget of 10 requests per minute, and 10 callbacks whose code the
-  provider refused (`401`) lock the client out of all three for 15 minutes; a completed sign-in
-  clears the count. An unknown `state`, a missing binding cookie or a refused account does not
-  count, nor does a `/oidc/login` refused as `not_navigation`. A client over either limit gets a
-  `429` page with `Retry-After`. Back-channel logout and
-  sign-out are not throttled. Behind a load balancer, set `client_ip.trusted_proxies` in
+  provider refused (`401`) within 15 minutes lock the client out of all three for 15 minutes; a
+  completed sign-in clears the count. `login_throttle` in `oidc.json` changes these numbers, never
+  turns the limits off. An unknown `state`, a missing binding cookie or a refused account does
+  not count against the lockout, and a request refused as `not_navigation` counts against
+  neither limit. A client over either limit gets a `429` page with `Retry-After`. Back-channel
+  logout and sign-out are not throttled. Every user behind one address shares that address's
+  budget and lockout, and each sign-in spends two requests (the login page or sign-in link, then
+  the callback), so raise `login_throttle.per_ip.requests` for a large office that reaches the
+  gateway through one NAT address. Behind a load balancer, set `client_ip.trusted_proxies` in
   `gateway.json`, or every caller shares the balancer's budget; startup warns while it is empty.
 - **The answer.** On success the callback sets the session cookie and returns the same hand-off
   page as SAML sign-in, with `Cache-Control: no-store` and `Referrer-Policy: no-referrer`. A
@@ -953,14 +970,15 @@ demoted before they can be deleted.
 - **Cleared:** first and last name, email, department, job title, avatar link and passkeys.
   The username becomes the user id, releasing the old one, and the role goes back to `user`.
 - **Kept:** the user id, the created and last sign-in times, the user's notifications and
-  personal settings (both are stored by user id, so a user approved again gets them back), and
+  personal settings (both are stored by user id, so a restored user gets them back), and
   the provider account the sign-in matches on: the OIDC issuer and `sub`, or the SAML user ID.
   The user API returns that account as `oidc` or `saml_id` on a kept record only, and keeps
-  returning it after approval until the user's next sign-in gives the record a username again,
-  so an administrator knows whose sign-in approving it allows. It also returns
+  returning it after a restore until the user's next sign-in gives the record a username again,
+  so an administrator knows whose sign-in restoring it allows. It also returns
   `sign_in_method` for every user, before and after delete: `oidc` for a user with an OIDC
   account, `saml` for one with a SAML user ID and no OIDC account, and `passkey` otherwise; it
-  names the kind of account and nothing more.
+  names the kind of account and nothing more. `deleted` is `true` on a kept record until it is
+  restored and `false` for every other user, a user who is only disabled included.
 - **Every delete:** the user's sessions end, their personal access tokens are revoked (see
   [`ACCESS_TOKENS.md`](ACCESS_TOKENS.md#token-contract)), and their uploaded avatar files are
   removed; the shared default avatar never is, and only files directly in the avatars directory
@@ -969,10 +987,17 @@ demoted before they can be deleted.
   with the caller, the outcome and the number of tokens revoked. The `user.deleted` integration
   event fires for the call that changed the record, decided while the user lock is held, so two
   concurrent deletes fire it once and a repeat delete of a kept record fires nothing.
-- **User limit:** a kept record does not count toward the `users` limit. Approving it gives it
-  a seat back, so that approval answers `403` when the limit is reached.
-- **Signing in again:** an administrator sets the status back to `approved`. Approving revokes
-  any access token still bound to the user and ends their earlier sessions, and raises
+- **User limit:** a kept record does not count toward the `users` limit. Restoring it gives it
+  a seat back, so a restore answers `403` when the limit is reached.
+- **Signing in again:** an administrator restores the record: `PUT /v1/users/{user_id}` with
+  `"status": "approved"` and `"restore": true`. An approval without `restore` is refused with
+  `409` and `{"error": "user_deleted", "message": "This user was deleted. Reload the page to
+  restore them."}`, and changes nothing, so an administrator working from a page loaded before
+  the delete cannot bring the user back unseen; the refusal is logged on the `audit` target as
+  `user.update_refused` with reason `user_deleted`. The check is made under the user lock, so a
+  delete that lands while the approval runs refuses it too. `restore` changes nothing on a
+  record that is not deleted, and any other status leaves a kept record deleted. A restore
+  revokes any access token still bound to the user and ends their earlier sessions, and raises
   `user.approved` (without the welcome notification) beside `user.updated`. The next sign-in is
   the same user, with the role set from the claim or attribute mapping again; a role set in the
   kept record lasts only until then.
@@ -982,7 +1007,7 @@ demoted before they can be deleted.
 - **Profile:** a kept record takes no profile data. The user's own profile update
   (`PUT /v1/profile`) that a delete overtakes answers `404` and writes nothing, and an
   administrator's update of a kept record sets its role and status but not its profile fields,
-  unless the same update approves it again.
+  unless the same update restores it.
 - No action removes a kept record, because removing it lets the account sign in again as a new
   user. A deleted SAML user's kept record holds their SAML user ID, often an email address, with
   no end date, which an erasure request must account for. To answer an erasure request, disable
@@ -995,7 +1020,10 @@ demoted before they can be deleted.
 The dashboard shows the provider account on a kept record in the Users list, its detail view and
 the Edit User page. For a user whose `sign_in_method` is `oidc` or `saml` the delete confirm step
 shows a notice, naming that method, that the record is kept, and the success message follows the
-outcome the delete returns.
+outcome the delete returns. The Edit User page says a record is deleted only while `deleted` is
+`true`, and saving it with Approved sends `restore` only for a record that was deleted when the
+page loaded it; the Users list's Approve and the Notifications page never send it, and show the
+`409` message when the user was deleted meanwhile.
 
 ### Registering the gateway at the provider
 

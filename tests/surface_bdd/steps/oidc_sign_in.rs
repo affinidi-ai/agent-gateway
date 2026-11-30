@@ -635,32 +635,53 @@ async fn browser_starts_sign_in_from_login_button(world: &mut SurfaceWorld) {
     record_sign_in_link_answer(world, response).await;
 }
 
-/// The sign-in address, loaded as an image another site's page embeds.
-async fn load_sign_in_address_as_an_image(world: &mut SurfaceWorld) -> reqwest::Response {
+/// The gateway path of a sign-in route as the scenario names it.
+fn sign_in_route(
+    world: &SurfaceWorld,
+    route: &str,
+) -> String {
+    match route {
+        "sign-in address" => "/api/oidc/login".to_string(),
+        "provider's sign-in link" => {
+            format!("/api/oidc/initiate?{}", sign_in_link_query(provider(world).issuer(), &[]))
+        }
+        "sign-in callback" => "/api/oidc/callback?code=bdd-code&state=bdd-state".to_string(),
+        other => panic!("no sign-in route is called {other:?}"),
+    }
+}
+
+/// The sign-in route `route`, loaded as an image another site's page embeds.
+async fn load_sign_in_route_as_an_image(
+    world: &mut SurfaceWorld,
+    route: &str,
+) -> reqwest::Response {
     ensure_gateway_running(world).await;
     browser()
-        .get(gateway_url(world, "/api/oidc/login"))
+        .get(gateway_url(world, &sign_in_route(world, route)))
         .header("sec-fetch-dest", "image")
         .header("sec-fetch-site", "cross-site")
         .send()
         .await
-        .expect("the sign-in address")
+        .expect("the sign-in route")
 }
 
 #[when("another site loads the sign-in address as an image")]
 async fn another_site_loads_sign_in_address_as_image(world: &mut SurfaceWorld) {
-    let response = load_sign_in_address_as_an_image(world).await;
+    let response = load_sign_in_route_as_an_image(world, "sign-in address").await;
     record_sign_in_link_answer(world, response).await;
 }
 
-#[given(expr = "another site has loaded the sign-in address as an image {int} times")]
-async fn another_site_has_loaded_sign_in_address_as_image(
+#[given(
+    regex = r"^another site has loaded the (sign-in address|provider's sign-in link|sign-in callback) as an image (\d+) times$"
+)]
+async fn another_site_has_loaded_sign_in_route_as_image(
     world: &mut SurfaceWorld,
+    route: String,
     times: u32,
 ) {
     for attempt in 1..=times {
-        let response = load_sign_in_address_as_an_image(world).await;
-        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST, "load {attempt} is refused");
+        let response = load_sign_in_route_as_an_image(world, &route).await;
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST, "load {attempt} of the {route} is refused");
     }
 }
 
@@ -828,6 +849,35 @@ async fn finishes_in_another_browser(
         .await;
     let approved = approve_sign_in(world).await;
     open_callback(world, &person, &approved.callback, None).await;
+}
+
+#[when(expr = "{string} returns from the provider with a code it did not issue")]
+async fn returns_with_a_code_the_provider_did_not_issue(
+    world: &mut SurfaceWorld,
+    person: String,
+) {
+    ensure_gateway_running(world).await;
+    provider(world)
+        .sign_in_as(&person, json!({ "org_id": BOUND_TENANT, "roles": ["gw-all"] }))
+        .await;
+    let approved = approve_sign_in(world).await;
+    let mut callback = url::Url::parse(&approved.callback).expect("the callback address");
+    let forged: Vec<(String, String)> = callback
+        .query_pairs()
+        .map(|(name, value)| {
+            let value = if name == "code" {
+                "bdd-code-never-issued".into()
+            } else {
+                value
+            };
+            (name.into_owned(), value.into_owned())
+        })
+        .collect();
+    callback
+        .query_pairs_mut()
+        .clear()
+        .extend_pairs(forged);
+    open_callback(world, &person, callback.as_str(), Some(&approved.binding_cookie)).await;
 }
 
 #[when("the dashboard asks how human users sign in")]
@@ -1065,16 +1115,52 @@ async fn has_deleted_human_user(
     assert_eq!(answer.status, 200, "the delete succeeds: {answer:?}");
 }
 
-#[given(expr = "{string} has approved human user {string} again")]
-async fn has_approved_human_user_again(
+/// The update that approves a human user, restoring them when `restore` is set.
+fn approval(restore: bool) -> Value {
+    if restore {
+        json!({ "status": "approved", "restore": true })
+    } else {
+        json!({ "status": "approved" })
+    }
+}
+
+#[given(expr = "{string} has restored human user {string}")]
+async fn has_restored_human_user(
     world: &mut SurfaceWorld,
     administrator: String,
     person: String,
 ) {
-    let answer =
-        manage_human_user(world, &administrator, reqwest::Method::PUT, &person, Some(json!({ "status": "approved" })))
-            .await;
-    assert_eq!(answer.status, 200, "the approval succeeds: {answer:?}");
+    let answer = manage_human_user(world, &administrator, reqwest::Method::PUT, &person, Some(approval(true))).await;
+    assert_eq!(answer.status, 200, "the restore succeeds: {answer:?}");
+}
+
+#[when(expr = "{string} approves human user {string} without restoring them")]
+async fn approves_human_user_without_restoring(
+    world: &mut SurfaceWorld,
+    administrator: String,
+    person: String,
+) {
+    let answer = manage_human_user(world, &administrator, reqwest::Method::PUT, &person, Some(approval(false))).await;
+    world.caller_response = Some(answer);
+}
+
+#[given(expr = "{string} has approved human user {string} without restoring them")]
+async fn has_approved_human_user_without_restoring(
+    world: &mut SurfaceWorld,
+    administrator: String,
+    person: String,
+) {
+    let answer = manage_human_user(world, &administrator, reqwest::Method::PUT, &person, Some(approval(false))).await;
+    assert_eq!(answer.status, 409, "the approval of a deleted user is refused: {answer:?}");
+}
+
+#[then(expr = "the user update is refused as {string}")]
+fn user_update_is_refused_as(
+    world: &mut SurfaceWorld,
+    code: String,
+) {
+    let answer = recorded(world);
+    assert_eq!(answer.body["error"], code.as_str(), "{answer:?}");
 }
 
 #[then(expr = "the delete answers the outcome {string}")]
@@ -1084,6 +1170,27 @@ fn delete_answers_outcome(
 ) {
     let answer = recorded(world);
     assert_eq!(answer.body, json!({ "outcome": outcome }), "{answer:?}");
+}
+
+#[then(regex = r#"^that event names the stored human user of the (?:OpenID Connect|SAML) account "([^"]+)"$"#)]
+fn event_names_stored_user_of_account(
+    world: &mut SurfaceWorld,
+    person: String,
+) {
+    let users = stored_users_of_account(world, &person);
+    assert_eq!(users.len(), 1, "{person}'s account has one stored human user: {users:?}");
+    let stored = &users[0];
+    let data = &world
+        .sign_in_event
+        .as_ref()
+        .expect("a sign-in event found on the stream")["data"];
+    for (field, stored_field) in [("user_id", "user_id"), ("username", "username"), ("user_status", "status")] {
+        assert_eq!(
+            data[field], stored[stored_field],
+            "{field}: expected the stored {stored}; the event data is {data}"
+        );
+    }
+    assert_eq!(data["new_state"]["user_id"], stored["user_id"], "the event data is {data}");
 }
 
 #[then(regex = r#"^the (?:OpenID Connect|SAML) account "([^"]+)" has one stored human user, who is "([^"]+)"$"#)]

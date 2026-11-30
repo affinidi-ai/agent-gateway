@@ -136,8 +136,8 @@ kept as a disabled record (see
 [Deleting an OIDC or SAML user](CONFIGURATION_REFERENCE.md#deleting-an-oidc-or-saml-user)), so
 deleting a kept record again raises nothing. `OLD_STATE` and the `USER_*` variables describe the
 user as they were before the delete. `user.approved` is also raised, without the welcome
-notification and beside `user.updated`, when an administrator approves a deleted user's kept
-record again, so an integration that offboarded the person on `user.deleted` sees them return;
+notification and beside `user.updated`, when an administrator restores a deleted user's kept
+record, so an integration that offboarded the person on `user.deleted` sees them return;
 `USERNAME` is then the user id and `USER_EMAIL` is empty until the user's next sign-in.
 
 ### Sign-in events

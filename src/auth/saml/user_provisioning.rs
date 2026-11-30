@@ -1272,7 +1272,7 @@ mod tests {
         let (_, bob) = alice_and_bob(&storage, &avatars).await;
         for status in [UserStatus::Disabled, UserStatus::New] {
             storage
-                .update_user(&bob.user_id, None, Some(status.clone()), &crate::config::LimitsConfig::default())
+                .update_user(&bob.user_id, None, Some(status.clone()), false, &crate::config::LimitsConfig::default())
                 .await
                 .unwrap();
 
@@ -1317,7 +1317,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_deleted_user_signs_in_as_the_same_user_once_approved_again() {
+    async fn a_deleted_user_signs_in_as_the_same_user_once_restored() {
         let dir = tempdir().unwrap();
         let (storage, avatars) = user_storage(&dir).await;
         let (_, bob) = alice_and_bob(&storage, &avatars).await;
@@ -1326,7 +1326,7 @@ mod tests {
             .await
             .unwrap();
         storage
-            .update_user(&bob.user_id, None, Some(UserStatus::Approved), &crate::config::LimitsConfig::default())
+            .update_user(&bob.user_id, None, Some(UserStatus::Approved), true, &crate::config::LimitsConfig::default())
             .await
             .unwrap();
 
@@ -1358,7 +1358,7 @@ mod tests {
             .await
             .unwrap();
         storage
-            .update_user(&bob.user_id, None, Some(UserStatus::Approved), &crate::config::LimitsConfig::default())
+            .update_user(&bob.user_id, None, Some(UserStatus::Approved), true, &crate::config::LimitsConfig::default())
             .await
             .unwrap();
         let approved_again = sign_in(&storage, &avatars, "bob", &bob.user_id)

@@ -1,6 +1,7 @@
 //! Just-in-time users for OIDC sign-in. A user is found by their OpenID provider account (issuer
-//! and `sub`), never by email or username, and their role and profile are refreshed from the ID
-//! token at every sign-in.
+//! and `sub`), never by email or username. Their username and role are set again from the ID
+//! token at every sign-in, and so are their email, first and last name when the token carries the
+//! claim; a claim it leaves out keeps the stored value, such as one set through the profile.
 
 use serde_json::{Map, Value};
 use tracing::info;
@@ -90,9 +91,9 @@ pub async fn provision_user_from_oidc(
         Some(previous) => {
             let mut user = previous.clone();
             user.username = username;
-            user.email = email;
-            user.first_name = first_name;
-            user.last_name = last_name;
+            user.email = email.or(user.email);
+            user.first_name = first_name.or(user.first_name);
+            user.last_name = last_name.or(user.last_name);
             user.role = role;
             user.updated_at = now;
             user.last_logged_in = Some(now);
@@ -239,6 +240,79 @@ mod tests {
             SignInChange::Updated { previous } => assert_eq!(previous.email.as_deref(), Some("a@example.com")),
             other => panic!("expected an update, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_profile_claim_the_token_carries_replaces_the_stored_value() {
+        let (_dir, storage) = storage().await;
+        provision(
+            &storage,
+            "sub-1",
+            json!({ "email": "a@example.com", "given_name": "Alice", "family_name": "Archer" }),
+            UserRole::User,
+        )
+        .await
+        .unwrap();
+
+        let user = provision(
+            &storage,
+            "sub-1",
+            json!({ "email": "b@example.com", "given_name": "Alicia", "family_name": "Bowman" }),
+            UserRole::User,
+        )
+        .await
+        .unwrap()
+        .user;
+
+        assert_eq!(
+            (user.email.as_deref(), user.first_name.as_deref(), user.last_name.as_deref()),
+            (Some("b@example.com"), Some("Alicia"), Some("Bowman"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_profile_claim_the_token_leaves_out_keeps_the_stored_value() {
+        let (_dir, storage) = storage().await;
+        let mut user = provision(&storage, "sub-1", json!({ "preferred_username": "alice" }), UserRole::User)
+            .await
+            .unwrap()
+            .user;
+        user.email = Some("alice@example.com".to_string());
+        user.first_name = Some("Alice".to_string());
+        user.last_name = Some("Archer".to_string());
+        storage
+            .save_user(&user)
+            .await
+            .unwrap();
+
+        let signed_in = provision(
+            &storage,
+            "sub-1",
+            json!({ "preferred_username": "alice", "email": " ", "given_name": "" }),
+            UserRole::User,
+        )
+        .await
+        .unwrap()
+        .user;
+
+        assert_eq!(
+            (
+                signed_in.email.as_deref(),
+                signed_in
+                    .first_name
+                    .as_deref(),
+                signed_in.last_name.as_deref()
+            ),
+            (Some("alice@example.com"), Some("Alice"), Some("Archer")),
+            "a blank or missing claim is no value"
+        );
+        let stored = storage
+            .load_user_by_id(&user.user_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.email.as_deref(), Some("alice@example.com"));
+        assert_eq!(stored.last_name.as_deref(), Some("Archer"));
     }
 
     #[tokio::test]
@@ -472,7 +546,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_deleted_user_is_refused_and_no_second_user_is_created_until_approved_again() {
+    async fn a_deleted_user_is_refused_and_no_second_user_is_created_until_restored() {
         let (_dir, storage) = storage().await;
         let user = provision(&storage, "sub-1", json!({ "preferred_username": "alice" }), UserRole::PowerUser)
             .await
@@ -497,7 +571,7 @@ mod tests {
         );
 
         storage
-            .update_user(&user.user_id, None, Some(UserStatus::Approved), &crate::config::LimitsConfig::default())
+            .update_user(&user.user_id, None, Some(UserStatus::Approved), true, &crate::config::LimitsConfig::default())
             .await
             .unwrap();
         let back = provision(&storage, "sub-1", json!({ "preferred_username": "alice" }), UserRole::PowerUser)

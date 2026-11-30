@@ -884,7 +884,7 @@ impl Flow {
             .await
     }
 
-    async fn approve_user(
+    async fn restore_user(
         &self,
         caller: &UserData,
         user_id: &str,
@@ -893,7 +893,7 @@ impl Flow {
             .method("PUT")
             .uri(format!("/v1/users/{user_id}"))
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(json!({ "status": "approved" }).to_string()))
+            .body(Body::from(json!({ "status": "approved", "restore": true }).to_string()))
             .unwrap();
         self.as_administrator(caller, request)
             .await
@@ -950,7 +950,7 @@ async fn a_deleted_user_is_refused_at_the_next_sign_in_and_not_created_again() {
 }
 
 #[tokio::test]
-async fn a_deleted_user_signs_in_as_the_same_user_once_an_administrator_approves_them_again() {
+async fn a_deleted_user_signs_in_as_the_same_user_once_an_administrator_restores_them() {
     let flow = Flow::new().await;
     let admin = flow.administrator().await;
     flow.sign_in(|claims| claims["roles"] = json!(["member"]))
@@ -960,7 +960,7 @@ async fn a_deleted_user_signs_in_as_the_same_user_once_an_administrator_approves
         .await;
 
     let approved = flow
-        .approve_user(&admin, &user.user_id)
+        .restore_user(&admin, &user.user_id)
         .await;
     let response = flow.sign_in(|_| {}).await;
 
@@ -1172,6 +1172,123 @@ async fn a_sign_in_start_as_a_page_or_without_fetch_metadata_goes_to_the_provide
         );
         assert!(header_value(&response, header::SET_COOKIE).starts_with("__Host-oidc_state="));
     }
+}
+
+/// `request`, which the browser says is for `destination`, sent from the browser.
+async fn send_for(
+    flow: &Flow,
+    destination: &str,
+    request: axum::http::request::Builder,
+) -> Response<Body> {
+    flow.send_from(
+        BROWSER,
+        request
+            .header("sec-fetch-dest", destination)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_callback_that_is_not_a_page_is_refused_spends_no_budget_and_leaves_the_sign_in_waiting() {
+    let flow = Flow::new().await;
+    let started = flow.start().await;
+    let callback = format!("/oidc/callback?code=the-code&state={}", started.state);
+
+    for destination in std::iter::repeat_n("image", SIGN_IN_REQUESTS_PER_WINDOW as usize).chain(["iframe"]) {
+        let refused = send_for(
+            &flow,
+            destination,
+            Request::builder()
+                .uri(&callback)
+                .header(header::COOKIE, &started.cookie),
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{destination}");
+        assert!(
+            refused
+                .headers()
+                .get(header::SET_COOKIE)
+                .is_none(),
+            "the binding cookie of the sign-in under way is left as it is"
+        );
+        assert!(
+            body(refused)
+                .await
+                .contains("Open the sign-in page to sign in."),
+            "{destination}"
+        );
+    }
+    assert!(
+        flow.provider
+            .token_requests()
+            .is_empty(),
+        "a refused callback exchanges no code"
+    );
+
+    flow.issue(id_token_claims(&flow.provider.issuer, &started.nonce));
+    let completed = send_for(
+        &flow,
+        "document",
+        Request::builder()
+            .uri(&callback)
+            .header(header::COOKIE, &started.cookie),
+    )
+    .await;
+
+    assert_eq!(completed.status(), StatusCode::OK, "neither the budget nor the sign-in was spent");
+    assert!(!handed_off_token(&body(completed).await).is_empty());
+}
+
+#[tokio::test]
+async fn a_sign_in_link_that_is_not_a_page_is_refused_and_spends_no_budget() {
+    let flow = Flow::new().await;
+    let link = format!("/oidc/initiate?{}", flow.initiate_query(""));
+
+    for _ in 0..=SIGN_IN_REQUESTS_PER_WINDOW {
+        let refused = send_for(&flow, "image", Request::builder().uri(&link)).await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(header_value(&refused, header::CACHE_CONTROL), "no-store");
+    }
+    let posted_into_a_frame = send_for(
+        &flow,
+        "iframe",
+        Request::builder()
+            .method("POST")
+            .uri("/oidc/initiate")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded"),
+    )
+    .await;
+    assert_eq!(posted_into_a_frame.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        body(posted_into_a_frame)
+            .await
+            .contains("Open the sign-in page to sign in.")
+    );
+    assert_eq!(
+        flow.provider
+            .discovery_fetches(),
+        0,
+        "a refused link reaches nothing"
+    );
+
+    let followed = send_for(&flow, "document", Request::builder().uri(&link)).await;
+    let posted = flow
+        .send_from(
+            BROWSER,
+            Request::builder()
+                .method("POST")
+                .uri("/oidc/initiate")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header("sec-fetch-dest", "document")
+                .body(Body::from(flow.initiate_query("")))
+                .unwrap(),
+        )
+        .await;
+
+    flow.started(&followed);
+    flow.started(&posted);
 }
 
 #[tokio::test]

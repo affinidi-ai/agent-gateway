@@ -3294,7 +3294,7 @@ pub struct BootstrapConfig {
     #[serde(default = "default_true")]
     pub websocket_require_auth: bool,
 
-    /// Session timeout in minutes (applies to both passkey and SAML)
+    /// Session timeout in minutes (applies in every authentication mode: passkey, SAML and OIDC)
     #[serde(default = "default_session_timeout_minutes")]
     pub session_timeout_minutes: u64,
 

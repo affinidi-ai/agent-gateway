@@ -310,7 +310,10 @@ keys lack fetches the keys again, at most once a minute for each strategy, count
 such fetch: a rotated key is found by the first token that names it, but tokens with made-up
 `kid` values cannot make every request fetch from the key server, even when they arrive together
 or the fetch fails. A token naming a key published within that minute is refused as an invalid
-credential until the minute has passed. One fetch runs at a time for each strategy, so tokens
+credential (`401`) until the minute has passed. This is an accepted risk: it happens only when a
+provider signs with a key within a minute of publishing it, ends by itself, and does not affect a
+provider that publishes keys ahead of use, as OpenID Connect key rollover recommends. The OIDC
+dashboard sign-in answers `503` in the same case instead, since the browser retries. One fetch runs at a time for each strategy, so tokens
 that arrive together while its keys are missing or expired share it. A fetch that fails is not
 tried again for a minute:
 meanwhile every token checked against that strategy gets the same failure at once, except that

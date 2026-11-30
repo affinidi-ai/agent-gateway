@@ -443,7 +443,7 @@ Everything is managed from a web dashboard, signed into with a passkey or, for e
 deployments, single sign-on through SAML or an OpenID Connect provider. An OIDC sign-in uses the
 authorization code flow with PKCE, verifies the ID token's signature against the provider's keys,
 admits only accounts that meet the tenant binding `oidc.json` sets (unless it sets
-`allow_any_account`), is always throttled per client, and creates each human user at their
+`allow_any_account`), is always throttled per client (`login_throttle` sets the limits), and creates each human user at their
 first sign-in with the role their role claim maps to, set again at every sign-in
 ([`oidc.json`](CONFIGURATION_REFERENCE.md#oidcjson)). The provider's portal can link people
 straight in (third-party-initiated login), signing out at the provider ends their dashboard
@@ -465,8 +465,9 @@ header. A proxy that passes the client's own `X-Forwarded-For` through unchanged
 nginx, or an ALB in `preserve` mode) lets each client choose the address it is counted under.
 RFC 7239 `Forwarded` is read only when a request has no `X-Forwarded-For`, so listed proxies
 must write `X-Forwarded-For`. A gateway behind a load balancer or reverse proxy must list it
-there before enabling a login limit; otherwise every user is counted as the balancer's address
-and shares one limit, and the gateway logs a warning at startup. This list is separate from
+there before enabling a login limit, and in OIDC mode, whose sign-in limit is always on, before
+anyone signs in; otherwise every user is counted as the balancer's address and shares one limit,
+and the gateway logs a warning at startup. This list is separate from
 `tls.client_auth.trusted_proxies`, which only gates forwarded client certificates.
 
 An IPv4 address counts on its own, and an IPv6 address counts by its /64 prefix, so one host

@@ -195,6 +195,7 @@ class SessionManager {
   private static readonly YES_VALUE = '1';
   private static readonly SESSION_EXPIRED_KEY = 'session_expired';
   private leaving = false;
+  private signingOut = false;
 
   didSessionExpire(): boolean {
     return sessionStorage.getItem(SessionManager.SESSION_EXPIRED_KEY) === SessionManager.YES_VALUE;
@@ -268,12 +269,18 @@ class SessionManager {
   /**
    * Sign out at the person's request: end the session and, when the identity provider has a
    * sign-out address, go there so they are signed out of the provider too. Resolves to true when
-   * the browser is leaving for it. From then on {@link expireSession} does nothing, and a page
-   * restored from the back-forward cache is reloaded, so it shows the sign-in page.
+   * the browser is leaving for it. From the start {@link expireSession} does nothing, so a
+   * request that the ending session fails meanwhile neither reloads nor reports it expired, until
+   * a sign-out that stays in the dashboard resolves to false. A page restored from the
+   * back-forward cache after leaving is reloaded, so it shows the sign-in page.
    */
   async signOut(): Promise<boolean> {
+    this.signingOut = true;
     const endSessionUrl = await this.logout();
-    if (!endSessionUrl) return false;
+    if (!endSessionUrl) {
+      this.signingOut = false;
+      return false;
+    }
     this.leaving = true;
     window.addEventListener('pageshow', event => {
       if (event.persisted) window.location.reload();
@@ -288,10 +295,10 @@ class SessionManager {
   }
 
   expireSession(): void {
-    if (this.leaving) return;
+    if (this.leaving || this.signingOut) return;
     this.setSessionExpiredError();
     this.logout().finally(() => {
-      if (!this.leaving) window.location.reload();
+      if (!this.leaving && !this.signingOut) window.location.reload();
     });
   }
 }

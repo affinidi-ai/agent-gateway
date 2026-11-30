@@ -49,6 +49,7 @@ interface User {
   oidc?: { issuer: string; subject: string };
   saml_id?: string;
   sign_in_method?: SignInMethod;
+  deleted?: boolean;
 }
 
 const UsersPage: React.FC = () => {

@@ -1,4 +1,5 @@
 use axum::extract::Multipart;
+use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json, extract::Path, http::StatusCode};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -6,7 +7,7 @@ use tokio::fs;
 use tokio::io::AsyncWriteExt;
 
 use super::types::{DeleteUserResponse, UpdateProfileRequest, UpdateUserRequest, User};
-use crate::auth::storage::{PasskeyStorage, UserData};
+use crate::auth::storage::{PasskeyStorage, UserData, UserDeleted};
 use crate::auth::types::{UserRole, UserStatus};
 use crate::metrics::MetricsStore;
 use crate::rbac::{Feature, RbacConfig};
@@ -230,7 +231,42 @@ pub async fn get_user(
     Ok(Json(User::from(user_data)))
 }
 
-/// Update a user (role and/or status)
+/// What `PUT /v1/users/{user_id}` tells a caller who approved a deleted user without `restore`.
+const USER_DELETED_MESSAGE: &str = "This user was deleted. Reload the page to restore them.";
+
+/// Why `PUT /v1/users/{user_id}` refused.
+#[derive(Debug)]
+pub enum UpdateUserRefusal {
+    /// A status with a plain-text message.
+    Status(StatusCode, String),
+    /// An approval of a deleted user's kept record without `restore`: `409` with the code
+    /// `user_deleted`.
+    UserDeleted,
+}
+
+impl From<(StatusCode, String)> for UpdateUserRefusal {
+    fn from((status, message): (StatusCode, String)) -> Self {
+        Self::Status(status, message)
+    }
+}
+
+impl IntoResponse for UpdateUserRefusal {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Status(status, message) => (status, message).into_response(),
+            Self::UserDeleted => (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({ "error": "user_deleted", "message": USER_DELETED_MESSAGE })),
+            )
+                .into_response(),
+        }
+    }
+}
+
+/// Update a user's role, status or profile. Approving a deleted user's kept record restores it
+/// only when the request sets `restore`, and a restore first revokes the tokens still bound to
+/// the user and ends their earlier sessions; without `restore` the approval is refused with `409`
+/// (`user_deleted`) and nothing changes, also when the delete lands while this request runs.
 pub async fn update_user(
     Extension(metrics_store): Extension<Option<Arc<MetricsStore>>>,
     Extension(caller_user_id): Extension<String>,
@@ -241,7 +277,7 @@ pub async fn update_user(
     Extension(pat_authenticator): Extension<Option<Arc<dyn crate::auth_manager::pat::PatAuthenticator>>>,
     Path(user_id): Path<String>,
     Json(req): Json<UpdateUserRequest>,
-) -> Result<Json<User>, (StatusCode, String)> {
+) -> Result<Json<User>, UpdateUserRefusal> {
     // Load caller for authorization decisions
     let caller = storage
         .load_user_by_id(&caller_user_id)
@@ -278,7 +314,7 @@ pub async fn update_user(
             reason = %e.1,
             "Authorization denied for user update attempt",
         );
-        return Err(e);
+        return Err(e.into());
     }
 
     // Prevent modifications to primary user
@@ -287,42 +323,61 @@ pub async fn update_user(
         if let Some(new_role) = &req.role
             && new_role != &user_before.role
         {
-            return Err((StatusCode::FORBIDDEN, "Cannot change role of primary administrator".to_string()));
+            return Err((StatusCode::FORBIDDEN, "Cannot change role of primary administrator".to_string()).into());
         }
         // Check if trying to change status
         if let Some(new_status) = &req.status
             && new_status != &user_before.status
         {
-            return Err((StatusCode::FORBIDDEN, "Cannot change status of primary administrator".to_string()));
+            return Err((StatusCode::FORBIDDEN, "Cannot change status of primary administrator".to_string()).into());
         }
     }
 
-    let reapproved = user_before
-        .deleted_at
-        .is_some()
-        && req.status == Some(UserStatus::Approved);
-    if reapproved {
+    let restoring = req.restore
+        && req.status == Some(UserStatus::Approved)
+        && user_before
+            .deleted_at
+            .is_some();
+    if restoring {
         revoke_access_tokens(pat_authenticator.as_deref(), &user_id).await?;
         session_manager
             .remove_sessions_for_user(&user_id)
             .await;
     }
 
-    storage
-        .update_user(&user_id, req.role.clone(), req.status.clone(), crate::config::global_limits())
+    let restored = storage
+        .update_user(&user_id, req.role.clone(), req.status.clone(), restoring, crate::config::global_limits())
         .await
-        .map_err(|e| match e.downcast_ref::<crate::config::LimitExceeded>() {
-            Some(limit) => {
-                crate::config::log_limit_reached("users", limit);
-                (StatusCode::FORBIDDEN, limit.message())
+        .map_err(|e| {
+            if e.downcast_ref::<UserDeleted>()
+                .is_some()
+            {
+                tracing::info!(
+                    target: "audit",
+                    event = "user.update_refused",
+                    caller_user_id = %caller_user_id,
+                    target_user_id = %user_id,
+                    reason = "user_deleted",
+                    "Refused to approve a deleted user without a restore"
+                );
+                return UpdateUserRefusal::UserDeleted;
             }
-            None => (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to update user: {}", e)),
+            match e.downcast_ref::<crate::config::LimitExceeded>() {
+                Some(limit) => {
+                    crate::config::log_limit_reached("users", limit);
+                    UpdateUserRefusal::Status(StatusCode::FORBIDDEN, limit.message())
+                }
+                None => UpdateUserRefusal::Status(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to update user: {}", e),
+                ),
+            }
         })?;
 
     let stays_deleted = user_before
         .deleted_at
         .is_some()
-        && !reapproved;
+        && !restored;
     if !stays_deleted
         && (req.first_name.is_some()
             || req.last_name.is_some()
@@ -343,7 +398,7 @@ pub async fn update_user(
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to update profile: {}", e)))?;
         if !written {
-            return Err((StatusCode::NOT_FOUND, "User not found".to_string()));
+            return Err((StatusCode::NOT_FOUND, "User not found".to_string()).into());
         }
     }
 
@@ -410,7 +465,7 @@ pub async fn update_user(
         }
         crate::integrations::trigger_user_approved(&user_data);
     }
-    if reapproved {
+    if restored {
         crate::integrations::trigger_user_approved(&user_data);
     }
 
@@ -729,6 +784,7 @@ mod tests {
             email: None,
             department: None,
             job_title: None,
+            restore: false,
         }
     }
 
@@ -1190,15 +1246,26 @@ mod tests {
                 user_id: &str,
                 status: &str,
             ) -> StatusCode {
+                self.update(tokens, user_id, serde_json::json!({ "status": status }))
+                    .await
+                    .0
+            }
+
+            /// `PUT /v1/users/{user_id}` with `body`, from the administrator.
+            async fn update(
+                &self,
+                tokens: Option<Arc<dyn PatAuthenticator>>,
+                user_id: &str,
+                body: Value,
+            ) -> (StatusCode, Value) {
                 let request = Request::builder()
                     .method("PUT")
                     .uri(format!("/v1/users/{user_id}"))
                     .header("content-type", "application/json")
-                    .body(Body::from(serde_json::json!({ "status": status }).to_string()))
+                    .body(Body::from(body.to_string()))
                     .unwrap();
                 self.send(tokens, ADMIN, request)
                     .await
-                    .0
             }
 
             async fn put_json(
@@ -1463,7 +1530,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn approving_a_kept_record_again_revokes_its_tokens_and_earlier_sessions() {
+        async fn restoring_a_kept_record_revokes_its_tokens_and_earlier_sessions() {
             let fixture = fixture().await;
             let member = fixture
                 .member("oidc-1", UserStatus::Approved, true)
@@ -1479,11 +1546,12 @@ mod tests {
                 .unwrap();
             let tokens = RecordingTokens::new(false);
 
-            let status = fixture
-                .set_status(Some(tokens.clone()), "oidc-1", "approved")
+            let (status, body) = fixture
+                .update(Some(tokens.clone()), "oidc-1", serde_json::json!({ "status": "approved", "restore": true }))
                 .await;
 
             assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["deleted"], false, "{body}");
             assert_eq!(tokens.revoked_for(), vec!["oidc-1".to_string()]);
             assert!(
                 fixture
@@ -1499,6 +1567,90 @@ mod tests {
                 .unwrap();
             assert_eq!(approved.status, UserStatus::Approved);
             assert!(approved.deleted_at.is_none());
+        }
+
+        #[tokio::test]
+        async fn approving_a_kept_record_without_a_restore_is_refused_as_deleted_and_changes_nothing() {
+            let fixture = fixture().await;
+            let member = fixture
+                .member("oidc-1", UserStatus::Approved, true)
+                .await;
+            let earlier_session = fixture
+                .sessions
+                .create_session(member.username.clone(), member.user_id.clone())
+                .await;
+            fixture
+                .storage
+                .delete_user("oidc-1")
+                .await
+                .unwrap();
+            let kept = fixture
+                .stored("oidc-1")
+                .await
+                .unwrap();
+            let tokens = RecordingTokens::new(false);
+
+            let (status, body) = fixture
+                .update(
+                    Some(tokens.clone()),
+                    "oidc-1",
+                    serde_json::json!({ "status": "approved", "role": "user", "first_name": "Ada" }),
+                )
+                .await;
+
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(
+                body,
+                serde_json::json!({
+                    "error": "user_deleted",
+                    "message": "This user was deleted. Reload the page to restore them.",
+                })
+            );
+            assert!(
+                tokens
+                    .revoked_for()
+                    .is_empty(),
+                "a refused approval revokes nothing"
+            );
+            let after = fixture
+                .stored("oidc-1")
+                .await
+                .unwrap();
+            assert_eq!((after.status, after.role, after.first_name), (kept.status, kept.role, None));
+            assert_eq!(after.deleted_at, kept.deleted_at);
+            assert!(
+                fixture
+                    .sessions
+                    .validate_session(&earlier_session)
+                    .await
+                    .is_some(),
+                "a refused approval ends no session: only a restore does"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_restore_of_a_user_who_was_not_deleted_approves_them_and_revokes_nothing() {
+            let fixture = fixture().await;
+            fixture
+                .member("disabled-1", UserStatus::Disabled, true)
+                .await;
+            let tokens = RecordingTokens::new(false);
+
+            let (status, body) = fixture
+                .update(
+                    Some(tokens.clone()),
+                    "disabled-1",
+                    serde_json::json!({ "status": "approved", "restore": true }),
+                )
+                .await;
+
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!((body["status"].as_str(), body["deleted"].as_bool()), (Some("approved"), Some(false)));
+            assert!(
+                tokens
+                    .revoked_for()
+                    .is_empty()
+            );
         }
 
         #[tokio::test]
@@ -1596,14 +1748,27 @@ mod tests {
                 .stored("oidc-1")
                 .await
                 .unwrap();
-            let approved = fixture
+            let not_restored = fixture
                 .put_json(ADMIN, "/v1/users/oidc-1", serde_json::json!({ "status": "approved", "first_name": "Ada" }))
+                .await;
+            let refused = fixture
+                .stored("oidc-1")
+                .await
+                .unwrap();
+            let approved = fixture
+                .put_json(
+                    ADMIN,
+                    "/v1/users/oidc-1",
+                    serde_json::json!({ "status": "approved", "restore": true, "first_name": "Ada" }),
+                )
                 .await;
             let back = fixture
                 .stored("oidc-1")
                 .await
                 .unwrap();
 
+            assert_eq!(not_restored, StatusCode::CONFLICT);
+            assert_eq!(refused.first_name, None, "a refused approval writes no profile field");
             assert_eq!(still_deleted, StatusCode::OK);
             assert_eq!((kept.role, kept.first_name), (UserRole::PowerUser, None), "the role is set, no profile field");
             assert!(kept.deleted_at.is_some());

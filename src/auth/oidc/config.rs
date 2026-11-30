@@ -1,6 +1,6 @@
 //! `oidc.json`: the one OpenID provider the dashboard signs in with, the client registered there,
-//! and how the provider's claims become a user and a role. Read and checked once at startup; any
-//! problem stops startup.
+//! how the provider's claims become a user and a role, and the limits on sign-in. Read and checked
+//! once at startup; any problem stops startup.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -13,6 +13,7 @@ use tracing::{info, warn};
 use url::Url;
 use zeroize::Zeroizing;
 
+use super::throttle;
 use crate::auth::types::UserRole;
 
 /// Where a client secret may come from. A secret written into the file itself (`string://` or no
@@ -57,6 +58,49 @@ struct OidcFile {
     role_mapping: RoleMappingFile,
     #[serde(default)]
     logout: LogoutSettings,
+    #[serde(default)]
+    login_throttle: SignInLimits,
+}
+
+/// The per-client limits on sign-in (`login_throttle`). They are always on; the file only
+/// changes their numbers.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SignInLimits {
+    /// The requests one client may send to the sign-in routes together, per window.
+    pub per_ip: RequestBudget,
+    /// Callbacks whose code the provider refused, within `lockout_secs`, after which a client is
+    /// locked out.
+    pub max_failed_sign_ins: u32,
+    /// How long a lockout lasts, and how long a refused code is counted.
+    pub lockout_secs: u64,
+}
+
+impl Default for SignInLimits {
+    fn default() -> Self {
+        Self {
+            per_ip: RequestBudget::default(),
+            max_failed_sign_ins: throttle::MAX_FAILED_SIGN_INS,
+            lockout_secs: throttle::LOCKOUT_SECS,
+        }
+    }
+}
+
+/// A number of requests per window of seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct RequestBudget {
+    pub requests: u32,
+    pub window_secs: u64,
+}
+
+impl Default for RequestBudget {
+    fn default() -> Self {
+        Self {
+            requests: throttle::SIGN_IN_REQUESTS_PER_WINDOW,
+            window_secs: throttle::WINDOW_SECS,
+        }
+    }
 }
 
 /// How a sign-out at either end reaches the other.
@@ -282,6 +326,7 @@ pub struct OidcConfig {
     pub required_claims: BTreeMap<String, Vec<ValueMatcher>>,
     pub role_mapping: RoleMapping,
     pub logout: LogoutSettings,
+    pub login_throttle: SignInLimits,
 }
 
 impl OidcConfig {
@@ -310,6 +355,7 @@ impl OidcConfig {
             required_claims: checked.required_claims,
             role_mapping: checked.role_mapping,
             logout: checked.logout,
+            login_throttle: checked.login_throttle,
         })
     }
 
@@ -339,6 +385,7 @@ struct CheckedFile {
     required_claims: BTreeMap<String, Vec<ValueMatcher>>,
     role_mapping: RoleMapping,
     logout: LogoutSettings,
+    login_throttle: SignInLimits,
 }
 
 fn check(file: OidcFile) -> Result<CheckedFile, String> {
@@ -383,6 +430,7 @@ fn check(file: OidcFile) -> Result<CheckedFile, String> {
     let role_mapping = role_mapping(file.role_mapping)?;
     check_tenant_binding(&file.issuer, &required_claims, &role_mapping, file.allow_any_account)?;
     let logout = logout(file.logout, &redirect_uri)?;
+    let login_throttle = sign_in_limits(file.login_throttle)?;
     Ok(CheckedFile {
         label,
         issuer: file.issuer,
@@ -396,7 +444,41 @@ fn check(file: OidcFile) -> Result<CheckedFile, String> {
         required_claims,
         role_mapping,
         logout,
+        login_throttle,
     })
+}
+
+/// The longest request budget window, in seconds.
+const MAX_SIGN_IN_WINDOW_SECS: u64 = 3600;
+/// The longest lockout, in seconds.
+const MAX_LOCKOUT_SECS: u64 = 86_400;
+
+/// The `login_throttle` block, refused when a number would switch a limit off or hold a client
+/// out for more than a day. A lockout needs at least two refused codes, so that one stale code,
+/// such as a callback reopened from the browser history, never locks a client out.
+fn sign_in_limits(limits: SignInLimits) -> Result<SignInLimits, String> {
+    if limits.per_ip.requests == 0 {
+        return Err("login_throttle.per_ip.requests must be at least 1".to_string());
+    }
+    if !(1..=MAX_SIGN_IN_WINDOW_SECS).contains(&limits.per_ip.window_secs) {
+        return Err(format!(
+            "login_throttle.per_ip.window_secs must be from 1 to {MAX_SIGN_IN_WINDOW_SECS}, not {}",
+            limits.per_ip.window_secs
+        ));
+    }
+    if limits.max_failed_sign_ins < 2 {
+        return Err(format!(
+            "login_throttle.max_failed_sign_ins must be at least 2, not {}",
+            limits.max_failed_sign_ins
+        ));
+    }
+    if !(1..=MAX_LOCKOUT_SECS).contains(&limits.lockout_secs) {
+        return Err(format!(
+            "login_throttle.lockout_secs must be from 1 to {MAX_LOCKOUT_SECS}, not {}",
+            limits.lockout_secs
+        ));
+    }
+    Ok(limits)
 }
 
 /// The `logout` block, with a `post_logout_redirect_uri` only on the dashboard's own origin (that
@@ -803,6 +885,7 @@ mod tests {
             Some("https://agent-gateway-1.example.com/?signed_out=1")
         );
         assert_eq!(exact_value_claims(&checked.required_claims), ["org_id"]);
+        assert_eq!(checked.login_throttle, SignInLimits::default(), "the example writes out the defaults");
     }
 
     #[tokio::test]
@@ -910,6 +993,9 @@ mod tests {
             (&["role_mapping", "unmaped"][..], json!("user")),
             (&["claims"][..], json!({ "user_name": "name" })),
             (&["logout"][..], json!({ "back_channel": false })),
+            (&["login_throttle"][..], json!({ "enabled": false })),
+            (&["login_throttle"][..], json!({ "per_ip": { "requests": 20, "burst": 5 } })),
+            (&["login_throttle"][..], json!({ "lockout": 60 })),
         ] {
             let refused = load(with(valid_file(), path, value))
                 .await
@@ -970,6 +1056,96 @@ mod tests {
                 .unwrap_err();
             assert!(refused.contains(expected), "{uri}: {refused}");
         }
+    }
+
+    #[tokio::test]
+    async fn without_a_login_throttle_block_the_default_limits_apply() {
+        let config = load(valid_file())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            config.login_throttle,
+            SignInLimits {
+                per_ip: RequestBudget { requests: 10, window_secs: 60 },
+                max_failed_sign_ins: 10,
+                lockout_secs: 900,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn the_login_throttle_block_sets_each_limit_and_keeps_the_default_of_any_it_leaves_out() {
+        let config = load(with(
+            valid_file(),
+            &["login_throttle"],
+            json!({
+                "per_ip": { "requests": 40, "window_secs": 120 },
+                "max_failed_sign_ins": 25,
+                "lockout_secs": 1800,
+            }),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            config.login_throttle,
+            SignInLimits {
+                per_ip: RequestBudget { requests: 40, window_secs: 120 },
+                max_failed_sign_ins: 25,
+                lockout_secs: 1800,
+            }
+        );
+
+        let config = load(with(valid_file(), &["login_throttle"], json!({ "per_ip": { "requests": 40 } })))
+            .await
+            .unwrap();
+        assert_eq!(
+            config.login_throttle,
+            SignInLimits {
+                per_ip: RequestBudget { requests: 40, window_secs: 60 },
+                ..SignInLimits::default()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_login_throttle_limit_out_of_range_stops_startup() {
+        for (block, expected) in [
+            (json!({ "per_ip": { "requests": 0 } }), "login_throttle.per_ip.requests must be at least 1"),
+            (
+                json!({ "per_ip": { "window_secs": 0 } }),
+                "login_throttle.per_ip.window_secs must be from 1 to 3600, not 0",
+            ),
+            (
+                json!({ "per_ip": { "window_secs": 3601 } }),
+                "login_throttle.per_ip.window_secs must be from 1 to 3600, not 3601",
+            ),
+            (json!({ "max_failed_sign_ins": 1 }), "login_throttle.max_failed_sign_ins must be at least 2, not 1"),
+            (json!({ "max_failed_sign_ins": 0 }), "login_throttle.max_failed_sign_ins must be at least 2, not 0"),
+            (json!({ "lockout_secs": 0 }), "login_throttle.lockout_secs must be from 1 to 86400, not 0"),
+            (json!({ "lockout_secs": 86_401 }), "login_throttle.lockout_secs must be from 1 to 86400, not 86401"),
+            (json!({ "per_ip": { "requests": -1 } }), "invalid value"),
+        ] {
+            let refused = load(with(valid_file(), &["login_throttle"], block.clone()))
+                .await
+                .unwrap_err();
+            assert!(refused.contains(expected), "{block}: {refused}");
+        }
+
+        let config = load(with(
+            valid_file(),
+            &["login_throttle"],
+            json!({ "per_ip": { "requests": 1, "window_secs": 3600 }, "max_failed_sign_ins": 2, "lockout_secs": 86_400 }),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            config
+                .login_throttle
+                .lockout_secs,
+            86_400,
+            "each bound itself is accepted"
+        );
     }
 
     #[tokio::test]

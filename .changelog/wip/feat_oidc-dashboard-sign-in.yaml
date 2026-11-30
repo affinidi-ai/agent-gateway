@@ -11,7 +11,9 @@ changes:
         sign-in, approved and never the primary administrator, and identified by the provider
         account (issuer and sub), never by email; the username is the first of the username
         claim, the email and sub that no other user holds and that is no user's id, and an
-        account for which none is free is refused with a 403 page. role_mapping maps a string or array claim
+        account for which none is free is refused with a 403 page. The email, first and last name
+        follow the ID token's claims, and a claim the token leaves out keeps the stored value, such
+        as one the user set in their profile. role_mapping maps a string or array claim
         to a gateway role at every sign-in, raising or lowering it and ending the user's other
         sessions when it changes, and refuses unmapped accounts by default. required_claims
         binds the deployment to one tenant at the provider and is required unless
@@ -19,10 +21,12 @@ changes:
         secret is a secret reference, never written into the file, and a field oidc.json does
         not define stops startup. The provider's endpoints are reached under the Configured
         egress policy, discovery is fetched once and cached, and a provider that cannot be
-        reached neither stops nor delays startup. Sign-in is always throttled per client, with a
-        lockout after repeated refused codes, and /oidc/login answers a request the browser says
-        is not a page it opens (Sec-Fetch-Dest other than document), such as an image another
-        site embeds, with a 400 page before it counts. Sign-ins raise the user.login and user.login_failed
+        reached neither stops nor delays startup. Sign-in is always throttled per client, by
+        default 10 requests a minute and a 15-minute lockout after 10 refused codes, numbers the
+        login_throttle block of oidc.json can change; /oidc/login, /oidc/initiate and
+        /oidc/callback answer a request the browser says is not a page it opens (Sec-Fetch-Dest
+        other than document), such as an image another site embeds, with a 400 page before it
+        counts. Sign-ins raise the user.login and user.login_failed
         events with login method oidc, and the login page shows one "Sign in with {label}"
         button. A gateway in OIDC mode refuses dashboard sessions that did not come from a
         sign-in at its provider, such as passkey or SAML sessions from before the switch.
@@ -84,13 +88,18 @@ changes:
         DELETE /v1/users/{user_id} now answers with an outcome of removed or disabled, so a
         client can tell that an OpenID Connect or SAML user's record was kept; a repeat delete
         of a kept record answers disabled. The user API returns sign_in_method (passkey, oidc or
-        saml) for every user, and the provider account (oidc or saml_id) on kept records only.
+        saml) and deleted for every user, and the provider account (oidc or saml_id) on kept
+        records only. PUT /v1/users/{user_id} restores a kept record only with status approved and
+        restore set to true; an approval without restore answers 409 user_deleted and changes
+        nothing, also when the delete lands while it runs, so an administrator working from a
+        page loaded before the delete cannot bring the user back unseen.
         In the dashboard the delete confirm step on the Users list and the Edit User page shows
         a visible notice for an OpenID Connect or SAML user that names the method, also on touch
         devices, and the success messages, the Notifications reject message included, follow
-        the outcome. A kept record shows its provider account. Approving a kept record again
-        raises user.approved, and user.deleted fires only for the delete that changed the
-        record.
+        the outcome. A kept record shows its provider account, deleted wording follows deleted
+        alone, and the Edit User page sends restore only for a record it loaded as deleted and
+        saves as Approved, showing the 409 message otherwise. Restoring a kept record raises
+        user.approved, and user.deleted fires only for the delete that changed the record.
   fixed: []
   removed: []
   security:
@@ -120,12 +129,12 @@ changes:
         approved was still handed a session. Delete now clears the user's profile and passkeys
         and keeps a disabled record under their SAML user ID, as it does for an OpenID Connect
         user under their provider account, so the next sign-in is refused with a 403 page
-        until an administrator approves the record again; that record does not count toward
-        the users limit, and approving it is checked against the limit. A SAML user whose
+        until an administrator restores the record; that record does not count toward the
+        users limit, and restoring it is checked against the limit. A SAML user whose
         asserted username another user holds, or is a user's id, gets their SAML user ID as
         username instead.
-        Every delete now also revokes the user's access tokens, including those whose secret
-        they created or rotated for others, ends their sessions and removes their uploaded
+        Every delete now also revokes the user's access tokens, including those for others whose
+        secret they created or last rotated, ends their sessions and removes their uploaded
         avatar files. Administrator updates and deletes now write by user id under the same
         lock as sign-ins, so neither overwrites the other, a passkey sign-in or avatar upload
         overtaken by a delete no longer brings the user back, and a profile update overtaken by
@@ -146,6 +155,17 @@ changes:
         those older than the lifetime end at the first start. A value of 0 or above 1440 stops
         startup with an error.
   breaking:
+    - timestamp: '2026-11-30T10:30:00Z'
+      title: Revoke service tokens a deleted user created or last rotated
+      description: >-
+        Deleting a user now also revokes every access token for another owner, such as a service
+        account, whose secret that user created or last rotated, with the tokens delegated from
+        those, so a person who leaves keeps no working copy of a secret they were handed. A
+        service that uses such a token stops authenticating when the person is deleted. Before
+        deleting a person, have an administrator rotate those tokens and give the services the new
+        secrets; a token someone else rotated last keeps working. A delete that fails after
+        revoking the tokens leaves them revoked and the user in place, and retrying it completes
+        it. See docs/ACCESS_TOKENS.md.
     - timestamp: '2026-11-27T14:00:00Z'
       title: Answer a user delete with 200 and its outcome instead of 204
       description: >-

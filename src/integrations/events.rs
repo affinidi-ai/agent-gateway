@@ -69,11 +69,11 @@ const VARIABLES: &[VariableSpec] = &[
     var("USER_EMAIL", "User Email", "Email of the user, when known"),
     var("USER_ROLE", "User Role", "Role of the user"),
     var("USER_STATUS", "User Status", "Status of the user"),
-    var("LOGIN_METHOD", "Login Method", "How the user signed in, or tried to: passkey or saml"),
+    var("LOGIN_METHOD", "Login Method", "How the user signed in, or tried to: passkey, saml or oidc"),
     var(
         "FAILURE_REASON",
         "Failure Reason",
-        "Why the sign-in failed: invalid_credential, not_approved, unknown_user, saml_rejected, role_not_mapped or ambiguous_attribute",
+        "Why the sign-in failed: invalid_credential, not_approved, unknown_user, saml_rejected, role_not_mapped, ambiguous_attribute, oidc_rejected or claim_not_allowed",
     ),
     var("CP_ID", "Connection Point ID", "ID of the connection point"),
     var("CP_NAME", "Connection Point Name", "Name of the connection point"),

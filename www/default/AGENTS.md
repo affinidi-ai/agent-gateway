@@ -2053,9 +2053,17 @@ kept user's provider account and the deleted notice on the Edit User page.
   `successMessage` built from the answer.
 - A kept record shows its provider account (`oidc` or `saml_id`) under the username in the
   Users list (`users-kept-account-<user_id>`), in the detail modal
-  (`users-modal-kept-account`, headed "Deleted:" while the record is disabled and "Provider
-  account:" once approved again) and on the Edit User page (`edit-user-kept-account`), and the
-  Edit User page shows `edit-user-deleted-notice` for a disabled user bound to one.
+  (`users-modal-kept-account`, headed "Deleted:" while the user's `deleted` is `true` and
+  "Provider account:" once restored) and on the Edit User page (`edit-user-kept-account`), and
+  the Edit User page shows `edit-user-deleted-notice` while `deleted` is `true`. Deleted wording
+  follows `deleted` alone (`isDeletedKeptUser`), never `status`, so a user who is only disabled
+  never shows it.
+- Restoring: the Edit User page builds its `PUT` body with `userUpdateBody`, which adds
+  `restore: true` only when the record it loaded was `deleted` and the form's status is Approved.
+  The gateway refuses any other approval of a deleted record with `409` (`user_deleted`), and the
+  page shows that message in its error banner. The Users list's Approve (shown for `new` users)
+  and the Notifications page's approve never send `restore`, and show the same message when the
+  user was deleted meanwhile.
 
 ## Confirm popover
 
