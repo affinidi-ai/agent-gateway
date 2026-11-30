@@ -38,9 +38,11 @@ Feature: Caller presentation receiver
     And managed agent "bravo" received exactly 1 request
 
   Scenario: A request the gateway sends again carries a new presentation addressed to the Target
-    Given the surface retries a Target answer of 503 once
+    Given the surface requires "API Key" source authentication
+    And the surface derives the inbound identity from the API key the caller presents
+    And the surface retries a Target answer of 503 once
     And managed agent "bravo" is unavailable for its first request
-    When the caller sends a request with its agent identity and a presentation of a credential it issued itself
+    When the caller sends a request to the surface with a valid API key and a presentation of a credential it issued itself
     Then the response status is 200
     And managed agent "bravo" received exactly 2 requests
     And every presentation managed agent "bravo" received is addressed to it
