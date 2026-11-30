@@ -5398,9 +5398,10 @@ async fn proxy_charged_request(
     // Skipped on public/discovery paths (`is_public_path`): source auth is
     // bypassed there, so no JWT claims exist and there is no caller identity to
     // resolve — mirrors the Trust Check and surface OPA discovery bypasses.
+    // It replaces an identity the request body presented, as `from_api_key`
+    // does, so a token caller cannot trade its token for a presentation's DID.
     if caller_identified
         && !crate::proxy::paths::is_public_request(method.as_str(), uri.path())
-        && identity_result.is_none()
         && let Some(inbound_identity @ crate::source_auth::ManagedIdentityConfig::FromJwtClaim { .. }) = state
             .surface
             .inbound_identity()
@@ -11566,9 +11567,10 @@ async fn handle_fabric_request_inner(
     // Skipped on public/discovery paths (`is_public_path`): source auth is
     // bypassed there, so no JWT claims exist and there is no caller identity to
     // resolve — mirrors the Trust Check and surface OPA discovery bypasses.
+    // It replaces an identity the request body presented, as `from_api_key`
+    // does, so a token caller cannot trade its token for a presentation's DID.
     if caller_identified
         && !crate::proxy::paths::is_public_request(method.as_str(), uri.path())
-        && identity_result.is_none()
         && let Some(inbound_identity @ crate::source_auth::ManagedIdentityConfig::FromJwtClaim { .. }) = state
             .surface
             .inbound_identity()

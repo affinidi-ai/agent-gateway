@@ -9,8 +9,10 @@ changes:
         A Target now receives the DID the surface's inbound identity resolved for the caller
         in x-caller-did, with or without a policy on the surface, instead of anonymous.
         x-caller-identity-source now says how that DID was established: verified-presentation
-        for a verified identity presentation, gateway-computed for a DID the gateway derived,
-        and self-presented for a DID the request only asserts. The Managed Agent's own DID is
+        for an identity presentation from a trust anchor, gateway-computed for a DID the gateway
+        derived, and self-presented for a DID the request only asserts or a presentation no
+        trust anchor vouches for. On a from_jwt_claim surface the JWT-derived DID now wins over
+        an identity presentation the caller sends, as an API key's DID does on from_api_key. The Managed Agent's own DID is
         never told as the caller's, and x-caller-dna-uai is sent only beside the DID its Agent
         DNA came with. The transit token, Transit Point policy input and response policy input
         are unchanged.

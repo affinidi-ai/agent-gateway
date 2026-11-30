@@ -2302,7 +2302,9 @@ Requires a `jwt_bearer` source auth method on the same surface, so the token is 
 verified before the DID is derived. On a direct or fabric-routed Access Point, a caller whose
 credential is missing or invalid, for any method, is refused with `401` before the target is
 called; a caller verified by another method, such as an API key, is served with no identity (see
-[Several methods on one Access Point](#several-methods-on-one-access-point)). On a Transit
+[Several methods on one Access Point](#several-methods-on-one-access-point)). A token caller's
+DID is the one its token's claim derives, never one the request body asserts: it replaces an
+identity presentation or a credential extension the caller sends, as `from_api_key` does. On a Transit
 Point's own identity it requires the Transit Point's `source_auth` to be `jwt_bearer` instead,
 and reads the token the Transit Point verified; see
 [Transit Point identity from its caller](#transit-point-identity-from-its-caller).
@@ -2332,9 +2334,9 @@ On a request an Access Point forwards to a URL Target, the gateway sets `x-calle
 
 | `x-caller-identity-source` | When |
 | --- | --- |
-| `verified-presentation` | The inbound identity came from an identity presentation that verified (`vp` or `vp_unanchored`). |
+| `verified-presentation` | The inbound identity came from an identity presentation that verified and whose issuer is a trust anchor (`vp`). |
 | `gateway-computed` | The gateway derived the DID from the caller's credential or fields (`source_auth` or `unverified`), or the caller is `anonymous`. |
-| `self-presented` | The DID is one the request asserts. |
+| `self-presented` | The DID is one the request asserts, or comes from a presentation no trust anchor vouches for (`vp_unanchored`). Such a presentation is not bound to the request, so it may be a copy of another caller's (see [Who an identity presentation is for](#who-an-identity-presentation-is-for)). A direct request's presentation is always `vp_unanchored`. |
 
 `x-caller-dna-uai` is the UAI of the Agent DNA in `input.agent`, sent only beside the DID that
 DNA came with (`input.agent.did`), never beside another; a gateway built without the `didwebvh`

@@ -32,7 +32,7 @@ Feature: The caller DID a Target is told
     And managed agent "bravo" received header "x-caller-did" with value "anonymous"
     And managed agent "bravo" received header "x-caller-identity-source" with value "gateway-computed"
 
-  Scenario: A surface tells its managed agent the DID of a caller's verified presentation
+  Scenario: A surface tells its managed agent the DID of a caller's unanchored presentation as self-presented
     Given an A2A surface targeting managed agent "bravo"
     And the surface has managed identity enabled
     And managed agent "bravo" response contains the agent-identity extension
@@ -41,7 +41,7 @@ Feature: The caller DID a Target is told
     When the caller sends a request with a presentation of a credential it issued itself
     Then the response status is 200
     And managed agent "bravo" received header "x-caller-did" with the DID of the caller's presentation
-    And managed agent "bravo" received header "x-caller-identity-source" with value "verified-presentation"
+    And managed agent "bravo" received header "x-caller-identity-source" with value "self-presented"
 
   Scenario: A surface without an inbound identity tells its managed agent a DID the caller asserts as self-presented
     Given an A2A surface targeting managed agent "bravo"

@@ -2770,6 +2770,12 @@ pub(crate) fn build_valid_api_key_source_auth_header(world: &SurfaceWorld) -> (S
     api_key_source_auth(world)
 }
 
+pub(crate) fn build_valid_token_source_auth_header(world: &SurfaceWorld) -> (String, String) {
+    let token =
+        create_valid_jwt_for_issuer_with_audience(get_jwt_source_auth_issuer(world), caller_token_audience(world));
+    ("Authorization".to_string(), format!("Bearer {token}"))
+}
+
 #[when("the caller sends a request to the surface with an invalid API key")]
 async fn request_with_invalid_api_key(world: &mut SurfaceWorld) {
     let header = build_api_key_source_auth_header(world, "bdd-invalid-api-key".to_string());

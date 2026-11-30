@@ -29,12 +29,13 @@ pub enum IdentitySource {
     /// authenticated (`from_jwt_claim`, `from_api_key`) or from `x-identity`
     /// fields. Also the label of an `anonymous` caller.
     GatewayComputed,
-    /// The request asserts the DID, for example in its A2A metadata, and the
-    /// gateway has not verified it. The transit token and response policy also
-    /// use it for any DID the inbound identity resolved.
+    /// The request asserts the DID, for example in its A2A metadata, or carries
+    /// an identity presentation no trust anchor vouches for, which is not bound
+    /// to the request and could be a replayed copy. The transit token and
+    /// response policy also use it for any DID the inbound identity resolved.
     SelfPresented,
-    /// The caller proved control of the DID with an identity presentation that
-    /// verified, anchored or not; an unanchored one says nothing of its issuer.
+    /// The DID comes from an identity presentation that verified and whose
+    /// issuer is a trust anchor.
     VerifiedPresentation,
     /// The request arrived over Fabric, and the caller DID comes from a
     /// presentation one of the connection's issuers signed: the peer gateway
@@ -136,9 +137,8 @@ impl CallerIdentity {
                 .map(|did| (did, identity.verification))
         });
         let caller = match resolved {
-            Some((did, IdentityVerification::Vp | IdentityVerification::VpUnanchored)) => {
-                Self::from_verified_presentation(did.to_string(), None, None)
-            }
+            Some((did, IdentityVerification::Vp)) => Self::from_verified_presentation(did.to_string(), None, None),
+            Some((did, IdentityVerification::VpUnanchored)) => Self::from_self_presented(did.to_string(), None, None),
             Some((did, IdentityVerification::SourceAuth | IdentityVerification::Unverified)) => {
                 Self::from_gateway_computed(did.to_string(), HashMap::new())
             }
@@ -588,7 +588,7 @@ mod tests {
         use crate::surface_context::IdentityVerification;
         for (verification, source) in [
             (IdentityVerification::Vp, "verified-presentation"),
-            (IdentityVerification::VpUnanchored, "verified-presentation"),
+            (IdentityVerification::VpUnanchored, "self-presented"),
             (IdentityVerification::SourceAuth, "gateway-computed"),
             (IdentityVerification::Unverified, "gateway-computed"),
         ] {
