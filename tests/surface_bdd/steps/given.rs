@@ -1342,6 +1342,56 @@ async fn managed_agent_holds_a_transit_token_for_another_surface(
     ));
 }
 
+#[given("the gateway's transit token key file has been replaced with a new key")]
+fn transit_token_key_file_replaced(world: &mut SurfaceWorld) {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let vc_keys = world
+        .infra
+        .as_ref()
+        .expect("scenario infra must exist")
+        ._temp_dir
+        .path()
+        .join("_storage/vc_keys");
+    let key_file = vc_keys.join("transit_token_key.json");
+    let replacement = serde_json::json!({
+        "kid": format!("replaced-{}", hex::encode(rand::random::<[u8; 8]>())),
+        "key": hex::encode(rand::random::<[u8; 32]>()),
+    });
+    let staged = vc_keys.join("transit_token_key.json.new");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&staged)
+        .expect("stage the replacement transit token key");
+    file.write_all(replacement.to_string().as_bytes())
+        .expect("write the replacement transit token key");
+    file.sync_all()
+        .expect("flush the replacement transit token key");
+    std::fs::rename(&staged, &key_file).expect("replace the transit token key file");
+}
+
+#[given(expr = "managed agent {string} holds its transit token signed again with the key on disk")]
+fn managed_agent_holds_its_transit_token_signed_again(
+    world: &mut SurfaceWorld,
+    agent_name: String,
+) {
+    world
+        .actors
+        .expect_target_kind(&agent_name, TargetActorKind::ManagedAgent);
+    let token = world
+        .transit_token
+        .clone()
+        .expect("the managed agent must hold a transit token");
+    world.transit_token = Some(crate::steps::when::reissued_transit_token(
+        world,
+        &token,
+        serde_json::json!({}),
+    ));
+}
+
 #[given(expr = "managed agent {string} holds a transit token whose signature was altered")]
 async fn managed_agent_holds_a_transit_token_with_an_altered_signature(
     world: &mut SurfaceWorld,

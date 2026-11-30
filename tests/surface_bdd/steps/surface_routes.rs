@@ -80,6 +80,20 @@ async fn operator_has_reloaded_while_surfaces_unreadable(world: &mut SurfaceWorl
     world.admin_response = Some(reload.expect("reload the configuration"));
 }
 
+#[given("the operator has reloaded the configuration")]
+async fn operator_has_reloaded_the_configuration(world: &mut SurfaceWorld) {
+    ensure_admin_session(world).await;
+    let reload = world
+        .admin_client
+        .as_ref()
+        .expect("the operator must be signed in")
+        .send_recorded_json::<()>(reqwest::Method::POST, "/v1/config/reload", None)
+        .await
+        .expect("reload the configuration");
+    assert_eq!(reload.status, 200, "{reload:?}");
+    world.admin_response = Some(reload);
+}
+
 #[when(expr = "the operator changes the description of surface {string}")]
 async fn operator_changes_description(
     world: &mut SurfaceWorld,
