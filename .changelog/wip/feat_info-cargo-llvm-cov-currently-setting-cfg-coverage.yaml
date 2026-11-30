@@ -1,0 +1,16 @@
+branch: feat/info-cargo-llvm-cov-currently-setting-cfg-coverage
+changes:
+  added: []
+  changed: []
+  fixed:
+    - timestamp: '2026-11-30T00:00:00Z'
+      title: Give the CI coverage job swap and no debuginfo to stop runner shutdowns
+      description: >-
+        The coverage job still ran out of memory compiling the instrumented
+        gateway binary with two parallel jobs, and the runner was shut down part
+        way through the build (exit 143), so pull requests needed re-runs. The
+        job now adds 16 GB of swap before building and builds the gateway crate
+        without debug info, which coverage reporting does not use.
+  removed: []
+  security: []
+  breaking: []
