@@ -267,7 +267,7 @@ managed-agent elements ask about the managed agent calling out, see
 [`docs/POLICY.md`](docs/POLICY.md#self-recognition-check)) → gateway OPA →
 surface OPA → Transit Point OPA → MCP tool gating (`tools/call`) → delegated credential base path check → credential injection →
 forward (the identity presentation sent names the destination's origin as its receiver, or the
-peer's Gateway DID for a `fabric://` Transit Point; a `proxy://` Transit Point is answered by its MCP Proxy, whose backend gets only a
+peer's Connection Point DID for a `fabric://` Transit Point; a `proxy://` Transit Point is answered by its MCP Proxy, whose backend gets only a
 `consent_mode: external` grant) → answer identity check (a `fabric://` destination on a surface
 with a managed identity, as on the Target path; see
 [`docs/FABRIC.md`](docs/FABRIC.md)) → response and agent-card rewrite → metrics. A discovery read (a `GET` or `HEAD` of a discovery document on the Transit Point) runs

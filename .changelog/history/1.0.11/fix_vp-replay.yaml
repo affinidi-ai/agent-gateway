@@ -20,9 +20,8 @@ changes:
         that the surface does not inject. Every verifier refuses an audit-only copy, and
         a Fabric verifier refuses a presentation addressed to another gateway, so an addressed
         copy taken from a peer or an audit integration can no longer be presented as the agent
-        there. Direct paths, the STS token endpoint and fetched agent cards accept any other
-        `domain`. Presentations
-        without a `domain` are still accepted, so older gateways and clients keep working.
+        there. Fetched agent cards accept any other `domain`, and over Fabric presentations
+        without a `domain` are still accepted, so older gateways keep working.
     - timestamp: '2026-11-24T00:00:00Z'
       title: Address Fabric answers' identity presentations to the calling gateway
       description: >-

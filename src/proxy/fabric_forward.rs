@@ -109,6 +109,20 @@ impl FabricForwardError {
                 | Self::CapacityReached
         )
     }
+
+    /// Whether the request was never handed to the mediator, so the remote
+    /// gateway cannot have received it. A reply that could not be picked up
+    /// and a full stream cap are not: the request may have been sent.
+    pub(crate) fn was_never_dispatched(&self) -> bool {
+        matches!(
+            self,
+            Self::ListenerManagerUnavailable
+                | Self::GatewayNotConnected(_)
+                | Self::GatewayDidNotFound(_)
+                | Self::PeerDidMismatch(_)
+                | Self::SendFailed(_)
+        )
+    }
 }
 
 /// The paths a remote gateway answers as a public agent card read, in the
@@ -1002,6 +1016,28 @@ pub(crate) fn refused_injected_credential(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_request_never_handed_to_the_mediator_was_never_dispatched() {
+        let gateway = || "gw-b".to_string();
+        for error in [
+            FabricForwardError::ListenerManagerUnavailable,
+            FabricForwardError::GatewayNotConnected(gateway()),
+            FabricForwardError::GatewayDidNotFound(gateway()),
+            FabricForwardError::PeerDidMismatch(gateway()),
+            FabricForwardError::SendFailed(gateway()),
+        ] {
+            assert!(error.was_never_dispatched(), "{error:?}");
+        }
+        for error in [
+            FabricForwardError::ReplyNotReceived(gateway()),
+            FabricForwardError::CapacityReached,
+            FabricForwardError::NoResponse(gateway()),
+            FabricForwardError::StreamingUnavailable,
+        ] {
+            assert!(!error.was_never_dispatched(), "{error:?}");
+        }
+    }
 
     /// A remote answer to one card path: a status, a body, and whether the
     /// remote gateway refused the request itself.

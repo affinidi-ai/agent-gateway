@@ -818,9 +818,10 @@ async fn serve_token_endpoint(
             {
                 record_attempt(state, throttle_client.as_deref(), caller, throttle_now);
             }
-            // A server fault is `error`; every client-side rejection (bad client,
-            // policy/target/scope/grant denial, malformed request) is `denied`.
-            let result = if matches!(e, StsError::ServerError(_)) {
+            // A server fault or a store that cannot record (`503`) is `error`;
+            // every client-side rejection (bad client, policy/target/scope/grant
+            // denial, a client over its limit, malformed request) is `denied`.
+            let result = if matches!(e, StsError::ServerError(_) | StsError::TemporarilyUnavailable(_)) {
                 "error"
             } else {
                 "denied"
@@ -1681,19 +1682,25 @@ async fn handle_jwt_bearer(
 async fn admit_presentations(
     presented: &crate::identity::ssi::vp_replay::Presented
 ) -> Result<crate::identity::ssi::vp_replay::Admitted, StsError> {
-    use crate::identity::ssi::vp_replay::VpRefusal;
     crate::identity::ssi::vp_replay::admit(crate::identity::ssi::vp_replay::FLOW_STS, presented)
         .await
         .map_err(|refusal| {
             tracing::warn!(?refusal, "STS: VP subject_token not admitted");
-            match refusal {
-                VpRefusal::Duplicate => StsError::InvalidGrant(VP_REPLAY_REFUSED.to_string()),
-                VpRefusal::HolderLimit => StsError::TooManyRequests("too many VP subject tokens".to_string()),
-                VpRefusal::Unavailable | VpRefusal::TotalLimit => {
-                    StsError::TemporarilyUnavailable("VP subject tokens cannot be recorded".to_string())
-                }
-            }
+            presentation_not_admitted(refusal)
         })
+}
+
+/// The token-endpoint error for a VP subject_token the replay record did not
+/// admit.
+fn presentation_not_admitted(refusal: crate::identity::ssi::vp_replay::VpRefusal) -> StsError {
+    use crate::identity::ssi::vp_replay::VpRefusal;
+    match refusal {
+        VpRefusal::Duplicate => StsError::InvalidGrant(VP_REPLAY_REFUSED.to_string()),
+        VpRefusal::HolderLimit => StsError::TooManyRequests("too many VP subject tokens".to_string()),
+        VpRefusal::Unavailable | VpRefusal::TotalLimit => {
+            StsError::TemporarilyUnavailable("VP subject tokens cannot be recorded".to_string())
+        }
+    }
 }
 
 async fn verify_assertion(
@@ -5008,5 +5015,45 @@ mod tests {
             .await
             .expect_err("a gateway-issued ID-JAG is redeemed through jwt-bearer, never exchanged");
         assert!(matches!(err, StsError::UnsupportedTokenType(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn a_vp_subject_token_not_admitted_maps_to_its_token_endpoint_error() {
+        use crate::identity::ssi::vp_replay::VpRefusal;
+
+        let replayed = presentation_not_admitted(VpRefusal::Duplicate);
+        assert_eq!(replayed.error_code(), "invalid_grant");
+        assert_eq!(replayed.description(), VP_REPLAY_REFUSED);
+        assert_eq!(replayed.http_status(), axum::http::StatusCode::BAD_REQUEST);
+
+        let over_limit = presentation_not_admitted(VpRefusal::HolderLimit);
+        assert_eq!(over_limit.error_code(), "temporarily_unavailable");
+        assert_eq!(over_limit.http_status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+
+        for refusal in [VpRefusal::TotalLimit, VpRefusal::Unavailable] {
+            let unrecorded = presentation_not_admitted(refusal);
+            assert_eq!(unrecorded.error_code(), "temporarily_unavailable", "{refusal:?}");
+            assert_eq!(unrecorded.http_status(), axum::http::StatusCode::SERVICE_UNAVAILABLE, "{refusal:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_vp_subject_token_presented_a_second_time_is_refused_as_already_used() {
+        use crate::identity::ssi::vp_replay::{Presented, replay_key};
+        let _store = crate::storage::single_use::use_on_this_thread(Some(
+            crate::storage::single_use::SingleUseStore::in_memory(),
+        ));
+        let signature = uuid::Uuid::new_v4();
+        let key = replay_key(&serde_json::json!({
+            "proofValue": multibase::encode(multibase::Base::Base58Btc, signature.as_bytes()),
+        }))
+        .expect("keyed");
+        let presented = Presented::new("did:example:holder", vec![key]);
+
+        assert!(admit_presentations(&presented).await.is_ok(), "the first use is admitted");
+        assert_eq!(
+            admit_presentations(&presented).await.err(),
+            Some(StsError::InvalidGrant(VP_REPLAY_REFUSED.to_string()))
+        );
     }
 }

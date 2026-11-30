@@ -1,17 +1,24 @@
 branch: fix/vp-receiver-binding
 changes:
-  added: []
+  added:
+    - timestamp: '2026-11-30T10:00:00Z'
+      title: Count refused agent presentations and the replay records a node holds
+      description: >-
+        `agent_gateway_vp_presentation_refused_total{flow,reason}` counts each agent Verifiable
+        Presentation refused, by where (`access_point`, `fabric_request`, `fabric_answer`, `sts`)
+        and why (`replay`, `domain_missing`, `domain_wrong`, `domain_label`, `lifetime`,
+        `store_unavailable`, `limit_total`, `limit_holder`). `agent_gateway_vp_proof_records` is a
+        gauge of the presentation proof records this node holds, against its limit of 250,000.
   changed:
     - timestamp: '2026-11-26T15:20:00Z'
-      title: Name the receiver in the domain of every agent presentation the gateway signs
+      title: Name the receiver of answer, MCP Proxy and Transit Point presentations
       description: >-
-        Every agent Verifiable Presentation the gateway signs now names its receiver in the proof's
-        `domain`: the peer's Connection Point DID on a Fabric request, the requesting peer's on a
-        Fabric answer, and the origin of the Target or Transit Point destination it is sent to. A
-        presentation sent to no verifying receiver (a direct answer to a caller, a request to one
-        of the gateway's own MCP Proxies) carries a reserved `urn:agent-gateway:label:` value
-        instead, and an audit-only copy keeps `urn:affinidi:audit-only`. The agent card
-        presentation stays without a domain.
+        An agent Verifiable Presentation the gateway signs for a direct answer to a caller now
+        carries the reserved label `urn:agent-gateway:label:answer` in its proof's `domain`, and
+        one sent to one of the gateway's own MCP Proxies (`proxy://`) carries
+        `urn:agent-gateway:label:proxy`, so no verifier accepts either as addressed to it. A
+        presentation sent to a Transit Point's `http` or `https` destination names that
+        destination's origin.
     - timestamp: '2026-11-27T12:00:00Z'
       title: Sign a new agent presentation for every retry the gateway sends to a Target
       description: >-
@@ -21,43 +28,62 @@ changes:
         not sent, and the caller gets the previous attempt's answer. Each presentation sent is
         recorded as `vp_injected`. On a `fabric://` Transit Point the peer gateway is looked up once,
         so the presentation names the gateway the request is sent to.
-  fixed: []
+    - timestamp: '2026-11-30T10:10:00Z'
+      title: Serve a Fabric answer without identity when its presentation can't be recorded
+      description: >-
+        When the calling gateway cannot record the presentation on a Fabric answer, because the
+        holder or the node is at its limit or the record cannot be written, the answer now gets
+        no identity from it instead of being refused with `502`: the agent is not stored, no
+        `identity_binding_verified` or `vp_injected` record is written, and the gateway logs a
+        `WARN` and counts it. The answer is then checked as one without a verified presentation,
+        so a surface's response identity rules may still refuse it. The Target has already acted
+        on the request, so a refusal would only lose its answer. A presentation already used still
+        refuses the answer with `502`, now recorded as `request_rejected` only.
+  fixed:
+    - timestamp: '2026-11-30T10:20:00Z'
+      title: Accept a resent presentation when nothing reached the Target
+      description: >-
+        The gateway now gives back an agent presentation's single-use claim, so the caller can send
+        it again, when a request ends before it reaches the Target: the payment continuation could
+        not be recorded, the request could not be prepared, a Target bound by external consent had
+        no grant to send, the Target connection failed on a Fabric request with no legacy MCP SSE
+        session tried first, a request over Fabric failed because the remote gateway was not
+        connected, its stream peer did not match, or the message could not be handed to the
+        mediator, or a paid
+        continuation was answered before forwarding. Before, such a resend was refused as already
+        used.
   removed: []
   security:
-    - timestamp: '2026-11-26T14:10:00Z'
-      title: Cap an agent presentation's lifetime at five minutes when verifying it
+    - timestamp: '2026-11-30T10:30:00Z'
+      title: Refuse agent presentations that carry more than four proofs
       description: >-
-        The gateway refuses an agent Verifiable Presentation whose proof expires more than five
-        minutes and 120 seconds from now, or whose proof was created more than 120 seconds ahead
-        of the gateway's clock. A proof with no expiry expires five minutes after it was created.
-        A trust agent whose clock runs more than 120 seconds fast has its presentations refused.
-    - timestamp: '2026-11-27T15:30:00Z'
-      title: Check that an agent presentation names this gateway as its receiver
-      description: >-
-        The gateway accepts an agent Verifiable Presentation only when its proof's `domain` names
-        a receiver it expects, built from configuration and never from the request's `Host`: an
-        origin of the inbound `external_urls` at an Access Point, the receiving Connection Point
-        DID over Fabric, and the gateway DID or one of its `alsoKnownAs` aliases at the token
-        exchange. A missing domain, a reserved label or another receiver is refused. Refusals are counted in `agent_gateway_vp_presentation_refused_total`.
-    - timestamp: '2026-11-27T18:00:00Z'
-      title: Refuse an agent presentation used a second time at this gateway
-      description: >-
-        The gateway records each agent Verifiable Presentation it admits, once per request, and
-        refuses a later request that presents the same presentation before it expires, at an Access
-        Point, over Fabric, on a Fabric answer and at the token exchange. A paid resend with the same
-        presentation is accepted after a refusal that took no money (402, 429 or 503) or a payment
-        given back, and a Fabric message redelivered unanswered is accepted again. A holder over its
-        limit gets 429, and a gateway that cannot record presentations answers 503. Records are kept
-        in this gateway's memory, so a restart forgets them.
+        An agent Verifiable Presentation with more than four proofs now fails verification before
+        any of its proofs is recorded, so one presentation cannot take a large share of the replay
+        record's limits. The gateway signs presentations with one proof.
   breaking:
     - timestamp: '2026-11-27T15:00:00Z'
       title: Refuse agent presentations whose domain does not name this gateway
       description: >-
         An agent Verifiable Presentation is now refused unless its proof's `domain`, a string or an
-        array, names this gateway: an origin of the inbound `external_urls` at an Access Point (none
-        configured refuses every one), and the gateway DID or one of its `alsoKnownAs` aliases at
-        the token exchange. A missing domain, a reserved label or another receiver refuses the
-        request with 422 at an Access Point, and a token exchange with `invalid_grant`. Over Fabric
-        the receiving Connection Point DID is checked as before. The agent card presentation is not
-        checked. Third-party agents must set `domain`, keep presentation lifetimes at five minutes
-        or less, and sign a new presentation for every retry, since a presentation is accepted once.
+        array, names this gateway, built from configuration and never from the request's `Host`:
+        an origin of the inbound `external_urls` at an Access Point (none configured refuses every
+        one), and the gateway DID or one of its `alsoKnownAs` aliases at the token exchange. A
+        missing domain, a reserved label, a value that is not a DID or an http(s) origin, or
+        another receiver refuses the request with 422 at an Access Point, and a token exchange
+        with `invalid_grant`. Over Fabric the receiving Connection Point DID is checked as before,
+        and a presentation with no domain is still accepted. The agent card presentation is not
+        checked. Migration: third-party agents must set `domain` to the Access Point's origin or
+        the gateway DID, and keep presentation lifetimes at five minutes or less.
+    - timestamp: '2026-11-27T18:00:00Z'
+      title: Accept each agent presentation once at this gateway
+      description: >-
+        The gateway records each agent Verifiable Presentation it admits, keyed by its proof's
+        signature bytes, and refuses a later request that presents it again before it expires: with
+        422 at an Access Point and on a Fabric request, 502 on a Fabric answer, and `invalid_grant`
+        ("VP subject_token was already used") at the token exchange. A holder over its limit gets
+        429 at an Access Point and on a Fabric request and `temporarily_unavailable` (429) at the
+        token exchange; a gateway that cannot record presentations answers 503, or
+        `temporarily_unavailable` (503). A resend is accepted after a refusal that took no money
+        (402, 429 or 503), a payment given back, or a Fabric message redelivered unanswered.
+        Records are kept in this node's memory, so a restart forgets them. Migration: sign a new
+        presentation for every request, retries included.

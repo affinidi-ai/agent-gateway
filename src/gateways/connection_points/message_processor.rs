@@ -6172,9 +6172,9 @@ async fn process_charged_forward_request(
                 };
                 match payment.charge(&admitted).await {
                     ControlFlow::Break(answer) => return axum_response_to_forward_result(answer.into_response()).await,
-                    ControlFlow::Continue(None) => admitted.release(),
                     ControlFlow::Continue(receipt) => {
-                        *gate_receipt = receipt.map(|receipt| (receipt, surface.channel_protocol()))
+                        admitted.release();
+                        *gate_receipt = receipt.map(|receipt| (receipt, surface.channel_protocol()));
                     }
                 }
                 return axum_response_to_forward_result(ModernDelegationError::Unpaid.response(request)).await;
@@ -7013,6 +7013,7 @@ async fn process_charged_forward_request(
                     )
                 });
                 if let Err(error) = recorded {
+                    admitted.release();
                     return axum_response_to_forward_result(
                         crate::proxy::credential_delegation::modern::ModernDelegationError::from(error).response(&prepared.request),
                     )
@@ -7039,6 +7040,7 @@ async fn process_charged_forward_request(
     let legacy_sse_credential_base =
         crate::proxy::credential_delegation::carries_delegated_meta_field(&surface, &body_bytes, &sender_meta_fields)
             .then_some(surface.target_endpoint());
+    let mut sse_reuse_attempted = false;
     if surface_protocol == crate::config::ChannelProtocol::Mcp && modern_request.is_none() && !body_bytes.is_empty() {
         // Check if a persistent session already exists (cheap read lock check)
         let has_session = {
@@ -7050,6 +7052,7 @@ async fn process_charged_forward_request(
         };
 
         if has_session {
+            sse_reuse_attempted = true;
             channel_info!(config_id, "GW2: Reusing persistent SSE session for {}", loggable::url(&target_url));
             let response_start = std::time::Instant::now();
 
@@ -7125,9 +7128,15 @@ async fn process_charged_forward_request(
     {
         let prepared = match req.build() {
             Ok(prepared) => prepared,
-            Err(_) => return axum_response_to_forward_result(crate::a2a::create_error_response(
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Failed to prepare modern MCP proxy request",
-            )).await,
+            Err(_) => {
+                if let Some((receipt, _)) = gate_receipt.as_ref() {
+                    receipt.revoke();
+                }
+                admitted.release();
+                return axum_response_to_forward_result(crate::a2a::create_error_response(
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Failed to prepare modern MCP proxy request",
+                )).await;
+            }
         };
         let vault = get_delegation_vault_store();
         let sent_token =
@@ -8459,6 +8468,12 @@ async fn process_charged_forward_request(
             Box::pin(process_response(response_body, response_headers)).await
         }
         Err(e) => {
+            if e.is_connect() && !sse_reuse_attempted {
+                if let Some((receipt, _)) = gate_receipt.as_ref() {
+                    receipt.revoke();
+                }
+                admitted.release();
+            }
             let e = e.without_url();
             channel_error!(
                 config_id,

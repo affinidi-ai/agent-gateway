@@ -534,10 +534,14 @@ for each agent presentation refused. `flow` is where: `access_point`, `fabric_re
 `fabric_answer` or `sts` (the token exchange). `reason` is why: `replay` (already used),
 `domain_missing`, `domain_wrong` (another receiver, or a `domain` that is not a DID or an http(s)
 origin), `domain_label` (a reserved `urn:agent-gateway:label:` value), `lifetime`,
-`store_unavailable`, `limit_total` or `limit_holder`. At an Access Point and on a Fabric request a
+`store_unavailable`, `limit_total` or `limit_holder`. `fabric_request` counts only `replay`,
+`store_unavailable`, `limit_total` and `limit_holder`: a Fabric request whose presentation fails
+verification, for its receiver or lifetime included, is not counted. At an Access Point a
 `lifetime` count is a presentation that failed verification, and the request goes on without a
-caller identity. Every other refused request there is also a `request_rejected` record (reason
-`extension_rejected`) in the audit log; the token exchange logs them only. See
+caller identity. On `fabric_answer` a `store_unavailable`, `limit_total` or `limit_holder` count is
+an answer that gets no identity from its presentation, which does not refuse it. Every other count on
+`access_point` or `fabric_request`, and a `replay` on `fabric_answer`, is also a `request_rejected`
+record (reason `extension_rejected`) in the audit log; the token exchange logs them only. See
 [Identity presentation receiver and single use](SOURCE_AUTH.md#identity-presentation-receiver-and-single-use).
 
 `agent_gateway_vp_proof_records` is a gauge of the presentation proof records this node holds. The

@@ -88,20 +88,108 @@ pub enum PresentationRefusal {
 #[error("the presentation proof has no proofValue or jws to key it by")]
 pub struct NoReplayKey;
 
-/// The replay key of a verified presentation's `proof`: SHA-256 of its
-/// `proofValue`, or of its `jws` when it has no `proofValue`.
-pub fn replay_key(proof: &Value) -> Result<VpReplayKey, NoReplayKey> {
-    let signature = match proof.get("proofValue") {
-        Some(proof_value) => proof_value.as_str(),
-        None => proof
-            .get("jws")
-            .and_then(Value::as_str),
+/// The most proofs one presentation may carry. The gateway signs one; each
+/// proof is a record of its own, so the count is bounded before any is
+/// claimed.
+pub const MAX_PRESENTATION_PROOFS: usize = 4;
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the presentation carries more than {} proofs", MAX_PRESENTATION_PROOFS)]
+pub struct TooManyProofs;
+
+/// Refuses a presentation that carries more than [`MAX_PRESENTATION_PROOFS`].
+pub fn check_proof_count(count: usize) -> Result<(), TooManyProofs> {
+    if count > MAX_PRESENTATION_PROOFS {
+        Err(TooManyProofs)
+    } else {
+        Ok(())
     }
-    .filter(|signature| !signature.is_empty())
-    .ok_or(NoReplayKey)?;
+}
+
+/// The replay key of a verified presentation's `proof`: SHA-256 of the
+/// signature bytes its multibase `proofValue` encodes, or, when it has no
+/// `proofValue`, the bytes of its `jws` signature segment. Keying the bytes
+/// rather than their text gives every encoding of one signature the same key.
+/// A P-256 ECDSA signature is keyed in its low-S form, since its high-S twin
+/// verifies too.
+pub fn replay_key(proof: &Value) -> Result<VpReplayKey, NoReplayKey> {
+    let (signature, p256) = match proof.get("proofValue") {
+        Some(proof_value) => (
+            proof_value
+                .as_str()
+                .and_then(|value| multibase::decode(value).ok())
+                .map(|(_, bytes)| bytes)
+                .ok_or(NoReplayKey)?,
+            names_p256_suite(proof),
+        ),
+        None => {
+            let (header, signature) = proof
+                .get("jws")
+                .and_then(Value::as_str)
+                .and_then(jws_parts)
+                .ok_or(NoReplayKey)?;
+            (
+                signature,
+                header
+                    .get("alg")
+                    .and_then(Value::as_str)
+                    == Some("ES256"),
+            )
+        }
+    };
+    if signature.is_empty() {
+        return Err(NoReplayKey);
+    }
+    let signature = if p256 {
+        low_s_p256(&signature).unwrap_or(signature)
+    } else {
+        signature
+    };
     Ok(VpReplayKey {
-        digest: Sha256::digest(signature.as_bytes()).into(),
+        digest: Sha256::digest(signature).into(),
     })
+}
+
+/// Whether a Data Integrity `proof` names a suite signed with P-256 ECDSA.
+fn names_p256_suite(proof: &Value) -> bool {
+    let text = |name: &str| {
+        proof
+            .get(name)
+            .and_then(Value::as_str)
+    };
+    matches!(text("cryptosuite"), Some("ecdsa-rdfc-2019" | "ecdsa-jcs-2019"))
+        || text("type") == Some("EcdsaSecp256r1Signature2019")
+}
+
+/// The JOSE header and signature bytes of a compact JWS, detached or not.
+fn jws_parts(jws: &str) -> Option<(Value, Vec<u8>)> {
+    let mut segments = jws.split('.');
+    let (Some(header), Some(_), Some(signature), None) =
+        (segments.next(), segments.next(), segments.next(), segments.next())
+    else {
+        return None;
+    };
+    let header = serde_json::from_slice(&base64url(header)?).ok()?;
+    Some((header, base64url(signature)?))
+}
+
+fn base64url(segment: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(segment)
+        .ok()
+}
+
+/// The low-S form of a 64-byte P-256 signature; `None` when it is not one.
+fn low_s_p256(signature: &[u8]) -> Option<Vec<u8>> {
+    let signature = p256::ecdsa::Signature::from_slice(signature).ok()?;
+    Some(
+        signature
+            .normalize_s()
+            .unwrap_or(signature)
+            .to_bytes()
+            .to_vec(),
+    )
 }
 
 /// The proofs one claim recorded. [`VpReplay::release`] takes it to forget
@@ -266,13 +354,15 @@ pub fn install() {
     REPLAY.get_or_init(|| VpReplay::new(VpReplayLimits::default()));
 }
 
-#[cfg(test)]
-pub(crate) fn install_for_tests() {
-    install();
-}
-
+#[cfg(not(test))]
 fn global() -> Option<&'static VpReplay> {
     REPLAY.get()
+}
+
+/// Tests share one replay record, opened on first use.
+#[cfg(test)]
+fn global() -> Option<&'static VpReplay> {
+    Some(REPLAY.get_or_init(|| VpReplay::new(VpReplayLimits::default())))
 }
 
 /// How many proof records this node holds at once, and how many one holder
@@ -612,4 +702,203 @@ impl Budget {
 
 fn unix_now() -> u64 {
     u64::try_from(Utc::now().timestamp()).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::single_use::{SingleUseStore, ThreadStoreGuard, use_on_this_thread};
+    use serde_json::json;
+
+    const NOW: u64 = 1_800_000_000;
+
+    fn key(byte: u8) -> VpReplayKey {
+        VpReplayKey { digest: [byte; 32] }
+    }
+
+    fn replay(
+        total: usize,
+        per_holder: usize,
+    ) -> VpReplay {
+        VpReplay::new(VpReplayLimits { total, per_holder })
+    }
+
+    fn own_store() -> ThreadStoreGuard {
+        use_on_this_thread(Some(SingleUseStore::in_memory()))
+    }
+
+    async fn claim(
+        replay: &VpReplay,
+        keys: &[VpReplayKey],
+        holder: &str,
+        now: u64,
+    ) -> Result<Vec<[u8; 32]>, VpRefusal> {
+        replay
+            .claim_at(FLOW_ACCESS_POINT, keys, holder, now)
+            .await
+            .map(|admission| admission.keys)
+    }
+
+    #[tokio::test]
+    async fn a_proof_is_admitted_once_and_refused_as_a_duplicate_after() {
+        let _store = own_store();
+        let replay = replay(10, 10);
+
+        assert_eq!(claim(&replay, &[key(1)], "did:example:a", NOW).await, Ok(vec![[1; 32]]));
+        assert_eq!(claim(&replay, &[key(1)], "did:example:b", NOW + 1).await, Err(VpRefusal::Duplicate));
+    }
+
+    #[tokio::test]
+    async fn a_released_claim_is_admitted_again() {
+        let _store = own_store();
+        let replay = replay(10, 10);
+        let admission = replay
+            .claim_at(FLOW_ACCESS_POINT, &[key(2)], "did:example:a", NOW)
+            .await
+            .expect("first use");
+
+        replay.release(admission);
+
+        assert_eq!(claim(&replay, &[key(2)], "did:example:a", NOW).await, Ok(vec![[2; 32]]));
+    }
+
+    #[tokio::test]
+    async fn a_holder_over_its_limit_is_refused_until_its_window_ends() {
+        let _store = own_store();
+        let replay = replay(10, 2);
+
+        assert_eq!(claim(&replay, &[key(1), key(2)], "did:example:a", NOW).await, Ok(vec![[1; 32], [2; 32]]));
+        assert_eq!(claim(&replay, &[key(3)], "did:example:a", NOW + 1).await, Err(VpRefusal::HolderLimit));
+        assert_eq!(claim(&replay, &[key(3)], "did:example:b", NOW + 1).await, Ok(vec![[3; 32]]));
+        assert_eq!(
+            claim(&replay, &[key(4)], "did:example:a", NOW + HOLDER_WINDOW_SECS).await,
+            Ok(vec![[4; 32]])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_full_record_is_refused_until_its_records_expire() {
+        let _store = own_store();
+        let replay = replay(2, 10);
+
+        assert_eq!(claim(&replay, &[key(1)], "did:example:a", NOW).await, Ok(vec![[1; 32]]));
+        assert_eq!(claim(&replay, &[key(2)], "did:example:b", NOW).await, Ok(vec![[2; 32]]));
+        assert_eq!(claim(&replay, &[key(3)], "did:example:c", NOW + 1).await, Err(VpRefusal::TotalLimit));
+        assert_eq!(claim(&replay, &[key(3)], "did:example:c", NOW + RECORD_SECS).await, Ok(vec![[3; 32]]));
+    }
+
+    #[tokio::test]
+    async fn a_proof_repeated_in_one_claim_is_recorded_once() {
+        let _store = own_store();
+        let replay = replay(10, 1);
+
+        assert_eq!(claim(&replay, &[key(5), key(5)], "did:example:a", NOW).await, Ok(vec![[5; 32]]));
+    }
+
+    #[tokio::test]
+    async fn a_claim_dropped_before_it_completes_leaves_nothing_recorded() {
+        let _store = own_store();
+        let replay = replay(10, 10);
+        let holder: [u8; 32] = Sha256::digest(b"did:example:a").into();
+        let store = single_use::global().expect("the thread's store");
+        for (byte, recorded) in [(6_u8, 0_usize), (7, 1)] {
+            let digest = [byte; 32];
+            replay
+                .reserve(&[digest], &holder, NOW, NOW + RECORD_SECS)
+                .expect("reserved");
+            if recorded == 1 {
+                assert_eq!(
+                    store
+                        .record_unique(Namespace::VpProof, &digest, NOW + RECORD_SECS, NOW)
+                        .await
+                        .ok(),
+                    Some(true)
+                );
+            }
+
+            drop(PendingClaim {
+                replay: &replay,
+                keys: vec![digest],
+                recorded,
+            });
+
+            assert_eq!(claim(&replay, &[key(byte)], "did:example:a", NOW).await, Ok(vec![digest]));
+        }
+    }
+
+    #[test]
+    fn a_proof_without_a_signature_has_no_replay_key() {
+        for proof in [
+            json!({}),
+            json!({ "proofValue": "" }),
+            json!({ "proofValue": "z" }),
+            json!({ "proofValue": "z0OIl" }),
+            json!({ "proofValue": 7 }),
+            json!({ "jws": "" }),
+            json!({ "jws": "e30..AAAA.extra" }),
+        ] {
+            assert_eq!(replay_key(&proof), Err(NoReplayKey), "{proof}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_proof_value_encoded_again_is_refused_as_a_duplicate() {
+        let _store = own_store();
+        let replay = replay(10, 10);
+        let signature = [9_u8; 64];
+        let base58 = json!({ "proofValue": multibase::encode(multibase::Base::Base58Btc, signature) });
+        let base64url = json!({ "proofValue": multibase::encode(multibase::Base::Base64Url, signature) });
+        assert_ne!(base58, base64url);
+
+        let first = replay_key(&base58).expect("keyed");
+        let second = replay_key(&base64url).expect("keyed");
+
+        assert_eq!(first, second);
+        assert_eq!(claim(&replay, &[first], "did:example:a", NOW).await, Ok(vec![first.digest]));
+        assert_eq!(claim(&replay, &[second], "did:example:a", NOW).await, Err(VpRefusal::Duplicate));
+    }
+
+    #[test]
+    fn a_jws_proof_is_keyed_by_its_signature_bytes() {
+        use base64::Engine;
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        let signature = [3_u8; 64];
+        let jws = format!("{}..{}", encode(br#"{"alg":"EdDSA","b64":false}"#), encode(&signature));
+        let proof_value = multibase::encode(multibase::Base::Base58Btc, signature);
+
+        assert_eq!(replay_key(&json!({ "jws": jws })), replay_key(&json!({ "proofValue": proof_value })));
+    }
+
+    #[test]
+    fn a_p256_signature_and_its_high_s_twin_have_one_replay_key() {
+        use p256::ecdsa::signature::Signer;
+        let signing_key = p256::ecdsa::SigningKey::from_slice(&[7_u8; 32]).expect("a P-256 key");
+        let signature: p256::ecdsa::Signature = signing_key.sign(b"presentation");
+        let low = signature
+            .normalize_s()
+            .unwrap_or(signature);
+        let (r, s) = low.split_scalars();
+        let high = p256::ecdsa::Signature::from_scalars(r, -s).expect("a high-S signature");
+        assert_ne!(low, high);
+        let proof = |signature: &p256::ecdsa::Signature| {
+            json!({
+                "type": "DataIntegrityProof",
+                "cryptosuite": "ecdsa-rdfc-2019",
+                "proofValue": multibase::encode(multibase::Base::Base58Btc, signature.to_bytes()),
+            })
+        };
+
+        assert_eq!(replay_key(&proof(&low)), replay_key(&proof(&high)));
+    }
+
+    #[test]
+    fn a_presentation_with_more_proofs_than_the_limit_is_refused() {
+        assert_eq!(check_proof_count(1), Ok(()));
+        assert_eq!(check_proof_count(MAX_PRESENTATION_PROOFS), Ok(()));
+        assert_eq!(check_proof_count(MAX_PRESENTATION_PROOFS + 1), Err(TooManyProofs));
+        assert_eq!(
+            TooManyProofs.to_string(),
+            format!("the presentation carries more than {MAX_PRESENTATION_PROOFS} proofs")
+        );
+    }
 }

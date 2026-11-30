@@ -860,8 +860,9 @@ no presentation was rejected (a bare `did` claim, or on the fabric path a
 gateway with no VC issuer), or, on the direct path, a surface-configured
 identity (`unverified` or `source_auth`). A rule such as
 `input.extension_identity.verification == "vp"` therefore denies those requests.
-A presentation whose `domain` does not name this gateway, or that was already used, refuses
-the request before policy runs (see [Identity presentation receiver and single
+A presentation whose `domain` does not name this gateway refuses the request before policy
+runs. One that was already used is refused after policy, just before payment and forwarding (see
+[Identity presentation receiver and single
 use](SOURCE_AUTH.md#identity-presentation-receiver-and-single-use)).
 The same rule denies every request on the direct A2A path, which never produces
 `vp`; a rule for that path accepts `vp_unanchored` together with a check on

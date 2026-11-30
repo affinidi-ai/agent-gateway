@@ -959,6 +959,7 @@ impl LocalVerifier {
         // Every proof is bounded, so adding a second, stale proof cannot buy a
         // presentation more life than its shortest one allows.
         let proofs = proofs_of(presentation, "VP")?;
+        super::vp_replay::check_proof_count(proofs.len())?;
         let mut expires_at = DateTime::<Utc>::MAX_UTC;
         for proof in &proofs {
             expires_at = expires_at
@@ -2515,6 +2516,22 @@ mod tests {
             .err()
             .expect("a proof whose challenge was changed must not verify");
         assert!(err.contains("verification failed"), "refused for the wrong reason: {err}");
+    }
+
+    /// A presentation is refused for its proof count before any of its proofs
+    /// is checked.
+    #[tokio::test]
+    async fn rejects_a_presentation_with_more_proofs_than_the_limit() {
+        let f = fixture().await;
+        let (mut vp, _) = bound_presentation(Some("nonce-1"), None).await;
+        let proof = vp["proof"].clone();
+        vp["proof"] = Value::Array(vec![proof; crate::identity::ssi::vp_replay::MAX_PRESENTATION_PROOFS + 1]);
+
+        let err = verify(&f, &vp)
+            .await
+            .err()
+            .expect("a presentation over the proof limit must not verify");
+        assert!(err.contains("more than"), "refused for the wrong reason: {err}");
     }
 
     /// A JCS proof is checked against the verification relationship it names,

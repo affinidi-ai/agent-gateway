@@ -351,8 +351,9 @@ and, while that many are active, refuse a new IP until a slot frees up.
 
 One `agent_gateway_sts_token_exchange_total{grant,result}` Prometheus counter per
 issuance (`grant ∈ token_exchange|jwt_bearer|other`; `result = denied` for any
-client-side rejection — bad client, target/scope/grant denial — and `error` only
-for a server fault; `track_sts_token_exchange`, which also observes the
+client-side rejection — bad client, target/scope/grant denial, a client over its
+limit (`429`) — and `error` for a server fault or a gateway-side unavailability
+(`503`, such as a replay record that cannot record); `track_sts_token_exchange`, which also observes the
 `agent_gateway_sts_token_exchange_duration_seconds{grant}` latency histogram)
 plus one structured `sts_audit` event per mint (`emit_issuance_audit`: client,
 subject, audience, issued token type, scope, actor, jti). A `server_error`

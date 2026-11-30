@@ -1737,15 +1737,20 @@ Point and at the STS token endpoint the receivers a presentation must name are b
 configuration (see [Identity presentation receiver and single
 use](#identity-presentation-receiver-and-single-use)); on a fetched agent card the gateway has no
 recipient DID to compare, so it accepts any other `domain`. Over Fabric a presentation with no
-`domain`, from a gateway or client that sets none, is still accepted. A refused presentation is refused with the fixed error
-`VP is not addressed to this gateway` and logged with up to four of its domains (128 characters
-each) and the recipient DID; the request is then treated as one whose presentation failed, and
+`domain`, from a gateway or client that sets none, is still accepted.
+
+Over Fabric, a refused presentation is refused with the fixed error `VP is not addressed to this
+gateway` and logged with up to four of its domains (128 characters each) and the recipient DID;
+the request is then treated as one whose presentation failed, and
 an answer to an Access Point with a managed identity whose Target is `fabric://`, or to a Transit
 Point of such a surface whose destination is `fabric://`, is refused with `502` and recorded as an
 `invalid` identity binding (answers on a surface without a managed identity are not checked). A
 refused answer to a modern MCP
 request sent as `text/event-stream` has already sent its `200`, so its stream ends early instead
-and only the VP Audit Log records the refusal.
+and only the VP Audit Log records the refusal. At an Access Point a presentation whose `domain`
+names no receiver it expects refuses the request with `422` `Invalid identity presentation`
+(`Invalid MCP identity presentation` on an MCP surface), and at the token exchange with `invalid_grant` `VP subject_token does not name this gateway as its
+receiver`.
 
 A presentation's proof may expire at most 5 minutes after it is verified, plus 2 minutes of
 clock skew. A proof with both `created` and `expires` may span at most 5 minutes plus 2 minutes
@@ -1776,7 +1781,9 @@ request, such as an A2A `tasks/get` with no message. A request to a Target that 
 `https` and not `proxy://` carries a presentation with no `domain`. With
 `require_addressed_presentations` off, the default, a Fabric connection
 admits a presentation from an issuer trusted for it that is addressed to another gateway. A
-presentation is accepted once at one gateway only while its record lasts, which is in memory (see
+presentation is accepted once at one gateway only while its record lasts, which is in memory, and
+a Fabric answer whose presentation the record cannot take, at a limit or with a store that cannot
+record, gets no identity from it rather than being refused (see
 [Identity presentation receiver and single use](#identity-presentation-receiver-and-single-use)).
 
 ### A missing identity on the public agent card
@@ -1810,30 +1817,49 @@ for](#who-an-identity-presentation-is-for) applies.
 | Access Point | The origins of the inbound listeners' `external_urls`. None configured refuses every presentation. | `422` |
 | Token exchange ([`STS.md`](STS.md)) | The gateway DID and the DIDs its DID document also names it by (`alsoKnownAs`) | `invalid_grant` |
 
-A missing `domain`, a reserved label and another receiver are all refused there. At an Access
-Point only a wrong `domain` refuses the request; a presentation that fails verification for another
-reason (signature, issuer, lifetime) still leaves the request without a caller identity. Origins
-are compared as `external_urls` writes them, so a gateway behind a proxy whose `external_urls`
-differ from the URL its senders use refuses every presentation sent to that URL: keep `external_urls`
+A missing `domain`, a reserved label and another receiver are all refused there, and so is a
+`domain` array with any value that is neither a DID nor an http(s) origin. At an Access Point only
+a wrong `domain` refuses the request; a presentation that fails verification for another reason
+(signature, issuer, lifetime) still leaves the request without a caller identity. Origins are
+compared after normalisation (lowercase scheme and host, no default port, one trailing dot dropped
+from the host), so a gateway behind a proxy whose `external_urls` name another host or port than
+the URL its senders use refuses every presentation sent to that URL: keep `external_urls`
 complete. Surfaces that share one origin cannot be told apart by `domain`.
 
 Each presentation is used once. At admission, before the payment charge and before the request is
 forwarded, free requests included, the gateway claims the proofs of the request's presentations.
-The key is the SHA-256 of the proof's `proofValue` (of its `jws` for a JWS proof), and a record
-lives 5 minutes plus 2 x 120 seconds. A request that verifies the same presentation twice makes one
-claim. A request that stops for consent ends before the claim.
+A presentation with more than four proofs fails verification before any is claimed. The key is the
+SHA-256 of the signature bytes the proof's multibase `proofValue` encodes (for a JWS proof, of its
+`jws` signature segment), so a signature encoded again has the same key; a P-256 ECDSA signature
+is keyed in its low-S form. A record lives 5 minutes plus 2 x 120 seconds. A request that verifies
+the same presentation twice makes one claim. A request that stops for consent ends before the
+claim.
 
 | Refusal | Access Point and Fabric request | Fabric answer | Token exchange |
 | --- | --- | --- | --- |
 | The presentation was already used | `422` | `502` | `invalid_grant`, "VP subject_token was already used" |
-| The holder is over its limit | `429` | `502` | `temporarily_unavailable` (`429`) |
-| The record is full or cannot be written | `503` | `502` | `temporarily_unavailable` (`503`) |
+| The holder is over its limit | `429` | No identity from it | `temporarily_unavailable` (`429`) |
+| The record is full or cannot be written | `503` | No identity from it | `temporarily_unavailable` (`503`) |
+
+A Fabric answer comes after the Target has acted, so a presentation on it that the record cannot
+take does not refuse it: the answer gets no identity from it, the agent is not stored, the
+`identity_binding_verified` and `vp_injected` records are not written, and the gateway logs a
+`WARN`. On a surface whose protected identity comes from the answer, the answer is anonymous. The
+answer is then checked as one without a verified presentation, so a surface's response identity
+rules may still refuse it. A presentation already used refuses the answer with `502`, recorded as
+`request_rejected` only.
 
 The claim is released, so a paid resend with the same presentation is accepted, when the request
 ends in a `402`, `429` or `503` that took no money, when its payment is revoked, and when nothing
-was sent to the Target. A Fabric message admitted but never answered releases it too, and is
-accepted again on redelivery. Refusals are `request_rejected` audit records (reason
-`extension_rejected`); the token exchange logs and counts them only.
+was sent to the Target: the payment continuation could not be recorded, the request could not be
+prepared, the circuit breaker was open, a Target bound by external consent had no grant to send,
+the Target connection failed (over Fabric too, unless a legacy MCP SSE session was tried first),
+or a request over Fabric failed because the remote gateway was not connected, its stream peer did
+not match, or the message could not be handed to the mediator. A Fabric message admitted but never
+answered releases it too, and is accepted again on redelivery; a framed Fabric stream is not
+redelivered, so this does not apply to it. Refusals at an Access Point and on a Fabric request
+or answer are `request_rejected` audit records (reason `extension_rejected`); the token exchange
+logs and counts them only.
 
 Records are kept in this node's memory. They are not journaled, so a restart forgets them, and a
 Standby node that becomes Active does not have the records of the node it replaces. Only the

@@ -36,6 +36,24 @@ enum ResponseAttribution {
     /// The presentation is addressed to another recipient, with the reason;
     /// the answer is refused.
     Unaddressed(String),
+    /// The presentation was already used at this gateway; the answer is
+    /// refused.
+    Replayed,
+    /// The replay record could not take the presentation (a limit, or a store
+    /// that cannot record); the answer is served without an identity.
+    Unrecorded(crate::identity::ssi::vp_replay::VpRefusal),
+}
+
+/// The identity a fabric answer's presentation gives the answering agent.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AnswerIdentity {
+    /// The answer carries no presentation.
+    Absent,
+    /// A presentation the connection's issuers vouch for, admitted once.
+    Verified(ResponsePresentation),
+    /// A presentation the connection's issuers vouch for that the replay
+    /// record could not take: the answer is served without an identity.
+    Unrecorded,
 }
 
 /// Why the calling gateway refuses a fabric answer's identity presentation.
@@ -47,22 +65,17 @@ pub enum AnswerIdentityRefusal {
     Invalid(String),
     /// No issuer of the connection vouches for the presentation.
     Untrusted,
-    /// The replay record did not admit the presentation.
-    NotAdmitted(crate::identity::ssi::vp_replay::VpRefusal),
+    /// The presentation was already used at this gateway.
+    Replayed,
 }
 
 impl AnswerIdentityRefusal {
     /// The detail the caller receives: a fixed sentence per refusal, never the
     /// verifier's diagnostic.
     pub fn detail(&self) -> &'static str {
-        use crate::identity::ssi::vp_replay::VpRefusal;
         match self {
-            Self::Invalid(_) | Self::NotAdmitted(VpRefusal::Duplicate) => "Managed agent identity verification failed",
+            Self::Invalid(_) | Self::Replayed => "Managed agent identity verification failed",
             Self::Untrusted => "Managed agent identity verification failed: issuer is not trusted on this connection",
-            Self::NotAdmitted(VpRefusal::HolderLimit) => "Too many agent presentations",
-            Self::NotAdmitted(VpRefusal::Unavailable | VpRefusal::TotalLimit) => {
-                "Agent presentations cannot be recorded"
-            }
         }
     }
 
@@ -108,12 +121,12 @@ pub struct AnswerIdentityCheck<'a> {
 /// Log. When the surface's Target answered and the surface takes its protected
 /// identity from the answer (see
 /// [`crate::proxy::backend_identity::slot_reads_response_body`]), a verified
-/// presentation also stores the answering agent's DID as verified. `Ok(None)`
-/// when the answer carries no presentation; a refusal is recorded before it is
-/// returned.
+/// presentation also stores the answering agent's DID as verified. A
+/// presentation the replay record cannot take gives no identity and stores
+/// nothing; a refusal is recorded before it is returned.
 pub async fn check_answer_identity(
     check: AnswerIdentityCheck<'_>
-) -> Result<Option<ResponsePresentation>, AnswerIdentityRefusal> {
+) -> Result<AnswerIdentity, AnswerIdentityRefusal> {
     let presentation = match extract_fabric_backend_agent_identity(
         check.response_body,
         &check.protocol,
@@ -123,7 +136,7 @@ pub async fn check_answer_identity(
     .await
     {
         Ok(Some(presentation)) => presentation,
-        Ok(None) => return Ok(None),
+        Ok(None) => return Ok(AnswerIdentity::Absent),
         Err(error) => {
             record_invalid_response_presentation(check.facts, &error);
             return Err(AnswerIdentityRefusal::Invalid(error));
@@ -147,24 +160,6 @@ pub async fn check_answer_identity(
     .await
     {
         ResponseAttribution::Verified => {
-            if let Err(refusal) = crate::identity::ssi::vp_replay::admit(
-                crate::identity::ssi::vp_replay::FLOW_FABRIC_ANSWER,
-                &presentation.presented,
-            )
-            .await
-            {
-                warn!(channel = check.facts.channel_name, ?refusal, "✗ Fabric: answer presentation not admitted");
-                crate::audit::request_events::request_rejected(
-                    check.facts,
-                    crate::audit::request_events::RejectionStage::Forward,
-                    crate::audit::request_events::RejectionReason::ExtensionRejected,
-                    AnswerIdentityRefusal::NotAdmitted(refusal)
-                        .status()
-                        .as_u16(),
-                    None,
-                );
-                return Err(AnswerIdentityRefusal::NotAdmitted(refusal));
-            }
             if let Some(vc_issuer) = check.vc_issuer
                 && check.destination.is_none()
                 && crate::proxy::backend_identity::slot_reads_response_body(
@@ -174,10 +169,12 @@ pub async fn check_answer_identity(
             {
                 store_answering_agent(&presentation, vc_issuer, check.surface, check.facts.channel_name).await;
             }
-            Ok(Some(presentation))
+            Ok(AnswerIdentity::Verified(presentation))
         }
+        ResponseAttribution::Unrecorded(_) => Ok(AnswerIdentity::Unrecorded),
         ResponseAttribution::Untrusted => Err(AnswerIdentityRefusal::Untrusted),
         ResponseAttribution::Unaddressed(reason) => Err(AnswerIdentityRefusal::Invalid(reason)),
+        ResponseAttribution::Replayed => Err(AnswerIdentityRefusal::Replayed),
     }
 }
 
@@ -487,6 +484,9 @@ fn attribute_response_presentation(
 /// The received presentation names `caller`, the request's authenticated caller.
 /// A presentation the connection's issuers vouch for but that is addressed to
 /// another recipient is recorded as `identity_binding_failed` (`invalid`).
+/// One they vouch for is then claimed once: one already used is a
+/// `request_rejected` record, and one the replay record cannot take is logged
+/// and recorded as neither.
 async fn record_response_presentation(
     presentation: &ResponsePresentation,
     connection: ResponseConnection<'_>,
@@ -535,6 +535,19 @@ async fn record_response_presentation(
         attribution =
             ResponseAttribution::Unaddressed(format!("VP verification failed for server agent identity: {error}"));
     }
+    if attribution == ResponseAttribution::Verified
+        && let Err(refusal) = crate::identity::ssi::vp_replay::admit(
+            crate::identity::ssi::vp_replay::FLOW_FABRIC_ANSWER,
+            &presentation.presented,
+        )
+        .await
+    {
+        attribution = if refusal == crate::identity::ssi::vp_replay::VpRefusal::Duplicate {
+            ResponseAttribution::Replayed
+        } else {
+            ResponseAttribution::Unrecorded(refusal)
+        };
+    }
 
     match &attribution {
         ResponseAttribution::Verified => {
@@ -569,6 +582,23 @@ async fn record_response_presentation(
             unresolved.as_deref(),
         ),
         ResponseAttribution::Unaddressed(reason) => record_invalid_response_presentation(facts, reason),
+        ResponseAttribution::Replayed => {
+            warn!(channel = facts.channel_name, "✗ Fabric: answer presentation was already used");
+            crate::audit::request_events::request_rejected(
+                facts,
+                crate::audit::request_events::RejectionStage::Forward,
+                crate::audit::request_events::RejectionReason::ExtensionRejected,
+                AnswerIdentityRefusal::Replayed
+                    .status()
+                    .as_u16(),
+                None,
+            );
+        }
+        ResponseAttribution::Unrecorded(refusal) => warn!(
+            channel = facts.channel_name,
+            ?refusal,
+            "Fabric: answer presentation could not be recorded; the answer is served without an identity"
+        ),
     }
     attribution
 }
@@ -976,7 +1006,7 @@ mod tests {
         response: &JsonValue,
         vc_issuer: Option<&Arc<crate::identity::VCIssuer>>,
     ) -> (
-        Result<Option<ResponsePresentation>, AnswerIdentityRefusal>,
+        Result<AnswerIdentity, AnswerIdentityRefusal>,
         Vec<crate::delegation_vault::audit::DelegationAuditEvent>,
     ) {
         checked_on(surface(), response, vc_issuer).await
@@ -987,10 +1017,9 @@ mod tests {
         response: &JsonValue,
         vc_issuer: Option<&Arc<crate::identity::VCIssuer>>,
     ) -> (
-        Result<Option<ResponsePresentation>, AnswerIdentityRefusal>,
+        Result<AnswerIdentity, AnswerIdentityRefusal>,
         Vec<crate::delegation_vault::audit::DelegationAuditEvent>,
     ) {
-        crate::identity::ssi::vp_replay::install_for_tests();
         let body = response.to_string();
         let facts = facts();
         crate::audit::producer::capture(check_answer_identity(AnswerIdentityCheck {
@@ -1055,7 +1084,7 @@ mod tests {
         }))
         .await;
 
-        assert!(matches!(result, Ok(Some(_))), "{result:?}");
+        assert!(matches!(result, Ok(AnswerIdentity::Verified(_))), "{result:?}");
         assert!(
             events
                 .iter()
@@ -1152,6 +1181,86 @@ mod tests {
         }));
 
         assert!(stored_after_a_trusted_answer(surface).await);
+    }
+
+    /// Check the trusted answer `signed` on `surface`, with a single-use store
+    /// that is not open when `unrecordable`.
+    async fn checked_trusted_answer(
+        signed: &crate::identity::test_helpers::SignedAgentPresentation,
+        surface: &crate::config::agent_surface::AgentSurface,
+        unrecordable: bool,
+    ) -> (
+        Result<AnswerIdentity, AnswerIdentityRefusal>,
+        Vec<crate::delegation_vault::audit::DelegationAuditEvent>,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let (manager, gateway_id, _issuer_dir) = manager_with_peer(root.path(), &signed.issuer_did).await;
+        let body = credential_response(&signed.presentation).to_string();
+        let facts = facts();
+        let _store = unrecordable.then(|| crate::storage::single_use::use_on_this_thread(None));
+        crate::audit::producer::capture(check_answer_identity(AnswerIdentityCheck {
+            response_body: &body,
+            surface,
+            vc_issuer: Some(&signed.issuer),
+            listener_manager: Some(manager),
+            gateway_id: &gateway_id,
+            recipient_did: None,
+            facts: &facts,
+            caller: None,
+        }))
+        .await
+    }
+
+    fn records_verified_identity(events: &[crate::delegation_vault::audit::DelegationAuditEvent]) -> bool {
+        events
+            .iter()
+            .any(|event| {
+                matches!(
+                    event.event,
+                    crate::delegation_vault::audit::DelegationAuditAction::IdentityBindingVerified { .. }
+                )
+            })
+    }
+
+    #[tokio::test]
+    async fn a_trusted_answer_whose_presentation_cannot_be_recorded_is_served_without_an_identity() {
+        let signed = crate::identity::test_helpers::signed_agent_presentation().await;
+        let surface = surface_with_identity(json!({
+            "inject_vp": true,
+            "type": "from_payload",
+            "meta_field": "agentIdentity",
+            "fields": ["agentIdentity.name"]
+        }));
+
+        let (result, events) = checked_trusted_answer(&signed, &surface, true).await;
+
+        assert_eq!(result, Ok(AnswerIdentity::Unrecorded));
+        assert!(!records_verified_identity(&events), "{events:?}");
+        let stored = signed
+            .issuer
+            .get_identity_store()
+            .find_by_did(&signed.holder_did)
+            .await
+            .unwrap()
+            .is_some();
+        assert!(!stored, "the answering agent must not be stored");
+    }
+
+    #[tokio::test]
+    async fn a_trusted_answer_whose_presentation_was_already_used_is_refused() {
+        let signed = crate::identity::test_helpers::signed_agent_presentation().await;
+        let surface = surface();
+
+        let (first, _) = checked_trusted_answer(&signed, &surface, false).await;
+        let (second, events) = checked_trusted_answer(&signed, &surface, false).await;
+
+        assert!(matches!(first, Ok(AnswerIdentity::Verified(_))), "{first:?}");
+        assert_eq!(second, Err(AnswerIdentityRefusal::Replayed));
+        assert_eq!(
+            AnswerIdentityRefusal::Replayed.detail(),
+            "Managed agent identity verification failed"
+        );
+        assert!(!records_verified_identity(&events), "{events:?}");
     }
 
     /// `surface()` with a managed identity fixed to one DID.
@@ -1296,7 +1405,7 @@ mod tests {
 
         let (result, events) = checked(&response, None).await;
 
-        assert_eq!(result, Ok(None));
+        assert_eq!(result, Ok(AnswerIdentity::Absent));
         assert!(events.is_empty(), "{events:?}");
     }
 
@@ -1361,7 +1470,7 @@ mod tests {
         signed: &crate::identity::test_helpers::SignedAgentPresentation,
         response: &JsonValue,
     ) -> (
-        Result<Option<ResponsePresentation>, AnswerIdentityRefusal>,
+        Result<AnswerIdentity, AnswerIdentityRefusal>,
         Vec<crate::delegation_vault::audit::DelegationAuditEvent>,
     ) {
         let root = tempfile::tempdir().unwrap();
@@ -1386,8 +1495,9 @@ mod tests {
 
     #[tokio::test]
     async fn an_mcp_answer_addressed_to_the_calling_connection_point_is_attributed() {
-        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("did:example:local-cp").await;
         for key in [CREDENTIAL_URI, crate::config::MCP_AGENT_IDENTITY_CREDENTIAL_KEY] {
+            let signed =
+                crate::identity::test_helpers::signed_agent_presentation_bound_to("did:example:local-cp").await;
             let response = mcp_answer(
                 key,
                 json!({ "verifiablePresentation": signed.presentation.to_string(), "did": signed.holder_did }),
@@ -1396,7 +1506,9 @@ mod tests {
             let (result, events) = checked_mcp_answer(&signed, &response).await;
 
             match result {
-                Ok(Some(presentation)) => assert_eq!(presentation.agent_did, signed.holder_did, "{key}"),
+                Ok(AnswerIdentity::Verified(presentation)) => {
+                    assert_eq!(presentation.agent_did, signed.holder_did, "{key}")
+                }
                 other => panic!("expected an attributed presentation under {key}, got {other:?}"),
             }
             assert!(
@@ -1451,7 +1563,7 @@ mod tests {
 
         let (result, _events) = checked_mcp_answer(&signed, &response).await;
 
-        assert!(matches!(result, Ok(Some(_))), "{result:?}");
+        assert!(matches!(result, Ok(AnswerIdentity::Verified(_))), "{result:?}");
     }
 
     #[tokio::test]
@@ -1462,7 +1574,7 @@ mod tests {
 
         let (result, events) = checked_mcp_answer(&signed, &response).await;
 
-        assert_eq!(result, Ok(None));
+        assert_eq!(result, Ok(AnswerIdentity::Absent));
         assert!(events.is_empty(), "{events:?}");
     }
 
@@ -1599,7 +1711,7 @@ mod tests {
 
         let (result, events) = checked_mcp_answer(&signed, &response).await;
 
-        assert_eq!(result, Ok(None));
+        assert_eq!(result, Ok(AnswerIdentity::Absent));
         assert!(events.is_empty(), "{events:?}");
     }
 
@@ -1685,7 +1797,7 @@ mod tests {
         signed: &crate::identity::test_helpers::SignedAgentPresentation,
         response: &JsonValue,
     ) -> (
-        Result<Option<ResponsePresentation>, AnswerIdentityRefusal>,
+        Result<AnswerIdentity, AnswerIdentityRefusal>,
         Vec<crate::delegation_vault::audit::DelegationAuditEvent>,
     ) {
         let root = tempfile::tempdir().unwrap();
@@ -1715,7 +1827,7 @@ mod tests {
         let (result, events) = checked_a2a_answer(&signed, &credential_response(&signed.presentation)).await;
 
         match result {
-            Ok(Some(presentation)) => assert_eq!(presentation.agent_did, signed.holder_did),
+            Ok(AnswerIdentity::Verified(presentation)) => assert_eq!(presentation.agent_did, signed.holder_did),
             other => panic!("expected an attributed presentation, got {other:?}"),
         }
         assert!(

@@ -193,6 +193,30 @@ async fn gateway_accepted_presentation_of_credential_from_another_issuer(world: 
         .await;
 }
 
+#[given("the gateway has accepted a presentation from the caller of a credential it issued itself")]
+async fn gateway_accepted_presentation_of_own_credential(world: &mut SurfaceWorld) {
+    let receiver = access_point_origin(world).await;
+    let presentation = presentation_signer(world)
+        .present_own_credential_addressed_to(&receiver)
+        .await;
+    world.sent_presentation = Some(presentation.clone());
+    send_presentation(world, presentation, vec![]).await;
+    let status = world
+        .caller_response
+        .as_ref()
+        .map(|response| response.status);
+    assert_eq!(status, Some(200), "the gateway must accept the caller's first presentation");
+}
+
+#[when("the caller sends that presentation again")]
+async fn caller_sends_presentation_again(world: &mut SurfaceWorld) {
+    let presentation = world
+        .sent_presentation
+        .clone()
+        .expect("the caller must have sent a presentation");
+    send_presentation(world, presentation, vec![]).await;
+}
+
 #[when("the caller sends a request with a presentation of a credential it issued itself")]
 async fn caller_sends_presentation_of_own_credential(world: &mut SurfaceWorld) {
     let receiver = access_point_origin(world).await;

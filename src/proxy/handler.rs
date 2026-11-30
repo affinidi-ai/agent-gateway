@@ -7006,8 +7006,10 @@ async fn proxy_charged_request(
                     .await
                 {
                     ControlFlow::Break(answer) => return Ok(answer.into_response()),
-                    ControlFlow::Continue(None) => admitted.release(),
-                    ControlFlow::Continue(receipt) => *receipt_out = receipt,
+                    ControlFlow::Continue(receipt) => {
+                        admitted.release();
+                        *receipt_out = receipt;
+                    }
                 }
                 return Err(ModernDelegationError::Unpaid.response(request));
             }
@@ -8112,6 +8114,7 @@ async fn proxy_charged_request(
             *receipt_out = Some(receipt.clone());
             if let Some(prepared) = modern_delegation.as_mut() {
                 let now = crate::proxy::credential_delegation::modern::now_secs().map_err(|_| {
+                    admitted.release();
                     create_error_response(StatusCode::SERVICE_UNAVAILABLE, "Payment continuation unavailable")
                 })?;
                 prepared
@@ -8123,6 +8126,7 @@ async fn proxy_charged_request(
                         now,
                     )
                     .map_err(|_| {
+                        admitted.release();
                         create_error_response(StatusCode::SERVICE_UNAVAILABLE, "Payment continuation unavailable")
                     })?;
             }
@@ -8314,15 +8318,18 @@ async fn proxy_charged_request(
     let owned_modern_response = if let Some(request) = modern_request.as_ref()
         && let Some(proxy) = modern_proxy.as_ref()
     {
+        let unprepared = || {
+            gate_receipt
+                .iter()
+                .for_each(|receipt| receipt.revoke());
+            admitted.release();
+            create_error_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to prepare MCP proxy request")
+        };
         let prepared = upstream_req
             .try_clone()
-            .ok_or_else(|| {
-                create_error_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to prepare MCP proxy request")
-            })?
+            .ok_or_else(unprepared)?
             .build()
-            .map_err(|_| {
-                create_error_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to prepare MCP proxy request")
-            })?;
+            .map_err(|_| unprepared())?;
         let sent_token = SentServiceToken::of(
             state
                 .delegation_vault_store
@@ -8403,6 +8410,12 @@ async fn proxy_charged_request(
         connection_guard
             .decrement()
             .await;
+        if owned_modern_response.is_none() {
+            gate_receipt
+                .iter()
+                .for_each(|receipt| receipt.revoke());
+            admitted.release();
+        }
         return Ok(crate::proxy::target_grant::refuse_without_the_grant(&state.surface, &body_bytes));
     }
 
@@ -13301,8 +13314,10 @@ async fn handle_fabric_request_inner(
                         .await
                     {
                         ControlFlow::Break(answer) => return Ok(answer.into_response()),
-                        ControlFlow::Continue(None) => admitted.release(),
-                        ControlFlow::Continue(receipt) => *gate_receipt = receipt,
+                        ControlFlow::Continue(receipt) => {
+                            admitted.release();
+                            *gate_receipt = receipt;
+                        }
                     }
                     return Err(ModernDelegationError::Unpaid.response(request));
                 }
@@ -13916,6 +13931,7 @@ async fn handle_fabric_request_inner(
             *gate_receipt = Some(receipt.clone());
             if let Some(prepared) = modern_delegation.as_mut() {
                 let now = crate::proxy::credential_delegation::modern::now_secs().map_err(|_| {
+                    admitted.release();
                     create_error_response(StatusCode::SERVICE_UNAVAILABLE, "Payment continuation unavailable")
                 })?;
                 prepared
@@ -13927,6 +13943,7 @@ async fn handle_fabric_request_inner(
                         now,
                     )
                     .map_err(|_| {
+                        admitted.release();
                         create_error_response(StatusCode::SERVICE_UNAVAILABLE, "Payment continuation unavailable")
                     })?;
             }
@@ -14083,12 +14100,18 @@ async fn handle_fabric_request_inner(
                     .clone()
                     .unwrap_or_default(),
                 trace_id: uuid::Uuid::parse_str(&egress_trace_id).unwrap_or_else(|_| uuid::Uuid::new_v4()),
-                peer_did: None,
+                peer_did: Some(remote_gateway_did.as_str()),
             },
         )
         .await
         .map_err(|error| {
             warn!(%error, "Modern Access Point Fabric transport failed");
+            if error.was_never_dispatched() {
+                gate_receipt
+                    .iter()
+                    .for_each(|receipt| receipt.revoke());
+                admitted.release();
+            }
             modern_fabric_failure_response(
                 error,
                 modern_request
@@ -14190,6 +14213,7 @@ async fn handle_fabric_request_inner(
         )
         .map_err(|e| {
             channel_error!(config_id, "Failed to register ForwardResponse waiter: {}", e);
+            admitted.release();
             create_error_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to prepare fabric response waiter")
         })?;
 
@@ -14852,18 +14876,25 @@ async fn handle_fabric_request_inner(
                     )
                     .await
                     {
-                        Ok(presentation) => presentation
-                            .inspect(|_| answer_presentation_verified = true)
-                            .filter(|_| {
-                                crate::proxy::backend_identity::slot_reads_response_body(
-                                    &state.surface,
-                                    crate::proxy::backend_identity::IdentitySlot::Protected,
-                                )
-                            })
-                            .map(|presentation| ProtectedAgentIdentity::Managed {
-                                did: presentation.agent_did,
-                                identity_fields: presentation.identity_fields,
-                            }),
+                        Ok(answer) => {
+                            let slot_reads_answer = crate::proxy::backend_identity::slot_reads_response_body(
+                                &state.surface,
+                                crate::proxy::backend_identity::IdentitySlot::Protected,
+                            );
+                            match answer {
+                                crate::proxy::fabric_identity::AnswerIdentity::Absent => None,
+                                crate::proxy::fabric_identity::AnswerIdentity::Verified(presentation) => {
+                                    answer_presentation_verified = true;
+                                    slot_reads_answer.then_some(ProtectedAgentIdentity::Managed {
+                                        did: presentation.agent_did,
+                                        identity_fields: presentation.identity_fields,
+                                    })
+                                }
+                                crate::proxy::fabric_identity::AnswerIdentity::Unrecorded => {
+                                    slot_reads_answer.then_some(ProtectedAgentIdentity::Anonymous)
+                                }
+                            }
+                        }
                         Err(refusal) => {
                             error!(channel = channel_name, ?refusal, "Fabric: answer identity presentation refused");
                             connection_guard

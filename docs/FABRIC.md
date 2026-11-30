@@ -228,11 +228,12 @@ needs an upgrade first; until then, relayed presentations addressed elsewhere st
 that connection. The setting is API-only: the Edit Gateway page does not show it, and a
 dashboard save keeps the stored value.
 
-Accepted risk: a presentation with no `domain` is still accepted, and the gateway mints such
-presentations on public agent cards and direct answers; with `require_addressed_presentations`
-off, a trusted issuer's presentation addressed to another gateway is admitted; and with no replay
-cache, any presentation can be presented again to its own recipient until it expires. See
-[`SOURCE_AUTH.md`](SOURCE_AUTH.md#who-an-identity-presentation-is-for).
+Accepted risk: a presentation with no `domain` is still accepted over Fabric, and the gateway
+mints such presentations on public agent cards; and with `require_addressed_presentations` off, a
+trusted issuer's presentation addressed to another gateway is admitted. See
+[`SOURCE_AUTH.md`](SOURCE_AUTH.md#who-an-identity-presentation-is-for). A presentation is accepted
+once, from a record kept in one node's memory within fixed limits; see [Identity presentation
+receiver and single use](SOURCE_AUTH.md#identity-presentation-receiver-and-single-use).
 
 Earlier builds had a per-surface allowlist, `AgentSurface.trusted_binding_issuers`, which accepted
 a presentation from any peer that forwarded it. The field no longer exists. A stored surface that
@@ -297,7 +298,8 @@ binding VP nor a raw identity extension.
 
 Each presentation on a Fabric request is also used once: the receiving gateway claims it at
 admission, before the payment charge, and a repeat is refused with `422`. A Fabric message admitted
-but never answered releases its claim, so the mediator's redelivery is accepted. The claim records
+but never answered releases its claim, so the mediator's redelivery is accepted; a framed stream
+is not redelivered, so its claim is not held for that. The claim records
 are in memory, one set per node, and are not part of the single-use store's `dynamodb` backend. See
 [Identity presentation receiver and single
 use](SOURCE_AUTH.md#identity-presentation-receiver-and-single-use).
@@ -326,8 +328,12 @@ cannot be established, also refuses the answer with `502`: the answering agent's
 stored, and the VP Audit Log records `identity_binding_failed` with outcome `untrusted`. A verified
 one records `identity_binding_verified` and the received presentation (`vp_injected`, detail
 `response_path_fabric_received`), both with `via_fabric: true` and the request's trace id. A
-verified presentation that was already used at this gateway, or that its record cannot take, also
-refuses the answer with `502`. On an
+verified presentation that was already used at this gateway refuses the answer with `502`,
+recorded as `request_rejected` with neither of those records. One that its record cannot take, at
+a limit or with a store that cannot record, gives the answer no identity: the answering agent's
+DID is neither stored nor recorded as verified, the gateway logs a `WARN`, and the answer is then
+checked as one without a verified presentation, so a surface's response identity rules may still
+refuse it. On an
 A2A answer the calling gateway reads the presentation from the status message; on an MCP answer,
 from the credential in `result._meta`, the top-level `_meta` or `params._meta` (where canonical
 metadata output moves a top-level `_meta` when the answer has `params`)
