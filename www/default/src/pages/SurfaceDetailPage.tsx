@@ -1430,15 +1430,23 @@ const SurfaceDetailPage: React.FC = () => {
       const serverWarnings = [...headerWarnings, ...saveWarningMessages(bodyWarnings)];
       // Each view as saved against the same view as it was stored, so a Listen Path the
       // save cleared is told after it, as the pre-save check cannot show a warning.
-      const storedViewIds: string[] = [
-        BASE_VARIANT_ID,
-        ...(
-          (surface as unknown as { variants?: Array<{ id?: unknown }> } | null)?.variants ?? []
-        ).map(v => String(v?.id)),
+      // A variant view is also read against the base as saved, whose path its route is built from.
+      const storedVariants =
+        (surface as unknown as { variants?: Array<{ id?: unknown; alias?: unknown }> } | null)
+          ?.variants ?? [];
+      const changeWarnings = [
+        ...clearedListenPathWarnings(updated, storedViewFor(BASE_VARIANT_ID)),
+        ...storedVariants.flatMap(v =>
+          clearedListenPathWarnings(
+            storedViewFor(String(v?.id), updated),
+            storedViewFor(String(v?.id)),
+            {
+              view: updated,
+              variant: typeof v?.alias === 'string' ? v.alias : undefined,
+            }
+          )
+        ),
       ];
-      const changeWarnings = storedViewIds.flatMap(vid =>
-        clearedListenPathWarnings(storedViewFor(vid, updated), storedViewFor(vid))
-      );
       setSavedWarnings({ surfaceId, warnings: shownSaveWarnings(serverWarnings) });
       setSurface(updated);
       setSaveCount(count => count + 1);

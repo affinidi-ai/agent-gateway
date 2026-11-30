@@ -446,7 +446,11 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
   stored surface. Clearing the path saves, and the save toast warns that the stored path stops
   answering: `clearedListenPathWarnings`, the rule `validateSurfacePayload` uses, reads each view
   the save returned against the same view as stored and passes its messages to
-  `showSurfaceSaveToast` as `changeWarnings`, after the gateway's. A base Transit Point's Listen Path edit is carried into every variant snapshot
+  `showSurfaceSaveToast` as `changeWarnings`, after the gateway's. A variant view is also read
+  against the base as saved: a variant copy cleared while the base point still holds a path
+  removes no route, since the variant's route is built from the base path, so its warning says
+  the route still answers and the base point's Listen Path must be cleared instead, and in a
+  variant view the Custom Path field says so under it (`route-listener-variant-path-note`). A base Transit Point's Listen Path edit is carried into every variant snapshot
   whose copy of that alias held the base's previous path (`propagateBaseListenPaths`), since a
   variant path that differs from its base point's is never served (`listen_path_variant_unserved`
   on a save that introduces it); a variant whose path already differed keeps it. The save then

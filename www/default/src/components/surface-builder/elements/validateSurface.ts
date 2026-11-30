@@ -157,10 +157,20 @@ export interface ValidateSurfaceOptions {
  * the gateway derives from its alias. Clearing the field is the only way to ask for
  * that, so this informs rather than blocks: what the save gate refuses is a path the
  * gateway would not serve (`listenPathProblem`), not the absence of one.
+ *
+ * For a variant view, `base` is the base surface as saved. The gateway builds a variant's
+ * routes from the base Transit Point's path, so a variant copy cleared while the base point
+ * still holds a path removes no route, and the warning says the base path must be cleared.
  */
-export function clearedListenPathWarnings(view: unknown, stored: unknown): string[] {
+export function clearedListenPathWarnings(
+  view: unknown,
+  stored: unknown,
+  base?: { view: unknown; variant?: string }
+): string[] {
   const points = (view as { transit?: { points?: unknown } } | null)?.transit?.points;
   const tps: StoredTransitPoint[] = Array.isArray(points) ? points : [];
+  const basePoints = (base?.view as { transit?: { points?: unknown } } | null)?.transit?.points;
+  const baseTps: StoredTransitPoint[] = Array.isArray(basePoints) ? basePoints : [];
   const warnings: string[] = [];
   for (const before of storedTransitPoints(stored)) {
     const was = text(before?.listen_path);
@@ -172,6 +182,16 @@ export function clearedListenPathWarnings(view: unknown, stored: unknown): strin
     // The point itself being gone is a removal the operator can see on the canvas.
     if (!now) continue;
     if (text(now.listen_path)) continue;
+    const basePath = base
+      ? text(baseTps.find(tp => alias && text(tp?.alias) === alias)?.listen_path)
+      : '';
+    if (basePath) {
+      const where = base?.variant ? `variant "${base.variant}"` : 'this variant';
+      warnings.push(
+        `Transit point "${alias}" no longer has a Listen Path in ${where}, but its route there is built from the base Transit Point's "${basePath}" and still answers. Clear the Listen Path on the base Transit Point to remove it.`
+      );
+      continue;
+    }
     warnings.push(
       `Transit point "${alias}" no longer has a Listen Path, so "${was}" stops answering and callers reach it at its derived /outbound route.`
     );
@@ -363,7 +383,11 @@ export function validateSurfacePayload(
   }
 
   if (options.stored !== undefined) {
-    for (const message of clearedListenPathWarnings(payload, options.stored)) {
+    for (const message of clearedListenPathWarnings(
+      payload,
+      options.stored,
+      options.base ? { view: options.base.draft } : undefined
+    )) {
       issues.push({ severity: 'warning', message, path: 'transit.points' });
     }
     for (const { rule, message, nodeId } of targetAuthBreaches(payload, options.stored)) {

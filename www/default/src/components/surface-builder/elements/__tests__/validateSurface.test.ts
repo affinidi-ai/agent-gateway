@@ -116,6 +116,44 @@ describe('validateSurfacePayload', () => {
         )
       ).toEqual([]);
     });
+
+    it('tells a variant that clears its copy that the base path still serves it', () => {
+      const [warning, ...rest] = clearedListenPathWarnings(
+        surface(),
+        surface('/outbound/agents/partner-a'),
+        { view: surface('/outbound/agents/partner-a'), variant: 'candidate' }
+      );
+      expect(warning).toContain('in variant "candidate"');
+      expect(warning).toContain('"/outbound/agents/partner-a" and still answers');
+      expect(warning).toContain('Clear the Listen Path on the base Transit Point');
+      expect(warning).not.toContain('stops answering');
+      expect(rest).toEqual([]);
+    });
+
+    it('says the path stops answering in a variant once the base path is cleared too', () => {
+      const [warning] = clearedListenPathWarnings(
+        surface(),
+        surface('/outbound/agents/partner-a'),
+        {
+          view: surface(),
+          variant: 'candidate',
+        }
+      );
+      expect(warning).toContain('"/outbound/agents/partner-a" stops answering');
+    });
+
+    it('warns before saving a variant view whose base still holds the path', () => {
+      const issues = validateSurfacePayload(surface(), {
+        stored: surface('/outbound/agents/partner-a'),
+        base: {
+          stored: surface('/outbound/agents/partner-a'),
+          draft: surface('/outbound/agents/partner-a'),
+        },
+      });
+      const warning = issues.find(i => i.message.includes('no longer has a Listen Path'));
+      expect(warning?.message).toContain('in this variant');
+      expect(warning?.message).not.toContain('stops answering');
+    });
   });
 
   describe('a Listen Path the gateway will not serve', () => {

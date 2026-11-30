@@ -13,6 +13,7 @@ import { showToast } from '../../../../utils/toaster';
 import InfoBanner from '../../../shared/InfoBanner';
 import FieldHelp from '../../../shared/FieldHelp';
 import { CopyButton } from '../../../shared/CopyButton';
+import { useOptionalSurfaceMeta } from '../../SurfaceMetaContext';
 
 export const ENTRY_POINT_URL_LABEL = 'Entry point URL';
 export const ENTRY_POINT_URL_HELP = 'The URL used to access this gateway';
@@ -153,6 +154,7 @@ const RouteListenerSection: React.FC<RouteListenerSectionProps> = ({
   hasAttemptedSave,
 }) => {
   const [routingConfig, setRoutingConfig] = useState<RoutingConfig | null>(null);
+  const inVariant = !!useOptionalSurfaceMeta()?.activeVariantAlias;
 
   useEffect(() => {
     if (routingConfig) return;
@@ -564,6 +566,16 @@ const RouteListenerSection: React.FC<RouteListenerSectionProps> = ({
             Once saved, this becomes a real URL other systems call. Avoid changing it later without
             telling anyone who already points at it.
           </Form.Text>
+          {inVariant && routeFieldName === 'listen_path' && (
+            <Form.Text
+              className="text-muted d-block"
+              style={{ fontSize: '10px' }}
+              data-testid="route-listener-variant-path-note"
+            >
+              In a variant this route is built from the base Transit Point&apos;s Listen Path.
+              Clearing it here does not remove the route; clear it on the base Transit Point.
+            </Form.Text>
+          )}
         </Form.Group>
       </div>
     </>
