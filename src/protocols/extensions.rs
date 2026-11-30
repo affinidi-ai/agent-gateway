@@ -1358,7 +1358,7 @@ async fn verify_identity_binding_presentation(
     let verification = match recipient_did {
         Some(recipient_did) => {
             vc_issuer
-                .verify_agent_presentation_for(vp_jwt, recipient_did, issuer_anchor)
+                .verify_agent_presentation_for(vp_jwt, recipient_did)
                 .await
         }
         None => {
@@ -2063,7 +2063,6 @@ mod tests {
         crate::gateways::types::PeerIssuers {
             attested: Some(attested.to_string()),
             trusted: Vec::new(),
-            require_addressed_presentations: false,
         }
     }
 
@@ -2237,7 +2236,6 @@ mod tests {
         let anchor = crate::gateways::types::PeerIssuers {
             attested: None,
             trusted: vec!["did:web:relay".to_string(), "did:web:gw1".to_string()],
-            require_addressed_presentations: false,
         };
         assert_eq!(evaluate_binding_issuer_trust("did:web:gw1", Some(&anchor)), BindingIssuerDecision::Trusted);
     }
@@ -2247,7 +2245,6 @@ mod tests {
         let anchor = crate::gateways::types::PeerIssuers {
             attested: Some("did:web:gw1".to_string()),
             trusted: vec!["did:web:relay".to_string()],
-            require_addressed_presentations: false,
         };
         assert_eq!(evaluate_binding_issuer_trust("did:web:attacker", Some(&anchor)), BindingIssuerDecision::Reject);
     }
@@ -2257,7 +2254,6 @@ mod tests {
         let anchor = crate::gateways::types::PeerIssuers {
             attested: None,
             trusted: Vec::new(),
-            require_addressed_presentations: false,
         };
         assert_eq!(evaluate_binding_issuer_trust("did:web:gw1", Some(&anchor)), BindingIssuerDecision::Reject);
     }
@@ -2312,7 +2308,6 @@ mod tests {
         let attested = crate::gateways::types::PeerIssuers {
             attested: Some(issuer_did.clone()),
             trusted: Vec::new(),
-            require_addressed_presentations: false,
         };
         let anchored = extract_identity_binding_vp(
             body,
@@ -2331,7 +2326,6 @@ mod tests {
         let allowed = crate::gateways::types::PeerIssuers {
             attested: None,
             trusted: vec![issuer_did.clone()],
-            require_addressed_presentations: false,
         };
         let allowlisted = extract_identity_binding_vp(
             body,
@@ -2350,7 +2344,6 @@ mod tests {
         let other = crate::gateways::types::PeerIssuers {
             attested: Some("did:example:other".to_string()),
             trusted: Vec::new(),
-            require_addressed_presentations: false,
         };
         assert!(
             extract_identity_binding_vp(

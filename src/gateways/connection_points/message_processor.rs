@@ -1923,7 +1923,7 @@ async fn extract_caller_identity_inbound(
                         && let Some(vc_issuer) = vc_issuer
                     {
                         match vc_issuer
-                            .verify_agent_presentation_for(vp_jwt, recipient_did, Some(peer_issuers))
+                            .verify_agent_presentation_for(vp_jwt, recipient_did)
                             .await
                             .and_then(|verified| require_peer_issuer(verified, peer_issuers))
                         {
@@ -2018,7 +2018,7 @@ async fn extract_caller_identity_inbound(
                         && let Some(vc_issuer) = vc_issuer
                     {
                         match vc_issuer
-                            .verify_agent_presentation_for(vp_jwt, recipient_did, Some(peer_issuers))
+                            .verify_agent_presentation_for(vp_jwt, recipient_did)
                             .await
                             .and_then(|verified| require_peer_issuer(verified, peer_issuers))
                         {
@@ -2217,7 +2217,7 @@ async fn extract_caller_identity_inbound(
                     && let Some(vc_issuer) = vc_issuer
                 {
                     match vc_issuer
-                        .verify_agent_presentation_for(vp_jwt, recipient_did, Some(peer_issuers))
+                        .verify_agent_presentation_for(vp_jwt, recipient_did)
                         .await
                         .and_then(|verified| require_peer_issuer(verified, peer_issuers))
                     {
@@ -10655,7 +10655,6 @@ mod tests {
         let peer_issuers = crate::gateways::types::PeerIssuers {
             attested: None,
             trusted: Vec::new(),
-            require_addressed_presentations: false,
         };
         let (result, events) = crate::audit::producer::capture(Box::pin(enrich_and_evaluate_surface_policies(
             appliance_policy,
@@ -11453,7 +11452,6 @@ mod tests {
                 .iter()
                 .map(|did| did.to_string())
                 .collect(),
-            require_addressed_presentations: false,
         }
     }
 
@@ -11527,7 +11525,6 @@ mod tests {
         crate::gateways::types::PeerIssuers {
             attested: Some(issuer_did.to_string()),
             trusted: Vec::new(),
-            require_addressed_presentations: false,
         }
     }
 
@@ -11731,8 +11728,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_relayed_presentation_naming_another_receiver_is_still_admitted() {
-        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("did:example:another-cp").await;
+    async fn a_relayed_presentation_naming_no_or_another_receiver_is_refused() {
+        for (domain, expected) in misaddressed_domains() {
+            let signed = presentation_naming(domain).await;
+            let refused = try_inbound_caller_identity(
+                &[CREDENTIAL_EXT],
+                serde_json::json!({
+                    CREDENTIAL_EXT: { "did": signed.holder_did, "verifiablePresentation": signed.presentation.to_string() },
+                }),
+                &peer_issuers(&[signed.issuer_did.as_str()]),
+                Some(&signed.issuer),
+            )
+            .await;
+            assert_eq!(refused.err(), Some(expected), "{domain:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_relayed_presentation_addressed_to_the_receiving_connection_point_is_admitted() {
+        let signed =
+            crate::identity::test_helpers::signed_agent_presentation_bound_to(RECEIVING_CONNECTION_POINT_DID).await;
         let (identity, issuer_did, verification) = inbound_caller_identity(
             &[CREDENTIAL_EXT],
             serde_json::json!({
@@ -11773,7 +11788,6 @@ mod tests {
         let connection = crate::gateways::types::PeerIssuers {
             attested: Some(signed.issuer_did.clone()),
             trusted: Vec::new(),
-            require_addressed_presentations: false,
         };
         let (identity, _, verification) = inbound_caller_identity(
             &[CREDENTIAL_EXT],
@@ -11916,7 +11930,6 @@ mod tests {
         let issuers = crate::gateways::types::PeerIssuers {
             attested: None,
             trusted: vec!["did:web:legacy.example".to_string()],
-            require_addressed_presentations: false,
         };
 
         assert!(issuer_matches_peer(Some("did:web:legacy.example"), &issuers));

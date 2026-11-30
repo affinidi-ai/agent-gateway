@@ -523,12 +523,8 @@ async fn record_response_presentation(
     let mut attribution = attribute_response_presentation(presentation, &peer_issuers, facts.channel_name);
     if attribution == ResponseAttribution::Verified
         && let Some(recipient_did) = recipient_did
-        && let Err(error) = crate::identity::vc_issuer::check_presentation_audience(
-            &presentation.domains,
-            Some(&presentation.issuer_did),
-            recipient_did,
-            Some(&peer_issuers),
-        )
+        && let Err(error) =
+            crate::identity::vc_issuer::check_presentation_audience(&presentation.domains, recipient_did)
     {
         warn!(channel = facts.channel_name, error = %error, "✗ Fabric: response VP is addressed to another recipient");
         attribution =
@@ -712,7 +708,6 @@ mod tests {
         crate::gateways::types::PeerIssuers {
             attested: Some(attested.to_string()),
             trusted: Vec::new(),
-            require_addressed_presentations: false,
         }
     }
 
@@ -799,6 +794,37 @@ mod tests {
     }
 
     use crate::gateways::test_helpers::manager_with_peer;
+
+    /// [`manager_with_peer`] for a gateway whose operator also trusts `trusted`.
+    async fn manager_with_peer_trusting(
+        root: &std::path::Path,
+        issuer_did: &str,
+        trusted: &[&str],
+    ) -> (Arc<crate::gateways::ConnectionPointListenerManager>, String, tempfile::TempDir) {
+        use crate::gateways::GatewayStore;
+        let mut peer = crate::gateways::types::Gateway::new(
+            "GW-B".into(),
+            String::new(),
+            "did:example:gw-b".into(),
+            crate::gateways::types::GatewayType::Remote,
+        );
+        peer.issuer_did = Some(issuer_did.to_string());
+        peer.trusted_issuer_dids = trusted
+            .iter()
+            .map(|did| did.to_string())
+            .collect();
+        let store = Arc::new(
+            crate::gateways::FileSystemGatewayStore::new(root.join("gateways"), Some("did:web:gw-a.example".into()))
+                .await
+                .unwrap(),
+        );
+        store
+            .create(&peer)
+            .await
+            .unwrap();
+        let (manager, issuer_dir) = crate::gateways::test_helpers::test_listener_manager(root).await;
+        (Arc::new(manager.with_gateway_store(store)), peer.id, issuer_dir)
+    }
 
     #[tokio::test]
     async fn a_presentation_from_the_answering_gateways_issuer_is_recorded_as_verified_and_received() {
@@ -970,6 +996,56 @@ mod tests {
                 assert_eq!(*outcome, crate::audit::events::IdentityBindingFailure::Invalid);
             }
             other => panic!("expected IdentityBindingFailed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_relayed_answer_addressed_to_this_connection_point_is_recorded_as_verified() {
+        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("did:example:local-cp").await;
+        let presentation = presented(&credential_response(&signed.presentation), Some(&signed.issuer)).await;
+        let root = tempfile::tempdir().unwrap();
+        let (manager, gateway_id, _issuer_dir) =
+            manager_with_peer_trusting(root.path(), "did:web:peer-issuer", &[signed.issuer_did.as_str()]).await;
+
+        let (attribution, _events) = crate::audit::producer::capture(record_response_presentation(
+            &presentation,
+            connection(Some(manager), &gateway_id, Some("did:example:local-cp")),
+            &surface(),
+            &facts(),
+            None,
+        ))
+        .await;
+
+        assert_eq!(attribution, ResponseAttribution::Verified);
+    }
+
+    #[tokio::test]
+    async fn a_relayed_answer_naming_another_receiver_or_a_label_is_unaddressed() {
+        for domain in [
+            None,
+            Some("did:example:other-cp"),
+            Some("urn:agent-gateway:label:answer"),
+            Some("urn:agent-gateway:label:proxy"),
+        ] {
+            let signed = match domain {
+                Some(domain) => crate::identity::test_helpers::signed_agent_presentation_bound_to(domain).await,
+                None => crate::identity::test_helpers::signed_agent_presentation().await,
+            };
+            let presentation = presented(&credential_response(&signed.presentation), Some(&signed.issuer)).await;
+            let root = tempfile::tempdir().unwrap();
+            let (manager, gateway_id, _issuer_dir) =
+                manager_with_peer_trusting(root.path(), "did:web:peer-issuer", &[signed.issuer_did.as_str()]).await;
+
+            let (attribution, _events) = crate::audit::producer::capture(record_response_presentation(
+                &presentation,
+                connection(Some(manager), &gateway_id, Some("did:example:local-cp")),
+                &surface(),
+                &facts(),
+                None,
+            ))
+            .await;
+
+            assert!(matches!(attribution, ResponseAttribution::Unaddressed(_)), "{domain:?}: {attribution:?}");
         }
     }
 

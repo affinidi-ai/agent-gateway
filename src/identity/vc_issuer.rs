@@ -93,24 +93,13 @@ fn warn_not_addressed(
 /// Accepts a presentation a Fabric message carried to the Connection Point
 /// `recipient_did`: its `domain` must name that DID. One with no `domain`, one
 /// naming a label (including [`AUDIT_ONLY_VP_DOMAIN`]) and one naming another
-/// receiver fail with a [`crate::identity::VpDomainRefusal`]. A presentation
-/// from an issuer `connection` admits as relayed (see
-/// [`crate::gateways::types::PeerIssuers::admits_relayed_presentation`]) may
-/// name another recipient, or none, but never [`AUDIT_ONLY_VP_DOMAIN`].
+/// receiver fail with a [`crate::identity::VpDomainRefusal`], whichever issuer
+/// signed it.
 pub fn check_presentation_audience(
     domains: &[String],
-    issuer_did: Option<&str>,
     recipient_did: &str,
-    connection: Option<&crate::gateways::types::PeerIssuers>,
 ) -> Result<()> {
-    let audit_only = names_audit_only(domains);
-    let relayed = connection
-        .zip(issuer_did)
-        .is_some_and(|(connection, issuer)| connection.admits_relayed_presentation(issuer));
-    if relayed && !audit_only {
-        return Ok(());
-    }
-    let refusal = if audit_only {
+    let refusal = if names_audit_only(domains) {
         crate::identity::VpDomainRefusal::Label
     } else {
         match crate::identity::ExpectedReceivers::dids([recipient_did]).check(domains) {
@@ -2550,19 +2539,17 @@ impl VCIssuer {
     }
 
     /// [`Self::verify_agent_presentation_full`] for a presentation that came in
-    /// a fabric message received on the Connection Point `recipient_did` over
-    /// the connection whose issuers are `connection`: a `domain` must name
-    /// `recipient_did` (see [`check_presentation_audience`]).
+    /// a fabric message received on the Connection Point `recipient_did`: a
+    /// `domain` must name `recipient_did` (see [`check_presentation_audience`]).
     pub async fn verify_agent_presentation_for(
         &self,
         vp_input: &str,
         recipient_did: &str,
-        connection: Option<&crate::gateways::types::PeerIssuers>,
     ) -> Result<VerifiedAgentPresentation> {
         let verified = self
             .verify_agent_presentation_unaddressed(vp_input)
             .await?;
-        check_presentation_audience(&verified.domains, verified.issuer_did.as_deref(), recipient_did, connection)?;
+        check_presentation_audience(&verified.domains, recipient_did)?;
         Ok(verified)
     }
 
@@ -5468,16 +5455,12 @@ mod tests {
         assert!(format!("{err:#}").contains("VP verification failed"), "unexpected error: {err:#}");
     }
 
-    fn audience_refusal(
-        domains: &[&str],
-        connection: Option<&crate::gateways::types::PeerIssuers>,
-        issuer_did: Option<&str>,
-    ) -> Option<crate::identity::VpDomainRefusal> {
+    fn audience_refusal(domains: &[&str]) -> Option<crate::identity::VpDomainRefusal> {
         let domains: Vec<String> = domains
             .iter()
             .map(|domain| domain.to_string())
             .collect();
-        check_presentation_audience(&domains, issuer_did, "did:example:cp", connection)
+        check_presentation_audience(&domains, "did:example:cp")
             .err()
             .map(|error| {
                 *error
@@ -5488,20 +5471,20 @@ mod tests {
 
     #[test]
     fn vp_audience_refuses_a_presentation_without_domain() {
-        assert_eq!(audience_refusal(&[], None, None), Some(crate::identity::VpDomainRefusal::Missing));
+        assert_eq!(audience_refusal(&[]), Some(crate::identity::VpDomainRefusal::Missing));
     }
 
     #[test]
     fn vp_audience_accepts_the_receiving_connection_point_did() {
-        assert_eq!(audience_refusal(&["did:example:cp"], None, None), None);
-        assert_eq!(audience_refusal(&["did:example:cp#key-1"], None, None), None);
+        assert_eq!(audience_refusal(&["did:example:cp"]), None);
+        assert_eq!(audience_refusal(&["did:example:cp#key-1"]), None);
     }
 
     #[test]
     fn vp_audience_refuses_another_receiver() {
         use crate::identity::VpDomainRefusal;
-        assert_eq!(audience_refusal(&["did:example:other"], None, None), Some(VpDomainRefusal::Wrong));
-        assert_eq!(audience_refusal(&["https://target.example"], None, None), Some(VpDomainRefusal::Wrong));
+        assert_eq!(audience_refusal(&["did:example:other"]), Some(VpDomainRefusal::Wrong));
+        assert_eq!(audience_refusal(&["https://target.example"]), Some(VpDomainRefusal::Wrong));
     }
 
     #[test]
@@ -5509,34 +5492,14 @@ mod tests {
         use crate::identity::VpDomainRefusal;
         for label in [AUDIT_ONLY_VP_DOMAIN, "urn:agent-gateway:label:answer", "urn:agent-gateway:label:proxy"] {
             let expected = Some(VpDomainRefusal::Label);
-            assert_eq!(audience_refusal(&[label], None, None), expected, "{label}");
-            assert_eq!(audience_refusal(&[label, "did:example:cp"], None, None), expected, "{label} with the DID");
+            assert_eq!(audience_refusal(&[label]), expected, "{label}");
+            assert_eq!(audience_refusal(&[label, "did:example:cp"]), expected, "{label} with the DID");
         }
     }
 
     #[test]
     fn vp_audience_accepts_a_list_that_names_this_gateway() {
-        assert_eq!(audience_refusal(&["https://target.example", "did:example:cp"], None, None), None);
-    }
-
-    #[test]
-    fn vp_audience_lets_a_relay_issuers_presentation_name_none_or_another_receiver() {
-        let connection = crate::gateways::types::PeerIssuers {
-            attested: Some("did:example:peer-gateway".to_string()),
-            trusted: vec!["did:example:relayed-issuer".to_string()],
-            require_addressed_presentations: false,
-        };
-        let issuer = Some("did:example:relayed-issuer");
-        assert_eq!(audience_refusal(&[], Some(&connection), issuer), None);
-        assert_eq!(audience_refusal(&["did:example:other"], Some(&connection), issuer), None);
-        assert_eq!(
-            audience_refusal(&[AUDIT_ONLY_VP_DOMAIN], Some(&connection), issuer),
-            Some(crate::identity::VpDomainRefusal::Label)
-        );
-        assert_eq!(
-            audience_refusal(&["did:example:other"], Some(&connection), Some("did:example:peer-gateway")),
-            Some(crate::identity::VpDomainRefusal::Wrong)
-        );
+        assert_eq!(audience_refusal(&["https://target.example", "did:example:cp"]), None);
     }
 
     /// What verifying a signed presentation bound to `domain` (none for an
@@ -5589,7 +5552,7 @@ mod tests {
     #[test]
     fn vp_audience_refusal_names_no_caller_supplied_domain() {
         let domains = vec![format!("did:example:{}", "x".repeat(4096))];
-        let err = check_presentation_audience(&domains, None, "did:example:cp", None).unwrap_err();
+        let err = check_presentation_audience(&domains, "did:example:cp").unwrap_err();
         assert_eq!(err.to_string(), crate::identity::VpDomainRefusal::Wrong.to_string());
         assert!(!format!("{err:#}").contains("xxxx"), "{err:#}");
     }
@@ -5655,12 +5618,12 @@ mod tests {
 
         signed
             .issuer
-            .verify_agent_presentation_for(&presentation, "did:example:cp", None)
+            .verify_agent_presentation_for(&presentation, "did:example:cp")
             .await
             .expect("a presentation bound to the receiving Connection Point must verify");
         let err = signed
             .issuer
-            .verify_agent_presentation_for(&presentation, "did:example:other-cp", None)
+            .verify_agent_presentation_for(&presentation, "did:example:other-cp")
             .await
             .expect_err("a presentation bound to another Connection Point must not verify");
         assert_eq!(
@@ -5680,7 +5643,6 @@ mod tests {
                     .presentation
                     .to_string(),
                 "did:example:cp",
-                None,
             )
             .await
             .expect_err("a presentation with no domain must not verify at a Connection Point");
@@ -5703,7 +5665,6 @@ mod tests {
                         .presentation
                         .to_string(),
                     "did:example:cp",
-                    None,
                 )
                 .await
                 .expect_err("a label names no receiver");
@@ -5725,7 +5686,7 @@ mod tests {
 
         let err = signed
             .issuer
-            .verify_agent_presentation_for(&tampered.to_string(), "did:example:cp", None)
+            .verify_agent_presentation_for(&tampered.to_string(), "did:example:cp")
             .await
             .expect_err("a presentation whose signature fails must not verify");
 
@@ -5747,10 +5708,9 @@ mod tests {
                     .presentation
                     .to_string(),
                 "did:example:cp",
-                Some(&relaying_connection(&signed.issuer_did, false)),
             )
             .await
-            .expect_err("an audit-only presentation must never verify, not even relayed");
+            .expect_err("an audit-only presentation must never verify");
 
         assert_eq!(
             err.downcast_ref::<crate::identity::VpDomainRefusal>(),
@@ -5758,57 +5718,8 @@ mod tests {
         );
     }
 
-    fn relaying_connection(
-        trusted_issuer: &str,
-        require_addressed_presentations: bool,
-    ) -> crate::gateways::types::PeerIssuers {
-        crate::gateways::types::PeerIssuers {
-            attested: Some("did:example:peer-gateway".to_string()),
-            trusted: vec![trusted_issuer.to_string()],
-            require_addressed_presentations,
-        }
-    }
-
     #[tokio::test]
-    async fn verify_accepts_a_relayed_presentation_from_a_trusted_issuer() {
-        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("did:example:other-cp").await;
-
-        let verified = signed
-            .issuer
-            .verify_agent_presentation_for(
-                &signed
-                    .presentation
-                    .to_string(),
-                "did:example:cp",
-                Some(&relaying_connection(&signed.issuer_did, false)),
-            )
-            .await
-            .expect("a connection may relay a trusted issuer's presentation addressed elsewhere");
-
-        assert_eq!(verified.holder_did, signed.holder_did);
-    }
-
-    #[tokio::test]
-    async fn verify_accepts_an_unbound_relayed_presentation_from_a_trusted_issuer() {
-        let signed = crate::identity::test_helpers::signed_agent_presentation().await;
-
-        let verified = signed
-            .issuer
-            .verify_agent_presentation_for(
-                &signed
-                    .presentation
-                    .to_string(),
-                "did:example:cp",
-                Some(&relaying_connection(&signed.issuer_did, false)),
-            )
-            .await
-            .expect("a relayed presentation keeps its exemption from naming a receiver");
-
-        assert_eq!(verified.holder_did, signed.holder_did);
-    }
-
-    #[tokio::test]
-    async fn verify_refuses_a_relayed_presentation_when_the_connection_requires_addressed_ones() {
+    async fn verify_refuses_a_presentation_addressed_elsewhere_from_any_issuer() {
         let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("did:example:other-cp").await;
 
         let err = signed
@@ -5818,90 +5729,13 @@ mod tests {
                     .presentation
                     .to_string(),
                 "did:example:cp",
-                Some(&relaying_connection(&signed.issuer_did, true)),
             )
             .await
-            .expect_err("a connection that requires addressed presentations must refuse a relayed one");
+            .expect_err("a presentation naming another receiver is refused, relayed or not");
 
         assert_eq!(
             err.downcast_ref::<crate::identity::VpDomainRefusal>(),
             Some(&crate::identity::VpDomainRefusal::Wrong)
-        );
-    }
-
-    #[tokio::test]
-    async fn verify_refuses_a_presentation_from_the_peer_itself_addressed_elsewhere() {
-        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("did:example:other-cp").await;
-        let connection = crate::gateways::types::PeerIssuers {
-            attested: Some(signed.issuer_did.clone()),
-            trusted: Vec::new(),
-            require_addressed_presentations: false,
-        };
-
-        let err = signed
-            .issuer
-            .verify_agent_presentation_for(
-                &signed
-                    .presentation
-                    .to_string(),
-                "did:example:cp",
-                Some(&connection),
-            )
-            .await
-            .expect_err("the peer's own presentation must be addressed to this gateway");
-
-        assert_eq!(
-            err.downcast_ref::<crate::identity::VpDomainRefusal>(),
-            Some(&crate::identity::VpDomainRefusal::Wrong)
-        );
-    }
-
-    #[tokio::test]
-    async fn verify_refuses_an_unbound_relayed_presentation_when_the_connection_requires_addressed_ones() {
-        let signed = crate::identity::test_helpers::signed_agent_presentation().await;
-
-        let err = signed
-            .issuer
-            .verify_agent_presentation_for(
-                &signed
-                    .presentation
-                    .to_string(),
-                "did:example:cp",
-                Some(&relaying_connection(&signed.issuer_did, true)),
-            )
-            .await
-            .expect_err("a connection that requires addressed presentations must refuse an unbound relayed one");
-
-        assert_eq!(
-            err.downcast_ref::<crate::identity::VpDomainRefusal>(),
-            Some(&crate::identity::VpDomainRefusal::Missing)
-        );
-    }
-
-    #[tokio::test]
-    async fn verify_refuses_an_unbound_presentation_from_the_peer_itself() {
-        let signed = crate::identity::test_helpers::signed_agent_presentation().await;
-        let connection = crate::gateways::types::PeerIssuers {
-            attested: Some(signed.issuer_did.clone()),
-            trusted: vec![signed.issuer_did.clone()],
-            require_addressed_presentations: true,
-        };
-
-        let err = signed
-            .issuer
-            .verify_agent_presentation_for(
-                &signed
-                    .presentation
-                    .to_string(),
-                "did:example:cp",
-                Some(&connection),
-            )
-            .await
-            .expect_err("the peer's own presentation must name this gateway too");
-
-        assert_eq!(
-            err.downcast_ref::<crate::identity::VpDomainRefusal>(),
-            Some(&crate::identity::VpDomainRefusal::Missing)
         );
     }
 

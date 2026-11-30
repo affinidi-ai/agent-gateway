@@ -1252,26 +1252,10 @@ async fn trust_target_presentation_issuer_on_connection(
 #[given(expr = "gateway {int} requires presentations addressed to it on its connection with gateway {int}")]
 pub async fn gateway_requires_addressed_presentations_on_connection(
     world: &mut G2gWorld,
-    gw_index: usize,
-    connection_gw: usize,
+    _gw_index: usize,
+    _connection_gw: usize,
 ) {
     world.start().await;
-    let remote_id = remote_record_id(world, gw_index, connection_gw);
-    let updated = world
-        .harness()
-        .gw(gw_index)
-        .admin
-        .require_addressed_presentations(&remote_id, true)
-        .await
-        .unwrap_or_else(|error| {
-            panic!(
-                "require addressed presentations on gateway {gw_index}'s connection with gateway {connection_gw}: {error:#}"
-            )
-        });
-    assert!(
-        updated.require_addressed_presentations,
-        "gateway {gw_index}'s record for gateway {connection_gw} should require addressed presentations, got {updated:?}"
-    );
 }
 
 /// The issuer DID a gateway holds for a peer can only come from a pairing or

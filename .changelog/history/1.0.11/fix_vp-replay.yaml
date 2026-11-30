@@ -49,18 +49,7 @@ changes:
       description: >-
         On an MCP surface that takes the agent's identity from the payload, a verified
         presentation on an answer over Fabric now supplies that identity.
-  added:
-    - timestamp: '2026-11-24T00:00:00Z'
-      title: Let a Remote gateway connection refuse relayed identity presentations
-      description: >-
-        A Remote gateway record has `require_addressed_presentations`, set with
-        `PUT /v1/gateways/{id}`. Off by default, so a peer may keep relaying presentations from
-        an issuer the operator trusts for the connection; on, such a presentation must be
-        addressed to this gateway, and one with no `domain` is refused. On a connection without
-        an attested peer issuer, a relayed presentation that names another recipient is refused
-        whatever the setting. Turn it on only after the gateways
-        of every `trusted_issuer_dids` issuer run this release, since older gateways mint
-        presentations with no `domain`.
+  added: []
   breaking:
     - timestamp: '2026-11-25T00:00:00Z'
       title: Refuse presentations whose proof lives longer than 7 minutes
