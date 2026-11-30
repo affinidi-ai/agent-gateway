@@ -683,6 +683,24 @@ pub async fn the_caller_has_sent_a_fabric_a2a_request(
     assert_eq!(world.response_status, Some(200), "the caller's request was not served: body={:?}", world.response_body);
 }
 
+/// Boots the topology and sends the managed agent's A2A request through the
+/// Transit Point, which must be answered `200`. Comes after every step that
+/// declares topology.
+#[given(expr = "managed agent {string} has sent an A2A message\\/send request through Transit Point {string}")]
+pub async fn managed_agent_has_sent_a2a_request_through_transit_point(
+    world: &mut G2gWorld,
+    agent_name: String,
+    transit_point: String,
+) {
+    crate::steps::when::managed_agent_sends_a2a_request_through_transit_point(world, agent_name, transit_point).await;
+    assert_eq!(
+        world.response_status,
+        Some(200),
+        "the managed agent's request was not served: body={:?}",
+        world.response_body
+    );
+}
+
 #[given(expr = "transit point {string} maps managed-agent header {string} to A2A metadata field {string}")]
 pub async fn transit_point_maps_managed_agent_header_to_a2a_metadata_field(
     world: &mut G2gWorld,
@@ -1488,36 +1506,77 @@ pub async fn managed_agent_response_contains_presentation_naming_no_receiver(
     set_managed_agent_credential_response(world, agent_name, signer, credential);
 }
 
+/// The managed agent answers every request with the same presentation of a
+/// credential it issued itself, addressed to the Connection Point DID `gw`
+/// pairs with the answering gateway. Starts the fabric first, since that DID
+/// exists only once the gateways pair, so it comes after every step that
+/// declares topology. The surface in front of the agent must not have managed
+/// identity, which would replace the presentation.
+#[given(expr = "managed agent {string} response contains an identity presentation addressed to gateway {int}")]
+pub async fn managed_agent_response_contains_presentation_addressed_to_gateway(
+    world: &mut G2gWorld,
+    agent_name: String,
+    gw: usize,
+) {
+    world
+        .topology
+        .actors
+        .expect_target_kind(&agent_name, TargetActorKind::ManagedAgent);
+    world.start().await;
+    let (answering_gw, _) = world.target(&agent_name);
+    let receiver = world
+        .harness()
+        .remote_peer_did(answering_gw, gw)
+        .unwrap_or_else(|| panic!("gateway {answering_gw} holds no Connection Point DID for gateway {gw}"))
+        .to_string();
+    let signer =
+        crate::bdd_support::presentation_signer::PresentationSigner::publish(&["authentication", "assertionMethod"])
+            .await;
+    let presentation = signer
+        .present_own_credential_addressed_to(&receiver)
+        .await;
+    let credential = identity_credential_of(&signer, &presentation);
+    started_mock(world, &agent_name)
+        .await
+        .set_response(managed_agent_credential_answer(credential))
+        .await;
+    world
+        .target_presentation_signers
+        .insert(agent_name, signer);
+}
+
 fn set_managed_agent_credential_response(
     world: &mut G2gWorld,
     agent_name: String,
     signer: crate::bdd_support::presentation_signer::PresentationSigner,
     credential: Value,
 ) {
-    use crate::bdd_support::json_rpc::AGENT_IDENTITY_CREDENTIAL_EXTENSION_URI as CREDENTIAL_URI;
     world
         .topology
         .actors
         .expect_target_kind(&agent_name, TargetActorKind::ManagedAgent);
-    set_target_response(
-        world,
-        &agent_name,
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "result": {
-                "kind": "message",
-                "messageId": "msg-001",
-                "role": "agent",
-                "parts": [{ "kind": "text", "text": "agent output" }],
-                "extensions": [CREDENTIAL_URI],
-                "metadata": { CREDENTIAL_URI: credential }
-            }
-        }),
-    );
+    set_target_response(world, &agent_name, managed_agent_credential_answer(credential));
     world
         .target_presentation_signers
         .insert(agent_name, signer);
+}
+
+/// A managed agent's A2A answer carrying `credential` in the identity
+/// credential extension, where the calling gateway reads an answer's identity.
+fn managed_agent_credential_answer(credential: Value) -> Value {
+    use crate::bdd_support::json_rpc::AGENT_IDENTITY_CREDENTIAL_EXTENSION_URI as CREDENTIAL_URI;
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+            "kind": "message",
+            "messageId": "msg-001",
+            "role": "agent",
+            "parts": [{ "kind": "text", "text": "agent output" }],
+            "extensions": [CREDENTIAL_URI],
+            "metadata": { CREDENTIAL_URI: credential }
+        }
+    })
 }
 
 /// A signer the harness publishes, and the identity credential (`did` and

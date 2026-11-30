@@ -562,6 +562,41 @@ pub async fn managed_agent_received_forwarded_request_with_presentation_addresse
     );
 }
 
+#[then(expr = "managed agent {string} received {int} forwarded requests carrying different identity presentations")]
+pub async fn managed_agent_received_requests_with_different_presentations(
+    world: &mut G2gWorld,
+    target_name: String,
+    count: usize,
+) {
+    world
+        .topology
+        .actors
+        .expect_target_kind(&target_name, TargetActorKind::ManagedAgent);
+    let messages = forwarded_messages_for(world, &target_name).await;
+    assert_eq!(
+        messages.len(),
+        count,
+        "managed agent '{target_name}' should receive {count} forwarded messages, got {}",
+        messages.len()
+    );
+    let presentations: std::collections::HashSet<String> = messages
+        .iter()
+        .map(|message| {
+            let body = message.json_body();
+            let proof = crate::bdd_support::json_rpc::IdentityBindingProof::from_forwarded_a2a_body(&body)
+                .unwrap_or_else(|| {
+                    panic!("managed agent '{target_name}' should receive an identity proof, got body: {body}")
+                });
+            proof.proof["verifiablePresentation"].to_string()
+        })
+        .collect();
+    assert_eq!(
+        presentations.len(),
+        count,
+        "managed agent '{target_name}' should receive a different identity presentation on each request, got {presentations:?}"
+    );
+}
+
 #[then(expr = "managed agent {string} received the forwarded request carrying no identity presentation")]
 pub async fn managed_agent_received_forwarded_request_with_no_identity_presentation(
     world: &mut G2gWorld,

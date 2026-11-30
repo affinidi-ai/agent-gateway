@@ -56,6 +56,18 @@ Feature: The identity on a Fabric answer is audited by the calling gateway
     And the response does not say "agent output"
     And the VP Audit Log of gateway 1 records a failed identity binding because "its identity presentation names no receiver"
 
+  Scenario: An answer whose identity presentation the calling gateway already accepted is refused
+    Given a fabric with 2 gateways
+    And gateway 2 has an A2A surface "alpha" targeting managed agent "bravo"
+    And gateway 1 has an A2A surface "charlie" forwarding over fabric to gateway 2 surface "alpha"
+    And gateway 1 surface "charlie" has managed identity enabled
+    And managed agent "bravo" response contains an identity presentation addressed to gateway 1
+    And gateway 1 trusts the issuer of the identity presentation of managed agent "bravo" on its connection with gateway 2
+    And the caller has sent a Fabric A2A request through gateway 1 surface "charlie"
+    When the caller sends a Fabric A2A request through gateway 1 surface "charlie"
+    Then the response status is 502
+    And the response does not say "agent output"
+
   Scenario: A legacy pairing obtains the answering gateway's issuer DID on the first answer
     Given a fabric with 2 gateways
     And gateway 1 has an A2A surface "alpha" targeting managed agent "bravo"

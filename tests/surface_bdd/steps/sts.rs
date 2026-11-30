@@ -797,6 +797,23 @@ async fn exchange_presentation_again(
     exchange_presentation(world, &agent, &presentation, &audience).await;
 }
 
+#[when(
+    expr = "agent {string} exchanges a presentation that names another gateway for a token scoped to audience {string}"
+)]
+async fn exchange_presentation_naming_another_gateway(
+    world: &mut SurfaceWorld,
+    agent: String,
+    audience: String,
+) {
+    let presentation = world
+        .presentation_signer
+        .as_ref()
+        .expect("the caller must have published its DID")
+        .present_own_credential_addressed_to("did:web:another-gateway.example")
+        .await;
+    exchange_presentation(world, &agent, &presentation, &audience).await;
+}
+
 #[when(expr = "agent {string} exchanges the identity assertion for a token scoped to audience {string}")]
 async fn exchange_scoped(
     world: &mut SurfaceWorld,
