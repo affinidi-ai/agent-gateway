@@ -1224,7 +1224,8 @@ gateway restored from it accepts the tokens the original issued.
 
 The gateway reads the key file again, without a restart, on `POST /v1/config/reload` (after
 the surfaces are reloaded), when a Standby becomes Active (before it reports ready), and when a
-Transit Point request carries a token whose `kid` names another key. On a Transit Point that
+Transit Point request carries a token whose `kid` names another key a key file could hold (1 to
+64 letters, digits, `-` or `_`); a token naming any other `kid` starts no read. On a Transit Point that
 requires a transit token that request is still refused; on one that does not
 (`require_transit_token: false`) the token is ignored and the request is served without its
 caller context, as for any token that does not verify. The read runs in the background: one at

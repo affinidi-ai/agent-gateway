@@ -8,12 +8,14 @@ changes:
       description: >-
         The gateway read its transit token signing key once at startup, so an
         instance whose key file changed on disk, after a restore or a key swap,
-        kept the old key and refused the tokens other instances issued with the
-        new one until it was restarted. It now reads the key file again on
-        POST /v1/config/reload, when a Standby becomes Active, and in the
-        background when a Transit Point request carries a token naming another
-        key, at most once every 30 seconds (5 seconds after a failed read). A
-        reload never creates, removes or rewrites the key file, and a missing or
+        kept the old key and refused tokens signed with the new one until it was
+        restarted. It now reads the key file again on POST /v1/config/reload,
+        when a Standby becomes Active, and in the background when a Transit
+        Point request carries a token naming another key ID. That background
+        read runs one at a time, at most once every 30 seconds (5 seconds after
+        a failed read), is given up after 10 seconds, and starts only for a key
+        ID a key file could hold (1 to 64 letters, digits, '-' or '_'). A reload
+        never creates, removes or rewrites the key file, and a missing or
         damaged file keeps the current key, which POST /v1/config/reload reports
         in its warning.
   removed: []

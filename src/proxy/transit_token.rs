@@ -108,13 +108,7 @@ impl TransitTokenKey {
     fn parse(stored: &str) -> Result<Self> {
         let stored: StoredTransitTokenKey =
             serde_json::from_str(stored).map_err(|_| anyhow::anyhow!("the file is not a transit token key record"))?;
-        if stored.kid.is_empty()
-            || stored.kid.len() > 64
-            || !stored
-                .kid
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        {
+        if !is_storable_kid(&stored.kid) {
             anyhow::bail!("the key ID must be 1 to 64 letters, digits, '-' or '_'");
         }
         let mut secret = Zeroizing::new([0u8; 32]);
@@ -282,6 +276,15 @@ impl Drop for ReadRunning {
         self.0
             .store(false, Ordering::Release);
     }
+}
+
+/// Whether a key file may name its key `kid`: 1 to 64 ASCII letters, digits, `-` or `_`.
+fn is_storable_kid(kid: &str) -> bool {
+    !kid.is_empty()
+        && kid.len() <= 64
+        && kid
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
 fn warn_reload_given_up(timeout: Duration) {
@@ -633,7 +636,11 @@ impl TransitTokenIssuer {
         let header = decode_header(token).context("transit token validation failed")?;
         let current = self.key();
         if header.kid.as_deref() != Some(current.kid.as_str()) {
-            if header.kid.is_some() {
+            if header
+                .kid
+                .as_deref()
+                .is_some_and(is_storable_kid)
+            {
                 self.reload_on_miss();
             }
             anyhow::bail!("transit token is not signed with this gateway's transit token key");
@@ -1668,6 +1675,31 @@ mod tests {
         settle(&issuer).await;
         assert!(no_reload_ran(&issuer));
         assert_eq!(current_kid(&issuer), "old-kid");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_token_naming_a_kid_no_key_file_can_hold_starts_no_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = reloading_issuer(dir.path(), "old-kid", [1; 32]);
+        write_key_file(dir.path(), "new-kid", [2; 32]);
+
+        for kid in ["", "new kid", "new-kid/../x", &"k".repeat(65)] {
+            assert_eq!(refusal(issuer.validate(&token_named(kid, [2; 32]), LIFETIME)), NOT_OUR_KEY, "{kid:?}");
+        }
+
+        settle(&issuer).await;
+        assert!(no_reload_ran(&issuer));
+        assert_eq!(current_kid(&issuer), "old-kid");
+    }
+
+    #[test]
+    fn a_storable_kid_is_1_to_64_letters_digits_dashes_or_underscores() {
+        for kid in ["k", "new-kid", "new_kid_2", &"k".repeat(64)] {
+            assert!(is_storable_kid(kid), "{kid:?}");
+        }
+        for kid in ["", "new kid", "kid.1", "kïd", &"k".repeat(65)] {
+            assert!(!is_storable_kid(kid), "{kid:?}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
