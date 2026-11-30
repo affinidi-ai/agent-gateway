@@ -13,6 +13,7 @@ use crate::auth::types::{UserRole, UserStatus};
 pub enum LoginMethod {
     Passkey,
     Saml,
+    Oidc,
 }
 
 impl LoginMethod {
@@ -20,6 +21,7 @@ impl LoginMethod {
         match self {
             Self::Passkey => "passkey",
             Self::Saml => "saml",
+            Self::Oidc => "oidc",
         }
     }
 }
@@ -34,6 +36,8 @@ pub enum LoginFailure<'a> {
     SamlRejected,
     RoleNotMapped,
     AmbiguousAttribute,
+    OidcRejected,
+    ClaimNotAllowed,
 }
 
 impl<'a> LoginFailure<'a> {
@@ -55,13 +59,20 @@ impl<'a> LoginFailure<'a> {
             Self::SamlRejected => "saml_rejected",
             Self::RoleNotMapped => "role_not_mapped",
             Self::AmbiguousAttribute => "ambiguous_attribute",
+            Self::OidcRejected => "oidc_rejected",
+            Self::ClaimNotAllowed => "claim_not_allowed",
         }
     }
 
     fn account(&self) -> Option<&'a UserData> {
         match self {
             Self::InvalidCredential(user) | Self::NotApproved(user) => Some(user),
-            Self::UnknownUser | Self::SamlRejected | Self::RoleNotMapped | Self::AmbiguousAttribute => None,
+            Self::UnknownUser
+            | Self::SamlRejected
+            | Self::RoleNotMapped
+            | Self::AmbiguousAttribute
+            | Self::OidcRejected
+            | Self::ClaimNotAllowed => None,
         }
     }
 }
@@ -214,6 +225,8 @@ mod tests {
             updated_at: now,
             last_logged_in: Some(now),
             saml_id: Some("saml-subject-123".to_string()),
+            oidc: None,
+            deleted_at: None,
         }
     }
 
@@ -341,6 +354,9 @@ mod tests {
         for (method, failure, method_name, reason) in [
             (LoginMethod::Passkey, LoginFailure::UnknownUser, "passkey", "unknown_user"),
             (LoginMethod::Saml, LoginFailure::SamlRejected, "saml", "saml_rejected"),
+            (LoginMethod::Oidc, LoginFailure::OidcRejected, "oidc", "oidc_rejected"),
+            (LoginMethod::Oidc, LoginFailure::ClaimNotAllowed, "oidc", "claim_not_allowed"),
+            (LoginMethod::Oidc, LoginFailure::RoleNotMapped, "oidc", "role_not_mapped"),
         ] {
             let values = login_failed_values(method, failure);
 
@@ -363,6 +379,40 @@ mod tests {
         assert!(matches!(LoginFailure::of_passkey_account(None), LoginFailure::UnknownUser));
         assert!(matches!(LoginFailure::of_passkey_account(Some(&pending)), LoginFailure::NotApproved(_)));
         assert!(matches!(LoginFailure::of_passkey_account(Some(&approved)), LoginFailure::InvalidCredential(_)));
+    }
+
+    /// The words of the event catalog's description of the variable `name`.
+    fn catalog_words(name: &str) -> BTreeSet<&'static str> {
+        crate::integrations::events::variables()
+            .iter()
+            .find(|variable| variable.name == name)
+            .unwrap_or_else(|| panic!("the catalog describes {name}"))
+            .description
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .collect()
+    }
+
+    #[test]
+    fn the_event_catalog_names_every_login_method_and_failure_reason() {
+        let methods = catalog_words("LOGIN_METHOD");
+        for method in [LoginMethod::Passkey, LoginMethod::Saml, LoginMethod::Oidc] {
+            assert!(methods.contains(method.as_str()), "{} is not in {methods:?}", method.as_str());
+        }
+
+        let reasons = catalog_words("FAILURE_REASON");
+        let user = user();
+        for failure in [
+            LoginFailure::InvalidCredential(&user),
+            LoginFailure::NotApproved(&user),
+            LoginFailure::UnknownUser,
+            LoginFailure::SamlRejected,
+            LoginFailure::RoleNotMapped,
+            LoginFailure::AmbiguousAttribute,
+            LoginFailure::OidcRejected,
+            LoginFailure::ClaimNotAllowed,
+        ] {
+            assert!(reasons.contains(failure.reason()), "{} is not in {reasons:?}", failure.reason());
+        }
     }
 
     #[test]

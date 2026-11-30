@@ -223,6 +223,17 @@ with the gateway's own key; the connect wizard's Complete step points to **Setti
 Gateway signing** for changing the default later. See _Key Management tab_ in
 [`www/default/AGENTS.md`](www/default/AGENTS.md#key-management-tab).
 
+The login page shows, in OIDC mode, one button reading "Sign in with {label}" (the provider name
+from `GET /api/v1/auth/mode`) that starts the sign-in at `/api/oidc/login`, as the SAML button does
+at `/api/saml/login`; see _Login page_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#login-page).
+
+An explicit sign-out (the topbar's **Sign Out**, the Terms page's **Sign out**) goes through
+`App` once: it takes the dashboard down first, then follows the `end_session_url` an OIDC
+sign-out answers with, when it is an `http(s)` address, so the person is signed out at the
+provider too; a session that times out never does. The login page shows only "You have signed
+out." when reached with `?signed_out=1` and removes the marker and the provider's `state` from
+the address; see _Login page_ and _Signing out_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#signing-out).
+
 The CLI consent page (`/cli-consent`) is shown outside the dashboard shell and reuses the login card styles from `www/default/src/pages/LoginPage.module.css`; see _CLI consent page_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#cli-consent-page).
 
 The endpoint editor picks a Kafka endpoint's security protocol (`plaintext`, `ssl`,
@@ -263,6 +274,20 @@ built on the shared `ConfirmPopover` with focus on **Cancel**, and deletes only 
 **Delete**; **Cancel** deletes nothing. The delete button needs `surfaces.delete`, and no page
 shortcut (Cmd/Ctrl+S, the canvas keys) acts while the popover is open. See _Surface delete_ and
 _Confirm popover_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#surface-delete).
+
+Deleting a user keeps an OIDC or SAML user's record disabled under their provider account, and
+`DELETE /v1/users/{user_id}` answers `{"outcome": "removed" | "disabled"}`. The shared
+`DeleteButton` shows a visible `confirmNotice` during its confirm step (a `role="status"` region
+that stays mounted), which the Users list and Edit User page pass only for a user whose
+`sign_in_method` is `oidc` or `saml`, naming that method; success messages follow the outcome
+and name the method too, and all of this wording lives in
+`utils/userDelete.ts`. The user API's `deleted` marks a kept record; only `PUT /v1/users/{user_id}`
+with `"status": "approved"` and `"restore": true` brings one back, an approval without it answers
+`409` (`user_deleted`), and the Edit User page sends `restore` only for a record it loaded with
+`deleted` and saves as Approved, and shows deleted wording only while `deleted` is `true`. See
+_User delete_ in
+[`www/default/AGENTS.md`](www/default/AGENTS.md#user-delete) and
+[`docs/CONFIGURATION_REFERENCE.md`](docs/CONFIGURATION_REFERENCE.md#deleting-an-oidc-or-saml-user).
 
 The credential provider editor shows a **Consent confirmation** switch and its login client
 (ID and secret, both picked from the secrets store), endpoints, strategy (only the provider's
@@ -557,6 +582,17 @@ _Policy templates_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#policy-tem
 
 The Dashboard shows the metrics **Delete** button only to users with `settings.edit`; see
 _Maintenance actions_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#maintenance-actions).
+
+A surface save's warnings are listed once, in full, in the save toast, laid out as the "Changes
+discarded." undo toast with a countdown bar and closing after 10 seconds unless **Keep open**
+is pressed, which keeps it, with later toasts shown below it, until it is closed, the next save
+shows its toast, or the surface page leaves that surface (a create with only the dashboard's own
+warnings returns to the surface list, where a kept toast stays until closed or the next save);
+there is no save-warnings banner, and a save without warnings shows the same layout for 3
+seconds. Every toast closes with the same × button at the end of its row, its message
+wrapping so the button stays reachable, and the countdown toasts are announced to screen readers
+through live regions that stay in the page; see _Toasts_ and _Surface Builder_ in
+[`www/default/AGENTS.md`](www/default/AGENTS.md#toasts).
 
 Keep `AGENTS.md` and any local `AGENTS.md` in sync in the same change when UI patterns evolve. Instruction drift is a blocker.
 
