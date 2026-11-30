@@ -36,3 +36,18 @@ Feature: Caller presentation receiver
     When the caller sends that presentation again
     Then the response status is 422
     And managed agent "bravo" received exactly 1 request
+
+  Scenario: A request the gateway sends again carries a new presentation addressed to the Target
+    Given the surface retries a Target answer of 503 once
+    And managed agent "bravo" is unavailable for its first request
+    When the caller sends a request with a presentation of a credential it issued itself
+    Then the response status is 200
+    And managed agent "bravo" received exactly 2 requests
+    And every presentation managed agent "bravo" received is addressed to it
+    And the presentations managed agent "bravo" received are different
+
+  Scenario: A presentation the gateway could not deliver is not refused as a replay when sent again
+    Given managed agent "bravo" is unreachable
+    And the caller has sent a presentation of a credential it issued itself
+    When the caller sends that presentation again
+    Then the response status is a gateway error

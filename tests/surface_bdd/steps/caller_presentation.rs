@@ -1,6 +1,8 @@
-use cucumber::{given, when};
+use cucumber::{given, then, when};
 use serde_json::{Value, json};
 
+use crate::bdd_support::actors::TargetActorKind;
+use crate::bdd_support::mock_server::MockResponse;
 use crate::bdd_support::presentation_signer::{PresentationSigner, ProofTimes};
 use crate::steps::when::send_json_request_and_record;
 use crate::world::{RequestPolicyFixture, SurfaceWorld};
@@ -208,6 +210,47 @@ async fn gateway_accepted_presentation_of_own_credential(world: &mut SurfaceWorl
     assert_eq!(status, Some(200), "the gateway must accept the caller's first presentation");
 }
 
+#[given("the caller has sent a presentation of a credential it issued itself")]
+async fn caller_has_sent_presentation_of_own_credential(world: &mut SurfaceWorld) {
+    let receiver = access_point_origin(world).await;
+    let presentation = presentation_signer(world)
+        .present_own_credential_addressed_to(&receiver)
+        .await;
+    world.sent_presentation = Some(presentation.clone());
+    send_presentation(world, presentation, vec![]).await;
+}
+
+#[given("the surface retries a Target answer of 503 once")]
+fn surface_retries_target_503_once(world: &mut SurfaceWorld) {
+    world
+        .surface_config
+        .target_retry = Some(json!({
+        "max_attempts": 1,
+        "initial_backoff_ms": 1,
+        "retryable_status_codes": [503],
+    }));
+}
+
+#[given(expr = "managed agent {string} is unavailable for its first request")]
+async fn managed_agent_unavailable_for_first_request(
+    world: &mut SurfaceWorld,
+    agent_name: String,
+) {
+    world
+        .actors
+        .expect_target_kind(&agent_name, TargetActorKind::ManagedAgent);
+    crate::steps::when::ensure_gateway_running(world).await;
+    let mut unavailable = MockResponse::json(json!({ "error": "unavailable" }));
+    unavailable.status = 503;
+    world
+        .infra
+        .as_ref()
+        .expect("the gateway is running")
+        .mock
+        .queue_response(unavailable)
+        .await;
+}
+
 #[when("the caller sends that presentation again")]
 async fn caller_sends_presentation_again(world: &mut SurfaceWorld) {
     let presentation = world
@@ -293,4 +336,80 @@ async fn caller_sends_presentation_created_ahead(
         )
         .await;
     send_presentation(world, presentation, vec![]).await;
+}
+
+/// The receivers named in the proof `domain` of the presentation each request carried to the Target.
+fn presentation_domains_per_request(
+    world: &SurfaceWorld,
+    agent_name: &str,
+) -> Vec<Vec<String>> {
+    let target = crate::steps::then::get_observed_target_for_actor(world, agent_name, TargetActorKind::ManagedAgent);
+    let context = format!("managed agent '{agent_name}'");
+    crate::steps::then::get_observed_target_requests(target, &context)
+        .iter()
+        .map(|request| {
+            let binding = crate::steps::then::get_a2a_binding_extension(request, &context);
+            let presentation = crate::steps::then::decode_json_or_jwt(&binding["verifiablePresentation"]);
+            match presentation.pointer("/proof/domain") {
+                Some(Value::String(domain)) => vec![domain.clone()],
+                Some(Value::Array(domains)) => domains
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect(),
+                _ => Vec::new(),
+            }
+        })
+        .collect()
+}
+
+#[then(expr = "every presentation managed agent {string} received is addressed to it")]
+fn every_presentation_names_the_target_origin(
+    world: &mut SurfaceWorld,
+    agent_name: String,
+) {
+    let origin = world
+        .infra
+        .as_ref()
+        .expect("the gateway is running")
+        .mock
+        .url();
+    let domains = presentation_domains_per_request(world, &agent_name);
+    assert!(!domains.is_empty(), "managed agent '{agent_name}' received no request");
+    for (index, request_domains) in domains.iter().enumerate() {
+        assert_eq!(
+            request_domains,
+            &vec![origin.clone()],
+            "the presentation on request {} to '{agent_name}' should name only {origin}, got {request_domains:?}",
+            index + 1
+        );
+    }
+}
+
+#[then(expr = "the presentations managed agent {string} received are different")]
+fn the_presentations_received_are_different(
+    world: &mut SurfaceWorld,
+    agent_name: String,
+) {
+    let target = crate::steps::then::get_observed_target_for_actor(world, &agent_name, TargetActorKind::ManagedAgent);
+    let context = format!("managed agent '{agent_name}'");
+    let proofs: Vec<Value> = crate::steps::then::get_observed_target_requests(target, &context)
+        .iter()
+        .map(|request| {
+            let binding = crate::steps::then::get_a2a_binding_extension(request, &context);
+            let presentation = crate::steps::then::decode_json_or_jwt(&binding["verifiablePresentation"]);
+            presentation
+                .get("proof")
+                .cloned()
+                .unwrap_or_else(|| panic!("the presentation carries no proof: {presentation}"))
+        })
+        .collect();
+    assert!(proofs.len() >= 2, "{context} should receive at least 2 presentations, got {}", proofs.len());
+    for (index, proof) in proofs.iter().enumerate() {
+        assert!(
+            !proofs[..index].contains(proof),
+            "request {} to {context} repeats the proof of an earlier request: {proof}",
+            index + 1
+        );
+    }
 }

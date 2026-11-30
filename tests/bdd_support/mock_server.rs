@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Debug;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -199,6 +199,8 @@ enum LegacySseAnswer {
 struct MockState {
     mock_server_fixture: Option<MockAgentFixture>,
     response: MockResponse,
+    /// Answers given, one per request, before the static response applies.
+    queued_responses: VecDeque<MockResponse>,
     requests: Vec<ReceivedRequest>,
     response_delay: Option<ResponseDelay>,
     behavior: MockBehavior,
@@ -501,6 +503,7 @@ impl MockServer {
         let state = Arc::new(Mutex::new(MockState {
             mock_server_fixture: None,
             response: mock_response,
+            queued_responses: VecDeque::new(),
             requests: Vec::new(),
             response_delay: None,
             behavior: MockBehavior::Static,
@@ -571,6 +574,7 @@ impl MockServer {
             .is_some();
         let state = Arc::new(Mutex::new(MockState {
             mock_server_fixture: Some(spec),
+            queued_responses: VecDeque::new(),
             requests: Vec::new(),
             response: MockResponse::json(serde_json::json!({"unintended_response": true})),
             response_delay: None,
@@ -698,6 +702,19 @@ impl MockServer {
             .lock()
             .await
             .response = response.into();
+    }
+
+    /// Answers the next request with `response`, ahead of the static response and of any
+    /// response queued earlier.
+    pub async fn queue_response(
+        &self,
+        response: impl Into<MockResponse>,
+    ) {
+        self.state
+            .lock()
+            .await
+            .queued_responses
+            .push_back(response.into());
     }
 
     pub async fn set_status(
@@ -897,8 +914,12 @@ async fn handler(
             drop(state);
             return legacy_sse_response(answer);
         }
+        let queued = state
+            .queued_responses
+            .pop_front();
         let response = match &state.behavior {
-            MockBehavior::Static | MockBehavior::LegacySse { .. } => state.response.clone(),
+            MockBehavior::Static => queued.unwrap_or_else(|| state.response.clone()),
+            MockBehavior::LegacySse { .. } => state.response.clone(),
             MockBehavior::DirectLine { reply_text } => {
                 direct_line_response(&method, &path_and_query, reply_text.as_deref())
             }
