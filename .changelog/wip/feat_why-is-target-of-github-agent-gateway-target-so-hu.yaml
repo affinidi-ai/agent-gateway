@@ -1,0 +1,15 @@
+branch: feat/why-is-target-of-github-agent-gateway-target-so-hu
+changes:
+  added: []
+  changed:
+    - timestamp: '2026-11-30T23:45:00Z'
+      title: Prune stale cargo build artifacts before make local and ci-happy runs
+      description: >-
+        make local, ci-happy-quick and ci-happy-full now run make clean-stale first. It removes
+        incremental caches no build touched in 24 hours and, when cargo-sweep is installed,
+        artifacts untouched for 7 days in every target folder, rust-analyzer's included. Cargo
+        never deletes caches of old build configurations, so target/ had grown to hundreds of GB.
+  fixed: []
+  removed: []
+  security: []
+  breaking: []
