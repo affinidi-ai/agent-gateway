@@ -381,6 +381,9 @@ fn write_single_surface_config_inner(
     if let Some(policy) = &surface_config.request_policy {
         surface_fixture = surface_fixture.with_target_policy_definition_id(&policy.id);
     }
+    if let Some(policy) = &surface_config.response_policy {
+        surface_fixture = surface_fixture.with_target_response_policy_definition_id(&policy.id);
+    }
     if let Some(cm) = &surface_config.custom_metadata {
         let mut payload = serde_json::Map::new();
         payload.insert(cm.key.clone(), serde_json::Value::String(cm.value.clone()));
@@ -753,6 +756,20 @@ fn write_single_surface_config_inner(
     }
     if surface_config.signs_in_with_saml {
         crate::bdd_support::config::sign_in::sign_in_with_saml(base_dir, gateway_port, &surface_config.saml_settings);
+    }
+    if let Some(limit) = surface_config.human_user_limit {
+        crate::bdd_support::config::sign_in::limit_human_users(base_dir, limit);
+    }
+    if let Some(minutes) = surface_config.session_max_lifetime_minutes {
+        crate::bdd_support::config::sign_in::limit_session_lifetime(base_dir, minutes);
+    }
+    if let Some(issuer) = &surface_config.signs_in_with_oidc {
+        crate::bdd_support::config::sign_in::sign_in_with_oidc(
+            base_dir,
+            gateway_port,
+            issuer,
+            &surface_config.oidc_settings,
+        );
     }
     if !surface_config
         .rbac_permissions
@@ -1553,6 +1570,9 @@ fn policy_fixtures(surface_config: &SurfaceConfigBuilder) -> Vec<PolicyDefinitio
         ));
     }
     if let Some(policy) = &surface_config.request_policy {
+        policies.push(policy.clone());
+    }
+    if let Some(policy) = &surface_config.response_policy {
         policies.push(policy.clone());
     }
     if let Some(policy) = &surface_config.mcp_tool_gating_condition_policy {

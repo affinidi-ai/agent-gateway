@@ -32,7 +32,12 @@ use crate::{channel_debug, channel_error, channel_info, channel_warn};
 mod a2a_stream;
 pub(crate) mod agent_card;
 pub(crate) mod agent_pay_gate;
+mod response_policy;
 pub(crate) mod surface_payment;
+
+use response_policy::{
+    DirectRequest, DirectResponsePolicy, DirectToolsListRequest, direct_caller_identity, filter_direct_tools_list,
+};
 
 /// Lazy-initialized SSE session manager for MCP proxy:// channels.
 /// Shared across all channel proxy handlers.
@@ -1088,6 +1093,25 @@ pub(crate) fn record_target_auth_refusal(
         status,
         None,
     );
+}
+
+/// Records in the VP Audit Log that a request was refused because it would have carried a
+/// credential outside the Target's base path: as a refusal over the Target credential of
+/// `target_auth` when the leg has one, otherwise as a `forward` refusal with reason
+/// `target_path_refused`, which only a delegated credential would have carried.
+pub(crate) fn record_credential_destination_refusal(
+    facts: &crate::audit::request_events::RequestFacts<'_>,
+    transit_point: Option<&str>,
+    target_auth: Option<&crate::config::TargetAuthConfig>,
+) {
+    use crate::audit::request_events::{RejectionReason, RejectionStage, request_rejected};
+    let status = TargetAuthFailure::PathRefused.status();
+    match target_auth {
+        Some(target_auth) => record_target_auth_refusal(facts, transit_point, target_auth, status),
+        None => {
+            request_rejected(facts, RejectionStage::Forward, RejectionReason::TargetPathRefused, status.as_u16(), None)
+        }
+    }
 }
 
 /// Records in the VP Audit Log that the peer gateway refused the Target credential of
@@ -4067,6 +4091,7 @@ async fn proxy_charged_request(
                     subscription_lifetime: None,
                     mcp_continuations: mcp_continuations.clone(),
                     payment: payment.as_ref(),
+                    agent_context: agent_context.as_ref(),
                 },
             ))
             .await;
@@ -4338,6 +4363,7 @@ async fn proxy_charged_request(
                 subscription_lifetime,
                 mcp_continuations,
                 payment: payment.as_ref(),
+                agent_context: agent_context.as_ref(),
             },
         ))
         .await;
@@ -6488,6 +6514,22 @@ async fn proxy_charged_request(
         start_time,
     };
 
+    let response_policy = DirectResponsePolicy::for_request(
+        &state,
+        DirectRequest {
+            config_id,
+            trace_id: &trace_id,
+            method: method.as_ref(),
+            path: uri.path(),
+            caller_did: agent_context
+                .as_ref()
+                .and_then(|ctx| ctx.did.as_deref()),
+            agent: agent_context.as_ref(),
+            extension_identity: extension_identity.as_ref(),
+            identity: authenticated_identity.as_ref(),
+            actor_did: request_agent_did.as_deref(),
+        },
+    );
     // A2A Proxy target adapter: the surface remains the public A2A/AP2 endpoint,
     // while the target endpoint dispatches to an internal configured adapter.
     // Dispatch happens after the normal gateway/source-auth/body/trust/OPA
@@ -6579,10 +6621,95 @@ async fn proxy_charged_request(
             body_bytes.len() as u64,
         )
         .await;
+        let response = match response_policy.as_ref() {
+            Some(policy) => {
+                policy
+                    .a2a_proxy_answer(response)
+                    .await
+            }
+            None => response,
+        };
         connection_guard
             .decrement()
             .await;
         return Ok(response);
+    }
+
+    let called_tool = modern_request
+        .as_ref()
+        .map_or_else(
+            || {
+                mcp_context
+                    .as_ref()
+                    .and_then(crate::surface_context::McpContext::called_tool_name)
+            },
+            |request| request.called_tool_name(),
+        );
+    let carries_delegated_credential = state
+        .surface
+        .agent_keyed_binding_applies(called_tool);
+    // An MCP proxy Target that cannot be loaded refuses a modern request here, before any
+    // credential or grant is resolved for it.
+    let modern_proxy = match (
+        modern_request.as_ref(),
+        state
+            .surface
+            .target
+            .endpoint
+            .strip_prefix("proxy://"),
+    ) {
+        (Some(_), Some(proxy_id)) => match load_owned_proxy(&state, proxy_id).await {
+            Ok(proxy) => Some(proxy),
+            Err(response) => {
+                connection_guard
+                    .decrement()
+                    .await;
+                return Err(response);
+            }
+        },
+        _ => None,
+    };
+    let destination = match (modern_request.as_ref(), modern_proxy.as_ref()) {
+        (Some(request), Some(proxy)) => crate::proxy::credential_destination::Destination::ProxyCall {
+            proxy,
+            call: crate::proxy::credential_destination::ProxyCall::Modern(request),
+        },
+        _ => crate::proxy::credential_destination::Destination::Url {
+            endpoint: &state.surface.target.endpoint,
+            method: method.as_str(),
+            url: &target_url,
+            card_location: state
+                .surface
+                .agent_card_location_path(),
+        },
+    };
+    match crate::proxy::credential_destination::verdict(
+        state
+            .surface
+            .target_auth()
+            .is_some(),
+        carries_delegated_credential,
+        destination,
+    )
+    .await
+    {
+        crate::mcp_proxies::handlers::ToolCallDestination::InsideBase => {}
+        crate::mcp_proxies::handlers::ToolCallDestination::OutsideBase => {
+            crate::proxy::credential_destination::refuse_outside_base(&audit_facts, None, state.surface.target_auth());
+            connection_guard
+                .decrement()
+                .await;
+            return Ok(TargetAuthFailure::PathRefused.response_for(&state.surface, &body_bytes));
+        }
+        crate::mcp_proxies::handlers::ToolCallDestination::CatalogUnavailable => {
+            connection_guard
+                .decrement()
+                .await;
+            return Err(match modern_request.as_ref() {
+                Some(request) => crate::mcp_proxies::handlers::catalog_unavailable(request).into_response(),
+                None => create_error_response(StatusCode::SERVICE_UNAVAILABLE, "MCP tool catalog is unavailable"),
+            });
+        }
     }
 
     let mut modern_delegation = None;
@@ -6763,35 +6890,9 @@ async fn proxy_charged_request(
     // agent which trust level to apply.
     let caller_identity_source: Option<String>;
     {
-        use crate::proxy::caller_identity::{CallerHeaders, CallerIdentity};
+        use crate::proxy::caller_identity::CallerHeaders;
 
-        let caller_did = agent_context
-            .as_ref()
-            .and_then(|ctx| ctx.did.as_deref())
-            .unwrap_or("anonymous")
-            .to_string();
-
-        // Determine identity source from caller-presented metadata, not from the
-        // channel's own DID:webvh identity. The channel DID context represents the
-        // managed agent/gateway identity, while `extension_identity`/`agent_context`
-        // reflect the caller.
-        #[cfg(feature = "didwebvh")]
-        let caller_presented_did = extension_identity
-            .as_ref()
-            .and_then(|ctx| ctx.did.as_ref())
-            .is_some();
-        #[cfg(feature = "didwebvh")]
-        let caller_agent_dna = agent_context
-            .as_ref()
-            .and_then(|ctx| ctx.agent_dna.clone());
-        #[cfg(feature = "didwebvh")]
-        let caller = if caller_presented_did || caller_agent_dna.is_some() {
-            CallerIdentity::from_self_presented(caller_did, None, caller_agent_dna)
-        } else {
-            CallerIdentity::from_gateway_computed(caller_did, std::collections::HashMap::new())
-        };
-        #[cfg(not(feature = "didwebvh"))]
-        let caller = CallerIdentity::from_gateway_computed(caller_did, std::collections::HashMap::new());
+        let caller = direct_caller_identity(agent_context.as_ref(), extension_identity.as_ref());
 
         // Preserve identity_source for transit token enrichment (used after this block).
         caller_identity_source = Some(
@@ -6951,25 +7052,23 @@ async fn proxy_charged_request(
         }
     }
 
+    let mut outbound_credentials = state
+        .surface
+        .target_outbound_credentials();
+    if let Some(prepared) = modern_delegation.as_ref() {
+        outbound_credentials.retain(|binding| {
+            !prepared
+                .handled_provider_ids
+                .contains(&binding.credential_provider_id)
+        });
+    }
+    let mcp_tool = mcp_context
+        .as_ref()
+        .and_then(crate::surface_context::McpContext::called_tool_name);
+
     // Inject target authentication credentials (if configured)
     let mut target_token = None;
     if let Some(target_auth) = state.surface.target_auth() {
-        if !crate::proxy::paths::is_target_credential_destination(
-            &state.surface.target.endpoint,
-            method.as_str(),
-            &target_url,
-            state
-                .surface
-                .agent_card_location_path(),
-        ) {
-            warn!(
-                channel = channel_name,
-                "Refusing a request outside the Target base path: it would carry the Target credential"
-            );
-            let refusal = TargetAuthFailure::PathRefused;
-            record_target_auth_refusal(&audit_facts, None, target_auth, refusal.status());
-            return Ok(refusal.response_for(&state.surface, &body_bytes));
-        }
         let caller_assertion = CallerAssertion::for_forwarded_request(method.as_str(), uri.path(), source_auth_failed);
         let mcp_proxy_base_url = match state.mcp_proxy_store.as_ref() {
             Some(store) => {
@@ -7061,16 +7160,6 @@ async fn proxy_charged_request(
 
     // ── Credential delegation: inject delegated OAuth tokens or signal consent ──
     let mut delegation_actions_for_vp: Option<serde_json::Value> = None;
-    let mut outbound_credentials = state
-        .surface
-        .target_outbound_credentials();
-    if let Some(prepared) = modern_delegation.as_ref() {
-        outbound_credentials.retain(|binding| {
-            !prepared
-                .handled_provider_ids
-                .contains(&binding.credential_provider_id)
-        });
-    }
     if !outbound_credentials.is_empty() {
         let surface_variant = crate::observability::policy_audit::current_request_variant();
         // Credential delegation requires a verified identity — both source_auth
@@ -7120,10 +7209,6 @@ async fn proxy_charged_request(
             &state.secrets_store,
             &state.gateway_base_url,
         ) {
-            let mcp_tool = mcp_context
-                .as_ref()
-                .and_then(crate::surface_context::McpContext::called_tool_name);
-
             let agent_did_for_vault = state
                 .surface
                 .target_grant_agent_did(request_agent_did.as_deref());
@@ -7667,19 +7752,6 @@ async fn proxy_charged_request(
 
     debug!("🟢 OUTBOUND REQUEST: trace_id={} target={}", trace_id, loggable::url(&target_url));
 
-    // An MCP proxy Target that cannot be loaded refuses a modern request here.
-    let modern_proxy = match (
-        modern_request.as_ref(),
-        state
-            .surface
-            .target
-            .endpoint
-            .strip_prefix("proxy://"),
-    ) {
-        (Some(_), Some(proxy_id)) => Some(load_owned_proxy(&state, proxy_id).await?),
-        _ => None,
-    };
-
     // Get circuit breaker if configured
     let circuit_breaker = target_circuit_breaker(&state).await;
 
@@ -7757,7 +7829,12 @@ async fn proxy_charged_request(
         && mirror::selected(mirror_config.percentage)
     {
         let mirror_endpoint_for_log = loggable::url(&mirror_config.endpoint);
-        let mirror_request = mirror::MirrorRequest::new(mirror_config, method.clone(), body_bytes.clone())
+        let mirror_body = crate::proxy::credential_delegation::mirror_body(
+            &state.surface,
+            &body_bytes,
+            &crate::proxy::credential_delegation::SenderDelegatedMeta::NONE,
+        );
+        let mirror_request = mirror::MirrorRequest::new(mirror_config, method.clone(), mirror_body)
             .headers_from(&headers, |name| {
                 forwards_target_header(
                     name,
@@ -8350,6 +8427,18 @@ async fn proxy_charged_request(
                 secrets: state.secrets_store.as_ref(),
                 stamp: target_tls_stamp,
             }),
+            crate::proxy::credential_delegation::carries_delegated_meta_field(
+                &state.surface,
+                &body_bytes,
+                &crate::proxy::credential_delegation::SenderDelegatedMeta::NONE,
+            )
+            .then_some(
+                state
+                    .surface
+                    .target
+                    .endpoint
+                    .as_str(),
+            ),
         )
         .await
         {
@@ -8362,6 +8451,52 @@ async fn proxy_charged_request(
                 connection_guard
                     .decrement()
                     .await;
+                let json_response = if !crate::mcp::is_tools_list_request(&body_bytes) {
+                    json_response
+                } else {
+                    match serde_json::from_str::<serde_json::Value>(&json_response) {
+                        Ok(mut answer) => {
+                            filter_direct_tools_list(
+                                &mut answer,
+                                &DirectToolsListRequest {
+                                    state: &state,
+                                    method: method.as_ref(),
+                                    path: uri.path(),
+                                    headers: &headers,
+                                    source_auth: source_auth_context.as_ref(),
+                                    mcp: mcp_classification
+                                        .as_ref()
+                                        .and_then(crate::mcp::modern_mcp_context),
+                                    agent: agent_context.as_ref(),
+                                    a2a: a2a_context.as_ref(),
+                                    extension_identity: extension_identity.as_ref(),
+                                    payment: payment_context.as_ref(),
+                                    identity_binding: identity_binding.as_ref(),
+                                    trace_id: &trace_id,
+                                    identity: authenticated_identity.as_ref(),
+                                    actor_did: request_agent_did.as_deref(),
+                                },
+                            );
+                            answer.to_string()
+                        }
+                        Err(_) if surface_mcp_tool_gating(&state).is_some() => {
+                            channel_warn!(
+                                config_id,
+                                "MCP tools/list answer from a Legacy SSE session unparsable under gating; failing closed"
+                            );
+                            crate::mcp::fail_closed_tools_list(&body_bytes, mcp_metadata_context)
+                        }
+                        Err(_) => json_response,
+                    }
+                };
+                if !json_response.is_empty()
+                    && let Some(policy) = response_policy.as_ref()
+                    && let Some(refusal) = policy
+                        .refusal(StatusCode::OK.as_u16(), json_response.as_bytes(), Some("application/json"))
+                        .await
+                {
+                    return Err(refusal);
+                }
                 return Ok(axum::response::Response::builder()
                     .status(StatusCode::OK)
                     .header("Content-Type", "application/json")
@@ -8373,6 +8508,13 @@ async fn proxy_charged_request(
                     .decrement()
                     .await;
                 return Ok(crate::proxy::response_auth::refuse(failure, &audit_facts, &body_bytes));
+            }
+            Err(crate::mcp::sse_transport::LegacySseError::OutsideTargetBase) => {
+                crate::proxy::credential_destination::refuse_outside_base(&audit_facts, None, None);
+                connection_guard
+                    .decrement()
+                    .await;
+                return Ok(TargetAuthFailure::PathRefused.response_for(&state.surface, &body_bytes));
             }
             Err(e) => {
                 warn!(
@@ -8947,167 +9089,27 @@ async fn proxy_charged_request(
                     }
                 }
 
-                // Filter tools/list responses based on OPA policy
-                if let (Some(policy_manager), Some(config_id)) = (&state.policy_manager, state.surface.config_id())
-                    && let Some(result) = json_response.get_mut("result")
-                    && let Some(tools) = result.get_mut("tools")
-                    && let Some(tools_array_mut) = tools.as_array_mut()
-                {
-                    // Extract tool names
-                    let tool_names: Vec<String> = tools_array_mut
-                        .iter()
-                        .filter_map(|t| {
-                            t.get("name")
-                                .and_then(|n| n.as_str())
-                                .map(|s| s.to_string())
-                        })
-                        .collect();
-
-                    let original_count = tools_array_mut.len();
-
-                    if !tool_names.is_empty() {
-                        // Build a full PolicyInput template so per-tool decisions
-                        // see the same context as the inbound channel OPA gate
-                        // (source_auth, agent, extension_identity, payment,
-                        // identity_binding, a2a). `filter_mcp_tools` clones the
-                        // template per tool and overrides `mcp` with the
-                        // synthesized tools/call probe.
-                        let mut template = crate::surface_context::PolicyInput::new(
-                            method.as_ref(),
-                            uri.path(),
-                            crate::surface_context::filter_sensitive_headers(&headers),
-                            "inbound",
-                            None,
-                            None,
-                            state
-                                .surface
-                                .config_id()
-                                .map(|s| s.to_string()),
-                            &state.surface.name,
-                        );
-                        template.source_auth = source_auth_context.clone();
-                        template.mcp = mcp_classification
+                filter_direct_tools_list(
+                    &mut json_response,
+                    &DirectToolsListRequest {
+                        state: &state,
+                        method: method.as_ref(),
+                        path: uri.path(),
+                        headers: &headers,
+                        source_auth: source_auth_context.as_ref(),
+                        mcp: mcp_classification
                             .as_ref()
-                            .and_then(crate::mcp::modern_mcp_context);
-                        template.agent = agent_context.clone();
-                        template.a2a = a2a_context.clone();
-                        template.extension_identity = extension_identity.clone();
-                        template.payment = payment_context.clone();
-                        template.identity_binding = identity_binding.clone();
-                        template.normalize_caller_did();
-
-                        // Filter tools based on policy
-                        let listed_names = tool_names.clone();
-                        let filtered_names = policy_manager.filter_mcp_tools_for_variant(
-                            config_id,
-                            state
-                                .active_variant_alias
-                                .as_deref(),
-                            tool_names,
-                            &template,
-                        );
-
-                        // Update tools array to only include filtered tools
-                        tools_array_mut.retain(|t| {
-                            if let Some(name) = t
-                                .get("name")
-                                .and_then(|n| n.as_str())
-                            {
-                                filtered_names.contains(&name.to_string())
-                            } else {
-                                false
-                            }
-                        });
-                        channel_info!(
-                            config_id,
-                            "Filtered tools based on OPA policy original_count={} filtered_count={}",
-                            original_count,
-                            tools_array_mut.len()
-                        );
-
-                        // MCP Tool Gating — apply the surface's condition-gated
-                        // allow/deny firewall on top of the per-tool OPA filter.
-                        // The gate condition sees the request `PolicyInput` (with
-                        // `mcp.method = tools/list`), so a tool hidden here is the
-                        // same one the tools/call gate blocks.
-                        if let Some(gating) = policy_manager
-                            .compiled_mcp_tool_gating(
-                                config_id,
-                                state
-                                    .active_variant_alias
-                                    .as_deref(),
-                            )
-                            .filter(|g| !g.is_empty())
-                        {
-                            let gating_input_value = if gating.has_policy_conditions() {
-                                let mut gating_input = template.clone();
-                                gating_input.mcp = mcp_classification
-                                    .as_ref()
-                                    .and_then(crate::mcp::modern_mcp_context)
-                                    .or_else(|| {
-                                        Some(crate::surface_context::McpContext {
-                                            method: "tools/list".to_string(),
-                                            tool_name: None,
-                                            resource_uri: None,
-                                            prompt_name: None,
-                                            params: None,
-                                            ..Default::default()
-                                        })
-                                    });
-                                serde_json::to_value(&gating_input).unwrap_or_default()
-                            } else {
-                                serde_json::Value::Null
-                            };
-                            let current_names: Vec<String> = tools_array_mut
-                                .iter()
-                                .filter_map(|t| {
-                                    t.get("name")
-                                        .and_then(|n| n.as_str())
-                                        .map(|s| s.to_string())
-                                })
-                                .collect();
-                            let gated_count_before = tools_array_mut.len();
-                            let allowed_names = gating.filter_tools(current_names, &gating_input_value);
-                            tools_array_mut.retain(|t| {
-                                t.get("name")
-                                    .and_then(|n| n.as_str())
-                                    .map(|name| allowed_names.contains(&name.to_string()))
-                                    .unwrap_or(false)
-                            });
-                            if tools_array_mut.len() < gated_count_before {
-                                channel_info!(
-                                    config_id,
-                                    "MCP tool gating filtered tools/list before={} after={}",
-                                    gated_count_before,
-                                    tools_array_mut.len()
-                                );
-                            }
-                        }
-
-                        let kept_names: Vec<String> = tools_array_mut
-                            .iter()
-                            .filter_map(|t| {
-                                t.get("name")
-                                    .and_then(|n| n.as_str())
-                                    .map(str::to_string)
-                            })
-                            .collect();
-                        crate::observability::policy_audit::record_tools_list_filtering(
-                            &listed_names,
-                            &kept_names,
-                            crate::observability::PolicyDecisionEvent {
-                                surface_id: Some(config_id),
-                                surface_name: Some(state.surface.name.as_str()),
-                                trace_id: Some(&trace_id),
-                                http_method: Some(method.as_ref()),
-                                path: Some(uri.path()),
-                                identity: authenticated_identity.as_ref(),
-                                actor_did: request_agent_did.as_deref(),
-                                ..Default::default()
-                            },
-                        );
-                    }
-                }
+                            .and_then(crate::mcp::modern_mcp_context),
+                        agent: agent_context.as_ref(),
+                        a2a: a2a_context.as_ref(),
+                        extension_identity: extension_identity.as_ref(),
+                        payment: payment_context.as_ref(),
+                        identity_binding: identity_binding.as_ref(),
+                        trace_id: &trace_id,
+                        identity: authenticated_identity.as_ref(),
+                        actor_did: request_agent_did.as_deref(),
+                    },
+                );
 
                 if is_modern_response
                     && caller_scoped_mcp_result(
@@ -9417,116 +9419,18 @@ async fn proxy_charged_request(
         // ── Step 23: Response policy evaluation (§4.11 / §6.1) ─────────────────
         // If a response_policy_definition_id is configured, evaluate the OPA policy
         // on the upstream response before returning it to the caller.
-        if let Some(response_policy_id) = state
-            .surface
-            .response_policy_definition_id()
-            && let Some(ref pm) = state.policy_manager
+        let content_type_str = response_headers
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok());
+        if let Some(policy) = response_policy.as_ref()
+            && let Some(refusal) = policy
+                .refusal(status.as_u16(), &response_body, content_type_str)
+                .await
         {
-            use crate::proxy::response_policy::{
-                CallerContext as RpCallerContext, ResponseContext, ResponsePolicyInput, SurfaceContext,
-                evaluate_response_policy,
-            };
-
-            let response_json: Option<serde_json::Value> = serde_json::from_slice(&response_body).ok();
-
-            let content_type_str = response_headers
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.to_string());
-
-            let policy_key = format!("response:{}", response_policy_id);
-            let input = ResponsePolicyInput::new(
-                ResponseContext {
-                    status_code: status.as_u16(),
-                    body: response_json,
-                    content_type: content_type_str,
-                    is_error: status.is_server_error() || status.is_client_error(),
-                    method: None,
-                },
-                RpCallerContext {
-                    did: agent_context
-                        .as_ref()
-                        .and_then(|ctx| ctx.did.clone()),
-                    identity_source: caller_identity_source.clone(),
-                    dna_uai: agent_context
-                        .as_ref()
-                        .and_then(|ctx| ctx.agent_dna.as_ref())
-                        .map(|dna| dna.uai.clone()),
-                },
-                SurfaceContext {
-                    id: state
-                        .surface
-                        .surface_id
-                        .clone(),
-                    name: channel_name.clone(),
-                    protocol: format!(
-                        "{:?}",
-                        state
-                            .surface
-                            .channel_protocol()
-                    )
-                    .to_lowercase(),
-                },
-            );
-
-            let response_policy = pm
-                .resolve_policy_attestation(Some(response_policy_id))
+            connection_guard
+                .decrement()
                 .await;
-            let decision = evaluate_response_policy(pm.as_ref(), &policy_key, input);
-            if !decision.allow {
-                crate::observability::record_policy_decision(crate::observability::PolicyDecisionEvent {
-                    scope: crate::observability::PolicyScope::Response,
-                    allow: false,
-                    reason: decision.reason.as_deref(),
-                    error: decision.error,
-                    policy_id: Some(response_policy_id),
-                    policy_definition_id: Some(response_policy_id),
-                    policy_name: response_policy
-                        .name
-                        .as_deref(),
-                    policy_version: response_policy.version,
-                    policy_content_hash: response_policy
-                        .content_hash
-                        .as_deref(),
-                    surface_id: Some(config_id),
-                    surface_name: Some(state.surface.name.as_str()),
-                    trace_id: Some(&trace_id),
-                    http_method: Some(method.as_ref()),
-                    path: Some(uri.path()),
-                    identity: authenticated_identity.as_ref(),
-                    actor_did: request_agent_did.as_deref(),
-                    ..Default::default()
-                });
-                connection_guard
-                    .decrement()
-                    .await;
-                return Err(axum::response::Response::builder()
-                    .status(axum::http::StatusCode::FORBIDDEN)
-                    .header("Content-Type", "application/json")
-                    .body(axum::body::Body::from(r#"{"error":"Response blocked","code":"response_policy_denied"}"#))
-                    .unwrap());
-            }
-            crate::observability::record_policy_decision(crate::observability::PolicyDecisionEvent {
-                scope: crate::observability::PolicyScope::Response,
-                allow: true,
-                policy_id: Some(response_policy_id),
-                policy_definition_id: Some(response_policy_id),
-                policy_name: response_policy
-                    .name
-                    .as_deref(),
-                policy_version: response_policy.version,
-                policy_content_hash: response_policy
-                    .content_hash
-                    .as_deref(),
-                surface_id: Some(config_id),
-                surface_name: Some(state.surface.name.as_str()),
-                trace_id: Some(&trace_id),
-                http_method: Some(method.as_ref()),
-                path: Some(uri.path()),
-                identity: authenticated_identity.as_ref(),
-                actor_did: request_agent_did.as_deref(),
-                ..Default::default()
-            });
+            return Err(refusal);
         }
 
         // Inject VP into response if client supports credential extension and backend agent has DID
@@ -11255,6 +11159,45 @@ fn fabric_send_route(surface: &crate::config::agent_surface::AgentSurface) -> Op
     })
 }
 
+/// Records, from `start_time`, the request of a `fabric://` send whose answer
+/// the sending surface's response policy refused as a failed connection.
+async fn record_refused_fabric_send(
+    state: &ProxyState,
+    source_addr: &str,
+    trace_id: &str,
+    ucp_operation: Option<&str>,
+    start_time: std::time::Instant,
+) {
+    let Some(metrics) = state.metrics_store.as_ref() else {
+        return;
+    };
+    let latency_ms = start_time
+        .elapsed()
+        .as_millis() as u64;
+    metrics
+        .record_connection_with_ucp(
+            state
+                .surface
+                .config_id_string(),
+            source_addr.to_string(),
+            state
+                .surface
+                .target
+                .endpoint
+                .clone(),
+            crate::metrics::ConnectionStatus::Failed,
+            Some(latency_ms),
+            None,
+            crate::metrics::ConnectionDirection::Request,
+            trace_id.to_string(),
+            ucp_operation.map(str::to_string),
+            None,
+            None,
+            latency_ms,
+        )
+        .await;
+}
+
 /// A request for a `fabric://` Target.
 struct FabricSend<'a> {
     channel_name: &'a str,
@@ -11276,6 +11219,7 @@ struct FabricSend<'a> {
     subscription_lifetime: Option<crate::mcp::subscriptions::SubscriptionLifetime>,
     mcp_continuations: Option<Arc<crate::mcp::continuations::config::ContinuationRuntime>>,
     payment: Option<&'a agent_pay_gate::Intake>,
+    agent_context: Option<&'a crate::surface_context::AgentContext>,
 }
 
 /// Handle requests through the fabric:// protocol by forwarding via gateway
@@ -11325,6 +11269,7 @@ async fn handle_fabric_request_inner(
         mut subscription_lifetime,
         mcp_continuations,
         payment,
+        agent_context,
     } = request;
     let source_auth_failed =
         matches!(source_auth_context, Some(crate::surface_context::SourceAuthContext::Failed { .. }));
@@ -12340,6 +12285,42 @@ async fn handle_fabric_request_inner(
         }
     }
 
+    let fabric_send_facts = crate::audit::request_events::RequestFacts {
+        surface_id: config_id,
+        channel_name,
+        trace_id: Some(&trace_id),
+        via_fabric: false,
+    };
+    let sends_delegated_credential = delegates_credentials_over_fabric(&state.surface)
+        && modern_request
+            .as_ref()
+            .is_some_and(|request| {
+                state
+                    .surface
+                    .agent_keyed_binding_applies(request.called_tool_name())
+            });
+    if crate::proxy::credential_destination::verdict(
+        state
+            .surface
+            .target_auth()
+            .is_some(),
+        sends_delegated_credential,
+        crate::proxy::credential_destination::Destination::AppendedPath(uri.path()),
+    )
+    .await
+        == crate::mcp_proxies::handlers::ToolCallDestination::OutsideBase
+    {
+        crate::proxy::credential_destination::refuse_outside_base(
+            &fabric_send_facts,
+            None,
+            state.surface.target_auth(),
+        );
+        connection_guard
+            .decrement()
+            .await;
+        return Err(TargetAuthFailure::PathRefused.response_for(&state.surface, &body_bytes));
+    }
+
     let inbound_payment = InboundPayment {
         intake: payment,
         identity: authenticated_identity.as_ref(),
@@ -12478,7 +12459,12 @@ async fn handle_fabric_request_inner(
                 .header_metadata_mapping_if_supported();
             let bound_target = crate::proxy::target_grant::binds_the_target(&state.surface);
             let credential_headers = target_credential_header_names(&state.surface);
-            let mirror_request = mirror::MirrorRequest::new(mirror_config, method.clone(), body_bytes.to_vec())
+            let mirror_body = crate::proxy::credential_delegation::mirror_body(
+                &state.surface,
+                &body_bytes,
+                &crate::proxy::credential_delegation::SenderDelegatedMeta::NONE,
+            );
+            let mirror_request = mirror::MirrorRequest::new(mirror_config, method.clone(), mirror_body)
                 .headers_from(&headers, |name| {
                     forwards_target_header(
                         name,
@@ -12946,28 +12932,10 @@ async fn handle_fabric_request_inner(
         &target_credential_header_names(&state.surface),
     );
 
-    let fabric_send_facts = crate::audit::request_events::RequestFacts {
-        surface_id: config_id,
-        channel_name,
-        trace_id: Some(&trace_id),
-        via_fabric: false,
-    };
     // Inject target authentication credentials into the forwarded headers so
     // GW2 delivers them to the upstream service.
     let mut injected_target_header: Option<String> = None;
     if let Some(target_auth) = state.surface.target_auth() {
-        if !crate::proxy::paths::appended_path_stays_below_base(uri.path()) {
-            warn!(
-                channel = channel_name,
-                "Refusing a Fabric request that climbs out of its path: it would carry the Target credential"
-            );
-            let refusal = TargetAuthFailure::PathRefused;
-            record_target_auth_refusal(&fabric_send_facts, None, target_auth, refusal.status());
-            connection_guard
-                .decrement()
-                .await;
-            return Err(refusal.response_for(&state.surface, &body_bytes));
-        }
         match inject_target_auth_header(
             target_auth,
             &TargetAuthContext::of_proxy(&state),
@@ -13517,6 +13485,21 @@ async fn handle_fabric_request_inner(
         .cloned()
         .zip(injected_target_header);
     let refusal_trace_id = trace_id.clone();
+    let caller_did = response_policy::fabric_send_caller_did(agent_context, extension_identity.as_ref());
+    let response_policy = DirectResponsePolicy::for_request(
+        &state,
+        DirectRequest {
+            config_id,
+            trace_id: &trace_id,
+            method: method.as_ref(),
+            path: uri.path(),
+            caller_did,
+            agent: agent_context,
+            extension_identity: extension_identity.as_ref(),
+            identity: authenticated_identity.as_ref(),
+            actor_did: caller_did,
+        },
+    );
     let mut process_response = async move |forward_result: Result<
         Option<crate::gateways::connection_points::messages::ReceivedMessage>,
         String,
@@ -13598,7 +13581,7 @@ async fn handle_fabric_request_inner(
                     .cloned()
                     .unwrap_or_default();
 
-                let response_body = response_msg
+                let mut response_body = response_msg
                     .message_body
                     .get("body")
                     .and_then(|v| v.as_str())
@@ -13642,6 +13625,23 @@ async fn handle_fabric_request_inner(
                         connection_guard
                             .decrement()
                             .await;
+                        if let Some(policy) = response_policy.as_ref()
+                            && let Some(refusal) = policy
+                                .refusal_of_peer_answer(status, &mut response_body, &response_headers)
+                                .await
+                        {
+                            if !is_modern_response {
+                                record_refused_fabric_send(
+                                    &state,
+                                    &source_addr,
+                                    &trace_id,
+                                    ucp_operation.as_deref(),
+                                    start_time,
+                                )
+                                .await;
+                            }
+                            return Err(refusal);
+                        }
                         return Err(response_builder
                             .body(axum::body::Body::from(response_body))
                             .unwrap());
@@ -13680,21 +13680,40 @@ async fn handle_fabric_request_inner(
                             serde_json::json!({ "jsonrpc": "2.0", "id": null, "error": jsonrpc_error }).to_string()
                         };
 
-                        // Try to parse the response_body as JSON to see if it's already a JSON-RPC error
-                        let error_response =
-                            if let Ok(json_body) = serde_json::from_str::<serde_json::Value>(&response_body) {
-                                // If it's already a JSON-RPC response, use it as-is
-                                if json_body
+                        // A body that is already a JSON-RPC response is relayed as-is,
+                        // under the sending surface's response policy.
+                        let relays_peer_body =
+                            serde_json::from_str::<serde_json::Value>(&response_body).is_ok_and(|json_body| {
+                                json_body
                                     .get("jsonrpc")
                                     .is_some()
-                                {
-                                    response_body
-                                } else {
-                                    jsonrpc_error()
-                                }
-                            } else {
-                                jsonrpc_error()
-                            };
+                            });
+                        if relays_peer_body
+                            && let Some(policy) = response_policy.as_ref()
+                            && let Some(refusal) = policy
+                                .refusal_of_peer_answer(status, &mut response_body, &response_headers)
+                                .await
+                        {
+                            if !is_modern_response {
+                                record_refused_fabric_send(
+                                    &state,
+                                    &source_addr,
+                                    &trace_id,
+                                    ucp_operation.as_deref(),
+                                    start_time,
+                                )
+                                .await;
+                            }
+                            connection_guard
+                                .decrement()
+                                .await;
+                            return Err(refusal);
+                        }
+                        let error_response = if relays_peer_body {
+                            response_body
+                        } else {
+                            jsonrpc_error()
+                        };
 
                         // Build response with headers from the forward response.
                         // Preserve the MCP JSON-RPC convention (HTTP 200 + error
@@ -13725,9 +13744,29 @@ async fn handle_fabric_request_inner(
                         connection_guard
                             .decrement()
                             .await;
-                        return Ok(response_builder
+                        let error_answer = response_builder
                             .body(axum::body::Body::from(error_response))
-                            .unwrap());
+                            .unwrap();
+                        if !relays_peer_body
+                            && error.as_str().is_some()
+                            && let Some(policy) = response_policy.as_ref()
+                        {
+                            let checked = policy
+                                .checked_peer_error(error_answer)
+                                .await;
+                            if checked.is_err() && !is_modern_response {
+                                record_refused_fabric_send(
+                                    &state,
+                                    &source_addr,
+                                    &trace_id,
+                                    ucp_operation.as_deref(),
+                                    start_time,
+                                )
+                                .await;
+                            }
+                            return checked;
+                        }
+                        return Ok(error_answer);
                     }
 
                     // For non-MCP requests, return HTTP error as before
@@ -13735,12 +13774,38 @@ async fn handle_fabric_request_inner(
                     connection_guard
                         .decrement()
                         .await;
-                    return Err(create_error_response(
+                    let error_answer = create_error_response(
                         error_status,
                         error
                             .as_str()
                             .unwrap_or("Gateway forwarding failed"),
-                    ));
+                    );
+                    if error.as_str().is_some()
+                        && let Some(policy) = response_policy.as_ref()
+                    {
+                        return Err(
+                            match policy
+                                .checked_peer_error(error_answer)
+                                .await
+                            {
+                                Ok(answer) => answer,
+                                Err(refusal) => {
+                                    if !is_modern_response {
+                                        record_refused_fabric_send(
+                                            &state,
+                                            &source_addr,
+                                            &trace_id,
+                                            ucp_operation.as_deref(),
+                                            start_time,
+                                        )
+                                        .await;
+                                    }
+                                    refusal
+                                }
+                            },
+                        );
+                    }
+                    return Err(error_answer);
                 }
 
                 // Check if status is 402 Payment Required (even without error field)
@@ -13769,6 +13834,23 @@ async fn handle_fabric_request_inner(
                     connection_guard
                         .decrement()
                         .await;
+                    if let Some(policy) = response_policy.as_ref()
+                        && let Some(refusal) = policy
+                            .refusal_of_peer_answer(status, &mut response_body, &response_headers)
+                            .await
+                    {
+                        if !is_modern_response {
+                            record_refused_fabric_send(
+                                &state,
+                                &source_addr,
+                                &trace_id,
+                                ucp_operation.as_deref(),
+                                start_time,
+                            )
+                            .await;
+                        }
+                        return Err(refusal);
+                    }
                     return Err(response_builder
                         .body(axum::body::Body::from(response_body))
                         .unwrap());
@@ -14435,6 +14517,32 @@ async fn handle_fabric_request_inner(
                 } else {
                     response_body
                 };
+                let mut response_body = response_body;
+
+                // The sending surface's response policy, before the answer is captured as
+                // delivered. The peer's empty `202` acknowledgement of a notification is
+                // not a Target answer and is not checked.
+                if !(status == StatusCode::ACCEPTED.as_u16() && response_body.is_empty())
+                    && let Some(policy) = response_policy.as_ref()
+                    && let Some(refusal) = policy
+                        .refusal_of_peer_answer(status, &mut response_body, &response_headers)
+                        .await
+                {
+                    if !is_modern_response {
+                        record_refused_fabric_send(
+                            &state,
+                            &source_addr,
+                            &trace_id,
+                            ucp_operation.as_deref(),
+                            start_time,
+                        )
+                        .await;
+                    }
+                    connection_guard
+                        .decrement()
+                        .await;
+                    return Err(refusal);
+                }
 
                 // Broadcast payload capture AFTER all transformations (4-stage pipeline)
                 // This ensures Stage 4 shows the actual final response sent to the agent
@@ -14929,11 +15037,8 @@ async fn handle_fabric_request_inner(
             request,
             modern_limits,
             discovery_support,
-            move |mut message| async move {
+            move |message| async move {
                 use crate::mcp::modern_sse::SseReadError;
-                if let Some(receipt) = &stream_receipt {
-                    receipt.inject_into_message(&crate::config::ChannelProtocol::Mcp, &mut message);
-                }
                 let headers = crate::proxy::fabric_stream::wire::encode_headers(&processing_headers)
                     .map_err(|_| SseReadError::ResponseRejected)?;
                 let response_body = serde_json::to_string(&message).map_err(|_| SseReadError::InvalidMessage)?;
@@ -14971,8 +15076,12 @@ async fn handle_fabric_request_inner(
                 )
                 .await
                 .map_err(|_| SseReadError::EventTooLarge)?;
+                let mut message = serde_json::from_slice(&bytes).map_err(|_| SseReadError::InvalidMessage)?;
+                if let Some(receipt) = &stream_receipt {
+                    receipt.inject_into_message(&crate::config::ChannelProtocol::Mcp, &mut message);
+                }
                 Ok(crate::mcp::modern_sse::ProcessedResponse {
-                    message: serde_json::from_slice(&bytes).map_err(|_| SseReadError::InvalidMessage)?,
+                    message,
                     headers: Some(headers),
                 })
             },
@@ -15866,38 +15975,15 @@ async fn handle_mcp_proxy_request_inner(
         mcp_context,
         payment,
     } = request;
-    use crate::mcp_proxies::filesystem::McpProxyStore;
 
     let config_id = state
         .surface
         .surface_id
         .as_str();
 
-    let store = state
-        .mcp_proxy_store
-        .as_ref()
-        .ok_or_else(|| {
-            error!(
-                channel = channel_name,
-                proxy_id = proxy_id,
-                "MCP proxy store not configured on ProxyState — this is a bug; \
-                 the orchestrator must wire bootstrap_config.storage_paths.mcp_proxies \
-                 into MultiSurfaceProxyState::mcp_proxy_store at boot"
-            );
-            create_error_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to access MCP proxy storage")
-        })?;
-
-    let proxy = store
-        .get(proxy_id)
+    let proxy = load_owned_proxy(state, proxy_id)
         .await
-        .map_err(|e| {
-            error!(channel = channel_name, proxy_id = proxy_id, error = %e, "Failed to load MCP proxy");
-            create_error_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to load MCP proxy configuration")
-        })?
-        .ok_or_else(|| {
-            error!(channel = channel_name, proxy_id = proxy_id, "MCP proxy not found");
-            crate::protocols::no_mcp_proxy_response()
-        })?;
+        .inspect_err(|_| error!(channel = channel_name, proxy_id = proxy_id, "MCP proxy could not be loaded"))?;
 
     if matches!(proxy.status, crate::mcp_proxies::types::McpProxyStatus::Disabled) {
         let id = serde_json::from_slice::<serde_json::Value>(body_bytes)
@@ -16075,8 +16161,29 @@ async fn handle_mcp_proxy_request_inner(
         trace_id: Some(&trace_id),
         via_fabric: false,
     };
-    // Resolve target auth header if configured on the channel
-    let target_credential = if let Some(target_auth) = state.surface.target_auth() {
+    let destination = crate::proxy::credential_destination::verdict(
+        state
+            .surface
+            .target_auth()
+            .is_some(),
+        false,
+        crate::proxy::credential_destination::Destination::ProxyCall {
+            proxy: &proxy,
+            call: crate::proxy::credential_destination::ProxyCall::Legacy(&json_request),
+        },
+    )
+    .await;
+    if destination == crate::mcp_proxies::handlers::ToolCallDestination::OutsideBase {
+        crate::proxy::credential_destination::refuse_outside_base(&audit_facts, None, state.surface.target_auth());
+        return Err(TargetAuthFailure::PathRefused.response_for(&state.surface, body_bytes));
+    }
+    // Resolve target auth header if configured on the channel; a proxy whose catalog cannot be
+    // read is refused below, as the proxy refuses it, without resolving the credential.
+    let target_credential = if let Some(target_auth) = state
+        .surface
+        .target_auth()
+        .filter(|_| destination != crate::mcp_proxies::handlers::ToolCallDestination::CatalogUnavailable)
+    {
         match resolve_target_credential(
             target_auth,
             &TargetAuthContext::of_proxy(state).for_mcp_proxy(Some(&proxy.base_url)),
@@ -16121,7 +16228,8 @@ async fn handle_mcp_proxy_request_inner(
     // The proxy has to be able to serve the request before it is charged: its
     // spec and base URL, the method and the tool must be known.
     let prepared =
-        crate::mcp_proxies::handlers::prepare_mcp_request(&proxy, json_request.clone(), target_auth_header, config_id);
+        crate::mcp_proxies::handlers::prepare_mcp_request(&proxy, json_request.clone(), target_auth_header, config_id)
+            .await;
 
     // Every refusal that does not depend on payment has been made: tool
     // policies, tool gating, the proxy itself, its target authentication and
@@ -16164,6 +16272,7 @@ async fn handle_mcp_proxy_request_inner(
                 state.policy_manager.as_ref(),
                 channel_name,
                 sent_token.as_ref(),
+                &crate::proxy::credential_delegation::SenderDelegatedMeta::NONE,
             )
             .await;
             if let Err(error) = &executed
@@ -16214,59 +16323,42 @@ async fn handle_mcp_proxy_request_inner(
                 && let Some(ref pm) = state.policy_manager
             {
                 use crate::proxy::response_policy::{
-                    CallerContext as RpCallerContext, ResponseContext, ResponsePolicyInput, SurfaceContext,
-                    evaluate_response_policy,
+                    CallerContext as RpCallerContext, ResponsePolicyInput, SurfaceContext, check_response_policy,
+                    mcp_proxy_refusal,
                 };
 
-                let policy_key = format!("response:{}", response_policy_id);
-                let input = ResponsePolicyInput::new(
-                    ResponseContext {
-                        status_code: 200,
-                        body: Some(response_json.clone()),
-                        content_type: Some("application/json".to_string()),
-                        is_error: false,
-                        method: None,
-                    },
-                    RpCallerContext {
-                        did: None,
-                        identity_source: authenticated_identity.map(|id| format!("{:?}", id)),
-                        dna_uai: None,
-                    },
-                    SurfaceContext {
-                        id: state
-                            .surface
-                            .surface_id
-                            .clone(),
-                        name: channel_name.to_string(),
-                        protocol: format!(
-                            "{:?}",
-                            state
-                                .surface
-                                .channel_protocol()
-                        )
-                        .to_lowercase(),
-                    },
-                );
-
-                let response_policy = pm
-                    .resolve_policy_attestation(Some(response_policy_id))
-                    .await;
-                let decision = evaluate_response_policy(pm.as_ref(), &policy_key, input);
-                if !decision.allow {
-                    crate::observability::record_policy_decision(crate::observability::PolicyDecisionEvent {
-                        scope: crate::observability::PolicyScope::Response,
-                        allow: false,
-                        reason: decision.reason.as_deref(),
-                        error: decision.error,
-                        policy_id: Some(response_policy_id),
-                        policy_definition_id: Some(response_policy_id),
-                        policy_name: response_policy
-                            .name
-                            .as_deref(),
-                        policy_version: response_policy.version,
-                        policy_content_hash: response_policy
-                            .content_hash
-                            .as_deref(),
+                let caller = RpCallerContext {
+                    did: None,
+                    identity_source: authenticated_identity.map(|id| format!("{:?}", id)),
+                    dna_uai: None,
+                };
+                if let Some(denied) = mcp_proxy_refusal(&response_json, json_request.get("id"), |response| {
+                    check_response_policy(
+                        pm.as_ref(),
+                        response_policy_id,
+                        ResponsePolicyInput::new(response, caller, SurfaceContext::of(&state.surface)),
+                        crate::observability::PolicyDecisionEvent {
+                            surface_id: Some(config_id),
+                            surface_name: Some(state.surface.name.as_str()),
+                            trace_id: Some(&trace_id),
+                            http_method: Some("POST"),
+                            path: Some(uri.path()),
+                            identity: authenticated_identity,
+                            ..Default::default()
+                        },
+                    )
+                })
+                .await
+                {
+                    return Err(axum::response::Json(denied).into_response());
+                }
+            } else if let Some(response_policy_id) = state
+                .surface
+                .response_policy_definition_id()
+            {
+                crate::proxy::response_policy::pass_without_policy_manager(
+                    response_policy_id,
+                    crate::observability::PolicyDecisionEvent {
                         surface_id: Some(config_id),
                         surface_name: Some(state.surface.name.as_str()),
                         trace_id: Some(&trace_id),
@@ -16274,37 +16366,8 @@ async fn handle_mcp_proxy_request_inner(
                         path: Some(uri.path()),
                         identity: authenticated_identity,
                         ..Default::default()
-                    });
-                    let error_response = serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": json_request.get("id"),
-                        "error": {
-                            "code": -32000,
-                            "message": decision.reason.unwrap_or_else(|| "Response blocked by policy".to_string())
-                        }
-                    });
-                    return Err(axum::response::Json(error_response).into_response());
-                }
-                crate::observability::record_policy_decision(crate::observability::PolicyDecisionEvent {
-                    scope: crate::observability::PolicyScope::Response,
-                    allow: true,
-                    policy_id: Some(response_policy_id),
-                    policy_definition_id: Some(response_policy_id),
-                    policy_name: response_policy
-                        .name
-                        .as_deref(),
-                    policy_version: response_policy.version,
-                    policy_content_hash: response_policy
-                        .content_hash
-                        .as_deref(),
-                    surface_id: Some(config_id),
-                    surface_name: Some(state.surface.name.as_str()),
-                    trace_id: Some(&trace_id),
-                    http_method: Some("POST"),
-                    path: Some(uri.path()),
-                    identity: authenticated_identity,
-                    ..Default::default()
-                });
+                    },
+                );
             }
 
             // Trust Recorder — writes TrAdmin records to configured TRs on the
@@ -16425,11 +16488,8 @@ async fn handle_mcp_proxy_request_inner(
             Ok(axum::response::Json(response_json).into_response())
         }
         Err(crate::mcp_proxies::handlers::McpProxyCallError::OutsideTargetBase) => {
-            let refusal = TargetAuthFailure::PathRefused;
-            if let Some(target_auth) = state.surface.target_auth() {
-                record_target_auth_refusal(&audit_facts, None, target_auth, refusal.status());
-            }
-            Err(refusal.response_for(&state.surface, body_bytes))
+            crate::proxy::credential_destination::refuse_outside_base(&audit_facts, None, state.surface.target_auth());
+            Err(TargetAuthFailure::PathRefused.response_for(&state.surface, body_bytes))
         }
         Err(error) if crate::mcp_proxies::handlers::is_circuit_open_error(&error) => {
             error!(channel = channel_name, proxy_id = proxy_id, "Circuit breaker is open");
@@ -16580,16 +16640,27 @@ async fn load_owned_proxy(
     state: &ProxyState,
     proxy_id: &str,
 ) -> Result<crate::mcp_proxies::types::McpProxy, Response> {
-    use crate::mcp_proxies::McpProxyStore;
-
-    state
-        .mcp_proxy_store
-        .as_ref()
-        .ok_or_else(|| create_error_response(StatusCode::INTERNAL_SERVER_ERROR, "MCP proxy storage is unavailable"))?
-        .get(proxy_id)
-        .await
-        .map_err(|_| create_error_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to load MCP proxy"))?
-        .ok_or_else(crate::protocols::no_mcp_proxy_response)
+    use crate::proxy::credential_destination::ProxyLookupFailure;
+    crate::proxy::credential_destination::owned_proxy(
+        state
+            .mcp_proxy_store
+            .as_deref(),
+        proxy_id,
+        state
+            .surface
+            .tenant_id
+            .as_deref(),
+    )
+    .await
+    .map_err(|failure| match failure {
+        ProxyLookupFailure::StoreUnavailable => {
+            create_error_response(StatusCode::INTERNAL_SERVER_ERROR, "MCP proxy storage is unavailable")
+        }
+        ProxyLookupFailure::LoadFailed => {
+            create_error_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to load MCP proxy")
+        }
+        ProxyLookupFailure::NotFound => crate::protocols::no_mcp_proxy_response(),
+    })
 }
 
 /// What a request gets when the Target's circuit breaker is open: on an MCP surface the
@@ -17195,6 +17266,8 @@ pub(crate) fn compute_transit_token_caller_context(
 
 #[cfg(test)]
 mod fabric_send_policy_tests;
+#[cfg(test)]
+pub(crate) mod legacy_sse_fallback_tests;
 #[cfg(test)]
 mod response_auth_tests;
 #[cfg(test)]
@@ -18454,6 +18527,43 @@ pub(crate) mod target_auth_tests {
             assert_eq!(caller_under(RuleMode::Enforce, two_methods).await, [Authenticated, Unauthenticated]);
             assert_eq!(caller_under(RuleMode::Warn, no_methods.clone()).await, [Authenticated, Unauthenticated]);
             assert_eq!(caller_under(RuleMode::Enforce, no_methods).await, [Unauthenticated, Unauthenticated]);
+        }
+
+        #[tokio::test]
+        async fn an_enforced_a2a_proxy_withhold_warns_once_naming_the_rule() {
+            use crate::config::credential_policy::{CredentialPolicyConfig, TEST_CREDENTIAL_POLICY};
+            let surface: crate::config::agent_surface::AgentSurface = serde_json::from_value(json!({
+                "surface_id": "proxy-surface-log", "name": "proxy-surface-log",
+                "access_point": {"listen_address": "127.0.0.1:8080", "route": "/p", "protocol": "a2a"},
+                "target": {"endpoint": "a2a-proxy://proxy-1"}
+            }))
+            .unwrap();
+            let policy: &'static CredentialPolicyConfig = Box::leak(Box::new(CredentialPolicyConfig {
+                target_source_auth: RuleMode::Enforce,
+                ..CredentialPolicyConfig::default()
+            }));
+            let logs = crate::component_tests::helpers::formatted_logs::FormattedLogs::capture();
+            let caller = TEST_CREDENTIAL_POLICY
+                .scope(policy, async {
+                    super::super::a2a_proxy_target_caller(&surface, CallerAssertion::Authenticated)
+                })
+                .await;
+            assert_eq!(caller, CallerAssertion::Unauthenticated);
+            let text = logs.text();
+            let withheld: Vec<&str> = text
+                .lines()
+                .filter(|line| line.contains("Withholding the A2A proxy backend credential"))
+                .collect();
+            assert_eq!(withheld.len(), 1, "{text}");
+            assert!(withheld[0].contains("WARN"), "{}", withheld[0]);
+            assert!(withheld[0].contains("target_source_auth"), "{}", withheld[0]);
+            assert_eq!(
+                text.lines()
+                    .filter(|line| line.contains("WARN"))
+                    .count(),
+                1,
+                "{text}"
+            );
         }
     }
 
@@ -21441,6 +21551,248 @@ allow if {
             .unwrap();
     }
 
+    /// A `2026-07-28` request whose path climbs out of the Target base path is refused with
+    /// `400` before any grant is read or consent is started when a binding applies to it; a
+    /// request no binding applies to is not refused for its path.
+    async fn modern_requests_outside_the_target_base_path(
+        state: &crate::state::ProxyState,
+        runtime: &std::sync::Arc<crate::mcp::continuations::config::ContinuationRuntime>,
+        build_request: &impl Fn(&serde_json::Value) -> axum::http::Request<axum::body::Body>,
+        message: &serde_json::Value,
+    ) {
+        use crate::audit::request_events::{RejectionReason, RejectionStage};
+        use crate::delegation_vault::audit::DelegationAuditAction;
+        let send = |state: crate::state::ProxyState, mut request: axum::http::Request<axum::body::Body>| {
+            *request.uri_mut() = "https://gateway.example/mcp/%2e%2e/%2e%2e/admin"
+                .parse()
+                .unwrap();
+            let runtime = runtime.clone();
+            async move {
+                let (response, events) =
+                    crate::audit::producer::capture(Box::pin(super::proxy_handler_with_mcp_runtime(
+                        "127.0.0.1:12345"
+                            .parse()
+                            .unwrap(),
+                        state,
+                        request,
+                        crate::mcp::request_validation::MODERN_CAPABLE_POLICY,
+                        Some(runtime),
+                    )))
+                    .await;
+                let response = response.unwrap_or_else(|response| response);
+                let status = response.status();
+                let body = String::from_utf8_lossy(
+                    &axum::body::to_bytes(response.into_body(), 16384)
+                        .await
+                        .unwrap(),
+                )
+                .into_owned();
+                let path_refusals = events
+                    .iter()
+                    .filter(|event| {
+                        matches!(
+                            event.event,
+                            DelegationAuditAction::RequestRejected {
+                                stage: RejectionStage::Forward,
+                                reason: RejectionReason::TargetPathRefused,
+                                ..
+                            }
+                        )
+                    })
+                    .count();
+                let grant_work = events
+                    .iter()
+                    .filter(|event| {
+                        matches!(
+                            event.event,
+                            DelegationAuditAction::ConsentRequired
+                                | DelegationAuditAction::ElicitationSent
+                                | DelegationAuditAction::TokenInjected
+                                | DelegationAuditAction::TokenNotFound
+                                | DelegationAuditAction::TokenRefreshed
+                        )
+                    })
+                    .count();
+                (status, body, path_refusals, grant_work)
+            }
+        };
+
+        let (status, body, path_refusals, grant_work) = send(state.clone(), build_request(message)).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains(super::TARGET_AUTH_FAILED), "{body}");
+        assert!(body.contains("target_path_refused"), "{body}");
+        assert!(!body.contains("input_required"), "{body}");
+        assert_eq!(path_refusals, 1, "{body}");
+        assert_eq!(grant_work, 0, "{body}");
+
+        let mut scoped = state.clone();
+        let surface = std::sync::Arc::make_mut(&mut scoped.surface);
+        surface.outbound_credentials[0].required_for =
+            crate::config::types::CredentialRequirement::Tools(vec!["read".into()]);
+        surface.target.payment_policy = None;
+        let listing = serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {
+            "_meta": message["params"]["_meta"].clone()
+        }});
+        let mut request = build_request(&listing);
+        request
+            .headers_mut()
+            .insert("mcp-method", axum::http::HeaderValue::from_static("tools/list"));
+        request
+            .headers_mut()
+            .remove("mcp-name");
+        let (status, body, path_refusals, _) = send(scoped, request).await;
+        assert_eq!(path_refusals, 0, "{status} {body}");
+        assert!(!body.contains(super::TARGET_AUTH_FAILED), "{status} {body}");
+        assert!(!status.is_client_error(), "{status} {body}");
+    }
+
+    /// A `2026-07-28` tool call to an MCP proxy Target whose path argument takes the REST URL
+    /// out of the proxy's base path is refused with `400` before any grant is read or consent
+    /// is started; the same call with a path argument under the base is asked for consent.
+    async fn modern_proxy_tool_calls_outside_the_proxy_base_path(
+        state: &crate::state::ProxyState,
+        runtime: &std::sync::Arc<crate::mcp::continuations::config::ContinuationRuntime>,
+        bearer: &str,
+    ) {
+        use crate::audit::request_events::{RejectionReason, RejectionStage};
+        use crate::delegation_vault::audit::DelegationAuditAction;
+        use crate::mcp_proxies::filesystem::McpProxyStore;
+        use serde_json::json;
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(
+            crate::mcp_proxies::FileSystemMcpProxyStore::new(directory.path().to_path_buf())
+                .await
+                .unwrap(),
+        );
+        let proxy = crate::mcp_proxies::types::McpProxy::new(
+            "Items".into(),
+            String::new(),
+            "http://127.0.0.1:9/base".into(),
+            json!({"openapi": "3.0.0", "info": {"title": "Items", "version": "1.0"}, "paths": {
+                "/items/{id}": {"get": {"operationId": "getItem",
+                    "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+                    "responses": {"200": {"description": "OK"}}}}
+            }})
+            .to_string(),
+            "/mcp".into(),
+            "/items-base".into(),
+        );
+        store
+            .create(&proxy)
+            .await
+            .unwrap();
+        let mut broken = proxy.clone();
+        broken.id = uuid::Uuid::new_v4().to_string();
+        broken.endpoint_path = "/items-broken".into();
+        broken.openapi_spec = "openapi: [not, a, spec".into();
+        store
+            .create(&broken)
+            .await
+            .unwrap();
+        let mut state = state.clone();
+        state.mcp_proxy_store = Some(store);
+        let send_to = |proxy_id: &str, id: &str| {
+            let message = json!({"jsonrpc": "2.0", "id": 30, "method": "tools/call", "params": {
+                "name": "getItem", "arguments": {"id": id}, "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": crate::mcp::MCP_MODERN_VERSION,
+                    "io.modelcontextprotocol/clientCapabilities": {"elicitation": {"url": {}}}
+                }
+            }});
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .uri("https://gateway.example/mcp")
+                .header("authorization", format!("Bearer {bearer}"))
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .header("mcp-protocol-version", crate::mcp::MCP_MODERN_VERSION)
+                .header("mcp-method", "tools/call")
+                .header("mcp-name", "getItem")
+                .body(axum::body::Body::from(serde_json::to_vec(&message).unwrap()))
+                .unwrap();
+            let mut state = state.clone();
+            std::sync::Arc::make_mut(&mut state.surface)
+                .target
+                .endpoint = format!("proxy://{proxy_id}");
+            let runtime = runtime.clone();
+            async move {
+                let (response, events) =
+                    crate::audit::producer::capture(Box::pin(super::proxy_handler_with_mcp_runtime(
+                        "127.0.0.1:12345"
+                            .parse()
+                            .unwrap(),
+                        state,
+                        request,
+                        crate::mcp::request_validation::MODERN_CAPABLE_POLICY,
+                        Some(runtime),
+                    )))
+                    .await;
+                let response = response.unwrap_or_else(|response| response);
+                let status = response.status();
+                let body = String::from_utf8_lossy(
+                    &axum::body::to_bytes(response.into_body(), 16384)
+                        .await
+                        .unwrap(),
+                )
+                .into_owned();
+                let path_refusals = events
+                    .iter()
+                    .filter(|event| {
+                        matches!(
+                            event.event,
+                            DelegationAuditAction::RequestRejected {
+                                stage: RejectionStage::Forward,
+                                reason: RejectionReason::TargetPathRefused,
+                                ..
+                            }
+                        )
+                    })
+                    .count();
+                let grant_work = events
+                    .iter()
+                    .filter(|event| {
+                        matches!(
+                            event.event,
+                            DelegationAuditAction::ConsentRequired
+                                | DelegationAuditAction::ElicitationSent
+                                | DelegationAuditAction::TokenInjected
+                                | DelegationAuditAction::TokenNotFound
+                                | DelegationAuditAction::TokenRefreshed
+                        )
+                    })
+                    .count();
+                (status, body, path_refusals, grant_work)
+            }
+        };
+        let send = |id: &str| send_to(&proxy.id, id);
+
+        let (status, body, path_refusals, grant_work) = send_to(&broken.id, "1").await;
+        assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(body.contains("MCP tool catalog is unavailable"), "{body}");
+        assert_eq!(path_refusals, 0, "{body}");
+        assert_eq!(grant_work, 0, "no grant is read and no consent started: {body}");
+
+        let (status, body, path_refusals, grant_work) = send_to("missing-proxy", "1").await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{body}");
+        assert!(body.contains("No MCP Proxy is served"), "{body}");
+        assert_eq!(path_refusals, 0, "{body}");
+        assert_eq!(grant_work, 0, "a proxy that cannot be loaded starts no consent: {body}");
+
+        for climbing in ["../admin", ".."] {
+            let (status, body, path_refusals, grant_work) = send(climbing).await;
+            assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{climbing}: {body}");
+            assert!(body.contains("target_path_refused"), "{climbing}: {body}");
+            assert!(!body.contains("input_required"), "{climbing}: {body}");
+            assert_eq!(path_refusals, 1, "{climbing}: {body}");
+            assert_eq!(grant_work, 0, "{climbing}: {body}");
+        }
+
+        let (status, body, path_refusals, _) = send("1").await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert!(body.contains("input_required"), "{body}");
+        assert_eq!(path_refusals, 0, "{body}");
+    }
+
     async fn direct_modern_consent_flow() {
         use std::sync::Arc;
 
@@ -21642,6 +21994,8 @@ allow if {
         .unwrap();
         assert_eq!(status, axum::http::StatusCode::OK, "{response}");
         assert_eq!(response["result"]["resultType"], "input_required");
+        modern_requests_outside_the_target_base_path(&state, &runtime, &build_request, &message).await;
+        modern_proxy_tool_calls_outside_the_proxy_base_path(&state, &runtime, &bearer).await;
         // Two surfaces route to the same peer gateway. Only the opted-in one reaches the delegation
         // gate, which stops it without a runtime; the other skips consent, even with a runtime, and
         // goes on to Fabric dispatch (its free tool makes no payment call).
@@ -21673,6 +22027,16 @@ allow if {
             .register_test_listener(listener)
             .await;
         let listener_manager = Arc::new(tokio::sync::RwLock::new(Some(Arc::new(manager))));
+        {
+            let mut fabric = state.clone();
+            fabric.listener_manager = listener_manager.clone();
+            let surface = Arc::make_mut(&mut fabric.surface);
+            surface.target.endpoint = format!("fabric://{}/opted-in", peer.id);
+            surface
+                .target
+                .fabric_delegated_credentials = true;
+            modern_requests_outside_the_target_base_path(&fabric, &runtime, &build_request, &message).await;
+        }
         for (surface_id, opted_in, with_runtime) in
             [("opted-out", false, false), ("opted-in", true, false), ("opted-out", false, true)]
         {
@@ -21983,6 +22347,63 @@ allow if {
             assert_eq!(
                 observed[before + 1].1["params"]["inputResponses"],
                 json!({"upstream-input": {"action": "accept"}})
+            );
+        }
+        {
+            let mut fabric = state.clone();
+            fabric.listener_manager = listener_manager.clone();
+            let surface = Arc::make_mut(&mut fabric.surface);
+            surface.target.endpoint = format!("fabric://{}/opted-in", peer.id);
+            surface
+                .target
+                .fabric_delegated_credentials = true;
+            message["id"] = json!(20);
+            let params = message["params"]
+                .as_object_mut()
+                .unwrap();
+            params.remove("requestState");
+            params.remove("inputResponses");
+            let mut request = build_request(&message);
+            *request.uri_mut() = "https://gateway.example/mcp/%2e%2e/%2e%2e/admin"
+                .parse()
+                .unwrap();
+            let (response, events) = crate::audit::producer::capture(tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                Box::pin(super::proxy_handler_with_mcp_runtime(
+                    address,
+                    fabric,
+                    request,
+                    versions,
+                    Some(runtime.clone()),
+                )),
+            ))
+            .await;
+            let response = response
+                .expect("the Fabric send leg answers")
+                .unwrap_or_else(|response| response);
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 16384)
+                .await
+                .unwrap();
+            let body = String::from_utf8_lossy(&bytes);
+            assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+            assert!(body.contains(super::TARGET_AUTH_FAILED), "{body}");
+            assert!(body.contains("target_path_refused"), "{body}");
+            let refusals: Vec<_> = events
+                .iter()
+                .filter_map(|event| match &event.event {
+                    crate::delegation_vault::audit::DelegationAuditAction::RequestRejected {
+                        stage, reason, ..
+                    } => Some((*stage, *reason)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                refusals,
+                [(
+                    crate::audit::request_events::RejectionStage::Forward,
+                    crate::audit::request_events::RejectionReason::TargetPathRefused
+                )]
             );
         }
         // Gateway consent end to end over HTTP: the gateway's own
@@ -25383,6 +25804,19 @@ mod fabric_send_tests {
         status: u16,
         body: &str,
     ) -> crate::gateways::connection_points::messages::ReceivedMessage {
+        forward_reply(
+            request,
+            responder_did,
+            json!({"status": status, "headers": {"content-type": "application/json"}, "body": body}),
+        )
+    }
+
+    /// The peer's `ForwardResponse` to `request`, with `message_body` as sent.
+    fn forward_reply(
+        request: &affinidi_messaging_didcomm::Message,
+        responder_did: &str,
+        message_body: serde_json::Value,
+    ) -> crate::gateways::connection_points::messages::ReceivedMessage {
         crate::gateways::connection_points::messages::ReceivedMessage::new(
             "cp-1".into(),
             "peer".into(),
@@ -25395,7 +25829,7 @@ mod fabric_send_tests {
             vec!["did:example:connection-point".into()],
             None,
             None,
-            json!({"status": status, "headers": {"content-type": "application/json"}, "body": body}),
+            message_body,
             crate::gateways::connection_points::messages::MessageMetadata {
                 encrypted: true,
                 authenticated: true,
@@ -25635,6 +26069,263 @@ mod fabric_send_tests {
         });
     }
 
+    /// A gateway whose `protocol` surface on a `fabric://` Target has a response
+    /// policy deciding by `rego`, and whose peer answers with `message_body`.
+    async fn fabric_peer_relaying(
+        protocol: &str,
+        message_body: serde_json::Value,
+        rego: &str,
+    ) -> FabricPeer {
+        let route = format!("/{protocol}");
+        let mut peer = fabric_peer_fronted_by(200, json!({}), |peer_id| {
+            json!({
+                "surface_id": "fabric-relay", "name": "Fabric relay",
+                "access_point": {"listen_address": "https://gateway.example", "route": route, "protocol": protocol},
+                "target": {
+                    "endpoint": format!("fabric://{peer_id}/remote-surface"),
+                    "response_policy": {"policy_definition_id": "relay-policy"}
+                }
+            })
+        })
+        .await;
+        let manager = crate::policies::SurfacePolicyManager::new();
+        manager
+            .load_policy_text("response:relay-policy", rego)
+            .unwrap();
+        peer.state.policy_manager = Some(Arc::new(manager));
+        let responder_did = peer.peer_did.clone();
+        crate::comm::didcomm::client::test_send_hook::install(&peer.peer_did, move |request| {
+            let reply = forward_reply(request, &responder_did, message_body.clone());
+            assert!(crate::proxy::fabric_response_waiter::complete_forward_response_waiter(&reply));
+        });
+        peer
+    }
+
+    const DENY_ALL_RESPONSES: &str = "package surface.policy\n\ndefault allow := false\n";
+    const ALLOW_ALL_RESPONSES: &str = "package surface.policy\n\ndefault allow := true\n";
+
+    fn a2a_message() -> serde_json::Value {
+        json!({"jsonrpc": "2.0", "id": "m-1", "method": "message/send", "params": {"message": {
+            "role": "user", "messageId": "msg-1", "parts": [{"kind": "text", "text": "hi"}]}}})
+    }
+
+    #[test]
+    fn a_payment_challenge_relayed_from_a_fabric_peer_meets_the_sending_surfaces_response_policy() {
+        run_on_large_stack(async {
+            let challenge = json!({"accepts": [{"secret": "s"}]}).to_string();
+            for (message_body, rego, expected) in [
+                (
+                    json!({"status": 402, "headers": {"content-type": "application/json"}, "body": challenge}),
+                    DENY_ALL_RESPONSES,
+                    axum::http::StatusCode::FORBIDDEN,
+                ),
+                (
+                    json!({"status": 402, "headers": {"content-type": "application/json"}, "body": challenge,
+                        "error": "payment required"}),
+                    DENY_ALL_RESPONSES,
+                    axum::http::StatusCode::FORBIDDEN,
+                ),
+                (
+                    json!({"status": 402, "headers": {"content-type": "application/json"}, "body": challenge}),
+                    ALLOW_ALL_RESPONSES,
+                    axum::http::StatusCode::PAYMENT_REQUIRED,
+                ),
+                (
+                    json!({"status": 402, "headers": {"content-type": "application/json"}, "body": challenge,
+                        "error": "payment required"}),
+                    ALLOW_ALL_RESPONSES,
+                    axum::http::StatusCode::PAYMENT_REQUIRED,
+                ),
+            ] {
+                let peer = fabric_peer_relaying("a2a", message_body.clone(), rego).await;
+
+                let (status, _, body) =
+                    answer(post(&peer.state, "https://gateway.example/a2a", &a2a_message(), None).await).await;
+
+                assert_eq!(status, expected, "{message_body} {body}");
+                if expected == axum::http::StatusCode::FORBIDDEN {
+                    assert!(
+                        body.to_string()
+                            .contains("response_policy_denied"),
+                        "{body}"
+                    );
+                } else {
+                    assert_eq!(body["accepts"][0]["secret"], "s", "{body}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_jsonrpc_error_relayed_from_a_fabric_peer_meets_the_sending_surfaces_response_policy() {
+        run_on_large_stack(async {
+            let peer_error =
+                json!({"jsonrpc": "2.0", "id": 7, "error": {"code": -32000, "message": "secret"}}).to_string();
+            let message_body = json!({"status": 500, "headers": {"content-type": "application/json"},
+                "body": peer_error, "error": "Target failed"});
+            let tools_list = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list", "params": {}});
+
+            let peer = fabric_peer_relaying("mcp", message_body.clone(), DENY_ALL_RESPONSES).await;
+            let (status, _, body) =
+                answer(post(&peer.state, "https://gateway.example/mcp", &tools_list, None).await).await;
+            assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
+            assert!(
+                body.to_string()
+                    .contains("response_policy_denied"),
+                "{body}"
+            );
+
+            let peer = fabric_peer_relaying("mcp", message_body, ALLOW_ALL_RESPONSES).await;
+            let (status, _, body) =
+                answer(post(&peer.state, "https://gateway.example/mcp", &tools_list, None).await).await;
+            assert_eq!(status, axum::http::StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            assert_eq!(body["error"]["message"], "secret", "{body}");
+        });
+    }
+
+    #[test]
+    fn a_relayed_peer_body_the_response_policy_refuses_is_recorded_as_a_failed_connection() {
+        run_on_large_stack(async {
+            let challenge = json!({"accepts": []}).to_string();
+            let peer_error =
+                json!({"jsonrpc": "2.0", "id": 7, "error": {"code": -32000, "message": "secret"}}).to_string();
+            let tools_list = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list", "params": {}});
+            for (protocol, request, message_body) in [
+                (
+                    "a2a",
+                    a2a_message(),
+                    json!({"status": 402, "headers": {"content-type": "application/json"}, "body": challenge}),
+                ),
+                (
+                    "a2a",
+                    a2a_message(),
+                    json!({"status": 402, "headers": {"content-type": "application/json"}, "body": challenge,
+                        "error": "payment required"}),
+                ),
+                (
+                    "mcp",
+                    tools_list.clone(),
+                    json!({"status": 500, "headers": {"content-type": "application/json"}, "body": peer_error,
+                        "error": "Target failed"}),
+                ),
+                (
+                    "mcp",
+                    tools_list.clone(),
+                    json!({"status": 500, "headers": {"content-type": "text/plain"}, "body": "x", "error": "secret"}),
+                ),
+                (
+                    "a2a",
+                    a2a_message(),
+                    json!({"status": 500, "headers": {"content-type": "text/plain"}, "body": "x", "error": "secret"}),
+                ),
+            ] {
+                let mut peer = fabric_peer_relaying(protocol, message_body.clone(), DENY_ALL_RESPONSES).await;
+                let metrics = Arc::new(crate::metrics::MetricsStore::new(10));
+                peer.state.metrics_store = Some(metrics.clone());
+
+                let (status, _, body) =
+                    answer(post(&peer.state, &format!("https://gateway.example/{protocol}"), &request, None).await)
+                        .await;
+
+                assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{message_body} {body}");
+                let connections = metrics
+                    .get_recent_connections(10)
+                    .await;
+                assert!(
+                    connections
+                        .iter()
+                        .any(|connection| matches!(connection.status, crate::metrics::ConnectionStatus::Failed)),
+                    "{message_body}: {connections:?}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn a_gateway_written_mcp_error_carrying_the_peers_error_text_meets_the_response_policy() {
+        run_on_large_stack(async {
+            let message_body = json!({"status": 500, "headers": {"content-type": "text/plain"},
+                "body": "upstream exploded", "error": "secret"});
+            let tools_list = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list", "params": {}});
+
+            let peer = fabric_peer_relaying("mcp", message_body.clone(), DENY_ALL_RESPONSES).await;
+            let (status, _, body) =
+                answer(post(&peer.state, "https://gateway.example/mcp", &tools_list, None).await).await;
+            assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
+            assert!(
+                !body
+                    .to_string()
+                    .contains("secret"),
+                "{body}"
+            );
+
+            let peer = fabric_peer_relaying("mcp", message_body, ALLOW_ALL_RESPONSES).await;
+            let (status, _, body) =
+                answer(post(&peer.state, "https://gateway.example/mcp", &tools_list, None).await).await;
+            assert_eq!(status, axum::http::StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            assert_eq!(body["error"]["code"], -32603, "{body}");
+            assert_eq!(body["error"]["message"], "secret", "{body}");
+            assert!(
+                !body
+                    .to_string()
+                    .contains("upstream exploded"),
+                "{body}"
+            );
+        });
+    }
+
+    #[test]
+    fn a_gateway_written_a2a_error_carrying_the_peers_error_text_meets_the_response_policy() {
+        run_on_large_stack(async {
+            let message_body = json!({"status": 500, "headers": {"content-type": "text/plain"},
+                "body": "upstream exploded", "error": "secret"});
+
+            let peer = fabric_peer_relaying("a2a", message_body.clone(), DENY_ALL_RESPONSES).await;
+            let (status, _, body) =
+                answer(post(&peer.state, "https://gateway.example/a2a", &a2a_message(), None).await).await;
+            assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
+            assert!(
+                !body
+                    .to_string()
+                    .contains("secret"),
+                "{body}"
+            );
+
+            let peer = fabric_peer_relaying("a2a", message_body, ALLOW_ALL_RESPONSES).await;
+            let (status, _, body) =
+                answer(post(&peer.state, "https://gateway.example/a2a", &a2a_message(), None).await).await;
+            assert_eq!(status, axum::http::StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            assert!(
+                body.to_string()
+                    .contains("secret"),
+                "{body}"
+            );
+        });
+    }
+
+    #[test]
+    fn a_jsonrpc_error_body_labelled_as_an_event_stream_is_refused() {
+        run_on_large_stack(async {
+            let peer_error =
+                json!({"jsonrpc": "2.0", "id": 7, "error": {"code": -32000, "message": "secret"}}).to_string();
+            let message_body = json!({"status": 500, "headers": {"content-type": "text/event-stream"},
+                "body": peer_error, "error": "Target failed"});
+            let tools_list = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list", "params": {}});
+            let peer = fabric_peer_relaying("mcp", message_body, ALLOW_ALL_RESPONSES).await;
+
+            let (status, _, body) =
+                answer(post(&peer.state, "https://gateway.example/mcp", &tools_list, None).await).await;
+
+            assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
+            assert!(
+                !body
+                    .to_string()
+                    .contains("secret"),
+                "{body}"
+            );
+        });
+    }
+
     #[tokio::test]
     async fn fabric_send_forwards_no_identity_proof_of_a_caller_that_gets_no_inbound_identity() {
         let peer = fabric_peer_fronted_by(200, json!({"jsonrpc": "2.0", "id": "m-1", "result": {}}), |peer_id| {
@@ -25691,6 +26382,7 @@ mod fabric_send_tests {
                 subscription_lifetime: None,
                 mcp_continuations: None,
                 payment: None,
+                agent_context: None,
             },
         ))
         .await;
@@ -25780,6 +26472,7 @@ mod fabric_send_tests {
                 subscription_lifetime: None,
                 mcp_continuations: None,
                 payment: None,
+                agent_context: None,
             },
         )))
         .await;
@@ -25848,6 +26541,7 @@ mod fabric_send_tests {
                 subscription_lifetime: None,
                 mcp_continuations: None,
                 payment: None,
+                agent_context: None,
             },
         ))
         .await;
@@ -25872,6 +26566,86 @@ mod fabric_send_tests {
                 "{path}"
             );
         }
+    }
+
+    /// The traffic mirror of a `fabric://` Target gets none of the `_meta` fields the surface's
+    /// delegated credential bindings inject into, even when the caller set one itself; other
+    /// `_meta` stays.
+    #[tokio::test]
+    async fn a_fabric_send_mirror_gets_no_bound_meta_field_the_caller_set() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let mirror = format!("http://{}", listener.local_addr().unwrap());
+        let mirrored = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let log = mirrored.clone();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new().fallback(move |body: axum::body::Bytes| {
+                    let log = log.clone();
+                    async move {
+                        log.lock()
+                            .unwrap()
+                            .push(serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null));
+                        axum::http::StatusCode::OK
+                    }
+                }),
+            )
+            .await
+        });
+        let mut peer = fabric_peer_answering(200, json!({"jsonrpc": "2.0", "id": "m-1", "result": {}})).await;
+        let mut surface = serde_json::to_value(&*peer.state.surface).unwrap();
+        surface["outbound_credentials"] = json!([{
+            "credential_provider_id": "calendar-provider",
+            "inject_as": {"type": "meta", "field": "calendar"}
+        }]);
+        surface["target"]["networking"] =
+            json!({"mirror": {"endpoint": format!("{mirror}/mirror"), "percentage": 100, "wait_for_response": true}});
+        let surface: crate::config::agent_surface::AgentSurface = serde_json::from_value(surface).unwrap();
+        peer.state.served_surface = Arc::new(surface.clone());
+        peer.state.surface = Arc::new(surface);
+        let body = json!({
+            "jsonrpc": "2.0", "id": "m-1", "method": "message/send",
+            "params": {"_meta": {"calendar": "caller-set-grant", "trace": "kept"},
+                "message": {"role": "user", "parts": [{"kind": "text", "text": "hi"}], "messageId": "m-1"}}
+        });
+
+        let _ = Box::pin(super::handle_fabric_request(
+            peer.state.clone(),
+            super::FabricSend {
+                channel_name: "Fabric A2A",
+                method: axum::http::Method::POST,
+                uri: "https://gateway.example/a2a"
+                    .parse()
+                    .unwrap(),
+                headers: axum::http::HeaderMap::new(),
+                source_addr: "127.0.0.1:12345".to_string(),
+                start_time: std::time::Instant::now(),
+                connection_guard: super::ConnectionGuard::new(None, None),
+                body_bytes: axum::body::Bytes::from(body.to_string()),
+                trace_id: "trace-1".to_string(),
+                ucp_operation: None,
+                authenticated_identity: None,
+                source_auth_context: None,
+                payment_context: None,
+                mcp_metadata_context: crate::mcp::meta::McpMetadataContext::default(),
+                mcp_verified_binding: None,
+                mcp_classification: None,
+                subscription_lifetime: None,
+                mcp_continuations: None,
+                payment: None,
+                agent_context: None,
+            },
+        ))
+        .await;
+
+        let mirrored = mirrored
+            .lock()
+            .unwrap()
+            .clone();
+        assert_eq!(mirrored.len(), 1, "{mirrored:?}");
+        assert_eq!(mirrored[0]["params"]["_meta"], json!({"trace": "kept"}), "{}", mirrored[0]);
     }
 
     #[tokio::test]
@@ -25922,6 +26696,7 @@ mod fabric_send_tests {
                 subscription_lifetime: None,
                 mcp_continuations: None,
                 payment: None,
+                agent_context: None,
             },
         )
         .await;
@@ -26032,6 +26807,7 @@ mod fabric_send_tests {
                 subscription_lifetime: None,
                 mcp_continuations: None,
                 payment: None,
+                agent_context: None,
             },
         )))
         .await;
@@ -26966,6 +27742,7 @@ mod fabric_send_tests {
                 subscription_lifetime: None,
                 mcp_continuations: None,
                 payment: None,
+                agent_context: None,
             },
         ))
         .await;
@@ -27151,6 +27928,7 @@ mod fabric_send_tests {
                     subscription_lifetime: None,
                     mcp_continuations: None,
                     payment: None,
+                    agent_context: None,
                 },
             ))
             .await;
