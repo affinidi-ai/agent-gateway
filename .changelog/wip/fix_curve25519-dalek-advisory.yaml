@@ -1,0 +1,17 @@
+branch: fix/curve25519-dalek-advisory
+changes:
+  added: []
+  changed: []
+  fixed: []
+  removed: []
+  security:
+    - timestamp: '2026-11-30T12:00:00Z'
+      title: Update curve25519-dalek 5.0.0 to 5.1.0 for RUSTSEC-2026-0620
+      description: >-
+        RUSTSEC-2026-0620 reports wrong scalar multiplication results in the AVX-512 backend of
+        curve25519-dalek 1.1.0 to 5.0.0. The 5.x copy the Affinidi DIDComm, VTA signing and
+        OpenID Connect dependencies use is updated to 5.1.0, which fixes it. The 4.1.3 copy has no
+        fixed release and stays; it selects the AVX-512 backend only when built with a nightly
+        compiler, and the gateway builds on the pinned stable toolchain, so the advisory is
+        recorded as accepted in the dependency audit configuration.
+  breaking: []

@@ -74,13 +74,13 @@ ignore = [
     # https://rustsec.org/advisories/RUSTSEC-2026-0403
     "RUSTSEC-2026-0403",
 
-    # curve25519-dalek 4.1.3 — Scalar multiplication bug in the AVX-512 backend. Fixed only in
-    # >=5.1.0, with no 4.x backport; the 5.x line is already bumped to 5.1.0. 4.1.3 remains
-    # through ed25519-dalek 2.x (jsonwebtoken, ssi-crypto, affinidi-secrets-resolver), and the
-    # gateway's own curve25519-dalek 4.1 and x25519-dalek 2.0 dependencies. In 4.0.0–4.1.3 the
-    # AVX-512 backend is compiled only on a nightly toolchain; the gateway builds on stable
-    # (rust-toolchain.toml), so it uses the unaffected serial or AVX2 backend.
-    # Revisit when ed25519-dalek 2.x is gone from the tree.
+    # curve25519-dalek 4.1.3 — Scalar multiplication arithmetic bug in the AVX-512 backend.
+    # Fixed only in >=5.1.0, with no 4.x backport. The 5.x tree is already bumped to 5.1.0;
+    # 4.1.3 remains as a direct dependency (with ed25519-dalek 2 and x25519-dalek 2) and
+    # transitively via ssi and affinidi-secrets-resolver 0.4 / did-peer. 4.0.0–4.1.3 select the
+    # AVX-512 backend only when compiled with nightly; the gateway builds on the stable
+    # toolchain pinned in rust-toolchain.toml, so it uses the unaffected serial or AVX2 backend.
+    # Revisit when the dalek 2.x dependents and ssi move to curve25519-dalek 5.
     # https://rustsec.org/advisories/RUSTSEC-2026-0620
     "RUSTSEC-2026-0620",
 ]
