@@ -21,7 +21,7 @@ SHELL := /bin/bash
         config-docker \
 	test test-unit test-bins test-policies test-coverage test-junit test-rust-ci npm-test npm-test-ci npm-build npm-build-ci npm-install npm-install-ci clippy clippy-ci fmt fmt-www-all fmt-check lint lint-changelog npm-lint shellcheck npm-lint-www-all npm-lint-ci check cargo-build-ci node-ci rust-ci ci-happy ci-happy-full ci-happy-quick ci-fmt ci-clippy ci-audit ci-deny ci-frontend ci-frontend-lint ci-local-tooling ci-docs ci-gherkin ci-changelog ci-toolchain ci-test ci-coverage ci-surface-bdd ci-g2g-bdd ci-mcp-conformance ci-suites g2g-bdd-run node-local rust-local local audit-www-all audit-fix-www-all browserslist-update license-check \
         www www-dev \
-        clean clean-all clear-storage clear-storage-local \
+        clean clean-all clean-staleclear-storage clear-storage-local \
 		demo-multi-tenancy \
         generate-cert trust-cert \
         ngrok pre-commit pre-commit-rust pre-commit-node dev full-setup release \
@@ -74,6 +74,13 @@ export CMAKE_PREFIX_PATH := $(BREW_OPENSSL_PREFIX)$(if $(CMAKE_PREFIX_PATH),:$(C
 endif
 endif
 CARGO_TOOLS := cargo-llvm-cov cargo-nextest cargo-audit cargo-deny cargo-watch
+# Only clean-stale needs these, and a missing one costs disk, not a broken
+# build, so verify-rust-deps warns about them instead of failing.
+OPTIONAL_CARGO_TOOLS := cargo-sweep
+# clean-stale drops incremental caches untouched for this many hours,
+INCREMENTAL_KEEP_HOURS ?= 24
+# and other build artifacts untouched for this many days.
+SWEEP_KEEP_DAYS ?= 7
 # What verify-rust-deps checks besides the Homebrew formulae; ci-happy-quick
 # narrows it to the cargo tools its checks run.
 VERIFY_CARGO_TOOLS ?= $(CARGO_TOOLS)
@@ -137,6 +144,7 @@ install-rust-deps: ## Install Rust build toolchain dependencies (sccache, lld, e
 	@brew install $(RUST_DEPS) || echo "$(YELLOW)⚠️  brew could not install one or more of: $(RUST_DEPS). 'make verify-rust-deps' will name anything still missing.$(NC)"
 	@rustup component add llvm-tools-preview
 	@for tool in $(CARGO_TOOLS); do cargo install $$tool --locked; done
+	@for tool in $(OPTIONAL_CARGO_TOOLS); do cargo install $$tool --locked || true; done
 	@echo "$(GREEN)✅ Rust dependencies installed!$(NC)"
 
 verify-rust-deps: ## Verify Rust build toolchain dependencies (sccache, lld, etc.)
@@ -146,6 +154,9 @@ verify-rust-deps: ## Verify Rust build toolchain dependencies (sccache, lld, etc
 	fi
 	@for tool in $(VERIFY_CARGO_TOOLS); do \
 		command -v $$tool >/dev/null 2>&1 || (echo "$(RED)❌ $$tool not found. Please run 'make install-rust-deps' to install it.$(NC)" && exit 1); \
+	done
+	@for tool in $(OPTIONAL_CARGO_TOOLS); do \
+		command -v $$tool >/dev/null 2>&1 || echo "$(YELLOW)⚠️  Optional $$tool is not installed, so make clean-stale cannot prune stale build artifacts.$(NC)"; \
 	done
 	@[ "$(VERIFY_LLVM_TOOLS)" = 0 ] || rustup component list --installed 2>/dev/null | grep -q llvm-tools || (echo "$(RED)❌ llvm-tools-preview not installed. Please run 'make install-rust-deps'.$(NC)" && exit 1)
 	@echo "$(GREEN)✅ Rust dependencies verified!$(NC)"
@@ -899,6 +910,7 @@ CI_HAPPY_GROUPS := $(CI_CHECK_GROUPS) \
 CI_HAPPY_QUICK_GROUPS := $(CI_CHECK_GROUPS) "frontend-lint=ci-frontend-lint"
 
 ci-happy-full: ## Run the blocking CI jobs locally as CI runs them, side by side, no autofix (PARALLEL=0: one at a time; CI_BASE=origin/main)
+	@$(MAKE) --no-print-directory clean-stale
 	@$(MAKE) --no-print-directory verify-rust-deps
 	@$(MAKE) --no-print-directory config-test
 	@MAKE="$(MAKE)" PARALLEL=$(PARALLEL) bash scripts/local/parallel.sh "CI" $(CI_HAPPY_GROUPS)
@@ -908,6 +920,7 @@ ci-happy-full: ## Run the blocking CI jobs locally as CI runs them, side by side
 ci-happy: ci-happy-full ## Alias of ci-happy-full
 
 ci-happy-quick: ## Run the CI format, lint and dependency checks side by side, no tests or frontend build (PARALLEL=0: one at a time)
+	@$(MAKE) --no-print-directory clean-stale
 	@$(MAKE) --no-print-directory verify-rust-deps VERIFY_CARGO_TOOLS="cargo-audit cargo-deny" VERIFY_LLVM_TOOLS=0
 	@MAKE="$(MAKE)" PARALLEL=$(PARALLEL) bash scripts/local/parallel.sh "CI checks" $(CI_HAPPY_QUICK_GROUPS)
 	@secs=$$(( $$(date +%s) - $(LOCAL_STARTED) )); \
@@ -945,6 +958,7 @@ PARALLEL ?= 1
 LOCAL_CHECKS := "frontend=node-local" "backend=clippy audit cargo-build"
 LOCAL_TESTS := "backend-tests=test"
 local: ## Run all local checks with autofix: fmt, then the frontend and backend checks side by side, then the tests (PARALLEL=0: one at a time); ends with the time taken
+	@$(MAKE) --no-print-directory clean-stale
 	@$(MAKE) fmt
 	@$(MAKE) verify-rust-deps
 	@MAKE="$(MAKE)" PARALLEL=$(PARALLEL) bash scripts/local/parallel.sh "Checks" $(LOCAL_CHECKS)
@@ -1115,6 +1129,32 @@ clean-cargo: INFO="cargo build artifacts"
 clean-cargo: clean-info ## Clean cargo build artifacts
 	@cargo clean 2>/dev/null || true
 	@echo "$(GREEN)✅ Cargo build artifacts cleaned!$(NC)"
+
+# Each crate hash (version, Cargo.lock, features, flags, rustc) gets its own
+# incremental folder and cargo never removes old ones. Every build adds a session
+# lock file, so a folder's newest lock dates its last build; the folder's own
+# mtime does not, since copying target/ into a new worktree resets folder mtimes
+# but keeps file mtimes. deps/ only grows too:
+# every build leaves hash-suffixed test binaries with full debuginfo. The
+# incremental caches go first, without any extra tool; cargo-sweep then prunes
+# by timestamp across every target dir under the repo (rust-analyzer's,
+# coverage's and Clippy's included), and without it that step is skipped, not
+# fatal. Whatever is pruned too early only costs a rebuild. The size of target/
+# is shown before and after.
+clean-stale: ## Remove incremental caches untouched for INCREMENTAL_KEEP_HOURS hours (24) and build artifacts for SWEEP_KEEP_DAYS days (7), showing target/ before and after; make local and ci-happy-* run it first
+	@[ -d target ] || exit 0; \
+	before=$$(du -sh target | cut -f1); \
+	for dir in $$(find target/debug/incremental target/llvm-cov-target/debug/incremental \
+		target/rust-analyzer/debug/incremental $(CI_CLIPPY_TARGET_DIR)/debug/incremental \
+		-mindepth 1 -maxdepth 1 -type d 2>/dev/null); do \
+		[ -n "$$(find "$$dir" -maxdepth 1 -name '*.lock' -mmin -$$(( $(INCREMENTAL_KEEP_HOURS) * 60 )))" ] || rm -rf "$$dir"; \
+	done; \
+	if command -v cargo-sweep >/dev/null 2>&1; then \
+		cargo sweep --recursive --time $(SWEEP_KEEP_DAYS) .; \
+	else \
+		echo "$(YELLOW)⚠️  cargo-sweep is not installed, stale build artifacts kept. Run 'make install-rust-deps'.$(NC)"; \
+	fi; \
+	echo "$(GREEN)🧹 target/: $$before before, $$(du -sh target | cut -f1) after.$(NC)"
 
 clean-www: INFO="www artifacts"
 clean-www: clean-info ## Clean www artifacts

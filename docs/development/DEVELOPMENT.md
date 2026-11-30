@@ -341,6 +341,15 @@ It runs no gateway or frontend test, no coverage and no frontend build, so it do
 `make config-test`, Docker or Node beyond what the frontend lint uses, and of the cargo tools
 `make install-rust-deps` installs it checks only for `cargo-audit` and `cargo-deny`.
 
+`make local`, `make ci-happy-quick` and `make ci-happy-full` first run `make clean-stale`, which
+keeps `target/` from growing without bound. Cargo gives each build configuration (dependency
+versions, features, flags, rustc) its own folder and never removes old ones. It deletes
+incremental caches no build has touched in `INCREMENTAL_KEEP_HOURS` (24), and `cargo sweep`
+then deletes artifacts untouched for `SWEEP_KEEP_DAYS` (7) in every target folder, rust-analyzer's
+included. `cargo-sweep` is optional: `make install-rust-deps` installs it, and without it only the
+incremental caches are pruned. It prints the size of `target/` before and after. A wrongly pruned
+artifact only costs a rebuild.
+
 `make ci-happy-full` (or `make ci-happy`) runs the blocking jobs of `.github/workflows/ci.yml`, `checks.yml` and
 `release-guards.yml` with each job's own commands and no autofix, one `ci-<job>` target per job
 (`make help` lists them), so a single failing job can be rerun alone. It differs from CI in three
