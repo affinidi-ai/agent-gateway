@@ -88,9 +88,11 @@ mod tests {
         std::fs::create_dir(&locked).unwrap();
         std::fs::write(locked.join("rbac.json"), r#"{"permissions": {}}"#).unwrap();
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let result = load_rbac_config_or_default(locked.join("rbac.json"));
+        let rbac_path = locked.join("rbac.json");
+        let locked_out = std::fs::symlink_metadata(&rbac_path).is_err();
+        let result = load_rbac_config_or_default(&rbac_path);
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
-        if std::fs::read_dir(&locked).is_ok() && result.is_ok() {
+        if !locked_out {
             return;
         }
         assert!(result.is_err(), "an unreadable rbac.json must not fall back to the defaults");
