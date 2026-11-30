@@ -211,6 +211,7 @@ jobs:
     needs: changes
     # Always runs on push to main; on pull requests, only for Rust changes.
     if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
+    timeout-minutes: 90
     env:
       # The required line-coverage floor for this service.
       COVERAGE_THRESHOLD: "37"
