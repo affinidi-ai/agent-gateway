@@ -10,8 +10,10 @@ changes:
         in x-caller-did, with or without a policy on the surface, instead of anonymous.
         x-caller-identity-source now says how that DID was established: verified-presentation
         for a verified identity presentation, gateway-computed for a DID the gateway derived,
-        and self-presented for a DID the request only asserts. The transit token, Transit
-        Point policy input and response policy input are unchanged.
+        and self-presented for a DID the request only asserts. The Managed Agent's own DID is
+        never told as the caller's, and x-caller-dna-uai is sent only beside the DID its Agent
+        DNA came with. The transit token, Transit Point policy input and response policy input
+        are unchanged.
   removed: []
   security: []
   breaking: []

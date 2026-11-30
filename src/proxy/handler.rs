@@ -5354,6 +5354,7 @@ async fn proxy_charged_request(
     if !caller_identified {
         identity_result = None;
     }
+    let mut identity_is_the_managed_agents = false;
     if caller_identified
         && configured_caller_identity_applies(&state.surface, identity_result.is_some(), method.as_str(), uri.path())
     {
@@ -5368,7 +5369,14 @@ async fn proxy_charged_request(
         )
         .await
         {
-            Ok(resolved) => identity_result = resolved,
+            Ok(resolved) => {
+                identity_is_the_managed_agents = resolved.is_some()
+                    && state
+                        .surface
+                        .inbound_identity()
+                        .is_none();
+                identity_result = resolved;
+            }
             Err(response) => {
                 connection_guard
                     .decrement()
@@ -6890,7 +6898,12 @@ async fn proxy_charged_request(
     {
         use crate::proxy::caller_identity::{CallerHeaders, CallerIdentity};
 
-        let caller = CallerIdentity::for_target(extension_identity.as_ref(), agent_context.as_ref());
+        let caller = CallerIdentity::for_target(
+            extension_identity
+                .as_ref()
+                .filter(|_| !identity_is_the_managed_agents),
+            agent_context.as_ref(),
+        );
         #[cfg(not(feature = "didwebvh"))]
         let caller = CallerIdentity { agent_dna: None, ..caller };
 

@@ -2323,6 +2323,8 @@ On a request an Access Point forwards to a URL Target, the gateway sets `x-calle
 
 1. The DID the inbound identity resolved for this caller (`from_jwt_claim`, `from_api_key`,
    `x-identity` fields or an identity presentation), with or without a policy on the surface.
+   A surface with no inbound identity that resolves a `static`, `from_mtls` or `from_api_key`
+   Managed Agent identity for the request never tells the Target that DID as the caller's.
 2. A DID the request asserts, such as a trust-registry agent DID, read only when the surface
    has a request policy or a caller-leg Trust Check. A caller that gets no inbound identity
    asserts none.
@@ -2334,8 +2336,9 @@ On a request an Access Point forwards to a URL Target, the gateway sets `x-calle
 | `gateway-computed` | The gateway derived the DID from the caller's credential or fields (`source_auth` or `unverified`), or the caller is `anonymous`. |
 | `self-presented` | The DID is one the request asserts. |
 
-`x-caller-dna-uai` is the UAI of the Agent DNA in `input.agent`, when there is one; a gateway
-built without the `didwebvh` feature never sends it. A Target
+`x-caller-dna-uai` is the UAI of the Agent DNA in `input.agent`, sent only beside the DID that
+DNA came with (`input.agent.did`), never beside another; a gateway built without the `didwebvh`
+feature never sends it. A Target
 bound by a target grant gets none of these headers. The `identity_source` in the transit token and in
 response policy input is computed apart from them: `self-presented` whenever the inbound
 identity resolved a DID or the caller brought Agent DNA, otherwise `gateway-computed`.

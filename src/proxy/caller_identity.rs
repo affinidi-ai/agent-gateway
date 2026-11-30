@@ -121,14 +121,14 @@ impl CallerIdentity {
     /// The caller a Target is told about in the caller-info headers: the DID
     /// the surface's inbound identity resolved, labelled by how it was proven,
     /// otherwise a DID the request asserts (`self-presented`), otherwise
-    /// `anonymous`. Agent DNA is the one in `agent`, whichever DID is told.
+    /// `anonymous`. The Agent DNA in `agent` is kept only beside the DID it came
+    /// with, so a Target never reads one agent's DNA beside another's DID.
     pub fn for_target(
         resolved: Option<&crate::surface_context::ExtensionIdentityContext>,
         agent: Option<&crate::surface_context::AgentContext>,
     ) -> Self {
         use crate::surface_context::IdentityVerification;
 
-        let agent_dna = agent.and_then(|agent| agent.agent_dna.clone());
         let resolved = resolved.and_then(|identity| {
             identity
                 .did
@@ -147,6 +147,9 @@ impl CallerIdentity {
                 None => Self::from_gateway_computed("anonymous".to_string(), HashMap::new()),
             },
         };
+        let agent_dna = agent
+            .filter(|agent| agent.did.as_deref() == Some(caller.did.as_str()))
+            .and_then(|agent| agent.agent_dna.clone());
         Self { agent_dna, ..caller }
     }
 
@@ -618,17 +621,28 @@ mod tests {
     }
 
     #[test]
-    fn the_target_is_told_the_callers_agent_dna_whichever_did_it_is_told() {
+    fn agent_dna_is_told_beside_the_did_it_came_with() {
         let source_auth = crate::surface_context::IdentityVerification::SourceAuth;
-        for (resolved_identity, agent_did) in [
-            (Some(resolved("did:web:resolved.example", source_auth)), Some("did:web:asserted.example")),
-            (None, Some("did:web:asserted.example")),
-            (None, None),
-        ] {
+        for resolved_identity in [None, Some(resolved("did:web:caller.example", source_auth))] {
+            let caller = CallerIdentity::for_target(
+                resolved_identity.as_ref(),
+                Some(&agent(Some("did:web:caller.example"), Some("uai:caller"))),
+            );
+            let headers = CallerHeaders::build(&caller, None);
+            assert_eq!(header_value(&headers, CallerHeaders::CALLER_DNA_UAI), Some("uai:caller"), "{caller:?}");
+        }
+    }
+
+    #[test]
+    fn agent_dna_is_not_told_beside_a_did_it_did_not_come_with() {
+        let source_auth = crate::surface_context::IdentityVerification::SourceAuth;
+        for (resolved_identity, agent_did) in
+            [(Some(resolved("did:web:resolved.example", source_auth)), Some("did:web:asserted.example")), (None, None)]
+        {
             let caller =
                 CallerIdentity::for_target(resolved_identity.as_ref(), Some(&agent(agent_did, Some("uai:asserted"))));
             let headers = CallerHeaders::build(&caller, None);
-            assert_eq!(header_value(&headers, CallerHeaders::CALLER_DNA_UAI), Some("uai:asserted"), "{caller:?}");
+            assert_eq!(header_value(&headers, CallerHeaders::CALLER_DNA_UAI), None, "{caller:?}");
         }
     }
 

@@ -24,6 +24,14 @@ Feature: The caller DID a Target is told
     And managed agent "bravo" received header "x-caller-did" with the Agent DID its identity proof names
     And managed agent "bravo" received header "x-caller-identity-source" with value "gateway-computed"
 
+  Scenario: A surface never tells its managed agent its own DID as the caller's
+    Given A2A surface "alpha" is defined for route "/alpha" with managed agent "bravo" as its target
+    And surface "alpha" takes its managed identity from API key "bravo-key"
+    When the caller sends a request to the surface
+    Then the response status is 200
+    And managed agent "bravo" received header "x-caller-did" with value "anonymous"
+    And managed agent "bravo" received header "x-caller-identity-source" with value "gateway-computed"
+
   Scenario: A surface tells its managed agent the DID of a caller's verified presentation
     Given an A2A surface targeting managed agent "bravo"
     And the surface has managed identity enabled
