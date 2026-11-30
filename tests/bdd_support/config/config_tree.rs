@@ -17,7 +17,6 @@ use crate::bdd_support::config::mcp_proxy::{McpProxyFixture, write_mcp_proxy_fix
 use crate::bdd_support::config::policy_definitions::write_policy_definition_fixture;
 use crate::bdd_support::config::secrets::write_secret_fixture;
 use crate::bdd_support::config::storage::create_storage_dirs;
-use crate::bdd_support::config::toml::FABRIC_GATEWAY_TIMEOUT_MS;
 use crate::bdd_support::config::toml::write_config_toml;
 use chrono::{DateTime, Utc};
 
@@ -389,6 +388,7 @@ fn write_config_toml_from_fixture(gateway_fixture: &GatewayBootstrapFixture) {
     let storage_dir = config_dir.join("_storage");
     // Backup key is required at startup; a deterministic literal hex test key.
     let backup_key = "00".repeat(32);
+    let (fabric_timeout_ms, message_expires_seconds) = crate::bdd_support::mediator::fabric_timeout_settings();
     let config_toml = format!(
         r#"channel_config_source = "local"
 secrets_backend = "filesystem"
@@ -400,8 +400,8 @@ metrics_cache_ttl_seconds = 1
 backup_encryption_key = "{backup_key}"
 
 [a2a]
-fabric_gateway_timeout_ms = {FABRIC_GATEWAY_TIMEOUT_MS}
-message_expires_seconds = 15
+fabric_gateway_timeout_ms = {fabric_timeout_ms}
+message_expires_seconds = {message_expires_seconds}
 
 [config_files]
 gateway = "{gateway_json_path}"

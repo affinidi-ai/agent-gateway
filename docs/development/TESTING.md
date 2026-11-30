@@ -118,6 +118,38 @@ cancelled or killed run can leave tunnels behind: CI deletes its own run's tunne
 leftovers of the same kind (CI-created ones in CI, local ones locally; see
 `G2G_TUNNEL_STALE_HOURS`). Anything else can be deleted in the dashboard.
 
+### Against a deployed mediator
+
+`G2G_REMOTE_MEDIATOR_URLS` runs the same scenarios against mediators that are already
+deployed, instead of starting one per scenario. This is how a release is checked against
+a hosted mediator — its real limits, WAF and store — rather than one running beside the
+tests.
+
+```bash
+G2G_REMOTE_MEDIATOR_URLS=https://mediator.example G2G_BDD_PARALLELISM=1 \
+  cargo test --test g2g_bdd
+```
+
+The gateways still run locally; only the mediator is remote. Each URL is read for its
+`/.well-known/did.json`, which is where the mediator's DID comes from, so nothing has to
+be told the DID separately. Give a comma-separated list when a scenario homes gateways on
+different mediators (`tests/features/g2g/mediator_federation.feature`); a scenario that
+asks for more mediators than the variable names fails saying so.
+
+Two things to know before reading a result:
+
+- Scenarios that drive the mediator itself — flushing its store, stopping its container —
+  are tagged `@managed-mediator` and are left out of a remote run. They cannot pass
+  against a mediator nobody controls, and leaving them out keeps the run from claiming
+  coverage it does not have.
+- Every scenario registers fresh Connection Point DIDs. A mediator in the default
+  `explicit_deny` ACL mode registers them itself; one in `explicit_allow` mode refuses at
+  the challenge step, and the scenario fails with that refusal.
+
+Lower `G2G_BDD_PARALLELISM` for a remote run: a shared mediator applies its per-DID,
+per-socket and per-address rate limits across every scenario at once, and the default of
+8 will trip them on a small deployment.
+
 Feature files use the vocabulary in [`CONTEXT.md`](../../CONTEXT.md). Use the glossary's
 terms rather than code identifiers, so a scenario reads as behaviour rather than
 implementation. Each scenario describes one behaviour, exercises the real gateway through

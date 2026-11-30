@@ -20,7 +20,6 @@ use crate::bdd_support::json_rpc::{
     build_target_ok_response,
 };
 use crate::bdd_support::mcp_consent::{ConsentRequest, complete_consent, open_consent_callback_with_tampered_state};
-use crate::bdd_support::mediator::Mediator as _;
 use crate::bdd_support::oidc::{OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_ISSUER, OidcProvider};
 use crate::bdd_support::policies::{
     build_gateway_deny_all_policy, build_gateway_deny_unverified_source_auth_policy, build_mcp_tool_allow_policy,
@@ -2062,9 +2061,14 @@ pub async fn gateway_has_been_refused_on_the_invitation_again(
 #[given(expr = "the mediator has lost every account it held")]
 pub async fn mediator_lost_every_account(world: &mut G2gWorld) {
     world.start().await;
-    world
-        .harness()
-        .mediator()
+    let harness = world.harness();
+    let Some(mediator) = harness.managed_mediator() else {
+        panic!(
+            "this scenario flushes the mediator's store, which only a mediator the harness started can do; \
+             it is tagged @managed-mediator and should not have been selected for a remote run"
+        );
+    };
+    mediator
         .flush_store()
         .await
         .unwrap_or_else(|error| panic!("{error:#}"));

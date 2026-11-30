@@ -1,15 +1,17 @@
 //! Pluggable mediator abstraction.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use tempfile::{Builder, TempDir};
 use tokio::process::Command as TokioCommand;
+use tokio::sync::Mutex as TokioMutex;
 
 use crate::bdd_support::config::{ReservedPort, reserve_free_port};
 
@@ -21,7 +23,8 @@ const BRIDGE_TARGET_HOST_ENV: &str = "G2G_MEDIATOR_BRIDGE_TARGET_HOST";
 /// Comma-separated `<public https URL>=<host port>` pairs, one per mediator a
 /// multi-mediator scenario starts, in start order. See [`MediatorTunnel`].
 const MEDIATOR_TUNNELS_ENV: &str = "G2G_BDD_MEDIATOR_TUNNELS";
-const DEFAULT_MEDIATOR_PORT: u16 = 7037;
+
+const REMOTE_MEDIATOR_ENV: &str = "G2G_REMOTE_MEDIATOR_URLS";const DEFAULT_MEDIATOR_PORT: u16 = 7037;
 const MEDIATOR_READY_TIMEOUT: Duration = Duration::from_secs(60);
 static NEXT_MEDIATOR_ID: AtomicUsize = AtomicUsize::new(1);
 
@@ -150,9 +153,17 @@ impl ScenarioDockerMediator {
     /// Returns Ok when the harness should manage one mediator per scenario;
     /// otherwise the test binary exits cleanly for local `cargo test` runs.
     pub fn validate_env(parallelism: usize) -> std::result::Result<MediatorEnvCheck, String> {
+        if remote_mediator_urls().is_some() {
+            // A remote mediator is not ours to start, so neither the managed
+            // flag nor the per-scenario port rules apply. Every scenario in a
+            // run shares the mediators named in the environment.
+            return Ok(MediatorEnvCheck::Run);
+        }
+
         if !managed_mediator_enabled() {
             return Ok(MediatorEnvCheck::Skip(format!(
-                "Skipping g2g_bdd: set {MANAGED_MEDIATOR_ENV}=1 to run the per-scenario mediator suite \
+                "Skipping g2g_bdd: set {MANAGED_MEDIATOR_ENV}=1 to run the per-scenario mediator suite, \
+             or {REMOTE_MEDIATOR_ENV}=<url>[,<url>] to run against deployed mediators \
              (e.g. via `make gw-e2e`)"
             )));
         }
@@ -615,6 +626,154 @@ pub async fn bridge_mediator_pairs(mediators: &[&dyn Mediator]) -> Result<Vec<Me
     Ok(bridges)
 }
 
+/// A mediator this harness did not start: one already deployed, named by
+/// `G2G_REMOTE_MEDIATOR_URLS`.
+///
+/// It satisfies the same [`Mediator`] contract as the per-scenario Docker one,
+/// minus the parts that only mean something for a container. The Docker-only
+/// defaults on the trait (no container name, no compose network, no internal
+/// port) are what make the cross-mediator bridging and the netns attachment
+/// skip themselves, so nothing else in the harness needs to know which
+/// transport it has.
+///
+/// Scenarios keep creating fresh Connection Point DIDs. A hosted mediator
+/// running the default `explicit_deny` ACL mode auto-registers them, so no
+/// pre-registration step is needed; one in `explicit_allow` mode will refuse
+/// at the challenge step, and the scenario fails with that refusal.
+#[derive(Debug)]
+pub struct RemoteMediator {
+    did: String,
+    did_document: Value,
+    did_method: String,
+    base_url: String,
+}
+
+/// Resolved identities, keyed by base URL.
+///
+/// A deployed mediator's DID log does not change while a suite runs, but every
+/// scenario builds its own [`RemoteMediator`]. Without this, a 126-scenario run
+/// makes 126 DNS lookups and HTTPS fetches of the same immutable document,
+/// which exhausts the resolver part-way through and fails the rest of the run
+/// at spawn. The Docker transport reads its copy off disk and never paid this.
+static RESOLVED_REMOTE_MEDIATORS: LazyLock<TokioMutex<HashMap<String, (String, Value)>>> =
+    LazyLock::new(|| TokioMutex::new(HashMap::new()));
+
+impl RemoteMediator {
+    /// Read the mediator's published DID document and take its identity from
+    /// it, so the harness never has to be told the DID separately.
+    ///
+    /// `did.jsonl` is tried first and `did.json` second, in that order and
+    /// not the other way round: a `did:webvh` mediator publishes both, and
+    /// the `did.json` rendering carries the `did:web` form of the same keys.
+    /// Addressing a webvh mediator by that `did:web` id would reach a DID the
+    /// gateway cannot match to the mediator it registered.
+    pub async fn connect(base_url: &str) -> Result<Self> {
+        let base = base_url.trim_end_matches('/');
+        // The method Connection Point DIDs are minted with, not the method of
+        // the mediator's own DID. Same knob and default as the Docker
+        // transport, so a scenario mints the same DIDs either way.
+        let did_method = std::env::var("FABRIC_BDD_DID_METHOD").unwrap_or_else(|_| "peer".to_string());
+
+        // Held across the fetch so concurrent scenarios resolve it once.
+        let mut resolved = RESOLVED_REMOTE_MEDIATORS
+            .lock()
+            .await;
+        if let Some((did, did_document)) = resolved.get(base) {
+            return Ok(Self {
+                did: did.clone(),
+                did_document: did_document.clone(),
+                did_method,
+                base_url: base.to_string(),
+            });
+        }
+
+        let client = reqwest::Client::builder()
+            .timeout(MEDIATOR_READY_TIMEOUT)
+            .build()
+            .context("build the HTTP client for the remote mediator")?;
+
+        let log_url = format!("{base}/.well-known/did.jsonl");
+        let did_document = match fetch_text(&client, &log_url).await? {
+            Some(body) => did_document_from_log(&body).with_context(|| format!("read the DID log at {log_url}"))?,
+            None => {
+                let doc_url = format!("{base}/.well-known/did.json");
+                let body = fetch_text(&client, &doc_url)
+                    .await?
+                    .with_context(|| format!("{base} publishes neither did.jsonl nor did.json"))?;
+                serde_json::from_str(&body).with_context(|| format!("parse the DID document at {doc_url}"))?
+            }
+        };
+
+        let did = did_document
+            .get("id")
+            .and_then(Value::as_str)
+            .with_context(|| format!("the DID document published by {base} has no `id`"))?
+            .to_string();
+        resolved.insert(base.to_string(), (did.clone(), did_document.clone()));
+        Ok(Self {
+            did,
+            did_document,
+            did_method,
+            base_url: base.to_string(),
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+}
+
+impl Mediator for RemoteMediator {
+    fn did(&self) -> &str {
+        &self.did
+    }
+
+    fn did_document(&self) -> Option<&Value> {
+        Some(&self.did_document)
+    }
+
+    fn did_method(&self) -> &str {
+        &self.did_method
+    }
+}
+
+/// The deployed mediators this run uses, in the order scenarios claim them.
+/// `None` means the harness starts its own per scenario, as it always has.
+pub fn remote_mediator_urls() -> Option<Vec<String>> {
+    let raw = std::env::var(REMOTE_MEDIATOR_ENV).ok()?;
+    let urls: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .collect();
+    (!urls.is_empty()).then_some(urls)
+}
+
+/// How long a gateway waits for a fabric reply, and how long the mediator
+/// keeps the message, for the mediator this run uses.
+///
+/// The suite's own 5s/15s pair is tuned for a mediator on loopback. A
+/// deployed mediator puts two internet hops and its own queueing in the
+/// request-reply path, which exceeds 5s often enough to fail scenarios on a
+/// timeout that production never applies: the shipped defaults are 60s and
+/// 90s (`default_fabric_timeout_ms`). Remote runs therefore take the shipped
+/// pair, so a 504 in a remote run means the gateway really did not answer.
+pub fn fabric_timeout_settings() -> (u64, u64) {
+    if remote_mediator_urls().is_some() {
+        (60_000, 90)
+    } else {
+        (crate::bdd_support::config::toml::FABRIC_GATEWAY_TIMEOUT_MS, 15)
+    }
+}
+
+/// Name of the environment variable that selects deployed mediators, for
+/// error messages that tell the reader what to set.
+pub fn remote_mediator_env() -> &'static str {
+    REMOTE_MEDIATOR_ENV
+}
+
 pub fn configured_parallelism() -> std::result::Result<usize, String> {
     match std::env::var(PARALLELISM_ENV) {
         Ok(value) => {
@@ -812,6 +971,53 @@ fn extract_did_from_toml(path: &Path) -> Result<String> {
         }
     }
     bail!("mediator_did not found in {}", path.display())
+}
+
+/// `Some(body)` when the URL served one, `None` on 404 so the caller can try
+/// the other published form. Any other status is an error: a mediator that
+/// answers 500 for its own DID log is not one to run a suite against.
+async fn fetch_text(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<Option<String>> {
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("fetch {url}"))?;
+    let status = response.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    let body = response
+        .text()
+        .await
+        .with_context(|| format!("read {url}"))?;
+    if !status.is_success() {
+        bail!(
+            "{url} answered {status}: {}",
+            body.chars()
+                .take(300)
+                .collect::<String>()
+        );
+    }
+    Ok(Some(body))
+}
+
+/// The DID document held in the last entry of a `did:webvh` log, which is the
+/// current one. Mirrors `read_did_document_from_file` for a log served over
+/// HTTP rather than generated on disk.
+fn did_document_from_log(body: &str) -> Result<Value> {
+    let last_line = body
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .next_back()
+        .context("the DID log is empty")?;
+    let entry: Value = serde_json::from_str(last_line).context("parse the last entry of the DID log")?;
+    entry
+        .get("state")
+        .cloned()
+        .context("the last entry of the DID log has no `state`")
 }
 
 /// Read the mediator DID document from the generated `conf/did.jsonl` file.

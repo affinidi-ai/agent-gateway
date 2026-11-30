@@ -1,3 +1,4 @@
+@managed-mediator
 Feature: Gateways recover when the mediator loses their accounts
 
   Scenario: A gateway that only receives is reachable again after the mediator loses every account

@@ -1,3 +1,4 @@
+@multi-mediator
 Feature: Per-gateway mediators
 
   # The relay scenarios are @public-mediators: a mediator forwards only to

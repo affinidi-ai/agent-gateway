@@ -31,8 +31,8 @@ use crate::bdd_support::mock_server::{MockResponse, MockServer};
 use crate::bdd_support::temp::{TempDirGuard, create_project_temp_dir};
 
 use crate::bdd_support::mediator::{
-    Mediator, MediatorCrossBridge, ScenarioDockerMediator, bridge_mediator_pairs, configured_mediator_tunnels,
-};
+    Mediator, MediatorCrossBridge, RemoteMediator, ScenarioDockerMediator, bridge_mediator_pairs,
+    configured_mediator_tunnels, remote_mediator_env, remote_mediator_urls,};
 
 const FEDERATION_SECRET: &str = "g2g-bdd-secret";
 const FEDERATION_TIMEOUT: Duration = Duration::from_secs(60);
@@ -168,6 +168,34 @@ pub struct FabricRouteReadyProbe {
     pub expected_status: u16,
 }
 
+/// One scenario's mediator, whichever transport provided it.
+///
+/// An enum rather than `Box<dyn Mediator>` because a handful of steps drive
+/// the mediator itself, which only the Docker transport can do; keeping the
+/// concrete type reachable lets those steps fail with a clear reason instead
+/// of silently passing against a mediator nobody restarted.
+#[derive(Debug)]
+pub enum HarnessMediator {
+    Docker(ScenarioDockerMediator),
+    Remote(RemoteMediator),
+}
+
+impl HarnessMediator {
+    pub fn as_mediator(&self) -> &dyn Mediator {
+        match self {
+            Self::Docker(mediator) => mediator,
+            Self::Remote(mediator) => mediator,
+        }
+    }
+
+    pub fn as_docker(&self) -> Option<&ScenarioDockerMediator> {
+        match self {
+            Self::Docker(mediator) => Some(mediator),
+            Self::Remote(_) => None,
+        }
+    }
+}
+
 /// Owns N gateway nodes plus the scenario mediator(s) and the directional
 /// federation views built by `federate_pairs`.
 #[derive(Debug)]
@@ -177,7 +205,7 @@ pub struct MultiGatewayHarness {
     /// One entry per distinct mediator alias requested by the scenario
     /// (`gateway N uses mediator "M"`); a scenario that never declares an
     /// alias gets exactly one entry here, shared by every gateway.
-    mediators: Vec<ScenarioDockerMediator>,
+    mediators: Vec<HarnessMediator>,
     /// Cross-mediator relay sidecars (only when gateways use different mediators;
     /// empty when there is a single shared mediator). Held here purely for
     /// their `Drop` cleanup — see [`bridge_mediator_pairs`].
@@ -254,7 +282,8 @@ impl MultiGatewayHarness {
         };
 
         let mut alias_to_index: HashMap<String, usize> = HashMap::new();
-        let mut mediators: Vec<ScenarioDockerMediator> = Vec::new();
+        let remote_urls = remote_mediator_urls();
+        let mut mediators: Vec<HarnessMediator> = Vec::new();
         let mut node_mediator_index: Vec<usize> = Vec::with_capacity(plans.len());
         for alias in &mediator_aliases {
             let key = alias
@@ -268,13 +297,28 @@ impl MultiGatewayHarness {
                 // A second (or later) distinct alias always reserves its own
                 // free port so it never collides with an already-running
                 // mediator in this same test process.
-                let mediator = if use_tunnels {
-                    ScenarioDockerMediator::start_on_tunnel(&tunnels[mediators.len()]).await?
-                } else if mediators.is_empty() {
-                    ScenarioDockerMediator::start().await?
-                } else {
-                    ScenarioDockerMediator::start_with_free_port().await?
-                };
+                let mediator = match &remote_urls {
+                    Some(urls) => {
+                        let url = urls
+                            .get(mediators.len())
+                            .with_context(|| {
+                                format!(
+                                    "this scenario needs {} mediators but {} names {}; add the missing URL(s)",
+                                    mediators.len() + 1,
+                                    remote_mediator_env(),
+                                    urls.len()
+                                )
+                            })?;
+                        HarnessMediator::Remote(RemoteMediator::connect(url).await?)
+                    }
+                    // Tunnels exist for mediator-to-mediator relay between
+                    // containers this harness started, so they never apply to a
+                    // deployed mediator, which is already publicly addressable.
+                    None if use_tunnels => {
+                        HarnessMediator::Docker(ScenarioDockerMediator::start_on_tunnel(&tunnels[mediators.len()]).await?)
+                    }
+                    None if mediators.is_empty() => HarnessMediator::Docker(ScenarioDockerMediator::start().await?),
+                    None => HarnessMediator::Docker(ScenarioDockerMediator::start_with_free_port().await?),                };
                 let index = mediators.len();
                 mediators.push(mediator);
                 alias_to_index.insert(key, index);
@@ -290,7 +334,7 @@ impl MultiGatewayHarness {
         // flows; a no-op when there is a single shared mediator.
         let mediator_refs: Vec<&dyn Mediator> = mediators
             .iter()
-            .map(|mediator| mediator as &dyn Mediator)
+            .map(HarnessMediator::as_mediator)
             .collect();
         let mediator_cross_bridges = bridge_mediator_pairs(&mediator_refs)
             .await
@@ -310,7 +354,7 @@ impl MultiGatewayHarness {
             let node = spawn_node(
                 &format!("g2g-gw{index}"),
                 plan,
-                &mediators[mediator_index],
+                mediators[mediator_index].as_mediator(),
                 index,
                 mediator_index,
                 egress_allowlist.as_deref(),
@@ -335,18 +379,27 @@ impl MultiGatewayHarness {
     /// The default/shared mediator for this scenario — the first one created.
     /// Scenarios that never assign per-gateway mediator aliases have exactly
     /// one mediator, so this is simply *the* mediator.
-    pub fn mediator(&self) -> &ScenarioDockerMediator {
-        &self.mediators[0]
+    pub fn mediator(&self) -> &dyn Mediator {
+        self.mediators[0].as_mediator()
+    }
+
+    /// The shared mediator when this harness started it, and `None` when the
+    /// run is against a deployed one. A step that drives the mediator itself
+    /// (flushing its store, stopping its container) asks for this and says so
+    /// when it is absent, rather than pretending the run covered it.
+    pub fn managed_mediator(&self) -> Option<&ScenarioDockerMediator> {
+        self.mediators[0].as_docker()
     }
 
     /// The mediator a gateway registered against.
     pub fn mediator_of(
         &self,
         one_based_index: usize,
-    ) -> &ScenarioDockerMediator {
-        &self.mediators[self
+    ) -> &dyn Mediator {
+        self.mediators[self
             .gw(one_based_index)
             .mediator_index]
+            .as_mediator()
     }
 
     /// 1-indexed accessor.

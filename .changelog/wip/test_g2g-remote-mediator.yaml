@@ -1,0 +1,19 @@
+branch: test/g2g-remote-mediator
+changes:
+  added: []
+  changed:
+    - timestamp: '2026-11-27T10:00:00Z'
+      title: Run the gateway-to-gateway suite against an already-deployed mediator
+      description: >-
+        The gateway-to-gateway suite started its own mediator per scenario, so
+        it could only ever report on a mediator running next to the tests.
+        Setting G2G_REMOTE_MEDIATOR_URLS to one or more deployed mediators now
+        runs the same scenarios against those instead, which is what checking a
+        release against a hosted mediator needs. Scenarios that drive the
+        mediator itself rather than merely using it are tagged
+        @managed-mediator and are left out of such a run, so a remote result
+        never claims coverage it does not have.
+  fixed: []
+  removed: []
+  security: []
+  breaking: []
