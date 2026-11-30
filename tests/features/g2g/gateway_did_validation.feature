@@ -76,7 +76,7 @@ Feature: Gateway DID validation over Fabric
     Then the response status is 403
     And managed agent "bravo" did not receive a forwarded message
 
-  Scenario: A peer gateway cannot replay an identity presentation issued by another gateway
+  Scenario: An identity presentation issued by another gateway is not passed on to a peer gateway
     Given a fabric with 3 gateways
     And gateway 2 has an A2A surface "alpha" targeting managed agent "bravo"
     And gateway 1 has an A2A surface "charlie" targeting managed agent "delta"
@@ -133,7 +133,7 @@ Feature: Gateway DID validation over Fabric
     Then the response status is 200
     And managed agent "bravo" received the forwarded request carrying no identity presentation
 
-  Scenario: An issuer trusted for one connection does not admit a replay over another connection
+  Scenario: A presentation from an issuer trusted for one connection is not passed on over another connection
     Given a fabric with 3 gateways
     And gateway 2 has an A2A surface "alpha" targeting managed agent "bravo"
     And gateway 1 has an A2A surface "charlie" targeting managed agent "delta"

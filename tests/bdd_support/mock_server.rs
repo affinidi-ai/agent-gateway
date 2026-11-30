@@ -704,8 +704,8 @@ impl MockServer {
             .response = response.into();
     }
 
-    /// Answers the next request with `response`, ahead of the static response and of any
-    /// response queued earlier.
+    /// Answers a later request with `response`, ahead of the static response. Queued responses
+    /// are used first-in, first-out, one per request, and only by a static mock.
     pub async fn queue_response(
         &self,
         response: impl Into<MockResponse>,
@@ -914,11 +914,12 @@ async fn handler(
             drop(state);
             return legacy_sse_response(answer);
         }
-        let queued = state
-            .queued_responses
-            .pop_front();
+        let state = &mut *state;
         let response = match &state.behavior {
-            MockBehavior::Static => queued.unwrap_or_else(|| state.response.clone()),
+            MockBehavior::Static => state
+                .queued_responses
+                .pop_front()
+                .unwrap_or_else(|| state.response.clone()),
             MockBehavior::LegacySse { .. } => state.response.clone(),
             MockBehavior::DirectLine { reply_text } => {
                 direct_line_response(&method, &path_and_query, reply_text.as_deref())

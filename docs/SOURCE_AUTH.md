@@ -1896,7 +1896,8 @@ was sent to the Target: the payment continuation could not be recorded, the requ
 prepared, the circuit breaker was open, a Target bound by external consent had no grant to send,
 the Target connection failed (over Fabric too, unless a legacy MCP SSE session was tried first),
 or a request over Fabric failed because the remote gateway was not connected, its stream peer did
-not match, or the message could not be handed to the mediator. A Fabric message admitted but never
+not match, or the message could not be handed to the mediator, or a request whose credential
+delegation could not continue was answered `503` before forwarding, paid or not. A Fabric message admitted but never
 answered releases it too, and is accepted again on redelivery; a framed Fabric stream is not
 redelivered, so this does not apply to it. Refusals at an Access Point and on a Fabric request
 or answer are `request_rejected` audit records (reason `extension_rejected`), except a Fabric
