@@ -1220,9 +1220,32 @@ also agree on encryption at rest: when one creates the plaintext key and another
 encrypted one at the same time, the one that finds the other's file beside its own removes its
 own and fails to start with an error saying so. The directory is synced after the key file is
 created. A portable backup carries the key only when `vc_keys` is under `_storage`, so a
-gateway restored from it accepts the tokens the original issued. To replace the key, stop
-every instance, delete both `transit_token_key.json` and `transit_token_key.json.enc`, and
-start them again; every token issued before is refused.
+gateway restored from it accepts the tokens the original issued.
+
+The gateway reads the key file again, without a restart, on `POST /v1/config/reload` (after
+the surfaces are reloaded), when a Standby becomes Active (before it reports ready), and when a
+Transit Point request carries a token whose `kid` names another key. That request is still
+refused, and the read runs in the background: one at a time, and no sooner than 30 seconds
+after the last read that found a key, or 5 seconds after one that did not. A reload or a
+promotion waits at most 10 seconds for the read and then goes on, and what
+`POST /v1/config/reload` answers does not depend on it. A read never creates, removes,
+rewrites, encrypts or restricts the key file; that happens only at startup, as above. With
+encryption at rest on it reads `transit_token_key.json.enc` when it exists and the plaintext
+file otherwise; with it off it reads the plaintext file, and finding only the `.enc` file is a
+failure. A file that is missing, empty, unreadable or damaged, or a read a reload or a
+promotion stops waiting for, keeps the current key and logs a warning, and the gateway keeps
+serving. A file whose `kid` differs from the current one replaces the key, logged as a warning
+naming both `kid`s, and every token signed with the previous key is refused from then on, so a
+managed agent holding one is refused until it is issued a new token. The gateway accepts one
+key at a time. A file that keeps the current `kid` is ignored, even with another secret, so a
+replacement key always needs a new `kid`. With encryption at rest off, replace the key by
+writing a complete new owner-only file under another name in the `vc_keys` directory the
+instances share, a JSON object with only `kid` (1 to 64 letters, digits, `-` or `_`) and `key`
+(64 hexadecimal characters), renaming it to `transit_token_key.json`, then calling
+`POST /v1/config/reload` on every instance. An instance that is not called reads the key when it is promoted or when a
+token signed with the new key reaches it. With encryption at rest on, a read keeps reading
+`transit_token_key.json.enc`, so replace the key by stopping every instance, deleting both
+`transit_token_key.json` and `transit_token_key.json.enc`, and starting them again.
 
 #### Transit token lifetime
 

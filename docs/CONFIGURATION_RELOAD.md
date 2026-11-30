@@ -145,6 +145,9 @@ reload lock held outside the listener reload lock above. A change from storage t
 therefore runs only after that reload has finished, and cannot replace what the reload serves with
 an older surface.
 
+`POST /v1/config/reload` and the reload a node runs when it becomes Active also read the transit
+token signing key again; see [`SOURCE_AUTH.md`](SOURCE_AUTH.md#transit-token).
+
 ## Single-surface reload
 
 A single-surface reload keeps the existing inbound listener bound:
