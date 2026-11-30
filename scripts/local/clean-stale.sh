@@ -1,24 +1,29 @@
 #!/usr/bin/env bash
-# Prune stale cargo build artifacts under ./target, for `make clean-stale`
-# (run first by `make local` and `make ci-happy-*`). Run from the repo root.
+# Prune stale cargo build artifacts under the repo's target/, for
+# `make clean-stale` (run first by `make local` and `make ci-happy-*`), from
+# whatever folder it is started in. CLEAN_STALE_ROOT names another folder whose
+# target/ is pruned instead. SKIP_CLEAN_STALE=1 makes it do nothing.
 #
 # Cargo gives each crate hash (version, Cargo.lock, features, flags, rustc) its
 # own incremental folder and never removes old ones. Every build that runs
 # rustc for a crate adds a session lock file, so a folder's newest lock dates
 # its last build; the folder's own mtime does not, since copying target/ into
 # a new worktree resets folder mtimes but keeps file mtimes. Per incremental
-# root, the folder with the newest lock of each crate is always kept, since an
-# up-to-date build writes no lock and still uses it; every other folder of the
-# crate goes once none of its locks is newer than INCREMENTAL_KEEP_HOURS (24).
+# root, one folder per crate name is always kept: the one with the newest lock
+# or, when none has a lock, the newest folder, since an up-to-date build writes
+# no lock and still uses it. Every other folder of that name goes once none of
+# its locks is newer than INCREMENTAL_KEEP_HOURS (168). One crate name can have
+# several live folders (binary, tests, check, Clippy), hence a week.
 #
 # cargo-sweep then removes artifacts older than SWEEP_KEEP_DAYS (7) in
-# ./target only, nested target folders (rust-analyzer's, coverage's, Clippy's)
+# target/ only, nested target folders (rust-analyzer's, coverage's, Clippy's)
 # included. Without cargo-sweep, or with CLEAN_STALE_SWEEP=0, that step is
-# skipped. CI_CLIPPY_TARGET_DIR (target/ci-clippy) names Clippy's folder; set
-# outside target/, its debug/incremental is still pruned, but not swept.
+# skipped; cargo-sweep exiting non-zero or logging [ERROR] is a warning.
+# CI_CLIPPY_TARGET_DIR (target/ci-clippy) names Clippy's folder; set outside
+# target/, its debug/incremental is still pruned, but not swept.
 #
-# A bad INCREMENTAL_KEEP_HOURS or SWEEP_KEEP_DAYS stops the script with an
-# error before anything is deleted. Past that every step is best effort: a
+# A bad INCREMENTAL_KEEP_HOURS, SWEEP_KEEP_DAYS or CLEAN_STALE_ROOT stops the
+# script with an error before anything is deleted. Past that every step is best effort: a
 # failure is a warning and the script exits 0, since a missed prune only costs
 # disk and a wrong one only a rebuild.
 set -u
@@ -33,18 +38,25 @@ fi
 
 warn() { echo "${yellow}⚠️  $1${off}"; }
 
-hours=${INCREMENTAL_KEEP_HOURS-24}
+if [ "${SKIP_CLEAN_STALE:-0}" = 1 ]; then
+    echo "clean-stale skipped (SKIP_CLEAN_STALE=1)."
+    exit 0
+fi
+
+hours=${INCREMENTAL_KEEP_HOURS-168}
 days=${SWEEP_KEEP_DAYS-7}
 for setting in "INCREMENTAL_KEEP_HOURS=${hours}" "SWEEP_KEEP_DAYS=${days}"; do
     case ${setting#*=} in
         '' | *[!0-9]* | 0*)
-            echo "${red}❌ ${setting%%=*} must be a positive whole number, not '${setting#*=}'.${off}" >&2
+            echo "${red}❌ ${setting%%=*} must be a positive whole number without leading zeros; got '${setting#*=}'.${off}" >&2
             exit 1
             ;;
     esac
 done
 minutes=$((hours * 60))
 
+unset CDPATH
+cd "${CLEAN_STALE_ROOT:-$(dirname "${BASH_SOURCE[0]}")/../..}" || exit 1
 [ -d target ] || exit 0
 
 newest_lock() { # folder: prints its newest *.lock, nothing when it has none
@@ -110,8 +122,12 @@ done
 if [ "${CLEAN_STALE_SWEEP:-1}" = 0 ]; then
     :
 elif command -v cargo-sweep >/dev/null 2>&1; then
-    CARGO_TARGET_DIR="${PWD}/target" cargo sweep --time "${days}" "${PWD}" ||
+    sweep_rc=0
+    sweep_out=$(CARGO_TARGET_DIR="${PWD}/target" cargo sweep --time "${days}" "${PWD}" 2>&1) || sweep_rc=$?
+    [ -z "${sweep_out}" ] || printf '%s\n' "${sweep_out}"
+    if [ "${sweep_rc}" -ne 0 ] || [[ ${sweep_out} == *'[ERROR]'* ]]; then
         warn "cargo sweep failed, stale build artifacts kept."
+    fi
 else
     warn "cargo-sweep is not installed, stale build artifacts kept. Run 'make install-rust-deps'."
 fi

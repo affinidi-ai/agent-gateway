@@ -45,7 +45,7 @@ dir=$LOCAL_LOG_DIR
 mkdir -p "$dir"
 
 tty=0
-[ "$nested" = 1 ] && [ -z "${LOCAL_NO_TTY:-}" ] && { : >/dev/tty; } 2>/dev/null && tty=1
+[ "$nested" = 1 ] && [ "${LOCAL_NO_TTY:-0}" != 1 ] && { : >/dev/tty; } 2>/dev/null && tty=1
 if [ -t 1 ] || [ "$tty" = 1 ]; then
     blue=$'\033[0;34m' green=$'\033[0;32m' yellow=$'\033[1;33m' red=$'\033[0;31m' dim=$'\033[2m' off=$'\033[0m'
 else

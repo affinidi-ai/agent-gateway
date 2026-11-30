@@ -344,14 +344,15 @@ It runs no gateway or frontend test, no coverage and no frontend build, so it do
 `make local`, `make ci-happy-quick` and `make ci-happy-full` first run `make clean-stale`, which
 keeps `target/` from growing without bound. Cargo gives each build configuration (dependency
 versions, features, flags, rustc) its own folder and never removes old ones. `make clean-stale`
-keeps each crate's most recently built incremental cache and deletes its others once no build
-has touched them in `INCREMENTAL_KEEP_HOURS` (24). `cargo sweep` then deletes artifacts untouched
-for `SWEEP_KEEP_DAYS` (7) in `target/` only, the nested target folders (rust-analyzer's,
+always keeps one incremental cache per crate name, the most recently built, and deletes the
+others once no build has touched them in `INCREMENTAL_KEEP_HOURS` (168, a week, since one crate
+name can have several live caches: binary, tests, check, Clippy). `cargo sweep` then deletes
+artifacts untouched for `SWEEP_KEEP_DAYS` (7) in `target/` only, the nested target folders (rust-analyzer's,
 coverage's, Clippy's) included. `cargo-sweep` is optional: `make install-rust-deps` installs it,
 and without it only the incremental caches are pruned. `make clean-stale` prints the size of
-`target/` before and after. Either setting must be a positive whole number, or it stops before
-deleting anything; any other failure is only a warning. A wrongly pruned artifact only costs a
-rebuild.
+`target/` before and after. Either setting must be a positive whole number without leading
+zeros, or it stops before deleting anything; any other failure is only a warning. A wrongly
+pruned artifact only costs a rebuild. `SKIP_CLEAN_STALE=1`, in the environment or on the `make` command line, skips the prune.
 
 `make ci-happy-full` (or `make ci-happy`) runs the blocking jobs of `.github/workflows/ci.yml`, `checks.yml` and
 `release-guards.yml` with each job's own commands and no autofix, one `ci-<job>` target per job
