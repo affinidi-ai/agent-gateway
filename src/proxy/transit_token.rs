@@ -656,6 +656,20 @@ mod tests {
         let new_token = issuer
             .issue("s1", None, None, None, None, None, vec![])
             .unwrap();
+        assert_eq!(
+            decode_header(&old_token)
+                .unwrap()
+                .kid
+                .as_deref(),
+            Some("test-kid")
+        );
+        assert_eq!(
+            decode_header(&new_token)
+                .unwrap()
+                .kid
+                .as_deref(),
+            Some("swapped-kid")
+        );
         assert!(
             clone
                 .validate(&new_token, LIFETIME)

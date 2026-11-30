@@ -1366,8 +1366,12 @@ fn transit_token_key_file_replaced(world: &mut SurfaceWorld) {
         .mode(0o600)
         .open(&staged)
         .expect("stage the replacement transit token key");
-    file.write_all(replacement.to_string().as_bytes())
-        .expect("write the replacement transit token key");
+    file.write_all(
+        replacement
+            .to_string()
+            .as_bytes(),
+    )
+    .expect("write the replacement transit token key");
     file.sync_all()
         .expect("flush the replacement transit token key");
     std::fs::rename(&staged, &key_file).expect("replace the transit token key file");
@@ -1385,11 +1389,7 @@ fn managed_agent_holds_its_transit_token_signed_again(
         .transit_token
         .clone()
         .expect("the managed agent must hold a transit token");
-    world.transit_token = Some(crate::steps::when::reissued_transit_token(
-        world,
-        &token,
-        serde_json::json!({}),
-    ));
+    world.transit_token = Some(crate::steps::when::reissued_transit_token(world, &token, serde_json::json!({})));
 }
 
 #[given(expr = "managed agent {string} holds a transit token whose signature was altered")]

@@ -1563,6 +1563,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_key_reads_the_plaintext_and_keeps_both_files_when_encryption_is_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key.json");
+        let enc_path = secret_enc_path(&path);
+        std::fs::write(&path, r#"{"kid":"plain"}"#).unwrap();
+        std::fs::write(&enc_path, "ENC[whatever]").unwrap();
+
+        let key = read_key(&path, "test key", parse_json)
+            .await
+            .unwrap();
+
+        assert_eq!(key, Some(serde_json::json!({"kid": "plain"})));
+        assert_eq!(file_names(dir.path()), vec!["key.json", "key.json.enc"]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), r#"{"kid":"plain"}"#);
+        assert_eq!(std::fs::read(&enc_path).unwrap(), b"ENC[whatever]");
+    }
+
+    #[tokio::test]
+    async fn read_key_refuses_a_corrupt_encrypted_key_and_leaves_its_bytes_unchanged() {
+        install_enabled_encryption();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key.json");
+        let enc_path = secret_enc_path(&path);
+        std::fs::write(&enc_path, "ENC[corrupt]").unwrap();
+
+        let error = read_key(&path, "test key", parse_json)
+            .await
+            .expect_err("a corrupt encrypted key must be refused");
+
+        assert!(
+            error
+                .to_string()
+                .contains("Failed to decrypt the test key"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&enc_path).unwrap(), b"ENC[corrupt]");
+        assert_eq!(file_names(dir.path()), vec!["key.json.enc"]);
+    }
+
+    #[tokio::test]
+    async fn read_key_returns_none_for_an_empty_encrypted_key_and_keeps_the_plaintext_beside_it() {
+        install_enabled_encryption();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key.json");
+        let enc_path = secret_enc_path(&path);
+        std::fs::write(&path, r#"{"kid":"plain"}"#).unwrap();
+        std::fs::write(&enc_path, "").unwrap();
+
+        let key = read_key(&path, "test key", parse_json)
+            .await
+            .unwrap();
+
+        assert_eq!(key, None, "the empty .enc sibling wins over the plaintext");
+        assert_eq!(file_names(dir.path()), vec!["key.json", "key.json.enc"]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), r#"{"kid":"plain"}"#);
+        assert_eq!(std::fs::read(&enc_path).unwrap(), b"");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_key_leaves_the_mode_of_a_plaintext_only_key_under_encryption() {
+        use std::os::unix::fs::PermissionsExt;
+        install_enabled_encryption();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key.json");
+        std::fs::write(&path, r#"{"kid":"plain"}"#).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let key = read_key(&path, "test key", parse_json)
+            .await
+            .unwrap();
+
+        assert_eq!(key, Some(serde_json::json!({"kid": "plain"})));
+        assert_eq!(file_mode(&path), 0o644, "a read never restricts the file");
+        assert_eq!(file_names(dir.path()), vec!["key.json"]);
+    }
+
+    #[tokio::test]
+    async fn read_key_refuses_unparsable_plaintext_under_encryption_and_keeps_its_bytes() {
+        install_enabled_encryption();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key.json");
+        std::fs::write(&path, "not json").unwrap();
+
+        let error = read_key(&path, "test key", parse_json)
+            .await
+            .expect_err("unparsable plaintext must be refused");
+
+        assert!(
+            error
+                .to_string()
+                .contains("Invalid test key"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
+        assert_eq!(file_names(dir.path()), vec!["key.json"]);
+    }
+
+    #[tokio::test]
     async fn read_key_reads_the_encrypted_key_and_keeps_the_plaintext_beside_it() {
         install_enabled_encryption();
         let dir = tempfile::tempdir().unwrap();
