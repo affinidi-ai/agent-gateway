@@ -299,6 +299,26 @@ impl TransitTokenIssuer {
             .await
     }
 
+    /// Start a reload in the background after a token named a key this issuer does not hold.
+    /// Does nothing without a key directory or a Tokio runtime, while a reload runs, or before the
+    /// wait set by the last reload has passed. Returns the reload task when one was started.
+    fn reload_on_miss(&self) -> Option<tokio::task::JoinHandle<()>> {
+        self.key_directory.as_ref()?;
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        let mut guard = Arc::clone(&self.shared.reload)
+            .try_lock_owned()
+            .ok()?;
+        if matches!(*guard, Some(next_allowed) if Instant::now() < next_allowed) {
+            return None;
+        }
+        let issuer = self.clone();
+        Some(runtime.spawn(async move {
+            let _ = issuer
+                .reload_locked(&mut guard)
+                .await;
+        }))
+    }
+
     async fn reload_locked(
         &self,
         next_allowed: &mut OwnedMutexGuard<Option<Instant>>,
@@ -494,6 +514,9 @@ impl TransitTokenIssuer {
         let header = decode_header(token).context("transit token validation failed")?;
         let current = self.key();
         if header.kid.as_deref() != Some(current.kid.as_str()) {
+            if header.kid.is_some() {
+                self.reload_on_miss();
+            }
             anyhow::bail!("transit token is not signed with this gateway's transit token key");
         }
         let key = DecodingKey::from_secret(current.secret.as_ref());
@@ -1395,6 +1418,183 @@ mod tests {
         );
 
         assert_eq!(current_kid(&issuer), "new-kid");
+    }
+
+    const NOT_OUR_KEY: &str = "transit token is not signed with this gateway's transit token key";
+
+    fn token_named(
+        kid: &str,
+        secret: [u8; 32],
+    ) -> String {
+        let mut header = Header::new(Algorithm::HS256);
+        header.kid = Some(kid.to_string());
+        let now = now();
+        sign_with(header, &secret, &claims_for("surf-001", now, now + 300))
+    }
+
+    /// Waits for a reload in flight to finish.
+    async fn settle(issuer: &TransitTokenIssuer) {
+        drop(
+            issuer
+                .shared
+                .reload
+                .lock()
+                .await,
+        );
+    }
+
+    fn no_reload_ran(issuer: &TransitTokenIssuer) -> bool {
+        issuer
+            .shared
+            .reload
+            .try_lock()
+            .is_ok_and(|next_allowed| next_allowed.is_none())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_token_naming_another_key_is_refused_and_reloads_the_key_once_per_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = reloading_issuer(dir.path(), "old-kid", [1; 32]);
+        write_key_file(dir.path(), "new-kid", [2; 32]);
+        let new_token = token_named("new-kid", [2; 32]);
+
+        assert_eq!(refusal(issuer.validate(&new_token, LIFETIME)), NOT_OUR_KEY, "the token that starts the reload");
+        settle(&issuer).await;
+        assert_eq!(current_kid(&issuer), "new-kid");
+        assert!(
+            issuer
+                .validate(&new_token, LIFETIME)
+                .is_ok()
+        );
+
+        write_key_file(dir.path(), "third-kid", [3; 32]);
+        let third_token = token_named("third-kid", [3; 32]);
+        for _ in 0..100 {
+            assert_eq!(refusal(issuer.validate(&third_token, LIFETIME)), NOT_OUR_KEY);
+            tokio::task::yield_now().await;
+        }
+        settle(&issuer).await;
+        assert_eq!(current_kid(&issuer), "new-kid", "no reload may start before the wait has passed");
+
+        tokio::time::advance(RELOAD_INTERVAL_AFTER_READ).await;
+        assert_eq!(refusal(issuer.validate(&third_token, LIFETIME)), NOT_OUR_KEY);
+        settle(&issuer).await;
+        assert_eq!(current_kid(&issuer), "third-kid");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hundred_misses_start_one_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = reloading_issuer(dir.path(), "old-kid", [1; 32]);
+        write_key_file(dir.path(), "new-kid", [2; 32]);
+
+        let mut started = 0;
+        for _ in 0..100 {
+            if issuer
+                .reload_on_miss()
+                .is_some()
+            {
+                started += 1;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        assert_eq!(started, 1);
+        settle(&issuer).await;
+        assert_eq!(current_kid(&issuer), "new-kid");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_token_without_a_kid_or_with_an_undecodable_header_starts_no_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = reloading_issuer(dir.path(), "old-kid", [1; 32]);
+        write_key_file(dir.path(), "new-kid", [2; 32]);
+        let now = now();
+        let without_kid = sign_with(Header::new(Algorithm::HS256), &[2; 32], &claims_for("surf-001", now, now + 300));
+
+        assert_eq!(refusal(issuer.validate(&without_kid, LIFETIME)), NOT_OUR_KEY);
+        assert!(refusal(issuer.validate("not.a.token", LIFETIME)).starts_with("transit token validation failed"));
+
+        settle(&issuer).await;
+        assert!(no_reload_ran(&issuer));
+        assert_eq!(current_kid(&issuer), "old-kid");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_miss_without_a_key_directory_starts_no_reload() {
+        let issuer = test_issuer();
+
+        assert_eq!(refusal(issuer.validate(&token_named("other-kid", [2; 32]), LIFETIME)), NOT_OUR_KEY);
+
+        assert!(
+            issuer
+                .reload_on_miss()
+                .is_none()
+        );
+        assert!(no_reload_ran(&issuer));
+    }
+
+    #[test]
+    fn a_miss_outside_a_tokio_runtime_starts_no_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = reloading_issuer(dir.path(), "old-kid", [1; 32]);
+        write_key_file(dir.path(), "new-kid", [2; 32]);
+
+        assert_eq!(refusal(issuer.validate(&token_named("new-kid", [2; 32]), LIFETIME)), NOT_OUR_KEY);
+
+        assert!(
+            issuer
+                .reload_on_miss()
+                .is_none()
+        );
+        assert!(no_reload_ran(&issuer));
+        assert_eq!(current_kid(&issuer), "old-kid");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_miss_after_an_aborted_reload_reloads_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = reloading_issuer(dir.path(), "old-kid", [1; 32]);
+        write_key_file(dir.path(), "new-kid", [2; 32]);
+        let aborted = issuer
+            .reload_on_miss()
+            .expect("a reload starts");
+        aborted.abort();
+        assert!(
+            aborted
+                .await
+                .unwrap_err()
+                .is_cancelled()
+        );
+        assert!(no_reload_ran(&issuer));
+
+        assert_eq!(refusal(issuer.validate(&token_named("new-kid", [2; 32]), LIFETIME)), NOT_OUR_KEY);
+        settle(&issuer).await;
+
+        assert_eq!(current_kid(&issuer), "new-kid");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_manual_reload_after_a_reload_started_by_a_miss_completes() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = reloading_issuer(dir.path(), "old-kid", [1; 32]);
+        write_key_file(dir.path(), "new-kid", [2; 32]);
+        let deadline = Duration::from_secs(5);
+
+        assert_eq!(refusal(issuer.validate(&token_named("new-kid", [2; 32]), LIFETIME)), NOT_OUR_KEY);
+        tokio::time::timeout(deadline, settle(&issuer))
+            .await
+            .expect("the reload started by the miss completes");
+        assert_eq!(current_kid(&issuer), "new-kid");
+
+        write_key_file(dir.path(), "third-kid", [3; 32]);
+        assert!(
+            tokio::time::timeout(deadline, issuer.reload_key())
+                .await
+                .expect("the manual reload completes")
+                .unwrap()
+        );
+        assert_eq!(current_kid(&issuer), "third-kid");
     }
 
     #[test]
