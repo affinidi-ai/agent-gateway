@@ -762,7 +762,7 @@ pub async fn read_key<K>(
     if stored.is_empty() {
         return Ok(None);
     }
-    let key = parse(&stored).with_context(|| format!("Invalid {} in {}", name, path.display()))?;
+    let key = parse(&stored).with_context(|| format!("Invalid {} in {}", name, read_from.display()))?;
     warn_if_key_file_readable_beyond_owner(read_from, name).await;
     if encrypted.is_some() && read_from == path {
         warn!(
