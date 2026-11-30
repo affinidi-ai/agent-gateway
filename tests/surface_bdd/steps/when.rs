@@ -3366,30 +3366,6 @@ async fn managed_agent_asks_for_tools_through_transit_point_with_its_token(
     ask_for_tools_through_transit_point_with_its_token(world, &agent_name, &transit_point).await;
 }
 
-/// Asks again every 150 ms while the Transit Point answers `401`, for up to
-/// 10 seconds, and records the last answer.
-#[when(
-    expr = "managed agent {string} keeps asking for available tools through Transit Point {string} with its transit token while it is refused"
-)]
-async fn managed_agent_keeps_asking_for_tools_through_transit_point_while_refused(
-    world: &mut SurfaceWorld,
-    agent_name: String,
-    transit_point: String,
-) {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        ask_for_tools_through_transit_point_with_its_token(world, &agent_name, &transit_point).await;
-        let refused = world
-            .caller_response
-            .as_ref()
-            .is_some_and(|response| response.status == 401);
-        if !refused || tokio::time::Instant::now() >= deadline {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-    }
-}
-
 /// Managed agent `agent_name` asks for available tools through
 /// `transit_point` with the transit token it holds.
 pub(crate) async fn ask_for_tools_through_transit_point_with_its_token(

@@ -75,12 +75,14 @@ Feature: MCP Transit Point forwarding
     And MCP server "bravo" received MCP method "tools/list"
 
   Scenario: A replaced transit token key is used after a request names it, without a configuration reload
-    Given Transit Point "alpha" requires a transit token
+    Given the gateway logs its audit events
+    And Transit Point "alpha" requires a transit token
     And managed agent "example-agent" holds the transit token the Access Point gave it
     And the gateway's transit token key file has been replaced with a new key
     And managed agent "example-agent" holds its transit token signed again with the key on disk
     And Transit Point "alpha" has refused managed agent "example-agent"'s transit token
-    When managed agent "example-agent" keeps asking for available tools through Transit Point "alpha" with its transit token while it is refused
+    And the gateway has replaced its transit token key with the one on disk
+    When managed agent "example-agent" asks for available tools through Transit Point "alpha" with its transit token
     Then the response status is 200
     And MCP server "bravo" received MCP method "tools/list"
 

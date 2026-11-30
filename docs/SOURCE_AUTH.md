@@ -1225,7 +1225,10 @@ gateway restored from it accepts the tokens the original issued.
 The gateway reads the key file again, without a restart, on `POST /v1/config/reload` (after
 the surfaces are reloaded), when a Standby becomes Active (before it reports ready), and when a
 Transit Point request carries a token whose `kid` names another key a key file could hold (1 to
-64 letters, digits, `-` or `_`); a token naming any other `kid` starts no read. On a Transit Point that
+64 letters, digits, `-` or `_`); a token naming any other `kid` starts no read. That read
+replaces the current key only when the file holds the `kid` the token named; a file with any
+other key, including the current `kid` with another secret, keeps the current key until a
+configuration reload or a promotion, and the read logs that at `info`. On a Transit Point that
 requires a transit token that request is still refused; on one that does not
 (`require_transit_token: false`) the token is ignored and the request is served without its
 caller context, as for any token that does not verify. The read runs in the background: one at
@@ -1250,7 +1253,8 @@ signed with the previous key is refused from then on, so a managed agent holding
 until it is issued a new token. The gateway accepts one key at a time. A file with the current
 `kid` and secret changes nothing. A file that keeps the current `kid` with another secret is
 applied only by `POST /v1/config/reload` or a promotion: a token signed with it names the
-current `kid`, so it starts no read and fails its signature check. With encryption at rest off,
+current `kid`, so it starts no read and fails its signature check, and a read a token naming
+another `kid` starts leaves it unapplied. With encryption at rest off,
 replace the key by writing a complete new owner-only file in the `vc_keys` directory the
 instances share under a name that starts with `transit_token_key.json`, such as
 `transit_token_key.json.new` (the support export, `.atgx`, leaves out every file with that
