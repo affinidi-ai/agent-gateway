@@ -76,7 +76,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         match = ACTIVITIES.match(self.path.split('?', 1)[0])
         with lock:
-            activities = list(conversations.get(match.group(1), [])) if match else None
+            stored = conversations.get(match.group(1)) if match else None
+            activities = None if stored is None else list(stored)
         if activities is None:
             self.answer(404, {'error': f'unknown Direct Line path {self.path}'})
         else:

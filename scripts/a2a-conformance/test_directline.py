@@ -43,10 +43,12 @@ class StandIn(unittest.TestCase):
         activities = self.conversation()
         status, _ = self.request('POST', activities, json.dumps({'type': 'message', 'text': 'hello'}).encode())
         self.assertEqual(status, 200)
-        status, body = self.request('GET', activities)
-        self.assertEqual(status, 200)
-        self.assertEqual([activity['text'] for activity in body['activities']], [f'{directline.REPLY_PREFIX}hello'])
-        self.assertEqual(body['watermark'], '1')
+        for poll in (activities, f'{activities}?watermark=1'):
+            with self.subTest(poll=poll):
+                status, body = self.request('GET', poll)
+                self.assertEqual(status, 200)
+                self.assertEqual([activity['text'] for activity in body['activities']], [f'{directline.REPLY_PREFIX}hello'])
+                self.assertEqual(body['watermark'], '1')
 
     def test_a_body_that_is_not_a_json_object_is_answered_as_an_empty_text(self):
         activities = self.conversation()
@@ -56,9 +58,15 @@ class StandIn(unittest.TestCase):
         self.assertEqual([activity['text'] for activity in body['activities']], [directline.REPLY_PREFIX] * 2)
 
     def test_an_unknown_path_or_conversation_is_not_found(self):
-        for method, path in (('GET', '/v3/other'), ('POST', '/v3/other'), ('POST', f'{CONVERSATIONS}/unknown/activities')):
+        unknown = f'{CONVERSATIONS}/unknown/activities'
+        for method, path in (('GET', '/v3/other'), ('POST', '/v3/other'), ('POST', unknown), ('GET', unknown)):
             with self.subTest(method=method, path=path):
                 self.assertEqual(self.request(method, path)[0], 404)
+
+    def test_a_conversation_with_no_reply_yet_is_polled_as_empty(self):
+        status, body = self.request('GET', self.conversation())
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {'activities': [], 'watermark': '0'})
 
     def test_a_body_at_the_limit_is_read(self):
         activities = self.conversation()
