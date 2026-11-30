@@ -180,6 +180,7 @@ jobs:
         run: |
           sudo swapoff -a
           sudo rm -f /mnt/swapfile
+          df -h /mnt
           sudo fallocate -l 16G /mnt/swapfile
           sudo chmod 600 /mnt/swapfile
           sudo mkswap /mnt/swapfile
@@ -192,7 +193,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake libclang-dev libcurl4-openssl-dev libdbus-1-dev \
             libsasl2-dev libsasl2-modules libssl-dev libxml2-dev libxmlsec1-dev \
-            pkg-config protobuf-compiler xmlsec1
+            pkg-config protobuf-compiler time xmlsec1
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # v1
@@ -213,7 +214,9 @@ jobs:
       # Compiling and running are separate steps so an OOM is attributable to
       # the build rather than to a test.
       - name: Build test binary
-        run: cargo test --bin agent-gateway --all-features --no-run
+        run: |
+          /usr/bin/time -f 'Peak memory of the largest build process: %M KB' \
+            cargo test --bin agent-gateway --all-features --no-run
 
       - name: Run unit and component tests
         run: cargo test --bin agent-gateway --all-features --no-fail-fast
@@ -244,7 +247,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake libclang-dev libcurl4-openssl-dev libdbus-1-dev \
             libsasl2-dev libsasl2-modules libssl-dev libxml2-dev libxmlsec1-dev \
-            pkg-config protobuf-compiler xmlsec1
+            pkg-config protobuf-compiler time xmlsec1
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # v1
@@ -272,7 +275,8 @@ jobs:
         run: |
           set +e
           set -o pipefail
-          cargo llvm-cov --bin agent-gateway --all-features --summary-only \
+          /usr/bin/time -f 'Peak memory of the largest build or test process: %M KB' \
+            cargo llvm-cov --bin agent-gateway --all-features --summary-only \
             --fail-under-lines "${COVERAGE_THRESHOLD}" 2>&1 | tee coverage.txt
           status=$?
           {
