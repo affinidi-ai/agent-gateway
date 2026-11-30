@@ -28,23 +28,23 @@ use crate::auth::session::{OidcSessionBinding, SessionManager};
 use crate::auth::session_cookie::{
     OIDC_STATE_COOKIE_NAME, build_oidc_state_cookie, clear_oidc_state_cookie, request_cookie,
 };
-use crate::auth::session_finalizer::{AuthenticatedPrincipal, SessionFinalizer, SessionManagerFinalizer};
+use crate::auth::session_finalizer::{AuthenticatedPrincipal, SessionManagerFinalizer};
+use crate::auth::sign_in_events::finish_sign_in;
 use crate::auth::sign_in_pages::{
-    is_allowed_return_target, sign_in_error_page, sign_in_success_response, throttled_sign_in_page,
+    is_allowed_return_target, not_navigation, sign_in_error_page, sign_in_success_response, throttled_sign_in_page,
 };
 use crate::auth::storage::{OidcIdentity, PasskeyStorage, UserData};
 use crate::delegation_vault::oauth::{generate_pkce_challenge, generate_pkce_verifier};
 use crate::integrations::{LoginFailure, LoginMethod};
 use crate::jwt_bearer::JwksClient;
 use crate::metrics::MetricsStore;
-use crate::observability::loggable;
 use crate::source_auth::client_ip::ClientIp;
 
 /// The largest token endpoint response accepted.
 const MAX_TOKEN_RESPONSE_BYTES: usize = 256 * 1024;
 
-/// What a browser says a request will be used for (Fetch Metadata).
-const SEC_FETCH_DEST: &str = "sec-fetch-dest";
+/// How the OIDC routes name their sign-in in the log.
+pub(super) const SIGN_IN: &str = "OIDC";
 
 /// Everything OIDC sign-in needs.
 pub struct OidcState {
@@ -113,7 +113,6 @@ impl OidcState {
 /// Why a sign-in was refused. The reason code goes to the log; the browser gets a generic page.
 #[derive(Debug)]
 pub(super) enum Refusal {
-    NotNavigation,
     IssuerMismatch,
     StateUnknown,
     BindingMismatch,
@@ -133,7 +132,6 @@ pub(super) enum Refusal {
 impl Refusal {
     fn code(&self) -> &'static str {
         match self {
-            Self::NotNavigation => "not_navigation",
             Self::IssuerMismatch => "issuer_mismatch",
             Self::StateUnknown => "state_unknown",
             Self::BindingMismatch => "binding_mismatch",
@@ -152,18 +150,15 @@ impl Refusal {
     }
 
     /// `401` for a code the provider refused (`invalid_grant`): the code is the one thing a
-    /// caller sends that could be a guess. `400` for a sign-in request that is not a page the browser
-    /// opens, a sign-in link naming another provider, an unknown or unbound `state` or a callback
-    /// without a code; `502` for an ID token that did not
+    /// caller sends that could be a guess. `400` for a sign-in link naming another provider, an
+    /// unknown or unbound `state` or a callback without a code; `502` for an ID token that did not
     /// verify, which comes from the provider and never from the caller; `403` for an account the
     /// settings refuse or whose every username another user holds.
     fn status(&self) -> StatusCode {
         match self {
-            Self::NotNavigation
-            | Self::IssuerMismatch
-            | Self::StateUnknown
-            | Self::BindingMismatch
-            | Self::CodeMissing => StatusCode::BAD_REQUEST,
+            Self::IssuerMismatch | Self::StateUnknown | Self::BindingMismatch | Self::CodeMissing => {
+                StatusCode::BAD_REQUEST
+            }
             Self::ExchangeFailed => StatusCode::UNAUTHORIZED,
             Self::IdTokenInvalid => StatusCode::BAD_GATEWAY,
             Self::AccessDenied
@@ -191,7 +186,6 @@ impl Refusal {
 
     fn message(&self) -> String {
         match self {
-            Self::NotNavigation => "Open the sign-in page to sign in.".to_string(),
             Self::IssuerMismatch => "This sign-in link is not for this dashboard.".to_string(),
             Self::StateUnknown | Self::BindingMismatch => {
                 "This sign-in has expired or was started in another browser. Start again from the sign-in page."
@@ -215,8 +209,8 @@ impl IntoResponse for Refusal {
         let mut response = sign_in_error_page(self.status(), self.title(), &self.message());
         let headers = response.headers_mut();
         // On a mismatch the cookie belongs to a newer sign-in in this browser, which must still
-        // be able to finish, and a request that is not a navigation may come from another site.
-        if !matches!(self, Self::BindingMismatch | Self::NotNavigation)
+        // be able to finish.
+        if !matches!(self, Self::BindingMismatch)
             && let Ok(clear) = HeaderValue::from_str(&clear_oidc_state_cookie())
         {
             headers.append(SET_COOKIE, clear);
@@ -241,19 +235,6 @@ pub struct OidcLoginQuery {
     pub next: Option<String>,
 }
 
-/// The refusal of a sign-in request the browser says is not a page it opens (`Sec-Fetch-Dest`
-/// present and other than `document`), such as an image or frame another site embeds. Every
-/// sign-in route asks this before the request counts against the sign-in budget, so another site
-/// cannot spend a visitor's budget; a browser that sends no such header is served.
-pub(super) fn not_navigation(headers: &HeaderMap) -> Option<Response> {
-    let destination = headers
-        .get(SEC_FETCH_DEST)
-        .filter(|destination| destination.as_bytes() != b"document")?;
-    let destination = String::from_utf8_lossy(destination.as_bytes());
-    let detail = format!("Sec-Fetch-Dest is {}", loggable::untrusted(&destination));
-    Some(refused(Refusal::NotNavigation, None, detail).into_response())
-}
-
 /// Start an OIDC sign-in. `next` is kept as the return target only when the return-target
 /// allowlist admits it; otherwise the browser lands on `/`. A request that is not a page the
 /// browser opens is refused ([`not_navigation`]).
@@ -264,7 +245,7 @@ pub async fn oidc_login(
     headers: HeaderMap,
     Query(query): Query<OidcLoginQuery>,
 ) -> Response {
-    if let Some(refusal) = not_navigation(&headers) {
+    if let Some(refusal) = not_navigation(&headers, SIGN_IN) {
         return refusal;
     }
     if let Some(throttled) = throttled(&oidc, client_ip.map(|Extension(ClientIp(ip))| ip)) {
@@ -359,7 +340,7 @@ pub async fn oidc_callback(
     headers: HeaderMap,
     Query(params): Query<CallbackParams>,
 ) -> Response {
-    if let Some(refusal) = not_navigation(&headers) {
+    if let Some(refusal) = not_navigation(&headers, SIGN_IN) {
         return refusal;
     }
     let client = client_ip.map(|Extension(ClientIp(ip))| ip);
@@ -502,13 +483,16 @@ async fn complete_sign_in(
         end_sessions(oidc, Some(user)).await;
     }
 
-    let finalized = SessionManagerFinalizer::new(oidc.session_manager.clone(), oidc.terms_manager.clone())
-        .finalize_session(AuthenticatedPrincipal::new(user.username.clone(), user.user_id.clone()).with_oidc(binding))
-        .await
-        .map_err(|e| refused(Refusal::ServerError, Some(&user.user_id), format!("{e:?}")))?;
-
+    let finalized = finish_sign_in(
+        &provisioned,
+        AuthenticatedPrincipal::new(user.username.clone(), user.user_id.clone()).with_oidc(binding),
+        &SessionManagerFinalizer::new(oidc.session_manager.clone(), oidc.terms_manager.clone()),
+        LoginMethod::Oidc,
+        metric_store,
+    )
+    .await
+    .map_err(|e| refused(Refusal::ServerError, Some(&user.user_id), format!("{e:?}")))?;
     info!(user_id = %user.user_id, role = %user.role, "OIDC sign-in succeeded");
-    crate::auth::sign_in_events::raise_sign_in_events(&provisioned, LoginMethod::Oidc, metric_store);
 
     let mut response_headers = finalized.headers;
     if let Ok(clear) = HeaderValue::from_str(&clear_oidc_state_cookie()) {

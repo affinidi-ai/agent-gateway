@@ -20,7 +20,7 @@ fn gateway_port(world: &SurfaceWorld) -> u16 {
         .gateway_port
 }
 
-fn gateway_url(
+pub(crate) fn gateway_url(
     world: &SurfaceWorld,
     path: &str,
 ) -> String {
@@ -34,7 +34,7 @@ fn provider(world: &SurfaceWorld) -> &DashboardOp {
         .expect("the OpenID provider runs")
 }
 
-fn browser() -> reqwest::Client {
+pub(crate) fn browser() -> reqwest::Client {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -246,6 +246,20 @@ fn oidc_json_binds_no_tenant(world: &mut SurfaceWorld) {
         .surface_config
         .oidc_settings
         .insert("required_claims".to_string(), json!({}));
+}
+
+#[given(expr = "oidc.json opts out of the tenant binding and maps the role pattern {string} to {string}")]
+fn oidc_json_opts_out_and_maps_a_role_pattern(
+    world: &mut SurfaceWorld,
+    pattern: String,
+    role: String,
+) {
+    let settings = &mut world
+        .surface_config
+        .oidc_settings;
+    settings.insert("required_claims".to_string(), json!({}));
+    settings.insert("allow_any_account".to_string(), json!(true));
+    settings.insert("role_mapping".to_string(), json!({ "claim": "roles", "values": { pattern: role } }));
 }
 
 #[given(expr = "{string} has signed in with OpenID Connect carrying the roles {string}")]
@@ -546,7 +560,7 @@ fn sign_in_link_query(
 }
 
 /// Record the gateway's answer to a sign-in link, keeping where it sends the browser.
-async fn record_sign_in_link_answer(
+pub(crate) async fn record_sign_in_link_answer(
     world: &mut SurfaceWorld,
     response: reqwest::Response,
 ) {

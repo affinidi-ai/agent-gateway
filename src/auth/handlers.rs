@@ -131,16 +131,13 @@ pub async fn register_start(
             (StatusCode::INTERNAL_SERVER_ERROR, "Failed to start registration".to_string())
         })?;
 
-    // Enforce the appliance user limit before starting a new registration.
-    if let Ok(user_count) = auth_state
-        .storage
-        .count_toward_user_limit()
-        .await
-        && let Err(e) = crate::config::global_limits().check_can_add("users", user_count)
-    {
-        crate::config::log_limit_reached("users", &e);
-        return Err((StatusCode::FORBIDDEN, e.message()));
-    }
+    registration_seat(
+        auth_state
+            .storage
+            .count_toward_user_limit()
+            .await,
+        crate::config::global_limits(),
+    )?;
 
     if let Some(existing_user) = &existing_user {
         warn!("Registration requested for the username of existing user_id: {}", existing_user.user_id);
@@ -179,6 +176,25 @@ pub async fn register_start(
         challenge_id,
         creation_options: ccr,
     }))
+}
+
+/// Whether `limits` leaves a seat for one more user, given the users that count toward the limit:
+/// `403` naming the limit when it is reached, and `500` when they could not be counted, so a
+/// storage failure never skips the limit.
+fn registration_seat(
+    user_count: anyhow::Result<usize>,
+    limits: &crate::config::LimitsConfig,
+) -> Result<(), (StatusCode, String)> {
+    let user_count = user_count.map_err(|e| {
+        error!("Failed to count users before starting a registration: {}", e);
+        (StatusCode::INTERNAL_SERVER_ERROR, "Failed to start registration".to_string())
+    })?;
+    limits
+        .check_can_add("users", user_count)
+        .map_err(|e| {
+            crate::config::log_limit_reached("users", &e);
+            (StatusCode::FORBIDDEN, e.message())
+        })
 }
 
 /// How long after the username check a finished registration is answered, whether it created an
@@ -1255,6 +1271,30 @@ mod tests {
                 .is_some_and(|challenge| challenge
                     .registration_state
                     .is_some())
+        );
+    }
+
+    #[test]
+    fn a_registration_starts_only_while_the_user_limit_leaves_a_seat_and_users_could_be_counted() {
+        let limits = crate::config::LimitsConfig {
+            limits: std::collections::HashMap::from([(
+                "users".to_string(),
+                crate::config::limits_config::LimitDefinition {
+                    name: "Users".to_string(),
+                    description: "Dashboard users".to_string(),
+                    limit: 2,
+                },
+            )]),
+        };
+
+        assert!(super::registration_seat(Ok(1), &limits).is_ok());
+        let (full, message) = super::registration_seat(Ok(2), &limits).unwrap_err();
+        assert_eq!(full, StatusCode::FORBIDDEN);
+        assert!(message.contains("'users': 2 of 2"), "{message}");
+        assert_eq!(
+            super::registration_seat(Err(anyhow::anyhow!("users unreadable")), &limits),
+            Err((StatusCode::INTERNAL_SERVER_ERROR, "Failed to start registration".to_string())),
+            "a count that fails refuses the registration"
         );
     }
 

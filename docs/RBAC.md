@@ -270,8 +270,10 @@ log only (see [`ACCESS_TOKENS.md`](ACCESS_TOKENS.md#what-tenancy-does-not-partit
 - A dashboard WebSocket connection drops the `logs` section of each `DashboardDelta` and every
   `LogEntry` update. It checks its session, without extending it, and its user's role and status
   when it connects and again on each keep-alive ping (every 30 seconds), so an open connection
-  keeps receiving log lines for up to 30 seconds after its session ends (logout, expiry or
-  revocation) or its user loses `logs.view` or is no longer Approved.
+  keeps receiving log lines for up to 30 seconds after its user loses `logs.view` or is no longer
+  Approved. A check that finds the session ended (logout, expiry, its lifetime reached or
+  revocation) closes the connection, so it receives nothing more after at most 30 seconds (see
+  [`OBSERVABILITY.md`](OBSERVABILITY.md#websocket-flow)).
 
 A caller that cannot be checked gets no log lines: a request or connection without an RBAC guard
 (no auth backend), an unknown user, a user who is not Approved, a failed user lookup, or an

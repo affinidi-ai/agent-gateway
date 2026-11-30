@@ -63,10 +63,16 @@ example, sets both intermediate fields to `None` because it does not forward the
 
 For each dashboard connection, the handler subscribes to the broadcast channel and multiplexes
 outbound updates with periodic ping frames. An incoming JSON `subscribe` command replaces the set
-of dashboard sections included in subsequent `DashboardDelta` events. A connection whose session
-has ended, or whose user lacks `logs.view` or is not Approved, also loses the `logs` section and
-every `LogEntry` update; it checks the session and the user's role and status on connect and on
-each keep-alive ping, and an unauthenticated connection never gets log lines. The two dashboard
+of dashboard sections included in subsequent `DashboardDelta` events. A connection opened with a
+session checks it on connect and on each keep-alive ping (every 30 seconds), in every sign-in
+mode: once the session has ended (signed out, timed out, past `session_max_lifetime_minutes`,
+ended by back-channel logout, or ended because an administrator changed or deleted the user), the
+next check closes the connection with close code `1008` and the reason `your dashboard session
+has ended; sign in again`, after telling it which policy input listens stopped, and the dashboard
+returns to sign-in rather than reconnecting. Until then it may still receive updates for up to 30
+seconds. A connection whose user lacks `logs.view` or is not Approved loses the `logs` section and
+every `LogEntry` update, checked on connect and on each keep-alive ping, and an unauthenticated
+connection never gets log lines. The two dashboard
 routes that return log lines give them only to an appliance-wide caller (see [`RBAC.md`](RBAC.md#dashboard-log-lines)).
 
 A connection listens to a surface's policy input with a `capture_policy_input` command and stops

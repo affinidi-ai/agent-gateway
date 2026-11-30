@@ -23,6 +23,7 @@ pub mod policy_changes;
 pub mod policy_input_capture;
 pub mod provider_token;
 pub mod response_auth;
+pub mod saml_sign_in;
 pub mod secret_force_delete_audit;
 pub mod sign_in_events;
 pub mod signing_choice_save;

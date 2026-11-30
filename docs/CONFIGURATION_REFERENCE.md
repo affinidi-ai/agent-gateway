@@ -328,7 +328,7 @@ description that exists today.
 | `auth_mode` | `passkey` uses WebAuthn. `saml` requires `saml.json` and a configured identity provider; it reads `saml.json` and fails startup if it cannot be read or any of its settings is refused ([`saml.json`](#samljson)). `oidc` signs human users in at one OpenID provider; it reads `oidc.json` and fails startup if it cannot be read or any of its settings is refused ([`oidc.json`](#oidcjson)). |
 | `secrets_backend` | `filesystem` keeps secrets under `_storage/`. `aws` uses AWS. |
 | `session_timeout_minutes` | How long a dashboard session lasts after its last use, for passkey, SAML and OIDC sign-in alike (default `20`). Each request the session makes pushes its end out again, up to `session_max_lifetime_minutes`, so a larger value than that has no further effect. |
-| `session_max_lifetime_minutes` | The longest a dashboard session lasts after sign-in, however active it stays, for passkey, SAML and OIDC sign-in alike (default `720`, twelve hours). The session cookie's `Max-Age` never runs past it: the sign-in cookie lasts the smaller of the timeout and this lifetime, and a refreshed cookie the time left on the session. Must be 1 to 1440; `0` or a larger value fails startup. Sessions already stored are held to it from their sign-in time, so at the first start those older than it are removed and their users sign in again. |
+| `session_max_lifetime_minutes` | The longest a dashboard session lasts after sign-in, however active it stays, for passkey, SAML and OIDC sign-in alike (default `720`, twelve hours). The session cookie's `Max-Age` never runs past it: the sign-in cookie lasts the smaller of the timeout and this lifetime, and a refreshed cookie the time left on the session. Must be 1 to 1440; `0` or a larger value fails startup. Sessions already stored are held to it from their sign-in time, so at the first start those older than it are removed and their users sign in again. A dashboard WebSocket opened with a session that reaches it is closed at its next keep-alive, within 30 seconds. |
 | `encryption.enabled` | Writes whole storage files as `.json.enc`. Losing the master key loses the data. |
 | `metrics_retention_minutes` | Parsed but not used. Retention is the value in `_storage/settings/settings.json`, set from the dashboard, which defaults to 360 minutes whatever this field says. |
 | `websocket_require_auth` | Off means an unauthenticated client can open the dashboard event stream. |
@@ -627,7 +627,7 @@ Read when `auth_mode = "saml"`. Ignored otherwise.
 | Identity provider | `idp_entity_id`, `idp_sso_url`, `idp_cert_path` |
 | Service provider | `sp_entity_id`, `sp_acs_url`, `sp_key_path`, `sp_cert_path` |
 | Security | `sign_requests` |
-| Sign-in throttle | `login_throttle`: `enabled` (default `false`) and `per_ip` `{requests, window_secs}` (default 20 per 60 seconds) per client IP for `/saml/login`. Behind a load balancer, set `client_ip.trusted_proxies` in `gateway.json` first. |
+| Sign-in throttle | `login_throttle`: `enabled` (default `false`) and `per_ip` `{requests, window_secs}` (default 20 per 60 seconds) per client IP for `/saml/login`. Behind a load balancer, set `client_ip.trusted_proxies` in `gateway.json` first. `/saml/login` answers only a page the person opens: a request whose `Sec-Fetch-Dest` header is present and not `document`, such as an image or frame another site embeds, and a speculative load whose `Sec-Purpose` or `Purpose` header names `prefetch` or `prerender`, get a readable `400` page, logged at debug level with the reason `not_navigation`, before they count against this limit, so another site cannot spend a visitor's budget. A browser that sends none of these headers is served. |
 | Claims | `attribute_mapping` from SAML claim URI to user field |
 | Roles | `role_mapping` from identity-provider role to gateway role (`administrator`, `poweruser` or `user`), and an optional `default_role` for a role with no mapping |
 | Directory | `graph_api` for Microsoft Entra ID group and profile lookup |
@@ -729,22 +729,22 @@ stops startup, so a misspelt `required_claims` cannot pass unnoticed.
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `label` | `"SSO"` | The provider name on the sign-in button: "Sign in with {label}". `GET /v1/auth/mode` returns it as `label` (`null` in the other modes). |
-| `issuer` | Required | The provider's issuer, exactly as its discovery document gives it, a trailing `/` included. `https`, with no query, fragment or user information. |
+| `issuer` | Required | The provider's issuer, exactly as its discovery document gives it, a trailing `/` included. `https`, with no query, fragment or user information. A debug build also accepts plain `http` to a loopback host (`localhost`, `127.0.0.0/8` or `::1`), for a provider on the same machine during development; a release build never does. This rule holds for every address below that must be `https`: `redirect_uri`, `logout.post_logout_redirect_uri` and the endpoints of the discovery document. |
 | `client_id` | Required | The client registered at the provider. It is not secret, so it may be written as is, or given as a secret reference (`env://`, `file://`, `aws_secrets://`, `aws_parameter_store://`) to keep it beside the client secret; a reference is resolved and trimmed, never sent as written. |
 | `client_secret` | Required | A [secret reference](#secret-references): `env://`, `file://`, `aws_secrets://` or `aws_parameter_store://`. A `string://` or unprefixed value stops startup, so the file never holds the secret. The resolved value is trimmed (a secret file's trailing newline is dropped) and must not be empty. |
 | `token_endpoint_auth_method` | `"client_secret_basic"` | `client_secret_basic` or `client_secret_post`. |
-| `redirect_uri` | Required | The callback URL registered at the provider, verbatim: the dashboard's public origin and the API prefix, for example `https://gateway.example.com/api/oidc/callback`. `https`, and never derived from a request. Its origin is the dashboard's, which a sign-in link's `target_link_uri` and `logout.post_logout_redirect_uri` must share. |
+| `redirect_uri` | Required | The callback URL registered at the provider, verbatim: the dashboard's public origin and the API prefix, for example `https://gateway.example.com/api/oidc/callback`. `https` (plain `http` only as the `issuer` row allows), and never derived from a request. Its origin is the dashboard's, which a sign-in link's `target_link_uri` and `logout.post_logout_redirect_uri` must share. |
 | `scopes` | `["openid", "profile", "email"]` | Must include `openid`. Add any scope the provider needs before it puts the role and tenant claims in the ID token. |
 | `id_token_signing_algs` | `["ES256"]` | The algorithms an ID token may be signed with: any of `ES256`, `ES384`, `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512` and `EdDSA`. `none` and `HS*` are refused. |
 | `claims` | `preferred_username`, `email`, `given_name`, `family_name` | Which claim fills `username`, `email`, `first_name` and `last_name`. Display data only. A sign-in whose ID token leaves out the email, first or last name claim, or sends it blank, keeps the stored value, such as one the user set through `PUT /v1/profile`. |
 | `required_claims` | Required, at least one, unless `allow_any_account` is `true` | Claim name to the values allowed, each a string, a boolean, or a `regex:` pattern: the token passes when each named claim is present and matches one of its values (the claim itself, or any element when it is an array). Types must match, so `true` does not match the string `"true"`; list both for a provider that sends the string. For example `{"org_id": ["org_123"], "email_verified": [true]}`. Any other value type, or a blank value, stops startup, and so does a file with no entry. `iss`, `aud` and `azp` never count as an entry: they are tied to the issuer and `client_id`, so they cannot name a tenant. List the exact tenant identifier the provider puts in the token, such as `org_id`, `tid` or `hd`. Startup logs the names of the entries that list only exact values, a notice when every entry mixes exact values with patterns or booleans, and a warning when every entry is a boolean or a pattern, since either matches accounts of every tenant. |
-| `allow_any_account` | `false` | Set to `true` to start with no `required_claims`, so every account at the provider that `role_mapping` maps can sign in. Startup logs a warning with `event = "oidc_tenant_binding_disabled"` and the issuer, and refuses the file unless `role_mapping.unmapped` is `deny`. Only for a provider that serves a single tenant. It changes nothing when `required_claims` is set. |
+| `allow_any_account` | `false` | Set to `true` to start with no `required_claims`, so every account at the provider that `role_mapping` maps can sign in. Startup logs a warning with `event = "oidc_tenant_binding_disabled"` and the issuer, and refuses the file unless `role_mapping.unmapped` is `deny` and `role_mapping` passes the check for a file without an exact tenant value (see `role_mapping.values`). Only for a provider that serves a single tenant. It changes nothing when `required_claims` is set. |
 | `role_mapping.claim` | Required | The top-level claim carrying the role values (a string or an array of strings), matched by its exact name. Nested claims are not read. |
-| `role_mapping.values` | Required, at least one | Claim value, or `regex:` pattern, to `administrator`, `poweruser` or `user`; any other role name, `Administrator` included, stops startup. A value matches exactly, case included; one named like a gateway role, such as `admin`, is not mapped by its name. An exact entry for a value wins over every pattern it matches, so it can raise or lower one person; otherwise the highest role among the matching patterns applies. |
+| `role_mapping.values` | Required, at least one | Claim value, or `regex:` pattern, to `administrator`, `poweruser` or `user`; any other role name, `Administrator` included, stops startup. A value matches exactly, case included; one named like a gateway role, such as `admin`, is not mapped by its name. An exact entry for a value wins over every pattern it matches, so it can raise or lower one person; otherwise the highest role among the matching patterns applies. While no `required_claims` entry lists only exact tenant values (with `allow_any_account`, or with only booleans and patterns), startup also refuses a `role_mapping.claim` of `iss`, `aud` or `azp`, a boolean value such as `"true"`, and a pattern that matches a value an account of another tenant could carry: each pattern is tried against a fixed set of such values (an id, a number, an opaque token, an email address at an unrelated domain, a plain name, and a display name with spaces and non-ASCII letters), so `"regex:.+"`, `"regex:\\S+"` or `"regex:.+@.+"` stops startup while `"regex:[^@]+@example\\.com"` and exact values load. An email pattern names your accounts only while the address is verified: at a provider whose `email` claim may be unverified, add `"email_verified": [true]` to `required_claims`. |
 | `role_mapping.unmapped` | `"deny"` | What an account with no mapped value gets: `deny`, or a role name. Startup stops if a role is set while no `required_claims` entry (other than `iss`, `aud` and `azp`) lists only exact values, because a boolean or a pattern matches accounts of every tenant; at sign-in a string is compared exactly, so `"True"` never matches a boolean `true`. |
 | `logout.backchannel` | `true` | Serve `POST /oidc/backchannel-logout`, where the provider ends dashboard sessions when someone signs out there (back-channel logout). With `false` the route answers `404`. |
 | `logout.rp_initiated` | `true` | Signing out of the dashboard also signs the person out at the provider (RP-initiated logout), when its discovery document publishes an `end_session_endpoint`. With `false` the sign-out ends the dashboard session only. |
-| `logout.post_logout_redirect_uri` | None | Where the provider sends the browser after that sign-out: an absolute URL on the origin of `redirect_uri`, registered at the provider and sent as written, for example `https://gateway.example.com/?signed_out=1`, where the login page says "You have signed out.". `https` (plain `http` only as for `issuer`), with no fragment or user information; another origin stops startup. Without it the provider shows its own signed-out page. |
+| `logout.post_logout_redirect_uri` | None | Where the provider sends the browser after that sign-out: an absolute URL on the origin of `redirect_uri`, registered at the provider and sent as written, for example `https://gateway.example.com/?signed_out=1`, where the login page says "You have signed out.". `https` (plain `http` only as the `issuer` row allows), with no fragment or user information; another origin stops startup. Without it the provider shows its own signed-out page. |
 | `login_throttle.per_ip.requests` | `10` | The sign-in requests one client may send per window, to `/oidc/login`, `/oidc/initiate` and `/oidc/callback` together; at least `1`. See _Throttling_ below. |
 | `login_throttle.per_ip.window_secs` | `60` | How long that budget lasts, in seconds: `1` to `3600`. |
 | `login_throttle.max_failed_sign_ins` | `10` | Callbacks whose code the provider refused, within `lockout_secs`, that lock the client out of sign-in; at least `2`, so one stale code never does. |
@@ -808,13 +808,15 @@ for it after the person has left the organisation.
 - **The ID token.** The callback exchanges the code at the token endpoint and verifies the ID
   token's signature against the provider's JWKS with an algorithm in `id_token_signing_algs`
   (a key the token names by `kid` and the cached keys lack makes one fresh fetch, at most once a
-  minute, so key rotation works; keys are cached for at least a minute, and a failed fetch is
-  not tried again for a minute, as for JWT bearer callers in
+  minute, so key rotation works; keys are cached for at least a minute and at most 24 hours,
+  whatever `max-age` the provider sends, and a failed fetch is not tried again for a minute, as
+  for JWT bearer callers in
   [`SOURCE_AUTH.md`](SOURCE_AUTH.md); a token without `kid` matches only a key published without
   one), then `iss` equals the issuer, `aud` includes `client_id` (`azp` must equal it when there
   are several audiences), `exp` has not passed, `nbf`, when present, has been reached, and
   `iat` is not more than 60 seconds ahead (60 seconds of leeway each), `nonce` is this
-  sign-in's, `sub` is 1 to 255 characters, and `sid`, when present, is 1 to 255 characters. The
+  sign-in's, `sub` is 1 to 255 bytes (OpenID Connect allows at most 255 ASCII characters), and
+  `sid`, when present, is 1 to 255 bytes. The
   gateway does not check `acr`, `amr` or `max_age`, so requiring multi-factor sign-in is the
   provider's job. The session remembers the provider sign-in it came from: the issuer, `sub`,
   `sid` and the ID token, which is used only as the hint of a sign-out at the provider and never
@@ -823,7 +825,7 @@ for it after the person has left the organisation.
   never by email or username. The first sign-in creates the user, approved at once and never
   the primary administrator, within the appliance user limit. The username is the first of the
   `claims.username` claim, the email and `sub` that no other user has and that is no user's id,
-  the user's own included (a claim over 255 characters is skipped); when every one of them is
+  the user's own included (a claim over 255 bytes is skipped); when every one of them is
   held, the sign-in is refused with `403` (`username_taken`) and no user is created. Every sign-in sets
   the username and role again from the ID token, and the email, first and last name from the
   claims it carries: a claim the token leaves out, or sends blank, keeps the stored value, such
@@ -840,7 +842,8 @@ for it after the person has left the organisation.
   deleting the user ends their sessions and revokes their tokens. The role is set again only at
   a sign-in, so a role change at the provider reaches the gateway at the user's next sign-in, and
   so within `session_max_lifetime_minutes` (twelve hours by default) at most, since no session
-  outlasts it; a sign-out at the provider ends their sessions at once through back-channel logout.
+  outlasts it; a sign-out at the provider ends their sessions at once through back-channel logout,
+  and closes their open dashboard WebSocket at its next keep-alive, within 30 seconds.
 - **Sign-in links.** `/oidc/initiate` takes `iss`, `login_hint` and `target_link_uri` from the
   query (`GET`) or a form (`POST`, which the provider's page may submit from another site, so it
   passes no same-origin check and never reads or changes a session), as OpenID Connect Core 1.0
@@ -854,12 +857,15 @@ for it after the person has left the organisation.
   relative `target_link_uri` or any other value opens `/`. Every link starts a fresh sign-in, even
   in a browser with a session.
 - **Pages only.** `/oidc/login`, `/oidc/initiate` and `/oidc/callback` answer only a page the
-  browser opens. A request whose `Sec-Fetch-Dest` header is present and not `document`, such as
-  an image or frame another site embeds, gets a readable `400` page (`not_navigation`) before it
-  counts against the sign-in budget, and leaves the binding cookie and a sign-in under way as they
-  are, so another site cannot spend a visitor's budget or end their sign-in. A browser that sends
-  no such header is served, and a form the provider's page posts to `/oidc/initiate` is a
-  `document`.
+  person opens. A request whose `Sec-Fetch-Dest` header is present and not `document`, such as
+  an image or frame another site embeds, and a speculative load the browser marks with a
+  `Sec-Purpose` or `Purpose` header naming `prefetch` or `prerender` (which says `document`), get
+  a readable `400` page (`not_navigation`, logged at debug level) before they count against the
+  sign-in budget, and leave the binding cookie and a sign-in under way as they are, so another
+  site cannot spend a visitor's budget or end their sign-in, and a prefetch cannot use up a
+  callback. A browser that sends none of these headers is served, and a form the provider's page
+  posts to `/oidc/initiate` is a `document`. SAML's `/saml/login` applies the same check (see
+  [`saml.json`](#samljson)).
 - **Throttling.** Always on, per client (an IPv4 address or an IPv6 /64, taken from
   `X-Forwarded-For` only from `client_ip.trusted_proxies`): `/oidc/login`, `/oidc/initiate` and
   `/oidc/callback` share a budget of 10 requests per minute, and 10 callbacks whose code the
@@ -876,7 +882,7 @@ for it after the person has left the organisation.
 - **The answer.** On success the callback sets the session cookie and returns the same hand-off
   page as SAML sign-in, with `Cache-Control: no-store` and `Referrer-Policy: no-referrer`. A
   refused sign-in shows a page that does not say why, and the log records a reason code:
-  `not_navigation`, `issuer_mismatch`, `state_unknown`, `binding_mismatch`, `code_missing`, `access_denied`, `exchange_failed`,
+  `not_navigation` (at debug level), `issuer_mismatch`, `state_unknown`, `binding_mismatch`, `code_missing`, `access_denied`, `exchange_failed`,
   `id_token_invalid`, `claim_not_allowed`, `role_unmapped`, `user_disabled`, `username_taken`,
   `user_limit`, `op_unavailable`, `server_error` or `throttled`. No token, code, secret or claim value is
   logged, and the provider's `error_description` is never shown.
@@ -917,7 +923,7 @@ sign-in, with `LOGIN_METHOD` `oidc`, and a refused one raises `user.login_failed
   seconds ahead; `events` holds the member
   `http://schemas.openid.net/event/backchannel-logout` as an object; there is no `nonce`, so an
   ID token is never accepted as a logout token; `sub` or `sid` is present (each 1 to 255
-  characters); and the `jti` has not been used before. The `jti` is recorded only once every
+  bytes); and the `jti`, 1 to 255 bytes, has not been used before. The `jti` is recorded only once every
   other check has passed, until the token would no longer be accepted, at most 10,000 at once,
   and the sessions the token names are then ended even if the provider drops the connection.
   A token with `sid` ends the sessions of that provider session (with `sub` too, only that
@@ -929,7 +935,8 @@ sign-in, with `LOGIN_METHOD` `oidc`, and a refused one raises `user.login_failed
   `{"error":"temporarily_unavailable"}` when the discovery document or the keys cannot be
   fetched, when the token names a key published since the keys were last fetched for an unknown
   `kid` (within a minute), or on an instance that is not the ready Active one. Every answer is
-  `Cache-Control: no-store`. It ends dashboard sessions, the CLI's included, and no personal
+  `Cache-Control: no-store`. It ends dashboard sessions, the CLI's included (a dashboard WebSocket
+  opened with an ended session is closed within 30 seconds, at its next keep-alive), and no personal
   access token. Sessions live in one gateway instance, so the provider must reach the Active
   one.
 
@@ -998,7 +1005,8 @@ demoted before they can be deleted.
   delete that lands while the approval runs refuses it too. `restore` changes nothing on a
   record that is not deleted, and any other status leaves a kept record deleted. A restore
   revokes any access token still bound to the user and ends their earlier sessions, and raises
-  `user.approved` (without the welcome notification) beside `user.updated`. The next sign-in is
+  `user.approved` once (without the welcome notification, also for a kept record set to `new`
+  first) beside `user.updated`. The next sign-in is
   the same user, with the role set from the claim or attribute mapping again; a role set in the
   kept record lasts only until then.
 - Updates, deletes and sign-ins of users take one lock, so an administrator's change and a

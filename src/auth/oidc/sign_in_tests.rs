@@ -776,6 +776,28 @@ async fn a_changed_role_takes_effect_and_ends_other_sessions_while_an_unchanged_
     );
 }
 
+/// The user events raised for `user`, in order.
+fn user_events_of(user: &UserData) -> Vec<String> {
+    crate::integrations::delivery::dispatch::dispatched::with("USER_ID", &user.user_id)
+        .into_iter()
+        .filter(|event| event.starts_with("user."))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_sign_in_raises_the_user_change_before_the_login() {
+    let flow = Flow::new().await;
+
+    let created = flow.sign_in(|_| {}).await;
+    let demoted = flow
+        .sign_in(|claims| claims["roles"] = json!("member"))
+        .await;
+
+    assert_eq!((created.status(), demoted.status()), (StatusCode::OK, StatusCode::OK));
+    let user = flow.user().await.unwrap();
+    assert_eq!(user_events_of(&user), ["user.created", "user.login", "user.updated", "user.login"]);
+}
+
 #[tokio::test]
 async fn a_user_who_is_not_approved_is_refused_even_with_a_valid_token_and_signed_out_everywhere() {
     for status in [UserStatus::Disabled, UserStatus::New] {
@@ -857,6 +879,7 @@ impl Flow {
             self.oidc
                 .session_manager
                 .clone(),
+            None,
             None,
             &caller.user_id,
         )

@@ -11,8 +11,8 @@ use crate::auth::sign_in_events::{Provisioned, SignInChange};
 use crate::auth::storage::{OidcIdentity, PasskeyStorage, UserData};
 use crate::auth::types::{UserRole, UserStatus};
 
-/// The longest username taken from a claim.
-const MAX_USERNAME_LEN: usize = 255;
+/// The longest username taken from a claim, in bytes, as for `sub`.
+const MAX_USERNAME_BYTES: usize = 255;
 
 /// Why an OIDC sign-in cannot sign the account in.
 #[derive(Debug)]
@@ -78,7 +78,7 @@ pub async fn provision_user_from_oidc(
     let candidates: Vec<&str> = [username_claim.as_deref(), email.as_deref()]
         .into_iter()
         .flatten()
-        .filter(|username| username.len() <= MAX_USERNAME_LEN)
+        .filter(|username| username.len() <= MAX_USERNAME_BYTES)
         .chain([identity.subject.as_str()])
         .collect();
     let username = storage
@@ -602,5 +602,24 @@ mod tests {
         .unwrap()
         .user;
         assert_eq!(user.username, "b@example.com", "the email claim is next");
+    }
+
+    #[tokio::test]
+    async fn a_username_claim_is_used_up_to_255_bytes() {
+        let (_dir, storage) = storage().await;
+        let longest = format!("{}x", "é".repeat(127));
+        let over = "é".repeat(128);
+
+        let kept = provision(&storage, "sub-1", json!({ "preferred_username": longest }), UserRole::User)
+            .await
+            .unwrap()
+            .user;
+        let skipped = provision(&storage, "sub-2", json!({ "preferred_username": over }), UserRole::User)
+            .await
+            .unwrap()
+            .user;
+
+        assert_eq!(kept.username, longest);
+        assert_eq!(skipped.username, "sub-2", "128 characters, but 256 bytes");
     }
 }

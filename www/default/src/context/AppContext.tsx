@@ -1073,11 +1073,12 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
       dispatch({ type: 'SET_WS_CONNECTION', payload: null });
       wsRef.current = null;
 
-      // Check if close was due to authentication failure (code 1008 = policy violation, often used for auth failures)
-      // or code 4401 (custom unauthorized code some servers use)
+      // 1008 (the gateway closes a socket whose session has ended), 4401 and 1002 mean the server
+      // already ended the session: return to sign-in without a logout request, which in a tab on
+      // the shared session cookie could end a newer session, and never reconnect.
       if (event.code === 1008 || event.code === 4401 || event.code === 1002) {
         intentionalDisconnectRef.current = true;
-        sessionManager.expireSession();
+        sessionManager.sessionEnded();
         return;
       }
 

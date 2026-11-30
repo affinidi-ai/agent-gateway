@@ -12,7 +12,7 @@ jest.mock('./api', () => ({
   TERMS_ACCEPTANCE_REQUIRED_EVENT: 'terms-acceptance-required',
   TERMS_OPERATIONAL_FAILURE_EVENT: 'terms-operational-failure',
   apiClient: { fetch: jest.fn() },
-  sessionManager: { signOut: jest.fn() },
+  sessionManager: { signOut: jest.fn(), clearSessionExpiredError: jest.fn() },
 }));
 jest.mock('./pages/LoginPage', () => () => <div data-testid="mock-login" />);
 jest.mock('./pages/AuthenticatedApp', () => ({ onLogout }: { onLogout: () => void }) => (
@@ -130,3 +130,30 @@ test('signing out takes the dashboard down before the sign-out starts', async ()
   expect(sessionManager.signOut).toHaveBeenCalledTimes(1);
   expect(dashboardWhenSigningOut).toBeNull();
 });
+
+test.each([
+  ['signed in', { authenticated: true, consent_required: false }, 'mock-authenticated', 1],
+  [
+    'awaiting Terms consent',
+    { authenticated: true, consent_required: true },
+    'mock-terms-consent',
+    1,
+  ],
+  ['signed out', { authenticated: false }, 'mock-login', 0],
+])(
+  'a check that finds the person %s clears a stale session-expired notice only then',
+  async (_case, body, page, clears) => {
+    (sessionManager.clearSessionExpiredError as jest.Mock).mockClear();
+    (apiClient.fetch as jest.Mock).mockResolvedValue(
+      new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    );
+
+    render(<App />);
+
+    expect(await screen.findByTestId(page)).toBeInTheDocument();
+    expect(sessionManager.clearSessionExpiredError).toHaveBeenCalledTimes(clears);
+  }
+);

@@ -10,7 +10,8 @@ Feature: OpenID Connect sign-in
   sign-in address, the provider's sign-in link and the callback answer only as a page the browser
   opens: another site that loads one as an image is refused and spends none of the sign-in budget.
   An oidc.json that writes the client secret into
-  the file, misspells a setting or has no tenant binding stops startup.
+  the file, misspells a setting or has no tenant binding stops startup, and so does one that opts
+  out of the tenant binding but maps accounts of any tenant to a role with a pattern.
 
   Background:
     Given human users sign in with OpenID Connect
@@ -182,3 +183,8 @@ Feature: OpenID Connect sign-in
     Given oidc.json has no tenant binding
     When the gateway tries to start
     Then the gateway refuses to start, naming "allow_any_account"
+
+  Scenario: An oidc.json that opts out of the tenant binding and maps every account to a role with a pattern stops the gateway at startup
+    Given oidc.json opts out of the tenant binding and maps the role pattern "regex:.+" to "administrator"
+    When the gateway tries to start
+    Then the gateway refuses to start, naming "role_mapping.values pattern regex:.+ matches values of other tenants"

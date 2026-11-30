@@ -163,6 +163,16 @@ and a page restored from the back-forward cache (`pageshow` with `persisted`) re
 the sign-in page rather than the loader. `expireSession()` calls `logout()` and never follows the
 address, so a session that timed out does not sign the person out of the provider.
 
+The dashboard WebSocket's close code decides what follows (`context/AppContext.tsx`): `1008`
+(the gateway closes the socket of an ended session), `4401` and `1002` call
+`sessionManager.sessionEnded()`, which reports the session expired, forgets the token and reloads,
+with no logout request (in a tab on the shared session cookie it would end a newer session of
+the same browser), and the socket never reconnects; any other close asks `/api/auth/check` and
+reconnects while the session is valid. `expireSession()` and `sessionEnded()` run at most once
+between them (one logout request, one reload), and `App.tsx`'s `checkAuth` clears the
+session-expired notice when it finds the person signed in, so a later sign-in page does not say
+the session expired.
+
 ## CLI consent page
 
 `/cli-consent` (`pages/CliConsentPage/`) asks a signed-in user to approve a `fabric` CLI

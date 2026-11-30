@@ -127,18 +127,22 @@ A passkey registration that creates an account raises `user.created` (registerin
 already has an account creates nothing and raises nothing), and an administrator's approval `user.approved`. A
 SAML or OIDC sign-in that creates the user raises `user.created`; such users are approved on
 creation, so no `user.approved` follows. A later sign-in that changes the user's role, status, or
-primary flag raises `user.updated`. Every SAML or OIDC sign-in then raises `user.login`, in that
-order ([`sign_in_events.rs`](../src/auth/sign_in_events.rs)).
+primary flag raises `user.updated`. Both are raised as soon as the sign-in has saved the user, so
+a sign-in whose session then cannot be opened, for example because the Terms status cannot be
+read, still raises them, and the retry, which finds nothing more to change, does not raise them
+again. Every SAML or OIDC sign-in that completes, opening its session, then raises `user.login`,
+in that order ([`sign_in_events.rs`](../src/auth/sign_in_events.rs)).
 
 `user.deleted` is raised once a delete has succeeded, and only by the call that changed the
 record: a user who signs in with a passkey is removed, and one who signs in through OIDC or SAML is
 kept as a disabled record (see
 [Deleting an OIDC or SAML user](CONFIGURATION_REFERENCE.md#deleting-an-oidc-or-saml-user)), so
 deleting a kept record again raises nothing. `OLD_STATE` and the `USER_*` variables describe the
-user as they were before the delete. `user.approved` is also raised, without the welcome
+user as they were before the delete. `user.approved` is also raised, once, without the welcome
 notification and beside `user.updated`, when an administrator restores a deleted user's kept
-record, so an integration that offboarded the person on `user.deleted` sees them return;
-`USERNAME` is then the user id and `USER_EMAIL` is empty until the user's next sign-in.
+record, also one they had set to awaiting approval first, so an integration that offboarded the
+person on `user.deleted` sees them return; `USERNAME` is then the user id and `USER_EMAIL` is
+empty until the user's next sign-in.
 
 ### Sign-in events
 
