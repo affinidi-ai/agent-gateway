@@ -15,9 +15,11 @@
 use anyhow::{Context, Result};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, decode_header, encode};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::OwnedMutexGuard;
+use tokio::time::Instant;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Clock difference tolerated on a token's `iat` and `exp`.
@@ -28,6 +30,13 @@ const KEY_FILE_NAME: &str = "transit_token_key.json";
 
 /// What the key is called in errors and logs.
 const KEY_NAME: &str = "transit token signing key";
+
+/// How long after a reload that read a key another reload triggered by an unknown `kid` waits.
+const RELOAD_INTERVAL_AFTER_READ: Duration = Duration::from_secs(30);
+
+/// How long after a reload that found no readable key another reload triggered by an unknown
+/// `kid` waits.
+const RELOAD_INTERVAL_AFTER_FAILURE: Duration = Duration::from_secs(5);
 
 /// The HS256 key transit tokens are signed with, and the `kid` that names it in every token.
 #[derive(Clone)]
@@ -75,7 +84,6 @@ impl TransitTokenKey {
 
     /// The key kept in `directory` as it is on disk now, or `None` when there is none; see
     /// [`read_key`](crate::encryption::secret_file::read_key).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn load(directory: &Path) -> Result<Option<Self>> {
         crate::encryption::secret_file::read_key(&directory.join(KEY_FILE_NAME), KEY_NAME, Self::parse).await
     }
@@ -227,12 +235,17 @@ pub struct FabricTransitTokenRequest<'request> {
 pub struct TransitTokenIssuer {
     /// The key tokens are signed with, shared by every clone of the issuer.
     shared: Arc<IssuerKey>,
+    /// Directory the key is re-read from on reload; `None` disables reloading.
+    key_directory: Option<PathBuf>,
     /// Gateway ID used as the `iss` claim.
     gateway_id: String,
 }
 
+/// The current signing key, and the lock that serialises its reloads, holding the earliest time a
+/// reload triggered by an unknown `kid` may start.
 struct IssuerKey {
     current: parking_lot::RwLock<Arc<TransitTokenKey>>,
+    reload: Arc<tokio::sync::Mutex<Option<Instant>>>,
 }
 
 impl TransitTokenIssuer {
@@ -244,9 +257,21 @@ impl TransitTokenIssuer {
         Self {
             shared: Arc::new(IssuerKey {
                 current: parking_lot::RwLock::new(Arc::new(key)),
+                reload: Arc::new(tokio::sync::Mutex::new(None)),
             }),
+            key_directory: None,
             gateway_id,
         }
+    }
+
+    /// Re-read the key from `directory` on reload.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn with_key_directory(
+        mut self,
+        directory: PathBuf,
+    ) -> Self {
+        self.key_directory = Some(directory);
+        self
     }
 
     /// One snapshot of the current key. A caller that needs the `kid` and the
@@ -255,12 +280,69 @@ impl TransitTokenIssuer {
         Arc::clone(&self.shared.current.read())
     }
 
-    #[cfg(test)]
     fn set_key(
         &self,
         key: TransitTokenKey,
     ) {
         *self.shared.current.write() = Arc::new(key);
+    }
+
+    /// Re-read the key from the key directory and sign and accept tokens with it from now on.
+    /// Returns whether the key changed. A key file that is missing, empty or unreadable keeps the
+    /// current key and is logged. Waits for a reload already running, then reads the disk again.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub async fn reload_key(&self) -> Result<bool> {
+        let mut guard = Arc::clone(&self.shared.reload)
+            .lock_owned()
+            .await;
+        self.reload_locked(&mut guard)
+            .await
+    }
+
+    async fn reload_locked(
+        &self,
+        next_allowed: &mut OwnedMutexGuard<Option<Instant>>,
+    ) -> Result<bool> {
+        let Some(directory) = self.key_directory.as_deref() else {
+            return Ok(false);
+        };
+        let loaded = TransitTokenKey::load(directory).await;
+        let interval = match &loaded {
+            Ok(Some(_)) => RELOAD_INTERVAL_AFTER_READ,
+            _ => RELOAD_INTERVAL_AFTER_FAILURE,
+        };
+        **next_allowed = Some(Instant::now() + interval);
+        match loaded {
+            Ok(Some(key)) => {
+                let old_kid = self.key().kid.clone();
+                if key.kid == old_kid {
+                    return Ok(false);
+                }
+                tracing::warn!(
+                    directory = %directory.display(),
+                    old_kid = %old_kid,
+                    new_kid = %key.kid,
+                    "Transit token signing key replaced on disk; tokens signed with the previous key are refused"
+                );
+                self.set_key(key);
+                Ok(true)
+            }
+            Ok(None) => {
+                tracing::warn!(
+                    directory = %directory.display(),
+                    "No transit token signing key on disk to reload; keeping the current key"
+                );
+                Ok(false)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    directory = %directory.display(),
+                    error = %format!("{error:#}"),
+                    "Could not reload the transit token signing key; keeping the current key"
+                );
+                Ok(false)
+            }
+        }
     }
 
     /// Issue a transit token for the given surface and caller context, living the
@@ -1090,6 +1172,229 @@ mod tests {
             "{error}"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), r#"{"kid":"k1","key":"abcd"}"#);
+    }
+
+    fn write_key_file(
+        directory: &Path,
+        kid: &str,
+        secret: [u8; 32],
+    ) {
+        std::fs::write(directory.join(KEY_FILE_NAME), format!(r#"{{"kid":"{kid}","key":"{}"}}"#, hex::encode(secret)))
+            .unwrap();
+    }
+
+    /// An issuer reloading from `directory`, whose current key is the one written there as `kid`.
+    fn reloading_issuer(
+        directory: &Path,
+        kid: &str,
+        secret: [u8; 32],
+    ) -> TransitTokenIssuer {
+        write_key_file(directory, kid, secret);
+        TransitTokenIssuer::new(TransitTokenKey::from_parts(kid, secret), "gw-test-001".to_string())
+            .with_key_directory(directory.to_path_buf())
+    }
+
+    fn current_kid(issuer: &TransitTokenIssuer) -> String {
+        issuer.key().kid.clone()
+    }
+
+    #[tokio::test]
+    async fn a_reload_accepts_tokens_of_the_replaced_key_file_and_refuses_the_old_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = reloading_issuer(dir.path(), "old-kid", [1; 32]);
+        let old_token = issuer
+            .issue("surf-001", None, None, None, None, None, vec![])
+            .unwrap();
+        write_key_file(dir.path(), "new-kid", [2; 32]);
+        let other_instance =
+            TransitTokenIssuer::new(TransitTokenKey::from_parts("new-kid", [2; 32]), "gw-test-001".to_string());
+        let new_token = other_instance
+            .issue("surf-001", None, None, None, None, None, vec![])
+            .unwrap();
+
+        assert!(
+            issuer
+                .reload_key()
+                .await
+                .unwrap()
+        );
+
+        assert_eq!(
+            issuer
+                .validate(&new_token, LIFETIME)
+                .unwrap()
+                .surface_id,
+            "surf-001"
+        );
+        assert_eq!(
+            refusal(issuer.validate(&old_token, LIFETIME)),
+            "transit token is not signed with this gateway's transit token key"
+        );
+        let reissued = issuer
+            .issue("surf-001", None, None, None, None, None, vec![])
+            .unwrap();
+        assert_eq!(
+            decode_header(&reissued)
+                .unwrap()
+                .kid
+                .as_deref(),
+            Some("new-kid")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reload_keeps_the_current_key_when_the_key_file_is_missing_empty_or_damaged() {
+        for (case, content) in [("missing", None), ("empty", Some("")), ("damaged", Some("not json"))] {
+            let dir = tempfile::tempdir().unwrap();
+            let issuer = reloading_issuer(dir.path(), "old-kid", [1; 32]);
+            let token = issuer
+                .issue("surf-001", None, None, None, None, None, vec![])
+                .unwrap();
+            let path = dir.path().join(KEY_FILE_NAME);
+            match content {
+                None => std::fs::remove_file(&path).unwrap(),
+                Some(content) => std::fs::write(&path, content).unwrap(),
+            }
+
+            assert!(
+                !issuer
+                    .reload_key()
+                    .await
+                    .unwrap(),
+                "{case}"
+            );
+
+            assert!(
+                issuer
+                    .validate(&token, LIFETIME)
+                    .is_ok(),
+                "{case}: the current key must still validate"
+            );
+            assert_eq!(current_kid(&issuer), "old-kid", "{case}");
+            match content {
+                None => assert!(!path.exists(), "{case}: no key file may be created"),
+                Some(content) => assert_eq!(std::fs::read_to_string(&path).unwrap(), content, "{case}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reload_of_the_same_key_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = reloading_issuer(dir.path(), "same-kid", [1; 32]);
+        let token = issuer
+            .issue("surf-001", None, None, None, None, None, vec![])
+            .unwrap();
+
+        assert!(
+            !issuer
+                .reload_key()
+                .await
+                .unwrap()
+        );
+
+        assert!(
+            issuer
+                .validate(&token, LIFETIME)
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reload_without_a_key_directory_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        write_key_file(dir.path(), "on-disk-kid", [2; 32]);
+        let issuer = test_issuer();
+
+        assert!(
+            !issuer
+                .reload_key()
+                .await
+                .unwrap()
+        );
+
+        assert_eq!(current_kid(&issuer), "test-kid");
+    }
+
+    /// A manual reload waits for one already running and then reads the disk itself, so it ends
+    /// on the key written while the first was in flight.
+    #[tokio::test]
+    async fn a_reload_waiting_behind_another_ends_on_the_key_on_disk_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = reloading_issuer(dir.path(), "first-kid", [1; 32]);
+        write_key_file(dir.path(), "second-kid", [2; 32]);
+        let mut in_flight = Arc::clone(&issuer.shared.reload)
+            .lock_owned()
+            .await;
+        assert!(
+            issuer
+                .reload_locked(&mut in_flight)
+                .await
+                .unwrap()
+        );
+
+        let manual = tokio::spawn({
+            let issuer = issuer.clone();
+            async move { issuer.reload_key().await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!manual.is_finished(), "the manual reload must wait for the one in flight");
+        write_key_file(dir.path(), "third-kid", [3; 32]);
+        drop(in_flight);
+
+        assert!(manual.await.unwrap().unwrap());
+        assert_eq!(current_kid(&issuer), "third-kid");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reload_sets_when_the_next_reload_on_an_unknown_kid_may_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = reloading_issuer(dir.path(), "old-kid", [1; 32]);
+        let wait_set_by_a_reload = || async {
+            let started = Instant::now();
+            issuer
+                .reload_key()
+                .await
+                .unwrap();
+            let next_allowed = issuer
+                .shared
+                .reload
+                .lock()
+                .await
+                .expect("a reload records when the next may start");
+            next_allowed - started
+        };
+
+        let after_read = wait_set_by_a_reload().await;
+        assert!(after_read >= RELOAD_INTERVAL_AFTER_READ, "{after_read:?}");
+
+        std::fs::write(dir.path().join(KEY_FILE_NAME), "not json").unwrap();
+        let after_failure = wait_set_by_a_reload().await;
+        assert!(
+            (RELOAD_INTERVAL_AFTER_FAILURE..RELOAD_INTERVAL_AFTER_READ).contains(&after_failure),
+            "{after_failure:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_manual_reload_ignores_the_wait_before_the_next_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = reloading_issuer(dir.path(), "old-kid", [1; 32]);
+        *issuer
+            .shared
+            .reload
+            .lock()
+            .await = Some(Instant::now() + Duration::from_secs(3600));
+        write_key_file(dir.path(), "new-kid", [2; 32]);
+
+        assert!(
+            issuer
+                .reload_key()
+                .await
+                .unwrap()
+        );
+
+        assert_eq!(current_kid(&issuer), "new-kid");
     }
 
     #[test]
