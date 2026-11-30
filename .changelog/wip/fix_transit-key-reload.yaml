@@ -1,0 +1,20 @@
+branch: fix/transit-key-reload
+changes:
+  added: []
+  changed: []
+  fixed:
+    - timestamp: '2026-11-30T13:38:07Z'
+      title: Pick up a replaced transit token signing key without a restart
+      description: >-
+        The gateway read its transit token signing key once at startup, so an
+        instance whose key file changed on disk, after a restore or a key swap,
+        kept the old key and refused the tokens other instances issued with the
+        new one until it was restarted. It now reads the key file again on
+        POST /v1/config/reload, when a Standby becomes Active, and in the
+        background when a Transit Point request carries a token naming another
+        key, at most once every 30 seconds (5 seconds after a failed read). A
+        reload never creates, removes or rewrites the key file, and a missing or
+        damaged file keeps the current key.
+  removed: []
+  security: []
+  breaking: []
