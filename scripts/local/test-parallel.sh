@@ -11,9 +11,10 @@ trap 'rm -rf "${TEMP_DIR}"' EXIT
 export PARALLEL_SH
 # Run from inside `make ci-happy-*`, the outer runner's settings would make
 # every case a nested run: logged into the outer run's folder, printed to the
-# terminal, and without a tmp/local/latest of its own. The cases' own nested
-# runs (nested-ok, nested-fail) stay in their logs, off the terminal.
-unset LOCAL_LOG_DIR LOCAL_DEPTH
+# terminal, and without a tmp/local/latest of its own; its ALLOW_FAIL and
+# KEEP_RUNS would change what each case expects. The cases' own nested runs
+# (nested-ok, nested-fail) stay in their logs, off the terminal.
+unset LOCAL_LOG_DIR LOCAL_DEPTH ALLOW_FAIL KEEP_RUNS
 export LOCAL_NO_TTY=1
 
 # Each target it is given: ok passes, fail fails, slow passes after 3 seconds,

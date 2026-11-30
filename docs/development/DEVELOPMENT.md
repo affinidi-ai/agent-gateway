@@ -343,12 +343,15 @@ It runs no gateway or frontend test, no coverage and no frontend build, so it do
 
 `make local`, `make ci-happy-quick` and `make ci-happy-full` first run `make clean-stale`, which
 keeps `target/` from growing without bound. Cargo gives each build configuration (dependency
-versions, features, flags, rustc) its own folder and never removes old ones. It deletes
-incremental caches no build has touched in `INCREMENTAL_KEEP_HOURS` (24), and `cargo sweep`
-then deletes artifacts untouched for `SWEEP_KEEP_DAYS` (7) in every target folder, rust-analyzer's
-included. `cargo-sweep` is optional: `make install-rust-deps` installs it, and without it only the
-incremental caches are pruned. It prints the size of `target/` before and after. A wrongly pruned
-artifact only costs a rebuild.
+versions, features, flags, rustc) its own folder and never removes old ones. `make clean-stale`
+keeps each crate's most recently built incremental cache and deletes its others once no build
+has touched them in `INCREMENTAL_KEEP_HOURS` (24). `cargo sweep` then deletes artifacts untouched
+for `SWEEP_KEEP_DAYS` (7) in `target/` only, the nested target folders (rust-analyzer's,
+coverage's, Clippy's) included. `cargo-sweep` is optional: `make install-rust-deps` installs it,
+and without it only the incremental caches are pruned. `make clean-stale` prints the size of
+`target/` before and after. Either setting must be a positive whole number, or it stops before
+deleting anything; any other failure is only a warning. A wrongly pruned artifact only costs a
+rebuild.
 
 `make ci-happy-full` (or `make ci-happy`) runs the blocking jobs of `.github/workflows/ci.yml`, `checks.yml` and
 `release-guards.yml` with each job's own commands and no autofix, one `ci-<job>` target per job
@@ -362,7 +365,8 @@ The jobs run side by side, with each group's log in `tmp/local/latest/`; `PARALL
 one at a time on a machine short of memory. Each group is reported as it ends, and, in parallel
 mode only, every 30 seconds (`PROGRESS_SECS`, `0` for never) each group still running is named
 with its time so far and its log's last line; `make local` reports the same way.
-`scripts/local/test-parallel.sh` tests that runner with a stand-in `make` (CI job
+`scripts/local/test-parallel.sh` tests that runner with a stand-in `make`, and
+`scripts/local/test-clean-stale.sh` tests `make clean-stale` on a fake `target/` (CI job
 `local-tooling`, `make ci-local-tooling`). Clippy builds in `target/ci-clippy`
 and coverage in `target/llvm-cov-target`, beside `ci-suites`, which builds the `surface_bdd` and
 `g2g_bdd` test binaries in one cargo call, runs them side by side, and then runs the MCP
