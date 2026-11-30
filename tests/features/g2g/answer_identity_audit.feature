@@ -37,12 +37,24 @@ Feature: The identity on a Fabric answer is audited by the calling gateway
     And gateway 1 has an A2A surface "charlie" forwarding over fabric to gateway 2 surface "alpha"
     And gateway 1 surface "charlie" has managed identity enabled
     And gateway 1 trusts the issuer of the identity presentation of managed agent "bravo" on its connection with gateway 2
-    And gateway 1 requires presentations addressed to it on its connection with gateway 2
     And the VP Audit Log of gateway 1 keeps every audit event
     When the caller sends a Fabric A2A request through gateway 1 surface "charlie"
     Then the response status is 502
     And the response does not say "agent output"
     And the VP Audit Log of gateway 1 records a failed identity binding because "its identity presentation is addressed to another Connection Point"
+
+  Scenario: An answer whose identity presentation names no receiver is refused
+    Given a fabric with 2 gateways
+    And gateway 2 has an A2A surface "alpha" targeting managed agent "bravo"
+    And managed agent "bravo" response contains an identity presentation that names no receiver
+    And gateway 1 has an A2A surface "charlie" forwarding over fabric to gateway 2 surface "alpha"
+    And gateway 1 surface "charlie" has managed identity enabled
+    And gateway 1 trusts the issuer of the identity presentation of managed agent "bravo" on its connection with gateway 2
+    And the VP Audit Log of gateway 1 keeps every audit event
+    When the caller sends a Fabric A2A request through gateway 1 surface "charlie"
+    Then the response status is 502
+    And the response does not say "agent output"
+    And the VP Audit Log of gateway 1 records a failed identity binding because "its identity presentation names no receiver"
 
   Scenario: A legacy pairing obtains the answering gateway's issuer DID on the first answer
     Given a fabric with 2 gateways
@@ -131,7 +143,6 @@ Feature: The identity on a Fabric answer is audited by the calling gateway
     And gateway 1 has an MCP surface "charlie" forwarding over fabric to gateway 2 surface "alpha"
     And gateway 1 surface "charlie" has managed identity enabled
     And gateway 1 trusts the issuer of the identity presentation of MCP server "bravo" on its connection with gateway 2
-    And gateway 1 requires presentations addressed to it on its connection with gateway 2
     And the VP Audit Log of gateway 1 keeps every audit event
     When the caller invokes MCP tool "get_news" through gateway 1 surface "charlie"
     Then the response status is 502

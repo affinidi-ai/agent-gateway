@@ -1249,15 +1249,6 @@ async fn trust_target_presentation_issuer_on_connection(
     }
 }
 
-#[given(expr = "gateway {int} requires presentations addressed to it on its connection with gateway {int}")]
-pub async fn gateway_requires_addressed_presentations_on_connection(
-    world: &mut G2gWorld,
-    _gw_index: usize,
-    _connection_gw: usize,
-) {
-    world.start().await;
-}
-
 /// The issuer DID a gateway holds for a peer can only come from a pairing or
 /// an issuer exchange, never from the admin API, so the record is edited where
 /// the gateway stores it while it is stopped.
@@ -1475,12 +1466,39 @@ pub async fn managed_agent_response_contains_presentation_addressed_elsewhere(
     world: &mut G2gWorld,
     agent_name: String,
 ) {
+    let (signer, credential) = own_credential_addressed_to_another_connection_point().await;
+    set_managed_agent_credential_response(world, agent_name, signer, credential);
+}
+
+/// The managed agent answers with a presentation of a credential it issued
+/// itself whose proof names no receiver. The surface in front of the agent
+/// must not have managed identity, which would replace it.
+#[given(expr = "managed agent {string} response contains an identity presentation that names no receiver")]
+pub async fn managed_agent_response_contains_presentation_naming_no_receiver(
+    world: &mut G2gWorld,
+    agent_name: String,
+) {
+    let signer =
+        crate::bdd_support::presentation_signer::PresentationSigner::publish(&["authentication", "assertionMethod"])
+            .await;
+    let presentation = signer
+        .present_own_credential()
+        .await;
+    let credential = identity_credential_of(&signer, &presentation);
+    set_managed_agent_credential_response(world, agent_name, signer, credential);
+}
+
+fn set_managed_agent_credential_response(
+    world: &mut G2gWorld,
+    agent_name: String,
+    signer: crate::bdd_support::presentation_signer::PresentationSigner,
+    credential: Value,
+) {
     use crate::bdd_support::json_rpc::AGENT_IDENTITY_CREDENTIAL_EXTENSION_URI as CREDENTIAL_URI;
     world
         .topology
         .actors
         .expect_target_kind(&agent_name, TargetActorKind::ManagedAgent);
-    let (signer, credential) = own_credential_addressed_to_another_connection_point().await;
     set_target_response(
         world,
         &agent_name,
@@ -1513,11 +1531,20 @@ async fn own_credential_addressed_to_another_connection_point()
     let presentation = signer
         .present_own_credential_addressed_to(ANOTHER_CONNECTION_POINT_DID)
         .await;
-    let credential = serde_json::json!({
+    let credential = identity_credential_of(&signer, &presentation);
+    (signer, credential)
+}
+
+/// The identity credential (`did` and `verifiablePresentation`) of `signer`
+/// presenting `presentation`.
+fn identity_credential_of(
+    signer: &crate::bdd_support::presentation_signer::PresentationSigner,
+    presentation: &Value,
+) -> Value {
+    serde_json::json!({
         "did": signer.did(),
         "verifiablePresentation": presentation.to_string(),
-    });
-    (signer, credential)
+    })
 }
 
 fn remote_record_id(
