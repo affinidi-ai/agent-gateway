@@ -1,0 +1,17 @@
+branch: fix/caller-did-from-identity-element
+changes:
+  added: []
+  changed: []
+  fixed:
+    - timestamp: '2026-11-27T16:00:00Z'
+      title: Tell the Target the caller DID the surface's inbound identity resolved
+      description: >-
+        A Target now receives the DID the surface's inbound identity resolved for the caller
+        in x-caller-did, with or without a policy on the surface, instead of anonymous.
+        x-caller-identity-source now says how that DID was established: verified-presentation
+        for a verified identity presentation, gateway-computed for a DID the gateway derived,
+        and self-presented for a DID the request only asserts. The transit token, Transit
+        Point policy input and response policy input are unchanged.
+  removed: []
+  security: []
+  breaking: []

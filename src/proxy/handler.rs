@@ -6883,20 +6883,19 @@ async fn proxy_charged_request(
         }
     }
 
-    // Inject unified caller-info headers so every managed agent knows who is calling
-    // and how the gateway verified that claim.  Both the HTTP identity-extraction path
-    // (gateway-computed DID) and the DID-aware path (self-presented / verified DID)
-    // contribute a DID through `agent_context.did`; the source discriminator tells the
-    // agent which trust level to apply.
+    // The transit token and response policy keep their own `identity_source`,
+    // apart from the caller-info headers: `self-presented` whenever the inbound
+    // identity resolved a DID or the caller brought Agent DNA.
     let caller_identity_source: Option<String>;
     {
-        use crate::proxy::caller_identity::CallerHeaders;
+        use crate::proxy::caller_identity::{CallerHeaders, CallerIdentity};
 
-        let caller = direct_caller_identity(agent_context.as_ref(), extension_identity.as_ref());
+        let caller = CallerIdentity::for_target(extension_identity.as_ref(), agent_context.as_ref());
+        #[cfg(not(feature = "didwebvh"))]
+        let caller = CallerIdentity { agent_dna: None, ..caller };
 
-        // Preserve identity_source for transit token enrichment (used after this block).
         caller_identity_source = Some(
-            caller
+            direct_caller_identity(agent_context.as_ref(), extension_identity.as_ref())
                 .identity_source
                 .to_string(),
         );

@@ -25,14 +25,16 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum IdentitySource {
-    /// The gateway computed the caller's DID from request fields extracted via
-    /// `x-identity: true` markers (classical HTTP-client path).
+    /// The gateway derived the caller's DID itself: from the credential it
+    /// authenticated (`from_jwt_claim`, `from_api_key`) or from `x-identity`
+    /// fields. Also the label of an `anonymous` caller.
     GatewayComputed,
-    /// The caller self-asserted a DID (e.g. via `X-DID-Identity` header or A2A
-    /// agent-identity extension) — the gateway has not independently verified it.
+    /// The request asserts the DID, for example in its A2A metadata, and the
+    /// gateway has not verified it. The transit token and response policy also
+    /// use it for any DID the inbound identity resolved.
     SelfPresented,
-    /// The gateway resolved the caller's `did.jsonl` and verified the Data
-    /// Integrity proof chain before accepting the identity.
+    /// The caller proved control of the DID with an identity presentation that
+    /// verified, anchored or not; an unanchored one says nothing of its issuer.
     VerifiedPresentation,
     /// The request arrived over Fabric, and the caller DID comes from a
     /// presentation one of the connection's issuers signed: the peer gateway
@@ -58,22 +60,12 @@ impl std::fmt::Display for IdentitySource {
     }
 }
 
-/// Unified caller identity — produced by both HTTP and DID-aware proxy paths.
+/// Who is calling, and how the gateway established it.
 ///
-/// ## HTTP path (classical `x-identity` extraction)
-/// 1. Identity fields extracted from the inbound request body/headers.
-/// 2. Canonical SHA-256 hash computed from those fields.
-/// 3. DID looked up / created via `VCIssuer` (gateway-managed keys).
-/// 4. [`CallerIdentity::from_gateway_computed`] called.
-///
-/// ## DID-aware path (A2A with agent-identity extension, or `X-DID-Identity` header)
-/// 1. DID extracted from message metadata or explicit header.
-/// 2. `did.jsonl` optionally fetched and verified (proof chain check).
-/// 3. Agent DNA extracted from DID document or accompanying agent card.
-/// 4. [`CallerIdentity::from_self_presented`] or [`CallerIdentity::from_verified_presentation`] called.
-///
-/// After construction, shared pipeline code (policy evaluation, audit logging,
-/// [`CallerHeaders::build`] for upstream injection) operates exclusively on this type.
+/// [`CallerIdentity::for_target`] builds the caller a Target is told about,
+/// from the inbound identity the surface resolved for the request and the
+/// request's agent context, and [`CallerHeaders::build`] turns it into the
+/// caller-info headers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CallerIdentity {
     /// The caller's DID (gateway-computed or self-presented).
@@ -126,9 +118,40 @@ impl CallerIdentity {
         }
     }
 
+    /// The caller a Target is told about in the caller-info headers: the DID
+    /// the surface's inbound identity resolved, labelled by how it was proven,
+    /// otherwise a DID the request asserts (`self-presented`), otherwise
+    /// `anonymous`. Agent DNA is the one in `agent`, whichever DID is told.
+    pub fn for_target(
+        resolved: Option<&crate::surface_context::ExtensionIdentityContext>,
+        agent: Option<&crate::surface_context::AgentContext>,
+    ) -> Self {
+        use crate::surface_context::IdentityVerification;
+
+        let agent_dna = agent.and_then(|agent| agent.agent_dna.clone());
+        let resolved = resolved.and_then(|identity| {
+            identity
+                .did
+                .as_deref()
+                .map(|did| (did, identity.verification))
+        });
+        let caller = match resolved {
+            Some((did, IdentityVerification::Vp | IdentityVerification::VpUnanchored)) => {
+                Self::from_verified_presentation(did.to_string(), None, None)
+            }
+            Some((did, IdentityVerification::SourceAuth | IdentityVerification::Unverified)) => {
+                Self::from_gateway_computed(did.to_string(), HashMap::new())
+            }
+            None => match agent.and_then(|agent| agent.did.as_deref()) {
+                Some(did) => Self::from_self_presented(did.to_string(), None, None),
+                None => Self::from_gateway_computed("anonymous".to_string(), HashMap::new()),
+            },
+        };
+        Self { agent_dna, ..caller }
+    }
+
     /// Construct from a verified presentation (DID-aware client, `did.jsonl` proof chain
     /// verified by the gateway).
-    #[allow(dead_code)]
     pub fn from_verified_presentation(
         did: String,
         did_document: Option<serde_json::Value>,
@@ -154,7 +177,7 @@ impl CallerIdentity {
 ///
 /// | Header | Value | Always present |
 /// |---|---|---|
-/// | `x-caller-did` | The caller's DID | Yes |
+/// | `x-caller-did` | The caller's DID, or `anonymous` (see [`CallerIdentity::for_target`]) | Yes |
 /// | `x-caller-identity-source` | `gateway-computed` / `self-presented` / `verified-presentation` | Yes |
 /// | `x-caller-dna-uai` | UAI string from caller's Agent DNA | When DNA is available |
 /// | `x-gateway-did` | The AG's own DID | When configured |
@@ -359,6 +382,50 @@ mod tests {
         }
     }
 
+    fn agent_dna(uai: &str) -> crate::identity::uai::types::AgentDna {
+        let genesis = crate::identity::uai::types::GenesisFingerprint {
+            code_hash: "a".repeat(64),
+            model_spec: crate::identity::uai::types::ModelSpec {
+                provider: "test".to_string(),
+                model: "test".to_string(),
+                version: None,
+            },
+            config_hash: "b".repeat(64),
+            ownership_proof: None,
+            genesis_hash: "c".repeat(64),
+            computed_at: "2024-01-01T00:00:00Z".to_string(),
+        };
+        crate::identity::uai::types::AgentDna {
+            uai: uai.to_string(),
+            birth_event: crate::identity::uai::types::BirthEvent {
+                scid: "scid".to_string(),
+                timestamp: "2024-01-01T00:00:00Z".to_string(),
+                initial_genesis: genesis.clone(),
+                birth_entry_hash: "d".repeat(64),
+            },
+            genesis,
+            behavioral: crate::identity::uai::types::BehavioralFingerprint {
+                latency_profile_hash: None,
+                challenge_response_hash: None,
+                token_pattern_hash: None,
+                behavioral_hash: "e".repeat(64),
+                measured_at: "2024-01-01T00:00:00Z".to_string(),
+            },
+            operational: crate::identity::uai::types::OperationalFingerprint {
+                tee_attestation: None,
+                cloud_attestation: None,
+                capabilities_hash: "f".repeat(64),
+                operational_hash: "g".repeat(64),
+                attested_at: "2024-01-01T00:00:00Z".to_string(),
+            },
+            attestations: crate::identity::uai::types::AttestationData {
+                merkle_root: "h".repeat(64),
+                count: 1,
+                last_updated: None,
+            },
+        }
+    }
+
     fn header_value<'a>(
         headers: &'a [(String, String)],
         name: &str,
@@ -404,57 +471,7 @@ mod tests {
     #[test]
     fn test_caller_headers_with_dna_uai() {
         let mut identity = make_identity(IdentitySource::SelfPresented);
-        identity.agent_dna = Some(crate::identity::uai::types::AgentDna {
-            uai: "uai:1:scid:abc12345.def12345.ghi12345.jkl12345".to_string(),
-            birth_event: crate::identity::uai::types::BirthEvent {
-                scid: "scid".to_string(),
-                timestamp: "2024-01-01T00:00:00Z".to_string(),
-                initial_genesis: crate::identity::uai::types::GenesisFingerprint {
-                    code_hash: "a".repeat(64),
-                    model_spec: crate::identity::uai::types::ModelSpec {
-                        provider: "test".to_string(),
-                        model: "test".to_string(),
-                        version: None,
-                    },
-                    config_hash: "b".repeat(64),
-                    ownership_proof: None,
-                    genesis_hash: "c".repeat(64),
-                    computed_at: "2024-01-01T00:00:00Z".to_string(),
-                },
-                birth_entry_hash: "d".repeat(64),
-            },
-            genesis: crate::identity::uai::types::GenesisFingerprint {
-                code_hash: "a".repeat(64),
-                model_spec: crate::identity::uai::types::ModelSpec {
-                    provider: "test".to_string(),
-                    model: "test".to_string(),
-                    version: None,
-                },
-                config_hash: "b".repeat(64),
-                ownership_proof: None,
-                genesis_hash: "c".repeat(64),
-                computed_at: "2024-01-01T00:00:00Z".to_string(),
-            },
-            behavioral: crate::identity::uai::types::BehavioralFingerprint {
-                latency_profile_hash: None,
-                challenge_response_hash: None,
-                token_pattern_hash: None,
-                behavioral_hash: "e".repeat(64),
-                measured_at: "2024-01-01T00:00:00Z".to_string(),
-            },
-            operational: crate::identity::uai::types::OperationalFingerprint {
-                tee_attestation: None,
-                cloud_attestation: None,
-                capabilities_hash: "f".repeat(64),
-                operational_hash: "g".repeat(64),
-                attested_at: "2024-01-01T00:00:00Z".to_string(),
-            },
-            attestations: crate::identity::uai::types::AttestationData {
-                merkle_root: "h".repeat(64),
-                count: 1,
-                last_updated: None,
-            },
-        });
+        identity.agent_dna = Some(agent_dna("uai:1:scid:abc12345.def12345.ghi12345.jkl12345"));
 
         let headers = CallerHeaders::build(&identity, None);
 
@@ -469,57 +486,7 @@ mod tests {
     #[test]
     fn test_caller_headers_empty_uai_omitted() {
         let mut identity = make_identity(IdentitySource::GatewayComputed);
-        identity.agent_dna = Some(crate::identity::uai::types::AgentDna {
-            uai: String::new(), // empty — must not be emitted
-            birth_event: crate::identity::uai::types::BirthEvent {
-                scid: "s".to_string(),
-                timestamp: "2024-01-01T00:00:00Z".to_string(),
-                initial_genesis: crate::identity::uai::types::GenesisFingerprint {
-                    code_hash: "a".repeat(64),
-                    model_spec: crate::identity::uai::types::ModelSpec {
-                        provider: "t".to_string(),
-                        model: "t".to_string(),
-                        version: None,
-                    },
-                    config_hash: "b".repeat(64),
-                    ownership_proof: None,
-                    genesis_hash: "c".repeat(64),
-                    computed_at: "2024-01-01T00:00:00Z".to_string(),
-                },
-                birth_entry_hash: "d".repeat(64),
-            },
-            genesis: crate::identity::uai::types::GenesisFingerprint {
-                code_hash: "a".repeat(64),
-                model_spec: crate::identity::uai::types::ModelSpec {
-                    provider: "t".to_string(),
-                    model: "t".to_string(),
-                    version: None,
-                },
-                config_hash: "b".repeat(64),
-                ownership_proof: None,
-                genesis_hash: "c".repeat(64),
-                computed_at: "2024-01-01T00:00:00Z".to_string(),
-            },
-            behavioral: crate::identity::uai::types::BehavioralFingerprint {
-                latency_profile_hash: None,
-                challenge_response_hash: None,
-                token_pattern_hash: None,
-                behavioral_hash: "e".repeat(64),
-                measured_at: "2024-01-01T00:00:00Z".to_string(),
-            },
-            operational: crate::identity::uai::types::OperationalFingerprint {
-                tee_attestation: None,
-                cloud_attestation: None,
-                capabilities_hash: "f".repeat(64),
-                operational_hash: "g".repeat(64),
-                attested_at: "2024-01-01T00:00:00Z".to_string(),
-            },
-            attestations: crate::identity::uai::types::AttestationData {
-                merkle_root: "h".repeat(64),
-                count: 0,
-                last_updated: None,
-            },
-        });
+        identity.agent_dna = Some(agent_dna(""));
 
         let headers = CallerHeaders::build(&identity, None);
 
@@ -569,6 +536,100 @@ mod tests {
         assert_eq!(CallerHeaders::CALLER_IDENTITY_SOURCE, "x-caller-identity-source");
         assert_eq!(CallerHeaders::CALLER_DNA_UAI, "x-caller-dna-uai");
         assert_eq!(CallerHeaders::GATEWAY_DID, "x-gateway-did");
+    }
+
+    // ─── CallerIdentity::for_target ───────────────────────────────────────────
+
+    fn resolved(
+        did: &str,
+        verification: crate::surface_context::IdentityVerification,
+    ) -> crate::surface_context::ExtensionIdentityContext {
+        crate::surface_context::ExtensionIdentityContext {
+            did: Some(did.to_string()),
+            identity_hash: None,
+            verification,
+        }
+    }
+
+    fn agent(
+        did: Option<&str>,
+        uai: Option<&str>,
+    ) -> crate::surface_context::AgentContext {
+        crate::surface_context::AgentContext {
+            trust_verification: None,
+            source_trust_verification: None,
+            target_trust_verification: None,
+            did: did.map(str::to_string),
+            did_verified: false,
+            did_verification: None,
+            agent_dna: uai.map(agent_dna),
+            trust_registry_did: None,
+            provider_did: None,
+            authority_did: None,
+            identity_issuer_did: None,
+            tr_identity_mismatch: false,
+        }
+    }
+
+    fn did_and_source(identity: &CallerIdentity) -> (&str, String) {
+        (
+            identity.did.as_str(),
+            identity
+                .identity_source
+                .to_string(),
+        )
+    }
+
+    #[test]
+    fn the_target_is_told_the_resolved_caller_did_labelled_by_how_it_was_proven() {
+        use crate::surface_context::IdentityVerification;
+        for (verification, source) in [
+            (IdentityVerification::Vp, "verified-presentation"),
+            (IdentityVerification::VpUnanchored, "verified-presentation"),
+            (IdentityVerification::SourceAuth, "gateway-computed"),
+            (IdentityVerification::Unverified, "gateway-computed"),
+        ] {
+            let caller = CallerIdentity::for_target(Some(&resolved("did:web:resolved.example", verification)), None);
+            assert_eq!(did_and_source(&caller), ("did:web:resolved.example", source.to_string()), "{verification:?}");
+        }
+    }
+
+    #[test]
+    fn the_resolved_caller_did_wins_over_a_did_the_body_asserts() {
+        let caller = CallerIdentity::for_target(
+            Some(&resolved("did:web:resolved.example", crate::surface_context::IdentityVerification::SourceAuth)),
+            Some(&agent(Some("did:web:asserted.example"), None)),
+        );
+        assert_eq!(did_and_source(&caller), ("did:web:resolved.example", "gateway-computed".to_string()));
+    }
+
+    #[test]
+    fn a_did_only_the_body_asserts_is_self_presented() {
+        let caller = CallerIdentity::for_target(None, Some(&agent(Some("did:web:asserted.example"), None)));
+        assert_eq!(did_and_source(&caller), ("did:web:asserted.example", "self-presented".to_string()));
+    }
+
+    #[test]
+    fn a_caller_with_no_did_is_anonymous() {
+        for agent_context in [None, Some(agent(None, None))] {
+            let caller = CallerIdentity::for_target(None, agent_context.as_ref());
+            assert_eq!(did_and_source(&caller), ("anonymous", "gateway-computed".to_string()));
+        }
+    }
+
+    #[test]
+    fn the_target_is_told_the_callers_agent_dna_whichever_did_it_is_told() {
+        let source_auth = crate::surface_context::IdentityVerification::SourceAuth;
+        for (resolved_identity, agent_did) in [
+            (Some(resolved("did:web:resolved.example", source_auth)), Some("did:web:asserted.example")),
+            (None, Some("did:web:asserted.example")),
+            (None, None),
+        ] {
+            let caller =
+                CallerIdentity::for_target(resolved_identity.as_ref(), Some(&agent(agent_did, Some("uai:asserted"))));
+            let headers = CallerHeaders::build(&caller, None);
+            assert_eq!(header_value(&headers, CallerHeaders::CALLER_DNA_UAI), Some("uai:asserted"), "{caller:?}");
+        }
     }
 
     /// Every header the gateway builds, and each DID identity header it sets,

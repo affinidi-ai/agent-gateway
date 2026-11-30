@@ -2316,6 +2316,30 @@ One stable `did:webvh` is minted per distinct claim value. Token rotation keeps 
 stable, and a shared identity-hash pepper keeps it identical across every gateway in the
 fabric.
 
+### The caller DID a Target is told
+
+On a request an Access Point forwards to a URL Target, the gateway sets `x-caller-did` and
+`x-caller-identity-source`, and drops any copy the caller sent. `x-caller-did` is the first of:
+
+1. The DID the inbound identity resolved for this caller (`from_jwt_claim`, `from_api_key`,
+   `x-identity` fields or an identity presentation), with or without a policy on the surface.
+2. A DID the request asserts, such as a trust-registry agent DID, read only when the surface
+   has a request policy or a caller-leg Trust Check. A caller that gets no inbound identity
+   asserts none.
+3. `anonymous`.
+
+| `x-caller-identity-source` | When |
+| --- | --- |
+| `verified-presentation` | The inbound identity came from an identity presentation that verified (`vp` or `vp_unanchored`). |
+| `gateway-computed` | The gateway derived the DID from the caller's credential or fields (`source_auth` or `unverified`), or the caller is `anonymous`. |
+| `self-presented` | The DID is one the request asserts. |
+
+`x-caller-dna-uai` is the UAI of the Agent DNA in `input.agent`, when there is one; a gateway
+built without the `didwebvh` feature never sends it. A Target
+bound by a target grant gets none of these headers. The `identity_source` in the transit token and in
+response policy input is computed apart from them: `self-presented` whenever the inbound
+identity resolved a DID or the caller brought Agent DNA, otherwise `gateway-computed`.
+
 ### Identity hash pepper
 
 The two derivation paths hash differently.
