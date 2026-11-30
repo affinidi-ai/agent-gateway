@@ -10517,6 +10517,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_presentation_carried_by_a_second_fabric_request_with_another_message_id_is_refused_with_a_422() {
+        for (protocol, text) in
+            [("a2a", crate::protocols::extensions::PRESENTATION_RECEIVER_REFUSED), ("mcp", MCP_PRESENTATION_REFUSED)]
+        {
+            let first = presentation_message(&format!("first-{}", uuid::Uuid::new_v4()));
+            let second = presentation_message(&format!("second-{}", uuid::Uuid::new_v4()));
+            let surface = presentation_surface(protocol);
+            let presented = crate::identity::ssi::vp_replay::fresh_presented("did:example:holder");
+
+            payment_for(&first, &surface, &presented, false)
+                .admit()
+                .await
+                .expect("the first request is admitted");
+            let (status, body) = refused_admission(&payment_for(&second, &surface, &presented, false)).await;
+
+            assert_eq!(status, 422, "{protocol}");
+            assert!(body.contains(text), "{protocol}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_fabric_request_with_another_message_id_and_another_presentation_is_admitted() {
+        let first = presentation_message(&format!("first-{}", uuid::Uuid::new_v4()));
+        let second = presentation_message(&format!("second-{}", uuid::Uuid::new_v4()));
+        let surface = presentation_surface("a2a");
+        let first_presented = crate::identity::ssi::vp_replay::fresh_presented("did:example:holder");
+        let second_presented = crate::identity::ssi::vp_replay::fresh_presented("did:example:holder");
+
+        payment_for(&first, &surface, &first_presented, false)
+            .admit()
+            .await
+            .expect("the first request is admitted");
+        let admitted = payment_for(&second, &surface, &second_presented, false)
+            .admit()
+            .await
+            .expect("a different presentation in a second request is admitted");
+
+        assert!(!admitted.is_empty(), "the admission holds the proof");
+    }
+
+    #[tokio::test]
     async fn a_request_a_stream_carried_is_not_released_when_it_goes_unanswered() {
         use crate::gateways::connection_points::envelope_replay;
         let message = presentation_message(&format!("streamed-{}", uuid::Uuid::new_v4()));
