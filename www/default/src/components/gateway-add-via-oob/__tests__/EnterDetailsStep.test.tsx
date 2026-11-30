@@ -2,11 +2,11 @@ import React from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import '@testing-library/jest-dom';
 import EnterDetailsStep from '../EnterDetailsStep';
-import { useApp } from '../../../context/AppContext';
 import { apiClient } from '../../../api';
+import { useOptionalPermissions } from '../../../context/PermissionsContext';
 
-jest.mock('../../../context/AppContext', () => ({
-  useApp: jest.fn(),
+jest.mock('../../../context/PermissionsContext', () => ({
+  useOptionalPermissions: jest.fn(),
 }));
 
 jest.mock('../../../api', () => ({
@@ -15,14 +15,12 @@ jest.mock('../../../api', () => ({
   },
 }));
 
-const mockedUseApp = useApp as jest.Mock;
 const mockedGet = apiClient.get as jest.Mock;
+const mockedPermissions = useOptionalPermissions as jest.Mock;
 
-const withFlag = (enabled?: boolean) =>
-  mockedUseApp.mockReturnValue({
-    state: {
-      settings: { feature_flags: enabled === undefined ? {} : { mediator_federation: enabled } },
-    },
+const withMediatorView = (allowed: boolean) =>
+  mockedPermissions.mockReturnValue({
+    hasPermission: (feature: string) => allowed && feature === 'mediators.view',
   });
 
 const renderStep = (onNext = jest.fn()) =>
@@ -31,18 +29,18 @@ const renderStep = (onNext = jest.fn()) =>
 describe('EnterDetailsStep mediator picker', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    withMediatorView(true);
   });
 
-  it('is hidden and loads no mediators while the flag is off', () => {
-    withFlag(undefined);
+  it('is hidden and loads no mediators without the mediators.view permission', () => {
+    withMediatorView(false);
     renderStep();
 
     expect(screen.queryByTestId('wizard-oob-acceptor-mediator')).not.toBeInTheDocument();
     expect(mockedGet).not.toHaveBeenCalled();
   });
 
-  it('lists only active, registered mediators while the flag is on', async () => {
-    withFlag(true);
+  it('lists only active, registered mediators', async () => {
     mockedGet.mockResolvedValue({
       data: [
         { id: 'm-ok', name: 'Own mediator', status: 'active', registered: true },
@@ -65,7 +63,6 @@ describe('EnterDetailsStep mediator picker', () => {
   });
 
   it('says so when no mediator can be selected', async () => {
-    withFlag(true);
     mockedGet.mockResolvedValue({ data: [] });
     renderStep();
 
@@ -73,7 +70,6 @@ describe('EnterDetailsStep mediator picker', () => {
   });
 
   it('says so when the mediators cannot be loaded', async () => {
-    withFlag(true);
     mockedGet.mockRejectedValue(new Error('forbidden'));
     renderStep();
 
@@ -84,7 +80,6 @@ describe('EnterDetailsStep mediator picker', () => {
   });
 
   it('ignores a response that is not a list', async () => {
-    withFlag(true);
     mockedGet.mockResolvedValue({ data: { error: 'unexpected' } });
     renderStep();
 
@@ -92,7 +87,6 @@ describe('EnterDetailsStep mediator picker', () => {
   });
 
   it('passes the selected mediator id on', async () => {
-    withFlag(true);
     mockedGet.mockResolvedValue({
       data: [{ id: 'm-ok', name: 'Own mediator', status: 'active', registered: true }],
     });
@@ -110,10 +104,37 @@ describe('EnterDetailsStep mediator picker', () => {
   });
 });
 
+describe('EnterDetailsStep mediator permission change', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    withMediatorView(true);
+  });
+
+  it('does not pass a mediator chosen before the permission was lost', async () => {
+    mockedGet.mockResolvedValue({
+      data: [{ id: 'm-ok', name: 'Own mediator', status: 'active', registered: true }],
+    });
+    const onNext = jest.fn();
+    const { rerender } = render(<EnterDetailsStep onNext={onNext} onCancel={jest.fn()} />);
+    await screen.findByRole('option', { name: 'Own mediator' });
+    fireEvent.change(screen.getByTestId('wizard-oob-acceptor-mediator'), {
+      target: { value: 'm-ok' },
+    });
+
+    withMediatorView(false);
+    rerender(<EnterDetailsStep onNext={onNext} onCancel={jest.fn()} />);
+    fireEvent.change(screen.getByLabelText(/Gateway Name/), { target: { value: 'Partner' } });
+    fireEvent.click(screen.getByRole('button', { name: /Next/ }));
+
+    await waitFor(() => expect(onNext).toHaveBeenCalledWith('Partner', '', 'web', ''));
+  });
+});
+
 describe('EnterDetailsStep wording', () => {
   beforeEach(() => {
     jest.clearAllMocks();
-    withFlag(undefined);
+    withMediatorView(true);
+    mockedGet.mockResolvedValue({ data: [] });
   });
 
   it('keeps the gateway wording by default', () => {

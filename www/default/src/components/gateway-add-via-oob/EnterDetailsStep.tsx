@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { apiClient } from '../../api';
 import { AppButton } from '../shared/AppButton';
-import { useApp } from '../../context/AppContext';
+import { useOptionalPermissions } from '../../context/PermissionsContext';
 
 interface Mediator {
   id: string;
@@ -59,11 +59,10 @@ const EnterDetailsStep: React.FC<EnterDetailsStepProps> = ({
   const [mediators, setMediators] = useState<Mediator[]>([]);
   const [mediatorsLoadFailed, setMediatorsLoadFailed] = useState(false);
   const [error, setError] = useState('');
-  const { state } = useApp();
-  const mediatorFederationEnabled = state.settings?.feature_flags?.mediator_federation === true;
+  const canViewMediators = useOptionalPermissions()?.hasPermission('mediators.view') ?? false;
 
   useEffect(() => {
-    if (!mediatorFederationEnabled) return;
+    if (!canViewMediators) return;
     apiClient
       .get('/mediators')
       .then(response => {
@@ -74,7 +73,7 @@ const EnterDetailsStep: React.FC<EnterDetailsStepProps> = ({
         setMediators([]);
         setMediatorsLoadFailed(true);
       });
-  }, [mediatorFederationEnabled]);
+  }, [canViewMediators]);
 
   const registeredMediators = mediators.filter(m => m.registered && m.status === 'active');
 
@@ -86,7 +85,7 @@ const EnterDetailsStep: React.FC<EnterDetailsStepProps> = ({
       return;
     }
 
-    onNext(name.trim(), description.trim(), didMethod, acceptorMediatorId);
+    onNext(name.trim(), description.trim(), didMethod, canViewMediators ? acceptorMediatorId : '');
   };
 
   return (
@@ -168,7 +167,7 @@ const EnterDetailsStep: React.FC<EnterDetailsStepProps> = ({
             </small>
           </div>
 
-          {mediatorFederationEnabled && (
+          {canViewMediators && (
             <div className="mb-3">
               <label htmlFor="acceptorMediatorId">Mediator for this connection (Optional)</label>
               <select
@@ -204,8 +203,9 @@ const EnterDetailsStep: React.FC<EnterDetailsStepProps> = ({
               )}
               <small className="form-text text-muted d-block">
                 By default the permanent connection is homed on the inviter's mediator. Selecting
-                one of your own active, registered mediators homes it there instead. Experimental:
-                requests between gateways on different mediators are not relayed yet.
+                one of your own active, registered mediators homes it there instead. Requests
+                between gateways on different mediators arrive only when both mediators relay, which
+                needs mediator v0.33.2 or later.
               </small>
             </div>
           )}

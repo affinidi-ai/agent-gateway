@@ -3591,7 +3591,7 @@ Settings → **Admin** → **Feature Flags** is a table of the shared `FeatureFl
   gated: its sidebar entry and `/x402payments` need only
   `payments.view`, so the ledger and the legacy x402/MPP list stay readable with the flag off;
   only its empty state changes, naming the flag instead of the Payment element.
-  Like `mediator_federation`, it is
+  Like `policy_input_capture`, it is
   system-only: a user's own flag overrides never change it, so the UI always matches the gateway,
   which refuses to add a payment gateway while it is off. The gateway turns it on at startup when a
   payment gateway already exists and no operator has set it either way. The Connections permission
@@ -3603,11 +3603,13 @@ Settings → **Admin** → **Feature Flags** is a table of the shared `FeatureFl
   (`policyInputCaptureEnabled`, `usePolicyInputCaptureFlag`), never inline. The gateway checks the
   same system flag: it refuses a listen while the flag is off and stops every listen at the next
   keep-alive check after it is turned off.
-- `mediator_federation` is default off and experimental. On, the Connect via OOB wizard's
-  details step (`gateway-add-via-oob/EnterDetailsStep.tsx`) shows a mediator picker
-  (`wizard-oob-acceptor-mediator`) that lists only mediators with `status === 'active'` and
-  `registered` true, and sends the choice as `acceptor_mediator_id`; the default option
-  sends nothing. When the list is empty it shows `wizard-oob-acceptor-mediator-empty`, and
+- Not a flag: the Connect via OOB wizard's details step
+  (`gateway-add-via-oob/EnterDetailsStep.tsx`) shows a mediator picker
+  (`wizard-oob-acceptor-mediator`) only to users with `mediators.view`, since it reads
+  `/mediators`; without it the picker is hidden and nothing is fetched. The gating is a UI choice:
+  the API accepts `acceptor_mediator_id` from any caller who may connect a gateway. It lists only mediators
+  with `status === 'active'` and `registered` true, and sends the choice as
+  `acceptor_mediator_id`; the default option sends nothing. When the list is empty it shows `wizard-oob-acceptor-mediator-empty`, and
   when `/mediators` fails, `wizard-oob-acceptor-mediator-load-error`.
 
 ## Restore from backup
