@@ -2928,6 +2928,10 @@ pub struct ConfigFilePaths {
     #[serde(default = "crate::auth::auth_config::default_saml_config_path")]
     pub saml: String,
 
+    /// OpenID Connect sign-in configuration file path (the OpenID provider, client and role mapping)
+    #[serde(default = "crate::auth::auth_config::default_oidc_config_path")]
+    pub oidc: String,
+
     /// x402 payment configuration file path - defines blockchain networks, recipients, and payment settings
     #[serde(default = "default_payment_policy_path")]
     pub x402: String,
@@ -2955,6 +2959,7 @@ impl Default for ConfigFilePaths {
             rbac: default_rbac_config_path(),
             limits: default_limits_config_path(),
             saml: crate::auth::auth_config::default_saml_config_path(),
+            oidc: crate::auth::auth_config::default_oidc_config_path(),
             x402: default_payment_policy_path(),
             x402_proxy: default_x402_proxy_config_path(),
             test_endpoints: default_test_endpoints_config_path(),
@@ -3305,9 +3310,14 @@ pub struct BootstrapConfig {
     #[serde(default = "default_true")]
     pub websocket_require_auth: bool,
 
-    /// Session timeout in minutes (applies to both passkey and SAML)
+    /// Session timeout in minutes (applies in every authentication mode: passkey, SAML and OIDC)
     #[serde(default = "default_session_timeout_minutes")]
     pub session_timeout_minutes: u64,
+
+    /// Longest a dashboard session lasts after sign-in, in minutes, however active it stays
+    /// (1 to 1440, default 720)
+    #[serde(default = "default_session_max_lifetime_minutes")]
+    pub session_max_lifetime_minutes: u64,
 
     /// WebSocket broadcast channel buffer size (default: 500)
     #[serde(default = "default_websocket_broadcast_buffer")]
@@ -3321,7 +3331,7 @@ pub struct BootstrapConfig {
     #[serde(default = "default_metrics_cache_ttl")]
     pub metrics_cache_ttl_seconds_legacy: u64,
 
-    /// Authentication mode (passkey or saml)
+    /// Authentication mode (passkey, saml or oidc)
     #[serde(default)]
     pub auth_mode: crate::auth::auth_config::AuthMode,
 
@@ -3611,6 +3621,10 @@ fn default_x402_proxy_config_path() -> String {
 #[allow(dead_code)]
 fn default_session_timeout_minutes() -> u64 {
     20 // 20 minutes
+}
+
+fn default_session_max_lifetime_minutes() -> u64 {
+    crate::auth::session::DEFAULT_SESSION_LIFETIME_MINUTES
 }
 
 fn default_websocket_broadcast_buffer() -> usize {
