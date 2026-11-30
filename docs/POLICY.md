@@ -914,15 +914,18 @@ card path (the path without its query), or a `GET` of the surface's configured c
 that is sent to the card URL, skips the policy. Any other method to a card path, and a
 configured card location sent to an ordinary Target route, are checked. Other discovery
 documents and an extended agent card are checked. A surface with a `fabric://` Target checks
-every body the peer gateway sends back that it relays to the caller: the answer, a `402`
-payment challenge, and, on an MCP surface, a JSON-RPC body the peer marks with an `error` field.
+every body of a buffered answer the peer gateway sends back that it relays to the caller: the
+answer, a `402` payment challenge, and, on an MCP surface, a JSON-RPC body the peer marks with an
+`error` field. On a modern MCP response it checks the complete result only, as on every other
+path.
 For any other answer marked with an `error` field the sending gateway writes its own JSON error,
 which carries the peer's `error` text (and on an A2A surface the peer's status), and checks that.
 Some of the peer gateway's own refusals carry the mark, such as its policy, Fabric admission and
 egress refusals; others, such as its rate limit (`429`) and its payment challenge (`402`), do
 not, and reach the policy as they come. Either way the sending surface's response policy checks
-them, as error answers (`input.response.is_error`), so a policy that denies by default refuses
-them with its own `403`. Such a policy should allow the answers its callers need, for example by
+them, as error answers (`input.response.is_error`, true for a status of `400` or above and for a
+JSON body with a non-null `error`, such as a JSON-RPC error sent with `200`, on every path), so
+a policy that denies by default refuses them with its own `403`. Such a policy should allow the answers its callers need, for example by
 `input.response.status_code`, to keep a peer's payment challenge (`402`), its retry hint
 (`429`) or a payment it holds for review (a `202` that carries a body). A refusal by the sending surface does not void a payment the receiving surface already
 captured for the answer. A denied answer is refused with `403 response_policy_denied`,

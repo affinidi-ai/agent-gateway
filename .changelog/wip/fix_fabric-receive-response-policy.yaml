@@ -1,7 +1,16 @@
 branch: fix/fabric-receive-response-policy
 changes:
   added: []
-  changed: []
+  changed:
+    - timestamp: '2026-11-30T12:00:00Z'
+      title: Mark a JSON-RPC error sent with 200 as an error answer to a response policy
+      description: >-
+        input.response.is_error is now also true for a whole answer whose JSON body carries a
+        non-null error, such as a JSON-RPC error sent with status 200, as it already was for an
+        event of an event stream; before, only a status of 400 or above made it an error. This
+        holds on every path, direct and over Fabric, so a peer gateway's MCP Proxy refusal reaches
+        the sending surface's response policy as an error answer. Review a response policy that
+        tells answers apart by input.response.is_error.
   fixed:
     - timestamp: '2026-11-25T18:00:00Z'
       title: Mark policy decisions on requests received over Fabric as via Fabric
@@ -38,12 +47,13 @@ changes:
     - timestamp: '2026-11-25T18:00:00Z'
       title: Apply the response policy of a surface with a fabric:// Target
       description: >-
-        A surface whose Target is fabric:// now runs its own response policy on every body the peer
-        gateway sends back that it relays to the caller (the answer, a 402 payment challenge, and
-        on MCP a JSON-RPC error body, and the error the gateway writes with the peer's error text),
-        refusing it with 403 response_policy_denied when the policy denies it. Before, the sending
-        surface's own response policy never ran on these. Only the peer's empty 202
-        acknowledgement of a notification is not checked. A response policy already set on such a
+        A surface whose Target is fabric:// now runs its own response policy on every body of a
+        buffered answer the peer gateway sends back that it relays to the caller (the answer, a 402
+        payment challenge, and on MCP a JSON-RPC error body, and the error the gateway writes with
+        the peer's error text), refusing it with 403 response_policy_denied when the policy denies
+        it. Before, the sending surface's own response policy never ran on these. The peer's empty
+        202 acknowledgement of a notification is not checked, and on a modern MCP response only the
+        complete result is checked, as on every other path. A response policy already set on such a
         surface starts running on upgrade, including on the peer gateway's own refusals, its 429
         rate limit, its 402 payment challenge and a payment it holds for review, so review it
         first: a policy that denies by default should allow those answers, for example by

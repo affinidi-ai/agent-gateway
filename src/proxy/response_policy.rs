@@ -218,16 +218,24 @@ pub fn denied_response() -> axum::response::Response {
 }
 
 /// What a response policy sees of a Target answer with `status`, `body` and `content_type`.
+/// It is an error answer when the status is `400` or above or, as for an event of an event
+/// stream, when its JSON body carries a non-null `error`, such as a JSON-RPC error sent with
+/// `200`.
 pub fn response_context(
     status: u16,
     body: &[u8],
     content_type: Option<&str>,
 ) -> ResponseContext {
+    let body: Option<Value> = serde_json::from_slice(body).ok();
     ResponseContext {
         status_code: status,
-        body: serde_json::from_slice(body).ok(),
+        is_error: status >= 400
+            || body
+                .as_ref()
+                .and_then(|body| body.get("error"))
+                .is_some_and(|error| !error.is_null()),
+        body,
         content_type: content_type.map(str::to_string),
-        is_error: status >= 400,
         method: None,
     }
 }
@@ -1224,6 +1232,16 @@ mod tests {
     fn a_target_error_status_is_an_error_response() {
         assert!(response_context(502, b"{}", None).is_error);
         assert!(!response_context(200, b"{}", None).is_error);
+    }
+
+    #[test]
+    fn a_json_rpc_error_sent_with_200_is_an_error_response() {
+        let error = br#"{"jsonrpc":"2.0","id":7,"error":{"code":-32000,"message":"Response blocked"}}"#;
+        let result = br#"{"jsonrpc":"2.0","id":7,"result":{},"error":null}"#;
+
+        assert!(response_context(200, error, Some("application/json")).is_error);
+        assert!(!response_context(200, result, Some("application/json")).is_error);
+        assert!(!response_context(200, b"not json", None).is_error);
     }
 
     #[test]
