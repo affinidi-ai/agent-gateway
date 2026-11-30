@@ -1224,28 +1224,40 @@ gateway restored from it accepts the tokens the original issued.
 
 The gateway reads the key file again, without a restart, on `POST /v1/config/reload` (after
 the surfaces are reloaded), when a Standby becomes Active (before it reports ready), and when a
-Transit Point request carries a token whose `kid` names another key. That request is still
-refused, and the read runs in the background: one at a time, and no sooner than 30 seconds
-after the last read that found a key, or 5 seconds after one that did not. A reload or a
-promotion waits at most 10 seconds for the read and then goes on, and what
-`POST /v1/config/reload` answers does not depend on it. A read never creates, removes,
-rewrites, encrypts or restricts the key file; that happens only at startup, as above. With
+Transit Point request carries a token whose `kid` names another key. On a Transit Point that
+requires a transit token that request is still refused; on one that does not
+(`require_transit_token: false`) the token is ignored and the request is served without its
+caller context, as for any token that does not verify. The read runs in the background: one at
+a time, given up after 10 seconds, and no sooner than 30 seconds after the last read that found
+a key, 5 seconds after one that did not, or 5 seconds after one was given up. A reload or a
+promotion waits at most 10 seconds for the read and then goes on. A read that was given up keeps
+running until the storage answers, and until then no other read starts: every reload in that
+time keeps the current key. When the key could not be read, or the read was given up or is
+still stuck, a `POST /v1/config/reload` that otherwise succeeds still answers `200` and its
+`warning` says "The transit token signing key was not reloaded; the current key stays in use",
+after any other warning. A read
+never creates, removes, rewrites, encrypts or restricts the key file; that happens only at
+startup, as above. A key read from a file readable beyond its owner, or from the plaintext file
+while encryption at rest is on, is still used, and the read logs a warning naming the file. With
 encryption at rest on it reads `transit_token_key.json.enc` when it exists and the plaintext
 file otherwise; with it off it reads the plaintext file, and finding only the `.enc` file is a
-failure. A file that is missing, empty, unreadable or damaged, or a read a reload or a
-promotion stops waiting for, keeps the current key and logs a warning, and the gateway keeps
+failure. A file that is missing, empty, unreadable or damaged, or a read that is given up, keeps
+the current key and logs a warning, and the gateway keeps
 serving. A file whose `kid` differs from the current one replaces the key, logged as a warning
 naming both `kid`s, and every token signed with the previous key is refused from then on, so a
 managed agent holding one is refused until it is issued a new token. The gateway accepts one
 key at a time. A file that keeps the current `kid` is ignored, even with another secret, so a
 replacement key always needs a new `kid`. With encryption at rest off, replace the key by
 writing a complete new owner-only file in the `vc_keys` directory the instances share under a
-name that starts with `transit_token_key.json`, such as `transit_token_key.json.new` (portable
-backups leave out every file with that prefix), a JSON object with only `kid` (1 to 64
+name that starts with `transit_token_key.json`, such as `transit_token_key.json.new` (the
+support export, `.atgx`, leaves out every file with that prefix; a staged file left in
+`vc_keys` goes into a portable backup when `vc_keys` is under `_storage`), a JSON object with only `kid` (1 to 64
 letters, digits, `-` or `_`) and `key` (64 hexadecimal characters), renaming it to
-`transit_token_key.json`, then calling `POST /v1/config/reload` on every instance. An instance
-that is not called reads the key when it is promoted or when a token signed with the new key
-reaches it. With encryption at rest on, a read keeps reading
+`transit_token_key.json`, then calling `POST /v1/config/reload` on every instance that issues
+or accepts transit tokens. An instance that is not called reads the key when it is promoted or
+when a token signed with the new key reaches it, and until then keeps signing with the previous
+`kid`: the instances that already hold the new key refuse those tokens, and their own read on
+that `kid` finds the new key again and changes nothing. With encryption at rest on, a read keeps reading
 `transit_token_key.json.enc`, so replace the key by stopping every instance, deleting both
 `transit_token_key.json` and `transit_token_key.json.enc`, and starting them again.
 

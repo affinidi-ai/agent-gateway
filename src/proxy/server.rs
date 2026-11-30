@@ -256,25 +256,19 @@ pub fn get_transit_token_issuer() -> Option<Arc<crate::proxy::transit_token::Tra
         .cloned()
 }
 
-const TRANSIT_KEY_RELOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-
 /// Re-read the transit token signing key, giving up after
-/// `TRANSIT_KEY_RELOAD_TIMEOUT` so a stalled key directory cannot hold a
-/// reload or a promotion. Best effort: the current key stays in use on failure.
-pub async fn reload_transit_token_key_best_effort() {
+/// [`TRANSIT_KEY_RELOAD_TIMEOUT`](crate::proxy::transit_token::TRANSIT_KEY_RELOAD_TIMEOUT) so a
+/// stalled key directory cannot hold a reload or a promotion. Best effort: the current key stays in
+/// use on failure. Returns `true` when the key could not be read or the read was given up; a key
+/// that is unchanged, or no issuer installed, is not a failure.
+pub async fn reload_transit_token_key_best_effort() -> bool {
     let Some(issuer) = get_transit_token_issuer() else {
-        return;
+        return false;
     };
-    if tokio::time::timeout(TRANSIT_KEY_RELOAD_TIMEOUT, issuer.reload_key())
+    issuer
+        .reload_key_within(crate::proxy::transit_token::TRANSIT_KEY_RELOAD_TIMEOUT)
         .await
-        .is_err()
-    {
-        warn!(
-            target: "transit_token",
-            "Transit token key reload timed out after {}s; keeping the current key",
-            TRANSIT_KEY_RELOAD_TIMEOUT.as_secs()
-        );
-    }
+        == crate::proxy::transit_token::KeyReload::NotReloaded
 }
 
 /// Build the AP `listen_address` shown in the Tasks UI by appending the

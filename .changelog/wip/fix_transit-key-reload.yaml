@@ -14,7 +14,8 @@ changes:
         background when a Transit Point request carries a token naming another
         key, at most once every 30 seconds (5 seconds after a failed read). A
         reload never creates, removes or rewrites the key file, and a missing or
-        damaged file keeps the current key.
+        damaged file keeps the current key, which POST /v1/config/reload reports
+        in its warning.
   removed: []
   security: []
   breaking: []

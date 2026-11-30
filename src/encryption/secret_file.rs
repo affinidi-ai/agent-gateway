@@ -704,47 +704,102 @@ pub async fn read_secret_file(path: &Path) -> Result<Option<String>> {
 /// exists, as [`read_secret_file`] reads it, and the plaintext otherwise. `None` when no key file
 /// exists or the one read is empty; an error, naming the key with `name`, when the content does not
 /// decrypt or parse, or when only the `.enc` sibling exists and encryption at rest is disabled.
+/// A key read from a file readable beyond its owner, or from the plaintext file while encryption at
+/// rest is on, is still returned, with a warning naming the file.
 pub async fn read_key<K>(
     path: &Path,
     name: &str,
     parse: impl Fn(&str) -> Result<K>,
 ) -> Result<Option<K>> {
     let enc_path = secret_enc_path(path);
-    let stored = match active_encryption() {
+    let encrypted = active_encryption();
+    let (stored, read_from) = match &encrypted {
         Some(service) => match read_if_present(&enc_path)
             .await
             .with_context(|| format!("Failed to read encrypted secret file {}", enc_path.display()))?
         {
             Some(ciphertext) if ciphertext.is_empty() => return Ok(None),
-            Some(ciphertext) => service
-                .decrypt_string(ciphertext)
-                .with_context(|| format!("Failed to decrypt the {} {}", name, enc_path.display()))?,
-            None => read_if_present(path)
-                .await
-                .with_context(|| format!("Failed to read secret file {}", path.display()))?
-                .unwrap_or_default(),
+            Some(ciphertext) => (
+                service
+                    .decrypt_string(ciphertext)
+                    .with_context(|| format!("Failed to decrypt the {} {}", name, enc_path.display()))?,
+                enc_path.as_path(),
+            ),
+            None => (
+                read_if_present(path)
+                    .await
+                    .with_context(|| format!("Failed to read secret file {}", path.display()))?
+                    .unwrap_or_default(),
+                path,
+            ),
         },
         None => match read_if_present(path)
             .await
             .with_context(|| format!("Failed to read secret file {}", path.display()))?
         {
-            Some(content) => content,
-            None if enc_path.exists() => anyhow::bail!(
-                "The {} {} exists only as an encrypted sibling ({}) but encryption at rest is disabled",
-                name,
-                path.display(),
-                enc_path.display()
-            ),
-            None => return Ok(None),
+            Some(content) => (content, path),
+            None => {
+                let encrypted_only = tokio::fs::try_exists(&enc_path)
+                    .await
+                    .with_context(|| format!("Failed to check for encrypted secret file {}", enc_path.display()))?;
+                if !encrypted_only {
+                    return Ok(None);
+                }
+                crate::metrics::backends::prometheus::track_storage_load_error(
+                    "secret_file",
+                    "encrypted_but_encryption_disabled",
+                );
+                anyhow::bail!(
+                    "The {} {} exists only as an encrypted sibling ({}) but encryption at rest is disabled",
+                    name,
+                    path.display(),
+                    enc_path.display()
+                );
+            }
         },
     };
     let stored = zeroize::Zeroizing::new(stored);
     if stored.is_empty() {
         return Ok(None);
     }
-    parse(&stored)
-        .map(Some)
-        .with_context(|| format!("Invalid {} in {}", name, path.display()))
+    let key = parse(&stored).with_context(|| format!("Invalid {} in {}", name, path.display()))?;
+    warn_if_key_file_readable_beyond_owner(read_from, name).await;
+    if encrypted.is_some() && read_from == path {
+        warn!(
+            path = %path.display(),
+            "The {} was read from its plaintext file while encryption at rest is on; it is migrated to \
+             the encrypted file only at startup",
+            name
+        );
+    }
+    Ok(Some(key))
+}
+
+/// Warns when the key file `path` is readable beyond its owner. Changes nothing, and a file whose
+/// mode cannot be read is not warned about.
+async fn warn_if_key_file_readable_beyond_owner(
+    path: &Path,
+    name: &str,
+) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let Ok(metadata) = tokio::fs::metadata(path).await else {
+            return;
+        };
+        let mode = metadata.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            warn!(
+                path = %path.display(),
+                mode = format!("{mode:o}"),
+                "The {} file is readable beyond its owner; it is restricted to its owner only at startup",
+                name
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (path, name);
 }
 
 /// How long a key file that cannot be read or does not parse is read again before it is refused.

@@ -74,7 +74,29 @@ Feature: MCP Transit Point forwarding
     Then the response status is 200
     And MCP server "bravo" received MCP method "tools/list"
 
-  Scenario: A transit token signed with the replaced key's predecessor is refused after a configuration reload
+  Scenario: A replaced transit token key is used after a request names it, without a configuration reload
+    Given Transit Point "alpha" requires a transit token
+    And managed agent "example-agent" holds the transit token the Access Point gave it
+    And the gateway's transit token key file has been replaced with a new key
+    And managed agent "example-agent" holds its transit token signed again with the key on disk
+    And Transit Point "alpha" has refused managed agent "example-agent"'s transit token
+    When managed agent "example-agent" keeps asking for available tools through Transit Point "alpha" with its transit token while it is refused
+    Then the response status is 200
+    And MCP server "bravo" received MCP method "tools/list"
+
+  Scenario: A replaced transit token key is used once a Standby gateway becomes Active
+    Given the gateway runs in Standby
+    And the gateway logs its audit events
+    And Transit Point "alpha" requires a transit token
+    And managed agent "example-agent" holds the transit token the Access Point gave it
+    And the gateway's transit token key file has been replaced with a new key
+    And managed agent "example-agent" holds its transit token signed again with the key on disk
+    And the gateway has become Active
+    When managed agent "example-agent" asks for available tools through Transit Point "alpha" with its transit token
+    Then the response status is 200
+    And MCP server "bravo" received MCP method "tools/list"
+
+  Scenario: A transit token signed with the previous key is refused after a configuration reload
     Given Transit Point "alpha" requires a transit token
     And managed agent "example-agent" holds the transit token the Access Point gave it
     And the gateway's transit token key file has been replaced with a new key
@@ -82,6 +104,16 @@ Feature: MCP Transit Point forwarding
     When managed agent "example-agent" asks for available tools through Transit Point "alpha" with its transit token
     Then the response status is 401
     And MCP server "bravo" was not called
+
+  Scenario: A damaged transit token key file keeps the current key after a configuration reload
+    Given Transit Point "alpha" requires a transit token
+    And managed agent "example-agent" holds the transit token the Access Point gave it
+    And the gateway's transit token key file has been replaced with damaged content
+    And the operator has reloaded the configuration
+    When managed agent "example-agent" asks for available tools through Transit Point "alpha" with its transit token
+    Then the response status is 200
+    And MCP server "bravo" received MCP method "tools/list"
+    And the configuration reload warned that the transit token signing key was not reloaded
 
   Scenario: A transit token issued for another surface does not open a Transit Point
     Given Transit Point "alpha" requires a transit token

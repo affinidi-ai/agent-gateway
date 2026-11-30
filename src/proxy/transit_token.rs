@@ -17,6 +17,7 @@ use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, deco
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::OwnedMutexGuard;
 use tokio::time::Instant;
@@ -34,9 +35,24 @@ const KEY_NAME: &str = "transit token signing key";
 /// How long after a reload that read a key another reload triggered by an unknown `kid` waits.
 const RELOAD_INTERVAL_AFTER_READ: Duration = Duration::from_secs(30);
 
-/// How long after a reload that found no readable key another reload triggered by an unknown
-/// `kid` waits.
+/// How long after a reload that found no readable key ended, or after one was given up, another
+/// reload triggered by an unknown `kid` waits.
 const RELOAD_INTERVAL_AFTER_FAILURE: Duration = Duration::from_secs(5);
+
+/// How long a reload of the key file may run before it is given up and the current key kept.
+pub(crate) const TRANSIT_KEY_RELOAD_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What a reload of the transit token signing key did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyReload {
+    /// The key on disk names another `kid` and is in use from now on.
+    Replaced,
+    /// The key on disk is the current one, or the issuer has no key directory.
+    Unchanged,
+    /// No key could be read, the read was given up, or an earlier read has not ended; the current
+    /// key stays in use.
+    NotReloaded,
+}
 
 /// The HS256 key transit tokens are signed with, and the `kid` that names it in every token.
 #[derive(Clone)]
@@ -241,11 +257,31 @@ pub struct TransitTokenIssuer {
     gateway_id: String,
 }
 
-/// The current signing key, and the lock that serialises its reloads, holding the earliest time a
-/// reload triggered by an unknown `kid` may start.
+/// The current signing key, the lock that serialises its reloads, holding the earliest time a
+/// reload triggered by an unknown `kid` may start, and whether a read of the key file is still
+/// running, including one a reload gave up on.
 struct IssuerKey {
     current: parking_lot::RwLock<Arc<TransitTokenKey>>,
     reload: Arc<tokio::sync::Mutex<Option<Instant>>>,
+    read_running: Arc<AtomicBool>,
+}
+
+/// Clears the read-running flag when the read of the key file ends, however it ends.
+struct ReadRunning(Arc<AtomicBool>);
+
+impl Drop for ReadRunning {
+    fn drop(&mut self) {
+        self.0
+            .store(false, Ordering::Release);
+    }
+}
+
+fn warn_reload_given_up(timeout: Duration) {
+    tracing::warn!(
+        target: "transit_token",
+        "Transit token key reload was given up after {}s; keeping the current key",
+        timeout.as_secs()
+    );
 }
 
 impl TransitTokenIssuer {
@@ -258,6 +294,7 @@ impl TransitTokenIssuer {
             shared: Arc::new(IssuerKey {
                 current: parking_lot::RwLock::new(Arc::new(key)),
                 reload: Arc::new(tokio::sync::Mutex::new(None)),
+                read_running: Arc::new(AtomicBool::new(false)),
             }),
             key_directory: None,
             gateway_id,
@@ -286,20 +323,40 @@ impl TransitTokenIssuer {
         *self.shared.current.write() = Arc::new(key);
     }
 
-    /// Re-read the key from the key directory and sign and accept tokens with it from now on.
-    /// Returns whether the key changed. A key file that is missing, empty or unreadable keeps the
-    /// current key and is logged. Waits for a reload already running, then reads the disk again.
-    pub async fn reload_key(&self) -> bool {
+    /// [`Self::reload_key_within`] with no time limit, returning whether the key was replaced.
+    #[cfg(test)]
+    async fn reload_key(&self) -> bool {
         let mut guard = Arc::clone(&self.shared.reload)
             .lock_owned()
             .await;
         self.reload_locked(&mut guard)
             .await
+            == KeyReload::Replaced
+    }
+
+    /// Re-read the key from the key directory and sign and accept tokens with it from now on,
+    /// giving up after `timeout` so a stalled key directory or a reload already running cannot hold
+    /// the caller. A key file that is missing, empty or unreadable keeps the current key and is
+    /// logged. Waits for a reload already running, then reads the disk again. The current key stays
+    /// in use when it gives up, which counts as [`KeyReload::NotReloaded`].
+    pub(crate) async fn reload_key_within(
+        &self,
+        timeout: Duration,
+    ) -> KeyReload {
+        let deadline = Instant::now() + timeout;
+        let Ok(mut guard) = tokio::time::timeout_at(deadline, Arc::clone(&self.shared.reload).lock_owned()).await
+        else {
+            warn_reload_given_up(timeout);
+            return KeyReload::NotReloaded;
+        };
+        self.reload_locked_until(&mut guard, deadline, timeout)
+            .await
     }
 
     /// Start a reload in the background after a token named a key this issuer does not hold.
     /// Does nothing without a key directory or a Tokio runtime, while a reload runs, or before the
-    /// wait set by the last reload has passed. Returns the reload task when one was started.
+    /// wait set by the last reload has passed. The reload is given up after
+    /// [`TRANSIT_KEY_RELOAD_TIMEOUT`]. Returns the reload task when one was started.
     fn reload_on_miss(&self) -> Option<tokio::task::JoinHandle<()>> {
         self.key_directory.as_ref()?;
         let runtime = tokio::runtime::Handle::try_current().ok()?;
@@ -312,19 +369,73 @@ impl TransitTokenIssuer {
         let issuer = self.clone();
         Some(runtime.spawn(async move {
             issuer
-                .reload_locked(&mut guard)
+                .reload_locked_until(
+                    &mut guard,
+                    Instant::now() + TRANSIT_KEY_RELOAD_TIMEOUT,
+                    TRANSIT_KEY_RELOAD_TIMEOUT,
+                )
                 .await;
+        }))
+    }
+
+    /// [`Self::reload_locked`], given up at `deadline`. A reload given up waits
+    /// [`RELOAD_INTERVAL_AFTER_FAILURE`] from that moment before a miss may start another.
+    async fn reload_locked_until(
+        &self,
+        next_allowed: &mut OwnedMutexGuard<Option<Instant>>,
+        deadline: Instant,
+        timeout: Duration,
+    ) -> KeyReload {
+        let reloaded = tokio::time::timeout_at(deadline, self.reload_locked(next_allowed)).await;
+        match reloaded {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                **next_allowed = Some(Instant::now() + RELOAD_INTERVAL_AFTER_FAILURE);
+                warn_reload_given_up(timeout);
+                KeyReload::NotReloaded
+            }
+        }
+    }
+
+    /// Reads the key file in a task of its own, so a read a reload gives up on keeps running to its
+    /// end rather than being dropped while a blocking thread still waits on the file. `None`, with
+    /// nothing started, while an earlier read is still running.
+    fn start_key_read(
+        &self,
+        directory: PathBuf,
+    ) -> Option<tokio::task::JoinHandle<Result<Option<TransitTokenKey>>>> {
+        if self
+            .shared
+            .read_running
+            .swap(true, Ordering::AcqRel)
+        {
+            return None;
+        }
+        let running = ReadRunning(Arc::clone(&self.shared.read_running));
+        Some(tokio::spawn(async move {
+            let _running = running;
+            TransitTokenKey::load(&directory).await
         }))
     }
 
     async fn reload_locked(
         &self,
         next_allowed: &mut OwnedMutexGuard<Option<Instant>>,
-    ) -> bool {
+    ) -> KeyReload {
         let Some(directory) = self.key_directory.as_deref() else {
-            return false;
+            return KeyReload::Unchanged;
         };
-        let loaded = TransitTokenKey::load(directory).await;
+        **next_allowed = Some(Instant::now() + RELOAD_INTERVAL_AFTER_FAILURE);
+        let Some(read) = self.start_key_read(directory.to_path_buf()) else {
+            tracing::warn!(
+                directory = %directory.display(),
+                "An earlier read of the transit token signing key has not ended; keeping the current key"
+            );
+            return KeyReload::NotReloaded;
+        };
+        let loaded = read
+            .await
+            .unwrap_or_else(|error| Err(anyhow::anyhow!("the key read task ended without a result: {error}")));
         let interval = match &loaded {
             Ok(Some(_)) => RELOAD_INTERVAL_AFTER_READ,
             _ => RELOAD_INTERVAL_AFTER_FAILURE,
@@ -334,7 +445,7 @@ impl TransitTokenIssuer {
             Ok(Some(key)) => {
                 let old_kid = self.key().kid.clone();
                 if key.kid == old_kid {
-                    return false;
+                    return KeyReload::Unchanged;
                 }
                 tracing::warn!(
                     directory = %directory.display(),
@@ -343,14 +454,14 @@ impl TransitTokenIssuer {
                     "Transit token signing key replaced on disk; tokens signed with the previous key are refused"
                 );
                 self.set_key(key);
-                true
+                KeyReload::Replaced
             }
             Ok(None) => {
                 tracing::warn!(
                     directory = %directory.display(),
                     "No transit token signing key on disk to reload; keeping the current key"
                 );
-                false
+                KeyReload::NotReloaded
             }
             Err(error) => {
                 tracing::warn!(
@@ -358,7 +469,7 @@ impl TransitTokenIssuer {
                     error = %format!("{error:#}"),
                     "Could not reload the transit token signing key; keeping the current key"
                 );
-                false
+                KeyReload::NotReloaded
             }
         }
     }
@@ -492,7 +603,8 @@ impl TransitTokenIssuer {
         encode(&header, claims, &key).context("failed to encode transit token")
     }
 
-    /// [`Self::validate_for_transit_point`] without the surface and Transit Point checks.
+    /// [`Self::validate_for_transit_point`] without the surface and Transit Point checks. A token
+    /// naming another `kid` also starts a rate-limited background re-read of the key file.
     #[cfg(test)]
     pub fn validate(
         &self,
@@ -545,7 +657,8 @@ impl TransitTokenIssuer {
     }
 
     /// Validate a transit token and return the claims. A token whose `kid` does not name this
-    /// issuer's key, or that has none, is refused before its signature is checked. A token is
+    /// issuer's key, or that has none, is refused before its signature is checked; one naming
+    /// another `kid` also starts a rate-limited background re-read of the key file. A token is
     /// accepted any number of times until it expires; one issued in the future, without a token
     /// ID, issued for another surface than `surface_id`, not opening the Transit Point named
     /// `transit_point_name`, or living longer than `allowed_lifetime_secs` is refused, in that
@@ -1340,10 +1453,11 @@ mod tests {
         let mut in_flight = Arc::clone(&issuer.shared.reload)
             .lock_owned()
             .await;
-        assert!(
+        assert_eq!(
             issuer
                 .reload_locked(&mut in_flight)
-                .await
+                .await,
+            KeyReload::Replaced
         );
 
         let manual = tokio::spawn({
@@ -1576,6 +1690,233 @@ mod tests {
                 .expect("the manual reload completes")
         );
         assert_eq!(current_kid(&issuer), "third-kid");
+    }
+
+    #[tokio::test]
+    async fn a_reload_within_a_time_limit_ends_on_the_replaced_key_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = reloading_issuer(dir.path(), "old-kid", [1; 32]);
+        write_key_file(dir.path(), "new-kid", [2; 32]);
+
+        assert_eq!(
+            issuer
+                .reload_key_within(Duration::from_secs(10))
+                .await,
+            KeyReload::Replaced
+        );
+
+        assert_eq!(current_kid(&issuer), "new-kid");
+    }
+
+    #[tokio::test]
+    async fn a_reload_within_a_time_limit_reports_whether_it_read_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = reloading_issuer(dir.path(), "old-kid", [1; 32]);
+        let limit = Duration::from_secs(10);
+
+        assert_eq!(
+            issuer
+                .reload_key_within(limit)
+                .await,
+            KeyReload::Unchanged,
+            "same kid"
+        );
+
+        std::fs::write(dir.path().join(KEY_FILE_NAME), "not json").unwrap();
+        assert_eq!(
+            issuer
+                .reload_key_within(limit)
+                .await,
+            KeyReload::NotReloaded,
+            "damaged"
+        );
+
+        std::fs::remove_file(dir.path().join(KEY_FILE_NAME)).unwrap();
+        assert_eq!(
+            issuer
+                .reload_key_within(limit)
+                .await,
+            KeyReload::NotReloaded,
+            "missing"
+        );
+
+        assert_eq!(
+            test_issuer()
+                .reload_key_within(limit)
+                .await,
+            KeyReload::Unchanged,
+            "no key directory"
+        );
+        assert_eq!(current_kid(&issuer), "old-kid");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reload_within_a_time_limit_gives_up_behind_a_running_reload_and_keeps_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = reloading_issuer(dir.path(), "old-kid", [1; 32]);
+        write_key_file(dir.path(), "new-kid", [2; 32]);
+        let limit = Duration::from_secs(10);
+        let _running = Arc::clone(&issuer.shared.reload)
+            .lock_owned()
+            .await;
+        let started = Instant::now();
+
+        assert_eq!(
+            issuer
+                .reload_key_within(limit)
+                .await,
+            KeyReload::NotReloaded
+        );
+
+        assert!(started.elapsed() >= limit, "{:?}", started.elapsed());
+        assert_eq!(current_kid(&issuer), "old-kid");
+    }
+
+    /// A key directory whose key file is a FIFO nobody writes to, so a read of it blocks until this
+    /// is dropped. Dropping it hands the FIFO and the directory to a detached thread, which opens the
+    /// FIFO for writing, meeting the read whenever it reaches the file and ending it so the runtime
+    /// can shut down, and only then removes the directory; a read that never started leaves only
+    /// that thread and the directory behind.
+    #[cfg(unix)]
+    struct StalledKeyFile {
+        fifo: PathBuf,
+        dir: Option<tempfile::TempDir>,
+    }
+
+    #[cfg(unix)]
+    impl Drop for StalledKeyFile {
+        fn drop(&mut self) {
+            let fifo = self.fifo.clone();
+            let dir = self.dir.take();
+            std::thread::spawn(move || {
+                let _ = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&fifo);
+                drop(dir);
+            });
+        }
+    }
+
+    /// An issuer reloading from a key directory whose key file is stalled; see [`StalledKeyFile`].
+    #[cfg(unix)]
+    fn stalled_issuer() -> (TransitTokenIssuer, StalledKeyFile) {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = reloading_issuer(dir.path(), "old-kid", [1; 32]);
+        let fifo = dir.path().join(KEY_FILE_NAME);
+        std::fs::remove_file(&fifo).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(made.success(), "mkfifo failed: {made}");
+        (issuer, StalledKeyFile { fifo, dir: Some(dir) })
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_reload_given_up_on_a_stalled_key_file_leaves_the_wait_after_a_failed_read() {
+        let (issuer, _stalled) = stalled_issuer();
+        let reload = tokio::spawn({
+            let issuer = issuer.clone();
+            async move {
+                issuer
+                    .reload_key_within(TRANSIT_KEY_RELOAD_TIMEOUT)
+                    .await
+            }
+        });
+        tokio::task::yield_now().await;
+
+        tokio::time::advance(TRANSIT_KEY_RELOAD_TIMEOUT).await;
+
+        assert_eq!(reload.await.unwrap(), KeyReload::NotReloaded);
+        let next_allowed = issuer
+            .shared
+            .reload
+            .try_lock()
+            .expect("a reload given up releases the lock")
+            .expect("a reload given up records when the next may start");
+        assert!(next_allowed > Instant::now(), "the wait runs from the moment the reload was given up");
+        assert!(
+            issuer
+                .reload_on_miss()
+                .is_none(),
+            "no reload may start before the wait has passed"
+        );
+        assert_eq!(current_kid(&issuer), "old-kid");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_reload_while_a_given_up_read_is_still_stuck_starts_no_other_read() {
+        use futures::FutureExt as _;
+
+        let (issuer, _stalled) = stalled_issuer();
+        let first = tokio::spawn({
+            let issuer = issuer.clone();
+            async move {
+                issuer
+                    .reload_key_within(TRANSIT_KEY_RELOAD_TIMEOUT)
+                    .await
+            }
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(TRANSIT_KEY_RELOAD_TIMEOUT).await;
+        assert_eq!(first.await.unwrap(), KeyReload::NotReloaded);
+
+        assert_eq!(
+            issuer
+                .reload_key_within(TRANSIT_KEY_RELOAD_TIMEOUT)
+                .now_or_never(),
+            Some(KeyReload::NotReloaded),
+            "a reload behind a stuck read answers at once, without reading"
+        );
+        assert!(
+            issuer
+                .shared
+                .read_running
+                .load(Ordering::Acquire),
+            "the first read is still the one running"
+        );
+        assert_eq!(current_kid(&issuer), "old-kid");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_reload_started_by_a_miss_on_a_stalled_key_file_releases_the_lock_after_the_limit() {
+        let (issuer, _stalled) = stalled_issuer();
+        let reload = issuer
+            .reload_on_miss()
+            .expect("a reload starts");
+        tokio::task::yield_now().await;
+        assert!(
+            issuer
+                .shared
+                .reload
+                .try_lock()
+                .is_err(),
+            "the reload holds the lock while the read stalls"
+        );
+
+        tokio::time::advance(TRANSIT_KEY_RELOAD_TIMEOUT).await;
+
+        reload
+            .await
+            .expect("the reload task ends");
+        assert!(
+            issuer
+                .shared
+                .reload
+                .try_lock()
+                .is_ok_and(|next_allowed| next_allowed.is_some_and(|next_allowed| next_allowed > Instant::now())),
+            "a reload given up releases the lock and waits from that moment before the next"
+        );
+        assert!(
+            issuer
+                .reload_on_miss()
+                .is_none(),
+            "no reload may start before the wait has passed"
+        );
+        assert_eq!(current_kid(&issuer), "old-kid");
     }
 
     #[test]

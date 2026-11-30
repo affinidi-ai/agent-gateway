@@ -1344,6 +1344,24 @@ async fn managed_agent_holds_a_transit_token_for_another_surface(
 
 #[given("the gateway's transit token key file has been replaced with a new key")]
 fn transit_token_key_file_replaced(world: &mut SurfaceWorld) {
+    let replacement = serde_json::json!({
+        "kid": format!("replaced-{}", hex::encode(rand::random::<[u8; 8]>())),
+        "key": hex::encode(rand::random::<[u8; 32]>()),
+    });
+    replace_transit_token_key_file(world, &replacement.to_string());
+}
+
+#[given("the gateway's transit token key file has been replaced with damaged content")]
+fn transit_token_key_file_damaged(world: &mut SurfaceWorld) {
+    replace_transit_token_key_file(world, "not a transit token key");
+}
+
+/// Replaces the gateway's transit token key file with `content`, staged as an owner-only file
+/// beside it and renamed over it, as an operator replaces the key.
+fn replace_transit_token_key_file(
+    world: &SurfaceWorld,
+    content: &str,
+) {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
 
@@ -1355,10 +1373,6 @@ fn transit_token_key_file_replaced(world: &mut SurfaceWorld) {
         .path()
         .join("_storage/vc_keys");
     let key_file = vc_keys.join("transit_token_key.json");
-    let replacement = serde_json::json!({
-        "kid": format!("replaced-{}", hex::encode(rand::random::<[u8; 8]>())),
-        "key": hex::encode(rand::random::<[u8; 32]>()),
-    });
     let staged = vc_keys.join("transit_token_key.json.new");
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -1366,12 +1380,8 @@ fn transit_token_key_file_replaced(world: &mut SurfaceWorld) {
         .mode(0o600)
         .open(&staged)
         .expect("stage the replacement transit token key");
-    file.write_all(
-        replacement
-            .to_string()
-            .as_bytes(),
-    )
-    .expect("write the replacement transit token key");
+    file.write_all(content.as_bytes())
+        .expect("write the replacement transit token key");
     file.sync_all()
         .expect("flush the replacement transit token key");
     std::fs::rename(&staged, &key_file).expect("replace the transit token key file");
@@ -1390,6 +1400,21 @@ fn managed_agent_holds_its_transit_token_signed_again(
         .clone()
         .expect("the managed agent must hold a transit token");
     world.transit_token = Some(crate::steps::when::reissued_transit_token(world, &token, serde_json::json!({})));
+}
+
+#[given(expr = "Transit Point {string} has refused managed agent {string}'s transit token")]
+async fn transit_point_has_refused_the_transit_token(
+    world: &mut SurfaceWorld,
+    transit_point: String,
+    agent_name: String,
+) {
+    crate::steps::when::ask_for_tools_through_transit_point_with_its_token(world, &agent_name, &transit_point).await;
+    let status = world
+        .caller_response
+        .as_ref()
+        .expect("the Transit Point must answer")
+        .status;
+    assert_eq!(status, 401, "Transit Point {transit_point:?} must refuse the transit token first");
 }
 
 #[given(expr = "managed agent {string} holds a transit token whose signature was altered")]
