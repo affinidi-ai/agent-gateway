@@ -10345,13 +10345,12 @@ mod tests {
         .unwrap()
     }
 
-    #[tokio::test]
-    async fn a_fabric_request_whose_presentation_is_not_keyable_is_refused_with_a_422() {
-        let message = ReceivedMessage::new(
+    fn presentation_message(message_id: &str) -> ReceivedMessage {
+        ReceivedMessage::new(
             "cp-1".to_string(),
             "gw-1".to_string(),
             "https://didcomm.org/basicmessage/2.0/message".to_string(),
-            "didcomm-1".to_string(),
+            message_id.to_string(),
             None,
             Some("did:peer:sender".to_string()),
             Vec::new(),
@@ -10364,43 +10363,175 @@ mod tests {
                 from_key: None,
                 extra: serde_json::json!({}),
             },
-        );
-        let surface: crate::config::agent_surface::AgentSurface = serde_json::from_value(serde_json::json!({
+        )
+    }
+
+    fn presentation_surface(protocol: &str) -> crate::config::agent_surface::AgentSurface {
+        serde_json::from_value(serde_json::json!({
             "name": "a-party",
-            "access_point": { "listen_address": "http://localhost:8700", "route": "/agents/a", "protocol": "a2a" },
+            "access_point": { "listen_address": "http://localhost:8700", "route": "/agents/a", "protocol": protocol },
             "target": { "endpoint": "http://localhost:9000" }
         }))
-        .expect("surface JSON");
-        let presented = crate::identity::ssi::vp_replay::Presented::new("did:example:holder", vec![None]);
-        let payment = FabricPayment {
-            message: &message,
-            surface: &surface,
+        .expect("surface JSON")
+    }
+
+    fn payment_for<'a>(
+        message: &'a ReceivedMessage,
+        surface: &'a crate::config::agent_surface::AgentSurface,
+        presented: &'a crate::identity::ssi::vp_replay::Presented,
+        redeliverable: bool,
+    ) -> FabricPayment<'a> {
+        FabricPayment {
+            message,
+            surface,
             intake: None,
             identity: None,
             binding: None,
-            presented: &presented,
-            redeliverable: false,
+            presented,
+            redeliverable,
             trace_id: None,
             evidence: None,
             received_at: std::time::Instant::now(),
-        };
+        }
+    }
 
+    /// The status and body text the caller is answered when the request's
+    /// presentations are not admitted.
+    async fn refused_admission(payment: &FabricPayment<'_>) -> (u64, String) {
         let Err(refused) = payment.admit().await else {
-            panic!("a presentation that is not keyable is not admitted");
+            panic!("the presentation was admitted");
         };
-
         match *refused {
-            ProcessingResult::RequiresResponse { response_body, .. } => {
-                assert_eq!(response_body["status"], 422);
-                assert!(
-                    response_body["body"]
-                        .as_str()
-                        .is_some_and(|body| body.contains(crate::protocols::extensions::PRESENTATION_RECEIVER_REFUSED)),
-                    "{response_body}"
-                );
-            }
+            ProcessingResult::RequiresResponse { response_body, .. } => (
+                response_body["status"]
+                    .as_u64()
+                    .expect("a status"),
+                response_body["body"]
+                    .as_str()
+                    .expect("a body")
+                    .to_string(),
+            ),
             _ => panic!("expected an answer to the request"),
         }
+    }
+
+    const MCP_PRESENTATION_REFUSED: &str = "Invalid MCP identity presentation";
+
+    #[tokio::test]
+    async fn a_fabric_request_whose_presentation_is_not_keyable_is_refused_with_a_422() {
+        for (protocol, text) in
+            [("a2a", crate::protocols::extensions::PRESENTATION_RECEIVER_REFUSED), ("mcp", MCP_PRESENTATION_REFUSED)]
+        {
+            let message = presentation_message("didcomm-1");
+            let surface = presentation_surface(protocol);
+            let presented = crate::identity::ssi::vp_replay::Presented::new("did:example:holder", vec![None]);
+
+            let (status, body) = refused_admission(&payment_for(&message, &surface, &presented, false)).await;
+
+            assert_eq!(status, 422, "{protocol}");
+            assert!(body.contains(text), "{protocol}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fabric_request_whose_presentation_was_already_used_is_refused_with_a_422() {
+        for (protocol, text) in
+            [("a2a", crate::protocols::extensions::PRESENTATION_RECEIVER_REFUSED), ("mcp", MCP_PRESENTATION_REFUSED)]
+        {
+            let message = presentation_message("didcomm-2");
+            let surface = presentation_surface(protocol);
+            let presented = crate::identity::ssi::vp_replay::fresh_presented("did:example:holder");
+            let payment = payment_for(&message, &surface, &presented, false);
+
+            let first = payment
+                .admit()
+                .await
+                .expect("a first use is admitted");
+            assert!(!first.is_empty(), "{protocol}: the admission holds the proof");
+            let (status, body) = refused_admission(&payment).await;
+
+            assert_eq!(status, 422, "{protocol}");
+            assert!(body.contains(text), "{protocol}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fabric_request_from_a_holder_over_its_limit_is_refused_with_a_429() {
+        let _record = crate::identity::ssi::vp_replay::use_limits_on_this_thread(
+            crate::identity::ssi::vp_replay::VpReplayLimits { total: 10, per_holder: 0 },
+        );
+        for protocol in ["a2a", "mcp"] {
+            let message = presentation_message("didcomm-3");
+            let surface = presentation_surface(protocol);
+            let presented = crate::identity::ssi::vp_replay::fresh_presented("did:example:holder");
+
+            let (status, body) = refused_admission(&payment_for(&message, &surface, &presented, false)).await;
+
+            assert_eq!(status, 429, "{protocol}");
+            assert!(body.contains("Too many agent presentations"), "{protocol}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fabric_request_the_replay_record_cannot_take_is_refused_with_a_503() {
+        for (reason, protocol) in [("full", "a2a"), ("full", "mcp"), ("closed", "a2a"), ("closed", "mcp")] {
+            let _record = (reason == "full").then(|| {
+                crate::identity::ssi::vp_replay::use_limits_on_this_thread(
+                    crate::identity::ssi::vp_replay::VpReplayLimits { total: 0, per_holder: 10 },
+                )
+            });
+            let _store = (reason == "closed").then(|| crate::storage::single_use::use_on_this_thread(None));
+            let message = presentation_message("didcomm-4");
+            let surface = presentation_surface(protocol);
+            let presented = crate::identity::ssi::vp_replay::fresh_presented("did:example:holder");
+
+            let (status, body) = refused_admission(&payment_for(&message, &surface, &presented, false)).await;
+
+            assert_eq!(status, 503, "{reason} {protocol}");
+            assert!(body.contains("Agent presentations cannot be recorded"), "{reason} {protocol}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_fabric_request_is_admitted_again_on_redelivery_and_an_answered_one_is_refused() {
+        use crate::gateways::connection_points::envelope_replay;
+        let message = presentation_message(&format!("redelivered-{}", uuid::Uuid::new_v4()));
+        let surface = presentation_surface("a2a");
+        let presented = crate::identity::ssi::vp_replay::fresh_presented("did:example:holder");
+        let payment = payment_for(&message, &surface, &presented, true);
+
+        payment
+            .admit()
+            .await
+            .expect("the first delivery is admitted");
+        envelope_replay::forget_unanswered(&message);
+        payment
+            .admit()
+            .await
+            .expect("the redelivery of an unanswered message with the same presentation is admitted");
+        envelope_replay::answered(&message);
+        let (status, body) = refused_admission(&payment).await;
+
+        assert_eq!(status, 422);
+        assert!(body.contains(crate::protocols::extensions::PRESENTATION_RECEIVER_REFUSED), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_request_a_stream_carried_is_not_released_when_it_goes_unanswered() {
+        use crate::gateways::connection_points::envelope_replay;
+        let message = presentation_message(&format!("streamed-{}", uuid::Uuid::new_v4()));
+        let surface = presentation_surface("a2a");
+        let presented = crate::identity::ssi::vp_replay::fresh_presented("did:example:holder");
+        let payment = payment_for(&message, &surface, &presented, false);
+
+        payment
+            .admit()
+            .await
+            .expect("the first delivery is admitted");
+        envelope_replay::forget_unanswered(&message);
+        let (status, _) = refused_admission(&payment).await;
+
+        assert_eq!(status, 422, "a framed stream is never redelivered, so nothing holds its admission");
     }
 
     #[test]
@@ -10812,16 +10943,8 @@ mod tests {
         (result, rejected, verified)
     }
 
-    #[tokio::test]
-    async fn the_fabric_gate_refuses_a_misaddressed_binding_presentation_with_422() {
+    async fn refuse_every_misaddressed_binding_presentation() {
         use crate::audit::request_events::{RejectionReason, RejectionStage};
-        let refused_count = |reason: &str| {
-            crate::metrics::backends::prometheus::VP_PRESENTATION_REFUSED
-                .with_label_values(&[crate::identity::ssi::vp_replay::FLOW_FABRIC_REQUEST, reason])
-                .get()
-        };
-        let reasons = ["domain_missing", "domain_wrong", "domain_label"];
-        let before = reasons.map(refused_count);
         for (domain, _) in misaddressed_domains() {
             let signed = presentation_naming(domain).await;
             let (result, rejected, _) = gate_binding_presentation(&signed).await;
@@ -10841,6 +10964,28 @@ mod tests {
             }
             assert_eq!(rejected, vec![(RejectionStage::Admission, RejectionReason::ExtensionRejected)], "{domain:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_fabric_gate_refuses_a_misaddressed_binding_presentation_with_422() {
+        refuse_every_misaddressed_binding_presentation().await;
+    }
+
+    #[tokio::test]
+    async fn a_misaddressed_binding_presentation_is_counted_per_reason_on_fabric_request() {
+        if super::fabric_transit_tests::ran_in_child("ATG_FABRIC_MISADDRESSED_BINDING_COUNT_CHILD").await {
+            return;
+        }
+        let refused_count = |reason: &str| {
+            crate::metrics::backends::prometheus::VP_PRESENTATION_REFUSED
+                .with_label_values(&[crate::identity::ssi::vp_replay::FLOW_FABRIC_REQUEST, reason])
+                .get()
+        };
+        let reasons = ["domain_missing", "domain_wrong", "domain_label"];
+        let before = reasons.map(refused_count);
+
+        refuse_every_misaddressed_binding_presentation().await;
+
         let after = reasons.map(refused_count);
         assert_eq!(
             [after[0] - before[0], after[1] - before[1], after[2] - before[2]],

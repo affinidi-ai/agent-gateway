@@ -5418,6 +5418,192 @@ pub(crate) mod tests {
         );
     }
 
+    async fn admit_presentation(
+        presented: &crate::identity::ssi::vp_replay::Presented
+    ) -> Result<crate::identity::ssi::vp_replay::Admitted, crate::identity::ssi::vp_replay::VpRefusal> {
+        crate::identity::ssi::vp_replay::admit(crate::identity::ssi::vp_replay::FLOW_ACCESS_POINT, presented).await
+    }
+
+    #[tokio::test]
+    async fn a_payment_challenge_gives_the_presentation_back_and_the_resend_the_gate_accepts_is_dispatched() {
+        use crate::identity::ssi::vp_replay::{VpRefusal, fresh_presented};
+
+        let gateway = unique("gw-challenge-resend");
+        let gate = paid_gate().challenging(&[("payment-required", "eyJ4IjoxfQ==")], json!({"accepts": []}));
+        install_test_transport(&gateway, gate.clone());
+        let surface = mcp_surface(&gateway, json!({"require_all": true}));
+        let fabric = no_fabric();
+        let presented = fresh_presented("did:example:agent");
+        let admitted = admit_presentation(&presented)
+            .await
+            .expect("a first use");
+        assert_eq!(
+            admit_presentation(&presented)
+                .await
+                .err(),
+            Some(VpRefusal::Duplicate)
+        );
+
+        let unpaid = read(&surface, &HeaderMap::new(), &tool_call("t", json!({})));
+        let GateOutcome::Answered(answer) = charge(&unpaid, call(&surface, &fabric)).await else {
+            panic!("an unpaid call is answered with the challenge");
+        };
+        assert_eq!(answer.status(), StatusCode::PAYMENT_REQUIRED);
+        answer.release_unpaid(&admitted);
+
+        let _resent = admit_presentation(&presented)
+            .await
+            .expect("the same presentation is admitted again after the challenge");
+        let paid = read(&surface, &x402_headers(&unique("proof")), &tool_call("t", json!({})));
+        let _receipt = dispatched(&paid, call(&surface, &fabric)).await;
+
+        assert_eq!(gate.calls(), 2, "the challenge, then the payment the resend is dispatched with");
+        assert_eq!(
+            admit_presentation(&presented)
+                .await
+                .err(),
+            Some(VpRefusal::Duplicate),
+            "and is recorded again"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_an_answer_that_takes_no_money_gives_the_presentation_back() {
+        use crate::identity::ssi::vp_replay::{VpRefusal, fresh_presented};
+
+        let cases = [
+            (MockGate::answering(429, &[("retry-after", "9")], json!({"error": "rate_limited"})), None, 429, true),
+            (MockGate::answering(200, &[], json!({})).not_a_payment_gateway(), None, 503, true),
+            (MockGate::answering(409, &[], json!({"error": "idempotency_key_in_use"})), None, 409, false),
+            (MockGate::answering(403, &[], json!({"status": "rejected_by_oversight"})), Some("rejected"), 403, false),
+            (MockGate::answering(500, &[], json!({})), Some("unconfirmed"), 502, false),
+        ];
+        for (gate, credential, status, released) in cases {
+            let gateway = unique("gw-answered");
+            install_test_transport(&gateway, gate);
+            let surface = mcp_surface(&gateway, json!({"require_all": true}));
+            let fabric = no_fabric();
+            let presented = fresh_presented("did:example:agent");
+            let admitted = admit_presentation(&presented)
+                .await
+                .expect("a first use");
+            let headers = credential
+                .map(|credential| x402_headers(&unique(credential)))
+                .unwrap_or_default();
+
+            let intake = read(&surface, &headers, &tool_call("t", json!({})));
+            let GateOutcome::Answered(answer) = charge(&intake, call(&surface, &fabric)).await else {
+                panic!("{status}: the call is answered, not forwarded");
+            };
+            assert_eq!(answer.status().as_u16(), status);
+            answer.release_unpaid(&admitted);
+
+            let expected = if released {
+                None
+            } else {
+                Some(VpRefusal::Duplicate)
+            };
+            assert_eq!(
+                admit_presentation(&presented)
+                    .await
+                    .err(),
+                expected,
+                "{status}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_exit_before_the_target_was_reached_gives_back_the_payment_and_the_presentation() {
+        use crate::identity::ssi::vp_replay::fresh_presented;
+
+        let gateway = unique("gw-exit-before-target");
+        let gate = paid_gate();
+        install_test_transport(&gateway, gate.clone());
+        let surface = mcp_surface(&gateway, json!({"require_all": true}));
+        let fabric = no_fabric();
+        let presented = fresh_presented("did:example:agent");
+        let admitted = admit_presentation(&presented)
+            .await
+            .expect("a first use");
+        let proof = unique("proof");
+        let paid = read(&surface, &x402_headers(&proof), &tool_call("t", json!({})));
+        let GateOutcome::Paid(first) = charge(&paid, call(&surface, &fabric)).await else {
+            panic!("the call is paid");
+        };
+        let receipt = first
+            .receipt
+            .releasing(admitted.clone());
+        receipt.commit().await;
+
+        receipt.revoke();
+
+        assert!(
+            admit_presentation(&presented)
+                .await
+                .is_ok(),
+            "the presentation can be sent again"
+        );
+        let again = read(&surface, &x402_headers(&proof), &tool_call("t", json!({})));
+        assert!(
+            matches!(charge(&again, call(&surface, &fabric)).await, GateOutcome::Paid(_)),
+            "and so can the payment credential"
+        );
+        assert_eq!(gate.calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_exit_after_the_target_was_reached_keeps_the_payment_and_the_presentation_used() {
+        use crate::identity::ssi::vp_replay::{VpRefusal, fresh_presented};
+
+        let gateway = unique("gw-exit-after-target");
+        let gate = paid_gate().challenging(&[("payment-required", "eyJ4IjoxfQ==")], json!({"accepts": []}));
+        install_test_transport(&gateway, gate.clone());
+        let surface = mcp_surface(&gateway, json!({"require_all": true}));
+        let fabric = no_fabric();
+        let presented = fresh_presented("did:example:agent");
+        let admitted = admit_presentation(&presented)
+            .await
+            .expect("a first use");
+        let proof = unique("proof");
+        let paid = read(&surface, &x402_headers(&proof), &tool_call("t", json!({})));
+        let GateOutcome::Paid(first) = charge(&paid, call(&surface, &fabric)).await else {
+            panic!("the call is paid");
+        };
+        let receipt = first
+            .receipt
+            .releasing(admitted);
+        receipt.commit().await;
+
+        let failed = receipt
+            .attach_to_result(&ChannelProtocol::Mcp, Err(json_response(StatusCode::BAD_GATEWAY, json!({}))))
+            .await;
+
+        assert!(failed.is_err());
+        assert_eq!(
+            admit_presentation(&presented)
+                .await
+                .err(),
+            Some(VpRefusal::Duplicate)
+        );
+        let again = read(&surface, &x402_headers(&proof), &tool_call("t", json!({})));
+        assert!(
+            matches!(charge(&again, call(&surface, &fabric)).await, GateOutcome::Answered(_)),
+            "the credential that paid for a request the Target may have seen is not accepted again"
+        );
+        let credentialed = gate
+            .sent()
+            .iter()
+            .filter(|request| {
+                request
+                    .headers
+                    .keys()
+                    .any(|name| name.eq_ignore_ascii_case("payment-signature"))
+            })
+            .count();
+        assert_eq!(credentialed, 1, "the used credential never reaches the gate a second time");
+    }
+
     #[tokio::test]
     async fn an_answer_without_an_authorization_is_captured_already_and_sends_nothing() {
         use crate::payments_ledger::settlement::tests::Scripted;

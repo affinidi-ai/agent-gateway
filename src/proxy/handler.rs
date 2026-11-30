@@ -25170,6 +25170,55 @@ allow if {
     }
 
     #[tokio::test]
+    async fn access_point_answers_each_refusal_of_the_replay_record_with_its_own_status() {
+        use crate::identity::ssi::vp_replay::VpRefusal;
+        let surface = |protocol: &str| -> crate::config::agent_surface::AgentSurface {
+            serde_json::from_value(serde_json::json!({
+                "name": "alpha",
+                "access_point": { "listen_address": "http://localhost:8700", "route": "/agents/a", "protocol": protocol },
+                "target": { "endpoint": "http://localhost:9000" }
+            }))
+            .expect("surface JSON")
+        };
+        let facts = crate::audit::request_events::RequestFacts {
+            surface_id: "surf-1",
+            channel_name: "alpha",
+            trace_id: None,
+            via_fabric: false,
+        };
+        let receiver_refused = crate::protocols::extensions::PRESENTATION_RECEIVER_REFUSED;
+
+        for (protocol, refusal, status, message) in [
+            ("a2a", VpRefusal::Duplicate, 422, receiver_refused),
+            ("mcp", VpRefusal::Duplicate, 422, "Invalid MCP identity presentation"),
+            ("a2a", VpRefusal::Unsupported, 422, receiver_refused),
+            ("mcp", VpRefusal::Unsupported, 422, "Invalid MCP identity presentation"),
+            ("a2a", VpRefusal::HolderLimit, 429, "Too many agent presentations"),
+            ("mcp", VpRefusal::HolderLimit, 429, "Too many agent presentations"),
+            ("a2a", VpRefusal::TotalLimit, 503, "Agent presentations cannot be recorded"),
+            ("mcp", VpRefusal::TotalLimit, 503, "Agent presentations cannot be recorded"),
+            ("a2a", VpRefusal::Unavailable, 503, "Agent presentations cannot be recorded"),
+            ("mcp", VpRefusal::Unavailable, 503, "Agent presentations cannot be recorded"),
+        ] {
+            let (response, audit) = crate::audit::producer::capture(async {
+                super::presentation_not_admitted(refusal, &surface(protocol), &facts)
+            })
+            .await;
+
+            assert_eq!(response.status().as_u16(), status, "{protocol} {refusal:?}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            assert!(
+                String::from_utf8_lossy(&body).contains(message),
+                "{protocol} {refusal:?}: {}",
+                String::from_utf8_lossy(&body)
+            );
+            assert_eq!(audit.len(), 1, "{protocol} {refusal:?}: {audit:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn access_point_answers_a_full_fabric_stream_cap_with_a_retryable_429() {
         use crate::proxy::fabric_forward::FabricForwardError;
 
@@ -27898,14 +27947,26 @@ mod fabric_send_tests {
         body: serde_json::Value,
         surface: impl FnOnce(&str) -> serde_json::Value,
     ) -> FabricPeer {
+        fabric_peer_vouched_by(status, body, None, surface).await
+    }
+
+    /// [`fabric_peer_fronted_by`] for a peer whose gateway record establishes
+    /// `issuer_did` as its issuer.
+    async fn fabric_peer_vouched_by(
+        status: u16,
+        body: serde_json::Value,
+        issuer_did: Option<&str>,
+        surface: impl FnOnce(&str) -> serde_json::Value,
+    ) -> FabricPeer {
         let root = tempfile::tempdir().unwrap();
         let peer_did = format!("did:example:peer-{}", uuid::Uuid::new_v4());
-        let peer = crate::gateways::types::Gateway::new(
+        let mut peer = crate::gateways::types::Gateway::new(
             "Peer".into(),
             String::new(),
             peer_did.clone(),
             crate::gateways::types::GatewayType::Remote,
         );
+        peer.issuer_did = issuer_did.map(str::to_string);
         let gateways = Arc::new(
             crate::gateways::FileSystemGatewayStore::new(
                 root.path().join("gateways"),
@@ -30135,6 +30196,118 @@ mod fabric_send_tests {
         assert!(status.is_server_error(), "{status}");
         assert_eq!(headers["payment-response"], RECEIPT, "an error answer carries it too");
         assert_eq!(gate.calls(), 2);
+    }
+
+    #[test]
+    fn a_paid_call_the_fabric_could_not_send_gives_its_payment_back() {
+        run_on_large_stack(a_paid_call_the_fabric_could_not_send_gives_its_payment_back_flow());
+    }
+
+    async fn a_paid_call_the_fabric_could_not_send_gives_its_payment_back_flow() {
+        let gate = taking_gate("fabric-unsent-gate");
+        let peer = fabric_peer_fronted_by(200, json!({"jsonrpc": "2.0", "id": 7, "result": {"content": []}}), |id| {
+            paid_mcp_surface(id, "fabric-unsent-gate")
+        })
+        .await;
+        crate::comm::didcomm::client::test_send_hook::uninstall(&peer.peer_did);
+
+        for attempt in 1..=2 {
+            let (status, _, body) = answer(
+                post(&peer.state, "https://gateway.example/mcp", &tool_call("paid_tool"), Some("unsent-proof")).await,
+            )
+            .await;
+            assert!(status.is_server_error(), "attempt {attempt}: {status} {body}");
+            assert_eq!(
+                gate.calls(),
+                attempt,
+                "attempt {attempt}: the credential of a request never sent is taken again"
+            );
+        }
+    }
+
+    #[test]
+    fn a_paid_call_whose_answer_presentation_cannot_be_recorded_is_refused_and_voids_the_held_payment() {
+        run_on_large_stack(
+            a_paid_call_whose_answer_presentation_cannot_be_recorded_is_refused_and_voids_the_held_payment_flow(),
+        );
+    }
+
+    async fn a_paid_call_whose_answer_presentation_cannot_be_recorded_is_refused_and_voids_the_held_payment_flow() {
+        use crate::identity::ssi::vp_replay::{VpReplayLimits, use_limits_on_this_thread};
+        use crate::payments_ledger::SettleAction;
+        use crate::payments_ledger::settlement::{SettlementStatus, install_test_client, tests::Scripted};
+
+        let signed =
+            crate::identity::test_helpers::signed_agent_presentation_bound_to("did:example:connection-point").await;
+        let gate = MockGate::answering(
+            200,
+            &[
+                ("Payment-Receipt", RECEIPT),
+                ("payment-authorization", "auth-unrecorded-answer"),
+                ("payment-capture-deadline", "2099-01-01T00:00:00Z"),
+            ],
+            json!({}),
+        );
+        install_test_transport("fabric-void-gate", gate.clone());
+        let settlement =
+            Scripted::settling(vec![crate::payments_ledger::settlement::tests::answer(SettlementStatus::Voided)]);
+        install_test_client("fabric-void-gate", settlement.clone());
+        let answered = json!({"jsonrpc": "2.0", "id": 7, "result": {"content": [], "_meta": {
+            crate::config::MCP_AGENT_IDENTITY_CREDENTIAL_KEY: {
+                "verifiablePresentation": signed.presentation.to_string(),
+                "did": signed.holder_did,
+            }
+        }}});
+        let mut peer = fabric_peer_vouched_by(200, answered, Some(&signed.issuer_did), |id| {
+            let mut surface = paid_mcp_surface(id, "fabric-void-gate");
+            surface["identity_slots"] = json!({"protected": {"type": "static", "did": "did:example:answering-agent"}});
+            surface
+        })
+        .await;
+        peer.state.vc_issuer = Some(signed.issuer.clone());
+        let _record = use_limits_on_this_thread(VpReplayLimits { total: 0, per_holder: 10 });
+
+        let (response, events) = crate::audit::producer::capture(post(
+            &peer.state,
+            "https://gateway.example/mcp",
+            &tool_call("paid_tool"),
+            Some("void-proof"),
+        ))
+        .await;
+        let (status, headers, body) = answer(response).await;
+
+        assert_eq!(status, axum::http::StatusCode::BAD_GATEWAY, "{body}");
+        let failed_details: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.event {
+                crate::delegation_vault::audit::DelegationAuditAction::IdentityBindingFailed {
+                    error_detail, ..
+                } => error_detail.clone(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            failed_details,
+            vec!["the replay record could not take the presentation: limit_total".to_string()],
+            "the answer was refused because its presentation could not be recorded"
+        );
+        assert!(!headers.contains_key("payment-response"), "the caller was not charged");
+        assert_eq!(
+            peer.forwards
+                .lock()
+                .unwrap()
+                .len(),
+            1,
+            "the Target was reached and acted"
+        );
+        let settled: Vec<_> = settlement
+            .settled
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(authorization, action, _)| (authorization.clone(), *action))
+            .collect();
+        assert_eq!(settled, vec![("auth-unrecorded-answer".to_string(), SettleAction::Void)]);
     }
 
     #[test]

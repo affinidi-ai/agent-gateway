@@ -405,10 +405,57 @@ fn global() -> Option<&'static VpReplay> {
     REPLAY.get()
 }
 
-/// Tests share one replay record, opened on first use.
+#[cfg(test)]
+thread_local! {
+    static THREAD_REPLAY: std::cell::RefCell<Option<&'static VpReplay>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The record [`use_limits_on_this_thread`] set on this thread, or else the one
+/// every test shares, opened on first use.
 #[cfg(test)]
 fn global() -> Option<&'static VpReplay> {
-    Some(REPLAY.get_or_init(|| VpReplay::new(VpReplayLimits::default())))
+    THREAD_REPLAY
+        .with(|replay| *replay.borrow())
+        .or_else(|| Some(REPLAY.get_or_init(|| VpReplay::new(VpReplayLimits::default()))))
+}
+
+/// Makes admissions on this thread use an empty record with `limits` until the
+/// guard drops. A current-thread runtime, the `#[tokio::test]` default, runs its
+/// spawned tasks on the same thread, so they see it too. A release made after
+/// the guard drops, or on another thread, goes to the shared record.
+#[cfg(test)]
+pub(crate) fn use_limits_on_this_thread(limits: VpReplayLimits) -> ThreadReplayGuard {
+    let replay: &'static VpReplay = Box::leak(Box::new(VpReplay::new(limits)));
+    let previous = THREAD_REPLAY.with(|current| current.replace(Some(replay)));
+    ThreadReplayGuard { previous }
+}
+
+#[cfg(test)]
+pub(crate) struct ThreadReplayGuard {
+    previous: Option<&'static VpReplay>,
+}
+
+#[cfg(test)]
+impl Drop for ThreadReplayGuard {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        THREAD_REPLAY.with(|current| current.replace(previous));
+    }
+}
+
+/// The proofs of a presentation `holder` signed that no other presentation of
+/// any test shares.
+#[cfg(test)]
+pub(crate) fn fresh_presented(holder: &str) -> Presented {
+    let signature: Vec<u8> = [uuid::Uuid::new_v4(), uuid::Uuid::new_v4()]
+        .iter()
+        .flat_map(|id| id.as_bytes().to_vec())
+        .collect();
+    let proof = serde_json::json!({
+        "type": "Ed25519Signature2020",
+        "proofValue": multibase::encode(multibase::Base::Base58Btc, signature),
+    });
+    Presented::new(holder, vec![replay_key(&proof).expect("a proof with a signature")])
 }
 
 /// How many proof records this node holds at once, and how many one holder

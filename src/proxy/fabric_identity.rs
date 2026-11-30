@@ -1030,8 +1030,12 @@ mod tests {
         let Err(refusal) = result else {
             panic!("a presentation that is not keyable refuses the answer, got {result:?}");
         };
-        assert!(matches!(refusal, AnswerIdentityRefusal::Invalid(_)), "{refusal:?}");
+        assert!(
+            matches!(&refusal, AnswerIdentityRefusal::Invalid(detail) if detail == UNSUPPORTED_PROOF_DETAIL),
+            "{refusal:?}"
+        );
         assert_eq!(refusal.status(), axum::http::StatusCode::BAD_GATEWAY);
+        assert_eq!(refusal.detail(), "Managed agent identity verification failed");
         assert!(!records_verified_identity(&events), "{events:?}");
     }
 
@@ -1558,6 +1562,28 @@ mod tests {
             .unwrap()
             .is_some();
         assert!(!stored, "the answering agent must not be stored");
+    }
+
+    #[tokio::test]
+    async fn a_trusted_answer_a_full_or_holder_limited_replay_record_cannot_take_is_refused_with_a_502() {
+        use crate::identity::ssi::vp_replay::{VpReplayLimits, use_limits_on_this_thread};
+        for (limits, reason) in [
+            (VpReplayLimits { total: 0, per_holder: 10 }, "limit_total"),
+            (VpReplayLimits { total: 10, per_holder: 0 }, "limit_holder"),
+        ] {
+            let _record = use_limits_on_this_thread(limits);
+            let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to(LOCAL_CP).await;
+
+            let (result, events) = checked_trusted_answer(&signed, &surface(), false).await;
+
+            assert_eq!(result, Err(AnswerIdentityRefusal::Unrecorded), "{reason}");
+            assert_eq!(AnswerIdentityRefusal::Unrecorded.status(), axum::http::StatusCode::BAD_GATEWAY);
+            assert!(!records_verified_identity(&events), "{reason}: {events:?}");
+            assert_eq!(
+                failed_detail(&events).as_deref(),
+                Some(format!("the replay record could not take the presentation: {reason}").as_str())
+            );
+        }
     }
 
     #[test]
