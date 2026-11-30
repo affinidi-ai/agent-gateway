@@ -17,6 +17,7 @@
 #
 # PARALLEL=0 runs the groups one after another (less memory, same logs).
 # ALLOW_FAIL names groups whose failure is only a warning (space-separated).
+# LOCAL_NO_TTY=1 keeps a nested call off the terminal (its log still gets it).
 # Ctrl-C reaches every group: they share the terminal's process group.
 set -u
 
@@ -44,7 +45,7 @@ dir=$LOCAL_LOG_DIR
 mkdir -p "$dir"
 
 tty=0
-[ "$nested" = 1 ] && { : >/dev/tty; } 2>/dev/null && tty=1
+[ "$nested" = 1 ] && [ -z "${LOCAL_NO_TTY:-}" ] && { : >/dev/tty; } 2>/dev/null && tty=1
 if [ -t 1 ] || [ "$tty" = 1 ]; then
     blue=$'\033[0;34m' green=$'\033[0;32m' yellow=$'\033[1;33m' red=$'\033[0;31m' dim=$'\033[2m' off=$'\033[0m'
 else

@@ -9,7 +9,14 @@ changes:
         incremental caches no build touched in 24 hours and, when cargo-sweep is installed,
         artifacts untouched for 7 days in every target folder, rust-analyzer's included. Cargo
         never deletes caches of old build configurations, so target/ had grown to hundreds of GB.
-  fixed: []
+  fixed:
+    - timestamp: '2026-11-30T23:50:00Z'
+      title: Pass the local-tooling check when it runs inside make ci-happy
+      description: >-
+        The parallel runner's self-test inherited the outer run's log folder and depth from
+        make ci-happy-quick and ci-happy-full, so its cases ran as nested runs, printed into the
+        terminal and failed their checks. The self-test now clears those settings first, and
+        keeps its own nested runs, including the ones that fail on purpose, off the terminal.
   removed: []
   security: []
   breaking: []
