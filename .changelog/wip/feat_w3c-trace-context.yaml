@@ -128,7 +128,13 @@ changes:
         external consent, and a fabric:// Target, receive the body as the caller sent it.
   fixed: []
   removed: []
-  security: []
+  security:
+    - timestamp: '2026-11-30T12:00:00Z'
+      title: Update curve25519-dalek 5 to 5.1.0 for RUSTSEC-2026-0620
+      description: >-
+        curve25519-dalek 5.0.0, used through ed25519-dalek 3 and x25519-dalek 3, is updated to
+        5.1.0, which fixes incorrect scalar multiplication results on the AVX-512 backend
+        (RUSTSEC-2026-0620).
   breaking:
     - timestamp: '2026-11-20T14:02:20Z'
       title: Start trace ids as 32 lowercase hexadecimal digits
