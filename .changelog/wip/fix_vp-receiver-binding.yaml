@@ -29,16 +29,17 @@ changes:
         recorded as `vp_injected`. On a `fabric://` Transit Point the peer gateway is looked up once,
         so the presentation names the gateway the request is sent to.
     - timestamp: '2026-11-30T10:10:00Z'
-      title: Serve a Fabric answer without identity when its presentation can't be recorded
+      title: Refuse a Fabric answer whose presentation can't be recorded with 502
       description: >-
         When the calling gateway cannot record the presentation on a Fabric answer, because the
-        holder or the node is at its limit or the record cannot be written, the answer now gets
-        no identity from it instead of being refused with `502`: the agent is not stored, no
-        `identity_binding_verified` or `vp_injected` record is written, and the gateway logs a
-        `WARN` and counts it. The answer is then checked as one without a verified presentation,
-        so a surface's response identity rules may still refuse it. The Target has already acted
-        on the request, so a refusal would only lose its answer. A presentation already used still
-        refuses the answer with `502`, now recorded as `request_rejected` only.
+        holder or the node is at its limit or the record cannot be written, the answer is refused
+        with `502`, like one whose presentation was already used. The agent is not stored, no
+        `identity_binding_verified` or `vp_injected` record is written, and an
+        `identity_binding_failed` record (`invalid`) names the reason. The refusal is counted as
+        `limit_holder`, `limit_total` or `store_unavailable` on `fabric_answer`, and a payment held
+        for the request is voided. The Target has already acted on the request, so the caller may
+        retry an action that happened: the gateway fails closed rather than serve an answer whose
+        presentation it cannot record.
   fixed:
     - timestamp: '2026-11-30T10:20:00Z'
       title: Accept a resent presentation when nothing reached the Target
@@ -97,7 +98,10 @@ changes:
         DID: a missing, foreign or label domain refuses the request with 422 before the Target is
         called, whichever issuer signed it, a relayed presentation from an issuer the connection
         trusts included. A Fabric answer whose presentation names no receiver of the calling
-        Connection Point, or a label, is refused with 502. The agent card presentation is not
+        Connection Point, or a label, is refused with 502 and counted as `domain_missing`,
+        `domain_wrong` or `domain_label` on `fabric_answer`. A gateway answering over Fabric signs
+        the answer's presentation only when the request names its sender's DID, and otherwise
+        sends the answer without one (an MCP answer gets 502). The agent card presentation is not
         checked. Migration:
         third-party agents must set `domain` to the Access Point's origin or the gateway DID, and
         keep presentation lifetimes at five minutes or less.

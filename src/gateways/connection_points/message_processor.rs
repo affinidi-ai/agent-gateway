@@ -8324,62 +8324,57 @@ async fn process_charged_forward_request(
                                     active_variant_id.as_deref(),
                                 );
                                 // Use protocol-specific injection (RESPONSE functions, not request functions!)
-                                let answer_receiver = fabric_answer_receiver(&message);
-                                let inject_result = if let Err(refused) = &answer_receiver {
-                                    Err(anyhow::anyhow!("{refused}"))
-                                } else if surface_protocol == crate::config::ChannelProtocol::Mcp {
-                                    let (gw2_meta_field, gw2_strip_raw) = resolved_surface
-                                        .protected_identity()
-                                        .and_then(|c| {
-                                            if let crate::source_auth::ManagedIdentityConfig::PayloadExtraction(cfg) = c {
-                                                Some((cfg.meta_field.clone(), cfg.strip_raw_meta))
-                                            } else {
-                                                None
-                                            }
-                                        })
-                                        .unwrap_or_else(|| ("serverIdentity".to_string(), false));
-                                    // For MCP, use MCP-specific response injection
-                                    crate::mcp::inject_vp_into_mcp_response(
-                                        &response_bytes,
-                                        agent_did,
-                                        &identity_fields,
-                                        gw2_workload_binding.clone(),
-                                        vc_issuer,
-                                        channel_id,
-                                        Vec::new(),
-                                        &gw2_meta_field,
-                                        gw2_strip_raw,
-                                        mcp_metadata_context,
-                                        answer_receiver
-                                            .as_ref()
-                                            .ok()
-                                            .map(crate::identity::VpDomain::as_str),
-                                        &key_scope,
-                                    )
-                                    .await
-                                } else {
-                                    // For A2A, use A2A-specific response injection
-                                    crate::a2a::extensions::inject_vp_into_a2a_response(
-                                        &response_bytes,
-                                        agent_did,
-                                        &identity_fields,
-                                        gw2_workload_binding.clone(),
-                                        vc_issuer,
-                                        channel_id,
-                                        Vec::new(),
-                                        answer_receiver
-                                            .as_ref()
-                                            .ok()
-                                            .map(crate::identity::VpDomain::as_str),
-                                        &key_scope,
-                                    )
-                                    .await
-                                    .map(|injected| {
-                                        injected.map_or_else(
-                                            || (response_bytes.clone(), None),
-                                            |(body, proof)| (body, Some(proof)),
+                                let inject_result = match fabric_answer_receiver(&message) {
+                                    Err(refused) => Err(anyhow::anyhow!("{refused}")),
+                                    Ok(receiver) if surface_protocol == crate::config::ChannelProtocol::Mcp => {
+                                        let (gw2_meta_field, gw2_strip_raw) = resolved_surface
+                                            .protected_identity()
+                                            .and_then(|c| {
+                                                if let crate::source_auth::ManagedIdentityConfig::PayloadExtraction(cfg) = c {
+                                                    Some((cfg.meta_field.clone(), cfg.strip_raw_meta))
+                                                } else {
+                                                    None
+                                                }
+                                            })
+                                            .unwrap_or_else(|| ("serverIdentity".to_string(), false));
+                                        // For MCP, use MCP-specific response injection
+                                        crate::mcp::inject_vp_into_mcp_response(
+                                            &response_bytes,
+                                            agent_did,
+                                            &identity_fields,
+                                            gw2_workload_binding.clone(),
+                                            vc_issuer,
+                                            channel_id,
+                                            Vec::new(),
+                                            &gw2_meta_field,
+                                            gw2_strip_raw,
+                                            mcp_metadata_context,
+                                            Some(receiver.as_str()),
+                                            &key_scope,
                                         )
-                                    })
+                                        .await
+                                    }
+                                    Ok(receiver) => {
+                                        // For A2A, use A2A-specific response injection
+                                        crate::a2a::extensions::inject_vp_into_a2a_response(
+                                            &response_bytes,
+                                            agent_did,
+                                            &identity_fields,
+                                            gw2_workload_binding.clone(),
+                                            vc_issuer,
+                                            channel_id,
+                                            Vec::new(),
+                                            Some(receiver.as_str()),
+                                            &key_scope,
+                                        )
+                                        .await
+                                        .map(|injected| {
+                                            injected.map_or_else(
+                                                || (response_bytes.clone(), None),
+                                                |(body, proof)| (body, Some(proof)),
+                                            )
+                                        })
+                                    }
                                 };
 
                                 match inject_result {

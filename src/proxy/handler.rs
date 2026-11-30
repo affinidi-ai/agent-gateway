@@ -14870,11 +14870,9 @@ async fn handle_fabric_request_inner(
                             protocol: state
                                 .surface
                                 .channel_protocol(),
-                            recipient_did: Some(
-                                gateway_listener
-                                    .gateway_did
-                                    .as_str(),
-                            ),
+                            recipient_did: gateway_listener
+                                .gateway_did
+                                .as_str(),
                             facts: &response_audit_facts,
                             caller: authenticated_identity
                                 .as_ref()
@@ -14896,9 +14894,6 @@ async fn handle_fabric_request_inner(
                                         did: presentation.agent_did,
                                         identity_fields: presentation.identity_fields,
                                     })
-                                }
-                                crate::proxy::fabric_identity::AnswerIdentity::Unrecorded => {
-                                    slot_reads_answer.then_some(ProtectedAgentIdentity::Anonymous)
                                 }
                             }
                         }

@@ -8313,7 +8313,10 @@ impl TransitAnswerCheck {
             gateway_id: &self.gateway_id,
             destination: Some(&self.destination),
             protocol: self.protocol.clone(),
-            recipient_did: self.recipient_did.as_deref(),
+            recipient_did: self
+                .recipient_did
+                .as_deref()
+                .unwrap_or_default(),
             facts: &facts,
             caller: self.caller.clone(),
         })
