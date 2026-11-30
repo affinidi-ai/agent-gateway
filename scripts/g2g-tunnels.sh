@@ -208,7 +208,9 @@ for t in tunnels:
         continue
     created = t.get("created_at") or t.get("meta", {}).get("created_at")
     try:
-        age = now - datetime.datetime.fromisoformat(created.replace("Z", "+00:00"))
+        # Python before 3.11 accepts only 3 or 6 fractional digits, so drop them.
+        stamp = re.sub(r"\.\d+", "", created).replace("Z", "+00:00")
+        age = now - datetime.datetime.fromisoformat(stamp)
     except Exception:
         print("WARNING: g2g-tunnels: cannot read the age of tunnel " + name + "; not sweeping it", file=sys.stderr)
         continue

@@ -359,10 +359,11 @@ jobs:
       # scenarios need public https URLs, so a missing ASP_PAT fails the job
       # instead of skipping them. Pull requests from forks and from Dependabot
       # cannot read the repository secret, so they skip those two scenarios with a
-      # warning instead of failing. The 'false' (not an empty string) matters: an
+      # warning instead of failing. The PR author, not github.actor, names Dependabot:
+      # a maintainer who re-runs the job becomes the actor, but the secret stays withheld. The 'false' (not an empty string) matters: an
       # empty string is falsy in an expression, so `cond && '' || '1'` would
       # always give '1'.
-      G2G_REQUIRE_PUBLIC_MEDIATORS: ${{ (github.event.pull_request.head.repo.fork || github.actor == 'dependabot[bot]') && 'false' || '1' }}
+      G2G_REQUIRE_PUBLIC_MEDIATORS: ${{ (github.event.pull_request.head.repo.fork || github.event.pull_request.user.login == 'dependabot[bot]') && 'false' || '1' }}
       # A cancelled run can leave its tunnels behind, and each run's start removes
       # CI-created tunnels older than this. It must exceed the 50-minute job
       # timeout, so a tunnel this old cannot belong to a run that is still going;

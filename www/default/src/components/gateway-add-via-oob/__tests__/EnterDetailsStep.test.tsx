@@ -102,6 +102,36 @@ describe('EnterDetailsStep mediator picker', () => {
 
     await waitFor(() => expect(onNext).toHaveBeenCalledWith('Partner', '', 'web', 'm-ok'));
   });
+
+  it('sends no mediator when the saved choice is no longer offered', async () => {
+    mockedGet.mockRejectedValue(new Error('forbidden'));
+    const onNext = jest.fn();
+    render(
+      <EnterDetailsStep onNext={onNext} onCancel={jest.fn()} initialAcceptorMediatorId="m-saved" />
+    );
+    await screen.findByTestId('wizard-oob-acceptor-mediator-load-error');
+
+    fireEvent.change(screen.getByLabelText(/Gateway Name/), { target: { value: 'Partner' } });
+    fireEvent.click(screen.getByRole('button', { name: /Next/ }));
+
+    await waitFor(() => expect(onNext).toHaveBeenCalledWith('Partner', '', 'web', ''));
+  });
+
+  it('keeps a saved choice that the list still offers', async () => {
+    mockedGet.mockResolvedValue({
+      data: [{ id: 'm-saved', name: 'Saved mediator', status: 'active', registered: true }],
+    });
+    const onNext = jest.fn();
+    render(
+      <EnterDetailsStep onNext={onNext} onCancel={jest.fn()} initialAcceptorMediatorId="m-saved" />
+    );
+    await screen.findByRole('option', { name: 'Saved mediator' });
+
+    fireEvent.change(screen.getByLabelText(/Gateway Name/), { target: { value: 'Partner' } });
+    fireEvent.click(screen.getByRole('button', { name: /Next/ }));
+
+    await waitFor(() => expect(onNext).toHaveBeenCalledWith('Partner', '', 'web', 'm-saved'));
+  });
 });
 
 describe('EnterDetailsStep mediator permission change', () => {

@@ -93,7 +93,13 @@ const EnterDetailsStep: React.FC<EnterDetailsStepProps> = ({
       return;
     }
 
-    onNext(name.trim(), description.trim(), didMethod, canViewMediators ? acceptorMediatorId : '');
+    // Send only a choice the picker shows: after Back the saved id can name a mediator the
+    // list no longer offers (still loading, failed to load, or since disabled).
+    const shownMediatorId =
+      canViewMediators && registeredMediators.some(m => m.id === acceptorMediatorId)
+        ? acceptorMediatorId
+        : '';
+    onNext(name.trim(), description.trim(), didMethod, shownMediatorId);
   };
 
   return (
