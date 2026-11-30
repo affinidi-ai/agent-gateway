@@ -103,6 +103,14 @@ changes:
   fixed: []
   removed: []
   security:
+    - timestamp: '2026-11-30T12:30:00Z'
+      title: Update curve25519-dalek 5 to 5.1.0 for the AVX-512 advisory
+      description: >-
+        curve25519-dalek 5.0.0 could compute a wrong scalar multiplication on an attacker-chosen
+        point in its AVX-512 backend (RUSTSEC-2026-0620); 5.1.0 fixes it. The 4.1.3 copy that
+        older dependencies still pull in has no fixed release, but builds the AVX-512 backend only
+        on a nightly toolchain, and the gateway builds on stable, so that advisory is recorded as
+        not applying in the dependency audit.
     - timestamp: '2026-11-27T11:45:00Z'
       title: Fetch a JWT key set again for an unknown key id at most once a minute
       description: >-
