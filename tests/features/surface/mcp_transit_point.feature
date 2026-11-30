@@ -55,7 +55,7 @@ Feature: MCP Transit Point forwarding
     And MCP server "bravo" received MCP method "tools/list"
     And MCP server "bravo" did not receive header "x-transit-token"
 
-  Scenario: A replaced transit token key is not used before a configuration reload
+  Scenario: A request naming a replaced transit token key is refused
     Given Transit Point "alpha" requires a transit token
     And managed agent "example-agent" holds the transit token the Access Point gave it
     And the gateway's transit token key file has been replaced with a new key

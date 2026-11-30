@@ -289,7 +289,7 @@ impl TransitTokenIssuer {
     /// Re-read the key from the key directory and sign and accept tokens with it from now on.
     /// Returns whether the key changed. A key file that is missing, empty or unreadable keeps the
     /// current key and is logged. Waits for a reload already running, then reads the disk again.
-    pub async fn reload_key(&self) -> Result<bool> {
+    pub async fn reload_key(&self) -> bool {
         let mut guard = Arc::clone(&self.shared.reload)
             .lock_owned()
             .await;
@@ -311,7 +311,7 @@ impl TransitTokenIssuer {
         }
         let issuer = self.clone();
         Some(runtime.spawn(async move {
-            let _ = issuer
+            issuer
                 .reload_locked(&mut guard)
                 .await;
         }))
@@ -320,9 +320,9 @@ impl TransitTokenIssuer {
     async fn reload_locked(
         &self,
         next_allowed: &mut OwnedMutexGuard<Option<Instant>>,
-    ) -> Result<bool> {
+    ) -> bool {
         let Some(directory) = self.key_directory.as_deref() else {
-            return Ok(false);
+            return false;
         };
         let loaded = TransitTokenKey::load(directory).await;
         let interval = match &loaded {
@@ -334,7 +334,7 @@ impl TransitTokenIssuer {
             Ok(Some(key)) => {
                 let old_kid = self.key().kid.clone();
                 if key.kid == old_kid {
-                    return Ok(false);
+                    return false;
                 }
                 tracing::warn!(
                     directory = %directory.display(),
@@ -343,14 +343,14 @@ impl TransitTokenIssuer {
                     "Transit token signing key replaced on disk; tokens signed with the previous key are refused"
                 );
                 self.set_key(key);
-                Ok(true)
+                true
             }
             Ok(None) => {
                 tracing::warn!(
                     directory = %directory.display(),
                     "No transit token signing key on disk to reload; keeping the current key"
                 );
-                Ok(false)
+                false
             }
             Err(error) => {
                 tracing::warn!(
@@ -358,7 +358,7 @@ impl TransitTokenIssuer {
                     error = %format!("{error:#}"),
                     "Could not reload the transit token signing key; keeping the current key"
                 );
-                Ok(false)
+                false
             }
         }
     }
@@ -1247,12 +1247,7 @@ mod tests {
             .issue("surf-001", None, None, None, None, None, vec![])
             .unwrap();
 
-        assert!(
-            issuer
-                .reload_key()
-                .await
-                .unwrap()
-        );
+        assert!(issuer.reload_key().await);
 
         assert_eq!(
             issuer
@@ -1291,13 +1286,7 @@ mod tests {
                 Some(content) => std::fs::write(&path, content).unwrap(),
             }
 
-            assert!(
-                !issuer
-                    .reload_key()
-                    .await
-                    .unwrap(),
-                "{case}"
-            );
+            assert!(!issuer.reload_key().await, "{case}");
 
             assert!(
                 issuer
@@ -1321,12 +1310,7 @@ mod tests {
             .issue("surf-001", None, None, None, None, None, vec![])
             .unwrap();
 
-        assert!(
-            !issuer
-                .reload_key()
-                .await
-                .unwrap()
-        );
+        assert!(!issuer.reload_key().await);
 
         assert!(
             issuer
@@ -1341,12 +1325,7 @@ mod tests {
         write_key_file(dir.path(), "on-disk-kid", [2; 32]);
         let issuer = test_issuer();
 
-        assert!(
-            !issuer
-                .reload_key()
-                .await
-                .unwrap()
-        );
+        assert!(!issuer.reload_key().await);
 
         assert_eq!(current_kid(&issuer), "test-kid");
     }
@@ -1365,7 +1344,6 @@ mod tests {
             issuer
                 .reload_locked(&mut in_flight)
                 .await
-                .unwrap()
         );
 
         let manual = tokio::spawn({
@@ -1377,7 +1355,7 @@ mod tests {
         write_key_file(dir.path(), "third-kid", [3; 32]);
         drop(in_flight);
 
-        assert!(manual.await.unwrap().unwrap());
+        assert!(manual.await.unwrap());
         assert_eq!(current_kid(&issuer), "third-kid");
     }
 
@@ -1387,10 +1365,7 @@ mod tests {
         let issuer = reloading_issuer(dir.path(), "old-kid", [1; 32]);
         let wait_set_by_a_reload = || async {
             let started = Instant::now();
-            issuer
-                .reload_key()
-                .await
-                .unwrap();
+            issuer.reload_key().await;
             let next_allowed = issuer
                 .shared
                 .reload
@@ -1422,12 +1397,7 @@ mod tests {
             .await = Some(Instant::now() + Duration::from_secs(3600));
         write_key_file(dir.path(), "new-kid", [2; 32]);
 
-        assert!(
-            issuer
-                .reload_key()
-                .await
-                .unwrap()
-        );
+        assert!(issuer.reload_key().await);
 
         assert_eq!(current_kid(&issuer), "new-kid");
     }
@@ -1604,7 +1574,6 @@ mod tests {
             tokio::time::timeout(deadline, issuer.reload_key())
                 .await
                 .expect("the manual reload completes")
-                .unwrap()
         );
         assert_eq!(current_kid(&issuer), "third-kid");
     }

@@ -1239,11 +1239,13 @@ naming both `kid`s, and every token signed with the previous key is refused from
 managed agent holding one is refused until it is issued a new token. The gateway accepts one
 key at a time. A file that keeps the current `kid` is ignored, even with another secret, so a
 replacement key always needs a new `kid`. With encryption at rest off, replace the key by
-writing a complete new owner-only file under another name in the `vc_keys` directory the
-instances share, a JSON object with only `kid` (1 to 64 letters, digits, `-` or `_`) and `key`
-(64 hexadecimal characters), renaming it to `transit_token_key.json`, then calling
-`POST /v1/config/reload` on every instance. An instance that is not called reads the key when it is promoted or when a
-token signed with the new key reaches it. With encryption at rest on, a read keeps reading
+writing a complete new owner-only file in the `vc_keys` directory the instances share under a
+name that starts with `transit_token_key.json`, such as `transit_token_key.json.new` (portable
+backups leave out every file with that prefix), a JSON object with only `kid` (1 to 64
+letters, digits, `-` or `_`) and `key` (64 hexadecimal characters), renaming it to
+`transit_token_key.json`, then calling `POST /v1/config/reload` on every instance. An instance
+that is not called reads the key when it is promoted or when a token signed with the new key
+reaches it. With encryption at rest on, a read keeps reading
 `transit_token_key.json.enc`, so replace the key by stopping every instance, deleting both
 `transit_token_key.json` and `transit_token_key.json.enc`, and starting them again.
 
