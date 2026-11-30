@@ -32,7 +32,7 @@ const DEFAULT_WORDING: DetailsStepWording = {
   mediatorLoadError:
     "Your mediators could not be loaded, so only the inviter's mediator is offered.",
   mediatorHelp:
-    "By default the permanent connection is homed on the inviter's mediator. Selecting one of your own active, registered mediators homes it there instead. Requests between gateways on different mediators arrive only when both mediators relay, which needs mediator v0.33.2 or later.",
+    "By default the permanent connection is homed on the inviter's mediator. Selecting one of your own active, registered mediators homes it there instead. Requests between gateways on different mediators arrive only when both mediators relay, which needs mediator v0.33.2 or later. Modern MCP requests are not relayed yet, so they reach only gateways on the same mediator.",
 };
 
 interface EnterDetailsStepProps {

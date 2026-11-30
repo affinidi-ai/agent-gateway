@@ -3611,7 +3611,10 @@ Settings → **Admin** → **Feature Flags** is a table of the shared `FeatureFl
   (`gateway-add-via-oob/EnterDetailsStep.tsx`) shows a mediator picker
   (`wizard-oob-acceptor-mediator`) only to users with `mediators.view`, since it reads
   `/mediators`; without it the picker is hidden and nothing is fetched. The gating is a UI choice:
-  the API accepts `acceptor_mediator_id` from any caller who may connect a gateway. It lists only mediators
+  the API accepts `acceptor_mediator_id` from any caller who may connect a gateway. The gateway
+  wizard's help text says modern MCP requests (Fabric stream frames) are not relayed and reach only
+  gateways on the same mediator; the payment wizard's does not, since payment requests are ordinary
+  forwards. It lists only mediators
   with `status === 'active'` and `registered` true, and sends the choice as
   `acceptor_mediator_id`; the default option sends nothing. When the list is empty it shows `wizard-oob-acceptor-mediator-empty`, and
   when `/mediators` fails, `wizard-oob-acceptor-mediator-load-error`.
