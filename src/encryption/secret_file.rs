@@ -699,6 +699,54 @@ pub async fn read_secret_file(path: &Path) -> Result<Option<String>> {
     }
 }
 
+/// The key stored in `path`, read once and left exactly as it is on disk: nothing is migrated,
+/// removed, created or restricted. Under encryption at rest the `.enc` sibling is read when it
+/// exists, as [`read_secret_file`] reads it, and the plaintext otherwise. `None` when no key file
+/// exists or the one read is empty; an error, naming the key with `name`, when the content does not
+/// decrypt or parse, or when only the `.enc` sibling exists and encryption at rest is disabled.
+pub async fn read_key<K>(
+    path: &Path,
+    name: &str,
+    parse: impl Fn(&str) -> Result<K>,
+) -> Result<Option<K>> {
+    let enc_path = secret_enc_path(path);
+    let stored = match active_encryption() {
+        Some(service) => match read_if_present(&enc_path)
+            .await
+            .with_context(|| format!("Failed to read encrypted secret file {}", enc_path.display()))?
+        {
+            Some(ciphertext) if ciphertext.is_empty() => return Ok(None),
+            Some(ciphertext) => service
+                .decrypt_string(ciphertext)
+                .with_context(|| format!("Failed to decrypt the {} {}", name, enc_path.display()))?,
+            None => read_if_present(path)
+                .await
+                .with_context(|| format!("Failed to read secret file {}", path.display()))?
+                .unwrap_or_default(),
+        },
+        None => match read_if_present(path)
+            .await
+            .with_context(|| format!("Failed to read secret file {}", path.display()))?
+        {
+            Some(content) => content,
+            None if enc_path.exists() => anyhow::bail!(
+                "The {} {} exists only as an encrypted sibling ({}) but encryption at rest is disabled",
+                name,
+                path.display(),
+                enc_path.display()
+            ),
+            None => return Ok(None),
+        },
+    };
+    let stored = zeroize::Zeroizing::new(stored);
+    if stored.is_empty() {
+        return Ok(None);
+    }
+    parse(&stored)
+        .map(Some)
+        .with_context(|| format!("Invalid {} in {}", name, path.display()))
+}
+
 /// How long a key file that cannot be read or does not parse is read again before it is refused.
 /// Where the storage directory has no hard links the file is created empty and
 /// filled in place, so another instance's key file is briefly unreadable. Filling
@@ -1374,5 +1422,162 @@ mod tests {
         std::fs::write(secret_enc_path(&path), b"ENC[whatever]").unwrap();
         remove_plaintext_sibling(&path).await;
         assert!(!path.exists(), "plaintext must be removed once its .enc sibling exists");
+    }
+
+    fn parse_json(stored: &str) -> Result<serde_json::Value> {
+        Ok(serde_json::from_str(stored)?)
+    }
+
+    fn file_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn read_key_returns_a_valid_key_and_leaves_the_file_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key.json");
+        std::fs::write(&path, r#"{"kid":"k1"}"#).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        let key = read_key(&path, "test key", parse_json)
+            .await
+            .unwrap();
+
+        assert_eq!(key, Some(serde_json::json!({"kid": "k1"})));
+        assert_eq!(file_names(dir.path()), vec!["key.json"]);
+        #[cfg(unix)]
+        assert_eq!(file_mode(&path), 0o644, "a read never restricts the file");
+    }
+
+    #[tokio::test]
+    async fn read_key_returns_none_and_creates_nothing_when_the_file_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key.json");
+
+        let key = read_key(&path, "test key", parse_json)
+            .await
+            .unwrap();
+
+        assert_eq!(key, None);
+        assert!(file_names(dir.path()).is_empty(), "nothing is created");
+    }
+
+    #[tokio::test]
+    async fn read_key_returns_none_and_keeps_an_empty_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key.json");
+        std::fs::write(&path, "").unwrap();
+
+        let key = read_key(&path, "test key", parse_json)
+            .await
+            .unwrap();
+
+        assert_eq!(key, None);
+        assert_eq!(file_names(dir.path()), vec!["key.json"]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    }
+
+    #[tokio::test]
+    async fn read_key_returns_none_and_keeps_an_empty_encrypted_file_when_enabled() {
+        install_enabled_encryption();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key.json");
+        std::fs::write(secret_enc_path(&path), "").unwrap();
+
+        let key = read_key(&path, "test key", parse_json)
+            .await
+            .unwrap();
+
+        assert_eq!(key, None);
+        assert_eq!(file_names(dir.path()), vec!["key.json.enc"]);
+    }
+
+    #[tokio::test]
+    async fn read_key_refuses_unparsable_content_and_leaves_its_bytes_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key.json");
+        std::fs::write(&path, "not json").unwrap();
+
+        let error = read_key(&path, "test key", parse_json)
+            .await
+            .expect_err("unparsable content must be refused");
+
+        assert!(
+            error
+                .to_string()
+                .contains("Invalid test key"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
+        assert_eq!(file_names(dir.path()), vec!["key.json"]);
+    }
+
+    #[tokio::test]
+    async fn read_key_refuses_an_encrypted_only_key_when_encryption_is_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key.json");
+        std::fs::write(secret_enc_path(&path), "ENC[whatever]").unwrap();
+
+        let error = read_key(&path, "test key", parse_json)
+            .await
+            .expect_err("an encrypted-only key must be refused while encryption is disabled");
+
+        assert!(
+            error
+                .to_string()
+                .contains("encryption at rest is disabled"),
+            "{error}"
+        );
+        assert_eq!(file_names(dir.path()), vec!["key.json.enc"]);
+    }
+
+    #[tokio::test]
+    async fn read_key_reads_a_plaintext_only_key_under_encryption_without_migrating_it() {
+        install_enabled_encryption();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key.json");
+        std::fs::write(&path, r#"{"kid":"plain"}"#).unwrap();
+
+        let key = read_key(&path, "test key", parse_json)
+            .await
+            .unwrap();
+
+        assert_eq!(key, Some(serde_json::json!({"kid": "plain"})));
+        assert_eq!(file_names(dir.path()), vec!["key.json"], "no .enc is written");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), r#"{"kid":"plain"}"#);
+    }
+
+    #[tokio::test]
+    async fn read_key_reads_the_encrypted_key_and_keeps_the_plaintext_beside_it() {
+        install_enabled_encryption();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key.json");
+        write_secret_file(&path, r#"{"kid":"encrypted"}"#)
+            .await
+            .unwrap();
+        std::fs::write(&path, r#"{"kid":"plain"}"#).unwrap();
+
+        let key = read_key(&path, "test key", parse_json)
+            .await
+            .unwrap();
+
+        assert_eq!(key, Some(serde_json::json!({"kid": "encrypted"})), "the .enc sibling is authoritative");
+        assert_eq!(file_names(dir.path()), vec!["key.json", "key.json.enc"]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), r#"{"kid":"plain"}"#, "the plaintext is kept");
     }
 }

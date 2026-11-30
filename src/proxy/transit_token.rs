@@ -25,6 +25,9 @@ const CLOCK_LEEWAY_SECS: u64 = 5;
 /// File, in the VC key directory, holding the transit token signing key.
 const KEY_FILE_NAME: &str = "transit_token_key.json";
 
+/// What the key is called in errors and logs.
+const KEY_NAME: &str = "transit token signing key";
+
 /// The HS256 key transit tokens are signed with, and the `kid` that names it in every token.
 #[derive(Clone)]
 pub struct TransitTokenKey {
@@ -61,12 +64,19 @@ impl TransitTokenKey {
     pub async fn load_or_create(directory: &Path) -> Result<Self> {
         crate::encryption::secret_file::load_or_create_key(
             &directory.join(KEY_FILE_NAME),
-            "transit token signing key",
+            KEY_NAME,
             Self::generate,
             Self::to_stored,
             Self::parse,
         )
         .await
+    }
+
+    /// The key kept in `directory` as it is on disk now, or `None` when there is none; see
+    /// [`read_key`](crate::encryption::secret_file::read_key).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub async fn load(directory: &Path) -> Result<Option<Self>> {
+        crate::encryption::secret_file::read_key(&directory.join(KEY_FILE_NAME), KEY_NAME, Self::parse).await
     }
 
     fn parse(stored: &str) -> Result<Self> {
@@ -966,6 +976,59 @@ mod tests {
             .unwrap();
         assert_eq!(reloaded.kid, created.kid);
         assert_eq!(reloaded.secret.as_ref(), created.secret.as_ref());
+    }
+
+    #[tokio::test]
+    async fn load_reads_the_key_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let created = TransitTokenKey::load_or_create(dir.path())
+            .await
+            .unwrap();
+
+        let loaded = TransitTokenKey::load(dir.path())
+            .await
+            .unwrap()
+            .expect("the stored key");
+
+        assert_eq!(loaded.kid, created.kid);
+        assert_eq!(loaded.secret.as_ref(), created.secret.as_ref());
+    }
+
+    #[tokio::test]
+    async fn load_finds_no_key_and_creates_none_when_the_file_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+
+        assert!(
+            TransitTokenKey::load(dir.path())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !dir.path()
+                .join(KEY_FILE_NAME)
+                .exists()
+        );
+    }
+
+    #[tokio::test]
+    async fn load_refuses_a_damaged_key_file_and_leaves_it_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(KEY_FILE_NAME);
+        std::fs::write(&path, r#"{"kid":"k1","key":"abcd"}"#).unwrap();
+
+        let error = TransitTokenKey::load(dir.path())
+            .await
+            .err()
+            .expect("a damaged key file must not load");
+
+        assert!(
+            error
+                .to_string()
+                .contains("Invalid transit token signing key"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), r#"{"kid":"k1","key":"abcd"}"#);
     }
 
     #[test]
