@@ -37,7 +37,9 @@ changes:
         `vp_challenges` store, since it never issued a challenge to present. An agent Verifiable
         Presentation that carries a `challenge` is refused, because no challenge it names was
         issued by this gateway. An `issuer_config.json` that still has the setting loads, and a
-        leftover `vp_challenges` folder is not read and can be deleted.
+        leftover `vp_challenges` folder is not read and can be deleted. A gateway whose
+        `issuer_config.json` set `is_vp_challenge_required` to `true` refused every agent
+        presentation, and now accepts one that passes the domain, lifetime and replay checks.
   security:
     - timestamp: '2026-11-30T10:30:00Z'
       title: Refuse agent presentations that carry more than four proofs
