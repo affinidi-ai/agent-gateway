@@ -132,6 +132,7 @@ Feature: Security Token Service token exchange
     When agent "alpha" exchanges a presentation that names another gateway for a token scoped to audience "/reports"
     Then the response status is 400
     And the response is an "invalid_grant" error
+    And the token endpoint says the presentation does not name this gateway
     And no token is issued
 
   Scenario: A presentation already exchanged for a token cannot be exchanged a second time

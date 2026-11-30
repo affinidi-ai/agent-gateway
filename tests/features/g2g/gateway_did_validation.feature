@@ -61,7 +61,7 @@ Feature: Gateway DID validation over Fabric
     And managed agent "bravo" received the forwarded request carrying an identity presentation issued by gateway 1
     And managed agent "bravo" received the forwarded request carrying an identity presentation addressed to gateway 2
 
-  Scenario: A request resent over Fabric carries a new identity presentation and is accepted
+  Scenario: Each request over Fabric carries a new identity presentation
     Given a fabric with 2 gateways
     And gateway 2 has an A2A surface "alpha" targeting managed agent "bravo"
     And gateway 1 has an A2A surface "charlie" targeting managed agent "delta"

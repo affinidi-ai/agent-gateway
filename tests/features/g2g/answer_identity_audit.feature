@@ -63,10 +63,12 @@ Feature: The identity on a Fabric answer is audited by the calling gateway
     And gateway 1 surface "charlie" has managed identity enabled
     And managed agent "bravo" response contains an identity presentation addressed to gateway 1
     And gateway 1 trusts the issuer of the identity presentation of managed agent "bravo" on its connection with gateway 2
+    And the VP Audit Log of gateway 1 keeps every audit event
     And the caller has sent a Fabric A2A request through gateway 1 surface "charlie"
     When the caller sends a Fabric A2A request through gateway 1 surface "charlie"
     Then the response status is 502
     And the response does not say "agent output"
+    And the VP Audit Log of gateway 1 records that a Fabric request to surface "charlie" was refused with reason "extension_rejected"
 
   Scenario: A legacy pairing obtains the answering gateway's issuer DID on the first answer
     Given a fabric with 2 gateways

@@ -970,6 +970,17 @@ fn token_endpoint_says_presentation_already_used(world: &mut SurfaceWorld) {
     );
 }
 
+#[then("the token endpoint says the presentation does not name this gateway")]
+fn token_endpoint_says_presentation_names_another_receiver(world: &mut SurfaceWorld) {
+    let body = response_body(world);
+    assert_eq!(
+        body.get("error_description")
+            .and_then(|value| value.as_str()),
+        Some("VP subject_token does not name this gateway as its receiver"),
+        "expected the wrong-receiver refusal, got body {body}"
+    );
+}
+
 #[then(expr = "no token is issued")]
 fn no_token_issued(world: &mut SurfaceWorld) {
     let body = response_body(world);
