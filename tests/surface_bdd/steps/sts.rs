@@ -9,6 +9,7 @@ use crate::world::{RecordedResponse, SurfaceWorld};
 const GRANT_TOKEN_EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
 const GRANT_JWT_BEARER: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 const SUBJECT_TOKEN_TYPE_JWT: &str = "urn:ietf:params:oauth:token-type:jwt";
+const SUBJECT_TOKEN_TYPE_VP: &str = "urn:affinidi:params:oauth:token-type:vp";
 const REQUESTED_ID_JAG: &str = "urn:ietf:params:oauth:token-type:id-jag";
 const SUBJECT_ISSUER: &str = "https://bdd-idp.example";
 /// The identity API is mounted under `/api` in the BDD gateway, so the token
@@ -188,6 +189,58 @@ async fn exchange_subject_token(
         .await
         .unwrap_or_else(|error| panic!("token exchange request: {error}"));
 
+    world.caller_response = Some(RecordedResponse {
+        status: response.status,
+        headers: response.headers,
+        body: response.body,
+    });
+}
+
+/// The DID the gateway publishes: the receiver a presentation names to be accepted at the token
+/// endpoint.
+async fn published_gateway_did(world: &mut SurfaceWorld) -> String {
+    crate::steps::when::ensure_gateway_running(world).await;
+    let port = world
+        .infra
+        .as_ref()
+        .expect("gateway infra must be running")
+        .gateway_port;
+    let log = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{port}/.well-known/did.jsonl"))
+        .send()
+        .await
+        .expect("fetch gateway DID log")
+        .text()
+        .await
+        .expect("read gateway DID log");
+    let first: Value = serde_json::from_str(
+        log.lines()
+            .find(|line| !line.trim().is_empty())
+            .expect("the gateway DID log has a version"),
+    )
+    .expect("the gateway DID log lines are JSON");
+    first["state"]["id"]
+        .as_str()
+        .expect("the gateway DID log names its DID")
+        .to_string()
+}
+
+/// Drive one `POST /oauth2/token` exchange as `agent` presenting `presentation` as a VP
+/// `subject_token`.
+async fn exchange_presentation(
+    world: &mut SurfaceWorld,
+    agent: &str,
+    presentation: &Value,
+    audience: &str,
+) {
+    crate::steps::when::ensure_gateway_running(world).await;
+    let form = vec![
+        ("grant_type".to_string(), GRANT_TOKEN_EXCHANGE.to_string()),
+        ("subject_token".to_string(), presentation.to_string()),
+        ("subject_token_type".to_string(), SUBJECT_TOKEN_TYPE_VP.to_string()),
+        ("audience".to_string(), audience.to_string()),
+    ];
+    let response = post_token_form(world, agent, &form).await;
     world.caller_response = Some(RecordedResponse {
         status: response.status,
         headers: response.headers,
@@ -704,7 +757,45 @@ async fn agent_has_exchanged_identity_assertion(
         .insert(agent, token);
 }
 
+#[given(
+    expr = "agent {string} has exchanged a presentation of a credential it issued itself for a token scoped to audience {string}"
+)]
+async fn agent_has_exchanged_own_credential_presentation(
+    world: &mut SurfaceWorld,
+    agent: String,
+    audience: String,
+) {
+    let receiver = published_gateway_did(world).await;
+    let presentation = world
+        .presentation_signer
+        .as_ref()
+        .expect("the caller must have published its DID")
+        .present_own_credential_addressed_to(&receiver)
+        .await;
+    world.sent_presentation = Some(presentation.clone());
+    exchange_presentation(world, &agent, &presentation, &audience).await;
+    let body = response_body(world);
+    assert!(
+        body.get("access_token")
+            .is_some(),
+        "the gateway must accept the first presentation at the token endpoint, got body {body}"
+    );
+}
+
 // ── When bindings ─────────────────────────────────────────────────────────────
+
+#[when(expr = "agent {string} exchanges that presentation again for a token scoped to audience {string}")]
+async fn exchange_presentation_again(
+    world: &mut SurfaceWorld,
+    agent: String,
+    audience: String,
+) {
+    let presentation = world
+        .sent_presentation
+        .clone()
+        .expect("a presentation must have been exchanged first");
+    exchange_presentation(world, &agent, &presentation, &audience).await;
+}
 
 #[when(expr = "agent {string} exchanges the identity assertion for a token scoped to audience {string}")]
 async fn exchange_scoped(
@@ -848,6 +939,17 @@ fn response_is_error(
             .and_then(|value| value.as_str()),
         Some(code.as_str()),
         "expected OAuth error {code}, got body {body}"
+    );
+}
+
+#[then("the token endpoint says the presentation was already used")]
+fn token_endpoint_says_presentation_already_used(world: &mut SurfaceWorld) {
+    let body = response_body(world);
+    assert_eq!(
+        body.get("error_description")
+            .and_then(|value| value.as_str()),
+        Some("VP subject_token was already used"),
+        "expected the replay refusal, got body {body}"
     );
 }
 

@@ -2,12 +2,14 @@ use cucumber::{given, then, when};
 use serde_json::{Value, json};
 
 use crate::bdd_support::actors::TargetActorKind;
+use crate::bdd_support::json_rpc::build_mcp_tool_call_with_meta;
 use crate::bdd_support::mock_server::MockResponse;
 use crate::bdd_support::presentation_signer::{PresentationSigner, ProofTimes};
 use crate::steps::when::send_json_request_and_record;
 use crate::world::{RequestPolicyFixture, SurfaceWorld};
 
 const AGENT_IDENTITY_CREDENTIAL_URI: &str = "https://fabric.affinidi.io/extensions/agent-identity-credential/v1";
+const MCP_AGENT_IDENTITY_CREDENTIAL_KEY: &str = "io.affinidi.fabric/agent-identity-credential";
 
 fn presentation_signer(world: &SurfaceWorld) -> &PresentationSigner {
     world
@@ -258,6 +260,64 @@ async fn caller_sends_presentation_again(world: &mut SurfaceWorld) {
         .clone()
         .expect("the caller must have sent a presentation");
     send_presentation(world, presentation, vec![]).await;
+}
+
+async fn send_mcp_tool_call_with_presentation(
+    world: &mut SurfaceWorld,
+    presentation: Value,
+) {
+    let holder = presentation_signer(world)
+        .did()
+        .to_string();
+    let body = build_mcp_tool_call_with_meta(
+        "get_news",
+        json!({
+            MCP_AGENT_IDENTITY_CREDENTIAL_KEY: {
+                "did": holder,
+                "verifiablePresentation": presentation.to_string(),
+            }
+        }),
+    );
+    send_json_request_and_record(world, body, vec![]).await;
+}
+
+#[given("the gateway has accepted an MCP tool call with a presentation of a credential the caller issued itself")]
+async fn gateway_accepted_mcp_tool_call_with_own_presentation(world: &mut SurfaceWorld) {
+    let receiver = access_point_origin(world).await;
+    let presentation = presentation_signer(world)
+        .present_own_credential_addressed_to(&receiver)
+        .await;
+    world.sent_presentation = Some(presentation.clone());
+    send_mcp_tool_call_with_presentation(world, presentation).await;
+    let status = world
+        .caller_response
+        .as_ref()
+        .map(|response| response.status);
+    assert_eq!(status, Some(200), "the gateway must accept the caller's first presentation");
+}
+
+#[when("the caller sends that presentation again in an MCP tool call")]
+async fn caller_sends_presentation_again_in_mcp_tool_call(world: &mut SurfaceWorld) {
+    let presentation = world
+        .sent_presentation
+        .clone()
+        .expect("the caller must have sent a presentation");
+    send_mcp_tool_call_with_presentation(world, presentation).await;
+}
+
+#[then("the response says only that the MCP identity presentation is invalid")]
+fn response_says_only_the_mcp_identity_presentation_is_invalid(world: &mut SurfaceWorld) {
+    let expected = json!({
+        "type": "https://a2a-protocol.org/errors/proxy-error",
+        "title": "Unprocessable Entity",
+        "status": 422,
+        "detail": "Invalid MCP identity presentation"
+    });
+    assert_eq!(
+        crate::steps::then::get_response_body_value(world),
+        &expected,
+        "expected the MCP identity presentation refusal"
+    );
 }
 
 #[when("the caller sends a request with a presentation of a credential it issued itself")]
