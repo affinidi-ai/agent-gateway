@@ -256,6 +256,27 @@ pub fn get_transit_token_issuer() -> Option<Arc<crate::proxy::transit_token::Tra
         .cloned()
 }
 
+const TRANSIT_KEY_RELOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Re-read the transit token signing key, giving up after
+/// `TRANSIT_KEY_RELOAD_TIMEOUT` so a stalled key directory cannot hold a
+/// reload or a promotion. Best effort: the current key stays in use on failure.
+pub async fn reload_transit_token_key_best_effort() {
+    let Some(issuer) = get_transit_token_issuer() else {
+        return;
+    };
+    if tokio::time::timeout(TRANSIT_KEY_RELOAD_TIMEOUT, issuer.reload_key())
+        .await
+        .is_err()
+    {
+        warn!(
+            target: "transit_token",
+            "Transit token key reload timed out after {}s; keeping the current key",
+            TRANSIT_KEY_RELOAD_TIMEOUT.as_secs()
+        );
+    }
+}
+
 /// Build the AP `listen_address` shown in the Tasks UI by appending the
 /// surface route to the listener host. Returns `"fabric"` for fabric-only
 /// surfaces (empty host).

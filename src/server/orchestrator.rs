@@ -2448,7 +2448,8 @@ pub async fn run_axum_proxy(
                     .did
                     .domain
                     .clone(),
-            );
+            )
+            .with_key_directory(vc_keys);
             crate::proxy::server::init_transit_token_issuer(Arc::new(issuer));
         }
 
@@ -5008,6 +5009,7 @@ async fn rederive_planes_on_activation(
     gateway_store: &Option<Arc<crate::gateways::FileSystemGatewayStore>>,
 ) {
     // 1. Reconcile every cached store this promotion reads from with disk.
+    crate::proxy::server::reload_transit_token_key_best_effort().await;
     if let Some(store) = identity_state
         .policy_definition_store
         .as_ref()

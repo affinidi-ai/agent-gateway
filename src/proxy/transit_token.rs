@@ -265,7 +265,6 @@ impl TransitTokenIssuer {
     }
 
     /// Re-read the key from `directory` on reload.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn with_key_directory(
         mut self,
         directory: PathBuf,
@@ -290,7 +289,6 @@ impl TransitTokenIssuer {
     /// Re-read the key from the key directory and sign and accept tokens with it from now on.
     /// Returns whether the key changed. A key file that is missing, empty or unreadable keeps the
     /// current key and is logged. Waits for a reload already running, then reads the disk again.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn reload_key(&self) -> Result<bool> {
         let mut guard = Arc::clone(&self.shared.reload)
             .lock_owned()

@@ -72,6 +72,7 @@ pub async fn reload_configuration(
             .await
             .map_err(|e| AppError::InternalError(format!("Failed to reload channels: {}", e)))?
     };
+    crate::proxy::server::reload_transit_token_key_best_effort().await;
     if is_fallback {
         return Err(AppError::InternalError(
             warning.unwrap_or_else(|| "The configuration could not be loaded and was not reloaded".to_string()),
