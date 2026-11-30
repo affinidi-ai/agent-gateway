@@ -21,7 +21,6 @@ pub mod target_card_names;
 pub mod test_helpers;
 pub mod utils;
 pub mod vc_issuer;
-pub mod vp_challenge_store;
 pub mod vp_domain;
 
 // did:webvh + UAI modules are behind feature gate until fully integrated
@@ -40,5 +39,4 @@ pub use router::create_onboarding_router;
 pub use state::IdentityApiState;
 pub use store::IdentityStore;
 pub use vc_issuer::*;
-pub use vp_challenge_store::*;
 pub use vp_domain::{ExpectedReceivers, VpDomain, VpDomainRefusal, VpLabel};

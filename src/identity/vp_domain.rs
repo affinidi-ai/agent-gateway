@@ -232,10 +232,9 @@ mod tests {
 
     #[test]
     fn every_label_is_under_the_reserved_prefix() {
-        for (label, domain) in [
-            (VpLabel::Answer, "urn:agent-gateway:label:answer"),
-            (VpLabel::Proxy, "urn:agent-gateway:label:proxy"),
-        ] {
+        for (label, domain) in
+            [(VpLabel::Answer, "urn:agent-gateway:label:answer"), (VpLabel::Proxy, "urn:agent-gateway:label:proxy")]
+        {
             let value = VpDomain::label(label);
             assert_eq!(value.as_str(), domain);
             assert!(

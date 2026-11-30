@@ -5050,9 +5050,16 @@ mod tests {
         .expect("keyed");
         let presented = Presented::new("did:example:holder", vec![key]);
 
-        assert!(admit_presentations(&presented).await.is_ok(), "the first use is admitted");
+        assert!(
+            admit_presentations(&presented)
+                .await
+                .is_ok(),
+            "the first use is admitted"
+        );
         assert_eq!(
-            admit_presentations(&presented).await.err(),
+            admit_presentations(&presented)
+                .await
+                .err(),
             Some(StsError::InvalidGrant(VP_REPLAY_REFUSED.to_string()))
         );
     }

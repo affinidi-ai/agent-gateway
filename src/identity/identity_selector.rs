@@ -516,22 +516,16 @@ mod tests {
         model: &str,
     ) -> Option<IdentityOrigin> {
         use crate::identity::store::IdentityStore;
-        use crate::identity::test_helpers::{MockIdentityStore, MockVpChallengeStore};
+        use crate::identity::test_helpers::MockIdentityStore;
         crate::gateways::did_cache::init_shared_resolver()
             .await
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let store = Arc::new(MockIdentityStore::new());
-        let vc_issuer = VCIssuer::new(
-            temp_dir.path(),
-            "example.com",
-            store.clone() as Arc<dyn IdentityStore>,
-            Arc::new(MockVpChallengeStore::new()),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+        let vc_issuer =
+            VCIssuer::new(temp_dir.path(), "example.com", store.clone() as Arc<dyn IdentityStore>, None, None)
+                .await
+                .unwrap();
         let schema = json!({
             "type": "object",
             "properties": { "model": { "type": "string", "x-identity": true } }

@@ -18,11 +18,9 @@ use crate::identity::ssi::vc_issuer::{
 use crate::identity::ssi::verifier::{LocalVerifier, Verifier};
 use crate::identity::ssi::vp_issuer::{Credentials, LocalVpIssuer, LocalVpSigner, VpIssuer, VpIssuerPayload};
 
+use super::IdentityStore;
 use super::display_name::{DisplayName, ManagedDisplayName, SurfacesByDidCache, resolve_managed_display_name_in};
 use super::filesystem::{AgentIdentityRecord, IdentityOrigin, ManagedIdentitySource};
-use super::{IdentityStore, VpChallengeStore};
-
-const IS_VP_CHALLENGE_REQUIRED_DEFAULT: bool = false;
 
 /// The `domain` of a presentation minted only for the audit trail. No gateway
 /// accepts it, so a copy read from the audit log cannot be presented anywhere.
@@ -326,9 +324,6 @@ pub struct VCIssuerConfig {
 
     /// Storage path for keys and DIDs
     pub storage_path: PathBuf,
-
-    /// VP challenge is required or no
-    pub is_vp_challenge_required: bool,
 }
 
 /// Saved issuer configuration
@@ -336,8 +331,6 @@ pub struct VCIssuerConfig {
 struct SavedIssuerConfig {
     proxy_did: String,
     signing_key: serde_json::Value,
-    #[serde(default)]
-    is_vp_challenge_required: bool,
 }
 
 /// Response containing agent DID and credential
@@ -360,7 +353,6 @@ pub struct AgentIdentityResponse {
 pub struct VCIssuer {
     config: Arc<RwLock<VCIssuerConfig>>,
     identity_store: Arc<dyn IdentityStore>,
-    vp_challenge_store: Arc<dyn VpChallengeStore>,
     did_cache: Arc<RwLock<Option<Arc<crate::gateways::did_cache::DIDCache>>>>,
     vc_issuer: Arc<dyn VcIssuer>,
     vp_issuer: Arc<dyn VpIssuer>,
@@ -462,7 +454,6 @@ impl VCIssuer {
         storage_path: impl AsRef<std::path::Path>,
         proxy_domain: impl AsRef<str>,
         identity_store: Arc<dyn IdentityStore>,
-        vp_challenge_store: Arc<dyn VpChallengeStore>,
         vc_issuer: Option<Arc<dyn VcIssuer>>,
         vp_issuer: Option<Arc<dyn VpIssuer>>,
     ) -> Result<Self> {
@@ -498,7 +489,6 @@ impl VCIssuer {
         Ok(Self {
             config,
             identity_store,
-            vp_challenge_store,
             did_cache: Arc::new(RwLock::new(None)),
             vc_issuer,
             vp_issuer,
@@ -1592,7 +1582,6 @@ impl VCIssuer {
             proxy_did: saved.proxy_did,
             signing_key: serde_json::from_value(saved.signing_key)?,
             storage_path: storage_path.to_path_buf(),
-            is_vp_challenge_required: saved.is_vp_challenge_required,
         }))
     }
 
@@ -1603,28 +1592,26 @@ impl VCIssuer {
     ) -> Result<VCIssuerConfig> {
         let config_path = storage_path.join("issuer_config.json");
 
-        let (key, proxy_did, is_vp_challenge_required, is_new_config) =
-            if let Some(content) = read_issuer_file(&config_path).await? {
-                // Load existing config
-                let saved: SavedIssuerConfig = serde_json::from_str(&content)?;
+        let (key, proxy_did, is_new_config) = if let Some(content) = read_issuer_file(&config_path).await? {
+            // Load existing config
+            let saved: SavedIssuerConfig = serde_json::from_str(&content)?;
 
-                (serde_json::from_value(saved.signing_key)?, saved.proxy_did, saved.is_vp_challenge_required, false)
-            } else {
-                // Generate new key pair
-                let key = JWK::generate_ed25519().context("Failed to generate Ed25519 key")?;
+            (serde_json::from_value(saved.signing_key)?, saved.proxy_did, false)
+        } else {
+            // Generate new key pair
+            let key = JWK::generate_ed25519().context("Failed to generate Ed25519 key")?;
 
-                // Create did:web DID
-                let proxy_did = format!("did:web:{}", proxy_domain.replace(":", "%3A"));
+            // Create did:web DID
+            let proxy_did = format!("did:web:{}", proxy_domain.replace(":", "%3A"));
 
-                (key, proxy_did, IS_VP_CHALLENGE_REQUIRED_DEFAULT, true)
-            };
+            (key, proxy_did, true)
+        };
 
         // Save config if it's new
         if is_new_config {
             let saved = SavedIssuerConfig {
                 proxy_did: proxy_did.clone(),
                 signing_key: serde_json::to_value(&key)?,
-                is_vp_challenge_required: IS_VP_CHALLENGE_REQUIRED_DEFAULT,
             };
 
             let content = serde_json::to_string_pretty(&saved)?;
@@ -1719,7 +1706,6 @@ impl VCIssuer {
                     let saved = SavedIssuerConfig {
                         proxy_did: new_did.clone(),
                         signing_key: serde_json::to_value(&key)?,
-                        is_vp_challenge_required,
                     };
                     write_issuer_file(&config_path, &serde_json::to_string_pretty(&saved)?).await?;
 
@@ -1738,7 +1724,6 @@ impl VCIssuer {
             proxy_did,
             signing_key: key,
             storage_path,
-            is_vp_challenge_required,
         })
     }
 
@@ -2569,40 +2554,6 @@ impl VCIssuer {
         Ok(vp.to_string())
     }
 
-    async fn validate_vp_challenge(
-        &self,
-        challenge: Option<&String>,
-    ) -> Result<()> {
-        let config = self.config.read().await;
-        let is_challenge_required = config.is_vp_challenge_required;
-        drop(config);
-
-        match (challenge, is_challenge_required) {
-            (None, true) => {
-                anyhow::bail!("VP challenge is required but not presented");
-            }
-            (Some(challenge), _) => {
-                let stored = self
-                    .vp_challenge_store
-                    .find_by_challenge(challenge)
-                    .await
-                    .context("Failed to lookup VP challenge")?;
-
-                if stored.is_none() {
-                    anyhow::bail!("VP challenge '{}' not found in store", challenge);
-                }
-
-                self.vp_challenge_store
-                    .delete(challenge)
-                    .await
-                    .context("Failed to delete used VP challenge")?;
-            }
-            (None, false) => {}
-        }
-
-        Ok(())
-    }
-
     /// Verify an agent presentation and return the full set of parts the
     /// Workload Binding verifier needs: the VP holder DID, the primary VC
     /// subject id (`credentialSubject.id`), the primary VC issuer DID, the
@@ -2634,9 +2585,10 @@ impl VCIssuer {
         Ok(verified)
     }
 
-    /// Verifies a presentation's signatures, lifetime and challenge without
-    /// checking who it is addressed to; the caller must call
-    /// [`check_presentation_audience`] before relying on it.
+    /// Verifies a presentation's signatures and lifetime without checking who
+    /// it is addressed to; the caller must call [`check_presentation_audience`]
+    /// before relying on it. A presentation carrying a `challenge` is refused,
+    /// since this gateway issues none.
     pub async fn verify_agent_presentation_unaddressed(
         &self,
         vp_input: &str,
@@ -2649,8 +2601,7 @@ impl VCIssuer {
             .await
             .context("VP verification failed")?;
 
-        self.validate_vp_challenge(result.challenge.as_ref())
-            .await?;
+        anyhow::ensure!(result.challenge.is_none(), "VP carries a challenge this gateway did not issue");
 
         let primary = result.credentials.first();
         let issuer_did = primary.map(|vc| vc.issuer_did.clone());
@@ -2690,36 +2641,6 @@ impl VCIssuer {
         receivers.check(&verified.domains)?;
         Ok(verified)
     }
-
-    #[allow(dead_code)]
-    pub async fn create_vp_challenge(
-        &self,
-        requested_from_did: &str,
-    ) -> Result<(String, String)> {
-        let config = self.config.read().await;
-        let domain = config.proxy_did.clone();
-        drop(config);
-
-        let challenge = uuid::Uuid::new_v4().to_string();
-
-        let record = super::VpChallengeRecord {
-            challenge: challenge.clone(),
-            created_at: chrono::Utc::now(),
-            domain: domain.clone(),
-            requested_from_did: requested_from_did.to_string(),
-        };
-
-        self.vp_challenge_store
-            .store(record)
-            .await
-            .context("Failed to store VP challenge")?;
-        Ok((challenge, domain))
-    }
-
-    #[allow(dead_code)]
-    pub fn get_vp_challenge_store(&self) -> Arc<dyn VpChallengeStore> {
-        Arc::clone(&self.vp_challenge_store)
-    }
 }
 
 /// Full result of [`VCIssuer::verify_agent_presentation_full`], carrying the
@@ -2746,10 +2667,10 @@ pub struct VerifiedAgentPresentation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::identity::IdentityStore;
     #[cfg(feature = "didwebvh")]
     use crate::identity::didwebvh::signing_key_repair::{SIGNING_KEY_RELATIONSHIPS, wait_before_next_version};
-    use crate::identity::test_helpers::{MockIdentityStore, MockVpChallengeStore};
-    use crate::identity::{IdentityStore, VpChallengeStore};
+    use crate::identity::test_helpers::MockIdentityStore;
     use serde_json::json;
     use std::collections::HashMap;
 
@@ -2869,12 +2790,10 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let identity_store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp_challenge_store = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
-        let orchestrator =
-            VCIssuer::new(temp_dir.path(), "example.com", identity_store, vp_challenge_store, None, None)
-                .await
-                .unwrap();
+        let orchestrator = VCIssuer::new(temp_dir.path(), "example.com", identity_store, None, None)
+            .await
+            .unwrap();
 
         let mut identity_fields = HashMap::new();
         identity_fields.insert(
@@ -2927,19 +2846,11 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let identity_store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp_challenge_store = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
         // Boot 1 — new config, creates did:webvh directly
-        let issuer1 = VCIssuer::new(
-            temp_dir.path(),
-            "example.com",
-            Arc::clone(&identity_store),
-            Arc::clone(&vp_challenge_store),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+        let issuer1 = VCIssuer::new(temp_dir.path(), "example.com", Arc::clone(&identity_store), None, None)
+            .await
+            .unwrap();
         let did1 = issuer1
             .get_issuer_did()
             .await
@@ -2947,16 +2858,9 @@ mod tests {
         assert!(did1.starts_with("did:webvh:"), "Boot 1 must create did:webvh, got: {}", did1);
 
         // Boot 2 — DID is stable
-        let issuer2 = VCIssuer::new(
-            temp_dir.path(),
-            "example.com",
-            Arc::clone(&identity_store),
-            Arc::clone(&vp_challenge_store),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+        let issuer2 = VCIssuer::new(temp_dir.path(), "example.com", Arc::clone(&identity_store), None, None)
+            .await
+            .unwrap();
         let did2 = issuer2
             .get_issuer_did()
             .await
@@ -2964,7 +2868,7 @@ mod tests {
         assert_eq!(did1, did2, "Boot 2 DID must be identical to boot 1 (stable)");
 
         // Boot 3 — DID is still stable
-        let issuer3 = VCIssuer::new(temp_dir.path(), "example.com", identity_store, vp_challenge_store, None, None)
+        let issuer3 = VCIssuer::new(temp_dir.path(), "example.com", identity_store, None, None)
             .await
             .unwrap();
         let did3 = issuer3
@@ -2982,9 +2886,8 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let identity_store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp_challenge_store = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
-        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, vp_challenge_store, None, None)
+        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, None, None)
             .await
             .unwrap();
 
@@ -3003,9 +2906,8 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let identity_store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp_challenge_store = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
-        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, vp_challenge_store, None, None)
+        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, None, None)
             .await
             .unwrap();
 
@@ -3024,9 +2926,8 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let identity_store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp_challenge_store = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
-        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, vp_challenge_store, None, None)
+        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, None, None)
             .await
             .unwrap();
 
@@ -3150,11 +3051,9 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let store1 = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp1 = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
         let store2 = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp2 = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
-        let issuer1 = VCIssuer::new(temp_dir.path(), "example.com", store1, vp1, None, None)
+        let issuer1 = VCIssuer::new(temp_dir.path(), "example.com", store1, None, None)
             .await
             .unwrap();
         let secrets1 = issuer1
@@ -3165,7 +3064,7 @@ mod tests {
         // Serialize so we can compare after reload
         let material1 = serde_json::to_string(&secrets1[0].secret_material).unwrap();
 
-        let issuer2 = VCIssuer::new(temp_dir.path(), "example.com", store2, vp2, None, None)
+        let issuer2 = VCIssuer::new(temp_dir.path(), "example.com", store2, None, None)
             .await
             .unwrap();
         let secrets2 = issuer2
@@ -3194,9 +3093,8 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let identity_store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp_challenge_store = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
-        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, vp_challenge_store, None, None)
+        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, None, None)
             .await
             .unwrap();
 
@@ -3269,9 +3167,8 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let identity_store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp_challenge_store = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
-        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, vp_challenge_store, None, None)
+        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, None, None)
             .await
             .unwrap();
         let did = issuer
@@ -3297,9 +3194,8 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let identity_store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp_challenge_store = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
-        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, vp_challenge_store, None, None)
+        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, None, None)
             .await
             .unwrap();
         let did = issuer
@@ -4635,16 +4531,9 @@ mod tests {
                 .remove("authentication");
         })
         .await;
-        let issuer = VCIssuer::new(
-            dir,
-            "example.com",
-            Arc::new(MockIdentityStore::new()),
-            Arc::new(MockVpChallengeStore::new()),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+        let issuer = VCIssuer::new(dir, "example.com", Arc::new(MockIdentityStore::new()), None, None)
+            .await
+            .unwrap();
         let before = snapshot(dir);
 
         let err = issuer
@@ -4746,16 +4635,9 @@ mod tests {
             document["authentication"] = json!([format!("{did}#key-1")]);
         })
         .await;
-        let issuer = VCIssuer::new(
-            dir,
-            "example.com",
-            Arc::new(MockIdentityStore::new()),
-            Arc::new(MockVpChallengeStore::new()),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+        let issuer = VCIssuer::new(dir, "example.com", Arc::new(MockIdentityStore::new()), None, None)
+            .await
+            .unwrap();
         let did = issuer
             .get_issuer_did()
             .await
@@ -4889,8 +4771,7 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let identity_store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp_challenge_store = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
-        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, vp_challenge_store, None, None)
+        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, None, None)
             .await
             .unwrap();
         issuer
@@ -4961,9 +4842,8 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let identity_store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp_challenge_store = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
-        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, vp_challenge_store, None, None)
+        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, None, None)
             .await
             .unwrap();
 
@@ -5007,9 +4887,8 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let identity_store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp_challenge_store = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
-        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, vp_challenge_store, None, None)
+        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, None, None)
             .await
             .unwrap();
 
@@ -5036,9 +4915,8 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let identity_store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp_challenge_store = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
-        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, vp_challenge_store, None, None)
+        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, None, None)
             .await
             .unwrap();
 
@@ -5071,9 +4949,8 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let identity_store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp_challenge_store = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
-        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, vp_challenge_store, None, None)
+        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, None, None)
             .await
             .unwrap();
 
@@ -5103,9 +4980,8 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let identity_store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp_challenge_store = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
-        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, vp_challenge_store, None, None)
+        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, None, None)
             .await
             .unwrap();
 
@@ -5127,9 +5003,8 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let identity_store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp_challenge_store = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
-        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, vp_challenge_store, None, None)
+        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, None, None)
             .await
             .unwrap();
 
@@ -5157,10 +5032,9 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
         // Boot 1 — new config, did:web
-        let issuer1 = VCIssuer::new(temp_dir.path(), "example.com", Arc::clone(&store), Arc::clone(&vp), None, None)
+        let issuer1 = VCIssuer::new(temp_dir.path(), "example.com", Arc::clone(&store), None, None)
             .await
             .unwrap();
         let secrets_before = issuer1
@@ -5170,7 +5044,7 @@ mod tests {
         let ed25519_before = serde_json::to_string(&secrets_before[0].secret_material).unwrap();
 
         // Boot 2 — migration fires, switches to did:webvh
-        let issuer2 = VCIssuer::new(temp_dir.path(), "example.com", store, vp, None, None)
+        let issuer2 = VCIssuer::new(temp_dir.path(), "example.com", store, None, None)
             .await
             .unwrap();
         let secrets_after = issuer2
@@ -5196,10 +5070,9 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
         // Boot 1 — new config
-        let issuer1 = VCIssuer::new(temp_dir.path(), "example.com", Arc::clone(&store), Arc::clone(&vp), None, None)
+        let issuer1 = VCIssuer::new(temp_dir.path(), "example.com", Arc::clone(&store), None, None)
             .await
             .unwrap();
         let secrets_before = issuer1
@@ -5209,7 +5082,7 @@ mod tests {
         let x25519_before = serde_json::to_string(&secrets_before[1].secret_material).unwrap();
 
         // Boot 2 — migration fires
-        let issuer2 = VCIssuer::new(temp_dir.path(), "example.com", store, vp, None, None)
+        let issuer2 = VCIssuer::new(temp_dir.path(), "example.com", store, None, None)
             .await
             .unwrap();
         let secrets_after = issuer2
@@ -5229,10 +5102,9 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
         // Boot 1 — new config
-        let issuer1 = VCIssuer::new(temp_dir.path(), "example.com", Arc::clone(&store), Arc::clone(&vp), None, None)
+        let issuer1 = VCIssuer::new(temp_dir.path(), "example.com", Arc::clone(&store), None, None)
             .await
             .unwrap();
         let secrets_before = issuer1
@@ -5242,7 +5114,7 @@ mod tests {
         let p256_before = serde_json::to_string(&secrets_before[2].secret_material).unwrap();
 
         // Boot 2 — migration fires
-        let issuer2 = VCIssuer::new(temp_dir.path(), "example.com", store, vp, None, None)
+        let issuer2 = VCIssuer::new(temp_dir.path(), "example.com", store, None, None)
             .await
             .unwrap();
         let secrets_after = issuer2
@@ -5263,22 +5135,14 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let identity_store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp_challenge_store = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
         // Boot 1 — new config
-        VCIssuer::new(
-            temp_dir.path(),
-            "example.com",
-            Arc::clone(&identity_store),
-            Arc::clone(&vp_challenge_store),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+        VCIssuer::new(temp_dir.path(), "example.com", Arc::clone(&identity_store), None, None)
+            .await
+            .unwrap();
 
         // Boot 2 — migration fires, proxy_did is now did:webvh
-        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, vp_challenge_store, None, None)
+        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, None, None)
             .await
             .unwrap();
 
@@ -5313,15 +5177,14 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
         // Boot 1 — new config
-        VCIssuer::new(temp_dir.path(), "example.com", Arc::clone(&store), Arc::clone(&vp), None, None)
+        VCIssuer::new(temp_dir.path(), "example.com", Arc::clone(&store), None, None)
             .await
             .unwrap();
 
         // Boot 2 — migration fires
-        let issuer = VCIssuer::new(temp_dir.path(), "example.com", store, vp, None, None)
+        let issuer = VCIssuer::new(temp_dir.path(), "example.com", store, None, None)
             .await
             .unwrap();
         let did = issuer
@@ -5398,8 +5261,7 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let identity_store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp_challenge_store = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
-        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, vp_challenge_store, None, None)
+        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, None, None)
             .await
             .unwrap();
 
@@ -5447,10 +5309,9 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
         // Boot 1 — new config, proxy_did = did:web:example.com
-        let issuer1 = VCIssuer::new(temp_dir.path(), "example.com", Arc::clone(&store), Arc::clone(&vp), None, None)
+        let issuer1 = VCIssuer::new(temp_dir.path(), "example.com", Arc::clone(&store), None, None)
             .await
             .unwrap();
 
@@ -5462,7 +5323,7 @@ mod tests {
 
         // Boot 2 — migration fires, proxy_did becomes did:webvh
         drop(issuer1);
-        let _issuer2 = VCIssuer::new(temp_dir.path(), "example.com", store, vp, None, None)
+        let _issuer2 = VCIssuer::new(temp_dir.path(), "example.com", store, None, None)
             .await
             .unwrap();
 
@@ -5492,13 +5353,12 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
         // Boot 1 then Boot 2 (migration fires)
-        VCIssuer::new(temp_dir.path(), "example.com", Arc::clone(&store), Arc::clone(&vp), None, None)
+        VCIssuer::new(temp_dir.path(), "example.com", Arc::clone(&store), None, None)
             .await
             .unwrap();
-        let issuer2 = VCIssuer::new(temp_dir.path(), "example.com", store, vp, None, None)
+        let issuer2 = VCIssuer::new(temp_dir.path(), "example.com", store, None, None)
             .await
             .unwrap();
 
@@ -5545,13 +5405,12 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
         // Boot 1 then Boot 2 (migration fires)
-        VCIssuer::new(temp_dir.path(), "example.com", Arc::clone(&store), Arc::clone(&vp), None, None)
+        VCIssuer::new(temp_dir.path(), "example.com", Arc::clone(&store), None, None)
             .await
             .unwrap();
-        let issuer2 = VCIssuer::new(temp_dir.path(), "example.com", store, vp, None, None)
+        let issuer2 = VCIssuer::new(temp_dir.path(), "example.com", store, None, None)
             .await
             .unwrap();
 
@@ -5948,6 +5807,35 @@ mod tests {
             .expect("a presentation from a gateway that binds no domain must still verify");
 
         assert_eq!(verified.holder_did, signed.holder_did);
+    }
+
+    #[tokio::test]
+    async fn verify_refuses_a_presentation_that_carries_a_challenge() {
+        let signed = crate::identity::test_helpers::signed_agent_presentation_with_challenge("nonce-1").await;
+
+        let error = signed
+            .issuer
+            .verify_agent_presentation_full(
+                &signed
+                    .presentation
+                    .to_string(),
+            )
+            .await
+            .expect_err("this gateway issues no challenge, so a presentation carrying one must be refused");
+
+        assert_eq!(error.to_string(), "VP carries a challenge this gateway did not issue");
+    }
+
+    #[test]
+    fn saved_issuer_config_still_reads_a_file_with_the_removed_challenge_setting() {
+        let saved: SavedIssuerConfig = serde_json::from_value(json!({
+            "proxy_did": "did:web:gateway.example.com",
+            "signing_key": {"kty": "OKP"},
+            "is_vp_challenge_required": true
+        }))
+        .expect("an issuer_config.json written before the setting was removed must still load");
+
+        assert_eq!(saved.proxy_did, "did:web:gateway.example.com");
     }
 
     #[tokio::test]

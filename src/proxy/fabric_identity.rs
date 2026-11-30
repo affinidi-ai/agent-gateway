@@ -124,9 +124,7 @@ pub struct AnswerIdentityCheck<'a> {
 /// presentation also stores the answering agent's DID as verified. A
 /// presentation the replay record cannot take gives no identity and stores
 /// nothing; a refusal is recorded before it is returned.
-pub async fn check_answer_identity(
-    check: AnswerIdentityCheck<'_>
-) -> Result<AnswerIdentity, AnswerIdentityRefusal> {
+pub async fn check_answer_identity(check: AnswerIdentityCheck<'_>) -> Result<AnswerIdentity, AnswerIdentityRefusal> {
     let presentation = match extract_fabric_backend_agent_identity(
         check.response_body,
         &check.protocol,
@@ -1005,10 +1003,8 @@ mod tests {
     async fn checked(
         response: &JsonValue,
         vc_issuer: Option<&Arc<crate::identity::VCIssuer>>,
-    ) -> (
-        Result<AnswerIdentity, AnswerIdentityRefusal>,
-        Vec<crate::delegation_vault::audit::DelegationAuditEvent>,
-    ) {
+    ) -> (Result<AnswerIdentity, AnswerIdentityRefusal>, Vec<crate::delegation_vault::audit::DelegationAuditEvent>)
+    {
         checked_on(surface(), response, vc_issuer).await
     }
 
@@ -1016,10 +1012,8 @@ mod tests {
         surface: crate::config::agent_surface::AgentSurface,
         response: &JsonValue,
         vc_issuer: Option<&Arc<crate::identity::VCIssuer>>,
-    ) -> (
-        Result<AnswerIdentity, AnswerIdentityRefusal>,
-        Vec<crate::delegation_vault::audit::DelegationAuditEvent>,
-    ) {
+    ) -> (Result<AnswerIdentity, AnswerIdentityRefusal>, Vec<crate::delegation_vault::audit::DelegationAuditEvent>)
+    {
         let body = response.to_string();
         let facts = facts();
         crate::audit::producer::capture(check_answer_identity(AnswerIdentityCheck {
@@ -1189,10 +1183,8 @@ mod tests {
         signed: &crate::identity::test_helpers::SignedAgentPresentation,
         surface: &crate::config::agent_surface::AgentSurface,
         unrecordable: bool,
-    ) -> (
-        Result<AnswerIdentity, AnswerIdentityRefusal>,
-        Vec<crate::delegation_vault::audit::DelegationAuditEvent>,
-    ) {
+    ) -> (Result<AnswerIdentity, AnswerIdentityRefusal>, Vec<crate::delegation_vault::audit::DelegationAuditEvent>)
+    {
         let root = tempfile::tempdir().unwrap();
         let (manager, gateway_id, _issuer_dir) = manager_with_peer(root.path(), &signed.issuer_did).await;
         let body = credential_response(&signed.presentation).to_string();
@@ -1212,14 +1204,9 @@ mod tests {
     }
 
     fn records_verified_identity(events: &[crate::delegation_vault::audit::DelegationAuditEvent]) -> bool {
-        events
-            .iter()
-            .any(|event| {
-                matches!(
-                    event.event,
-                    crate::delegation_vault::audit::DelegationAuditAction::IdentityBindingVerified { .. }
-                )
-            })
+        events.iter().any(|event| {
+            matches!(event.event, crate::delegation_vault::audit::DelegationAuditAction::IdentityBindingVerified { .. })
+        })
     }
 
     #[tokio::test]
@@ -1256,10 +1243,7 @@ mod tests {
 
         assert!(matches!(first, Ok(AnswerIdentity::Verified(_))), "{first:?}");
         assert_eq!(second, Err(AnswerIdentityRefusal::Replayed));
-        assert_eq!(
-            AnswerIdentityRefusal::Replayed.detail(),
-            "Managed agent identity verification failed"
-        );
+        assert_eq!(AnswerIdentityRefusal::Replayed.detail(), "Managed agent identity verification failed");
         assert!(!records_verified_identity(&events), "{events:?}");
     }
 
@@ -1469,10 +1453,8 @@ mod tests {
     async fn checked_mcp_answer(
         signed: &crate::identity::test_helpers::SignedAgentPresentation,
         response: &JsonValue,
-    ) -> (
-        Result<AnswerIdentity, AnswerIdentityRefusal>,
-        Vec<crate::delegation_vault::audit::DelegationAuditEvent>,
-    ) {
+    ) -> (Result<AnswerIdentity, AnswerIdentityRefusal>, Vec<crate::delegation_vault::audit::DelegationAuditEvent>)
+    {
         let root = tempfile::tempdir().unwrap();
         let (manager, gateway_id, _issuer_dir) = manager_with_peer(root.path(), &signed.issuer_did).await;
         let body = response.to_string();
@@ -1796,10 +1778,8 @@ mod tests {
     async fn checked_a2a_answer(
         signed: &crate::identity::test_helpers::SignedAgentPresentation,
         response: &JsonValue,
-    ) -> (
-        Result<AnswerIdentity, AnswerIdentityRefusal>,
-        Vec<crate::delegation_vault::audit::DelegationAuditEvent>,
-    ) {
+    ) -> (Result<AnswerIdentity, AnswerIdentityRefusal>, Vec<crate::delegation_vault::audit::DelegationAuditEvent>)
+    {
         let root = tempfile::tempdir().unwrap();
         let (manager, gateway_id, _issuer_dir) = manager_with_peer(root.path(), &signed.issuer_did).await;
         let body = response.to_string();

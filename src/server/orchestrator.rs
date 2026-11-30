@@ -1178,15 +1178,6 @@ pub async fn run_axum_proxy(
         .await?,
     );
 
-    let vp_challenge_storage_path = PathBuf::from(
-        &bootstrap_config
-            .storage_paths
-            .identities,
-    )
-    .join("vp_challenges");
-    let vp_challenge_store: Arc<dyn crate::identity::VpChallengeStore> =
-        Arc::new(crate::identity::FilesystemVpChallengeStore::new(&vp_challenge_storage_path).await?);
-
     let vc_issuer = Some(Arc::new(
         crate::identity::VCIssuer::new(
             &bootstrap_config
@@ -1194,7 +1185,6 @@ pub async fn run_axum_proxy(
                 .vc_keys,
             &network_config.did.domain,
             identity_store,
-            vp_challenge_store,
             None,
             None,
         )
@@ -5903,7 +5893,6 @@ mod tests {
             keys.path(),
             "example.com",
             std::sync::Arc::new(crate::identity::test_helpers::MockIdentityStore::new()),
-            std::sync::Arc::new(crate::identity::test_helpers::MockVpChallengeStore::new()),
             None,
             None,
         )

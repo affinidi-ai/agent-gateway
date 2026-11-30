@@ -1403,7 +1403,6 @@ async fn fabric_consent_flow() {
         storage_path: Default::default(),
         proxy_did: sender_did.clone(),
         signing_key: sender_key,
-        is_vp_challenge_required: false,
     }));
     let credential = LocalVcIssuer::new(signing_config.clone(), Arc::new(LocalVcSigner::new(signing_config)))
         .issue(IssueVcPayload::AgentIdentity(AgentIdentity {

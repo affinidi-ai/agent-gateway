@@ -1123,7 +1123,6 @@ mod tests {
             storage_path: Default::default(),
             proxy_did: did.to_string(),
             signing_key: key.clone(),
-            is_vp_challenge_required: false,
         }))
     }
 
@@ -1690,7 +1689,6 @@ mod tests {
             storage_path: Default::default(),
             proxy_did: issuer_did,
             signing_key,
-            is_vp_challenge_required: false,
         }));
         let vc = LocalVcIssuer::new(config.clone(), Arc::new(LocalVcSigner::new(config)))
             .issue(IssueVcPayload::AgentIdentity(AgentIdentity {

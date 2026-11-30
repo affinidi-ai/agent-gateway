@@ -770,10 +770,7 @@ mod tests {
         assert_eq!(claim(&replay, &[key(1), key(2)], "did:example:a", NOW).await, Ok(vec![[1; 32], [2; 32]]));
         assert_eq!(claim(&replay, &[key(3)], "did:example:a", NOW + 1).await, Err(VpRefusal::HolderLimit));
         assert_eq!(claim(&replay, &[key(3)], "did:example:b", NOW + 1).await, Ok(vec![[3; 32]]));
-        assert_eq!(
-            claim(&replay, &[key(4)], "did:example:a", NOW + HOLDER_WINDOW_SECS).await,
-            Ok(vec![[4; 32]])
-        );
+        assert_eq!(claim(&replay, &[key(4)], "did:example:a", NOW + HOLDER_WINDOW_SECS).await, Ok(vec![[4; 32]]));
     }
 
     #[tokio::test]

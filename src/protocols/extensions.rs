@@ -2291,10 +2291,11 @@ mod tests {
         let body = body.as_bytes();
         let protocol = ChannelProtocol::A2a;
 
-        let unanchored = extract_identity_binding_vp(body, &protocol, &selector, "test", None, None, &ExpectedReceivers::Unchecked)
-            .await
-            .unwrap()
-            .expect("binding is surfaced to OPA");
+        let unanchored =
+            extract_identity_binding_vp(body, &protocol, &selector, "test", None, None, &ExpectedReceivers::Unchecked)
+                .await
+                .unwrap()
+                .expect("binding is surfaced to OPA");
         assert!(!unanchored.verified, "a binding with no trust anchor must not report verified");
         assert_eq!(unanchored.agent_did, holder_did);
         assert_eq!(unanchored.gateway_did, issuer_did);
@@ -2313,9 +2314,9 @@ mod tests {
             None,
             &ExpectedReceivers::Unchecked,
         )
-            .await
-            .unwrap()
-            .unwrap();
+        .await
+        .unwrap()
+        .unwrap();
         assert!(anchored.verified);
 
         let allowed = crate::gateways::types::PeerIssuers {
@@ -2332,9 +2333,9 @@ mod tests {
             None,
             &ExpectedReceivers::Unchecked,
         )
-            .await
-            .unwrap()
-            .unwrap();
+        .await
+        .unwrap()
+        .unwrap();
         assert!(allowlisted.verified);
 
         let other = crate::gateways::types::PeerIssuers {
@@ -2514,7 +2515,8 @@ mod tests {
             Arc::new(crate::identity::IdentitySelector::new(&json!({ "type": "object" }), Arc::new(issuer)).unwrap());
         let ext = json!({ "verifiablePresentation": "not-a-real-jwt", "did": "did:web:agent.example" });
         assert!(matches!(
-            resolve_inbound_credential_identity(&ext, &Some(selector), "test-channel", &ExpectedReceivers::Unchecked).await,
+            resolve_inbound_credential_identity(&ext, &Some(selector), "test-channel", &ExpectedReceivers::Unchecked)
+                .await,
             CredentialResolution::Rejected
         ));
     }
@@ -2528,7 +2530,9 @@ mod tests {
             crate::identity::IdentitySelector::new(&json!({ "type": "object" }), signed.issuer.clone()).unwrap(),
         );
         let ext = json!({ "did": signed.holder_did, "verifiablePresentation": signed.presentation.to_string() });
-        match resolve_inbound_credential_identity(&ext, &Some(selector), "test-channel", &ExpectedReceivers::Unchecked).await {
+        match resolve_inbound_credential_identity(&ext, &Some(selector), "test-channel", &ExpectedReceivers::Unchecked)
+            .await
+        {
             CredentialResolution::Verified(result) => {
                 assert_eq!(result.did, signed.holder_did);
                 assert_eq!(result.issuer_did.as_deref(), Some(signed.issuer_did.as_str()));
