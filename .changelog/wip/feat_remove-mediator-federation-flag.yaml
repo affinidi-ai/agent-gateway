@@ -39,6 +39,8 @@ changes:
         the field, which was refused with 400 while the flag was off, so an operator who kept the
         flag off to stop users homing a connection on their own mediator no longer has that
         switch. A `mediator_federation` entry left in stored settings is no longer read, though
-        it is still returned with the other flags.
+        it is still returned with the other flags. Requests relay across mediators on mediator
+        v0.33.2 or later, but modern MCP requests (Fabric stream frames) are still sent directly
+        to the sender's mediator, so they do not reach a gateway homed on another mediator.
   security: []
   breaking: []
