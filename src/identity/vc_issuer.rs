@@ -2322,6 +2322,7 @@ impl VCIssuer {
 
     /// Create a Verifiable Presentation containing a Verifiable Credential for an agent
     /// This is used when GW1 forwards identity to GW2 with proof of identity
+    #[cfg(test)]
     pub async fn create_agent_identity_presentation(
         &self,
         agent_did: &str,
