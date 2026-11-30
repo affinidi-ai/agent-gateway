@@ -169,9 +169,21 @@ jobs:
     # Owned here rather than via pipeline-rust/test.yaml: that workflow runs a
     # bare `cargo test`, which builds six copies of this 260k-LOC crate at once
     # (the bin, the bin under cfg(test), and four BDD binaries) and is
-    # OOM-killed. Scoping to the single bin target is what keeps it in memory.
+    # OOM-killed. Scoping to the single bin target and adding swap is what keeps
+    # it in memory.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Add swap space
+        run: |
+          sudo swapoff -a
+          sudo rm -f /mnt/swapfile
+          sudo fallocate -l 16G /mnt/swapfile
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
+          free -h
 
       - name: Install system dependencies
         run: |

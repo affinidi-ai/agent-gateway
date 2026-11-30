@@ -11,6 +11,13 @@ changes:
         way through the build (exit 143), so pull requests needed re-runs. The
         job now adds 16 GB of swap before building and builds the gateway crate
         without debug info, which coverage reporting does not use.
+    - timestamp: '2026-11-30T00:00:00Z'
+      title: Give the CI unit test job swap to stop runner shutdowns
+      description: >-
+        The unit and component test job was also shut down part way through
+        compiling the gateway test binary (exit 143), most likely out of memory.
+        It now adds 16 GB of swap before building, and both it and the coverage
+        job stop after 90 minutes rather than holding the check for hours.
   removed: []
   security: []
   breaking: []
