@@ -43,21 +43,32 @@ pub struct VpReplayKey {
 }
 
 /// The proofs of the presentations a verify result covers, and the holder
-/// they are counted against: the first holder added.
+/// they are counted against: the first holder added. `not_keyable` is set when
+/// any proof is in a format whose signature can be encoded again, so no key
+/// identifies it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Presented {
     holder: Option<String>,
     keys: Vec<VpReplayKey>,
+    not_keyable: bool,
 }
 
 impl Presented {
+    /// `proofs` holds the [`replay_key`] of each holder proof, `None` for one
+    /// that is not keyable.
     pub fn new(
         holder: &str,
-        keys: Vec<VpReplayKey>,
+        proofs: Vec<Option<VpReplayKey>>,
     ) -> Self {
         Self {
             holder: Some(holder.to_string()),
-            keys,
+            not_keyable: proofs
+                .iter()
+                .any(Option::is_none),
+            keys: proofs
+                .into_iter()
+                .flatten()
+                .collect(),
         }
     }
 
@@ -71,6 +82,7 @@ impl Presented {
         }
         self.keys
             .extend_from_slice(&other.keys);
+        self.not_keyable |= other.not_keyable;
     }
 }
 
@@ -110,55 +122,66 @@ pub fn check_proof_count(count: usize) -> Result<(), TooManyProofs> {
 /// signature bytes its multibase `proofValue` encodes, or, when it has no
 /// `proofValue`, the bytes of its `jws` signature segment. Keying the bytes
 /// rather than their text gives every encoding of one signature the same key.
-/// A P-256 ECDSA signature is keyed in its low-S form, since its high-S twin
-/// verifies too.
-pub fn replay_key(proof: &Value) -> Result<VpReplayKey, NoReplayKey> {
-    let (signature, p256) = match proof.get("proofValue") {
-        Some(proof_value) => (
+/// An ECDSA signature is keyed in its low-S form, since its high-S twin
+/// verifies too. `None` when the proof's format can encode one signature more
+/// than one way (a proof carrying both `proofValue` and `jws`, `ecdsa-sd-2023`,
+/// P-384, RSA, EIP-712 and any format not listed in [`canonical_signature`]).
+pub fn replay_key(proof: &Value) -> Result<Option<VpReplayKey>, NoReplayKey> {
+    let (signature, jws_alg) = match (proof.get("proofValue"), proof.get("jws")) {
+        (Some(_), Some(_)) => return Ok(None),
+        (Some(proof_value), None) => (
             proof_value
                 .as_str()
                 .and_then(|value| multibase::decode(value).ok())
                 .map(|(_, bytes)| bytes)
                 .ok_or(NoReplayKey)?,
-            names_p256_suite(proof),
+            None,
         ),
-        None => {
-            let (header, signature) = proof
-                .get("jws")
+        (None, jws) => {
+            let (header, signature) = jws
                 .and_then(Value::as_str)
                 .and_then(jws_parts)
                 .ok_or(NoReplayKey)?;
-            (
-                signature,
-                header
-                    .get("alg")
-                    .and_then(Value::as_str)
-                    == Some("ES256"),
-            )
+            let alg = header
+                .get("alg")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            (signature, Some(alg))
         }
     };
     if signature.is_empty() {
         return Err(NoReplayKey);
     }
-    let signature = if p256 {
-        low_s_p256(&signature).unwrap_or(signature)
-    } else {
-        signature
-    };
-    Ok(VpReplayKey {
+    Ok(canonical_signature(proof, signature, jws_alg.as_deref()).map(|signature| VpReplayKey {
         digest: Sha256::digest(signature).into(),
-    })
+    }))
 }
 
-/// Whether a Data Integrity `proof` names a suite signed with P-256 ECDSA.
-fn names_p256_suite(proof: &Value) -> bool {
+/// The one encoding of `signature` its proof's format allows, `None` when the
+/// format is not one the gateway keys. `jws_alg` is the `alg` of a `jws`
+/// proof's header, `None` for a `proofValue` proof.
+fn canonical_signature(
+    proof: &Value,
+    signature: Vec<u8>,
+    jws_alg: Option<&str>,
+) -> Option<Vec<u8>> {
     let text = |name: &str| {
         proof
             .get(name)
             .and_then(Value::as_str)
     };
-    matches!(text("cryptosuite"), Some("ecdsa-rdfc-2019" | "ecdsa-jcs-2019"))
-        || text("type") == Some("EcdsaSecp256r1Signature2019")
+    match (text("type")?, text("cryptosuite"), jws_alg) {
+        ("DataIntegrityProof", Some("eddsa-rdfc-2022" | "eddsa-jcs-2022"), None)
+        | ("Ed25519Signature2020", None, None) => Some(signature),
+        ("DataIntegrityProof", Some("ecdsa-rdfc-2019" | "ecdsa-jcs-2019"), None)
+        | ("EcdsaSecp256r1Signature2019", None, None | Some("ES256")) => low_s_p256(&signature),
+        ("EcdsaSecp256k1Signature2019", None, None | Some("ES256K")) => low_s_secp256k1(&signature),
+        ("Ed25519Signature2018" | "JsonWebSignature2020", None, Some("EdDSA")) => Some(signature),
+        ("Ed25519Signature2018" | "JsonWebSignature2020", None, Some("ES256")) => low_s_p256(&signature),
+        ("JsonWebSignature2020", None, Some("ES256K")) => low_s_secp256k1(&signature),
+        _ => None,
+    }
 }
 
 /// The JOSE header and signature bytes of a compact JWS, detached or not.
@@ -192,6 +215,18 @@ fn low_s_p256(signature: &[u8]) -> Option<Vec<u8>> {
     )
 }
 
+/// The low-S form of a 64-byte secp256k1 signature; `None` when it is not one.
+fn low_s_secp256k1(signature: &[u8]) -> Option<Vec<u8>> {
+    let signature = k256::ecdsa::Signature::from_slice(signature).ok()?;
+    Some(
+        signature
+            .normalize_s()
+            .unwrap_or(signature)
+            .to_bytes()
+            .to_vec(),
+    )
+}
+
 /// The proofs one claim recorded. [`VpReplay::release`] takes it to forget
 /// them; dropping it keeps them recorded.
 #[derive(Debug)]
@@ -210,6 +245,9 @@ pub enum VpRefusal {
     TotalLimit,
     /// The holder is over its own limit (429).
     HolderLimit,
+    /// A proof is in a format whose signature can be encoded again, so no
+    /// replay key identifies it.
+    Unsupported,
 }
 
 impl VpRefusal {
@@ -219,6 +257,7 @@ impl VpRefusal {
             Self::Unavailable => VpRefusalReason::StoreUnavailable,
             Self::TotalLimit => VpRefusalReason::LimitTotal,
             Self::HolderLimit => VpRefusalReason::LimitHolder,
+            Self::Unsupported => VpRefusalReason::Suite,
         }
     }
 }
@@ -235,6 +274,7 @@ pub enum VpRefusalReason {
     StoreUnavailable,
     LimitTotal,
     LimitHolder,
+    Suite,
 }
 
 impl VpRefusalReason {
@@ -248,6 +288,7 @@ impl VpRefusalReason {
             Self::StoreUnavailable => "store_unavailable",
             Self::LimitTotal => "limit_total",
             Self::LimitHolder => "limit_holder",
+            Self::Suite => "suite",
         }
     }
 }
@@ -324,11 +365,16 @@ impl Admitted {
 }
 
 /// Claims the proofs of `presented` once for the request, counting a refusal
-/// on `flow`. A request that presented nothing is admitted without a claim.
+/// on `flow`. A request that presented nothing is admitted without a claim; one
+/// that presented a proof no replay key identifies is refused.
 pub async fn admit(
     flow: &'static str,
     presented: &Presented,
 ) -> Result<Admitted, VpRefusal> {
+    if presented.not_keyable {
+        track_refusal(flow, VpRefusalReason::Suite);
+        return Err(VpRefusal::Unsupported);
+    }
     let Some(holder) = presented
         .holder
         .as_deref()
@@ -727,6 +773,39 @@ mod tests {
         use_on_this_thread(Some(SingleUseStore::in_memory()))
     }
 
+    fn data_integrity(
+        cryptosuite: &str,
+        base: multibase::Base,
+        signature: &[u8],
+    ) -> Value {
+        json!({
+            "type": "DataIntegrityProof",
+            "cryptosuite": cryptosuite,
+            "proofValue": multibase::encode(base, signature),
+        })
+    }
+
+    fn jws_proof(
+        proof_type: &str,
+        alg: &str,
+        signature: &[u8],
+    ) -> Value {
+        use base64::Engine;
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        let header = json!({ "alg": alg, "b64": false }).to_string();
+        json!({ "type": proof_type, "jws": format!("{}..{}", encode(header.as_bytes()), encode(signature)) })
+    }
+
+    fn keyed(proof: &Value) -> VpReplayKey {
+        replay_key(proof)
+            .expect("a proof with a signature")
+            .expect("a keyable proof")
+    }
+
+    fn not_keyable(proof: &Value) -> bool {
+        replay_key(proof) == Ok(None)
+    }
+
     async fn claim(
         replay: &VpReplay,
         keys: &[VpReplayKey],
@@ -843,12 +922,12 @@ mod tests {
         let _store = own_store();
         let replay = replay(10, 10);
         let signature = [9_u8; 64];
-        let base58 = json!({ "proofValue": multibase::encode(multibase::Base::Base58Btc, signature) });
-        let base64url = json!({ "proofValue": multibase::encode(multibase::Base::Base64Url, signature) });
+        let base58 = data_integrity("eddsa-rdfc-2022", multibase::Base::Base58Btc, &signature);
+        let base64url = data_integrity("eddsa-rdfc-2022", multibase::Base::Base64Url, &signature);
         assert_ne!(base58, base64url);
 
-        let first = replay_key(&base58).expect("keyed");
-        let second = replay_key(&base64url).expect("keyed");
+        let first = keyed(&base58);
+        let second = keyed(&base64url);
 
         assert_eq!(first, second);
         assert_eq!(claim(&replay, &[first], "did:example:a", NOW).await, Ok(vec![first.digest]));
@@ -861,9 +940,11 @@ mod tests {
         let encode = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
         let signature = [3_u8; 64];
         let jws = format!("{}..{}", encode(br#"{"alg":"EdDSA","b64":false}"#), encode(&signature));
-        let proof_value = multibase::encode(multibase::Base::Base58Btc, signature);
 
-        assert_eq!(replay_key(&json!({ "jws": jws })), replay_key(&json!({ "proofValue": proof_value })));
+        assert_eq!(
+            replay_key(&json!({ "type": "Ed25519Signature2018", "jws": jws })),
+            replay_key(&data_integrity("eddsa-rdfc-2022", multibase::Base::Base58Btc, &signature))
+        );
     }
 
     #[test]
@@ -878,14 +959,11 @@ mod tests {
         let high = p256::ecdsa::Signature::from_scalars(r, -s).expect("a high-S signature");
         assert_ne!(low, high);
         let proof = |signature: &p256::ecdsa::Signature| {
-            json!({
-                "type": "DataIntegrityProof",
-                "cryptosuite": "ecdsa-rdfc-2019",
-                "proofValue": multibase::encode(multibase::Base::Base58Btc, signature.to_bytes()),
-            })
+            data_integrity("ecdsa-rdfc-2019", multibase::Base::Base58Btc, &signature.to_bytes())
         };
 
         assert_eq!(replay_key(&proof(&low)), replay_key(&proof(&high)));
+        assert!(matches!(replay_key(&proof(&high)), Ok(Some(_))));
     }
 
     #[test]
@@ -896,6 +974,185 @@ mod tests {
         assert_eq!(
             TooManyProofs.to_string(),
             format!("the presentation carries more than {MAX_PRESENTATION_PROOFS} proofs")
+        );
+    }
+
+    #[test]
+    fn every_keyable_format_has_a_replay_key() {
+        let signature = [3_u8; 64];
+        let base58 = multibase::Base::Base58Btc;
+        let p256_signature = p256::ecdsa::SigningKey::from_slice(&[7_u8; 32])
+            .map(|key| {
+                let signature: p256::ecdsa::Signature = p256::ecdsa::signature::Signer::sign(&key, b"presentation");
+                signature.to_bytes()
+            })
+            .expect("a P-256 key");
+        let k256_signature = k256::ecdsa::SigningKey::from_slice(&[7_u8; 32])
+            .map(|key| {
+                let signature: k256::ecdsa::Signature = k256::ecdsa::signature::Signer::sign(&key, b"presentation");
+                signature.to_bytes()
+            })
+            .expect("a secp256k1 key");
+        let proofs = [
+            data_integrity("eddsa-rdfc-2022", base58, &signature),
+            data_integrity("eddsa-jcs-2022", base58, &signature),
+            json!({ "type": "Ed25519Signature2020", "proofValue": multibase::encode(base58, signature) }),
+            jws_proof("Ed25519Signature2018", "EdDSA", &signature),
+            jws_proof("JsonWebSignature2020", "EdDSA", &signature),
+            jws_proof("JsonWebSignature2020", "ES256", &p256_signature),
+            jws_proof("Ed25519Signature2018", "ES256", &p256_signature),
+            data_integrity("ecdsa-rdfc-2019", base58, &p256_signature),
+            data_integrity("ecdsa-jcs-2019", base58, &p256_signature),
+            json!({ "type": "EcdsaSecp256r1Signature2019", "proofValue": multibase::encode(base58, p256_signature) }),
+            jws_proof("EcdsaSecp256r1Signature2019", "ES256", &p256_signature),
+            jws_proof("EcdsaSecp256k1Signature2019", "ES256K", &k256_signature),
+            jws_proof("JsonWebSignature2020", "ES256K", &k256_signature),
+        ];
+
+        for proof in proofs {
+            assert!(matches!(replay_key(&proof), Ok(Some(_))), "{proof}");
+        }
+    }
+
+    #[test]
+    fn a_format_whose_signature_can_be_encoded_again_has_no_replay_key() {
+        let base58 = multibase::Base::Base58Btc;
+        let cases = [
+            ("ecdsa-sd-2023", data_integrity("ecdsa-sd-2023", base58, &[1_u8; 64])),
+            ("P-384", data_integrity("ecdsa-rdfc-2019", base58, &[1_u8; 96])),
+            ("P-384 ecdsa-jcs-2019", data_integrity("ecdsa-jcs-2019", base58, &[1_u8; 96])),
+            ("RSA", jws_proof("JsonWebSignature2020", "RS256", &[1_u8; 256])),
+            ("PS256", jws_proof("JsonWebSignature2020", "PS256", &[1_u8; 256])),
+            ("ES384", jws_proof("JsonWebSignature2020", "ES384", &[1_u8; 96])),
+            ("EIP-712", json!({ "type": "EthereumEip712Signature2021", "proofValue": "0xdeadbeef" })),
+            ("unknown cryptosuite", data_integrity("unheard-of-2030", base58, &[1_u8; 64])),
+            (
+                "unknown type",
+                json!({ "type": "UnheardOfSignature", "proofValue": multibase::encode(base58, [1_u8; 64]) }),
+            ),
+            ("no type", json!({ "proofValue": multibase::encode(base58, [1_u8; 64]) })),
+            ("unknown alg", jws_proof("Ed25519Signature2018", "HS256", &[1_u8; 32])),
+            ("a P-256 signature that is not 64 bytes", data_integrity("ecdsa-rdfc-2019", base58, &[1_u8; 63])),
+            (
+                "a legacy type with a proofValue",
+                json!({ "type": "Ed25519Signature2018", "proofValue": multibase::encode(base58, [1_u8; 64]) }),
+            ),
+        ];
+
+        for (name, proof) in cases {
+            assert!(not_keyable(&proof), "{name}: {proof}");
+        }
+    }
+
+    #[test]
+    fn a_proof_with_both_a_proof_value_and_a_jws_has_no_replay_key() {
+        let mut proof = data_integrity("eddsa-rdfc-2022", multibase::Base::Base58Btc, &[5_u8; 64]);
+        proof["jws"] = jws_proof("Ed25519Signature2018", "EdDSA", &[5_u8; 64])["jws"].clone();
+
+        assert!(not_keyable(&proof));
+    }
+
+    #[test]
+    fn a_secp256k1_signature_and_its_high_s_twin_have_one_replay_key() {
+        use k256::ecdsa::signature::Signer;
+        let signing_key = k256::ecdsa::SigningKey::from_slice(&[7_u8; 32]).expect("a secp256k1 key");
+        let signature: k256::ecdsa::Signature = signing_key.sign(b"presentation");
+        let low = signature
+            .normalize_s()
+            .unwrap_or(signature);
+        let (r, s) = low.split_scalars();
+        let high = k256::ecdsa::Signature::from_scalars(r, -s).expect("a high-S signature");
+        assert_ne!(low, high);
+        for proof_type in ["EcdsaSecp256k1Signature2019", "JsonWebSignature2020"] {
+            let proof = |signature: &k256::ecdsa::Signature| jws_proof(proof_type, "ES256K", &signature.to_bytes());
+
+            assert_eq!(keyed(&proof(&low)), keyed(&proof(&high)), "{proof_type}");
+        }
+    }
+
+    #[test]
+    fn a_p256_detached_jws_signature_and_its_high_s_twin_have_one_replay_key() {
+        use p256::ecdsa::signature::Signer;
+        let signing_key = p256::ecdsa::SigningKey::from_slice(&[7_u8; 32]).expect("a P-256 key");
+        let signature: p256::ecdsa::Signature = signing_key.sign(b"presentation");
+        let low = signature
+            .normalize_s()
+            .unwrap_or(signature);
+        let (r, s) = low.split_scalars();
+        let high = p256::ecdsa::Signature::from_scalars(r, -s).expect("a high-S signature");
+        assert_ne!(low, high);
+        let proof =
+            |signature: &p256::ecdsa::Signature| jws_proof("JsonWebSignature2020", "ES256", &signature.to_bytes());
+
+        assert_eq!(keyed(&proof(&low)), keyed(&proof(&high)));
+    }
+
+    #[test]
+    fn an_ecdsa_secp256r1_signature_2019_and_its_high_s_twin_have_one_replay_key() {
+        use p256::ecdsa::signature::Signer;
+        let signing_key = p256::ecdsa::SigningKey::from_slice(&[7_u8; 32]).expect("a P-256 key");
+        let signature: p256::ecdsa::Signature = signing_key.sign(b"presentation");
+        let low = signature
+            .normalize_s()
+            .unwrap_or(signature);
+        let (r, s) = low.split_scalars();
+        let high = p256::ecdsa::Signature::from_scalars(r, -s).expect("a high-S signature");
+        assert_ne!(low, high);
+        let proof = |signature: &p256::ecdsa::Signature| {
+            json!({
+                "type": "EcdsaSecp256r1Signature2019",
+                "proofValue": multibase::encode(multibase::Base::Base58Btc, signature.to_bytes()),
+            })
+        };
+
+        assert_eq!(keyed(&proof(&low)), keyed(&proof(&high)));
+    }
+
+    #[test]
+    fn presented_add_keeps_a_proof_that_is_not_keyable() {
+        let keyable = Presented::new("did:example:a", vec![Some(key(1))]);
+        let unkeyable = Presented::new("did:example:b", vec![None]);
+        assert!(!keyable.not_keyable);
+        assert!(unkeyable.not_keyable);
+
+        let mut first = keyable.clone();
+        first.add(&unkeyable);
+        assert!(first.not_keyable);
+        assert_eq!(first.keys, vec![key(1)]);
+        assert_eq!(first.holder.as_deref(), Some("did:example:a"));
+
+        let mut second = Presented::default();
+        second.add(&unkeyable);
+        second.add(&keyable);
+        assert!(second.not_keyable);
+        assert_eq!(second.keys, vec![key(1)]);
+
+        let mut third = keyable.clone();
+        third.add(&keyable);
+        assert!(!third.not_keyable);
+    }
+
+    #[tokio::test]
+    async fn a_presentation_that_is_not_keyable_is_refused_even_with_no_keys() {
+        let _store = own_store();
+        let alone = Presented::new("did:example:a", vec![None]);
+        let beside_a_key = Presented::new("did:example:a", vec![Some(key(8)), None]);
+        assert!(alone.keys.is_empty());
+
+        for presented in [alone, beside_a_key] {
+            assert!(matches!(admit(FLOW_ACCESS_POINT, &presented).await, Err(VpRefusal::Unsupported)));
+        }
+        assert_eq!(
+            VpRefusal::Unsupported
+                .refusal_reason()
+                .as_str(),
+            "suite"
+        );
+        assert!(
+            admit(FLOW_ACCESS_POINT, &Presented::default())
+                .await
+                .expect("a request that presented nothing")
+                .is_empty()
         );
     }
 }

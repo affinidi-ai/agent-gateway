@@ -41,12 +41,9 @@ pub struct VpVerificationResult {
     /// array of strings), empty when it names none.
     pub domains: Vec<String>,
     pub challenge: Option<String>,
-    /// When the presentation stops being valid: the earliest expiry across its proofs, each proof
-    /// expiring at its `expires`, or at its `created` plus the VP lifetime when it has none.
-    #[allow(unused)]
-    pub expires_at: DateTime<Utc>,
-    /// The replay key of each holder proof.
-    pub replay_keys: Vec<super::vp_replay::VpReplayKey>,
+    /// The replay key of each holder proof, `None` for one in a format that
+    /// has none.
+    pub replay_keys: Vec<Option<super::vp_replay::VpReplayKey>>,
 }
 
 /// A presentation refused for its proof's `created` or `expires`.
@@ -960,10 +957,8 @@ impl LocalVerifier {
         // presentation more life than its shortest one allows.
         let proofs = proofs_of(presentation, "VP")?;
         super::vp_replay::check_proof_count(proofs.len())?;
-        let mut expires_at = DateTime::<Utc>::MAX_UTC;
         for proof in &proofs {
-            expires_at = expires_at
-                .min(verify_vp_proof_lifetime(proof).map_err(|error| VpLifetimeRefusal(format!("{error:#}")))?);
+            verify_vp_proof_lifetime(proof).map_err(|error| VpLifetimeRefusal(format!("{error:#}")))?;
         }
         let replay_keys = proofs
             .iter()
@@ -1066,7 +1061,6 @@ impl LocalVerifier {
                 .collect(),
             domains,
             challenge,
-            expires_at,
             replay_keys,
         })
     }
@@ -1870,26 +1864,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn verify_vp_returns_lifetime_after_created_for_a_trust_agent_proof() {
+    async fn verify_vp_keys_the_holder_proof_of_a_presentation_the_gateway_signs() {
+        let (vp, _) = mint_vp().await;
+
+        let result = local_verifier()
+            .await
+            .verify_vp(&vp)
+            .await
+            .expect("a gateway-signed presentation verifies");
+
+        assert_eq!(result.replay_keys.len(), 1);
+        assert!(result.replay_keys[0].is_some(), "an eddsa-rdfc-2022 proof is keyable");
+    }
+
+    #[tokio::test]
+    async fn verify_vp_keys_the_holder_proof_of_a_trust_agent_presentation() {
         let f = fixture().await;
         let (vp, _) = bound_presentation(None, None).await;
-        assert!(
-            vp["proof"]
-                .get("expires")
-                .is_none(),
-            "a trust agent proof carries no expires"
-        );
-        let created: DateTime<Utc> = vp["proof"]["created"]
-            .as_str()
-            .unwrap()
-            .parse()
-            .unwrap();
 
         let result = verify(&f, &vp)
             .await
             .expect("a trust agent proof within its lifetime verifies");
 
-        assert_eq!(result.expires_at, created + Duration::minutes(VP_LIFETIME_MINUTES));
+        assert_eq!(result.replay_keys.len(), 1);
+        assert!(result.replay_keys[0].is_some(), "an eddsa-jcs-2022 proof is keyable");
     }
 
     #[test]
@@ -1952,7 +1950,6 @@ mod tests {
             .unwrap();
         assert!(expires > Utc::now());
         assert!(expires <= Utc::now() + Duration::minutes(VP_LIFETIME_MINUTES));
-        assert_eq!(result.expires_at, expires);
     }
 
     #[tokio::test]

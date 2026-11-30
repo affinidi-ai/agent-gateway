@@ -217,6 +217,7 @@ const VP_RECEIVER_REFUSED: &str = "VP subject_token does not name this gateway a
 /// The `error_description` of a VP `subject_token` already used at this
 /// gateway.
 const VP_REPLAY_REFUSED: &str = "VP subject_token was already used";
+const VP_PROOF_UNSUPPORTED: &str = "VP subject_token proof format is not supported";
 
 /// Authenticates a client and loads its managed connection.
 #[async_trait::async_trait]
@@ -1696,6 +1697,7 @@ fn presentation_not_admitted(refusal: crate::identity::ssi::vp_replay::VpRefusal
     use crate::identity::ssi::vp_replay::VpRefusal;
     match refusal {
         VpRefusal::Duplicate => StsError::InvalidGrant(VP_REPLAY_REFUSED.to_string()),
+        VpRefusal::Unsupported => StsError::InvalidGrant(VP_PROOF_UNSUPPORTED.to_string()),
         VpRefusal::HolderLimit => StsError::TooManyRequests("too many VP subject tokens".to_string()),
         VpRefusal::Unavailable | VpRefusal::TotalLimit => {
             StsError::TemporarilyUnavailable("VP subject tokens cannot be recorded".to_string())
@@ -5026,6 +5028,11 @@ mod tests {
         assert_eq!(replayed.description(), VP_REPLAY_REFUSED);
         assert_eq!(replayed.http_status(), axum::http::StatusCode::BAD_REQUEST);
 
+        let unsupported = presentation_not_admitted(VpRefusal::Unsupported);
+        assert_eq!(unsupported.error_code(), "invalid_grant");
+        assert_eq!(unsupported.description(), VP_PROOF_UNSUPPORTED);
+        assert_eq!(unsupported.http_status(), axum::http::StatusCode::BAD_REQUEST);
+
         let over_limit = presentation_not_admitted(VpRefusal::HolderLimit);
         assert_eq!(over_limit.error_code(), "temporarily_unavailable");
         assert_eq!(over_limit.http_status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
@@ -5038,6 +5045,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_vp_subject_token_with_a_proof_that_is_not_keyable_is_refused_as_invalid_grant() {
+        use crate::identity::ssi::vp_replay::Presented;
+        let presented = Presented::new("did:example:holder", vec![None]);
+
+        assert_eq!(
+            admit_presentations(&presented)
+                .await
+                .err(),
+            Some(StsError::InvalidGrant(VP_PROOF_UNSUPPORTED.to_string()))
+        );
+    }
+
+    #[tokio::test]
     async fn a_vp_subject_token_presented_a_second_time_is_refused_as_already_used() {
         use crate::identity::ssi::vp_replay::{Presented, replay_key};
         let _store = crate::storage::single_use::use_on_this_thread(Some(
@@ -5045,6 +5065,8 @@ mod tests {
         ));
         let signature = uuid::Uuid::new_v4();
         let key = replay_key(&serde_json::json!({
+            "type": "DataIntegrityProof",
+            "cryptosuite": "eddsa-rdfc-2022",
             "proofValue": multibase::encode(multibase::Base::Base58Btc, signature.as_bytes()),
         }))
         .expect("keyed");

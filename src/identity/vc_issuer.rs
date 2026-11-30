@@ -2518,6 +2518,15 @@ impl VCIssuer {
         Ok(vp.to_string())
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_verifier(
+        mut self,
+        verifier: Arc<dyn Verifier>,
+    ) -> Self {
+        self.verifier = verifier;
+        self
+    }
+
     /// Verify an agent presentation and return the full set of parts the
     /// Workload Binding verifier needs: the VP holder DID, the primary VC
     /// subject id (`credentialSubject.id`), the primary VC issuer DID, the
@@ -5590,6 +5599,46 @@ mod tests {
             .expect("a verifier with no recipient DID accepts any domain but the audit-only one");
 
         assert_eq!(verified.holder_did, signed.holder_did);
+    }
+
+    struct VerifiesWithoutAReplayKey;
+
+    #[async_trait::async_trait]
+    impl Verifier for VerifiesWithoutAReplayKey {
+        async fn verify_vp(
+            &self,
+            _presentation: &serde_json::Value,
+        ) -> Result<crate::identity::ssi::verifier::VpVerificationResult> {
+            Ok(crate::identity::ssi::verifier::VpVerificationResult {
+                holder_did: "did:example:holder".to_string(),
+                credentials: Vec::new(),
+                raw_credentials: Vec::new(),
+                domains: Vec::new(),
+                challenge: None,
+                replay_keys: vec![None],
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_presentation_in_a_format_without_a_replay_key_still_verifies_but_is_not_admitted() {
+        use crate::identity::ssi::vp_replay::{FLOW_ACCESS_POINT, VpRefusal, admit};
+        let (mut issuer, _tmp) = crate::identity::test_helpers::test_vc_issuer().await;
+        issuer.verifier = Arc::new(VerifiesWithoutAReplayKey);
+        let vp = json!({ "holder": "did:example:holder" }).to_string();
+
+        let verified = issuer
+            .verify_agent_presentation_full(&vp)
+            .await
+            .expect("a fetched agent card is verified without a claim");
+
+        assert_eq!(verified.holder_did, "did:example:holder");
+        assert_eq!(
+            admit(FLOW_ACCESS_POINT, &verified.presented)
+                .await
+                .err(),
+            Some(VpRefusal::Unsupported)
+        );
     }
 
     #[tokio::test]

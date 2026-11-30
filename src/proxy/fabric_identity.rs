@@ -42,6 +42,9 @@ enum ResponseAttribution {
     /// The replay record could not take the presentation (a limit, or a store
     /// that cannot record); the answer is served without an identity.
     Unrecorded(crate::identity::ssi::vp_replay::VpRefusal),
+    /// A proof of the presentation is in a format that has no replay key; the
+    /// answer is refused.
+    Unsupported,
 }
 
 /// The identity a fabric answer's presentation gives the answering agent.
@@ -173,6 +176,7 @@ pub async fn check_answer_identity(check: AnswerIdentityCheck<'_>) -> Result<Ans
         ResponseAttribution::Untrusted => Err(AnswerIdentityRefusal::Untrusted),
         ResponseAttribution::Unaddressed(reason) => Err(AnswerIdentityRefusal::Invalid(reason)),
         ResponseAttribution::Replayed => Err(AnswerIdentityRefusal::Replayed),
+        ResponseAttribution::Unsupported => Err(AnswerIdentityRefusal::Invalid(UNSUPPORTED_PROOF_DETAIL.to_string())),
     }
 }
 
@@ -537,10 +541,11 @@ async fn record_response_presentation(
         )
         .await
     {
-        attribution = if refusal == crate::identity::ssi::vp_replay::VpRefusal::Duplicate {
-            ResponseAttribution::Replayed
-        } else {
-            ResponseAttribution::Unrecorded(refusal)
+        use crate::identity::ssi::vp_replay::VpRefusal;
+        attribution = match refusal {
+            VpRefusal::Duplicate => ResponseAttribution::Replayed,
+            VpRefusal::Unsupported => ResponseAttribution::Unsupported,
+            _ => ResponseAttribution::Unrecorded(refusal),
         };
     }
 
@@ -577,6 +582,7 @@ async fn record_response_presentation(
             unresolved.as_deref(),
         ),
         ResponseAttribution::Unaddressed(reason) => record_invalid_response_presentation(facts, reason),
+        ResponseAttribution::Unsupported => record_invalid_response_presentation(facts, UNSUPPORTED_PROOF_DETAIL),
         ResponseAttribution::Replayed => {
             warn!(channel = facts.channel_name, "✗ Fabric: answer presentation was already used");
             crate::audit::request_events::request_rejected(
@@ -635,6 +641,9 @@ fn record_invalid_response_presentation(
         Some(&detail),
     );
 }
+
+/// The diagnostic of an answer presentation whose proof format has no replay key.
+const UNSUPPORTED_PROOF_DETAIL: &str = "the presentation proof format is not supported";
 
 /// The `vp_injected` detail of a presentation received on a fabric answer.
 const RESPONSE_PRESENTATION_DETAIL: &str = "response_path_fabric_received";
@@ -917,6 +926,85 @@ mod tests {
             }
             other => panic!("expected IdentityBindingFailed, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn an_answer_presentation_that_is_not_keyable_is_refused_as_an_invalid_identity_binding() {
+        use crate::delegation_vault::audit::DelegationAuditAction;
+        let signed = crate::identity::test_helpers::signed_agent_presentation().await;
+        let selector = Some(&signed.issuer);
+        let mut presentation = presented(&credential_response(&signed.presentation), selector).await;
+        presentation.presented = crate::identity::ssi::vp_replay::Presented::new(&signed.holder_did, vec![None]);
+        let root = tempfile::tempdir().unwrap();
+        let (manager, gateway_id, _issuer_dir) = manager_with_peer(root.path(), &signed.issuer_did).await;
+
+        let (attribution, events) = crate::audit::producer::capture(record_response_presentation(
+            &presentation,
+            connection(Some(manager), &gateway_id, None),
+            &surface(),
+            &facts(),
+            None,
+        ))
+        .await;
+
+        assert_eq!(attribution, ResponseAttribution::Unsupported);
+        assert_eq!(events.len(), 1, "{events:?}");
+        match &events[0].event {
+            DelegationAuditAction::IdentityBindingFailed { outcome, .. } => {
+                assert_eq!(*outcome, crate::audit::events::IdentityBindingFailure::Invalid);
+            }
+            other => panic!("expected IdentityBindingFailed, got {other:?}"),
+        }
+    }
+
+    struct VerifiesWithoutAReplayKey(crate::identity::ssi::verifier::LocalVerifier);
+
+    #[async_trait::async_trait]
+    impl crate::identity::ssi::verifier::Verifier for VerifiesWithoutAReplayKey {
+        async fn verify_vp(
+            &self,
+            presentation: &JsonValue,
+        ) -> anyhow::Result<crate::identity::ssi::verifier::VpVerificationResult> {
+            let mut result = self
+                .0
+                .verify_vp(presentation)
+                .await?;
+            result.replay_keys = vec![None];
+            Ok(result)
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_whose_presentation_is_not_keyable_is_refused_with_a_502() {
+        let signed = crate::identity::test_helpers::signed_agent_presentation().await;
+        let (issuer, _issuer_files) = crate::identity::test_helpers::test_vc_issuer().await;
+        let issuer = Arc::new(issuer.with_verifier(Arc::new(VerifiesWithoutAReplayKey(
+            crate::identity::ssi::verifier::LocalVerifier::new(crate::gateways::did_cache::shared_resolver().clone()),
+        ))));
+        let root = tempfile::tempdir().unwrap();
+        let (manager, gateway_id, _issuer_dir) = manager_with_peer(root.path(), &signed.issuer_did).await;
+        let body = credential_response(&signed.presentation).to_string();
+        let surface = surface();
+        let facts = facts();
+
+        let (result, events) = crate::audit::producer::capture(check_answer_identity(AnswerIdentityCheck {
+            response_body: &body,
+            surface: &surface,
+            vc_issuer: Some(&issuer),
+            listener_manager: Some(manager),
+            gateway_id: &gateway_id,
+            recipient_did: None,
+            facts: &facts,
+            caller: None,
+        }))
+        .await;
+
+        let Err(refusal) = result else {
+            panic!("a presentation that is not keyable refuses the answer, got {result:?}");
+        };
+        assert!(matches!(refusal, AnswerIdentityRefusal::Invalid(_)), "{refusal:?}");
+        assert_eq!(refusal.status(), axum::http::StatusCode::BAD_GATEWAY);
+        assert!(!records_verified_identity(&events), "{events:?}");
     }
 
     #[tokio::test]

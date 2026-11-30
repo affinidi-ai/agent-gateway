@@ -70,6 +70,20 @@ changes:
         any of its proofs is recorded, so one presentation cannot take a large share of the replay
         record's limits. The gateway signs presentations with one proof.
   breaking:
+    - timestamp: '2026-11-30T19:00:00Z'
+      title: Refuse agent presentations signed in a format with no fixed signature encoding
+      description: >-
+        An agent Verifiable Presentation whose holder proof uses a format whose signature can be
+        encoded another way (`ecdsa-sd-2023`, P-384, RSA, EIP-712, any format not listed below, or a
+        proof carrying both `proofValue` and `jws`) is now refused wherever the gateway claims a
+        presentation: with 422 at an Access Point and on a Fabric request, 502 on a Fabric answer,
+        and `invalid_grant` at the token exchange, counted as `suite` in
+        `agent_gateway_vp_presentation_refused_total`. Accepted: `eddsa-rdfc-2022`,
+        `eddsa-jcs-2022`, `Ed25519Signature2020`, `Ed25519Signature2018` (`EdDSA` JWS),
+        `JsonWebSignature2020` with `EdDSA`, `ES256` or `ES256K`, `ecdsa-rdfc-2019` (P-256), and
+        `EcdsaSecp256r1Signature2019` and `EcdsaSecp256k1Signature2019` as a detached JWS.
+        Presentations the gateway signs are unaffected, and so is the agent card
+        presentation. Migration: sign presentations in one of the accepted formats.
     - timestamp: '2026-11-27T15:00:00Z'
       title: Refuse agent presentations whose domain does not name this gateway
       description: >-

@@ -781,6 +781,7 @@ dependencies = [
  "json-patch 4.2.0",
  "jsonschema 0.41.0",
  "jsonwebtoken",
+ "k256 0.13.4",
  "lazy_static",
  "lettre",
  "libc",

@@ -4811,7 +4811,7 @@ impl FabricPayment<'_> {
                     channel_warn!(config_id, "✗ GW2: identity presentation not admitted: {:?}", refusal);
                 }
                 let (status, message) = match refusal {
-                    VpRefusal::Duplicate
+                    VpRefusal::Duplicate | VpRefusal::Unsupported
                         if self
                             .surface
                             .channel_protocol()
@@ -4819,7 +4819,7 @@ impl FabricPayment<'_> {
                     {
                         (axum::http::StatusCode::UNPROCESSABLE_ENTITY, "Invalid MCP identity presentation")
                     }
-                    VpRefusal::Duplicate => (
+                    VpRefusal::Duplicate | VpRefusal::Unsupported => (
                         axum::http::StatusCode::UNPROCESSABLE_ENTITY,
                         crate::protocols::extensions::PRESENTATION_RECEIVER_REFUSED,
                     ),
@@ -10348,6 +10348,64 @@ mod tests {
             "extraction": {"source": "http_header", "field": "X-API-Key"}
         }))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_fabric_request_whose_presentation_is_not_keyable_is_refused_with_a_422() {
+        let message = ReceivedMessage::new(
+            "cp-1".to_string(),
+            "gw-1".to_string(),
+            "https://didcomm.org/basicmessage/2.0/message".to_string(),
+            "didcomm-1".to_string(),
+            None,
+            Some("did:peer:sender".to_string()),
+            Vec::new(),
+            None,
+            None,
+            serde_json::json!({}),
+            MessageMetadata {
+                encrypted: true,
+                authenticated: true,
+                from_key: None,
+                extra: serde_json::json!({}),
+            },
+        );
+        let surface: crate::config::agent_surface::AgentSurface = serde_json::from_value(serde_json::json!({
+            "name": "a-party",
+            "access_point": { "listen_address": "http://localhost:8700", "route": "/agents/a", "protocol": "a2a" },
+            "target": { "endpoint": "http://localhost:9000" }
+        }))
+        .expect("surface JSON");
+        let presented = crate::identity::ssi::vp_replay::Presented::new("did:example:holder", vec![None]);
+        let payment = FabricPayment {
+            message: &message,
+            surface: &surface,
+            intake: None,
+            identity: None,
+            binding: None,
+            presented: &presented,
+            redeliverable: false,
+            trace_id: None,
+            evidence: None,
+            received_at: std::time::Instant::now(),
+        };
+
+        let Err(refused) = payment.admit().await else {
+            panic!("a presentation that is not keyable is not admitted");
+        };
+
+        match *refused {
+            ProcessingResult::RequiresResponse { response_body, .. } => {
+                assert_eq!(response_body["status"], 422);
+                assert!(
+                    response_body["body"]
+                        .as_str()
+                        .is_some_and(|body| body.contains(crate::protocols::extensions::PRESENTATION_RECEIVER_REFUSED)),
+                    "{response_body}"
+                );
+            }
+            _ => panic!("expected an answer to the request"),
+        }
     }
 
     #[test]

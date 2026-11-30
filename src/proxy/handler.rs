@@ -2071,7 +2071,8 @@ fn refuse_presentation(facts: &crate::audit::request_events::RequestFacts<'_>) -
 }
 
 /// The recorded answer to a request whose presentations were not admitted:
-/// the surface's `422` for a presentation already used, `429` for a holder
+/// the surface's `422` for a presentation already used or in a format that has
+/// no replay key, `429` for a holder
 /// over its limit and `503` when the replay record cannot take them.
 fn presentation_not_admitted(
     refusal: crate::identity::ssi::vp_replay::VpRefusal,
@@ -2081,10 +2082,12 @@ fn presentation_not_admitted(
     use crate::identity::ssi::vp_replay::VpRefusal;
     warn!(channel = %surface.name, ?refusal, "Agent presentation not admitted");
     let response = match refusal {
-        VpRefusal::Duplicate if surface.channel_protocol() == crate::config::ChannelProtocol::Mcp => {
+        VpRefusal::Duplicate | VpRefusal::Unsupported
+            if surface.channel_protocol() == crate::config::ChannelProtocol::Mcp =>
+        {
             create_error_response(StatusCode::UNPROCESSABLE_ENTITY, "Invalid MCP identity presentation")
         }
-        VpRefusal::Duplicate => return refuse_presentation(facts),
+        VpRefusal::Duplicate | VpRefusal::Unsupported => return refuse_presentation(facts),
         VpRefusal::HolderLimit => create_error_response(StatusCode::TOO_MANY_REQUESTS, "Too many agent presentations"),
         VpRefusal::Unavailable | VpRefusal::TotalLimit => {
             create_error_response(StatusCode::SERVICE_UNAVAILABLE, "Agent presentations cannot be recorded")
@@ -25133,6 +25136,42 @@ allow if {
                 .is_none()
         );
         assert_eq!(serde_json::to_value(&opted_in.target).unwrap()["fabric_delegated_credentials"], true);
+    }
+
+    #[tokio::test]
+    async fn access_point_refuses_a_presentation_that_is_not_keyable_with_a_422() {
+        use crate::identity::ssi::vp_replay::VpRefusal;
+        let surface = |protocol: &str| -> crate::config::agent_surface::AgentSurface {
+            serde_json::from_value(serde_json::json!({
+                "name": "alpha",
+                "access_point": { "listen_address": "http://localhost:8700", "route": "/agents/a", "protocol": protocol },
+                "target": { "endpoint": "http://localhost:9000" }
+            }))
+            .expect("surface JSON")
+        };
+        let facts = crate::audit::request_events::RequestFacts {
+            surface_id: "surf-1",
+            channel_name: "alpha",
+            trace_id: None,
+            via_fabric: false,
+        };
+
+        for (protocol, message) in [
+            ("a2a", crate::protocols::extensions::PRESENTATION_RECEIVER_REFUSED),
+            ("mcp", "Invalid MCP identity presentation"),
+        ] {
+            let (response, audit) = crate::audit::producer::capture(async {
+                super::presentation_not_admitted(VpRefusal::Unsupported, &surface(protocol), &facts)
+            })
+            .await;
+
+            assert_eq!(response.status(), axum::http::StatusCode::UNPROCESSABLE_ENTITY, "{protocol}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            assert!(String::from_utf8_lossy(&body).contains(message), "{protocol}: {}", String::from_utf8_lossy(&body));
+            assert_eq!(audit.len(), 1, "{protocol}: {audit:?}");
+        }
     }
 
     #[tokio::test]
