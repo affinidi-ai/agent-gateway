@@ -1010,6 +1010,7 @@ pub async fn run_axum_proxy(
         );
     }
     crate::config::network::warn_about_unparsed_external_urls(&network_config.listeners);
+    crate::config::network::warn_about_missing_inbound_external_urls(&network_config.listeners);
 
     network_config
         .sts

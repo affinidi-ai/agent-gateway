@@ -1829,7 +1829,7 @@ for](#who-an-identity-presentation-is-for) applies.
 
 | Where | Expected receivers | Refused with |
 | --- | --- | --- |
-| Access Point | The origins of the inbound listeners' `external_urls`. None configured refuses every presentation. | `422` |
+| Access Point | The origins of the inbound listeners' `external_urls`. None configured refuses every presentation, and the gateway logs a warning at startup. | `422` |
 | Token exchange ([`STS.md`](STS.md)) | The gateway DID and the DIDs its DID document also names it by (`alsoKnownAs`) | `invalid_grant` |
 
 A missing `domain`, a reserved label and another receiver are all refused there, and so is a

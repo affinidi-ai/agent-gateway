@@ -9,6 +9,13 @@ changes:
         and why (`replay`, `domain_missing`, `domain_wrong`, `domain_label`, `lifetime`, `suite`,
         `store_unavailable`, `limit_total`, `limit_holder`). `agent_gateway_vp_proof_records` is a
         gauge of the presentation proof records this node holds, against its limit of 250,000.
+    - timestamp: '2026-11-30T20:00:00Z'
+      title: Warn at startup when no inbound listener lists external_urls
+      description: >-
+        The gateway logs one warning at startup when no inbound listener lists `external_urls`.
+        An agent Verifiable Presentation at an Access Point must name an origin of those URLs, so
+        with none configured every presentation is refused with 422, and startup only warned
+        about URLs that do not parse.
   changed:
     - timestamp: '2026-11-26T15:20:00Z'
       title: Name the receiver of answer, MCP Proxy and Transit Point presentations
