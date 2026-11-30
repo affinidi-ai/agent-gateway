@@ -16,6 +16,9 @@ export interface DetailsStepWording {
   nameLabel: string;
   namePlaceholder: string;
   nameRequired: string;
+  mediatorDefaultOption: string;
+  mediatorLoadError: string;
+  mediatorHelp: string;
 }
 
 const DEFAULT_WORDING: DetailsStepWording = {
@@ -25,6 +28,11 @@ const DEFAULT_WORDING: DetailsStepWording = {
   nameLabel: 'Gateway Name',
   namePlaceholder: 'e.g., Partner Gateway, Production Server, etc.',
   nameRequired: 'Gateway name is required',
+  mediatorDefaultOption: "Use the inviter's mediator (default)",
+  mediatorLoadError:
+    "Your mediators could not be loaded, so only the inviter's mediator is offered.",
+  mediatorHelp:
+    "By default the permanent connection is homed on the inviter's mediator. Selecting one of your own active, registered mediators homes it there instead. Requests between gateways on different mediators arrive only when both mediators relay, which needs mediator v0.33.2 or later.",
 };
 
 interface EnterDetailsStepProps {
@@ -177,7 +185,7 @@ const EnterDetailsStep: React.FC<EnterDetailsStepProps> = ({
                 value={acceptorMediatorId}
                 onChange={e => setAcceptorMediatorId(e.target.value)}
               >
-                <option value="">Use the inviter's mediator (default)</option>
+                <option value="">{wording.mediatorDefaultOption}</option>
                 {registeredMediators.map(m => (
                   <option key={m.id} value={m.id}>
                     {m.name}
@@ -189,7 +197,7 @@ const EnterDetailsStep: React.FC<EnterDetailsStepProps> = ({
                   className="form-text text-danger d-block"
                   data-testid="wizard-oob-acceptor-mediator-load-error"
                 >
-                  Your mediators could not be loaded, so only the inviter's mediator is offered.
+                  {wording.mediatorLoadError}
                 </small>
               ) : (
                 registeredMediators.length === 0 && (
@@ -201,12 +209,7 @@ const EnterDetailsStep: React.FC<EnterDetailsStepProps> = ({
                   </small>
                 )
               )}
-              <small className="form-text text-muted d-block">
-                By default the permanent connection is homed on the inviter's mediator. Selecting
-                one of your own active, registered mediators homes it there instead. Requests
-                between gateways on different mediators arrive only when both mediators relay, which
-                needs mediator v0.33.2 or later.
-              </small>
+              <small className="form-text text-muted d-block">{wording.mediatorHelp}</small>
             </div>
           )}
 

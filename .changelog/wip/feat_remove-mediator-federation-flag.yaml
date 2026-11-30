@@ -30,15 +30,15 @@ changes:
   fixed: []
   removed:
     - timestamp: '2026-11-27T00:00:00Z'
-      title: Remove the mediator_federation flag so the acceptor mediator is always offered
+      title: Remove the mediator_federation flag; the mediator picker needs mediators.view
       description: >-
         The experimental `mediator_federation` feature flag is gone from Settings › System ›
-        Feature Flags. The Connect via OOB wizard always shows the mediator picker, and
-        `connect-via-oob` always accepts `acceptor_mediator_id`; both stopped depending on the
-        flag. Every deployment now accepts the field, which was refused with 400 while the flag
-        was off, so an operator who kept the flag off to stop users homing a connection on their
-        own mediator no longer has that switch. The mediator picker appears only for users who can view mediators. A
-        `mediator_federation` entry left in stored settings is no longer read, though it is still
-        returned with the other flags.
+        Feature Flags. The Connect via OOB wizard and the Connect Payment Gateway wizard show
+        the optional mediator picker to users with `mediators.view`, and `connect-via-oob` accepts
+        `acceptor_mediator_id`; both stopped depending on the flag. Every deployment now accepts
+        the field, which was refused with 400 while the flag was off, so an operator who kept the
+        flag off to stop users homing a connection on their own mediator no longer has that
+        switch. A `mediator_federation` entry left in stored settings is no longer read, though
+        it is still returned with the other flags.
   security: []
   breaking: []

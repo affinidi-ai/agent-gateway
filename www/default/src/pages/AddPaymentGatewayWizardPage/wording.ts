@@ -9,6 +9,10 @@ export const DETAILS_WORDING: Partial<DetailsStepWording> = {
   nameLabel: 'Payment Gateway Name',
   namePlaceholder: 'e.g., agent-pay production',
   nameRequired: 'Payment gateway name is required',
+  mediatorDefaultOption: "Use agent-pay's mediator (default)",
+  mediatorLoadError: "Your mediators could not be loaded, so only agent-pay's mediator is offered.",
+  mediatorHelp:
+    "By default the connection is homed on agent-pay's mediator. Selecting one of your own active, registered mediators homes it there instead. Payment requests between your gateway and agent-pay arrive only when both mediators relay, which needs mediator v0.33.2 or later.",
 };
 
 export const LINK_WORDING: Partial<LinkStepWording> = {

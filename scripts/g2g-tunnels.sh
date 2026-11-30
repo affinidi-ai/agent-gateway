@@ -114,7 +114,8 @@ without_tunnels() {
 }
 
 if [[ -z "${ASP_PAT:-}" && -f "${REPO_ROOT}/.env" ]]; then
-  ASP_PAT="$(grep -E '^ASP_PAT=' "${REPO_ROOT}/.env" | tail -1 | cut -d= -f2- | tr -d "\"' \r" || true)"
+  # Accepts `ASP_PAT=...` and `export ASP_PAT=...`, with leading blanks.
+  ASP_PAT="$(grep -E '^[[:space:]]*(export[[:space:]]+)?ASP_PAT=' "${REPO_ROOT}/.env" | tail -1 | cut -d= -f2- | sed 's/[[:space:]]#.*$//' | tr -d "\"' \r" || true)"
 fi
 if [[ -z "${ASP_PAT:-}" ]]; then
   without_tunnels "ASP_PAT is not set" "$@"
@@ -246,12 +247,16 @@ for port in "${PORTS[@]}"; do
   response="${STATE_DIR}/create-${index}.json"
   # A developer may hold only a few tunnels and concurrent runs share the token,
   # so wait for a place to free up before giving up on a refusal.
-  for attempt in 1 2 3 4 5 6 7 8; do
+  # CI waits longer: a run that must have its tunnels (REQUIRED) can outlast several
+  # runs that hold them for the couple of minutes the relay pass takes.
+  max_attempts=8
+  [[ "${REQUIRED}" -eq 1 ]] && max_attempts=20
+  for attempt in $(seq 1 "${max_attempts}"); do
     status="$(api -o "${response}" -w '%{http_code}' -H 'Content-Type: application/json' \
       -d "{\"name\":\"${label}\",\"custom_subdomain\":\"${label}\",\"description\":\"g2g_bdd mediator relay test\"}" \
       "${DASH}/api/tunnels")" || fail "could not reach ${DASH}"
-    [[ "${status}" == "403" && "${attempt}" -lt 8 ]] || break
-    echo "g2g-tunnels: tunnel creation refused (quota or scope), retrying in 15s (${attempt}/8)" >&2
+    [[ "${status}" == "403" && "${attempt}" -lt "${max_attempts}" ]] || break
+    echo "g2g-tunnels: tunnel creation refused (quota or scope), retrying in 15s (${attempt}/${max_attempts})" >&2
     sleep 15
   done
   case "${status}" in

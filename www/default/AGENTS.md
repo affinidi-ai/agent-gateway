@@ -3161,7 +3161,11 @@ name, description, id and DID.
 root `wizard-add-payment-gateway`) reuses the Connect via OOB step components in
 `components/gateway-add-via-oob/` with payment wording (`AddPaymentGatewayWizardPage/wording.ts`);
 their `wording` props (and ConnectStep's `endpoint` and `title`) default to the gateway
-wizard's, so `/gateways/connect` is unchanged. Steps:
+wizard's, so `/gateways/connect` is unchanged. The details step's optional mediator picker
+(`wizard-oob-acceptor-mediator`, see _Feature flags_) shows here too, to users with
+`mediators.view`, with payment wording (`DETAILS_WORDING`: the default option and the help text
+name agent-pay's mediator and say payment requests arrive only when both mediators relay), and the
+choice goes to `POST /payment-gateways/connect-via-oob` as `acceptor_mediator_id`. Steps:
 
 1. **Enter Details**, then **Connection Point Link**, then **Connect**, which posts to
    `POST /payment-gateways/connect-via-oob` (a 409 says the connection point is already a
@@ -3603,7 +3607,7 @@ Settings → **Admin** → **Feature Flags** is a table of the shared `FeatureFl
   (`policyInputCaptureEnabled`, `usePolicyInputCaptureFlag`), never inline. The gateway checks the
   same system flag: it refuses a listen while the flag is off and stops every listen at the next
   keep-alive check after it is turned off.
-- Not a flag: the Connect via OOB wizard's details step
+- The Connect via OOB wizard's details step
   (`gateway-add-via-oob/EnterDetailsStep.tsx`) shows a mediator picker
   (`wizard-oob-acceptor-mediator`) only to users with `mediators.view`, since it reads
   `/mediators`; without it the picker is hidden and nothing is fetched. The gating is a UI choice:

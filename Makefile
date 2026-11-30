@@ -1050,25 +1050,27 @@ gw-e2e: clean-e2e ## Run the gateway-to-gateway BDD E2E suite (federation; needs
 # scripts/g2g-tunnels.sh, then everything else with no tunnels. The suite is
 # compiled first so the tunnels are not held during the build; that is skipped
 # when G2G_BDD_RUN is given (ci-suites passes a prebuilt binary, and a cargo call
-# here would take the lock on target/ that it avoids).
+# here would take the lock on target/ that it avoids). Only scripts/g2g-tunnels.sh
+# receives ASP_PAT: the build and the pass without tunnels run without it, and the
+# second pass also starts with no inherited G2G_BDD_MEDIATOR_TUNNELS.
 g2g-bdd-run:
 	@echo "$(BLUE)🧪 Running g2g_bdd...$(NC)"
 	@parallelism="$${G2G_BDD_PARALLELISM:-8}"; \
 	export G2G_BDD_PARALLELISM="$$parallelism" FABRIC_BDD_MANAGED_MEDIATOR="1" FABRIC_BDD_DID_METHOD="peer" \
 		RUST_LOG="$(if $(RUST_LOG),$(RUST_LOG),info)"; \
 	if [ "$$parallelism" = "1" ]; then export FABRIC_BDD_MEDIATOR_PORT="$(G2G_MEDIATOR_PORT)"; fi; \
-	$(if $(filter file,$(origin G2G_BDD_RUN)),cargo test --test g2g_bdd --no-run $(CARGO_TEST_ARGS) || exit $$?;) \
+	$(if $(filter file,$(origin G2G_BDD_RUN)),env -u ASP_PAT cargo test --test g2g_bdd --no-run $(CARGO_TEST_ARGS) || exit $$?;) \
 	status=0; \
-	feature_path="$${BDD_FEATURE_PATH:-}"; feature_path="$${feature_path#./}"; \
+	feature_path="$${BDD_FEATURE_PATH:-}"; feature_path="$${feature_path#./}"; feature_path="$${feature_path%%:*}"; \
 	relay=1; \
-	case "$$feature_path" in \
-		*mediator_federation*) ;; \
-		*.feature) relay=0 ;; \
-	esac; \
+	if [ -n "$$feature_path" ]; then \
+		[ -e "$$feature_path" ] || echo "BDD_FEATURE_PATH $$feature_path does not exist, so the relay pass is skipped" >&2; \
+		grep -rqs "@public-mediators" "$$feature_path" || relay=0; \
+	fi; \
 	if [ "$$relay" = "1" ]; then \
 		G2G_BDD_PUBLIC_MEDIATORS=only scripts/g2g-tunnels.sh run -- $(G2G_BDD_RUN) || status=$$?; \
 	fi; \
-	G2G_BDD_PUBLIC_MEDIATORS=skip $(G2G_BDD_RUN) || status=$$?; \
+	env -u ASP_PAT -u G2G_BDD_MEDIATOR_TUNNELS G2G_BDD_PUBLIC_MEDIATORS=skip $(G2G_BDD_RUN) || status=$$?; \
 	exit $$status
 
 # Prune any leftover BDD mediator containers + networks + temp dirs from a
