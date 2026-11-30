@@ -16,6 +16,7 @@ use anyhow::{Context, Result};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, decode_header, encode};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -224,10 +225,14 @@ pub struct FabricTransitTokenRequest<'request> {
 /// Issues and validates transit tokens.
 #[derive(Clone)]
 pub struct TransitTokenIssuer {
-    /// The key tokens are signed with.
-    key: TransitTokenKey,
+    /// The key tokens are signed with, shared by every clone of the issuer.
+    shared: Arc<IssuerKey>,
     /// Gateway ID used as the `iss` claim.
     gateway_id: String,
+}
+
+struct IssuerKey {
+    current: parking_lot::RwLock<Arc<TransitTokenKey>>,
 }
 
 impl TransitTokenIssuer {
@@ -236,7 +241,26 @@ impl TransitTokenIssuer {
         key: TransitTokenKey,
         gateway_id: String,
     ) -> Self {
-        Self { key, gateway_id }
+        Self {
+            shared: Arc::new(IssuerKey {
+                current: parking_lot::RwLock::new(Arc::new(key)),
+            }),
+            gateway_id,
+        }
+    }
+
+    /// One snapshot of the current key. A caller that needs the `kid` and the
+    /// secret takes one snapshot and reads both from it.
+    fn key(&self) -> Arc<TransitTokenKey> {
+        Arc::clone(&self.shared.current.read())
+    }
+
+    #[cfg(test)]
+    fn set_key(
+        &self,
+        key: TransitTokenKey,
+    ) {
+        *self.shared.current.write() = Arc::new(key);
     }
 
     /// Issue a transit token for the given surface and caller context, living the
@@ -360,9 +384,10 @@ impl TransitTokenIssuer {
         &self,
         claims: &TransitTokenClaims,
     ) -> Result<String> {
+        let current = self.key();
         let mut header = Header::new(Algorithm::HS256);
-        header.kid = Some(self.key.kid.clone());
-        let key = EncodingKey::from_secret(self.key.secret.as_ref());
+        header.kid = Some(current.kid.clone());
+        let key = EncodingKey::from_secret(current.secret.as_ref());
 
         encode(&header, claims, &key).context("failed to encode transit token")
     }
@@ -385,10 +410,11 @@ impl TransitTokenIssuer {
         token: &str,
     ) -> Result<TransitTokenClaims> {
         let header = decode_header(token).context("transit token validation failed")?;
-        if header.kid.as_deref() != Some(self.key.kid.as_str()) {
+        let current = self.key();
+        if header.kid.as_deref() != Some(current.kid.as_str()) {
             anyhow::bail!("transit token is not signed with this gateway's transit token key");
         }
-        let key = DecodingKey::from_secret(self.key.secret.as_ref());
+        let key = DecodingKey::from_secret(current.secret.as_ref());
         let mut validation = Validation::new(Algorithm::HS256);
         validation.set_issuer(&[&self.gateway_id]);
         validation.validate_exp = true;
@@ -512,6 +538,41 @@ mod tests {
         claims: &TransitTokenClaims,
     ) -> String {
         encode(&header, claims, &EncodingKey::from_secret(secret)).unwrap()
+    }
+
+    #[test]
+    fn a_clone_sees_a_key_swapped_through_another_clone() {
+        let issuer = test_issuer();
+        let clone = issuer.clone();
+        let old_token = issuer
+            .issue("s1", None, None, None, None, None, vec![])
+            .unwrap();
+
+        clone.set_key(TransitTokenKey::from_parts("swapped-kid", [8; 32]));
+
+        let new_token = issuer
+            .issue("s1", None, None, None, None, None, vec![])
+            .unwrap();
+        assert!(
+            clone
+                .validate(&new_token, LIFETIME)
+                .is_ok()
+        );
+        assert!(
+            issuer
+                .validate(&new_token, LIFETIME)
+                .is_ok()
+        );
+        assert!(
+            issuer
+                .validate(&old_token, LIFETIME)
+                .is_err()
+        );
+        assert!(
+            clone
+                .validate(&old_token, LIFETIME)
+                .is_err()
+        );
     }
 
     #[test]
