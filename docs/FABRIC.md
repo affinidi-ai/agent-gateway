@@ -209,31 +209,25 @@ through its own trust agent issues credentials under that trust agent context's 
 receiver accepts only once its operator adds that DID to the connection's `trusted_issuer_dids`
 (see [`TRUST_AGENT_SIGNING.md`](TRUST_AGENT_SIGNING.md#issuer-dids)).
 
-A presentation sent over Fabric names its recipient in its proof's `domain`, and the receiving
-gateway refuses one that names another (see
-[`SOURCE_AUTH.md`](SOURCE_AUTH.md#who-an-identity-presentation-is-for)). A presentation from a
-`trusted_issuer_dids` issuer that the peer relays names another recipient, and is accepted
-anyway while the record's `require_addressed_presentations` is `false` (the default). Set it to
-`true` with `PUT /v1/gateways/{id}` (`gateways.edit`, Remote gateways only; the self gateway
-answers `400`) to refuse such relays on this connection, including relayed presentations that
-name no recipient. Turn it on only after the gateways of every `trusted_issuer_dids` issuer run a
-release that addresses its presentations, since older gateways mint them with no `domain`.
-Without an attested peer issuer, no issuer counts as relayed, so every presentation must be
-addressed to this gateway when it names a recipient: on a connection whose record holds
-hand-trusted issuers but no `issuer_did`, a relayed presentation addressed elsewhere is refused.
-The answer path does not run the issuer exchange for a hand-trusted issuer, so attest the peer
-with `POST /v1/gateways/{id}/issuer`, or restart the listener, which runs the exchange at start; a
-request this gateway receives from the peer also runs it. A peer too old to answer the exchange
-needs an upgrade first; until then, relayed presentations addressed elsewhere stay refused on
-that connection. The setting is API-only: the Edit Gateway page does not show it, and a
-dashboard save keeps the stored value.
+Every presentation sent over Fabric, whatever issuer signed it, must name the receiving
+Connection Point DID in its proof's `domain`. The receiving gateway refuses a request whose
+presentation names no receiver, a label or another receiver with `422`, before the Target is
+called and before it looks at the presentation's issuer (see
+[`SOURCE_AUTH.md`](SOURCE_AUTH.md#who-an-identity-presentation-is-for)). The same rule refuses
+a trusted answer with `502`. An issuer in `trusted_issuer_dids` has no exemption: it makes the
+issuer one the connection attributes presentations to, so its presentation, such as a managed
+agent's own third-party presentation on an answer that names the calling Connection Point, is
+attributed only when it names the receiving Connection Point. A gateway never forwards a
+caller's own presentation to a peer: it strips it, and `inject_vp` makes it send its own,
+addressed to the peer (see [What a peer receives over
+Fabric](SOURCE_AUTH.md#what-a-peer-receives-over-fabric)). A deployment that passed the caller's
+presentation through needs `inject_vp` on the gateway that sends it. Gateways that disagree on
+this rule refuse each other's requests, so upgrade every paired gateway in one window.
 
-Accepted risk: a presentation with no `domain` is still accepted over Fabric, and the gateway
-mints such presentations on public agent cards; and with `require_addressed_presentations` off, a
-trusted issuer's presentation addressed to another gateway is admitted. See
-[`SOURCE_AUTH.md`](SOURCE_AUTH.md#who-an-identity-presentation-is-for). A presentation is accepted
-once, from a record kept in one node's memory within fixed limits; see [Identity presentation
-receiver and single use](SOURCE_AUTH.md#identity-presentation-receiver-and-single-use).
+A presentation is accepted once, from a record kept in one node's memory within fixed limits; a
+restart, or another active node, does not share it, so a copy still within its lifetime (at most 7
+minutes) can be used once more at the receiver it names. See [Identity presentation receiver and
+single use](SOURCE_AUTH.md#identity-presentation-receiver-and-single-use).
 
 Earlier builds had a per-surface allowlist, `AgentSurface.trusted_binding_issuers`, which accepted
 a presentation from any peer that forwarded it. The field no longer exists. A stored surface that
@@ -297,10 +291,11 @@ written, and no weaker identity source is consulted for that request, neither th
 binding VP nor a raw identity extension.
 
 Each presentation on a Fabric request is also used once: the receiving gateway claims it at
-admission, before the payment charge, and a repeat is refused with `422`. A Fabric message admitted
-but never answered releases its claim, so the mediator's redelivery is accepted; a framed stream
-is not redelivered, so its claim is not held for that. The claim records
-are in memory, one set per node, and are not part of the single-use store's `dynamodb` backend. See
+admission, before the payment charge, and a repeat, or a proof format that cannot be keyed, is
+refused with `422`. A Fabric message admitted but never answered releases its claim, so the
+mediator's redelivery is accepted; a framed stream is not redelivered, so its claim is not held
+for that. The claim records are in memory, one set per node, and are not part of the single-use
+store's `dynamodb` backend. See
 [Identity presentation receiver and single
 use](SOURCE_AUTH.md#identity-presentation-receiver-and-single-use).
 
@@ -329,11 +324,16 @@ stored, and the VP Audit Log records `identity_binding_failed` with outcome `unt
 one records `identity_binding_verified` and the received presentation (`vp_injected`, detail
 `response_path_fabric_received`), both with `via_fabric: true` and the request's trace id. A
 verified presentation that was already used at this gateway refuses the answer with `502`,
-recorded as `request_rejected` with neither of those records. One that its record cannot take, at
-a limit or with a store that cannot record, gives the answer no identity: the answering agent's
-DID is neither stored nor recorded as verified, the gateway logs a `WARN`, and the answer is then
-checked as one without a verified presentation, so a surface's response identity rules may still
-refuse it. On an
+recorded as `request_rejected` with neither of those records. A trusted answer whose presentation
+names no receiver, a label or another receiver is refused with `502` as an `invalid` identity
+binding, counted as `domain_missing`, `domain_wrong` or `domain_label` on `fabric_answer`. So is
+one in a proof format that cannot be keyed (`suite`), and one that its record cannot take, at a
+limit or with a store that cannot record: the answering agent's DID is neither stored nor recorded
+as verified, no `vp_injected` record is written, and a payment held for the request is voided. The
+Target has already acted on the request, so the caller may retry an action that happened; the
+gateway fails closed rather than serve an answer whose presentation it cannot record. A trusted
+peer agent that answers more than 25,000 times within 420 seconds reaches the per-holder limit and
+gets `502` after the Target acted. On an
 A2A answer the calling gateway reads the presentation from the status message; on an MCP answer,
 from the credential in `result._meta`, the top-level `_meta` or `params._meta` (where canonical
 metadata output moves a top-level `_meta` when the answer has `params`)

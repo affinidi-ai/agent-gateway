@@ -267,7 +267,8 @@ managed-agent elements ask about the managed agent calling out, see
 [`docs/POLICY.md`](docs/POLICY.md#self-recognition-check)) → gateway OPA →
 surface OPA → Transit Point OPA → MCP tool gating (`tools/call`) → delegated credential base path check → credential injection →
 forward (the identity presentation sent names the destination's origin as its receiver, or the
-peer's Connection Point DID for a `fabric://` Transit Point; a `proxy://` Transit Point is answered by its MCP Proxy, whose backend gets only a
+peer's Connection Point DID for a `fabric://` Transit Point, whose caller's own presentations are
+removed first; a `proxy://` Transit Point is answered by its MCP Proxy, whose backend gets only a
 `consent_mode: external` grant) → answer identity check (a `fabric://` destination on a surface
 with a managed identity, as on the Target path; see
 [`docs/FABRIC.md`](docs/FABRIC.md)) → response and agent-card rewrite → metrics. A discovery read (a `GET` or `HEAD` of a discovery document on the Transit Point) runs
@@ -350,10 +351,12 @@ gateway issued, naming the peer, the hop count and any caller the receiving surf
 and opening the surface's Transit Points as an Access Point's token does (see
 [`docs/FABRIC.md`](docs/FABRIC.md#chains-across-gateways)). Each gateway keeps its own trust
 boundary: an identity presentation is attributed to the caller only when its issuer is
-one of that connection's issuers. A presentation must also name the receiving Connection Point DID
-in its `domain`, and is claimed once, just before the request is charged; a message admitted but
+one of that connection's issuers. A presentation from any issuer must also name the receiving
+Connection Point DID in its `domain`, or the request is refused with `422` before issuer
+attribution, and is claimed once, just before the request is charged; a message admitted but
 never answered releases its claim, so its redelivery is accepted
-([`docs/FABRIC.md`](docs/FABRIC.md#peer-issuer-dids)).
+([`docs/FABRIC.md`](docs/FABRIC.md#peer-issuer-dids)). A gateway never forwards a caller's own
+presentation to a peer: it removes it, and sends its own when `inject_vp` is on.
 
 See [`docs/FABRIC.md`](docs/FABRIC.md) for the attestation format, the connection-issuer
 set, the receive-path attribution rule, and envelope replay protection.
@@ -370,7 +373,7 @@ Breaking one of these is a correctness bug, not a style question.
 | DNS is resolved once per forward, and the request is pinned to that address with redirects disabled. | A host could rebind to an internal or metadata address between vetting and connect. |
 | DashMap is authoritative at runtime; disk is written immediately. | Reads and writes would disagree after a reload. |
 | Identity attribution fails closed. A presentation that does not verify never becomes the caller identity. | An unverified DID would reach policy as if it were proven. |
-| An agent presentation is accepted only when its proof `domain` names this gateway, built from configuration and never from the request's `Host`, and only once: the claim is made before the request is charged or forwarded, and fails closed when the record is full or unavailable. Every presentation the gateway signs, except the agent card's, names its receiver ([`SOURCE_AUTH.md`](docs/SOURCE_AUTH.md#identity-presentation-receiver-and-single-use)). | A receiver would accept a presentation meant for another, or one it already accepted. |
+| An agent presentation is accepted only when its proof `domain` names this gateway, built from configuration and never from the request's `Host`, and only once, in a format whose signature has one encoding: the claim is made before the request is charged or forwarded, and fails closed when the record is full or unavailable. The record is per node and in memory. Over Fabric the receiver is the Connection Point DID, whatever issuer signed the presentation. Every presentation the gateway signs, except the agent card's, names its receiver ([`SOURCE_AUTH.md`](docs/SOURCE_AUTH.md#identity-presentation-receiver-and-single-use)). | A receiver would accept a presentation meant for another, or one it already accepted. |
 | Every event of a forwarded A2A event stream gets the response checks a non-streaming reply gets before it is sent, and one that fails them ends the stream. | Streaming would bypass the response policy and the agent identity credential. |
 | A caller whose source authentication failed is never forwarded with the surface's stored target credential, or the A2A proxy's Direct Line secret, on the inbound and Fabric forwarding paths (direct, `proxy://` MCP, `a2a-proxy://`, Fabric send, Fabric receive). The gateway's own agent card fetch is not a forward: on Fabric receive a `GET` of the card path is answered by a new bodiless `GET` the gateway builds, which carries the target credential and none of the caller's headers, body or credentials. | An unauthenticated caller would reach the Target with the operator's credential. |
 | A Transit Point authenticates its caller with a transit token, a Resource Server token, or its `source_auth`, before anything is forwarded or any credential resolved, unless it is marked `allow_unauthenticated_callers`; one whose caller authentication cannot be enforced refuses every request. Discovery reads (`GET`/`HEAD` of discovery documents) on a Transit Point configured with `require_transit_token: true` must carry a valid transit token and undergo the same trust context collection, Trust Check evaluation, and all three levels of OPA policy evaluation as other requests. A Transit Point with `require_transit_token: false` allows discovery reads without a token, but still checks one the agent sends: a valid one names the caller to policy, an invalid one is ignored. | Anyone who reaches a Transit Point would call its target as this gateway, with its target credentials, and discovery reads would leak the target's metadata to unauthenticated callers. |

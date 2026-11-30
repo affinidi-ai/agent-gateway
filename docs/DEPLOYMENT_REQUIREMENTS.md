@@ -128,7 +128,8 @@ own `_storage` and serve at the same time need `single_use_store` set to the `dy
 or a replayed ID-JAG, Fabric envelope or voided payment receipt is accepted by the node that has
 not seen it. Agent presentation records are kept in each node's memory under either backend: a
 restart forgets them, a Standby node that becomes Active does not have the previous Active node's,
-and nothing is written to DynamoDB. More than one Active node is not covered. The file server must grant each lock to one host at a time:
+and nothing is written to DynamoDB. With several Active nodes, a copy of a presentation still
+within its lifetime (at most 7 minutes) can be used once on each node, at the receiver it names. The file server must grant each lock to one host at a time:
 
 | Volume | Locks hold across hosts |
 | --- | --- |

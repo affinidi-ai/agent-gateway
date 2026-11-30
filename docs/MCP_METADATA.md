@@ -389,8 +389,9 @@ Presented MCP binding and credential VPs are verified once at admission, before
 forwarding, using the existing signature, credential lifetime, holder/subject,
 and issuer checks. A VP's proof `domain` must also name this gateway: an origin of
 the Access Point's inbound `external_urls`, or the receiving Connection Point DID on
-Fabric receive. Each VP is claimed once, before payment and forwarding, and one
-already used is refused with `422` (see
+Fabric receive, whatever issuer signed it, and a missing, foreign or label `domain` is refused
+with `422` before forwarding. Each VP is claimed once, before payment and forwarding, and one
+already used, or in a proof format that cannot be keyed, is refused with `422` (see
 [Identity presentation receiver and single use](SOURCE_AUTH.md#identity-presentation-receiver-and-single-use)). The extraction audit is emitted at that admission boundary,
 not again when a later stage consumes the verified context. An outer `did` must agree with the verified holder. Missing
 or invalid proof is rejected with the existing HTTP `422` identity-problem

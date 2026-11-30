@@ -513,7 +513,8 @@ The proofs of admitted agent presentations are also recorded here, in this node'
 never in the journals or in DynamoDB, so a restart forgets them (see [Identity presentation
 receiver and single use](SOURCE_AUTH.md#identity-presentation-receiver-and-single-use)). Their
 limits, 250,000 records in total and 25,000 per holder DID within 420 seconds, are fixed, with no
-setting.
+setting, and counted per node: after a restart, or on another active node, a copy of a presentation
+still within its lifetime (at most 7 minutes) can be used once more at the receiver it names.
 
 Every node also keeps the records it has seen in memory, so a duplicate is refused without a
 backend call. A record the store cannot write fails closed: the ID-JAG is not redeemed

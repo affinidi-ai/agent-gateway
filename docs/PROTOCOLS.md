@@ -691,9 +691,11 @@ artifacts: the peer gateway never places a presentation in an artifact, so one f
 raw identity there, did not come from it and is ignored
 ([`src/proxy/fabric_identity.rs`](../src/proxy/fabric_identity.rs)). On a `2xx` answer a
 presentation must verify, name in its `domain` the Connection Point DID the request was sent from,
-be unused, and come from one of the issuers of the connection to the peer gateway, or the answer
-is refused with `502` (see [Identity presentation receiver and single
-use](SOURCE_AUTH.md#identity-presentation-receiver-and-single-use)). It is the answering Managed Agent's identity only when the
+be unused, be in a proof format that can be keyed, and come from one of the issuers of the
+connection to the peer gateway, or the answer is refused with `502`, as it is when the record
+cannot take the presentation (see [Identity presentation receiver and single
+use](SOURCE_AUTH.md#identity-presentation-receiver-and-single-use), which lists the accepted
+proof formats). It is the answering Managed Agent's identity only when the
 calling surface takes that identity from the payload (see
 [`FABRIC.md`](FABRIC.md#peer-issuer-dids)).
 
