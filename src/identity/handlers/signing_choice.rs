@@ -585,10 +585,7 @@ mod tests {
                 .await
         );
         let with = SigningEditor::with_token(role, Some(&["surfaces.edit", "surfaces.view"])).await;
-        assert!(
-            with.may_view_surfaces()
-                .await
-        );
+        assert!(with.may_view_surfaces().await);
     }
 
     #[tokio::test]

@@ -2403,10 +2403,7 @@ async fn validate_listen_paths(
     };
     check_listen_path_shadowing(surface, stored, &existing, &resolve_port, &visible)?;
     check_listen_path_collisions(surface, &existing, resolve_port)?;
-    Ok(ListedSurfaces {
-        surfaces: existing,
-        may_view,
-    })
+    Ok(ListedSurfaces { surfaces: existing, may_view })
 }
 
 /// The surfaces [`validate_listen_paths`] listed for a save, and whether its
