@@ -1836,8 +1836,10 @@ A missing `domain`, a reserved label and another receiver are all refused there,
 `domain` array with any value that is neither a DID nor an http(s) origin. At an Access Point the
 refusals that refuse the request are a `domain` that names no expected receiver, a presentation
 already used, a holder over its limit, a record that cannot take it and a proof format that cannot
-be keyed (below); a presentation that fails verification for another reason (signature, issuer,
-lifetime) leaves the request without a caller identity. Origins are
+be keyed (below). A presentation that fails verification for another reason (signature, issuer,
+lifetime) leaves an A2A or AP2 request without a caller identity; an MCP Access Point refuses any
+failed verification of the presentation in its metadata with `422` ("Invalid MCP identity
+presentation") and a `request_rejected` record. Origins are
 compared after normalisation (lowercase scheme and host, no default port, one trailing dot dropped
 from the host), so a gateway behind a proxy whose `external_urls` name another host or port than
 the URL its senders use refuses every presentation sent to that URL: keep `external_urls`
@@ -1894,10 +1896,13 @@ The claim is released, so a paid resend with the same presentation is accepted, 
 ends in a `402`, `429` or `503` that took no money, when its payment is revoked, and when nothing
 was sent to the Target: the payment continuation could not be recorded, the request could not be
 prepared, the circuit breaker was open, a Target bound by external consent had no grant to send,
-the Target connection failed (over Fabric too, unless a legacy MCP SSE session was tried first),
-or a request over Fabric failed because the remote gateway was not connected, its stream peer did
+a direct HTTP Target refused the connection (over Fabric, the receiving gateway's direct Target,
+unless a legacy MCP SSE session was tried first), or a request over Fabric failed because the remote gateway was not connected, its stream peer did
 not match, or the message could not be handed to the mediator, or a request whose credential
-delegation could not continue was answered `503` before forwarding, paid or not. A Fabric message admitted but never
+delegation could not continue was answered `503` before forwarding, paid or not. A proxy Target
+(`proxy://`, the owned modern MCP proxy, `a2a-proxy://`) keeps the claim when its backend refuses
+the connection; only an open circuit breaker releases it on the `proxy://` and owned MCP paths, and
+`a2a-proxy://` never does. A Fabric message admitted but never
 answered releases it too, and is accepted again on redelivery; a framed Fabric stream is not
 redelivered, so this does not apply to it. Refusals at an Access Point and on a Fabric request
 or answer are `request_rejected` audit records (reason `extension_rejected`), except a Fabric
