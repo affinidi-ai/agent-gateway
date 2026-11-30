@@ -98,8 +98,9 @@ Both run on the JSON-RPC binding only, the one binding the gateway serves.
    by a killed run is replaced once its PID no longer runs the harness. The
    harness never stops a process it did not start. The previous run's outputs
    are removed only after every check passes.
-2. **Self-tests.** `test_check_results.py` and `test_directline.py` run first:
-   the scoring and the Direct Line stand-in have to be right before a run
+2. **Self-tests.** `test_check_results.py`, `test_directline.py` and
+   `test_env.py` run first: the scoring, the Direct Line stand-in and the
+   check on the URLs a gateway env forwards to have to be right before a run
    relies on them.
 3. **Pinned dependencies.** Fetches the suite, restores its checkout to the
    pinned commit with nothing else in it, and installs the suite's packages and
@@ -123,7 +124,9 @@ Both run on the JSON-RPC binding only, the one binding the gateway serves.
 `scripts/certs/generate-cert.sh`, a `gateway.json` derived from
 `config/examples/gateway.example.json`, and the records below. Every Access
 Point is public (`access_point.public: true`) and the Transit Point admits
-unauthenticated callers, because the suite sends no credentials. The backup
+unauthenticated callers, because the suite sends no credentials. They forward
+only to this machine: `env.py` refuses a test agent or Direct Line URL that is
+not an `http` URL on a loopback address. The backup
 encryption key is generated with `openssl rand -hex 32` when the gateway starts
 and exists only in its environment.
 

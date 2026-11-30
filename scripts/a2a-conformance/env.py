@@ -8,11 +8,13 @@ config it writes targets.json, naming every base URL the suite is pointed at.
 
 import argparse
 import datetime
+import ipaddress
 import json
 import re
 import shutil
 import subprocess
 import sys
+import urllib.parse
 
 from pathlib import Path
 
@@ -26,15 +28,28 @@ TRANSIT_ALIAS = 'conformance-a2a'
 TRANSIT_PATH = f'/transit/{TRANSIT_ALIAS}'
 
 
+def loopback_url(value: str) -> str:
+    """An http URL on a loopback address, where every process the harness starts listens."""
+    try:
+        url = urllib.parse.urlsplit(value)
+        loopback = url.scheme == 'http' and url.username is None and ipaddress.ip_address(url.hostname or '').is_loopback
+        _ = url.port  # raises on a port that is not a number in range
+    except ValueError:
+        loopback = False
+    if not loopback:
+        raise argparse.ArgumentTypeError(f'{value!r} is not an http URL on a loopback address')
+    return value
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--dir', required=True, type=Path)
     parser.add_argument('--binary', required=True, type=Path)
     parser.add_argument('--inbound-port', required=True, type=int)
     parser.add_argument('--outbound-port', required=True, type=int)
-    parser.add_argument('--agent-url', required=True)
+    parser.add_argument('--agent-url', required=True, type=loopback_url)
     parser.add_argument('--accepted-versions', required=True, help='Comma-separated, e.g. 1.0 or 0.3,1.0')
-    parser.add_argument('--direct-line-url', required=True, help='Base URL of the Direct Line stand-in')
+    parser.add_argument('--direct-line-url', required=True, type=loopback_url, help='Base URL of the Direct Line stand-in')
     return parser.parse_args()
 
 
