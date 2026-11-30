@@ -340,8 +340,8 @@ describe('showSurfaceSaveToast', () => {
       storedSurface({ public: false, caller_authentication: API_KEY_AUTH }),
       { headerWarnings: ['from the gateway'], changeWarnings: [cleared, cleared] }
     );
-    expect(toast.mock.calls).toEqual([
-      ['warning', `Saved, with warnings:\nfrom the gateway\n${cleared}`, expect.anything()],
+    expect(keepOpenToast.mock.calls).toEqual([
+      [`Saved, with warnings:\nfrom the gateway\n${cleared}`],
     ]);
   });
 
