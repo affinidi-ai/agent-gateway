@@ -45,9 +45,10 @@ pub(crate) const TRANSIT_KEY_RELOAD_TIMEOUT: Duration = Duration::from_secs(10);
 /// What a reload of the transit token signing key did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyReload {
-    /// The key on disk names another `kid` and is in use from now on.
+    /// The key on disk differs from the current one in its `kid` or its secret and is in use from
+    /// now on.
     Replaced,
-    /// The key on disk is the current one, or the issuer has no key directory.
+    /// The key on disk has the current `kid` and secret, or the issuer has no key directory.
     Unchanged,
     /// No key could be read, the read was given up, or an earlier read has not ended; the current
     /// key stays in use.
@@ -132,6 +133,13 @@ impl TransitTokenKey {
             key: hex::encode(self.secret.as_ref()),
         };
         Ok(Zeroizing::new(serde_json::to_string_pretty(&stored)?))
+    }
+
+    fn same_key(
+        &self,
+        other: &Self,
+    ) -> bool {
+        self.kid == other.kid && bool::from(subtle::ConstantTimeEq::ct_eq(&self.secret[..], &other.secret[..]))
     }
 
     #[cfg(test)]
@@ -443,14 +451,15 @@ impl TransitTokenIssuer {
         **next_allowed = Some(Instant::now() + interval);
         match loaded {
             Ok(Some(key)) => {
-                let old_kid = self.key().kid.clone();
-                if key.kid == old_kid {
+                let current = self.key();
+                if key.same_key(&current) {
                     return KeyReload::Unchanged;
                 }
                 tracing::warn!(
                     directory = %directory.display(),
-                    old_kid = %old_kid,
+                    old_kid = %current.kid,
                     new_kid = %key.kid,
+                    kid_changed = key.kid != current.kid,
                     "Transit token signing key replaced on disk; tokens signed with the previous key are refused"
                 );
                 self.set_key(key);
@@ -1430,6 +1439,51 @@ mod tests {
                 .validate(&token, LIFETIME)
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn a_reload_of_the_same_kid_and_secret_reports_it_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = reloading_issuer(dir.path(), "same-kid", [1; 32]);
+
+        assert_eq!(
+            issuer
+                .reload_key_within(Duration::from_secs(10))
+                .await,
+            KeyReload::Unchanged
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reload_replaces_a_key_file_that_keeps_the_kid_with_another_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = reloading_issuer(dir.path(), "same-kid", [1; 32]);
+        let old_token = issuer
+            .issue("surf-001", None, None, None, None, None, vec![])
+            .unwrap();
+        write_key_file(dir.path(), "same-kid", [2; 32]);
+        let other_instance =
+            TransitTokenIssuer::new(TransitTokenKey::from_parts("same-kid", [2; 32]), "gw-test-001".to_string());
+        let new_token = other_instance
+            .issue("surf-001", None, None, None, None, None, vec![])
+            .unwrap();
+
+        assert_eq!(
+            issuer
+                .reload_key_within(Duration::from_secs(10))
+                .await,
+            KeyReload::Replaced
+        );
+
+        assert_eq!(
+            issuer
+                .validate(&new_token, LIFETIME)
+                .unwrap()
+                .surface_id,
+            "surf-001"
+        );
+        assert_eq!(refusal(issuer.validate(&old_token, LIFETIME)), "transit token validation failed: InvalidSignature");
+        assert_eq!(current_kid(&issuer), "same-kid");
     }
 
     #[tokio::test]
