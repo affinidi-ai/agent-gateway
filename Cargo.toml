@@ -128,7 +128,7 @@ affinidi-messaging-sdk = "0.47.2"
 
 affinidi-messaging-didcomm = "0.15.16"
 affinidi-tdk-common = "0.7.3"
-affinidi-did-common = "0.4.10"
+affinidi-did-common = "0.5.0"
 # Verifies `eddsa-jcs-2022` Data-Integrity proofs, which `ssi` does not implement
 # at any released version (and does not implement upstream either). `ssi` keeps
 # every other suite — see `src/identity/ssi/di_jcs.rs`. Already in the tree via
