@@ -77,6 +77,8 @@ changes:
         The listen_path_route_clash refusal and its Warning header named the Transit Point whose
         route was claimed but not the one whose listen_path had to change, so an operator with
         several points had to find it by comparing paths. Both now open with that point's alias.
+        They name another surface only to a caller that holds surfaces.view and may read that
+        surface, and otherwise call the route or path another surface's.
   removed: []
   security: []
   breaking:

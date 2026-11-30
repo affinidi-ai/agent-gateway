@@ -1316,7 +1316,7 @@ type SavedSurface = (axum::http::HeaderMap, Json<SurfaceSaveResponse<SurfaceResp
 async fn save_warnings(
     state: &IdentityApiState,
     surface: &AgentSurface,
-    others: &[AgentSurface],
+    others: &ListedSurfaces,
     context: Option<&PatTenantContext>,
     scope: Option<&PatResourceScope>,
 ) -> axum::http::HeaderMap {
@@ -2372,7 +2372,8 @@ async fn validate_listen_paths(
     network_config: &crate::config::NetworkConfig,
     context: Option<&PatTenantContext>,
     scope: Option<&PatResourceScope>,
-) -> Result<Vec<AgentSurface>, SurfaceApiError> {
+    editor: &super::signing_choice::SigningEditor,
+) -> Result<ListedSurfaces, SurfaceApiError> {
     check_listen_paths(surface, stored, network_config)?;
 
     let resolve_port = |addr: &str| network_config.map_url_to_port_for_type(addr, Some("outbound"));
@@ -2384,20 +2385,48 @@ async fn validate_listen_paths(
         .next()
         .is_none()
     {
-        return Ok(Vec::new());
+        return Ok(ListedSurfaces::default());
     }
 
     let existing = store
         .list_all()
         .await
         .map_err(|e| SurfaceApiError::InternalError(format!("Failed to list surfaces for route validation: {}", e)))?;
+    let may_view = editor
+        .may_view_surfaces()
+        .await;
 
     // A refusal names another surface only where the caller may read it, as
     // the save's Warning does.
-    let visible = |other: &AgentSurface| surface_visible(other.tenant_id.as_deref(), &other.surface_id, context, scope);
+    let visible = |other: &AgentSurface| {
+        surface_nameable(may_view, other.tenant_id.as_deref(), &other.surface_id, context, scope)
+    };
     check_listen_path_shadowing(surface, stored, &existing, &resolve_port, &visible)?;
     check_listen_path_collisions(surface, &existing, resolve_port)?;
-    Ok(existing)
+    Ok(ListedSurfaces {
+        surfaces: existing,
+        may_view,
+    })
+}
+
+/// The surfaces [`validate_listen_paths`] listed for a save, and whether its
+/// caller holds `surfaces.view`, for [`save_warnings`].
+#[derive(Default)]
+struct ListedSurfaces {
+    surfaces: Vec<AgentSurface>,
+    may_view: bool,
+}
+
+/// May a save's message name this other surface: the caller holds
+/// `surfaces.view` (`may_view`) and may read this one ([`surface_visible`]).
+fn surface_nameable(
+    may_view: bool,
+    tenant_id: Option<&str>,
+    surface_id: &str,
+    context: Option<&PatTenantContext>,
+    scope: Option<&PatResourceScope>,
+) -> bool {
+    may_view && surface_visible(tenant_id, surface_id, context, scope)
 }
 
 /// Refuse a `listen_path` that is a route another Transit Point is reached at
@@ -2678,12 +2707,12 @@ fn listen_path_route_clash_warnings(
 
 /// [`listen_path_route_clash_warnings`] for a surface just saved, against
 /// `others`, the surfaces [`validate_listen_paths`] listed for the same save,
-/// naming only those the caller may read ([`surface_visible`] for `context`
+/// naming only those the caller may read ([`surface_nameable`] for `context`
 /// and `scope`).
 fn stored_listen_path_route_clash_warnings(
     state: &IdentityApiState,
     surface: &AgentSurface,
-    others: &[AgentSurface],
+    others: &ListedSurfaces,
     context: Option<&PatTenantContext>,
     scope: Option<&PatResourceScope>,
 ) -> Vec<String> {
@@ -2692,8 +2721,8 @@ fn stored_listen_path_route_clash_warnings(
             .network_config
             .map_url_to_port_for_type(addr, Some("outbound"))
     };
-    listen_path_route_clash_warnings(surface, others, &resolve_port, &|other: &AgentSurface| {
-        surface_visible(other.tenant_id.as_deref(), &other.surface_id, context, scope)
+    listen_path_route_clash_warnings(surface, &others.surfaces, &resolve_port, &|other: &AgentSurface| {
+        surface_nameable(others.may_view, other.tenant_id.as_deref(), &other.surface_id, context, scope)
     })
 }
 
@@ -3952,6 +3981,7 @@ pub async fn create_surface(
         &state.network_config,
         tenant_context(&context),
         resource_scope(&scope),
+        &signing_editor,
     )
     .await?;
 
@@ -4927,7 +4957,7 @@ async fn validate_and_save_surface(
     resource_scoped: bool,
     actor: Option<&crate::delegation_vault::audit::AuditCallerContext>,
     signing_editor: &super::signing_choice::SigningEditor,
-) -> Result<(AgentSurface, Vec<SurfaceWarning>, Vec<AgentSurface>), SurfaceApiError> {
+) -> Result<(AgentSurface, Vec<SurfaceWarning>, ListedSurfaces), SurfaceApiError> {
     drop_inbound_api_key_ids(&mut surface);
     // Normalize the route BEFORE the shape check so the historical "missing
     // slash is auto-fixed" behaviour is preserved.
@@ -4980,7 +5010,8 @@ async fn validate_and_save_surface(
     validate_trust_checks(&surface)?;
     super::surface_tenancy::validate_authority_sources(state, &mut surface, existing).await?;
     super::surface_tenancy::validate_external_consent_bindings(state, &mut surface, existing).await?;
-    let others = validate_listen_paths(&surface, existing, store, &state.network_config, context, scope).await?;
+    let others =
+        validate_listen_paths(&surface, existing, store, &state.network_config, context, scope, signing_editor).await?;
     validate_access_point_route_collisions(&surface, store, &state.network_config).await?;
     let warnings = validate_surface_payment_policies(state.gateway_store.as_ref(), &mut surface, existing).await?;
     validate_delegation_source_auth(&surface)?;
@@ -13136,6 +13167,15 @@ mod tenancy_tests {
         assert!(surface_visible(Some("tenant-a"), "boris-s1", Some(&tenant), Some(&prefixed)));
         assert!(!surface_visible(Some("tenant-b"), "boris-s1", Some(&tenant), Some(&prefixed)));
         assert!(!surface_visible(Some("tenant-a"), "other-s1", Some(&tenant), Some(&prefixed)));
+    }
+
+    #[test]
+    fn a_surface_the_caller_may_read_is_named_only_with_surfaces_view() {
+        let tenant = tenant("tenant-a");
+        let open = scope(r"\ATENANT:tenant-a:surfaces:.*\z");
+        assert!(surface_nameable(true, Some("tenant-a"), "s1", Some(&tenant), Some(&open)));
+        assert!(!surface_nameable(false, Some("tenant-a"), "s1", Some(&tenant), Some(&open)));
+        assert!(!surface_nameable(true, Some("tenant-b"), "s1", Some(&tenant), Some(&open)));
     }
 
     #[test]

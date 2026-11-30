@@ -180,8 +180,9 @@ custom route, so a caller that named the variant is served by the default varian
 with the other refusals, only a path a save introduces or changes is refused, with the code
 `listen_path_route_clash`; a clash the surface is already stored with is answered with a
 `Warning` header of the same text on every save, until one of the two paths moves. The refusal and
-the warning open with the Transit Point whose `listen_path` has to change, and name another surface and its Transit Point only where the caller may read that
-surface; for a caller whose token cannot, they say the route or path is another surface's.
+the warning open with the Transit Point whose `listen_path` has to change, and name another surface and its Transit Point only where the caller holds `surfaces.view` and may
+read that surface; for a caller whose role or token cannot, they say the route or path is
+another surface's.
 
 `shared_hostname_outbound_addresses` of `GET /v1/config/surface-routing` names every outbound
 address whose listener the inbound `/outbound` proxy forwards to, which is where the
