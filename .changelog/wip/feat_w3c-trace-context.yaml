@@ -134,7 +134,9 @@ changes:
       description: >-
         curve25519-dalek 5.0.0, used through ed25519-dalek 3 and x25519-dalek 3, is updated to
         5.1.0, which fixes incorrect scalar multiplication results on the AVX-512 backend
-        (RUSTSEC-2026-0620).
+        (RUSTSEC-2026-0620). The 4.1.3 copy that ssi and ed25519-dalek 2 still require has no fix;
+        it uses that backend only when built with a nightly compiler, and every release build uses
+        stable Rust, so the advisory is acknowledged for it until ssi moves to ed25519-dalek 3.
   breaking:
     - timestamp: '2026-11-20T14:02:20Z'
       title: Start trace ids as 32 lowercase hexadecimal digits
