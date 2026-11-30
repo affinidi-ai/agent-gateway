@@ -3087,7 +3087,6 @@ async fn enrich_and_evaluate_surface_policies(
         let ext_identity =
             fabric_caller_extension_identity(caller_identity.map(String::as_str), caller_identity_verification);
 
-
         let mut policy_input = crate::surface_context::PolicyInput::new(
             method,
             path,

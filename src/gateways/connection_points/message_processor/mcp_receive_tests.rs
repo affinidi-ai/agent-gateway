@@ -1431,9 +1431,7 @@ async fn fabric_consent_flow() {
                 .to_string(),
         );
     }
-    let presentation = presentations
-        .pop()
-        .unwrap();
+    let presentation = presentations.pop().unwrap();
     let presentations = std::sync::Mutex::new(presentations);
     let strategies = Arc::new(
         FileSystemJwtVerificationStrategyStore::new(

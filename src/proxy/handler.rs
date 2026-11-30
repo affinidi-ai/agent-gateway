@@ -28987,9 +28987,8 @@ mod fabric_send_tests {
             }}),
             _ => json!({"type": "object", "properties": fields}),
         };
-        peer.state.identity_selector = Some(Arc::new(
-            crate::identity::IdentitySelector::new(&schema, vc_issuer.clone()).unwrap(),
-        ));
+        peer.state.identity_selector =
+            Some(Arc::new(crate::identity::IdentitySelector::new(&schema, vc_issuer.clone()).unwrap()));
         peer.state.vc_issuer = Some(vc_issuer);
         let mut surface = (*peer.state.surface).clone();
         surface.identity_slots.inbound = Some(crate::source_auth::ManagedIdentityConfig::PayloadExtraction(

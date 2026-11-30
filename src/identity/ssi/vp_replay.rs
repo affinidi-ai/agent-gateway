@@ -199,9 +199,8 @@ fn keyed_form(
         ("DataIntegrityProof", Some("ecdsa-rdfc-2019" | "ecdsa-jcs-2019"), None)
         | ("EcdsaSecp256r1Signature2019", None, None | Some("ES256"))
         | ("Ed25519Signature2018" | "JsonWebSignature2020", None, Some("ES256")) => Some(KeyedForm::LowSP256),
-        ("EcdsaSecp256k1Signature2019", None, None | Some("ES256K")) | ("JsonWebSignature2020", None, Some("ES256K")) => {
-            Some(KeyedForm::LowSSecp256k1)
-        }
+        ("EcdsaSecp256k1Signature2019", None, None | Some("ES256K"))
+        | ("JsonWebSignature2020", None, Some("ES256K")) => Some(KeyedForm::LowSSecp256k1),
         _ => None,
     }
 }
