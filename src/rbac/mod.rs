@@ -21,13 +21,6 @@ where
     D: Deserializer<'de>,
 {
     let overrides: HashMap<String, String> = HashMap::deserialize(deserializer)?;
-    for (feature, role) in &overrides {
-        if UserRole::from_config_name(role).is_none() {
-            return Err(serde::de::Error::custom(format!(
-                "rbac.json permission '{feature}' names unknown role '{role}' (expected administrator, poweruser or user, in lower case)"
-            )));
-        }
-    }
     let normalized_overrides = normalize_legacy_permissions(overrides);
     let mut merged = default_permissions();
     merged.extend(normalized_overrides);
@@ -717,17 +710,6 @@ mod tests {
         assert!(!config.has_permission(&UserRole::User, &Feature::IssuersView));
         assert!(!config.has_permission(&UserRole::PowerUser, &Feature::IssuersView));
         assert!(config.has_permission(&UserRole::Administrator, &Feature::IssuersView));
-    }
-
-    #[test]
-    fn rbac_json_naming_an_unknown_or_mis_cased_role_is_refused_naming_the_permission() {
-        for role in ["Administrator", "root", ""] {
-            let json = format!(r#"{{"permissions": {{"users.edit": "{role}"}}}}"#);
-            let err = serde_json::from_str::<RbacConfig>(&json)
-                .expect_err("an unknown role must be refused")
-                .to_string();
-            assert!(err.contains("users.edit") && err.contains(&format!("'{role}'")), "{err}");
-        }
     }
 
     #[test]

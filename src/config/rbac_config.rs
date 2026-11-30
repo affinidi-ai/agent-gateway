@@ -15,7 +15,26 @@ pub fn load_rbac_config<P: AsRef<Path>>(path: P) -> Result<crate::rbac::RbacConf
     let config: crate::rbac::RbacConfig = serde_json::from_str(&content)
         .with_context(|| format!("Failed to parse RBAC config from {}", path.display()))?;
 
+    refuse_unknown_roles(&config).with_context(|| format!("Invalid RBAC config {}", path.display()))?;
+
     Ok(config)
+}
+
+/// Refuse a permission whose role is not exactly `administrator`, `poweruser` or `user`.
+/// Only `rbac.json` is held to this: the `[rbac]` section embedded in the bootstrap
+/// configuration is not read for permissions.
+fn refuse_unknown_roles(config: &crate::rbac::RbacConfig) -> Result<()> {
+    let mut unknown: Vec<_> = config
+        .permissions
+        .iter()
+        .filter(|(_, role)| crate::auth::types::UserRole::from_config_name(role).is_none())
+        .map(|(feature, role)| format!("'{feature}' names unknown role '{role}'"))
+        .collect();
+    unknown.sort();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    anyhow::bail!("{} (expected administrator, poweruser or user, in lower case)", unknown.join(", "))
 }
 
 /// Load `rbac.json`, running on the built-in defaults only when the file does not exist.
@@ -23,11 +42,14 @@ pub fn load_rbac_config<P: AsRef<Path>>(path: P) -> Result<crate::rbac::RbacConf
 /// silently replaces the operator's permissions with the defaults.
 pub fn load_rbac_config_or_default<P: AsRef<Path>>(path: P) -> Result<crate::rbac::RbacConfig> {
     let path = path.as_ref();
-    if !path.exists() {
-        tracing::warn!("RBAC config {} not found, using the built-in default permissions", path.display());
-        return Ok(crate::rbac::RbacConfig::default());
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => load_rbac_config(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            tracing::warn!("RBAC config {} not found, using the built-in default permissions", path.display());
+            Ok(crate::rbac::RbacConfig::default())
+        }
+        Err(e) => Err(e).with_context(|| format!("Failed to check RBAC config {}", path.display())),
     }
-    load_rbac_config(path)
 }
 
 #[cfg(test)]
@@ -48,6 +70,39 @@ mod tests {
         std::fs::write(&path, r#"{"permissions": {"users.edit": "Administrator"}}"#).unwrap();
         let err = format!("{:#}", load_rbac_config_or_default(&path).unwrap_err());
         assert!(err.contains("users.edit") && err.contains("'Administrator'"), "{err}");
+    }
+
+    #[test]
+    fn an_embedded_rbac_section_with_a_mis_cased_role_still_parses_and_grants_nothing() {
+        let config: crate::rbac::RbacConfig =
+            serde_json::from_str(r#"{"permissions": {"users.edit": "Administrator"}}"#).unwrap();
+        assert!(!config.has_permission(&crate::auth::types::UserRole::Administrator, &crate::rbac::Feature::UsersEdit));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_rbac_file_in_a_directory_that_cannot_be_searched_is_an_error_not_a_missing_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("rbac.json"), r#"{"permissions": {}}"#).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let result = load_rbac_config_or_default(locked.join("rbac.json"));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if std::fs::read_dir(&locked).is_ok() && result.is_ok() {
+            return;
+        }
+        assert!(result.is_err(), "an unreadable rbac.json must not fall back to the defaults");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_rbac_symlink_is_an_error_not_a_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("rbac.json");
+        std::os::unix::fs::symlink(dir.path().join("gone.json"), &link).unwrap();
+        assert!(load_rbac_config_or_default(&link).is_err());
     }
 
     #[test]

@@ -735,7 +735,9 @@ fn write_single_surface_config_inner(
     if surface_config.signs_in_with_saml {
         crate::bdd_support::config::sign_in::sign_in_with_saml(base_dir, gateway_port, &surface_config.saml_settings);
     }
-    if !surface_config
+    if let Some(text) = &surface_config.rbac_file_text {
+        write_rbac_file(base_dir, text);
+    } else if !surface_config
         .rbac_permissions
         .is_empty()
     {
@@ -980,12 +982,20 @@ fn write_rbac_permissions(
     base_dir: &Path,
     permissions: &[(String, String)],
 ) {
-    let rbac_path = base_dir.join("rbac.json");
     let permissions: serde_json::Map<String, serde_json::Value> = permissions
         .iter()
         .map(|(feature, role)| (feature.clone(), serde_json::json!(role)))
         .collect();
-    std::fs::write(&rbac_path, serde_json::json!({ "permissions": permissions }).to_string()).unwrap();
+    write_rbac_file(base_dir, &serde_json::json!({ "permissions": permissions }).to_string());
+}
+
+/// Writes `text` as `rbac.json` and points the gateway config at it.
+fn write_rbac_file(
+    base_dir: &Path,
+    text: &str,
+) {
+    let rbac_path = base_dir.join("rbac.json");
+    std::fs::write(&rbac_path, text).unwrap();
     let config_path = base_dir.join("config.toml");
     let config = std::fs::read_to_string(&config_path).unwrap();
     assert!(config.contains("[config_files]\n"), "the gateway config must list its config files");

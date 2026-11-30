@@ -567,7 +567,10 @@ A missing file does not stop startup: the gateway logs a warning and runs with t
 defaults. A file that exists but cannot be read or parsed stops the gateway at startup, naming
 the file and the reason, so a mistake never replaces your permissions with the defaults. A role
 value other than the three names, `Administrator` included, is such an error and names the
-permission. A misspelled permission key is accepted without an error and matches nothing, so
+permission. A file the gateway cannot check, such as one in a directory it cannot search, or a
+dangling symlink, is such an error too, not a missing file. Only `rbac.json` is held to the role
+names: the `[rbac]` section of the bootstrap `config.toml` is not read for permissions and is not
+checked. A misspelled permission key is accepted without an error and matches nothing, so
 the permission it meant to change keeps its default. Check the startup log before relying on
 tightened permissions.
 
