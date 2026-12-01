@@ -126,6 +126,7 @@ said prune "after, 11 incremental folder(s) removed ("
 said prune " KB) in "
 said prune "🧹 Cleaning stale build artifacts in target/: incremental folders untouched for 168h..."
 not_said prune "🧹 Sweeping"
+not_said prune "🧹 Cleaning incremental folders"
 
 folder cargo-target "../shared/${inc}/shared-aaa"
 folder cargo-target "../shared/${inc}/shared-bbb" "${STALE}"
@@ -158,6 +159,7 @@ folder clippy-dir "../clippy-out/${inc}/clip-bbb" "${STALE}"
 run_case clippy-dir 0 CI_CLIPPY_TARGET_DIR=clippy-out
 kept clippy-dir "../clippy-out/${inc}/clip-aaa"
 removed clippy-dir "../clippy-out/${inc}/clip-bbb"
+said clippy-dir "🧹 Cleaning incremental folders untouched for 168h in clippy-out/${inc}/..."
 
 folder keep-hours "${inc}/recent-aaa"
 folder keep-hours "${inc}/recent-bbb" "${STALE}"

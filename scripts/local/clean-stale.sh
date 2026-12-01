@@ -29,7 +29,8 @@
 # the target folder, its debug/incremental is still pruned, but not swept.
 #
 # As it starts it says which target folders it is cleaning and the incremental
-# limit, plus the sweep limit when cargo-sweep will run, and names each target
+# limit, plus the sweep limit when cargo-sweep will run, names Clippy's
+# incremental folder when it lies outside them, and names each target
 # folder again before cargo sweep runs on it. It prints the size of the target
 # folders before and after, how many incremental folders it removed and their
 # size, and how long it took.
@@ -160,6 +161,17 @@ if [ "${CLEAN_STALE_SWEEP:-1}" != 0 ] && command -v cargo-sweep >/dev/null 2>&1;
     sweep_clause=", then artifacts older than ${days} days"
 fi
 echo "${blue}🧹 Cleaning stale build artifacts in ${label}: incremental folders untouched for ${hours}h${sweep_clause}...${off}"
+clippy_root="${CI_CLIPPY_TARGET_DIR:-target/ci-clippy}/debug/incremental"
+if [ -d "${clippy_root}" ]; then
+    clippy_outside=1
+    clippy_abs=$(cd "${clippy_root}" && pwd -P)
+    for target in "${targets[@]}"; do
+        case ${clippy_abs}/ in "$(cd "${target}" && pwd -P)"/*) clippy_outside=0 ;; esac
+    done
+    if [ "${clippy_outside}" = 1 ]; then
+        echo "${blue}🧹 Cleaning incremental folders untouched for ${hours}h in ${clippy_root}/...${off}"
+    fi
+fi
 before=$(size)
 for target in "${targets[@]}"; do
     for root in "${target}/debug/incremental" "${target}/llvm-cov-target/debug/incremental" \
@@ -167,8 +179,7 @@ for target in "${targets[@]}"; do
         [ -d "${root}" ] && prune_root "${root}"
     done
 done
-root="${CI_CLIPPY_TARGET_DIR:-target/ci-clippy}/debug/incremental"
-[ -d "${root}" ] && prune_root "${root}"
+[ -d "${clippy_root}" ] && prune_root "${clippy_root}"
 
 if [ -n "${sweep_clause}" ]; then
     for target in "${targets[@]}"; do

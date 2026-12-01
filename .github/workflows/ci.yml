@@ -194,7 +194,10 @@ jobs:
       - &add-swap
         name: Add swap space
         run: |
-          df -h /mnt
+          if ! df -h /mnt; then
+            echo "::warning::Could not read the free space on /mnt; keeping the runner's existing swap."
+            exit 0
+          fi
           avail_kib=$(df --output=avail -k /mnt | tail -n 1 | tr -d ' ')
           case "${avail_kib}" in
             '' | *[!0-9]*)

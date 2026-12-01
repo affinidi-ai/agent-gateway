@@ -7,7 +7,8 @@ changes:
       description: >-
         make clean-stale, run first by make local and make ci-happy-*, now prints which target
         folders it is cleaning and the age limits it uses as it starts (the sweep limit only when
-        cargo-sweep will run), and a line before each cargo-sweep run, so a slow prune no longer
+        cargo-sweep will run), a line for Clippy's incremental folder when CI_CLIPPY_TARGET_DIR is
+        outside them, and a line before each cargo-sweep run, so a slow prune no longer
         looks like a hang. Its lines follow the other make targets' style: blue start lines and a
         green ✅ result line.
   fixed:
