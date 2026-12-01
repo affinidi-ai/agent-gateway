@@ -386,9 +386,9 @@ impl MultiGatewayHarness {
     }
 
     /// The shared mediator when this harness started it, and `None` when the
-    /// run is against a deployed one. A step that drives the mediator itself
-    /// (flushing its store, stopping its container) asks for this and says so
-    /// when it is absent, rather than pretending the run covered it.
+    /// run is against a deployed one. A step that drives the mediator itself,
+    /// such as flushing its store, asks for this and says so when it is
+    /// absent, rather than pretending the run covered it.
     pub fn managed_mediator(&self) -> Option<&ScenarioDockerMediator> {
         self.mediators[0].as_docker()
     }

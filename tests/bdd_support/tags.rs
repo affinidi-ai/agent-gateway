@@ -46,10 +46,10 @@ pub fn public_mediator_scenarios_from_env() -> std::result::Result<PublicMediato
     }
 }
 
-/// Scenarios that drive the mediator itself — flushing its store, stopping
-/// its container — rather than merely using it. They need a mediator this
-/// harness started, so a run against a deployed mediator leaves them out
-/// instead of reporting a pass nobody earned.
+/// Scenarios that drive the mediator itself, such as flushing its store,
+/// rather than merely using it. They need a mediator this harness started, so
+/// a run against a deployed mediator leaves them out instead of reporting a
+/// pass nobody earned.
 pub const MANAGED_MEDIATOR_TAG: &str = "managed-mediator";
 
 pub fn requires_managed_mediator<'a>(tags: impl IntoIterator<Item = &'a String>) -> bool {
