@@ -1,0 +1,27 @@
+branch: feat/gateway-policy-caller-verification
+changes:
+  added:
+    - timestamp: '2026-11-30T16:07:15Z'
+      title: ⭐ Refuse unverified callers once for all surfaces with a gateway caller rule
+      description: >-
+        Gateway policy ran before the gateway checked the caller's identity presentation, so a
+        rule admitting only verified callers, or only credentials from a trusted issuer, had to
+        be repeated in every surface policy. A gateway policy, the gateway's own or an
+        appliance-wide one, may now define caller_deny, a set of reasons to refuse the caller,
+        evaluated once the caller's identity is resolved and before any Access Point or surface
+        policy: on direct inbound requests, on the sending gateway of a fabric:// Target before
+        anything crosses Fabric, and on Fabric receive, where a presentation from a connection
+        issuer is verification vp. It sees input.extension_identity and the verified input.agent
+        fields (did_verified, did_verification, identity_issuer_did). Any reason refuses the
+        request as a gateway deny does, and no surface policy can admit it again; a policy
+        without caller_deny behaves as before. It does not run on proxy:// MCP Targets, MCP
+        Streamable HTTP GET and DELETE, or Transit Points, so surfaces on those paths still need
+        their own rule. Its
+        decisions are recorded as gateway decisions with stage caller, the Capture view shows
+        them in a caller rule slot, and the policy simulate endpoint returns its result as
+        caller_rule.
+  changed: []
+  fixed: []
+  removed: []
+  security: []
+  breaking: []

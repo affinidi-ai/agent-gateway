@@ -158,14 +158,27 @@ async fn enforce_appliance_wide_policy(
     description: &str,
     rego: &str,
 ) {
+    enforce_appliance_wide_policy_on_plane(world, "agent_surface", policy_id, policy_name, description, rego).await;
+}
+
+/// Create a policy definition of `plane`'s type (`agent_surface` or `gateway`) from
+/// `rego` and enforce it as the only appliance-wide policy of that plane, through the
+/// admin API.
+async fn enforce_appliance_wide_policy_on_plane(
+    world: &mut SurfaceWorld,
+    plane: &str,
+    policy_id: &str,
+    policy_name: &str,
+    description: &str,
+    rego: &str,
+) {
     let admin = client(world, None).await;
     let created = admin
-        .create_surface_policy_definition_recorded(policy_id, policy_name, description, rego)
+        .create_policy_definition_of_type_recorded(policy_id, policy_name, description, plane, rego)
         .await
         .expect("create the appliance-wide policy definition");
     assert!(created.status < 300, "creating the appliance-wide policy definition: {}", created.body);
-    let assignments =
-        json!({ "assignments": { "agent_surface": [{ "policy_id": policy_id, "monitor_only": false }] } });
+    let assignments = json!({ "assignments": { plane: [{ "policy_id": policy_id, "monitor_only": false }] } });
     let assigned = admin
         .send_recorded_json(reqwest::Method::PUT, "/v1/policy-assignments", Some(&assignments))
         .await
@@ -197,6 +210,43 @@ async fn appliance_wide_policy_fails_to_evaluate(
     // which is an evaluation error rather than a decision.
     let rego = "package surface.policy\n\nallow := true if {\n    true\n}\n\nallow := false if {\n    true\n}\n";
     enforce_appliance_wide_policy(world, "bdd-capture-appliance-error", &policy_name, "Fails to evaluate", rego).await;
+}
+
+#[given(
+    expr = "an appliance-wide gateway policy {string} has a caller rule that refuses a caller without a verified identity"
+)]
+async fn appliance_wide_caller_rule_refuses_unverified_callers(
+    world: &mut SurfaceWorld,
+    policy_name: String,
+) {
+    enforce_appliance_wide_policy_on_plane(
+        world,
+        "gateway",
+        "bdd-capture-appliance-caller-rule",
+        &policy_name,
+        "Refuses a caller without a verified identity",
+        &crate::bdd_support::policies::build_gateway_verified_caller_rule_policy(),
+    )
+    .await;
+}
+
+#[given(expr = "an appliance-wide gateway policy {string} has a caller rule that fails to evaluate")]
+async fn appliance_wide_caller_rule_fails_to_evaluate(
+    world: &mut SurfaceWorld,
+    policy_name: String,
+) {
+    // Compiles, but `concat` of a value that is not an array is an evaluation error for
+    // every input, rather than a decision.
+    let rego = "package gateway.policy\n\ndefault allow := true\n\ncaller_deny contains msg if {\n    msg := concat(\", \", input.http.method)\n}\n";
+    enforce_appliance_wide_policy_on_plane(
+        world,
+        "gateway",
+        "bdd-capture-appliance-caller-rule-error",
+        &policy_name,
+        "Fails to evaluate",
+        rego,
+    )
+    .await;
 }
 
 #[given(expr = "Transit Point {string} has a policy that allows every request")]

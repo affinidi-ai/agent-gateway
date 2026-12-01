@@ -106,7 +106,7 @@ flowchart TB
     end
     subgraph C["Caller context"]
         direction LR
-        C1[Extension inspection] --> C2[Caller identity] --> C3[Custom metadata] --> C4["Trust Check, caller leg"]
+        C1[Extension inspection] --> C2[Caller identity] --> C2a["Gateway caller rule"] --> C3[Custom metadata] --> C4["Trust Check, caller leg"]
     end
     subgraph S["Surface plane"]
         direction LR
@@ -163,6 +163,7 @@ logic.
 | MCP tool policies | Per-tool authorization, configured as `target.mcp_tool_policies` | [`src/policies/opa.rs`](src/policies/opa.rs) |
 | Extension inspection | Parsing and validating declared extensions (`inspect_message_extensions`) | [`src/protocols/extensions.rs`](src/protocols/extensions.rs) |
 | Caller identity | The configured caller identity (`from_mtls`, `from_api_key`, `static`, `from_jwt_claim`) and any inbound identity presentation, which Trust Check depends on. On a direct request, an inbound `from_api_key` or `from_jwt_claim` identifies each caller by the API key or token it presents and replaces any body identity, removing the identity credential the caller sent (an identity binding an upstream gateway injected stays); a caller verified by a method the inbound identity does not read (any method but an API key for `from_api_key`, any but JWT Bearer for `from_jwt_claim`) is served with no inbound identity and its identity proofs are removed; Fabric receive does not read it ([`docs/FABRIC.md`](docs/FABRIC.md)). A Transit Point's own `from_api_key` without `api_key_id`, `from_jwt_claim`, or `from_mtls` without `certificate_id` takes the managed agent's DID from the API key, JWT claim or client certificate its own `source_auth` verified, through the same derivation, and replaces any body identity ([`docs/SOURCE_AUTH.md`](docs/SOURCE_AUTH.md#transit-point-identity-from-its-caller)) | [`src/proxy/caller_identity.rs`](src/proxy/caller_identity.rs), [`src/proxy/outbound_handler/caller_bound_identity.rs`](src/proxy/outbound_handler/caller_bound_identity.rs), [`src/identity/`](src/identity/) |
+| Gateway caller rule | The optional `caller_deny` of the appliance-wide and the gateway's own gateway policy, evaluated on the resolved caller; any reason refuses the request as a gateway deny does. Also evaluated on the sending gateway of a `fabric://` Target before its Access Point policy, and on Fabric receive before MCP tool policies and surface policy. Skipped on public discovery reads, and not reached by `proxy://` MCP Targets or MCP Streamable HTTP `GET` and `DELETE` ([`docs/POLICY.md`](docs/POLICY.md#gateway-caller-rule)) | [`src/policies/caller_rule.rs`](src/policies/caller_rule.rs), [`src/policies/gateway_manager.rs`](src/policies/gateway_manager.rs), [`src/policies/global_policy.rs`](src/policies/global_policy.rs) |
 | Metadata injection | Operator-defined request metadata (`resolve_metadata_references`) | [`src/protocols/extensions.rs`](src/protocols/extensions.rs) |
 | Trust Check, caller leg | TRQP queries feeding policy input. Never denies; OPA decides. On the inbound (Access Point) path, discovery `GET` and `HEAD` requests skip it; any other method on a discovery-like path, such as a `POST` to `{route}/agent.json`, runs it. On the outbound (Transit Point) path, all requests including discovery reads run it. | [`src/trust_registry_verification/`](src/trust_registry_verification/) |
 | Access Point OPA | `access_point.inbound_policy`, its own deny gate, independent of the surface policy | [`src/policies/surface_manager.rs`](src/policies/surface_manager.rs) |
@@ -233,14 +234,14 @@ token, which refuses rather than passing to policy) → rate limit → body extr
 over `[a2a] max_body_size`, or over `mcp_http.max_request_bytes` on MCP) → MCP
 wire validation and context → agent
 context → appliance-wide gateway policy → gateway OPA → AP2 gate → A2A version negotiation
-and request validation (A2A and AP2) (a `fabric://` Target leaves here: its own policy,
-MCP tool policies and gating for MCP, target authentication and credential delegation, delegated
-payment, fabric dispatch, then on the peer's answer the `tools/list` filter and its own response
-policy) →
+and request validation (A2A and AP2) (a `fabric://` Target leaves here: caller identity, the
+gateway caller rule, its own policy, MCP tool policies and gating for MCP, target authentication
+and credential delegation, delegated payment, fabric dispatch, then on the peer's answer the
+`tools/list` filter and its own response policy) →
 forward-target egress check → body-size re-check (a body the gateway grew, and an
 MCP Access Point's body over `max_body_size`) → MCP tool
-policies → extension inspection → caller identity → custom metadata → Trust Check (caller
-leg) → Access Point OPA → appliance-wide surface policy → surface OPA → MCP tool gating
+policies → extension inspection → caller identity → gateway caller rule (appliance-wide,
+then the gateway's own) → custom metadata → Trust Check (caller leg) → Access Point OPA → appliance-wide surface policy → surface OPA → MCP tool gating
 (`tools/call`) → consent preparation (modern MCP) → identity and caller-info headers → transit
 token generation → MCP custom metadata → target authentication → credential delegation and
 consent → deferred VP injection → Target circuit breaker check → delegated `agent_pay` payment (an

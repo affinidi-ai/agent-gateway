@@ -22,7 +22,9 @@ There are exactly two policy planes — **Gateway** (appliance-to-appliance) and
 **Agent Surface**. Legacy `package channel.policy` is auto-migrated to
 `surface.policy` at boot. Deny reason: `data.surface.policy.deny_reason` /
 `data.gateway.policy.deny_reason`. A Transit Point's own policy and a Fabric receive refusal
-send their deny reason to the caller, so it must not include data from `input`.
+send their deny reason to the caller, so it must not include data from `input`. A gateway
+policy may also define `data.gateway.policy.caller_deny`, evaluated once the caller's identity
+is resolved; see [Gateway caller rule](#gateway-caller-rule).
 
 A surface's own policy is skipped only for a public discovery read: a `GET` or `HEAD` of a path
 ending in `/agent-card.json`, `/agent.json`, `/.well-known/agent-card`, `/.well-known/ucp` or
@@ -783,9 +785,10 @@ request:
   asserts the credential's own DID.
 - With no caller identity, such as after a failed key, `input.agent.did` is absent and
   those trust-registry claims are always dropped.
-- Gateway-plane policy, including its global policy, and the MCP Proxy policies run before the
-  credential's DID resolves, so they see no `input.agent.did` and none of those claims on these
-  surfaces.
+- Gateway-plane `allow`, including its global policy, and the MCP Proxy policies run before
+  the credential's DID resolves, so they see no `input.agent.did` and none of those claims on
+  these surfaces. The [gateway caller rule](#gateway-caller-rule) runs after them and sees the
+  credential's DID.
 - On a `fabric://` target only `access_point.inbound_policy` sees the credential's DID, in
   `input.extension_identity` (and `input.agent` when the Access Point has a Trust Check).
   `target.policy` keeps its existing input, the target agent's card and the request body
@@ -816,6 +819,72 @@ identity (`unverified` or `source_auth`). A rule such as
 The same rule denies every request on the direct A2A path, which never produces
 `vp`; a rule for that path accepts `vp_unanchored` together with a check on
 `input.agent.identity_issuer_did`.
+
+## Gateway caller rule
+
+A gateway policy, the gateway's own or an appliance-wide one, may define a **gateway caller
+rule**: `caller_deny`, a set of reasons to refuse the caller. It lets one gateway policy refuse
+unverified callers of every surface, on direct inbound requests, on the sending gateway of a
+`fabric://` Target and on Fabric receive, instead of each surface policy repeating the rule. It
+does not run on every path: `proxy://` MCP Targets, MCP Streamable HTTP `GET` and `DELETE`
+streams and Transit Points are not judged by it (see [the table
+below](#caller-identity-each-gateway-check-sees)), so a surface on one of those paths still needs
+its own rule.
+
+```rego
+package gateway.policy
+
+default allow := true
+
+caller_deny contains "caller identity not proven" if {
+    not input.extension_identity.verified
+}
+
+caller_deny contains "credential issuer not trusted" if {
+    not input.agent.identity_issuer_did in {"did:web:partner-a.example"}
+}
+```
+
+`allow` is evaluated where it always is, before the gateway checks the caller's identity.
+`caller_deny` is evaluated once the caller's identity is resolved, before the caller-leg Trust
+Check, the Access Point policy, the appliance-wide surface policy and the surface policy. Its
+input is the gateway input on that path plus the caller the gateway resolved:
+`input.extension_identity` and `input.agent` with `did`, `did_verified`, `did_verification` and
+`identity_issuer_did` (see [Caller identity verification in policy
+input](#caller-identity-verification-in-policy-input)). It has no `input.trust_check_results`.
+
+| `caller_deny` | Result |
+| --- | --- |
+| Not defined by the policy | The policy does not use the caller rule. Nothing is evaluated or recorded for it. |
+| An empty set | Allow. |
+| One or more reasons | Deny. The audit record's reason is the reasons, sorted and joined with `", "`. |
+| Not a set of strings, or an evaluation error | Deny (fail closed). |
+
+A policy that defines `caller_deny` still defines `allow`. Across the gateway's own set and the
+appliance-wide set, one member's reason denies the request; an appliance-wide member that is
+monitor-only logs the deny it would make and does not block. A caller-rule deny is final: no
+surface policy runs. The caller gets the same answer as for a gateway deny: `403` with the
+detail `Request blocked by gateway policy`, or `Request blocked by appliance-wide policy` when an
+appliance-wide caller rule refused it, never the reasons. On Fabric receive the sending gateway
+gets the same refusal as for a gateway deny on that path. A public discovery read skips the
+caller rule, as it skips surface policy.
+
+Caller-rule decisions are recorded like gateway decisions, with scope `gateway`, plus
+`stage: "caller"` on the `policy_decision` record and `policy_stage` on the `policy_audit`
+event. The Capture view shows them in the `gateway caller rule` slot, or `appliance gateway
+caller rule`. `POST /v1/policy-definitions/{id}/simulate` returns a gateway policy's
+caller-rule result as `caller_rule` (`allow` and `reason`), beside its `allow`.
+
+### Caller identity each gateway check sees
+
+| Path | Gateway `allow` (before the caller is resolved) | Gateway caller rule (after the caller is resolved) | Surface policy |
+| --- | --- | --- | --- |
+| Direct inbound, including `a2a-proxy://` Targets | `input.source_auth` and `input.agent` built from the request body, with no `input.extension_identity` | The resolved caller | The resolved caller, and the caller-leg `input.trust_check_results` |
+| MCP Streamable HTTP `GET` and `DELETE` | As direct inbound | Not evaluated | Not evaluated |
+| `proxy://` MCP Targets | As direct inbound | Not evaluated: these requests leave before the caller's identity is resolved | `input.source_auth` and `input.agent` from the request's `_meta`, with no `input.extension_identity` |
+| Fabric send (a `fabric://` Target) | As direct inbound | The resolved caller, before the Access Point policy and before anything crosses Fabric | The Access Point policy sees the resolved caller in `input.extension_identity`; the Target's request policy keeps the target agent's card and the request body |
+| Fabric receive | `input.source_auth`, no `input.agent` or `input.extension_identity` | The caller this gateway extracted, before MCP tool policies and surface policy: `vp` with the connection issuer in `input.agent.identity_issuer_did` when a connection issuer presented it | The caller resolved on this gateway, the only path that produces `vp` |
+| Outbound (Transit Point) | The managed agent in `input.extension_identity`, the end user in `input.transit` (see [Caller in Transit Point policy input](#caller-in-transit-point-policy-input)) | Not evaluated; `allow` already sees the resolved identity | As the gateway's `allow` |
 
 ## Caller in Transit Point policy input
 

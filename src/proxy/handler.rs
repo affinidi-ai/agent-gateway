@@ -3531,9 +3531,10 @@ async fn proxy_charged_request(
     // The caller-leg Trust Check stage runs at the single post-identity seam
     // further down (after the managed-identity resolver populates
     // `extension_identity`), so this declaration starts empty and is filled
-    // in by that seam. Gateway OPA — evaluated next, before identity
-    // resolution — therefore never sees trust check results on the caller
-    // leg; only surface OPA does.
+    // in by that seam. Gateway OPA `allow` — evaluated next, before identity
+    // resolution — therefore never sees trust check results or the resolved
+    // caller; the gateway caller rule (`caller_deny`) runs after identity
+    // resolution and sees the caller, but not trust check results.
     let mut trust_check_results: Option<crate::trust_registry_verification::TrustCheckResultsContext> = None;
 
     // ── Appliance-wide (global) gateway policy ───────────────────────────────
@@ -5672,6 +5673,61 @@ async fn proxy_charged_request(
                 did = %binding.agent_did,
                 "Persisted verified inbound agent DID from identity binding VP"
             );
+        }
+    }
+
+    // ── Gateway caller rule ──────────────────────────────────────────────────
+    // The gateway policy's `caller_deny`, on the caller resolved above. Its
+    // refusal is final, as a gateway deny is.
+    if !crate::proxy::paths::is_public_request(method.as_str(), uri.path()) {
+        let mut caller_input = crate::surface_context::PolicyInput::new(
+            method.as_ref(),
+            uri.path(),
+            crate::surface_context::filter_sensitive_headers(&headers),
+            "inbound",
+            None,
+            None,
+            state
+                .surface
+                .config_id()
+                .map(|s| s.to_string()),
+            &state.surface.name,
+        );
+        caller_input.source_auth = source_auth_context.clone();
+        caller_input.agent = agent_context.clone();
+        caller_input.mcp = mcp_context.clone();
+        caller_input.a2a = a2a_context.clone();
+        caller_input.extension_identity = extension_identity.clone();
+        caller_input.payment = payment_context.clone();
+        caller_input.identity_binding = identity_binding.clone();
+        let caller_input = gateway_caller_rule_input(
+            caller_input,
+            identity_result
+                .as_ref()
+                .and_then(|r| r.issuer_did.as_deref()),
+        );
+        if let Err(refusal) = enforce_gateway_caller_rule(
+            state
+                .gateway_policy_manager
+                .as_deref(),
+            &caller_input,
+            crate::observability::PolicyDecisionEvent {
+                surface_id: state.surface.config_id(),
+                surface_name: Some(state.surface.name.as_str()),
+                trace_id: Some(&trace_id),
+                http_method: Some(method.as_ref()),
+                path: Some(uri.path()),
+                identity: authenticated_identity.as_ref(),
+                actor_did: request_agent_did.as_deref(),
+                ..Default::default()
+            },
+        )
+        .await
+        {
+            connection_guard
+                .decrement()
+                .await;
+            return Err(create_error_response(StatusCode::FORBIDDEN, refusal.message()));
         }
     }
 
@@ -10918,6 +10974,212 @@ fn configured_caller_identity_applies(
 ) -> bool {
     !body_identity_resolved
         || (surface.inbound_identity_from_api_key() && !crate::proxy::paths::is_public_request(method, path))
+}
+
+/// The input of the gateway caller rule: `input` with the resolved caller promoted into
+/// `input.agent`, and the issuer of the presentation that proved it.
+pub(crate) fn gateway_caller_rule_input(
+    mut input: crate::surface_context::PolicyInput,
+    presentation_issuer_did: Option<&str>,
+) -> crate::surface_context::PolicyInput {
+    input.normalize_caller_did();
+    let caller_did = input
+        .extension_identity
+        .as_ref()
+        .and_then(|identity| identity.did.clone());
+    if let Some(agent) = input.agent.as_mut()
+        && agent
+            .identity_issuer_did
+            .is_none()
+        && agent.did.is_some()
+        && agent.did == caller_did
+    {
+        agent.identity_issuer_did = presentation_issuer_did.map(str::to_string);
+    }
+    input
+}
+
+#[cfg(test)]
+mod gateway_caller_rule_input_tests {
+    use crate::surface_context::{ExtensionIdentityContext, IdentityVerification, PolicyInput};
+
+    fn input_with_caller(
+        did: &str,
+        verification: IdentityVerification,
+    ) -> PolicyInput {
+        let mut input =
+            PolicyInput::new("POST", "/example", Default::default(), "inbound", None, None, None, "surface");
+        input.extension_identity = Some(ExtensionIdentityContext {
+            did: Some(did.to_string()),
+            identity_hash: None,
+            verification,
+        });
+        input
+    }
+
+    #[test]
+    fn the_caller_rule_sees_the_proven_caller_and_its_credential_issuer() {
+        let input = super::gateway_caller_rule_input(
+            input_with_caller("did:example:caller", IdentityVerification::VpUnanchored),
+            Some("did:example:issuer"),
+        );
+
+        let input = serde_json::to_value(input).unwrap();
+        assert_eq!(input["extension_identity"]["did"], "did:example:caller");
+        assert_eq!(input["agent"]["did"], "did:example:caller");
+        assert_eq!(input["agent"]["did_verified"], true);
+        assert_eq!(input["agent"]["did_verification"], "vp_unanchored");
+        assert_eq!(input["agent"]["identity_issuer_did"], "did:example:issuer");
+        assert!(
+            input
+                .get("trust_check_results")
+                .is_none_or(serde_json::Value::is_null),
+            "{input}"
+        );
+    }
+
+    #[test]
+    fn an_unverified_caller_is_never_shown_as_verified() {
+        let input = super::gateway_caller_rule_input(
+            input_with_caller("did:example:caller", IdentityVerification::Unverified),
+            None,
+        );
+
+        let agent = serde_json::to_value(input.agent).unwrap();
+        assert_eq!(agent["did"], "did:example:caller");
+        assert_eq!(agent["did_verified"], false);
+        assert!(
+            agent
+                .get("identity_issuer_did")
+                .is_none_or(serde_json::Value::is_null),
+            "{agent}"
+        );
+    }
+
+    #[test]
+    fn a_request_without_a_caller_has_no_caller_identity() {
+        let input = super::gateway_caller_rule_input(
+            PolicyInput::new("POST", "/example", Default::default(), "inbound", None, None, None, "surface"),
+            Some("did:example:issuer"),
+        );
+
+        assert!(input.agent.is_none());
+        assert!(
+            input
+                .extension_identity
+                .is_none()
+        );
+    }
+}
+
+/// How a request a gateway caller rule refused is answered.
+pub(crate) enum GatewayCallerRefusal {
+    Appliance,
+    Gateway,
+}
+
+impl GatewayCallerRefusal {
+    /// The refusal a gateway deny of the same plane answers with.
+    pub(crate) fn message(&self) -> &'static str {
+        match self {
+            Self::Appliance => "Request blocked by appliance-wide policy",
+            Self::Gateway => "Request blocked by gateway policy",
+        }
+    }
+}
+
+/// Evaluate the gateway caller rule, appliance-wide first and then the gateway's own,
+/// recording each decision it makes. `Err` names the policy that refused the request.
+pub(crate) async fn enforce_gateway_caller_rule(
+    gateway_policy_manager: Option<&crate::policies::GatewayPolicyManager>,
+    input: &crate::surface_context::PolicyInput,
+    event: crate::observability::PolicyDecisionEvent<'_>,
+) -> Result<(), GatewayCallerRefusal> {
+    let input_value = serde_json::to_value(input).unwrap_or_default();
+    let stage = Some(crate::observability::policy_audit::PolicyStage::Caller);
+    if let Some(global_pm) = crate::gateways::get_appliance_policy_manager()
+        && let Some(gd) =
+            global_pm.evaluate_global_caller_rule(crate::policies::global_policy::PLANE_GATEWAY, &input_value)
+    {
+        crate::observability::record_policy_decision(crate::observability::PolicyDecisionEvent {
+            scope: crate::observability::PolicyScope::Gateway,
+            stage,
+            allow: gd.allow,
+            error: gd
+                .error
+                .then_some(crate::observability::PolicyEvaluationError::EvaluationError),
+            reason: gd.reason.as_deref(),
+            policy_id: Some(crate::policies::GATEWAY_POLICY_PACKAGE),
+            policy_definition_id: gd.policy_id.as_deref(),
+            policy_name: gd.policy_name.as_deref(),
+            policy_version: gd.version,
+            policy_content_hash: gd.content_hash.as_deref(),
+            surface_id: event.surface_id,
+            surface_name: event.surface_name,
+            trace_id: event.trace_id,
+            http_method: event.http_method,
+            path: event.path,
+            identity: event.identity,
+            actor_did: event.actor_did,
+            flow: event.flow,
+            ..Default::default()
+        });
+        if !gd.allow {
+            return Err(GatewayCallerRefusal::Appliance);
+        }
+    }
+    let Some(gw_policy_manager) = gateway_policy_manager else {
+        return Ok(());
+    };
+    let Some(self_gateway_id) = gw_policy_manager.get_self_gateway_id() else {
+        return Ok(());
+    };
+    let (decision, evidence, error) = match gw_policy_manager.evaluate_caller_rule(&self_gateway_id, input_value) {
+        Ok(None) => return Ok(()),
+        Ok(Some((decision, evidence))) => (decision, evidence, None),
+        Err(e) => {
+            warn!(gateway_id = %self_gateway_id, "Gateway caller rule evaluation error (denying request): {}", e);
+            (
+                crate::policies::PolicyDecision { allow: false, reason: None },
+                gw_policy_manager.policy_evidence(&self_gateway_id),
+                Some(crate::observability::PolicyEvaluationError::EvaluationError),
+            )
+        }
+    };
+    let (policy_definition_id, policy_version, policy_content_hash) = match evidence {
+        Some((id, version, hash)) => (id, version, Some(hash)),
+        None => (None, None, None),
+    };
+    let policy_name = gw_policy_manager
+        .resolve_policy_name(policy_definition_id.as_deref())
+        .await;
+    crate::observability::record_policy_decision(crate::observability::PolicyDecisionEvent {
+        scope: crate::observability::PolicyScope::Gateway,
+        stage,
+        allow: decision.allow,
+        error,
+        reason: decision.reason.as_deref(),
+        policy_id: Some(crate::policies::GATEWAY_POLICY_PACKAGE),
+        policy_definition_id: policy_definition_id.as_deref(),
+        policy_name: policy_name.as_deref(),
+        policy_version,
+        policy_content_hash: policy_content_hash.as_deref(),
+        gateway_did: Some(&self_gateway_id),
+        surface_id: event.surface_id,
+        surface_name: event.surface_name,
+        trace_id: event.trace_id,
+        http_method: event.http_method,
+        path: event.path,
+        identity: event.identity,
+        actor_did: event.actor_did,
+        flow: event.flow,
+        ..Default::default()
+    });
+    if decision.allow {
+        Ok(())
+    } else {
+        Err(GatewayCallerRefusal::Gateway)
+    }
 }
 
 /// On an inbound identity read from the caller's credential (`from_api_key`,

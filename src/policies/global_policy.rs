@@ -234,6 +234,8 @@ pub struct GlobalDecision {
     pub policy_name: Option<String>,
     pub version: Option<u32>,
     pub content_hash: Option<String>,
+    /// The deny comes from a policy that could not be evaluated, not from its decision.
+    pub error: bool,
 }
 
 impl GlobalDecision {
@@ -245,6 +247,7 @@ impl GlobalDecision {
             policy_name: None,
             version: None,
             content_hash: None,
+            error: false,
         }
     }
 
@@ -261,6 +264,7 @@ impl GlobalDecision {
             policy_name,
             version,
             content_hash,
+            error: false,
         }
     }
 
@@ -278,6 +282,7 @@ impl GlobalDecision {
             policy_name,
             version,
             content_hash,
+            error: false,
         }
     }
 }
@@ -461,6 +466,122 @@ impl GlobalPolicyManager {
                 .finish(outcome);
         }
         decision
+    }
+
+    /// Evaluate the gateway caller rule (`caller_deny`) of a plane's appliance-wide set,
+    /// deny-overrides. `None` when no member defines it. A monitor-only member that would
+    /// deny is logged and does not block.
+    pub fn evaluate_global_caller_rule(
+        &self,
+        plane: &str,
+        input: &serde_json::Value,
+    ) -> Option<GlobalDecision> {
+        let listened = super::input_capture::is_listened(input);
+        let package = match plane {
+            PLANE_GATEWAY => super::GATEWAY_POLICY_PACKAGE,
+            _ => return None,
+        };
+        let (policies, decision) = {
+            let engines = self
+                .engines
+                .read()
+                .expect("engines lock poisoned");
+            let set = engines.get(plane)?;
+            let policies = listened.then(|| {
+                set.policies
+                    .iter()
+                    .map(|p| super::input_capture::CapturedPolicy {
+                        id: Some(p.policy_id.clone()),
+                        name: Some(p.policy_name.clone()),
+                        version: p.version,
+                    })
+                    .collect::<Vec<_>>()
+            });
+            (policies, Self::evaluate_caller_set(set, plane, package, input)?)
+        };
+        if let Some(capture) =
+            policies.and_then(|policies| super::input_capture::begin("appliance", plane, input, || policies))
+        {
+            let decided_by = if decision.allow {
+                None
+            } else {
+                decision.policy_id.as_deref()
+            };
+            let outcome = match (&decision.reason, decision.error) {
+                (Some(reason), true) => Err(reason.as_str()),
+                (reason, _) => Ok((decision.allow, reason.as_deref())),
+            };
+            capture
+                .caller_rule()
+                .decided_by(decided_by)
+                .finish(outcome);
+        }
+        Some(decision)
+    }
+
+    /// Evaluate the caller rule of a plane's compiled set, deny-overrides. `None` when no
+    /// member defines it.
+    fn evaluate_caller_set(
+        set: &GlobalSet,
+        plane: &str,
+        package: &str,
+        input: &serde_json::Value,
+    ) -> Option<GlobalDecision> {
+        let denied = |reason: &str, p: Option<&GlobalCompiledPolicy>| {
+            GlobalDecision::deny(
+                reason,
+                p.map(|p| p.policy_id.clone()),
+                p.map(|p| p.policy_name.clone()),
+                p.and_then(|p| p.version),
+                p.map(|p| p.content_hash.clone()),
+            )
+        };
+        let errored = |reason: &str, p: Option<&GlobalCompiledPolicy>| GlobalDecision {
+            error: true,
+            ..denied(reason, p)
+        };
+        let Ok(input_json) = serde_json::to_string(input) else {
+            return Some(errored("Failed to serialize policy input", None));
+        };
+        let mut first_defining: Option<&GlobalCompiledPolicy> = None;
+        for p in &set.policies {
+            let mut engine = p.engine.clone();
+            if engine
+                .set_input_json(&input_json)
+                .is_err()
+            {
+                if p.monitor_only {
+                    continue;
+                }
+                return Some(errored("Appliance-wide caller rule input error", Some(p)));
+            }
+            match super::caller_rule::evaluate(&mut engine, package) {
+                Ok(super::caller_rule::CallerRuleOutcome::NotDefined) => {}
+                Ok(super::caller_rule::CallerRuleOutcome::Allow) => {
+                    first_defining.get_or_insert(p);
+                }
+                Ok(super::caller_rule::CallerRuleOutcome::Deny(reason)) => {
+                    first_defining.get_or_insert(p);
+                    if p.monitor_only {
+                        warn!(policy_id = %p.policy_id, plane = %plane, "monitor-only appliance-wide caller rule would deny");
+                        continue;
+                    }
+                    return Some(denied(&reason, Some(p)));
+                }
+                Err(_) if p.monitor_only => {
+                    first_defining.get_or_insert(p);
+                }
+                Err(_) => return Some(errored("Appliance-wide caller rule evaluation error", Some(p))),
+            }
+        }
+        first_defining.map(|p| {
+            GlobalDecision::allow_with(
+                Some(p.policy_id.clone()),
+                Some(p.policy_name.clone()),
+                p.version,
+                Some(p.content_hash.clone()),
+            )
+        })
     }
 
     /// Evaluate `input` against a plane's compiled set, deny-overrides. The second value
@@ -1069,5 +1190,164 @@ pub(crate) mod tests {
         assert!(manager.has_global(PLANE_GATEWAY));
         let d = manager.evaluate_global(PLANE_GATEWAY, &serde_json::json!({}));
         assert!(d.allow);
+    }
+
+    const VERIFIED_CALLERS_ONLY: &str = r#"package gateway.policy
+
+default allow := true
+
+caller_deny contains "caller identity not proven" if {
+    not input.extension_identity.verified
+}
+"#;
+
+    async fn appliance_gateway_set(members: &[(&str, &str, bool)]) -> GlobalPolicyManager {
+        let manager = GlobalPolicyManager::new();
+        manager.set_policy_definition_store(
+            store_with(
+                members
+                    .iter()
+                    .map(|(id, rego, _)| gw_def(id, rego))
+                    .collect(),
+            )
+            .await,
+        );
+        let mut assignments = GlobalPolicyAssignments::default();
+        assignments
+            .assignments
+            .insert(
+                PLANE_GATEWAY.to_string(),
+                members
+                    .iter()
+                    .map(|(id, _, monitor_only)| GlobalAssignment {
+                        policy_id: id.to_string(),
+                        monitor_only: *monitor_only,
+                    })
+                    .collect(),
+            );
+        manager
+            .refresh(&assignments)
+            .await;
+        manager
+    }
+
+    #[tokio::test]
+    async fn an_appliance_set_without_a_caller_rule_makes_no_caller_decision() {
+        let manager = appliance_gateway_set(&[("plain", "package gateway.policy\ndefault allow := true", false)]).await;
+
+        let decision = manager.evaluate_global_caller_rule(PLANE_GATEWAY, &serde_json::json!({}));
+
+        assert!(decision.is_none(), "{decision:?}");
+    }
+
+    #[tokio::test]
+    async fn an_appliance_caller_rule_denies_an_unverified_caller_with_its_reason() {
+        let manager = appliance_gateway_set(&[
+            ("plain", "package gateway.policy\ndefault allow := true", false),
+            ("callers", VERIFIED_CALLERS_ONLY, false),
+        ])
+        .await;
+
+        let decision = manager
+            .evaluate_global_caller_rule(PLANE_GATEWAY, &serde_json::json!({}))
+            .expect("a member defines a caller rule");
+
+        assert!(!decision.allow);
+        assert_eq!(decision.reason.as_deref(), Some("caller identity not proven"));
+        assert_eq!(decision.policy_id.as_deref(), Some("callers"));
+    }
+
+    #[tokio::test]
+    async fn an_appliance_caller_rule_allows_a_verified_caller() {
+        let manager = appliance_gateway_set(&[("callers", VERIFIED_CALLERS_ONLY, false)]).await;
+
+        let decision = manager
+            .evaluate_global_caller_rule(
+                PLANE_GATEWAY,
+                &serde_json::json!({ "extension_identity": { "verified": true } }),
+            )
+            .expect("a member defines a caller rule");
+
+        assert!(decision.allow);
+        assert_eq!(decision.policy_id.as_deref(), Some("callers"));
+    }
+
+    #[tokio::test]
+    async fn a_monitor_only_appliance_caller_rule_does_not_deny() {
+        let manager = appliance_gateway_set(&[("callers", VERIFIED_CALLERS_ONLY, true)]).await;
+
+        let decision = manager
+            .evaluate_global_caller_rule(PLANE_GATEWAY, &serde_json::json!({}))
+            .expect("a member defines a caller rule");
+
+        assert!(decision.allow, "{decision:?}");
+    }
+
+    #[tokio::test]
+    async fn an_appliance_caller_rule_that_fails_to_evaluate_denies() {
+        let failing = r#"package gateway.policy
+
+default allow := true
+
+caller_deny contains msg if {
+    msg := concat(", ", input.not_an_array)
+}
+"#;
+        let manager = appliance_gateway_set(&[("failing", failing, false)]).await;
+
+        let decision = manager
+            .evaluate_global_caller_rule(PLANE_GATEWAY, &serde_json::json!({ "not_an_array": 7 }))
+            .expect("the failing member defines a caller rule");
+
+        assert!(!decision.allow);
+        assert!(decision.error);
+        assert_eq!(decision.reason.as_deref(), Some("Appliance-wide caller rule evaluation error"));
+        assert_eq!(decision.policy_id.as_deref(), Some("failing"));
+    }
+
+    #[tokio::test]
+    async fn a_captured_appliance_caller_rule_that_fails_to_evaluate_is_shown_as_an_error() {
+        use crate::policies::input_capture::{listening, received_captures};
+        let failing = r#"package gateway.policy
+
+default allow := true
+
+caller_deny contains msg if {
+    msg := concat(", ", input.not_an_array)
+}
+"#;
+        let manager = appliance_gateway_set(&[("failing", failing, false)]).await;
+        let (_listening, mut dashboard) = listening("appliance-caller-rule-error-surface");
+
+        manager.evaluate_global_caller_rule(
+            PLANE_GATEWAY,
+            &serde_json::json!({
+                "channel": { "config_id": "appliance-caller-rule-error-surface" },
+                "not_an_array": 7,
+            }),
+        );
+        let captures = received_captures(&mut dashboard);
+
+        assert_eq!(captures.len(), 1, "{captures:?}");
+        assert_eq!(captures[0]["decision"], "error");
+        assert_eq!(captures[0]["reason"], "Appliance-wide caller rule evaluation error");
+    }
+
+    #[tokio::test]
+    async fn a_captured_appliance_caller_rule_is_shown_in_its_own_slot() {
+        use crate::policies::input_capture::{listening, received_captures};
+        let manager = appliance_gateway_set(&[("callers", VERIFIED_CALLERS_ONLY, false)]).await;
+        let (_listening, mut dashboard) = listening("appliance-caller-rule-surface");
+
+        manager.evaluate_global_caller_rule(
+            PLANE_GATEWAY,
+            &serde_json::json!({ "channel": { "config_id": "appliance-caller-rule-surface" } }),
+        );
+        let captures = received_captures(&mut dashboard);
+
+        assert_eq!(captures.len(), 1, "{captures:?}");
+        assert_eq!(captures[0]["slot"], "appliance gateway caller rule");
+        assert_eq!(captures[0]["decision"], "deny");
+        assert_eq!(captures[0]["reason"], "caller identity not proven");
     }
 }

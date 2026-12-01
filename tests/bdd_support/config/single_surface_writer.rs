@@ -732,6 +732,12 @@ fn write_single_surface_config_inner(
     }
 
     write_gateway_config_tree(base_dir, &config_tree, true);
+    if let Some(rego) = &surface_config.gateway_policy {
+        config_tree.key = "bdd-gateway".to_string();
+        config_tree.root_dir = Some(base_dir.to_path_buf());
+        config_tree.policy_opa_entry = Some(rego.clone());
+        config_tree.write_self_record();
+    }
     if let Some(redis_url) = &surface_config.sign_in_event_stream {
         crate::bdd_support::config::sign_in::write_sign_in_event_integration(
             &base_dir.join("_storage"),

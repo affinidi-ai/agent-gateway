@@ -95,3 +95,18 @@ Feature: Live policy input capture
     When the caller sends an A2A message/send request to surface "alpha" with text "hello policy"
     Then the response status is 403
     And the Capture view shows the "appliance agent_surface" policy of surface "alpha" failing with error "Appliance-wide policy evaluation error"
+
+  Scenario: The Capture view shows an appliance-wide caller rule refusing a caller without a verified identity
+    Given an appliance-wide gateway policy "BDD appliance-wide caller rule" has a caller rule that refuses a caller without a verified identity
+    And the operator listens to the policy input of surface "alpha"
+    When the caller sends an A2A message/send request to surface "alpha" with text "hello policy"
+    Then the response status is 403
+    And the Capture view shows the "appliance gateway caller rule" policy of surface "alpha" denying with reason "caller identity not proven"
+    And the Capture view shows the "appliance gateway caller rule" policy of surface "alpha" decided by policy "BDD appliance-wide caller rule"
+
+  Scenario: The Capture view shows an appliance-wide caller rule that fails to evaluate as an error
+    Given an appliance-wide gateway policy "BDD failing appliance-wide caller rule" has a caller rule that fails to evaluate
+    And the operator listens to the policy input of surface "alpha"
+    When the caller sends an A2A message/send request to surface "alpha" with text "hello policy"
+    Then the response status is 403
+    And the Capture view shows the "appliance gateway caller rule" policy of surface "alpha" failing with error "Appliance-wide caller rule evaluation error"
