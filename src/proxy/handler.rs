@@ -13650,6 +13650,10 @@ async fn handle_fabric_request_inner(
         );
     }
 
+    // The identity read from the caller's own proofs is resolved by now; what
+    // goes to the peer carries only the presentation this gateway signs for it.
+    body_bytes = strip_caller_presentations_for_fabric(&body_bytes);
+
     // Inject VP into outbound request body only if channel toggle is enabled
     if (state
         .surface
@@ -18260,6 +18264,33 @@ fn without_unidentified_caller_claims_a2a(
         remove_claim_keys_in_any_case(metadata, &CALLER_IDENTITY_CLAIMS);
     }
     context
+}
+
+/// `body_bytes` without the identity proofs its caller put in it, for a request
+/// sent over Fabric, whose receiver reads a presentation from either carrier
+/// by its own protocol: both the MCP `_meta` and the A2A message `metadata`
+/// entries are removed, whatever the sender's protocol. A body that is not
+/// JSON carries nothing the receiver reads and is returned byte for byte.
+pub(crate) fn strip_caller_presentations_for_fabric(body_bytes: &bytes::Bytes) -> bytes::Bytes {
+    let Ok(mut body) = serde_json::from_slice::<serde_json::Value>(body_bytes) else {
+        return body_bytes.clone();
+    };
+    let remove = |request: &mut serde_json::Value| {
+        remove_mcp_identity_proofs(request, &CALLER_IDENTITY_PROOFS)
+            | remove_a2a_identity_proofs(request, &CALLER_IDENTITY_PROOFS)
+    };
+    let removed = match &mut body {
+        serde_json::Value::Array(requests) => requests
+            .iter_mut()
+            .fold(false, |removed, request| remove(request) | removed),
+        request => remove(request),
+    };
+    if !removed {
+        return body_bytes.clone();
+    }
+    serde_json::to_vec(&body)
+        .map(bytes::Bytes::from)
+        .unwrap_or_default()
 }
 
 /// Remove the identity proofs `keys` from an MCP request's `_meta`; whether any was there.
@@ -28521,6 +28552,323 @@ mod fabric_send_tests {
             },
         )
         .await;
+    }
+
+    /// Sends `body` as a caller the surface identifies, through `peer`; the body
+    /// of every ForwardRequest the peer was sent.
+    async fn send_as_identified_caller(
+        peer: &FabricPeer,
+        body: String,
+        caller: Option<crate::source_auth::AuthenticatedIdentity>,
+    ) -> Vec<serde_json::Value> {
+        let result = Box::pin(super::handle_fabric_request(
+            peer.state.clone(),
+            super::FabricSend {
+                channel_name: "Fabric",
+                method: axum::http::Method::POST,
+                uri: "https://gateway.example/a2a"
+                    .parse()
+                    .unwrap(),
+                headers: axum::http::HeaderMap::new(),
+                source_addr: "127.0.0.1:12345".to_string(),
+                start_time: std::time::Instant::now(),
+                connection_guard: super::ConnectionGuard::new(None, None),
+                body_bytes: axum::body::Bytes::from(body),
+                trace_id: "trace-1".to_string(),
+                ucp_operation: None,
+                authenticated_identity: caller,
+                source_auth_context: None,
+                payment_context: None,
+                mcp_metadata_context: crate::mcp::meta::McpMetadataContext::default(),
+                mcp_verified_binding: None,
+                mcp_classification: None,
+                subscription_lifetime: None,
+                mcp_continuations: None,
+                payment: None,
+                agent_context: None,
+            },
+        ))
+        .await;
+        if let Err(refused) = result {
+            panic!("refused with {}", refused.status());
+        }
+        let sent = peer
+            .forwards
+            .lock()
+            .unwrap()
+            .clone();
+        sent.into_iter()
+            .map(|forward| forward["body"].clone())
+            .collect()
+    }
+
+    fn a2a_message_carrying(metadata: serde_json::Value) -> serde_json::Value {
+        let extensions: Vec<String> = metadata
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        json!({
+            "jsonrpc": "2.0", "id": "m-1", "method": "message/send",
+            "params": {"message": {"role": "user", "parts": [{"kind": "text", "text": "hi"}], "messageId": "m-1",
+                "extensions": extensions, "metadata": metadata}}
+        })
+    }
+
+    #[tokio::test]
+    async fn an_identified_a2a_caller_with_inject_vp_off_sends_the_peer_none_of_its_presentations() {
+        let peer = fabric_peer_answering(200, json!({"jsonrpc": "2.0", "id": "m-1", "result": {}})).await;
+        let (binding, credential) = (
+            crate::config::AFFINIDI_AGENT_IDENTITY_BINDING_EXTENSION,
+            crate::config::AFFINIDI_AGENT_IDENTITY_CREDENTIAL_EXTENSION,
+        );
+        let body = a2a_message_carrying(json!({
+            binding: {"verifiablePresentation": "caller-binding-presentation"},
+            credential: {"verifiablePresentation": "caller-credential-presentation", "did": "did:web:caller.example"},
+            "x-other": {"kept": true}
+        }));
+
+        let sent = send_as_identified_caller(&peer, body.to_string(), None).await;
+
+        assert_eq!(sent.len(), 1);
+        let message = &sent[0]["params"]["message"];
+        assert!(
+            message["metadata"]
+                .get(binding)
+                .is_none(),
+            "{message}"
+        );
+        assert!(
+            message["metadata"]
+                .get(credential)
+                .is_none(),
+            "{message}"
+        );
+        assert_eq!(message["metadata"]["x-other"], json!({"kept": true}));
+        assert!(
+            !sent[0]
+                .to_string()
+                .contains("caller-"),
+            "{}",
+            sent[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_identified_mcp_caller_with_inject_vp_off_sends_the_peer_none_of_its_presentations() {
+        let peer = fabric_peer_fronted_by(200, json!({"jsonrpc": "2.0", "id": 1, "result": {}}), |peer_id| {
+            json!({
+                "surface_id": "fabric-mcp", "name": "Fabric MCP",
+                "access_point": {"listen_address": "https://gateway.example", "route": "/a2a", "protocol": "mcp"},
+                "target": {"endpoint": format!("fabric://{peer_id}/remote-surface")}
+            })
+        })
+        .await;
+        let body = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "echo", "_meta": {
+                crate::config::MCP_AGENT_IDENTITY_BINDING_KEY: {"verifiablePresentation": "caller-binding-presentation"},
+                crate::config::AFFINIDI_AGENT_IDENTITY_CREDENTIAL_EXTENSION:
+                    {"verifiablePresentation": "caller-credential-presentation"},
+                "x-other": {"kept": true}
+            }}
+        });
+
+        let sent = send_as_identified_caller(&peer, body.to_string(), None).await;
+
+        assert_eq!(sent.len(), 1);
+        let meta = &sent[0]["params"]["_meta"];
+        assert_eq!(meta["x-other"], json!({"kept": true}), "{meta}");
+        assert!(
+            !sent[0]
+                .to_string()
+                .contains("caller-"),
+            "{}",
+            sent[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_caller_without_a_presentation_is_sent_to_the_peer_as_it_made_the_request() {
+        let peer = fabric_peer_answering(200, json!({"jsonrpc": "2.0", "id": "m-1", "result": {}})).await;
+        let body = a2a_message_carrying(json!({"x-other": {"kept": true}}));
+
+        let sent = send_as_identified_caller(&peer, body.to_string(), None).await;
+
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["params"], body["params"]);
+    }
+
+    #[tokio::test]
+    async fn with_inject_vp_on_the_peer_gets_only_the_gateways_presentation_addressed_to_it() {
+        let mut peer = fabric_peer_answering(200, json!({"jsonrpc": "2.0", "id": "m-1", "result": {}})).await;
+        let _issuer_dir = with_request_agent_identity(&mut peer).await;
+        let (binding, credential) = (
+            crate::config::AFFINIDI_AGENT_IDENTITY_BINDING_EXTENSION,
+            crate::config::AFFINIDI_AGENT_IDENTITY_CREDENTIAL_EXTENSION,
+        );
+        let body = a2a_message_carrying(json!({
+            crate::config::AFFINIDI_AGENT_IDENTITY_EXTENSION: {"cloudProvider": "local", "model": "gpt-4"},
+            binding: {"verifiablePresentation": "caller-binding-presentation"},
+            credential: {"verifiablePresentation": "caller-credential-presentation"}
+        }));
+
+        let caller = crate::source_auth::AuthenticatedIdentity::JwtBearer {
+            strategy_id: None,
+            principal_claim: "sub".to_string(),
+            subject: "user-123".to_string(),
+            claims: json!({"iss": "https://idp.example.com"}),
+            verification: Default::default(),
+        };
+
+        let sent = send_as_identified_caller(&peer, body.to_string(), Some(caller)).await;
+
+        assert_eq!(sent.len(), 1);
+        let message = &sent[0]["params"]["message"];
+        assert!(
+            message["metadata"]
+                .get(credential)
+                .is_none(),
+            "{message}"
+        );
+        assert!(
+            !sent[0]
+                .to_string()
+                .contains("caller-"),
+            "{}",
+            sent[0]
+        );
+        assert_eq!(
+            crate::identity::test_helpers::presentation_domains(&sent[0]),
+            vec![Some(peer.peer_did.clone())],
+            "{}",
+            sent[0]
+        );
+        assert!(message["metadata"][binding]["verifiablePresentation"].is_string(), "{message}");
+    }
+
+    #[tokio::test]
+    async fn with_inject_vp_on_an_mcp_peer_gets_only_the_gateways_presentation_addressed_to_it() {
+        let mut peer = fabric_peer_fronted_by(200, json!({"jsonrpc": "2.0", "id": 1, "result": {}}), |peer_id| {
+            json!({
+                "surface_id": "fabric-mcp", "name": "Fabric MCP",
+                "access_point": {"listen_address": "https://gateway.example", "route": "/a2a", "protocol": "mcp"},
+                "target": {"endpoint": format!("fabric://{peer_id}/remote-surface")}
+            })
+        })
+        .await;
+        let _issuer_dir = with_request_agent_identity(&mut peer).await;
+        let body = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "echo", "_meta": {
+                "agentIdentity": {"cloudProvider": "local", "model": "gpt-4"},
+                crate::config::MCP_AGENT_IDENTITY_BINDING_KEY: {"verifiablePresentation": "caller-binding-presentation"},
+                crate::config::MCP_AGENT_IDENTITY_CREDENTIAL_KEY:
+                    {"verifiablePresentation": "caller-credential-presentation"}
+            }}
+        });
+        let caller = crate::source_auth::AuthenticatedIdentity::JwtBearer {
+            strategy_id: None,
+            principal_claim: "sub".to_string(),
+            subject: "user-123".to_string(),
+            claims: json!({"iss": "https://idp.example.com"}),
+            verification: Default::default(),
+        };
+
+        let sent = send_as_identified_caller(&peer, body.to_string(), Some(caller)).await;
+
+        assert_eq!(sent.len(), 1);
+        assert!(
+            !sent[0]
+                .to_string()
+                .contains("caller-"),
+            "{}",
+            sent[0]
+        );
+        assert_eq!(
+            crate::identity::test_helpers::presentation_domains(&sent[0]),
+            vec![Some(peer.peer_did.clone())],
+            "{}",
+            sent[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_body_that_is_not_json_goes_to_the_peer_as_it_is() {
+        let peer = fabric_peer_answering(200, json!({"jsonrpc": "2.0", "id": "m-1", "result": {}})).await;
+
+        let sent = send_as_identified_caller(&peer, "plain text, not json".to_string(), None).await;
+
+        assert_eq!(sent, vec![json!("plain text, not json")]);
+    }
+
+    #[tokio::test]
+    async fn every_request_of_a_batch_is_stripped_before_it_goes_to_the_peer() {
+        let peer = fabric_peer_answering(200, json!({"jsonrpc": "2.0", "id": "m-1", "result": {}})).await;
+        let message = || {
+            a2a_message_carrying(json!({
+                crate::config::AFFINIDI_AGENT_IDENTITY_CREDENTIAL_EXTENSION:
+                    {"verifiablePresentation": "caller-credential-presentation"},
+                "x-other": {"kept": true}
+            }))
+        };
+        let batch = json!([message(), message()]);
+
+        let sent = send_as_identified_caller(&peer, batch.to_string(), None).await;
+
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0]
+                .as_array()
+                .map(Vec::len),
+            Some(2),
+            "{}",
+            sent[0]
+        );
+        assert!(
+            !sent[0]
+                .to_string()
+                .contains("caller-"),
+            "{}",
+            sent[0]
+        );
+    }
+
+    #[test]
+    fn the_fabric_strip_removes_a_presentation_from_either_carrier_whatever_the_protocol() {
+        let a2a_in_mcp_body = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "echo", "message": {"metadata": {
+                crate::config::AFFINIDI_AGENT_IDENTITY_CREDENTIAL_EXTENSION:
+                    {"verifiablePresentation": "caller-credential-presentation"},
+                "x-other": {"kept": true}
+            }}}
+        });
+        let body = axum::body::Bytes::from(a2a_in_mcp_body.to_string());
+        let message = json!({"jsonrpc": "2.0", "method": "message/send", "params": {"message": {"metadata": {
+            crate::config::AFFINIDI_AGENT_IDENTITY_CREDENTIAL_EXTENSION:
+                {"verifiablePresentation": "caller-credential-presentation"},
+            "x-other": {"kept": true}
+        }}}});
+        let in_message_send = axum::body::Bytes::from(message.to_string());
+
+        for body in [body, in_message_send] {
+            let stripped: serde_json::Value =
+                serde_json::from_slice(&super::strip_caller_presentations_for_fabric(&body)).unwrap();
+            assert!(
+                !stripped
+                    .to_string()
+                    .contains("caller-"),
+                "{stripped}"
+            );
+            assert!(
+                stripped
+                    .to_string()
+                    .contains("x-other"),
+                "{stripped}"
+            );
+        }
     }
 
     /// Gives `peer`'s surface a managed agent read from the request's

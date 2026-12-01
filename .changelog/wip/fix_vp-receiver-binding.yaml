@@ -96,3 +96,15 @@ changes:
         (402, 429 or 503), a payment given back, or a Fabric message redelivered unanswered.
         Records are kept in this node's memory, so a restart forgets them. Migration: sign a new
         presentation for every request, retries included.
+    - timestamp: '2026-11-30T17:00:00Z'
+      title: Stop passing a caller's own agent presentation to a Fabric peer
+      description: >-
+        On a `fabric://` Target or Transit Point destination the gateway no longer forwards the
+        agent Verifiable Presentation its caller put in the request, in the identity binding or
+        identity credential extension of an A2A or AP2 message or in MCP `_meta`. The peer
+        receives only a presentation this gateway signs for it, addressed to the peer's
+        Connection Point DID, when it signs one: that needs `inject_vp` (or a Workload Binding)
+        and a resolved inbound identity, or a Transit Point with its own `managed_identity`.
+        Otherwise the request carries none. Migration: pass-through deployments that relied on
+        the caller's presentation reaching the peer must turn on `inject_vp` and have an inbound
+        identity resolve.

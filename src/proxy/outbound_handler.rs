@@ -1294,6 +1294,9 @@ async fn outbound_proxy_handler_in_request_scope(
     // [4] Agent Identity Resolution (extract + validate + issue_or_get_credential)
     step_resolve_agent_identity(&state, &mut ctx).await?;
 
+    // [4.5] A `fabric://` peer never receives the caller's own presentation
+    step_strip_caller_presentations(&mut ctx);
+
     // [5] Trusted Identity Injection (VP credential into outbound body)
     step_inject_trusted_identity(&state, &mut ctx).await?;
 
@@ -5244,6 +5247,22 @@ fn capture_workload_binding_caller(
         // target-leg workload binding where the AP-inbound authenticated
         // identity is still in scope.
         crate::config::types::CallerContextSource::Did => None,
+    }
+}
+
+/// [4.5] Removes the agent presentations the caller put in a request bound for a
+/// `fabric://` destination, so the peer receives only the one this gateway
+/// signs for it in [5]. A body that is not JSON is forwarded as it is.
+fn step_strip_caller_presentations(ctx: &mut OutboundPipelineContext) {
+    if !ctx
+        .virtual_channel
+        .target_endpoint
+        .starts_with("fabric://")
+    {
+        return;
+    }
+    if let Some(body) = ctx.body_bytes.as_ref() {
+        ctx.body_bytes = Some(crate::proxy::handler::strip_caller_presentations_for_fabric(body));
     }
 }
 
@@ -16172,6 +16191,338 @@ mod tests {
         let sent = sent.lock().unwrap().clone();
         assert_eq!(sent.len(), 1, "the request goes to the peer DID the presentation names");
         assert_eq!(crate::identity::test_helpers::presentation_domains(&sent[0]["body"]), vec![Some(peer_did)]);
+    }
+
+    /// A Transit Point request of `protocol` to `destination` carrying
+    /// `body`, with the managed agent's presentation signed into it when
+    /// `inject_vp` is on, run through the steps that read and write the identity
+    /// the request carries.
+    async fn transit_point_request(
+        state: &OutboundProxyState,
+        destination: &str,
+        protocol: ChannelProtocol,
+        body: serde_json::Value,
+        inject_vp: bool,
+    ) -> OutboundPipelineContext {
+        let mut ctx = test_pipeline_context();
+        Arc::make_mut(&mut ctx.surface)
+            .identity_slots
+            .protected = Some(crate::source_auth::ManagedIdentityConfig::PayloadExtraction(
+            crate::source_auth::models::PayloadExtractionConfig {
+                extension_uri: None,
+                meta_field: "agentIdentity".to_string(),
+                fields: Vec::new(),
+                json_schema: None,
+                extension_rules: None,
+                strip_raw_meta: false,
+            },
+        ));
+        ctx.virtual_channel
+            .identity_injection
+            .inject_vp = inject_vp;
+        ctx.virtual_channel
+            .target_endpoint = destination.to_string();
+        ctx.protocol = Some(protocol);
+        ctx.body_bytes = Some(Bytes::from(serde_json::to_vec(&body).unwrap()));
+        step_resolve_agent_identity(state, &mut ctx)
+            .await
+            .unwrap();
+        step_strip_caller_presentations(&mut ctx);
+        step_inject_trusted_identity(state, &mut ctx)
+            .await
+            .unwrap();
+        ctx
+    }
+
+    fn transit_body_of(ctx: &OutboundPipelineContext) -> serde_json::Value {
+        serde_json::from_slice(
+            ctx.body_bytes
+                .as_ref()
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    const CALLER_BINDING: &str = crate::config::AFFINIDI_AGENT_IDENTITY_BINDING_EXTENSION;
+    const CALLER_CREDENTIAL: &str = crate::config::AFFINIDI_AGENT_IDENTITY_CREDENTIAL_EXTENSION;
+
+    fn a2a_body_with_caller_presentations() -> serde_json::Value {
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "message/send",
+            "params": { "message": { "extensions": [CALLER_BINDING, CALLER_CREDENTIAL], "metadata": {
+                CALLER_BINDING: {"verifiablePresentation": "caller-binding-presentation"},
+                CALLER_CREDENTIAL: {"verifiablePresentation": "caller-credential-presentation"},
+                "x-other": {"kept": true}
+            }}}
+        })
+    }
+
+    fn mcp_body_with_caller_presentations() -> serde_json::Value {
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "echo", "_meta": {
+                crate::config::MCP_AGENT_IDENTITY_BINDING_KEY: {"verifiablePresentation": "caller-binding-presentation"},
+                CALLER_CREDENTIAL: {"verifiablePresentation": "caller-credential-presentation"},
+                "x-other": {"kept": true}
+            }}
+        })
+    }
+
+    #[tokio::test]
+    async fn a_fabric_transit_point_with_inject_vp_off_sends_no_caller_presentation() {
+        let state = test_outbound_state();
+        for (protocol, body) in [
+            (ChannelProtocol::A2a, a2a_body_with_caller_presentations()),
+            (ChannelProtocol::Mcp, mcp_body_with_caller_presentations()),
+        ] {
+            let ctx = transit_point_request(&state, "fabric://peer/surface", protocol, body, false).await;
+
+            let sent = transit_body_of(&ctx);
+            assert!(
+                !sent
+                    .to_string()
+                    .contains("caller-"),
+                "{sent}"
+            );
+            let metadata = sent["params"]["message"]["metadata"]
+                .as_object()
+                .or_else(|| sent["params"]["_meta"].as_object())
+                .unwrap();
+            assert_eq!(metadata.get("x-other"), Some(&json!({"kept": true})), "{sent}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fabric_transit_point_without_a_caller_presentation_sends_the_body_as_it_is() {
+        let state = test_outbound_state();
+        let body = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "message/send",
+            "params": { "message": { "metadata": {"x-other": {"kept": true}} } }
+        });
+
+        let ctx =
+            transit_point_request(&state, "fabric://peer/surface", ChannelProtocol::A2a, body.clone(), false).await;
+
+        assert_eq!(transit_body_of(&ctx), body);
+    }
+
+    #[tokio::test]
+    async fn a_transit_point_to_a_destination_that_is_not_fabric_leaves_the_body_alone() {
+        let state = test_outbound_state();
+        let body = a2a_body_with_caller_presentations();
+
+        let ctx =
+            transit_point_request(&state, "https://partner.example/a2a", ChannelProtocol::A2a, body.clone(), false)
+                .await;
+
+        assert_eq!(transit_body_of(&ctx), body);
+    }
+
+    /// A Transit Point's state with a connected Fabric peer, and every
+    /// ForwardRequest body the peer is sent.
+    struct FabricTransit {
+        state: OutboundProxyState,
+        peer_id: String,
+        peer_did: String,
+        sent: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        _dirs: (tempfile::TempDir, tempfile::TempDir, tempfile::TempDir),
+    }
+
+    impl Drop for FabricTransit {
+        fn drop(&mut self) {
+            crate::comm::didcomm::client::test_send_hook::uninstall(&self.peer_did);
+        }
+    }
+
+    async fn fabric_transit(listener: &str) -> FabricTransit {
+        let root = tempfile::tempdir().unwrap();
+        let peer_did = format!("did:example:transit-peer-{}", uuid::Uuid::new_v4());
+        let peer = crate::gateways::types::Gateway::new(
+            "Peer".into(),
+            String::new(),
+            peer_did.clone(),
+            crate::gateways::types::GatewayType::Remote,
+        );
+        let gateways = Arc::new(
+            crate::gateways::FileSystemGatewayStore::new(root.path().join("gateways"), None)
+                .await
+                .unwrap(),
+        );
+        crate::gateways::GatewayStore::create(gateways.as_ref(), &peer)
+            .await
+            .unwrap();
+        let (manager, manager_issuer_dir) = crate::gateways::test_helpers::test_listener_manager(root.path()).await;
+        let manager = manager.with_gateway_store(gateways);
+        let mut registered = crate::gateways::test_helpers::test_listener(listener).await;
+        registered.gateway_id = peer.id.clone();
+        manager
+            .register_test_listener(registered)
+            .await;
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = sent.clone();
+        crate::comm::didcomm::client::test_send_hook::install(&peer_did, move |request| {
+            recorded
+                .lock()
+                .unwrap()
+                .push(request.body.clone());
+        });
+        let (vc_issuer, issuer_dir) = crate::identity::test_helpers::test_vc_issuer().await;
+        let mut state = test_outbound_state();
+        state.vc_issuer = Some(Arc::new(vc_issuer));
+        state.listener_manager = Arc::new(tokio::sync::RwLock::new(Some(Arc::new(manager))));
+        FabricTransit {
+            state,
+            peer_id: peer.id,
+            peer_did,
+            sent,
+            _dirs: (root, manager_issuer_dir, issuer_dir),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fabric_transit_point_with_inject_vp_on_sends_only_its_own_presentation_to_the_peer() {
+        let fabric = fabric_transit("transit-fabric-strip").await;
+
+        for (protocol, mut body) in [
+            (ChannelProtocol::A2a, a2a_body_with_caller_presentations()),
+            (ChannelProtocol::Mcp, mcp_body_with_caller_presentations()),
+        ] {
+            let identity = json!({"cloudProvider": "local", "model": "gpt-4"});
+            match protocol {
+                ChannelProtocol::Mcp => {
+                    body["params"]["_meta"]["agentIdentity"] = identity;
+                }
+                _ => {
+                    body["params"]["message"]["metadata"]["https://fabric.affinidi.io/extensions/agent-identity/v1"] =
+                        identity;
+                }
+            }
+            let ctx = transit_point_request(
+                &fabric.state,
+                &format!("fabric://{}/partner-surface", fabric.peer_id),
+                protocol,
+                body,
+                true,
+            )
+            .await;
+
+            let sent = transit_body_of(&ctx);
+            assert!(
+                !sent
+                    .to_string()
+                    .contains("caller-"),
+                "{sent}"
+            );
+            assert_eq!(crate::identity::test_helpers::presentation_domains(&sent), vec![Some(fabric.peer_did.clone())]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fabric_transit_point_forwards_a_body_that_is_not_json_as_it_is() {
+        let mut ctx = test_pipeline_context();
+        ctx.virtual_channel
+            .target_endpoint = "fabric://peer/surface".to_string();
+        ctx.body_bytes = Some(Bytes::from_static(b"not json: caller-presentation"));
+
+        step_strip_caller_presentations(&mut ctx);
+
+        assert_eq!(ctx.body_bytes, Some(Bytes::from_static(b"not json: caller-presentation")));
+    }
+
+    #[tokio::test]
+    async fn a_fabric_transit_point_strips_every_request_of_a_batch() {
+        let state = test_outbound_state();
+        let batch = json!([a2a_body_with_caller_presentations(), a2a_body_with_caller_presentations()]);
+
+        let ctx = transit_point_request(&state, "fabric://peer/surface", ChannelProtocol::A2a, batch, false).await;
+
+        let sent = transit_body_of(&ctx);
+        assert_eq!(sent.as_array().map(Vec::len), Some(2), "{sent}");
+        assert!(
+            !sent
+                .to_string()
+                .contains("caller-"),
+            "{sent}"
+        );
+        assert_eq!(sent[1]["params"]["message"]["metadata"]["x-other"], json!({"kept": true}), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn a_fabric_transit_point_strips_a_presentation_in_the_other_protocols_carrier() {
+        let state = test_outbound_state();
+
+        let ctx = transit_point_request(
+            &state,
+            "fabric://peer/surface",
+            ChannelProtocol::Mcp,
+            a2a_body_with_caller_presentations(),
+            false,
+        )
+        .await;
+
+        let sent = transit_body_of(&ctx);
+        assert!(
+            !sent
+                .to_string()
+                .contains("caller-"),
+            "{sent}"
+        );
+        assert_eq!(sent["params"]["message"]["metadata"]["x-other"], json!({"kept": true}), "{sent}");
+    }
+
+    /// The whole outbound pipeline, not one step, strips the caller's
+    /// presentations from a request on its way to a Fabric peer.
+    #[tokio::test]
+    async fn the_outbound_pipeline_sends_a_fabric_peer_no_caller_presentation() {
+        let fabric = fabric_transit("transit-fabric-pipeline").await;
+        let surface: crate::config::agent_surface::AgentSurface = serde_json::from_value(json!({
+            "surface_id": "fabric-surface", "name": "Fabric surface",
+            "access_point": {"listen_address": "https://gateway.example", "route": "/a2a", "protocol": "a2a"},
+            "target": {"endpoint": "http://127.0.0.1:1"},
+            "transit": {"points": [{"alias": "partner", "protocol": "a2a",
+                "require_transit_token": false,
+                "allow_unauthenticated_callers": true,
+                "networking": {"timeout": {"request_secs": 1}},
+                "target_endpoint": format!("fabric://{}/peer-surface", fabric.peer_id)}]}
+        }))
+        .unwrap();
+        let state = fabric.state.clone();
+        state
+            .channel_state
+            .write()
+            .unwrap()
+            .surface = Arc::new(surface);
+        let request = Request::builder()
+            .method("POST")
+            .uri("/outbound/a2a/partner")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(a2a_body_with_caller_presentations().to_string()))
+            .unwrap();
+
+        let _unanswered = Box::pin(outbound_proxy_handler_with_mcp_versions(
+            "127.0.0.1:12345"
+                .parse()
+                .unwrap(),
+            state,
+            request,
+            crate::mcp::request_validation::MODERN_CAPABLE_POLICY,
+        ))
+        .await;
+
+        let sent = fabric
+            .sent
+            .lock()
+            .unwrap()
+            .clone();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(
+            !sent[0]["body"]
+                .to_string()
+                .contains("caller-"),
+            "{}",
+            sent[0]
+        );
+        assert_eq!(sent[0]["body"]["params"]["message"]["metadata"]["x-other"], json!({"kept": true}), "{}", sent[0]);
     }
 
     // ── step_collect_trust_context ─────────────────────────────────────────
