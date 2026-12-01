@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { apiClient } from '../../api';
 import { AppButton } from '../shared/AppButton';
-import { useApp } from '../../context/AppContext';
+import { useOptionalPermissions } from '../../context/PermissionsContext';
 
 interface Mediator {
   id: string;
@@ -16,6 +16,9 @@ export interface DetailsStepWording {
   nameLabel: string;
   namePlaceholder: string;
   nameRequired: string;
+  mediatorDefaultOption: string;
+  mediatorLoadError: string;
+  mediatorHelp: string;
 }
 
 const DEFAULT_WORDING: DetailsStepWording = {
@@ -25,6 +28,11 @@ const DEFAULT_WORDING: DetailsStepWording = {
   nameLabel: 'Gateway Name',
   namePlaceholder: 'e.g., Partner Gateway, Production Server, etc.',
   nameRequired: 'Gateway name is required',
+  mediatorDefaultOption: "Use the inviter's mediator (default)",
+  mediatorLoadError:
+    "Your mediators could not be loaded, so only the inviter's mediator is offered.",
+  mediatorHelp:
+    "By default the permanent connection is homed on the inviter's mediator. Selecting one of your own active, registered mediators homes it there instead. Requests between gateways on different mediators arrive only when both mediators relay, which needs mediator v0.33.2 or later. Modern MCP requests are not relayed yet, so they reach only gateways on the same mediator.",
 };
 
 interface EnterDetailsStepProps {
@@ -59,11 +67,10 @@ const EnterDetailsStep: React.FC<EnterDetailsStepProps> = ({
   const [mediators, setMediators] = useState<Mediator[]>([]);
   const [mediatorsLoadFailed, setMediatorsLoadFailed] = useState(false);
   const [error, setError] = useState('');
-  const { state } = useApp();
-  const mediatorFederationEnabled = state.settings?.feature_flags?.mediator_federation === true;
+  const canViewMediators = useOptionalPermissions()?.hasPermission('mediators.view') ?? false;
 
   useEffect(() => {
-    if (!mediatorFederationEnabled) return;
+    if (!canViewMediators) return;
     apiClient
       .get('/mediators')
       .then(response => {
@@ -74,7 +81,7 @@ const EnterDetailsStep: React.FC<EnterDetailsStepProps> = ({
         setMediators([]);
         setMediatorsLoadFailed(true);
       });
-  }, [mediatorFederationEnabled]);
+  }, [canViewMediators]);
 
   const registeredMediators = mediators.filter(m => m.registered && m.status === 'active');
 
@@ -86,7 +93,13 @@ const EnterDetailsStep: React.FC<EnterDetailsStepProps> = ({
       return;
     }
 
-    onNext(name.trim(), description.trim(), didMethod, acceptorMediatorId);
+    // Send only a choice the picker shows: after Back the saved id can name a mediator the
+    // list no longer offers (still loading, failed to load, or since disabled).
+    const shownMediatorId =
+      canViewMediators && registeredMediators.some(m => m.id === acceptorMediatorId)
+        ? acceptorMediatorId
+        : '';
+    onNext(name.trim(), description.trim(), didMethod, shownMediatorId);
   };
 
   return (
@@ -168,7 +181,7 @@ const EnterDetailsStep: React.FC<EnterDetailsStepProps> = ({
             </small>
           </div>
 
-          {mediatorFederationEnabled && (
+          {canViewMediators && (
             <div className="mb-3">
               <label htmlFor="acceptorMediatorId">Mediator for this connection (Optional)</label>
               <select
@@ -178,7 +191,7 @@ const EnterDetailsStep: React.FC<EnterDetailsStepProps> = ({
                 value={acceptorMediatorId}
                 onChange={e => setAcceptorMediatorId(e.target.value)}
               >
-                <option value="">Use the inviter's mediator (default)</option>
+                <option value="">{wording.mediatorDefaultOption}</option>
                 {registeredMediators.map(m => (
                   <option key={m.id} value={m.id}>
                     {m.name}
@@ -190,7 +203,7 @@ const EnterDetailsStep: React.FC<EnterDetailsStepProps> = ({
                   className="form-text text-danger d-block"
                   data-testid="wizard-oob-acceptor-mediator-load-error"
                 >
-                  Your mediators could not be loaded, so only the inviter's mediator is offered.
+                  {wording.mediatorLoadError}
                 </small>
               ) : (
                 registeredMediators.length === 0 && (
@@ -202,11 +215,7 @@ const EnterDetailsStep: React.FC<EnterDetailsStepProps> = ({
                   </small>
                 )
               )}
-              <small className="form-text text-muted d-block">
-                By default the permanent connection is homed on the inviter's mediator. Selecting
-                one of your own active, registered mediators homes it there instead. Experimental:
-                requests between gateways on different mediators are not relayed yet.
-              </small>
+              <small className="form-text text-muted d-block">{wording.mediatorHelp}</small>
             </div>
           )}
 
