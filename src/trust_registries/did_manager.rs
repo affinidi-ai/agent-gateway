@@ -524,29 +524,63 @@ pub async fn migrate_didcomm_secret_to_disk(
 
     let tr_keys_path = storage_path.join(trust_registry_id);
 
-    // Ensure every key loads from disk before touching the store. Keys are derived only when none
-    // exist: a key file that exists but cannot be read fails the migration and is never overwritten.
-    if crate::encryption::secret_file::read_secret_file(&tr_keys_path.join("key_0.json"))
-        .await?
-        .is_none()
+    // Missing key files, and empty ones left by an interrupted creation, are restored from the
+    // identity and its stored DIDComm key; key files with content are never overwritten. An
+    // unreadable key file, or a key_1 that differs from the stored key, fails the migration.
+    let key_files = [tr_keys_path.join("key_0.json"), tr_keys_path.join("key_1.json")];
+    let mut to_restore = [false; 2];
+    for (restore, key_file) in to_restore
+        .iter_mut()
+        .zip(&key_files)
     {
+        *restore = crate::encryption::secret_file::read_secret_file(key_file)
+            .await?
+            .is_none_or(|content| content.is_empty());
+    }
+    if to_restore.contains(&true) {
         let secrets = derive_didcomm_secrets_from_identity_store(identity_store, Some(secrets_store), did).await?;
         tokio::fs::create_dir_all(&tr_keys_path).await?;
-        for (i, secret) in secrets.iter().enumerate() {
-            let secret_json = serde_json::to_string_pretty(secret)?;
-            crate::encryption::secret_file::write_secret_file(
-                &tr_keys_path.join(format!("key_{}.json", i)),
-                &secret_json,
-            )
-            .await?;
+        for ((secret, key_file), restore) in secrets
+            .iter()
+            .zip(&key_files)
+            .zip(to_restore)
+        {
+            if restore {
+                crate::encryption::secret_file::load_or_create_key(
+                    key_file,
+                    "trust registry key file",
+                    || Ok(secret.clone()),
+                    |key| Ok(zeroize::Zeroizing::new(serde_json::to_string_pretty(key)?)),
+                    |stored| {
+                        serde_json::from_str::<Secret>(stored)
+                            .map_err(|_| anyhow::anyhow!("the file is not a DIDComm secret"))
+                    },
+                )
+                .await?;
+            }
         }
     }
-    load_trust_registry_secrets(trust_registry_id, storage_path).await?;
+    let on_disk = load_trust_registry_secrets(trust_registry_id, storage_path).await?;
 
     if let Some(stored) = secrets_store
         .get_by_secret_id(&secret_id)
         .await?
     {
+        let stored_key: Secret = serde_json::from_str(&stored.value)
+            .map_err(|e| anyhow::anyhow!("Failed to deserialize stored DIDComm secret {}: {}", secret_id, e))?;
+        let matches = match on_disk.get(1) {
+            Some(disk_key) => {
+                serde_json::to_value(&disk_key.secret_material)? == serde_json::to_value(&stored_key.secret_material)?
+            }
+            None => false,
+        };
+        if !matches {
+            anyhow::bail!(
+                "Trust registry '{}': the DIDComm key on disk does not match the stored key {}; keeping the stored key",
+                trust_registry_id,
+                secret_id
+            );
+        }
         secrets_store
             .delete(&stored.id)
             .await?;
@@ -1080,6 +1114,190 @@ mod tests {
                 .await
                 .expect("second migration failed");
         assert!(!again, "second migration must be a no-op");
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn migrate_didcomm_secret_to_disk_restores_a_missing_second_key() {
+        let LegacyWebvhRegistry {
+            _temp_dir,
+            storage_path,
+            identity_store,
+            secrets_store,
+            did,
+            secret_id,
+        } = legacy_webvh_registry("test-tr-missing-key-1").await;
+
+        let keys_path = storage_path.join("test-tr-missing-key-1");
+        let key_0_before = tokio::fs::read(keys_path.join("key_0.json"))
+            .await
+            .expect("read key_0");
+        tokio::fs::remove_file(keys_path.join("key_1.json"))
+            .await
+            .expect("remove key_1");
+        let stored_value = secrets_store
+            .get_by_secret_id(&secret_id)
+            .await
+            .expect("query secret")
+            .expect("stored secret must exist")
+            .value;
+        let stored_key: Secret = serde_json::from_str(&stored_value).expect("parse stored secret");
+
+        let migrated = migrate_didcomm_secret_to_disk(
+            &identity_store,
+            &secrets_store,
+            &storage_path,
+            "test-tr-missing-key-1",
+            &did,
+        )
+        .await
+        .expect("migration failed");
+        assert!(migrated, "migration must report work done");
+
+        let loaded = load_trust_registry_secrets("test-tr-missing-key-1", &storage_path)
+            .await
+            .expect("keys must load from disk after migration");
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].id, format!("{}#key-1", did));
+        assert_eq!(loaded[1].id, format!("{}#key-2", did));
+        assert_eq!(
+            serde_json::to_value(&loaded[1].secret_material).expect("serialize disk key"),
+            serde_json::to_value(&stored_key.secret_material).expect("serialize stored key"),
+            "key_1 must be restored from the stored DIDComm key"
+        );
+        assert_eq!(
+            tokio::fs::read(keys_path.join("key_0.json"))
+                .await
+                .expect("read key_0"),
+            key_0_before,
+            "an existing key_0 must not be rewritten"
+        );
+        assert!(
+            secrets_store
+                .get_by_secret_id(&secret_id)
+                .await
+                .expect("query secret")
+                .is_none(),
+            "DIDComm secret must be deleted from the store once it is on disk"
+        );
+    }
+
+    /// The clock is paused so the wait on the empty file passes instantly.
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test(start_paused = true)]
+    async fn migrate_didcomm_secret_to_disk_restores_an_empty_second_key() {
+        let LegacyWebvhRegistry {
+            _temp_dir,
+            storage_path,
+            identity_store,
+            secrets_store,
+            did,
+            secret_id,
+        } = legacy_webvh_registry("test-tr-empty-key-1").await;
+
+        tokio::fs::write(
+            storage_path
+                .join("test-tr-empty-key-1")
+                .join("key_1.json"),
+            "",
+        )
+        .await
+        .expect("empty key_1");
+        let stored_value = secrets_store
+            .get_by_secret_id(&secret_id)
+            .await
+            .expect("query secret")
+            .expect("stored secret must exist")
+            .value;
+        let stored_key: Secret = serde_json::from_str(&stored_value).expect("parse stored secret");
+
+        let migrated = migrate_didcomm_secret_to_disk(
+            &identity_store,
+            &secrets_store,
+            &storage_path,
+            "test-tr-empty-key-1",
+            &did,
+        )
+        .await
+        .expect("migration failed");
+        assert!(migrated, "migration must report work done");
+
+        let loaded = load_trust_registry_secrets("test-tr-empty-key-1", &storage_path)
+            .await
+            .expect("keys must load from disk after migration");
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].id, format!("{}#key-1", did));
+        assert_eq!(loaded[1].id, format!("{}#key-2", did));
+        assert_eq!(
+            serde_json::to_value(&loaded[1].secret_material).expect("serialize disk key"),
+            serde_json::to_value(&stored_key.secret_material).expect("serialize stored key"),
+            "the empty key_1 must be restored from the stored DIDComm key"
+        );
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn migrate_didcomm_secret_to_disk_keeps_the_stored_key_when_the_disk_key_differs() {
+        let LegacyWebvhRegistry {
+            _temp_dir,
+            storage_path,
+            identity_store,
+            secrets_store,
+            did,
+            secret_id,
+        } = legacy_webvh_registry("test-tr-other-key-1").await;
+
+        let key_1 = storage_path
+            .join("test-tr-other-key-1")
+            .join("key_1.json");
+        let other = Secret::generate_x25519(Some(&format!("{}#key-2", did)), Some(&[7u8; 32]))
+            .expect("generate another X25519 key");
+        let other_json = serde_json::to_string_pretty(&other).expect("serialize other key");
+        tokio::fs::write(&key_1, &other_json)
+            .await
+            .expect("replace key_1");
+
+        let result = migrate_didcomm_secret_to_disk(
+            &identity_store,
+            &secrets_store,
+            &storage_path,
+            "test-tr-other-key-1",
+            &did,
+        )
+        .await;
+
+        let err = result.expect_err("a mismatching key_1 must fail the migration");
+        assert!(
+            err.to_string()
+                .contains("does not match the stored key"),
+            "the migration must fail on the mismatch, got: {err:#}"
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(&key_1)
+                .await
+                .expect("read key_1"),
+            other_json,
+            "the existing key_1 must not be overwritten"
+        );
+        assert!(
+            secrets_store
+                .get_by_secret_id(&secret_id)
+                .await
+                .expect("query secret")
+                .is_some(),
+            "the DIDComm secret must stay in the store"
+        );
+        let after = identity_store
+            .get_by_did(&did)
+            .await
+            .expect("query identity")
+            .expect("identity must exist");
+        assert!(
+            after
+                .metadata
+                .contains_key(E_KEY_SECRET_ID_METADATA_KEY),
+            "e_key_secret_id metadata must be kept"
+        );
     }
 
     /// Leaves `key_file` of a legacy registry only as an encrypted sibling, which cannot be read

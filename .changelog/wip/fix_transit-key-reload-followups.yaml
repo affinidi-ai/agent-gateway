@@ -11,13 +11,15 @@ changes:
         regenerated. Previously the secret file reader used a path existence check, which reports
         false when it hits an error.
     - timestamp: '2026-12-01T14:30:00Z'
-      title: Keep a trust registry key that cannot be read during DIDComm key migration
+      title: Keep the stored DIDComm key until its key file on disk matches it
       description: >-
         Moving a legacy did:webvh trust registry's DIDComm key from the secrets store to disk now
-        derives key files only when none exist. A key file that exists but cannot be read, such as
-        one stored only encrypted while encryption at rest is disabled, fails that registry's
-        migration and is left in place, with the DIDComm key kept in the secrets store, instead of
-        being overwritten with derived keys or losing its only readable copy.
+        restores only the key files that are missing, or empty as an interrupted creation leaves
+        them, from the identity and its stored DIDComm key, and never overwrites a key file with
+        content. A key file that cannot be read, such as one stored only encrypted while encryption
+        at rest is disabled, or a DIDComm key on disk that does not match the stored one, fails that
+        registry's migration and keeps the DIDComm key in the secrets store, instead of overwriting
+        the key file or deleting the only copy of the key.
   removed: []
   security: []
   breaking: []
