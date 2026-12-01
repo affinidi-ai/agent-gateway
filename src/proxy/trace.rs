@@ -1317,6 +1317,9 @@ mod tests {
         );
     }
 
+    /// The fields of a request's headers, in the order received.
+    type HeaderFields<'a> = &'a [(&'static str, &'a [u8])];
+
     /// A `traceparent` the gateway sends, without exporting its span, keeps
     /// the sampled flag of the caller's `traceparent` it continues, and is
     /// sampled when the gateway started the trace: no trace header, an invalid
@@ -1340,7 +1343,7 @@ mod tests {
             sent_flags(&RequestTrace::from_request_headers(&request_headers(fields), own_span()).outgoing())
         };
 
-        let started: [(&str, &[(&'static str, &[u8])]); 5] = [
+        let started: [(&str, HeaderFields); 5] = [
             ("no trace header", &[]),
             ("an invalid traceparent", &[("traceparent", b"00-not-a-traceparent-01")]),
             ("a repeated traceparent", &[("traceparent", unsampled), ("traceparent", unsampled)]),
