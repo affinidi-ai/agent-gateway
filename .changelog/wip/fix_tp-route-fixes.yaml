@@ -59,7 +59,9 @@ changes:
         a path the outbound router cannot register, such as one with a ':partner' or '{id}'
         segment (listen_path_invalid), and a variant path its base Transit Point does not hold,
         which no route serves (listen_path_variant_unserved), with the same exemptions the gateway
-        applies to a path the surface or variant already holds. The variant block offers Show me,
+        applies to a path the surface or variant already holds. A variant path that differs from
+        its base point's only in trailing slashes is the base point's path, as the listener trims
+        them. The variant block offers Show me,
         which opens that variant on that Transit Point.
     - timestamp: '2026-11-25T11:10:00Z'
       title: Skip the dashboard's Listen Path checks when a surface is saved disabled

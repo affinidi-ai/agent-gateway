@@ -66,6 +66,14 @@ function text(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
 }
 
+/**
+ * A Listen Path as the outbound listener registers it, as the gateway's `registered_path`
+ * does: every trailing slash trimmed, a path of only slashes becoming `/`.
+ */
+function registeredPath(path: string): string {
+  return path.replace(/\/+$/, '') || '/';
+}
+
 /** The Transit Points a variant entry of a surface overrides, or none. */
 function variantTransitPoints(variant: unknown): StoredTransitPoint[] {
   const points = (variant as { overrides?: { transit?: { points?: unknown } } } | null)?.overrides
@@ -124,7 +132,7 @@ export function variantListenPathProblem(
       const alias = text(point?.alias);
       const basePoint = base.find(p => text(p?.alias) === alias);
       const basePath = text(basePoint?.listen_path);
-      if (basePoint && basePath === path) continue;
+      if (basePoint && basePath && registeredPath(basePath) === registeredPath(path)) continue;
       const kept = variantTransitPoints(before).some(
         p => text(p?.alias) === alias && text(p?.listen_path) === path
       );

@@ -519,7 +519,8 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
   variant path that differs from its base point's is never served (`listen_path_variant_unserved`
   on a save that introduces it); a variant whose path already differed keeps it. The save then
   reads the wire payload with `variantListenPathProblem`, which blocks a variant path its base
-  point does not hold unless that variant already held it, as the gateway does; it runs after
+  point does not hold unless that variant already held it, as the gateway does, comparing the
+  two with trailing slashes trimmed, as the listener registers them; it runs after
   `buildVariantsWireSlice`, since the per-view checks run before the base edit reaches the
   variants, and its Save toast's **Show me** opens that variant on that Transit Point. The
   Listen Path messages name a point as the gateway does, `Transit Point "<alias>"`; the older

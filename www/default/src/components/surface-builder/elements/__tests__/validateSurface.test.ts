@@ -395,6 +395,13 @@ describe('validateSurfacePayload', () => {
       expect(
         variantListenPathProblem(wire('/outbound/agents/a', '/outbound/agents/a'), null)
       ).toBeNull();
+      // The listener trims trailing slashes, so these are the base point's path too.
+      expect(
+        variantListenPathProblem(wire('/outbound/agents/a', '/outbound/agents/a/'), null)
+      ).toBeNull();
+      expect(
+        variantListenPathProblem(wire('/outbound/agents/a/', '/outbound/agents/a'), null)
+      ).toBeNull();
       const held = wire('/outbound/agents/old', '/outbound/agents/old');
       expect(
         variantListenPathProblem(wire('/outbound/agents/new', '/outbound/agents/old'), held)
