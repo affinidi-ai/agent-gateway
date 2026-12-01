@@ -28,7 +28,7 @@ fn refuse_unknown_roles(config: &crate::rbac::RbacConfig) -> Result<()> {
         .permissions
         .iter()
         .filter(|(_, role)| crate::auth::types::UserRole::from_config_name(role).is_none())
-        .map(|(feature, role)| format!("'{feature}' names unknown role '{role}'"))
+        .map(|(feature, role)| format!("{feature:?} names unknown role {role:?}"))
         .collect();
     unknown.sort();
     if unknown.is_empty() {
@@ -69,7 +69,7 @@ mod tests {
         let path = dir.path().join("rbac.json");
         std::fs::write(&path, r#"{"permissions": {"users.edit": "Administrator"}}"#).unwrap();
         let err = format!("{:#}", load_rbac_config_or_default(&path).unwrap_err());
-        assert!(err.contains("users.edit") && err.contains("'Administrator'"), "{err}");
+        assert!(err.contains(r#""users.edit" names unknown role "Administrator""#), "{err}");
     }
 
     #[test]
@@ -105,6 +105,16 @@ mod tests {
         let link = dir.path().join("rbac.json");
         std::os::unix::fs::symlink(dir.path().join("gone.json"), &link).unwrap();
         assert!(load_rbac_config_or_default(&link).is_err());
+    }
+
+    #[test]
+    fn a_role_with_control_characters_is_escaped_in_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rbac.json");
+        std::fs::write(&path, r#"{"permissions": {"users.edit": "root\nERROR forged line"}}"#).unwrap();
+        let err = format!("{:#}", load_rbac_config_or_default(&path).unwrap_err());
+        assert!(!err.contains('\n'), "{err}");
+        assert!(err.contains(r"root\nERROR forged line"), "{err}");
     }
 
     #[test]
