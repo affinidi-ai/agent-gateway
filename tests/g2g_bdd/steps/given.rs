@@ -299,6 +299,33 @@ pub async fn gateway_has_delayed_mcp_echo_server(
         .bind_target_to_surface(&target_name, gw_index, &surface_id);
 }
 
+/// A Target that answers later than the gateway is willing to wait, whatever
+/// that wait is configured to be. A literal delay cannot express this: the
+/// fabric timeout is 5s against a mediator on loopback and 60s against a
+/// deployed one, so a number chosen for one is wrong for the other.
+#[given(
+    regex = r#"^gateway (\d+) has an MCP surface "([^"]+)" targeting MCP server "([^"]+)" that answers after the fabric timeout$"#
+)]
+pub async fn gateway_has_mcp_server_slower_than_the_fabric_timeout(
+    world: &mut G2gWorld,
+    gw_index: usize,
+    surface_name: String,
+    target_name: String,
+) {
+    let beyond_timeout_ms = crate::bdd_support::mediator::fabric_timeout_settings()
+        .0
+        .saturating_add(3_000);
+    gateway_has_delayed_mcp_echo_server(
+        world,
+        gw_index,
+        surface_name,
+        target_name,
+        beyond_timeout_ms,
+        beyond_timeout_ms,
+    )
+    .await;
+}
+
 #[given(expr = "gateway {int} exposes MCP surface {string} backed by REST API {string} through an MCP proxy endpoint")]
 pub async fn gateway_has_surface_backed_by_mcp_proxy(
     world: &mut G2gWorld,

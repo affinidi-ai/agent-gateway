@@ -130,18 +130,28 @@ G2G_REMOTE_MEDIATOR_URLS=https://mediator.example G2G_BDD_PARALLELISM=1 \
   cargo test --test g2g_bdd
 ```
 
-The gateways still run locally; only the mediator is remote. Each URL is read for its
-`/.well-known/did.json`, which is where the mediator's DID comes from, so nothing has to
-be told the DID separately. Give a comma-separated list when a scenario homes gateways on
-different mediators (`tests/features/g2g/mediator_federation.feature`); a scenario that
-asks for more mediators than the variable names fails saying so.
+The gateways still run locally; only the mediator is remote. Each URL is read for the
+mediator's own DID, so nothing has to be told it separately: `did.jsonl` is tried first
+and the DID is taken from the last entry's `state`, with `did.json` as the fallback on a
+404. That order matters for a `did:webvh` mediator, which publishes both — `did.json`
+carries the `did:web` rendering of the same keys, and addressing the mediator by that id
+would reach a DID the gateway cannot match to the mediator it registered. A mediator
+served from a path rather than the host root publishes at `{base}/did.jsonl` instead of
+`{base}/.well-known/did.jsonl`, and both forms are handled.
+
+Give a comma-separated list when a scenario homes gateways on different mediators
+(`tests/features/g2g/mediator_federation.feature`).
 
 Two things to know before reading a result:
 
-- Scenarios that drive the mediator itself — flushing its store, stopping its container —
-  are tagged `@managed-mediator` and are left out of a remote run. They cannot pass
-  against a mediator nobody controls, and leaving them out keeps the run from claiming
-  coverage it does not have.
+- Scenarios that drive the mediator itself — flushing its store — are tagged
+  `@managed-mediator` and are left out of a remote run. They cannot pass against a
+  mediator nobody controls, and leaving them out keeps the run from claiming coverage it
+  does not have.
+- Scenarios that need a second mediator are tagged `@multi-mediator` and are left out
+  when fewer than two URLs are given. The tag sits on the scenarios that home gateways on
+  different mediators, not on the whole feature, so the rest of
+  `mediator_federation.feature` still runs on a single-URL remote run.
 - Every scenario registers fresh Connection Point DIDs. A mediator in the default
   `explicit_deny` ACL mode registers them itself; one in `explicit_allow` mode refuses at
   the challenge step, and the scenario fails with that refusal.
