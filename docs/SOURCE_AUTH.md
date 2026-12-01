@@ -1742,8 +1742,8 @@ STS token endpoint the receivers a presentation must name are built from configu
 on a fetched agent card the gateway has no recipient DID to compare, so it accepts any other
 `domain`.
 
-Over Fabric, a refused presentation is logged with up to four of its domains (128 characters
-each) and the recipient DID, and:
+Over Fabric, a refused presentation is logged with the number of domains its proof names and the
+recipient DID, never the domain values, and:
 
 - A request is refused with `422` before the Target is called and before the presentation's
   issuer is looked at, so an issuer the connection trusts gets no exception. The refusal is a
@@ -1914,7 +1914,8 @@ be prepared, the circuit breaker was open, a Target bound by external consent ha
 send, a direct HTTP Target refused the connection (over Fabric, the receiving gateway's direct
 Target, unless a legacy MCP SSE session was tried first), the receiving gateway's existing legacy
 MCP SSE session advertised an endpoint outside the Target base path before anything was posted,
-or a request over Fabric failed because the remote gateway was not connected, its stream peer did
+or a request over Fabric failed because its stream request was invalid (such as a path longer
+than the stream frame allows), the remote gateway was not connected, its stream peer did
 not match, the stream to it could not be opened (this gateway's stream cap was full, among
 others), the remote gateway refused the stream before serving it (it held no live capability
 offer, or the surface serves legacy MCP only), or the message could not be handed to the
@@ -1958,6 +1959,11 @@ presentation with `503`; a flood on the token exchange or on Fabric can likewise
 part, leaving the Access Points their reservation. Inbound rate limiting is the only other bound
 on how fast presentations arrive. The refusals are counted in
 [`agent_gateway_vp_presentation_refused_total`](OBSERVABILITY.md#presentation-refusal-metrics).
+
+Accepted risk: the gateway ignores `is_vp_challenge_required`. A gateway whose
+`issuer_config.json` sets it to `true` now accepts agent presentations (VP identities and STS VP
+subject tokens) that pass the receiver, lifetime, proof format and replay checks, and logs one
+warning at startup. Refusing them takes a surface or gateway policy.
 
 ### `from_api_key` on the inbound slot
 

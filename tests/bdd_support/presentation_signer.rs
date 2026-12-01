@@ -94,6 +94,18 @@ impl SigningKey {
         times: ProofTimes,
         domain: Option<&str>,
     ) -> Value {
+        self.sign_presentation_in(AnySuite::EdDsaRdfc2022, credentials, times, domain)
+            .await
+    }
+
+    /// A [`Self::sign_presentation_for`] whose proof is in `suite`.
+    async fn sign_presentation_in(
+        &self,
+        suite: AnySuite,
+        credentials: Vec<Value>,
+        times: ProofTimes,
+        domain: Option<&str>,
+    ) -> Value {
         let presentation = json!({
             "@context": [CREDENTIALS_V2],
             "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
@@ -116,7 +128,7 @@ impl SigningKey {
         if let Some(domain) = domain {
             options.domains = vec![domain.to_string()];
         }
-        let signed = AnySuite::EdDsaRdfc2022
+        let signed = suite
             .sign_with(SignatureEnvironment::default(), presentation, &methods, signer, options, Default::default())
             .await
             .expect("sign the presentation");
@@ -375,6 +387,26 @@ impl PresentationSigner {
             .await;
         self.signer
             .sign_presentation_for(vec![credential], ProofTimes::ExpiresIn(Duration::minutes(5)), Some(domain))
+            .await
+    }
+
+    /// A [`Self::present_own_credential_addressed_to`] whose proof is in `eddsa-2022`, a format
+    /// outside the list the gateway keys.
+    pub async fn present_own_credential_in_eddsa_2022_addressed_to(
+        &self,
+        domain: &str,
+    ) -> Value {
+        let credential = self
+            .signer
+            .sign_credential(&self.signer.did)
+            .await;
+        self.signer
+            .sign_presentation_in(
+                AnySuite::EdDsa2022,
+                vec![credential],
+                ProofTimes::ExpiresIn(Duration::minutes(5)),
+                Some(domain),
+            )
             .await
     }
 

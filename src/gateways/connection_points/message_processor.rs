@@ -2011,6 +2011,21 @@ async fn extract_caller_identity_inbound(
                                     channel_warn!(config_id, "✗ GW2: VP refused: {:#} - the request is refused", e);
                                     return Err(*refusal);
                                 }
+                                // The identity binding stage, which a request refused by gateway
+                                // policy never reaches, verifies this presentation again and counts
+                                // it when the request carries no binding of its own.
+                                if crate::protocols::extensions::extract_identity_binding_vp_jwt(
+                                    body_bytes,
+                                    &surface.channel_protocol(),
+                                )
+                                .as_deref()
+                                    != Some(vp_jwt)
+                                {
+                                    crate::identity::ssi::vp_replay::track_verify_refusal(
+                                        crate::identity::ssi::vp_replay::FLOW_FABRIC_REQUEST,
+                                        &e,
+                                    );
+                                }
                                 presentation_rejected = true;
                                 channel_warn!(
                                     config_id,
@@ -2317,6 +2332,10 @@ async fn extract_caller_identity_inbound(
                                 );
                                 return Err(*refusal);
                             }
+                            crate::identity::ssi::vp_replay::track_verify_refusal(
+                                crate::identity::ssi::vp_replay::FLOW_FABRIC_REQUEST,
+                                &e,
+                            );
                             presentation_rejected = true;
                             channel_warn!(
                                 config_id,
@@ -2711,7 +2730,7 @@ async fn enrich_and_evaluate_surface_policies(
     mcp_binding: Option<&crate::surface_context::IdentityBindingContext>,
     peer_issuers: &crate::gateways::types::PeerIssuers,
     mcp_context: Option<&crate::surface_context::McpContext>,
-    recipient_did: Option<&str>,
+    recipient_did: &str,
     presented: &mut crate::identity::ssi::vp_replay::Presented,
     earlier_presentation: Option<VerifiedIdentityPresentation>,
     received_vp: &mut Option<crate::delegation_vault::audit::DelegationAuditEvent>,
@@ -3026,9 +3045,7 @@ async fn enrich_and_evaluate_surface_policies(
             &surface.channel_protocol(),
             config_id,
             peer_issuers,
-            &recipient_did.map_or(crate::identity::ExpectedReceivers::Unchecked, |did| {
-                crate::identity::ExpectedReceivers::dids([did])
-            }),
+            &crate::identity::ExpectedReceivers::dids([recipient_did]),
         )
         .await;
         let binding_trace_id = crate::observability::policy_audit::current_span_trace_id();
@@ -6090,7 +6107,7 @@ async fn process_charged_forward_request(
         mcp_verified_binding.as_ref(),
         &peer_issuers,
         policy_mcp_context.as_ref(),
-        Some(receiving_did),
+        receiving_did,
         &mut presented,
         verified_presentation,
         &mut received_vp,
@@ -11107,7 +11124,7 @@ mod tests {
             None,
             &peer_issuers,
             None,
-            None,
+            RECEIVING_CONNECTION_POINT_DID,
             &mut Default::default(),
             None,
             &mut None,
@@ -11179,7 +11196,7 @@ mod tests {
             None,
             &peer_issuers,
             None,
-            Some(RECEIVING_CONNECTION_POINT_DID),
+            RECEIVING_CONNECTION_POINT_DID,
             &mut presented,
             earlier,
             &mut received_vp,

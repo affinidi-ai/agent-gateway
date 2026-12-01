@@ -415,6 +415,30 @@ async fn caller_sends_presentation_of_own_credential_asserting_did(
     send_json_request_and_record(world, message_with_presentation(&asserted_did, &presentation), vec![]).await;
 }
 
+#[when("the caller sends a request with a presentation in a proof format the gateway does not accept")]
+async fn caller_sends_presentation_in_unkeyed_format(world: &mut SurfaceWorld) {
+    let receiver = access_point_origin(world).await;
+    let presentation = presentation_signer(world)
+        .present_own_credential_in_eddsa_2022_addressed_to(&receiver)
+        .await;
+    send_presentation(world, presentation, vec![]).await;
+}
+
+#[then(expr = "the gateway counts {int} presentation(s) refused at the Access Point for reason {string}")]
+async fn gateway_counts_access_point_refusals(
+    world: &mut SurfaceWorld,
+    expected: u64,
+    reason: String,
+) {
+    let exposition = crate::steps::then::scrape_prometheus(world).await;
+    let counted = crate::steps::then::sum_labeled_counter(
+        &exposition,
+        "agent_gateway_vp_presentation_refused_total",
+        &[("flow", "access_point"), ("reason", reason.as_str())],
+    );
+    assert_eq!(counted, expected, "agent_gateway_vp_presentation_refused_total for access_point {reason}");
+}
+
 #[given("the caller's DID document lists its key for assertions")]
 async fn caller_lists_key_for_assertions_from_the_start(world: &mut SurfaceWorld) {
     world.presentation_signer = Some(PresentationSigner::publish(&["authentication", "assertionMethod"]).await);

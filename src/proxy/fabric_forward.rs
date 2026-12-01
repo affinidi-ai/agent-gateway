@@ -123,8 +123,9 @@ impl FabricForwardError {
         )
     }
 
-    /// Whether the request never reached the remote gateway's Target: it was
-    /// never handed to the mediator, a stream could not be opened (this
+    /// Whether the request never reached the remote gateway's Target: its
+    /// target or stream `Open` was invalid, it was never handed to the
+    /// mediator, a stream could not be opened (this
     /// gateway's cap was full), or the remote gateway refused the stream's
     /// `Open` before serving it (no live capability offer, or a legacy MCP
     /// only surface). A reply that could not be picked up, the remote's full
@@ -133,7 +134,8 @@ impl FabricForwardError {
     pub(crate) fn was_never_dispatched(&self) -> bool {
         matches!(
             self,
-            Self::ListenerManagerUnavailable
+            Self::InvalidUrl(_)
+                | Self::ListenerManagerUnavailable
                 | Self::GatewayNotConnected(_)
                 | Self::GatewayDidNotFound(_)
                 | Self::PeerDidMismatch(_)
@@ -1042,6 +1044,7 @@ mod tests {
     fn only_a_request_that_never_reached_the_remote_target_was_never_dispatched() {
         let gateway = || "gw-b".to_string();
         for error in [
+            FabricForwardError::InvalidUrl("fabric://gw-b/chan".to_string()),
             FabricForwardError::ListenerManagerUnavailable,
             FabricForwardError::GatewayNotConnected(gateway()),
             FabricForwardError::GatewayDidNotFound(gateway()),
