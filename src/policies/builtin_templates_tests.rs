@@ -52,7 +52,8 @@ fn rendered(key: &str) -> String {
 }
 
 /// The gateway's decision for `rego` on `input`, compiled and queried as the gateway does for
-/// a policy of `policy_type`.
+/// a policy of `policy_type`: a gateway policy admits a request when `allow` holds and its
+/// caller rule (`caller_deny`) gives no reason.
 fn decide(
     policy_type: &str,
     rego: &str,
@@ -67,9 +68,11 @@ fn decide(
             engine
                 .set_input_json(&input.to_string())
                 .map_err(|e| format!("input: {e}"))?;
-            engine
+            let allow = engine
                 .eval_bool_query(format!("data.{}.allow", super::GATEWAY_POLICY_PACKAGE), false)
-                .map_err(|e| format!("evaluate: {e}"))
+                .map_err(|e| format!("evaluate: {e}"))?;
+            let caller_rule = super::caller_rule::evaluate(&mut engine, super::GATEWAY_POLICY_PACKAGE)?;
+            Ok(allow && !matches!(caller_rule, super::caller_rule::CallerRuleOutcome::Deny(_)))
         }
         "agent_surface" => {
             let engine = super::opa::OpaEngine::new();

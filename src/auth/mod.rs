@@ -10,6 +10,7 @@ pub mod handlers;
 pub mod mode_handler;
 pub mod oidc;
 pub mod saml;
+pub mod sealed_id_token;
 pub mod session;
 pub mod session_cleanup;
 pub mod session_cookie;

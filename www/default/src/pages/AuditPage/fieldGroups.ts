@@ -146,6 +146,7 @@ export function fieldGroups(
     );
     add(policy, 'Policy SHA', fieldStr(pd.policy_content_hash), { mono: true });
     add(policy, 'Scope', pd.scope === 'gateway' ? 'Gateway (all surfaces)' : scopeLabel(pd.scope));
+    if (pd.stage === 'caller') add(policy, 'Rule', 'Caller rule');
     if (pd.flow) add(policy, 'Flow', flowLabel(pd.flow));
     add(policy, 'Decision', pd.decision);
     add(policy, 'Deny reason', fieldStr(pd.deny_reason));

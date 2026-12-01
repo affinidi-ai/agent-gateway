@@ -742,6 +742,12 @@ fn write_single_surface_config_inner(
     }
 
     write_gateway_config_tree(base_dir, &config_tree, true);
+    if let Some(rego) = &surface_config.gateway_policy {
+        config_tree.key = "bdd-gateway".to_string();
+        config_tree.root_dir = Some(base_dir.to_path_buf());
+        config_tree.policy_opa_entry = Some(rego.clone());
+        config_tree.write_self_record();
+    }
     if let Some(redis_url) = &surface_config.sign_in_event_stream {
         crate::bdd_support::config::sign_in::write_sign_in_event_integration(
             &base_dir.join("_storage"),
@@ -766,7 +772,9 @@ fn write_single_surface_config_inner(
             &surface_config.oidc_settings,
         );
     }
-    if !surface_config
+    if let Some(text) = &surface_config.rbac_file_text {
+        write_rbac_file(base_dir, text);
+    } else if !surface_config
         .rbac_permissions
         .is_empty()
     {
@@ -1011,12 +1019,20 @@ fn write_rbac_permissions(
     base_dir: &Path,
     permissions: &[(String, String)],
 ) {
-    let rbac_path = base_dir.join("rbac.json");
     let permissions: serde_json::Map<String, serde_json::Value> = permissions
         .iter()
         .map(|(feature, role)| (feature.clone(), serde_json::json!(role)))
         .collect();
-    std::fs::write(&rbac_path, serde_json::json!({ "permissions": permissions }).to_string()).unwrap();
+    write_rbac_file(base_dir, &serde_json::json!({ "permissions": permissions }).to_string());
+}
+
+/// Writes `text` as `rbac.json` and points the gateway config at it.
+fn write_rbac_file(
+    base_dir: &Path,
+    text: &str,
+) {
+    let rbac_path = base_dir.join("rbac.json");
+    std::fs::write(&rbac_path, text).unwrap();
     let config_path = base_dir.join("config.toml");
     let config = std::fs::read_to_string(&config_path).unwrap();
     assert!(config.contains("[config_files]\n"), "the gateway config must list its config files");

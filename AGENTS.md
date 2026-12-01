@@ -236,7 +236,10 @@ at `/api/saml/login`; see _Login page_ in [`www/default/AGENTS.md`](www/default/
 An explicit sign-out (the topbar's **Sign Out**, the Terms page's **Sign out**) goes through
 `App` once: it takes the dashboard down first, then follows the `end_session_url` an OIDC
 sign-out answers with, when it is an `http(s)` address, so the person is signed out at the
-provider too; a session that times out never does. The login page shows only "You have signed
+provider too; a session that times out never does. A dashboard WebSocket closed with `1008`,
+`4401` or `1002` (the gateway closes an ended session's socket with `1008`) returns to sign-in
+without a logout request and never reconnects; any other close checks `/api/auth/check` and
+reconnects. The login page shows only "You have signed
 out." when reached with `?signed_out=1` and removes the marker and the provider's `state` from
 the address; see _Login page_ and _Signing out_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#signing-out).
 
@@ -588,6 +591,17 @@ a Template examples card runs their examples through the existing simulate endpo
 a row differs and loads its input in Test (dry-run). Templates are the built-in catalogue that
 ships with the dashboard only; nothing saves, stores or shares a template; see
 _Policy templates_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#policy-templates).
+
+The policy editor's Rules view labels a `caller_deny` rule of a Gateway policy (the gateway
+caller rule) **Caller rule**, never "Used by allow" or "Not used by allow", and a rule only it
+reads **Used by caller rule**, which Remove refuses like a rule `allow` reads; its summary adds
+that the caller rule refuses a caller it gives a reason for; the Gateway template **Proven callers only** is built on
+it, and a template example counts a request the caller rule refuses as denied; the Test (dry-run) panel shows the caller
+rule's own ALLOW or DENY and reason under `allow` when the simulate response carries
+`caller_rule`; and the Audit Log names a gateway decision with `stage: "caller"` as the caller
+rule's, with a Rule row "Caller rule". See _Policy definition editor_ and the Audit page in
+[`www/default/AGENTS.md`](www/default/AGENTS.md#policy-definition-editor) and
+[`docs/POLICY.md`](docs/POLICY.md#gateway-caller-rule).
 
 The Dashboard shows the metrics **Delete** button only to users with `settings.edit`; see
 _Maintenance actions_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#maintenance-actions).

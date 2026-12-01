@@ -976,22 +976,12 @@ pub async fn run_axum_proxy(
 
     // Load RBAC configuration early
     let rbac_config = Arc::new(
-        crate::config::load_rbac_config(
+        crate::config::load_rbac_config_or_default(
             &bootstrap_config
                 .config_files
                 .rbac,
         )
-        .unwrap_or_else(|e| {
-            warn!(
-                "Failed to load RBAC config from {}: {}",
-                bootstrap_config
-                    .config_files
-                    .rbac,
-                e
-            );
-            warn!("Continuing with default (empty) RBAC configuration");
-            crate::rbac::RbacConfig::default()
-        }),
+        .map_err(|e| anyhow::anyhow!("Failed to load RBAC config: {e:#}"))?,
     );
 
     // Tenancy hardening config: shared by PAT issue-time enforcement (the
@@ -5009,7 +4999,7 @@ async fn rederive_planes_on_activation(
     identity_state: &crate::identity::IdentityApiState,
     gateway_store: &Option<Arc<crate::gateways::FileSystemGatewayStore>>,
 ) {
-    crate::proxy::server::reload_transit_token_key_best_effort().await;
+    let _ = crate::proxy::server::reload_transit_token_key_best_effort().await;
     // 1. Reconcile every cached store this promotion reads from with disk.
     if let Some(store) = identity_state
         .policy_definition_store

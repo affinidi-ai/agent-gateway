@@ -350,6 +350,12 @@ pub fn begin(
 }
 
 impl Capture {
+    /// Mark the evaluation as the gateway caller rule's, in a slot of its own.
+    pub fn caller_rule(mut self) -> Self {
+        self.slot = format!("{} caller rule", self.slot);
+        self
+    }
+
     /// Name the policy, by id, that decided a set of several: the one that denied.
     pub fn decided_by(
         mut self,

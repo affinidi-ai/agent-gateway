@@ -35,7 +35,7 @@ function renderList(
     <PolicyRulesList
       parsed={parsed}
       summary={summarizeDecision(parsed)}
-      ruleRole={ruleRoles(parsed)}
+      ruleRole={ruleRoles(parsed, 'gateway')}
       canEdit={canEdit}
       valid={valid}
       packageMismatch={false}
@@ -444,6 +444,26 @@ describe('PolicyRulesList role badges', () => {
     expect(kind(0)).toHaveClass('policy-rules__kind');
     expect(kind(1)).toHaveTextContent(/^Allows$/);
     expect(screen.queryByText('Helper')).toBeNull();
+  });
+
+  it('marks a caller_deny rule as the Caller rule, which Remove can take out', () => {
+    renderList(
+      'package gateway.policy\n\ndefault allow := true\n\ncaller_deny contains "caller identity not proven" if {\n  not input.extension_identity.verified\n}\n'
+    );
+    expect(kind(0)).toHaveTextContent(/^Caller rule$/);
+    expect(kind(0)).toHaveAttribute(
+      'title',
+      'The gateway caller rule: any reason it gives refuses the caller once its identity is checked'
+    );
+    expect(screen.queryByText('Not used by allow')).toBeNull();
+    expect(screen.getByTestId('policy-rules-summary')).toHaveTextContent(
+      'This policy allows every request: the default is ALLOW. Its caller rule then refuses a caller it gives a reason for, once the caller’s identity is checked.'
+    );
+  });
+
+  it('says nothing of a caller rule in the summary of a policy without one', () => {
+    renderList('package gateway.policy\n\ndefault allow := false\n\nallow if input.x\n');
+    expect(screen.getByTestId('policy-rules-summary')).not.toHaveTextContent('caller rule');
   });
 
   it('marks a rule only deny_reason reads as Not used by allow', () => {

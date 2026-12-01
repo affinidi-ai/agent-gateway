@@ -540,6 +540,19 @@ pub struct SimulatePolicyResponse {
     pub content_hash: String,
     /// The Rego query path the engine evaluated.
     pub query: String,
+    /// The gateway caller rule's decision, for a gateway policy that defines
+    /// `caller_deny`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caller_rule: Option<SimulatedCallerRule>,
+}
+
+/// What a gateway policy's caller rule (`caller_deny`) decided for the sample input.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SimulatedCallerRule {
+    pub allow: bool,
+    /// The rule's reasons, sorted and joined with `", "`, when it denied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// The resolved inputs for a dry-run evaluation.
@@ -605,14 +618,15 @@ fn resolve_simulation(
     })
 }
 
-/// Compile a throwaway engine and evaluate — returns `(allow, reason)`. Runs on a
-/// blocking worker under the dry-run handler's time bound. Fails closed with an
-/// actionable reason when the module declares the wrong package / omits `allow`.
+/// Compile a throwaway engine and evaluate — returns `(allow, reason, caller rule)`.
+/// Runs on a blocking worker under the dry-run handler's time bound. Fails closed
+/// with an actionable reason when the module declares the wrong package / omits
+/// `allow`.
 fn compile_and_eval(
     rego: &str,
     query: &str,
     input: serde_json::Value,
-) -> Result<(bool, Option<String>), String> {
+) -> Result<(bool, Option<String>, Option<SimulatedCallerRule>), String> {
     let mut engine = regorus::Engine::new();
     engine
         .add_policy("simulate".to_string(), rego.to_string())
@@ -632,6 +646,7 @@ fn compile_and_eval(
                 Some(format!(
                     "Policy produced no `allow` decision for `{query}`; check the package declaration and that `allow` is defined (e.g. `default allow = false`)"
                 )),
+                None,
             ));
         }
         Err(e) => return Err(format!("Policy evaluation error: {}", e)),
@@ -651,7 +666,25 @@ fn compile_and_eval(
                     .map(|s| s.to_string())
             })
     };
-    Ok((allow, reason))
+    let caller_rule = if query == format!("data.{}.allow", crate::policies::GATEWAY_POLICY_PACKAGE) {
+        match crate::policies::caller_rule::evaluate(&mut engine, crate::policies::GATEWAY_POLICY_PACKAGE) {
+            Ok(crate::policies::caller_rule::CallerRuleOutcome::NotDefined) => None,
+            Ok(crate::policies::caller_rule::CallerRuleOutcome::Allow) => {
+                Some(SimulatedCallerRule { allow: true, reason: None })
+            }
+            Ok(crate::policies::caller_rule::CallerRuleOutcome::Deny(reason)) => Some(SimulatedCallerRule {
+                allow: false,
+                reason: Some(reason),
+            }),
+            Err(error) => Some(SimulatedCallerRule {
+                allow: false,
+                reason: Some(error),
+            }),
+        }
+    } else {
+        None
+    };
+    Ok((allow, reason, caller_rule))
 }
 
 /// Synchronous dry-run core used by tests (mirrors the handler without the
@@ -664,7 +697,7 @@ fn run_policy_simulation(
     input: serde_json::Value,
 ) -> Result<SimulatePolicyResponse, AppError> {
     let r = resolve_simulation(doc, version, draft, None)?;
-    let (allow, reason) = compile_and_eval(&r.rego, &r.query, input).map_err(AppError::InvalidInput)?;
+    let (allow, reason, caller_rule) = compile_and_eval(&r.rego, &r.query, input).map_err(AppError::InvalidInput)?;
     Ok(SimulatePolicyResponse {
         allow,
         reason,
@@ -672,6 +705,7 @@ fn run_policy_simulation(
         version: r.version,
         content_hash: r.content_hash,
         query: r.query,
+        caller_rule,
     })
 }
 
@@ -727,7 +761,7 @@ pub async fn simulate_policy_definition(
 
     // Compile + evaluate off the async worker, under a wall-clock bound.
     let (rego_eval, query_eval, input) = (rego, query.clone(), req.input);
-    let (allow, reason) = match tokio::time::timeout(
+    let (allow, reason, caller_rule) = match tokio::time::timeout(
         SIMULATE_TIMEOUT,
         tokio::task::spawn_blocking(move || compile_and_eval(&rego_eval, &query_eval, input)),
     )
@@ -746,6 +780,7 @@ pub async fn simulate_policy_definition(
         version,
         content_hash,
         query,
+        caller_rule,
     }))
 }
 
@@ -1131,6 +1166,86 @@ mod simulate_tests {
         let r = run_policy_simulation(&d, None, None, sample_input()).unwrap();
         assert!(!r.allow, "a wrong-package policy must fail closed");
         assert!(r.reason.is_some());
+    }
+
+    const VERIFIED_CALLERS_ONLY: &str = r#"package gateway.policy
+
+default allow := true
+
+caller_deny contains "caller identity not proven" if {
+    not input.extension_identity.verified
+}
+"#;
+
+    #[test]
+    fn simulate_reports_a_gateway_caller_rule_that_denies() {
+        let d = doc(PolicyType::Gateway, VERIFIED_CALLERS_ONLY);
+
+        let r = run_policy_simulation(&d, None, None, sample_input()).unwrap();
+
+        assert!(r.allow, "the gateway's allow is reported on its own");
+        assert_eq!(
+            r.caller_rule,
+            Some(SimulatedCallerRule {
+                allow: false,
+                reason: Some("caller identity not proven".to_string()),
+            })
+        );
+    }
+
+    #[test]
+    fn simulate_reports_a_gateway_caller_rule_that_allows() {
+        let d = doc(PolicyType::Gateway, VERIFIED_CALLERS_ONLY);
+
+        let r =
+            run_policy_simulation(&d, None, None, serde_json::json!({ "extension_identity": { "verified": true } }))
+                .unwrap();
+
+        assert_eq!(r.caller_rule, Some(SimulatedCallerRule { allow: true, reason: None }));
+    }
+
+    #[test]
+    fn simulate_reports_a_gateway_caller_rule_that_fails_to_evaluate_as_a_deny_beside_the_allow() {
+        let d = doc(
+            PolicyType::Gateway,
+            "package gateway.policy\n\ndefault allow := true\n\ncaller_deny contains msg if {\n    msg := concat(\", \", input.not_an_array)\n}\n",
+        );
+
+        let r = run_policy_simulation(&d, None, None, serde_json::json!({ "not_an_array": 7 })).unwrap();
+
+        assert!(r.allow);
+        let caller_rule = r
+            .caller_rule
+            .expect("the caller rule's failure is reported");
+        assert!(!caller_rule.allow);
+        assert!(
+            caller_rule
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.starts_with("Failed to evaluate the gateway caller rule")),
+            "{caller_rule:?}"
+        );
+    }
+
+    #[test]
+    fn simulate_reports_no_caller_rule_when_the_policy_defines_none() {
+        let d = doc(PolicyType::Gateway, ALLOW);
+
+        let r = run_policy_simulation(&d, None, None, sample_input()).unwrap();
+
+        assert_eq!(r.caller_rule, None);
+    }
+
+    #[test]
+    fn simulate_reports_no_caller_rule_for_an_agent_surface_policy() {
+        let d = doc(
+            PolicyType::AgentSurface,
+            "package surface.policy\n\ndefault allow := true\n\ncaller_deny contains \"x\" if { true }\n",
+        );
+
+        let r = run_policy_simulation(&d, None, None, sample_input()).unwrap();
+
+        assert_eq!(r.caller_rule, None);
     }
 }
 

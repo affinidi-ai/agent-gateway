@@ -13,7 +13,7 @@ use super::sign_in_tests::{BROWSER, Flow, body, handed_off_token, header_value};
 use super::test_support::{
     CLIENT_ID, KEY_A_KID, KEY_A_PEM, KEY_B_KID, KEY_B_PEM, logout_claims, sign_logout, sign_logout_with,
 };
-use crate::auth::session::{OidcSessionBinding, SessionManager, TermsSessionGate};
+use crate::auth::session::{OidcSignIn, SessionManager, TermsSessionGate};
 use crate::component_tests::helpers::formatted_logs::FormattedLogs;
 use crate::server::mode::{self, ServerMode};
 
@@ -47,6 +47,24 @@ impl Flow {
         change(&mut claims);
         self.backchannel_logout(&sign_logout(&claims))
             .await
+    }
+
+    /// Sign out with only the session cookie, as a dashboard tab opened after the sign-in does.
+    async fn sign_out_with_cookie(
+        &self,
+        path: &str,
+        session: &str,
+    ) -> Response<Body> {
+        self.send_from(
+            BROWSER,
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(header::COOKIE, format!("__Host-session_token={session}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
     }
 
     async fn sign_out(
@@ -85,7 +103,7 @@ async fn bound_session(
             user_id.to_string(),
             user_id.to_string(),
             TermsSessionGate::AllowedAtLogin,
-            Some(OidcSessionBinding {
+            Some(OidcSignIn {
                 issuer: issuer.to_string(),
                 subject: subject.to_string(),
                 sid: Some(sid.to_string()),
@@ -119,20 +137,19 @@ async fn a_session_records_the_provider_sign_in_it_came_from() {
         .signed_in_with_sid("op-session-1")
         .await;
 
-    let binding = flow
+    let record = flow
         .oidc
         .session_manager
         .validate_session_record(&token)
         .await
-        .unwrap()
-        .oidc
         .unwrap();
+    let binding = record.oidc.as_ref().unwrap();
     assert_eq!(binding.issuer, flow.provider.issuer);
     assert_eq!(binding.subject, "user-1");
     assert_eq!(binding.sid.as_deref(), Some("op-session-1"));
-    let id_token = binding
-        .id_token
-        .expect("the ID token is kept for the sign-out hint");
+    let id_token = record
+        .id_token_hint(&token)
+        .expect("the ID token is kept, sealed, for the sign-out hint");
     let claims = jsonwebtoken::dangerous::insecure_decode::<Value>(&id_token)
         .unwrap()
         .claims;
@@ -360,15 +377,8 @@ async fn a_logout_token_that_does_not_verify_ends_nothing() {
         StatusCode::OK
     );
     let id_token = flow
-        .oidc
-        .session_manager
-        .validate_session_record(&session)
-        .await
-        .unwrap()
-        .oidc
-        .unwrap()
-        .id_token
-        .unwrap();
+        .provider
+        .id_token(super::test_support::id_token_claims(&flow.provider.issuer, "nonce-1"));
 
     refused_as_invalid(
         flow.backchannel_logout(&used)
@@ -837,16 +847,6 @@ async fn signing_out_ends_the_session_and_gives_the_providers_sign_out_address()
         let session = flow
             .signed_in_with_sid(sid)
             .await;
-        let id_token = flow
-            .oidc
-            .session_manager
-            .validate_session_record(&session)
-            .await
-            .unwrap()
-            .oidc
-            .unwrap()
-            .id_token
-            .unwrap();
 
         let answer = sign_out_answer(
             flow.sign_out(path, Some(&session))
@@ -874,7 +874,15 @@ async fn signing_out_ends_the_session_and_gives_the_providers_sign_out_address()
             .query_pairs()
             .into_owned()
             .collect();
-        assert_eq!(query["id_token_hint"], id_token, "{path}: the hint is the session's own ID token");
+        let id_token = &query["id_token_hint"];
+        let hinted = jsonwebtoken::dangerous::insecure_decode::<Value>(id_token)
+            .unwrap()
+            .claims;
+        assert_eq!(
+            (&hinted["iss"], &hinted["aud"], &hinted["sid"]),
+            (&json!(flow.provider.issuer), &json!(CLIENT_ID), &json!(sid)),
+            "{path}: the hint is the ID token the provider issued for this sign-in"
+        );
         assert_eq!(query["client_id"], CLIENT_ID, "{path}");
         assert_eq!(query["post_logout_redirect_uri"], "https://gateway.example.com/?signed_out=1", "{path}");
         assert_eq!(query["state"].len(), 43, "{path}: a fresh random state");
@@ -887,10 +895,47 @@ async fn signing_out_ends_the_session_and_gives_the_providers_sign_out_address()
         assert!(
             !logs
                 .text()
-                .contains(&id_token),
+                .contains(id_token.as_str()),
             "{path}: the ID token reached the log"
         );
     }
+}
+
+#[tokio::test]
+async fn a_sign_out_with_only_the_session_cookie_still_sends_the_id_token_hint() {
+    let flow = Flow::new().await;
+    let session = flow
+        .signed_in_with_sid("op-session-1")
+        .await;
+
+    let answer = sign_out_answer(
+        flow.sign_out_with_cookie("/auth/logout", &session)
+            .await,
+    )
+    .await;
+
+    let address = url::Url::parse(
+        answer["end_session_url"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let hint = address
+        .query_pairs()
+        .find(|(name, _)| name == "id_token_hint")
+        .map(|(_, value)| value.into_owned())
+        .expect("the hint opened with the cookie's session token");
+    assert_eq!(
+        jsonwebtoken::dangerous::insecure_decode::<Value>(&hint)
+            .unwrap()
+            .claims["sid"],
+        "op-session-1"
+    );
+    assert!(
+        !flow
+            .session_is_live(&session)
+            .await
+    );
 }
 
 #[tokio::test]
@@ -1003,7 +1048,7 @@ async fn a_binding_stored_without_its_id_token_signs_out_with_no_hint() {
             "alice".into(),
             "user-1".into(),
             TermsSessionGate::AllowedAtLogin,
-            Some(OidcSessionBinding {
+            Some(OidcSignIn {
                 issuer: flow.provider.issuer.clone(),
                 subject: "user-1".to_string(),
                 sid: Some("op-session-1".to_string()),
@@ -1036,6 +1081,88 @@ async fn a_binding_stored_without_its_id_token_signs_out_with_no_hint() {
     );
 }
 
+/// The names of the query parameters of the provider sign-out address a sign-out answered with.
+fn sign_out_parameters(answer: &Value) -> Vec<String> {
+    url::Url::parse(
+        answer["end_session_url"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap()
+    .query_pairs()
+    .map(|(name, _)| name.into_owned())
+    .collect()
+}
+
+#[tokio::test]
+async fn a_sealed_id_token_that_does_not_open_signs_out_without_a_hint_and_still_ends_the_session() {
+    let flow = Flow::new().await;
+    let logs = FormattedLogs::capture();
+    let altered = flow
+        .signed_in_with_sid("op-session-1")
+        .await;
+    let sealed_for_another = flow
+        .signed_in_with_sid("op-session-2")
+        .await;
+    let other = flow
+        .signed_in_with_sid("op-session-3")
+        .await;
+    let other_record = flow
+        .oidc
+        .session_manager
+        .validate_session_record(&other)
+        .await
+        .unwrap();
+    let manager = &flow.oidc.session_manager;
+    manager
+        .edit_stored_session(&altered, |session| {
+            let binding = session.oidc.as_mut().unwrap();
+            let mut sealed = serde_json::to_value(&binding.sealed_id_token).unwrap();
+            let ciphertext = sealed["ciphertext"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let flipped = if ciphertext.starts_with('A') {
+                'B'
+            } else {
+                'A'
+            };
+            sealed["ciphertext"] = json!(format!("{flipped}{}", &ciphertext[1..]));
+            binding.sealed_id_token = serde_json::from_value(sealed).unwrap();
+        })
+        .await;
+    manager
+        .edit_stored_session(&sealed_for_another, |session| session.oidc = other_record.oidc.clone())
+        .await;
+
+    for session in [&altered, &sealed_for_another] {
+        let answer = sign_out_answer(
+            flow.sign_out("/oidc/logout", Some(session))
+                .await,
+        )
+        .await;
+
+        assert_eq!(sign_out_parameters(&answer), ["client_id", "state"]);
+        assert!(
+            !flow
+                .session_is_live(session)
+                .await,
+            "the session ends all the same"
+        );
+    }
+    let text = logs.text();
+    assert_eq!(
+        text.matches("sealed ID token did not open")
+            .count(),
+        2,
+        "{text}"
+    );
+    assert!(
+        !text.contains("eyJhbGci") && !text.contains(&altered) && !text.contains(&sealed_for_another),
+        "neither an ID token nor a session token reaches the log: {text}"
+    );
+}
+
 #[tokio::test]
 async fn a_session_from_another_provider_never_sends_its_id_token_to_this_one() {
     let flow = Flow::new().await;
@@ -1046,11 +1173,11 @@ async fn a_session_from_another_provider_never_sends_its_id_token_to_this_one() 
             "alice".into(),
             "user-1".into(),
             TermsSessionGate::AllowedAtLogin,
-            Some(OidcSessionBinding {
+            Some(OidcSignIn {
                 issuer: "https://idp.old.example".to_string(),
                 subject: "user-1".to_string(),
                 sid: Some("op-session-1".to_string()),
-                id_token: Some("the-old-providers-id-token".to_string()),
+                id_token: Some(zeroize::Zeroizing::new("the-old-providers-id-token".to_string())),
             }),
         )
         .await;
@@ -1082,11 +1209,11 @@ async fn a_provider_that_cannot_be_reached_leaves_the_sign_out_local() {
             "alice".into(),
             "user-1".into(),
             TermsSessionGate::AllowedAtLogin,
-            Some(OidcSessionBinding {
+            Some(OidcSignIn {
                 issuer: flow.provider.issuer.clone(),
                 subject: "user-1".to_string(),
                 sid: None,
-                id_token: Some("id-token".to_string()),
+                id_token: Some(zeroize::Zeroizing::new("id-token".to_string())),
             }),
         )
         .await;

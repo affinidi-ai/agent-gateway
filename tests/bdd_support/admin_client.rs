@@ -385,6 +385,19 @@ impl AdminApiClient {
         description: &str,
         policy: &str,
     ) -> Result<RecordedResponse> {
+        self.create_policy_definition_of_type_recorded(id, name, description, "agent_surface", policy)
+            .await
+    }
+
+    /// Create a policy definition of `policy_type` (`agent_surface` or `gateway`).
+    pub async fn create_policy_definition_of_type_recorded(
+        &self,
+        id: &str,
+        name: &str,
+        description: &str,
+        policy_type: &str,
+        policy: &str,
+    ) -> Result<RecordedResponse> {
         self.send_recorded_json(
             Method::POST,
             "/v1/policy-definitions",
@@ -392,7 +405,7 @@ impl AdminApiClient {
                 id: id.to_string(),
                 name: name.to_string(),
                 description: description.to_string(),
-                policy_type: "agent_surface".to_string(),
+                policy_type: policy_type.to_string(),
                 policy: policy.to_string(),
                 enabled: true,
                 created_at: chrono::Utc::now().to_rfc3339(),

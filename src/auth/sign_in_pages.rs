@@ -1,14 +1,23 @@
 //! What a browser sign-in through an identity provider (SAML or OpenID Connect) answers with:
 //! the hand-off page that stores the new session for the dashboard and navigates on, the readable
-//! error and throttle pages, and the allowlist of where a signed-in browser may be sent.
+//! error, throttle and not-a-page pages, and the allowlist of where a signed-in browser may be
+//! sent.
 
 use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Response},
 };
-use tracing::error;
+use tracing::{debug, error};
 
 use crate::auth::cli_login::CLI_AUTHORIZE_PATH;
+use crate::observability::loggable;
+
+/// What a browser says a request will be used for (Fetch Metadata).
+const SEC_FETCH_DEST: &str = "sec-fetch-dest";
+
+/// The headers a browser marks a speculative load with: `Sec-Purpose` (`prefetch`, or
+/// `prefetch;prerender`) and the older `Purpose`.
+const SPECULATION_HEADERS: [&str; 2] = ["sec-purpose", "purpose"];
 
 /// The dashboard's new access token form. Its query only presets the form, which the signed-in
 /// user still has to submit.
@@ -80,6 +89,61 @@ pub(crate) fn throttled_sign_in_page(retry_after: u64) -> Response {
     headers.insert(header::RETRY_AFTER, HeaderValue::from(retry_after));
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+
+/// The refusal of a sign-in request that is not a page the person opens: one the browser says is
+/// for something else (`Sec-Fetch-Dest` present and other than `document`), such as an image or
+/// frame another site embeds, or a speculative prefetch or prerender (`Sec-Purpose` or `Purpose`
+/// naming `prefetch` or `prerender`), which says `document`. The answer is a readable, uncached
+/// `400` page, logged at debug level with the reason `not_navigation` as a refused `sign_in`,
+/// since only such requests trigger it. Every sign-in route that spends the sign-in budget asks
+/// this first, so another site cannot spend a visitor's budget; a browser that sends none of these
+/// headers is served.
+pub(crate) fn not_navigation(
+    headers: &HeaderMap,
+    sign_in: &str,
+) -> Option<Response> {
+    let detail = refused_destination(headers).or_else(|| speculative_load(headers))?;
+    debug!(reason = "not_navigation", detail = %detail, "{sign_in} sign-in refused");
+    let mut response =
+        sign_in_error_page(StatusCode::BAD_REQUEST, "Sign-in failed", "Open the sign-in page to sign in.");
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Some(response)
+}
+
+/// Why `headers` say the request is not for a page: its `Sec-Fetch-Dest` other than `document`.
+fn refused_destination(headers: &HeaderMap) -> Option<String> {
+    let destination = headers
+        .get(SEC_FETCH_DEST)
+        .filter(|destination| destination.as_bytes() != b"document")?;
+    Some(format!("Sec-Fetch-Dest is {}", loggable::untrusted(&String::from_utf8_lossy(destination.as_bytes()))))
+}
+
+/// Why `headers` say the request is a speculative load: a [`SPECULATION_HEADERS`] value naming
+/// `prefetch` or `prerender`, in any case.
+fn speculative_load(headers: &HeaderMap) -> Option<String> {
+    SPECULATION_HEADERS
+        .iter()
+        .flat_map(|name| {
+            headers
+                .get_all(*name)
+                .iter()
+                .map(move |value| (*name, value))
+        })
+        .find(|(_, value)| {
+            let value = value
+                .as_bytes()
+                .to_ascii_lowercase();
+            value
+                .windows(b"prefetch".len())
+                .any(|window| window == b"prefetch")
+                || value
+                    .windows(b"prerender".len())
+                    .any(|window| window == b"prerender")
+        })
+        .map(|(name, value)| format!("{name} is {}", loggable::untrusted(&String::from_utf8_lossy(value.as_bytes()))))
 }
 
 fn js_string_literal(value: &str) -> String {
@@ -351,6 +415,82 @@ mod tests {
         let html = String::from_utf8(body.to_vec()).unwrap();
         assert!(html.contains("<h1>No &lt;access&gt;</h1>"), "{html}");
         assert!(html.contains("<p>a &amp; b</p>"), "{html}");
+    }
+
+    fn fetching_as(destination: Option<&str>) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        if let Some(destination) = destination {
+            headers.insert(SEC_FETCH_DEST, HeaderValue::from_str(destination).unwrap());
+        }
+        headers
+    }
+
+    #[tokio::test]
+    async fn a_request_the_browser_says_is_not_a_page_gets_an_uncached_400_page() {
+        for destination in ["image", "iframe", "empty", "Document"] {
+            let response = not_navigation(&fetching_as(Some(destination)), "SAML").expect(destination);
+
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{destination}");
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CACHE_CONTROL)
+                    .unwrap(),
+                "no-store"
+            );
+            assert!(
+                response
+                    .headers()
+                    .get(header::SET_COOKIE)
+                    .is_none()
+            );
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert!(String::from_utf8_lossy(&body).contains("Open the sign-in page to sign in."));
+        }
+    }
+
+    #[test]
+    fn a_page_load_or_a_request_without_fetch_metadata_is_served() {
+        assert!(not_navigation(&fetching_as(Some("document")), "OIDC").is_none());
+        assert!(not_navigation(&fetching_as(None), "OIDC").is_none());
+        let mut other_purpose = fetching_as(Some("document"));
+        other_purpose.insert("sec-purpose", HeaderValue::from_static("navigate"));
+        assert!(not_navigation(&other_purpose, "OIDC").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_speculative_prefetch_or_prerender_of_a_page_is_refused() {
+        for (header, value) in [
+            ("sec-purpose", "prefetch"),
+            ("sec-purpose", "prefetch;prerender"),
+            ("Sec-Purpose", "PREFETCH"),
+            ("purpose", "prefetch"),
+            ("purpose", "prerender"),
+        ] {
+            let mut headers = fetching_as(Some("document"));
+            headers.insert(header, HeaderValue::from_static(value));
+
+            let response = not_navigation(&headers, "SAML").unwrap_or_else(|| panic!("{header}: {value}"));
+
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{header}: {value}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_sign_in_request_is_logged_only_at_debug_level_with_its_header_escaped() {
+        let logs = crate::component_tests::helpers::formatted_logs::FormattedLogs::capture();
+
+        not_navigation(&fetching_as(Some("image")), "SAML").unwrap();
+        let mut forged = HeaderMap::new();
+        forged.insert("purpose", HeaderValue::from_static("prefetch x\"forged"));
+        not_navigation(&forged, "OIDC").unwrap();
+
+        let text = logs.text();
+        assert!(text.contains("SAML sign-in refused") && text.contains("OIDC sign-in refused"), "{text}");
+        assert!(text.contains("DEBUG") && !text.contains("WARN"), "{text}");
+        assert!(text.contains("reason=\"not_navigation\"") || text.contains("reason=not_navigation"), "{text}");
     }
 
     #[test]

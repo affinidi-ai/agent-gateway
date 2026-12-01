@@ -26,6 +26,13 @@ Feature: Live policy input capture of the gateway-level policy
     And the Capture view shows the "gateway" policy of surface "alpha" deciding "deny" on an input showing "/target/unallowed/path"
     And the Capture view shows the "gateway" policy of surface "alpha" decided by policy "bdd-gateway-path-policy"
 
+  Scenario: The Capture view shows the gateway caller rule refusing a caller without a verified identity
+    Given gateway "gateway-1" has a caller rule that refuses a caller without a verified identity
+    And the operator listens to the policy input of surface "alpha"
+    When the caller sends A2A request to the surface path "/example/target/allowed/path" in gateway "gateway-1"
+    Then the response status is 403
+    And the Capture view shows the "gateway caller rule" policy of surface "alpha" denying with reason "caller identity not proven"
+
   Scenario: The Capture view shows the gateway-level policy evaluating a call sent through a Transit Point
     Given external agent "agent-external"
     And surface "alpha" has direct A2A transit point "tr1" to agent "agent-external"

@@ -442,8 +442,8 @@ pub async fn update_user(
         caller.username,
     );
 
-    // If user was just approved, send welcome notification
-    if user_before.status == crate::auth::UserStatus::New
+    if !restored
+        && user_before.status == crate::auth::UserStatus::New
         && user_data.status == crate::auth::UserStatus::Approved
         && user_data.role != crate::auth::UserRole::Administrator
     {
@@ -721,12 +721,14 @@ async fn count_approved_administrators(storage: &PasskeyStorage) -> anyhow::Resu
 }
 
 /// The user management and avatar routes with the extensions their handlers read, as the gateway
-/// mounts them, for a caller already signed in as `caller_user_id`.
+/// mounts them, for a caller already signed in as `caller_user_id`, sending notifications to
+/// `notifications`.
 #[cfg(test)]
 pub(crate) fn user_routes_for_tests(
     storage: Arc<PasskeyStorage>,
     sessions: Arc<crate::auth::session::SessionManager>,
     tokens: Option<Arc<dyn crate::auth_manager::pat::PatAuthenticator>>,
+    notifications: Option<Arc<crate::integrations::FileSystemNotificationStore>>,
     caller_user_id: &str,
 ) -> axum::Router {
     axum::Router::new()
@@ -737,7 +739,7 @@ pub(crate) fn user_routes_for_tests(
         .layer(Extension(sessions))
         .layer(Extension(storage))
         .layer(Extension(Arc::new(RbacConfig::default())))
-        .layer(Extension(None::<Arc<crate::integrations::FileSystemNotificationStore>>))
+        .layer(Extension(notifications))
         .layer(Extension(None::<Arc<MetricsStore>>))
         .layer(Extension(caller_user_id.to_string()))
 }
@@ -1158,6 +1160,7 @@ mod tests {
         struct Fixture {
             storage: Arc<PasskeyStorage>,
             sessions: Arc<SessionManager>,
+            notifications: Arc<crate::integrations::FileSystemNotificationStore>,
             dir: tempfile::TempDir,
         }
 
@@ -1183,9 +1186,21 @@ mod tests {
                 .save_user(&mk_user(ADMIN, UserRole::Administrator, UserStatus::Approved, true))
                 .await
                 .unwrap();
+            let notifications = Arc::new(
+                crate::integrations::FileSystemNotificationStore::new(
+                    dir.path()
+                        .join("notifications"),
+                    dir.path()
+                        .join("notification_templates"),
+                    None,
+                )
+                .await
+                .unwrap(),
+            );
             Fixture {
                 storage,
                 sessions: Arc::new(SessionManager::new()),
+                notifications,
                 dir,
             }
         }
@@ -1215,10 +1230,16 @@ mod tests {
                 caller: &str,
                 request: Request<Body>,
             ) -> (StatusCode, Value) {
-                let response = user_routes_for_tests(self.storage.clone(), self.sessions.clone(), tokens, caller)
-                    .oneshot(request)
-                    .await
-                    .unwrap();
+                let response = user_routes_for_tests(
+                    self.storage.clone(),
+                    self.sessions.clone(),
+                    tokens,
+                    Some(self.notifications.clone()),
+                    caller,
+                )
+                .oneshot(request)
+                .await
+                .unwrap();
                 let status = response.status();
                 let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
                     .await
@@ -1315,6 +1336,19 @@ mod tests {
                     .load_user_by_id(user_id)
                     .await
                     .unwrap()
+            }
+
+            /// The notifications `user_id` has been sent.
+            async fn notifications_of(
+                &self,
+                user_id: &str,
+            ) -> usize {
+                use crate::integrations::NotificationStore;
+                self.notifications
+                    .list_for_user(user_id, true)
+                    .await
+                    .unwrap()
+                    .len()
             }
 
             fn avatar_file(
@@ -1651,6 +1685,78 @@ mod tests {
                     .revoked_for()
                     .is_empty()
             );
+        }
+
+        /// The `user.approved` events raised for `user_id`.
+        fn approvals_of(user_id: &str) -> usize {
+            crate::integrations::delivery::dispatch::dispatched::with("USER_ID", user_id)
+                .iter()
+                .filter(|event| *event == "user.approved")
+                .count()
+        }
+
+        #[tokio::test]
+        async fn approving_a_user_awaiting_approval_sends_one_welcome_and_raises_approved_once() {
+            let fixture = fixture().await;
+            let user_id = format!("awaiting-{}", uuid::Uuid::new_v4());
+            fixture
+                .member(&user_id, UserStatus::New, false)
+                .await;
+
+            let status = fixture
+                .set_status(None, &user_id, "approved")
+                .await;
+
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                fixture
+                    .notifications_of(&user_id)
+                    .await,
+                1,
+                "the welcome notification"
+            );
+            assert_eq!(approvals_of(&user_id), 1);
+        }
+
+        #[tokio::test]
+        async fn restoring_a_kept_record_set_to_new_sends_no_welcome_and_raises_approved_once() {
+            let fixture = fixture().await;
+            let user_id = format!("kept-new-{}", uuid::Uuid::new_v4());
+            fixture
+                .member(&user_id, UserStatus::Approved, true)
+                .await;
+            fixture
+                .storage
+                .delete_user(&user_id)
+                .await
+                .unwrap();
+            assert_eq!(
+                fixture
+                    .set_status(None, &user_id, "new")
+                    .await,
+                StatusCode::OK
+            );
+            let kept = fixture
+                .stored(&user_id)
+                .await
+                .unwrap();
+            assert_eq!(kept.status, UserStatus::New);
+            assert!(kept.deleted_at.is_some(), "setting the status alone leaves the record deleted");
+
+            let (status, body) = fixture
+                .update(None, &user_id, serde_json::json!({ "status": "approved", "restore": true }))
+                .await;
+
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!((body["status"].as_str(), body["deleted"].as_bool()), (Some("approved"), Some(false)));
+            assert_eq!(
+                fixture
+                    .notifications_of(&user_id)
+                    .await,
+                0,
+                "a restore sends no welcome notification"
+            );
+            assert_eq!(approvals_of(&user_id), 1);
         }
 
         #[tokio::test]

@@ -196,6 +196,7 @@ class SessionManager {
   private static readonly SESSION_EXPIRED_KEY = 'session_expired';
   private leaving = false;
   private signingOut = false;
+  private expiring = false;
 
   didSessionExpire(): boolean {
     return sessionStorage.getItem(SessionManager.SESSION_EXPIRED_KEY) === SessionManager.YES_VALUE;
@@ -294,12 +295,37 @@ class SessionManager {
     sessionStorage.removeItem('session_token');
   }
 
+  /**
+   * End a session that timed out: report it expired, end it with one `logout()` and reload. Runs
+   * once: a second call while it is under way does nothing. When a sign-out started meanwhile, it
+   * does not reload, and a later expiry may run again.
+   */
   expireSession(): void {
-    if (this.leaving || this.signingOut) return;
+    if (this.leaving || this.signingOut || this.expiring) return;
+    this.expiring = true;
     this.setSessionExpiredError();
     this.logout().finally(() => {
-      if (!this.leaving && !this.signingOut) window.location.reload();
+      if (!this.leaving && !this.signingOut) {
+        window.location.reload();
+      } else {
+        this.expiring = false;
+      }
     });
+  }
+
+  /**
+   * The server has already ended this session (the dashboard WebSocket was closed for it): report
+   * it expired, forget the token and reload, so the dashboard checks again who is signed in. It
+   * sends no logout request: in a tab that relies on the shared session cookie, that request would
+   * name, and end, a newer session the person opened in another window. Runs once, and does nothing
+   * while a sign-out is under way or an expiry already is.
+   */
+  sessionEnded(): void {
+    if (this.leaving || this.signingOut || this.expiring) return;
+    this.expiring = true;
+    this.setSessionExpiredError();
+    this.forgetSessionToken();
+    window.location.reload();
   }
 }
 

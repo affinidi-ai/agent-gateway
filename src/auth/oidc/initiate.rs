@@ -14,8 +14,8 @@ use axum::{
 use serde::Deserialize;
 use url::{Position, Url};
 
-use super::handlers::{OidcState, Refusal, not_navigation, refused, start_sign_in, throttled};
-use crate::auth::sign_in_pages::is_allowed_return_target;
+use super::handlers::{OidcState, Refusal, SIGN_IN, refused, start_sign_in, throttled};
+use crate::auth::sign_in_pages::{is_allowed_return_target, not_navigation};
 use crate::source_auth::client_ip::ClientIp;
 
 /// The longest `login_hint` passed on to the provider, in characters.
@@ -39,7 +39,7 @@ pub async fn oidc_initiate(
     headers: HeaderMap,
     Form(params): Form<InitiateParams>,
 ) -> Response {
-    if let Some(refusal) = not_navigation(&headers) {
+    if let Some(refusal) = not_navigation(&headers, SIGN_IN) {
         return refusal;
     }
     if let Some(throttled) = throttled(&oidc, client_ip.map(|Extension(ClientIp(ip))| ip)) {

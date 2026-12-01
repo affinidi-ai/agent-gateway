@@ -62,6 +62,72 @@ allow if {{
     )
 }
 
+/// A gateway policy that allows every request and whose caller rule refuses a caller
+/// without a verified identity.
+pub fn build_gateway_verified_caller_rule_policy() -> String {
+    r#"package gateway.policy
+
+default allow := true
+
+caller_deny contains "caller identity not proven" if {
+    not input.extension_identity.verified
+}
+"#
+    .to_string()
+}
+
+/// A gateway policy that allows every request and whose caller rule compiles but fails to
+/// evaluate for every input: `concat` of a value that is not an array.
+pub fn build_gateway_failing_caller_rule_policy() -> String {
+    r#"package gateway.policy
+
+default allow := true
+
+caller_deny contains msg if {
+    msg := concat(", ", input.http.method)
+}
+"#
+    .to_string()
+}
+
+/// A gateway policy that allows every request and whose caller rule admits only a caller
+/// proven by an identity presentation from one of the connection's issuers (`vp`).
+pub fn build_gateway_connection_presentation_caller_rule_policy() -> String {
+    r#"package gateway.policy
+
+default allow := true
+
+caller_deny contains "caller not presented by a connection issuer" if {
+    input.extension_identity.verification != "vp"
+}
+
+caller_deny contains "caller not presented by a connection issuer" if {
+    not input.extension_identity
+}
+"#
+    .to_string()
+}
+
+/// A gateway policy that allows every request and whose caller rule refuses a caller
+/// whose identity credential was not issued by `issuer`.
+pub fn build_gateway_issuer_caller_rule_policy(issuer: &str) -> String {
+    let issuer_literal = serde_json::to_string(issuer).expect("an issuer DID should serialize");
+    format!(
+        r#"package gateway.policy
+
+default allow := true
+
+caller_deny contains "credential issuer not trusted" if {{
+    input.agent.identity_issuer_did != {issuer_literal}
+}}
+
+caller_deny contains "credential issuer not trusted" if {{
+    not input.agent.identity_issuer_did
+}}
+"#
+    )
+}
+
 pub fn build_surface_response_content_type_policy(allowed_content_type: &str) -> String {
     let allowed_content_type_literal =
         serde_json::to_string(allowed_content_type).expect("allowed content type should serialize");

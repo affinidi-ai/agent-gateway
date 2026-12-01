@@ -329,9 +329,11 @@ export function describeEntry(entry: AuditEntry, userName?: UserNameResolver): E
     const variantPhrase = surfaceVariantPhrase(entry.surface_variant);
     // A gateway policy is the same for every surface and variant: name where it applied, never
     // as a policy of that variant.
+    const gatewayPolicy =
+      pd.stage === 'caller' ? 'Caller rule of gateway-wide policy' : 'Gateway-wide policy';
     const summary =
       pd.scope === 'gateway'
-        ? `Gateway-wide policy “${policyName}”${flow}${surface ? `, applied to ${surface}` : ''}${
+        ? `${gatewayPolicy} “${policyName}”${flow}${surface ? `, applied to ${surface}` : ''}${
             variantPhrase ? `, ${variantPhrase.replace(/^on variant /, 'variant ')}` : ''
           }.`
         : `${scopeLabel(pd.scope)} policy “${policyName}”${flow}${variantPhrase ? `, ${variantPhrase}` : ''}.`;

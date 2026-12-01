@@ -1428,21 +1428,6 @@ async fn transit_point_has_refused_the_transit_token(
     assert_eq!(status, 401, "Transit Point {transit_point:?} must refuse the transit token first");
 }
 
-/// Waits up to 10 seconds for the gateway log to record the transit token key replaced on disk.
-#[given("the gateway has replaced its transit token key with the one on disk")]
-async fn gateway_has_replaced_its_transit_token_key(world: &mut SurfaceWorld) {
-    const REPLACED: &str = "Transit token signing key replaced on disk";
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !crate::steps::then::gateway_log(world).contains(REPLACED) {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the gateway log must record {REPLACED:?}:\n{}",
-            crate::steps::then::gateway_log(world)
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-}
-
 #[given(expr = "managed agent {string} holds a transit token whose signature was altered")]
 async fn managed_agent_holds_a_transit_token_with_an_altered_signature(
     world: &mut SurfaceWorld,
@@ -3651,6 +3636,23 @@ fn role_is_granted(
         .surface_config
         .rbac_permissions
         .push((feature, role));
+}
+
+#[given("rbac.json is not valid JSON")]
+fn rbac_json_is_not_valid_json(world: &mut SurfaceWorld) {
+    world
+        .surface_config
+        .rbac_file_text = Some("{ not json".to_string());
+    world
+        .surface_config
+        .keeps_gateway_log = true;
+}
+
+#[given("there is no rbac.json")]
+fn there_is_no_rbac_json(world: &mut SurfaceWorld) {
+    world
+        .surface_config
+        .keeps_gateway_log = true;
 }
 
 #[given(expr = "operator {string} has the {string} role")]

@@ -15,8 +15,9 @@ use crate::jwt_bearer::errors::JwtBearerError;
 
 /// Clock skew allowed on `exp` and `iat`.
 const LEEWAY_SECS: u64 = 60;
-/// The longest `sub`, `sid` or `jti` accepted.
-const MAX_IDENTIFIER_CLAIM_LEN: usize = 255;
+/// The longest `sub`, `sid` or `jti` accepted, in bytes: OpenID Connect allows a `sub` of at most
+/// 255 ASCII characters, one byte each.
+const MAX_IDENTIFIER_CLAIM_BYTES: usize = 255;
 /// The event a logout token must carry.
 const BACKCHANNEL_LOGOUT_EVENT: &str = "http://schemas.openid.net/event/backchannel-logout";
 /// Most logout token ids remembered at once; at the cap the one that would be forgotten soonest
@@ -283,17 +284,17 @@ fn string_claim(
         .map(str::to_string)
 }
 
-/// An optional claim that, when present, must be a string of 1 to 255 characters.
+/// An optional claim that, when present, must be a string of 1 to 255 bytes.
 fn short_string_claim(
     claims: &Map<String, Value>,
     name: &str,
 ) -> Result<Option<String>, String> {
     match claims.get(name) {
         None => Ok(None),
-        Some(Value::String(value)) if !value.is_empty() && value.len() <= MAX_IDENTIFIER_CLAIM_LEN => {
+        Some(Value::String(value)) if !value.is_empty() && value.len() <= MAX_IDENTIFIER_CLAIM_BYTES => {
             Ok(Some(value.clone()))
         }
-        Some(_) => Err(format!("{name} must be a string of 1 to {MAX_IDENTIFIER_CLAIM_LEN} characters")),
+        Some(_) => Err(format!("{name} must be a string of 1 to {MAX_IDENTIFIER_CLAIM_BYTES} bytes")),
     }
 }
 
@@ -398,7 +399,7 @@ fn check_claims(
     }
 
     if short_string_claim(claims, "sub")?.is_none() {
-        return Err(format!("sub must be a string of 1 to {MAX_IDENTIFIER_CLAIM_LEN} characters"));
+        return Err(format!("sub must be a string of 1 to {MAX_IDENTIFIER_CLAIM_BYTES} bytes"));
     }
     short_string_claim(claims, "sid").map(|_| ())
 }
@@ -735,22 +736,23 @@ mod tests {
     }
 
     #[test]
-    fn the_subject_must_be_a_short_non_empty_string() {
-        assert!(checked(json!({ "sub": "" })).is_err());
-        assert!(checked(json!({ "sub": "x".repeat(256) })).is_err());
-        assert!(checked(json!({ "sub": 42 })).is_err());
+    fn the_subject_must_be_a_non_empty_string_of_at_most_255_bytes() {
         assert!(checked(json!({ "sub": "x".repeat(255) })).is_ok());
+        assert!(checked(json!({ "sub": format!("{}x", "é".repeat(127)) })).is_ok(), "255 bytes");
+        for sub in [json!(""), json!("x".repeat(256)), json!("é".repeat(128)), json!(42)] {
+            assert_eq!(checked(json!({ "sub": sub })).unwrap_err(), "sub must be a string of 1 to 255 bytes", "{sub}");
+        }
     }
 
     #[test]
-    fn an_id_token_sid_must_be_a_short_non_empty_string_when_present() {
+    fn an_id_token_sid_must_be_a_non_empty_string_of_at_most_255_bytes_when_present() {
         assert!(checked(json!({ "sid": "op-session-1" })).is_ok());
         assert!(checked(json!({ "sid": "x".repeat(255) })).is_ok());
-        for sid in [json!(""), json!("x".repeat(256)), json!(7), json!(["op-session-1"])] {
+        for sid in [json!(""), json!("x".repeat(256)), json!("é".repeat(128)), json!(7), json!(["op-session-1"])] {
             assert!(
                 checked(json!({ "sid": sid }))
                     .unwrap_err()
-                    .contains("sid must be a string of 1 to 255 characters"),
+                    .contains("sid must be a string of 1 to 255 bytes"),
                 "{sid}"
             );
         }
@@ -778,7 +780,7 @@ mod tests {
             issuer: "https://idp.example.com".to_string(),
             subject: "user-1".to_string(),
             sid: sid.map(str::to_string),
-            id_token: None,
+            sealed_id_token: None,
         }
     }
 
@@ -908,9 +910,11 @@ mod tests {
             (json!({ "nonce": "n" }), "nonce"),
             (json!({ "sub": null, "sid": null }), "neither sub nor sid"),
             (json!({ "sid": "" }), "sid must be a string"),
-            (json!({ "sub": "x".repeat(256) }), "sub must be a string"),
+            (json!({ "sub": "x".repeat(256) }), "sub must be a string of 1 to 255 bytes"),
+            (json!({ "sid": "é".repeat(128) }), "sid must be a string of 1 to 255 bytes"),
             (json!({ "jti": null }), "jti is missing"),
-            (json!({ "jti": 7 }), "jti must be a string"),
+            (json!({ "jti": 7 }), "jti must be a string of 1 to 255 bytes"),
+            (json!({ "jti": "x".repeat(256) }), "jti must be a string of 1 to 255 bytes"),
             (json!({ "iat": null }), "iat is missing"),
             (json!({ "iat": chrono::Utc::now().timestamp() + 600 }), "iat is in the future"),
             (json!({ "azp": "another-client" }), "azp is not this client"),

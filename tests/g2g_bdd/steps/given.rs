@@ -23,9 +23,11 @@ use crate::bdd_support::mcp_consent::{ConsentRequest, complete_consent, open_con
 use crate::bdd_support::mediator::Mediator as _;
 use crate::bdd_support::oidc::{OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_ISSUER, OidcProvider};
 use crate::bdd_support::policies::{
-    build_gateway_deny_all_policy, build_gateway_deny_unverified_source_auth_policy, build_mcp_tool_allow_policy,
-    build_surface_deny_target_trust_check_errors_policy, build_surface_identity_binding_issuer_policy,
-    build_surface_require_agent_did_policy, build_transit_point_partner_policy,
+    build_gateway_connection_presentation_caller_rule_policy, build_gateway_deny_all_policy,
+    build_gateway_deny_unverified_source_auth_policy, build_gateway_verified_caller_rule_policy,
+    build_mcp_tool_allow_policy, build_surface_deny_target_trust_check_errors_policy,
+    build_surface_identity_binding_issuer_policy, build_surface_require_agent_did_policy,
+    build_transit_point_partner_policy,
 };
 use crate::world::{FabricLink, G2gWorld, McpCaller, TransitPointLink, trust_issuer_on_connection};
 
@@ -743,6 +745,30 @@ pub async fn gateway_rejects_all_fabric_callers(
         .topology
         .gateway_policies
         .insert(gw_index, build_gateway_deny_all_policy());
+}
+
+#[given(expr = "gateway {int} has a caller rule that refuses a caller without a verified identity")]
+pub async fn gateway_caller_rule_refuses_unverified_callers(
+    world: &mut G2gWorld,
+    gw_index: usize,
+) {
+    world
+        .topology
+        .gateway_policies
+        .insert(gw_index, build_gateway_verified_caller_rule_policy());
+}
+
+#[given(
+    expr = "gateway {int} has a caller rule that admits only callers verified by a presentation from a connection issuer"
+)]
+pub async fn gateway_caller_rule_admits_only_connection_presentations(
+    world: &mut G2gWorld,
+    gw_index: usize,
+) {
+    world
+        .topology
+        .gateway_policies
+        .insert(gw_index, build_gateway_connection_presentation_caller_rule_policy());
 }
 
 #[given(regex = r"^gateway (\d+) has a Gateway-level policy that denies unverified callers$")]

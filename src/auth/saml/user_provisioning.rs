@@ -88,7 +88,6 @@ pub async fn provision_user_from_saml(
     storage: &PasskeyStorage,
     all_attributes: &SamlAttributes,
     config: &SamlConfig,
-    avatars_storage_path: &str,
 ) -> Result<Provisioned> {
     let attributes: HashMap<String, String> = all_attributes
         .iter()
@@ -262,44 +261,54 @@ pub async fn provision_user_from_saml(
         (user, SignInChange::Created)
     };
 
-    // Save user first (don't block login on avatar fetch)
     storage
         .save_user(&user)
         .await?;
 
     drop(user_write_guard);
 
-    // Fetch avatar synchronously before returning
-    if let Some(graph_config) = &config.graph_api
-        && graph_config.fetch_avatar
-    {
-        if let Some(user_email) = email.clone() {
-            let user_id = user.user_id.clone();
-            let graph_config = graph_config.clone();
-            let avatars_storage_path = avatars_storage_path.to_string();
-            if let Some(avatar_filename) =
-                fetch_and_save_avatar(&graph_config, &user_email, &user_id, &avatars_storage_path).await
-            {
-                let relative_avatar_path = format!("avatars/{}", avatar_filename);
-                match storage
-                    .set_avatar_if_approved(&user_id, relative_avatar_path.clone())
-                    .await
-                {
-                    Ok(true) => info!("Successfully updated user {} with avatar: {}", user_id, relative_avatar_path),
-                    Ok(false) => {
-                        storage
-                            .remove_uploaded_avatar(&user_id, &relative_avatar_path)
-                            .await
-                    }
-                    Err(e) => warn!("Failed to update user with avatar path: {}", e),
-                }
-            }
-        } else {
-            warn!("Cannot fetch avatar: user has no email address");
-        }
-    }
-
     Ok(Provisioned { user, change })
+}
+
+/// Fetch `user`'s avatar from Microsoft Graph when `saml.json` asks for it, and keep it while the
+/// user is still approved. Best effort: a failure is logged and never refuses the sign-in. Called
+/// once the sign-in has saved the user and raised its events, so this network call never stands
+/// between the two.
+pub async fn fetch_avatar(
+    storage: &PasskeyStorage,
+    config: &SamlConfig,
+    user: &UserData,
+    avatars_storage_path: &str,
+) {
+    let Some(graph_config) = config
+        .graph_api
+        .as_ref()
+        .filter(|graph_config| graph_config.fetch_avatar)
+    else {
+        return;
+    };
+    let Some(user_email) = user.email.as_deref() else {
+        warn!("Cannot fetch avatar: user has no email address");
+        return;
+    };
+    let user_id = &user.user_id;
+    let Some(avatar_filename) = fetch_and_save_avatar(graph_config, user_email, user_id, avatars_storage_path).await
+    else {
+        return;
+    };
+    let relative_avatar_path = format!("avatars/{}", avatar_filename);
+    match storage
+        .set_avatar_if_approved(user_id, relative_avatar_path.clone())
+        .await
+    {
+        Ok(true) => info!("Successfully updated user {} with avatar: {}", user_id, relative_avatar_path),
+        Ok(false) => {
+            storage
+                .remove_uploaded_avatar(user_id, &relative_avatar_path)
+                .await
+        }
+        Err(e) => warn!("Failed to update user with avatar path: {}", e),
+    }
 }
 
 /// The username a SAML user gets: the asserted one, or the SAML user ID when another user holds
@@ -382,7 +391,13 @@ async fn fetch_and_save_avatar(
     user_id: &str,
     avatars_storage_path: &str,
 ) -> Option<String> {
-    let graph_client = GraphApiClient::new(graph_config.clone());
+    let graph_client = match GraphApiClient::new(graph_config.clone()) {
+        Ok(graph_client) => graph_client,
+        Err(e) => {
+            warn!(%user_id, error = %e, "Failed to fetch avatar");
+            return None;
+        }
+    };
 
     match graph_client
         .fetch_user_avatar(user_email)
@@ -471,13 +486,10 @@ mod tests {
         config.default_role = Some("user".to_string());
         let first_attributes = saml_attributes("saml-user-1", "first-user");
         let second_attributes = saml_attributes("saml-user-2", "second-user");
-        let avatars_storage_path = avatars_path
-            .to_string_lossy()
-            .into_owned();
 
         let (first_result, second_result) = tokio::join!(
-            provision_user_from_saml(&storage, &first_attributes, &config, &avatars_storage_path),
-            provision_user_from_saml(&storage, &second_attributes, &config, &avatars_storage_path),
+            provision_user_from_saml(&storage, &first_attributes, &config),
+            provision_user_from_saml(&storage, &second_attributes, &config),
         );
 
         first_result.unwrap();
@@ -514,22 +526,19 @@ mod tests {
         );
     }
 
-    async fn user_storage(dir: &tempfile::TempDir) -> (PasskeyStorage, String) {
-        let avatars = dir
-            .path()
-            .join("avatars")
-            .to_string_lossy()
-            .into_owned();
-        let storage = PasskeyStorage::new(
+    async fn user_storage(dir: &tempfile::TempDir) -> PasskeyStorage {
+        PasskeyStorage::new(
             dir.path()
                 .join("users")
                 .to_string_lossy()
                 .into_owned(),
-            avatars.clone(),
+            dir.path()
+                .join("avatars")
+                .to_string_lossy()
+                .into_owned(),
         )
         .await
-        .unwrap();
-        (storage, avatars)
+        .unwrap()
     }
 
     fn with_role(
@@ -543,12 +552,11 @@ mod tests {
     #[tokio::test]
     async fn the_first_sign_in_creates_the_user() {
         let dir = tempdir().unwrap();
-        let (storage, avatars) = user_storage(&dir).await;
+        let storage = user_storage(&dir).await;
 
-        let provisioned =
-            provision_user_from_saml(&storage, &saml_attributes("saml-1", "jane"), &test_saml_config(), &avatars)
-                .await
-                .unwrap();
+        let provisioned = provision_user_from_saml(&storage, &saml_attributes("saml-1", "jane"), &test_saml_config())
+            .await
+            .unwrap();
 
         assert!(matches!(provisioned.change, SignInChange::Created));
     }
@@ -556,27 +564,23 @@ mod tests {
     #[tokio::test]
     async fn a_later_sign_in_reports_the_user_as_it_was_before() {
         let dir = tempdir().unwrap();
-        let (storage, avatars) = user_storage(&dir).await;
+        let storage = user_storage(&dir).await;
         let mut config = test_saml_config();
         config.default_role = Some("user".to_string());
         config
             .role_mapping
             .insert("gw-power".to_string(), "poweruser".to_string());
-        provision_user_from_saml(&storage, &saml_attributes("saml-admin", "admin"), &config, &avatars)
+        provision_user_from_saml(&storage, &saml_attributes("saml-admin", "admin"), &config)
             .await
             .unwrap();
-        provision_user_from_saml(&storage, &saml_attributes("saml-1", "jane"), &config, &avatars)
+        provision_user_from_saml(&storage, &saml_attributes("saml-1", "jane"), &config)
             .await
             .unwrap();
 
-        let second = provision_user_from_saml(
-            &storage,
-            &with_role(saml_attributes("saml-1", "jane"), "gw-power"),
-            &config,
-            &avatars,
-        )
-        .await
-        .unwrap();
+        let second =
+            provision_user_from_saml(&storage, &with_role(saml_attributes("saml-1", "jane"), "gw-power"), &config)
+                .await
+                .unwrap();
 
         match &second.change {
             SignInChange::Updated { previous } => {
@@ -591,12 +595,12 @@ mod tests {
     #[tokio::test]
     async fn the_primary_administrator_keeps_the_role_whatever_the_idp_sends() {
         let dir = tempdir().unwrap();
-        let (storage, avatars) = user_storage(&dir).await;
+        let storage = user_storage(&dir).await;
         let mut config = test_saml_config();
         config
             .role_mapping
             .insert("gw-all".to_string(), "user".to_string());
-        let first = provision_user_from_saml(&storage, &saml_attributes("saml-admin", "admin"), &config, &avatars)
+        let first = provision_user_from_saml(&storage, &saml_attributes("saml-admin", "admin"), &config)
             .await
             .unwrap();
         assert!(first.user.is_primary);
@@ -605,7 +609,7 @@ mod tests {
         for attributes in
             [saml_attributes("saml-admin", "admin"), with_role(saml_attributes("saml-admin", "admin"), "gw-all")]
         {
-            let again = provision_user_from_saml(&storage, &attributes, &config, &avatars)
+            let again = provision_user_from_saml(&storage, &attributes, &config)
                 .await
                 .unwrap();
 
@@ -617,14 +621,14 @@ mod tests {
     #[tokio::test]
     async fn a_profile_attribute_with_two_values_takes_the_first_for_a_new_user() {
         let dir = tempdir().unwrap();
-        let (storage, avatars) = user_storage(&dir).await;
+        let storage = user_storage(&dir).await;
         let mapping = SamlAttributeMapping::default();
         let mut attributes = saml_attributes("saml-1", "jane");
         attributes.insert(mapping.email, vec!["first@example.test".to_string(), "second@example.test".to_string()]);
         attributes.insert(mapping.department, vec!["Platform".to_string(), "Sales".to_string()]);
         attributes.insert(mapping.job_title, vec!["Engineer".to_string(), "Manager".to_string()]);
 
-        let user = provision_user_from_saml(&storage, &attributes, &test_saml_config(), &avatars)
+        let user = provision_user_from_saml(&storage, &attributes, &test_saml_config())
             .await
             .unwrap()
             .user;
@@ -637,17 +641,17 @@ mod tests {
     #[tokio::test]
     async fn a_profile_attribute_keeps_the_stored_value_while_the_idp_still_sends_it() {
         let dir = tempdir().unwrap();
-        let (storage, avatars) = user_storage(&dir).await;
+        let storage = user_storage(&dir).await;
         let mapping = SamlAttributeMapping::default();
         let mut attributes = saml_attributes("saml-1", "jane");
         attributes.insert(mapping.department.clone(), vec!["Sales".to_string()]);
-        let first = provision_user_from_saml(&storage, &attributes, &test_saml_config(), &avatars)
+        let first = provision_user_from_saml(&storage, &attributes, &test_saml_config())
             .await
             .unwrap();
         assert!(first.user.is_primary);
 
         attributes.insert(mapping.department.clone(), vec!["Platform".to_string(), "Sales".to_string()]);
-        let kept = provision_user_from_saml(&storage, &attributes, &test_saml_config(), &avatars)
+        let kept = provision_user_from_saml(&storage, &attributes, &test_saml_config())
             .await
             .unwrap();
         assert_eq!(
@@ -659,7 +663,7 @@ mod tests {
         assert_eq!(kept.user.user_id, first.user.user_id);
 
         attributes.insert(mapping.department, vec!["Platform".to_string(), "Legal".to_string()]);
-        let replaced = provision_user_from_saml(&storage, &attributes, &test_saml_config(), &avatars)
+        let replaced = provision_user_from_saml(&storage, &attributes, &test_saml_config())
             .await
             .unwrap();
         assert_eq!(
@@ -674,12 +678,12 @@ mod tests {
     #[tokio::test]
     async fn the_primary_administrator_signs_in_whatever_profile_values_are_sent() {
         let dir = tempdir().unwrap();
-        let (storage, avatars) = user_storage(&dir).await;
+        let storage = user_storage(&dir).await;
         let mapping = SamlAttributeMapping::default();
         let mut attributes = saml_attributes("saml-admin", "admin");
         attributes.insert(mapping.email, vec!["a@example.test".to_string(), "b@example.test".to_string()]);
 
-        let provisioned = provision_user_from_saml(&storage, &attributes, &test_saml_config(), &avatars)
+        let provisioned = provision_user_from_saml(&storage, &attributes, &test_saml_config())
             .await
             .unwrap();
 
@@ -696,15 +700,15 @@ mod tests {
     #[tokio::test]
     async fn a_name_id_equal_to_another_users_stored_key_does_not_land_on_that_account() {
         let dir = tempdir().unwrap();
-        let (storage, avatars) = user_storage(&dir).await;
+        let storage = user_storage(&dir).await;
         let config = mapped_config();
-        let owner = provision_user_from_saml(&storage, &saml_attributes("shared-key", "owner"), &config, &avatars)
+        let owner = provision_user_from_saml(&storage, &saml_attributes("shared-key", "owner"), &config)
             .await
             .unwrap();
         let mut attributes = with_role(saml_attributes("newcomer-id", "newcomer"), "gw-admins");
         attributes.insert("NameID".to_string(), vec!["shared-key".to_string()]);
 
-        let newcomer = provision_user_from_saml(&storage, &attributes, &config, &avatars)
+        let newcomer = provision_user_from_saml(&storage, &attributes, &config)
             .await
             .unwrap();
 
@@ -729,18 +733,18 @@ mod tests {
     #[tokio::test]
     async fn two_emails_with_no_username_attribute_sign_in_and_the_username_follows_the_stored_email() {
         let dir = tempdir().unwrap();
-        let (storage, avatars) = user_storage(&dir).await;
+        let storage = user_storage(&dir).await;
         let mapping = SamlAttributeMapping::default();
         let mut attributes = saml_attributes("saml-1", "jane");
         attributes.remove(&mapping.username);
         attributes.insert(mapping.email.clone(), vec!["old@example.test".to_string()]);
-        let first = provision_user_from_saml(&storage, &attributes, &test_saml_config(), &avatars)
+        let first = provision_user_from_saml(&storage, &attributes, &test_saml_config())
             .await
             .unwrap();
         assert_eq!(first.user.username, "old@example.test");
 
         attributes.insert(mapping.email, vec!["new@example.test".to_string(), "old@example.test".to_string()]);
-        let again = provision_user_from_saml(&storage, &attributes, &test_saml_config(), &avatars)
+        let again = provision_user_from_saml(&storage, &attributes, &test_saml_config())
             .await
             .unwrap();
 
@@ -751,7 +755,7 @@ mod tests {
     #[tokio::test]
     async fn a_username_mapped_to_the_email_claim_follows_the_kept_email_whatever_addresses_are_sent() {
         let dir = tempdir().unwrap();
-        let (storage, avatars) = user_storage(&dir).await;
+        let storage = user_storage(&dir).await;
         let mut config = test_saml_config();
         config
             .attribute_mapping
@@ -765,13 +769,13 @@ mod tests {
             .clone();
         let mut attributes = saml_attributes("saml-1", "jane");
         attributes.insert(email.clone(), vec!["primary@example.test".to_string()]);
-        let first = provision_user_from_saml(&storage, &attributes, &config, &avatars)
+        let first = provision_user_from_saml(&storage, &attributes, &config)
             .await
             .unwrap();
         assert_eq!(first.user.username, "primary@example.test");
 
         attributes.insert(email, vec!["alias@example.test".to_string(), "primary@example.test".to_string()]);
-        let again = provision_user_from_saml(&storage, &attributes, &config, &avatars)
+        let again = provision_user_from_saml(&storage, &attributes, &config)
             .await
             .unwrap();
 
@@ -782,13 +786,13 @@ mod tests {
     #[tokio::test]
     async fn an_assertion_with_neither_a_username_nor_an_email_is_refused() {
         let dir = tempdir().unwrap();
-        let (storage, avatars) = user_storage(&dir).await;
+        let storage = user_storage(&dir).await;
         let mapping = SamlAttributeMapping::default();
         let mut attributes = saml_attributes("saml-1", "jane");
         attributes.remove(&mapping.username);
         attributes.remove(&mapping.email);
 
-        let err = provision_user_from_saml(&storage, &attributes, &test_saml_config(), &avatars)
+        let err = provision_user_from_saml(&storage, &attributes, &test_saml_config())
             .await
             .unwrap_err();
 
@@ -801,15 +805,15 @@ mod tests {
     #[tokio::test]
     async fn a_sign_in_whose_name_id_matches_nobody_creates_a_new_user() {
         let dir = tempdir().unwrap();
-        let (storage, avatars) = user_storage(&dir).await;
+        let storage = user_storage(&dir).await;
         let config = mapped_config();
-        provision_user_from_saml(&storage, &saml_attributes("saml-first", "first"), &config, &avatars)
+        provision_user_from_saml(&storage, &saml_attributes("saml-first", "first"), &config)
             .await
             .unwrap();
         let mut attributes = with_role(saml_attributes("attribute-id-2", "second"), "gw-admins");
         attributes.insert("NameID".to_string(), vec!["unknown-name-id".to_string()]);
 
-        let provisioned = provision_user_from_saml(&storage, &attributes, &config, &avatars)
+        let provisioned = provision_user_from_saml(&storage, &attributes, &config)
             .await
             .unwrap();
 
@@ -827,13 +831,13 @@ mod tests {
     #[tokio::test]
     async fn a_profile_attribute_repeating_one_value_is_accepted() {
         let dir = tempdir().unwrap();
-        let (storage, avatars) = user_storage(&dir).await;
+        let storage = user_storage(&dir).await;
         let mapping = SamlAttributeMapping::default();
         let mut attributes = saml_attributes("saml-1", "jane");
         attributes.insert(mapping.email, vec!["jane@example.test".to_string(); 2]);
         attributes.insert(mapping.department, vec!["Platform".to_string(); 2]);
 
-        let provisioned = provision_user_from_saml(&storage, &attributes, &test_saml_config(), &avatars)
+        let provisioned = provision_user_from_saml(&storage, &attributes, &test_saml_config())
             .await
             .unwrap();
 
@@ -856,14 +860,14 @@ mod tests {
     #[tokio::test]
     async fn an_assertion_whose_user_id_attribute_has_two_distinct_values_is_refused() {
         let dir = tempdir().unwrap();
-        let (storage, avatars) = user_storage(&dir).await;
+        let storage = user_storage(&dir).await;
         let mut attributes = saml_attributes("saml-1", "jane");
         attributes
             .get_mut(&SamlAttributeMapping::default().user_id)
             .unwrap()
             .push("saml-2".to_string());
 
-        let err = provision_user_from_saml(&storage, &attributes, &test_saml_config(), &avatars)
+        let err = provision_user_from_saml(&storage, &attributes, &test_saml_config())
             .await
             .unwrap_err();
 
@@ -883,14 +887,14 @@ mod tests {
     #[tokio::test]
     async fn an_assertion_whose_username_attribute_has_two_distinct_values_is_refused() {
         let dir = tempdir().unwrap();
-        let (storage, avatars) = user_storage(&dir).await;
+        let storage = user_storage(&dir).await;
         let mut attributes = saml_attributes("saml-1", "jane");
         attributes
             .get_mut(&SamlAttributeMapping::default().username)
             .unwrap()
             .push("sam".to_string());
 
-        let err = provision_user_from_saml(&storage, &attributes, &test_saml_config(), &avatars)
+        let err = provision_user_from_saml(&storage, &attributes, &test_saml_config())
             .await
             .unwrap_err();
 
@@ -911,15 +915,15 @@ mod tests {
     #[tokio::test]
     async fn a_refusal_names_the_assertion_subject_not_the_mapped_user_id() {
         let dir = tempdir().unwrap();
-        let (storage, avatars) = user_storage(&dir).await;
+        let storage = user_storage(&dir).await;
         let config = mapped_config();
-        provision_user_from_saml(&storage, &saml_attributes("saml-first", "first"), &config, &avatars)
+        provision_user_from_saml(&storage, &saml_attributes("saml-first", "first"), &config)
             .await
             .unwrap();
         let mut attributes = with_role(saml_attributes("mapped-id", "mallory"), "admin");
         attributes.insert("NameID".to_string(), vec!["name-id-subject".to_string()]);
 
-        let err = provision_user_from_saml(&storage, &attributes, &config, &avatars)
+        let err = provision_user_from_saml(&storage, &attributes, &config)
             .await
             .unwrap_err();
 
@@ -932,14 +936,14 @@ mod tests {
     #[tokio::test]
     async fn a_user_id_attribute_repeating_one_value_is_accepted() {
         let dir = tempdir().unwrap();
-        let (storage, avatars) = user_storage(&dir).await;
+        let storage = user_storage(&dir).await;
         let mut attributes = saml_attributes("saml-1", "jane");
         attributes
             .get_mut(&SamlAttributeMapping::default().user_id)
             .unwrap()
             .push("saml-1".to_string());
 
-        let provisioned = provision_user_from_saml(&storage, &attributes, &test_saml_config(), &avatars)
+        let provisioned = provision_user_from_saml(&storage, &attributes, &test_saml_config())
             .await
             .unwrap();
 
@@ -994,20 +998,16 @@ mod tests {
     #[tokio::test]
     async fn an_unmapped_role_refuses_a_new_user_and_stores_nothing() {
         let dir = tempdir().unwrap();
-        let (storage, avatars) = user_storage(&dir).await;
+        let storage = user_storage(&dir).await;
         let config = mapped_config();
-        provision_user_from_saml(&storage, &saml_attributes("saml-first", "first"), &config, &avatars)
+        provision_user_from_saml(&storage, &saml_attributes("saml-first", "first"), &config)
             .await
             .unwrap();
 
-        let err = provision_user_from_saml(
-            &storage,
-            &with_role(saml_attributes("saml-2", "mallory"), "admin"),
-            &config,
-            &avatars,
-        )
-        .await
-        .unwrap_err();
+        let err =
+            provision_user_from_saml(&storage, &with_role(saml_attributes("saml-2", "mallory"), "admin"), &config)
+                .await
+                .unwrap_err();
 
         assert!(
             err.downcast_ref::<RoleRefused>()
@@ -1026,29 +1026,21 @@ mod tests {
     #[tokio::test]
     async fn an_existing_user_whose_role_becomes_unmapped_is_refused_and_keeps_the_stored_role() {
         let dir = tempdir().unwrap();
-        let (storage, avatars) = user_storage(&dir).await;
+        let storage = user_storage(&dir).await;
         let config = mapped_config();
-        provision_user_from_saml(&storage, &saml_attributes("saml-first", "first"), &config, &avatars)
+        provision_user_from_saml(&storage, &saml_attributes("saml-first", "first"), &config)
             .await
             .unwrap();
-        let second = provision_user_from_saml(
-            &storage,
-            &with_role(saml_attributes("saml-2", "jane"), "gw-admins"),
-            &config,
-            &avatars,
-        )
-        .await
-        .unwrap();
+        let second =
+            provision_user_from_saml(&storage, &with_role(saml_attributes("saml-2", "jane"), "gw-admins"), &config)
+                .await
+                .unwrap();
         assert_eq!(second.user.role, UserRole::Administrator);
 
-        let err = provision_user_from_saml(
-            &storage,
-            &with_role(saml_attributes("saml-2", "jane"), "contractors"),
-            &config,
-            &avatars,
-        )
-        .await
-        .unwrap_err();
+        let err =
+            provision_user_from_saml(&storage, &with_role(saml_attributes("saml-2", "jane"), "contractors"), &config)
+                .await
+                .unwrap_err();
 
         assert!(
             err.downcast_ref::<RoleRefused>()
@@ -1121,16 +1113,16 @@ mod tests {
     #[tokio::test]
     async fn a_refused_new_user_is_named_by_the_saml_subject() {
         let dir = tempdir().unwrap();
-        let (storage, avatars) = user_storage(&dir).await;
+        let storage = user_storage(&dir).await;
         let config = mapped_config();
-        provision_user_from_saml(&storage, &saml_attributes("saml-first", "first"), &config, &avatars)
+        provision_user_from_saml(&storage, &saml_attributes("saml-first", "first"), &config)
             .await
             .unwrap();
 
         let mut attributes = with_role(saml_attributes("saml-2", "jane"), "contractors");
         attributes.insert("NameID".to_string(), vec!["saml-2".to_string()]);
 
-        let err = provision_user_from_saml(&storage, &attributes, &config, &avatars)
+        let err = provision_user_from_saml(&storage, &attributes, &config)
             .await
             .unwrap_err();
 
@@ -1149,22 +1141,18 @@ mod tests {
 
     async fn sign_in(
         storage: &PasskeyStorage,
-        avatars: &str,
         saml_user_id: &str,
         username: &str,
     ) -> Result<Provisioned> {
-        provision_user_from_saml(storage, &saml_attributes(saml_user_id, username), &any_role_config(), avatars).await
+        provision_user_from_saml(storage, &saml_attributes(saml_user_id, username), &any_role_config()).await
     }
 
-    async fn alice_and_bob(
-        storage: &PasskeyStorage,
-        avatars: &str,
-    ) -> (UserData, UserData) {
-        let alice = sign_in(storage, avatars, "alice", "alice")
+    async fn alice_and_bob(storage: &PasskeyStorage) -> (UserData, UserData) {
+        let alice = sign_in(storage, "alice", "alice")
             .await
             .unwrap()
             .user;
-        let bob = sign_in(storage, avatars, "bob", "bob")
+        let bob = sign_in(storage, "bob", "bob")
             .await
             .unwrap()
             .user;
@@ -1182,10 +1170,10 @@ mod tests {
     #[tokio::test]
     async fn a_new_account_asserting_a_username_another_user_holds_gets_its_saml_user_id_as_username() {
         let dir = tempdir().unwrap();
-        let (storage, avatars) = user_storage(&dir).await;
-        let (_, bob) = alice_and_bob(&storage, &avatars).await;
+        let storage = user_storage(&dir).await;
+        let (_, bob) = alice_and_bob(&storage).await;
 
-        let second_bob = sign_in(&storage, &avatars, "name-id-2", "bob")
+        let second_bob = sign_in(&storage, "name-id-2", "bob")
             .await
             .unwrap()
             .user;
@@ -1203,13 +1191,13 @@ mod tests {
     #[tokio::test]
     async fn a_sign_in_whose_asserted_username_and_saml_user_id_are_both_held_is_refused_and_nothing_is_created() {
         let dir = tempdir().unwrap();
-        let (storage, avatars) = user_storage(&dir).await;
-        alice_and_bob(&storage, &avatars).await;
-        sign_in(&storage, &avatars, "someone", "name-id-3")
+        let storage = user_storage(&dir).await;
+        alice_and_bob(&storage).await;
+        sign_in(&storage, "someone", "name-id-3")
             .await
             .unwrap();
 
-        let refused = sign_in(&storage, &avatars, "name-id-3", "bob")
+        let refused = sign_in(&storage, "name-id-3", "bob")
             .await
             .unwrap_err();
 
@@ -1225,10 +1213,10 @@ mod tests {
     #[tokio::test]
     async fn an_existing_account_whose_asserted_username_another_user_holds_keeps_its_own() {
         let dir = tempdir().unwrap();
-        let (storage, avatars) = user_storage(&dir).await;
-        let (alice, _) = alice_and_bob(&storage, &avatars).await;
+        let storage = user_storage(&dir).await;
+        let (alice, _) = alice_and_bob(&storage).await;
 
-        let signed_in = sign_in(&storage, &avatars, "alice", "bob")
+        let signed_in = sign_in(&storage, "alice", "bob")
             .await
             .unwrap()
             .user;
@@ -1240,9 +1228,9 @@ mod tests {
     #[tokio::test]
     async fn two_existing_users_that_share_a_username_both_keep_signing_in() {
         let dir = tempdir().unwrap();
-        let (storage, avatars) = user_storage(&dir).await;
-        let (_, bob) = alice_and_bob(&storage, &avatars).await;
-        let mut duplicate = sign_in(&storage, &avatars, "dup", "dup")
+        let storage = user_storage(&dir).await;
+        let (_, bob) = alice_and_bob(&storage).await;
+        let mut duplicate = sign_in(&storage, "dup", "dup")
             .await
             .unwrap()
             .user;
@@ -1252,11 +1240,11 @@ mod tests {
             .await
             .unwrap();
 
-        let first = sign_in(&storage, &avatars, "bob", "bob")
+        let first = sign_in(&storage, "bob", "bob")
             .await
             .unwrap()
             .user;
-        let second = sign_in(&storage, &avatars, "dup", "bob")
+        let second = sign_in(&storage, "dup", "bob")
             .await
             .unwrap()
             .user;
@@ -1268,15 +1256,15 @@ mod tests {
     #[tokio::test]
     async fn a_user_who_is_not_approved_is_refused_and_left_unchanged() {
         let dir = tempdir().unwrap();
-        let (storage, avatars) = user_storage(&dir).await;
-        let (_, bob) = alice_and_bob(&storage, &avatars).await;
+        let storage = user_storage(&dir).await;
+        let (_, bob) = alice_and_bob(&storage).await;
         for status in [UserStatus::Disabled, UserStatus::New] {
             storage
                 .update_user(&bob.user_id, None, Some(status.clone()), false, &crate::config::LimitsConfig::default())
                 .await
                 .unwrap();
 
-            let refused = sign_in(&storage, &avatars, "bob", "alice")
+            let refused = sign_in(&storage, "bob", "alice")
                 .await
                 .unwrap_err();
 
@@ -1296,14 +1284,14 @@ mod tests {
     #[tokio::test]
     async fn a_deleted_user_is_refused_at_the_next_sign_in_and_not_created_again() {
         let dir = tempdir().unwrap();
-        let (storage, avatars) = user_storage(&dir).await;
-        let (_, bob) = alice_and_bob(&storage, &avatars).await;
+        let storage = user_storage(&dir).await;
+        let (_, bob) = alice_and_bob(&storage).await;
         storage
             .delete_user(&bob.user_id)
             .await
             .unwrap();
 
-        let refused = sign_in(&storage, &avatars, "bob", "bob")
+        let refused = sign_in(&storage, "bob", "bob")
             .await
             .unwrap_err();
 
@@ -1319,8 +1307,8 @@ mod tests {
     #[tokio::test]
     async fn a_deleted_user_signs_in_as_the_same_user_once_restored() {
         let dir = tempdir().unwrap();
-        let (storage, avatars) = user_storage(&dir).await;
-        let (_, bob) = alice_and_bob(&storage, &avatars).await;
+        let storage = user_storage(&dir).await;
+        let (_, bob) = alice_and_bob(&storage).await;
         storage
             .delete_user(&bob.user_id)
             .await
@@ -1330,7 +1318,7 @@ mod tests {
             .await
             .unwrap();
 
-        let again = sign_in(&storage, &avatars, "bob", "bob")
+        let again = sign_in(&storage, "bob", "bob")
             .await
             .unwrap()
             .user;
@@ -1344,10 +1332,10 @@ mod tests {
     #[tokio::test]
     async fn an_asserted_username_equal_to_the_users_own_id_gives_them_their_saml_user_id() {
         let dir = tempdir().unwrap();
-        let (storage, avatars) = user_storage(&dir).await;
-        let (_, bob) = alice_and_bob(&storage, &avatars).await;
+        let storage = user_storage(&dir).await;
+        let (_, bob) = alice_and_bob(&storage).await;
 
-        let signed_in = sign_in(&storage, &avatars, "bob", &bob.user_id)
+        let signed_in = sign_in(&storage, "bob", &bob.user_id)
             .await
             .unwrap()
             .user;
@@ -1361,7 +1349,7 @@ mod tests {
             .update_user(&bob.user_id, None, Some(UserStatus::Approved), true, &crate::config::LimitsConfig::default())
             .await
             .unwrap();
-        let approved_again = sign_in(&storage, &avatars, "bob", &bob.user_id)
+        let approved_again = sign_in(&storage, "bob", &bob.user_id)
             .await
             .unwrap()
             .user;
@@ -1371,10 +1359,10 @@ mod tests {
     #[tokio::test]
     async fn an_asserted_username_equal_to_another_users_id_gives_the_saml_user_id() {
         let dir = tempdir().unwrap();
-        let (storage, avatars) = user_storage(&dir).await;
-        let (alice, _) = alice_and_bob(&storage, &avatars).await;
+        let storage = user_storage(&dir).await;
+        let (alice, _) = alice_and_bob(&storage).await;
 
-        let newcomer = sign_in(&storage, &avatars, "carol", &alice.user_id)
+        let newcomer = sign_in(&storage, "carol", &alice.user_id)
             .await
             .unwrap()
             .user;

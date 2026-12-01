@@ -175,6 +175,7 @@ Gateway OPA runs before surface-level or transit-level OPA, and a gateway deny i
 | **OPA**                                  | The embedded Rego policy engine used by the gateway.                                                                                         |
 | **Gateway-level policy** (_gateway OPA_) | OPA policy attached to a Gateway record and evaluated as the gateway-level gate.                                                             |
 | **Surface-level policy** (_surface OPA_) | OPA policy attached to a surface or transit flow and evaluated after gateway OPA. _Avoid: channel OPA, channel policy._                      |
+| **Gateway caller rule**                  | The optional `caller_deny` set of a gateway-level policy, evaluated once the caller's identity is resolved and before any surface-level policy. Any reason in it refuses the request, and the refusal is final. See [`docs/POLICY.md`](docs/POLICY.md#gateway-caller-rule). |
 | **Policy reference**                     | A pointer from a gateway or surface field to a stored OPA policy definition.                                                                 |
 | **Policy definition**                    | Stored Rego source plus metadata that can be reused by many surfaces or gateways.                                                            |
 | **MCP tool policy**                      | A tool-oriented OPA policy entry on an MCP Target. It names a tool and points to a stored policy definition. Distinct from MCP tool gating. _Avoid: MCP RBAC._ |

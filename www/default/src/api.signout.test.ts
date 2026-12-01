@@ -221,3 +221,58 @@ test('a page restored from the back-forward cache after leaving for the provider
   window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
   expect(reload).toHaveBeenCalled();
 });
+
+test('a session the server ended reloads once without a logout request', () => {
+  sessionManager.sessionEnded();
+  sessionManager.sessionEnded();
+  sessionManager.expireSession();
+
+  expect(fetchMock).not.toHaveBeenCalled();
+  expect(reload).toHaveBeenCalledTimes(1);
+  expect(sessionStorage.getItem('session_token')).toBeNull();
+  expect(sessionManager.didSessionExpire()).toBe(true);
+});
+
+test('a session that expires twice sends one logout and reloads once', async () => {
+  answer('{}');
+
+  sessionManager.expireSession();
+  sessionManager.expireSession();
+  sessionManager.sessionEnded();
+
+  await waitFor(() => expect(reload).toHaveBeenCalled());
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  expect(reload).toHaveBeenCalledTimes(1);
+});
+
+test('a session the server ends while the person signs out neither reloads nor reports it', async () => {
+  const answerSignOut = holdNextLogout();
+
+  const signingOut = sessionManager.signOut();
+  sessionManager.sessionEnded();
+  answerSignOut(response(JSON.stringify({ end_session_url: PROVIDER_SIGN_OUT })));
+  await expect(signingOut).resolves.toBe(true);
+  sessionManager.sessionEnded();
+
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  expect(reload).not.toHaveBeenCalled();
+  expect(sessionManager.didSessionExpire()).toBe(false);
+});
+
+test('an expiry a sign-out overtook lets a later expiry run', async () => {
+  fetchMock.mockResolvedValueOnce(response('{}'));
+  const answerSignOut = holdNextLogout();
+  const logout = jest.spyOn(sessionManager, 'logout');
+
+  sessionManager.expireSession();
+  const signingOut = sessionManager.signOut();
+  await logout.mock.results[0].value;
+  await Promise.resolve();
+  answerSignOut(response('{}'));
+  await expect(signingOut).resolves.toBe(false);
+  expect(reload).not.toHaveBeenCalled();
+
+  sessionManager.sessionEnded();
+
+  expect(reload).toHaveBeenCalledTimes(1);
+});

@@ -39,6 +39,9 @@ pub struct PolicyDecisionSummary {
     pub id: String,
     /// "gateway" | "surface" | "mcp_tool" | "response"
     pub scope: &'static str,
+    /// "caller" for a gateway caller rule decision; absent for the scope's own `allow`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<&'static str>,
     /// "access_point" | "transit_point" | "fabric" — which request flow produced
     /// the decision (ingress vs egress vs fabric-received).
     pub flow: &'static str,
@@ -395,6 +398,22 @@ impl PolicyFlow {
     }
 }
 
+/// Which evaluation of a scope made a decision, when the scope has more than one: the
+/// gateway caller rule (`caller_deny`) beside the gateway policy's `allow`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyStage {
+    Caller,
+}
+
+impl PolicyStage {
+    /// Stable, low-cardinality label used in the structured event and the audit record.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PolicyStage::Caller => "caller",
+        }
+    }
+}
+
 /// Caller-identity fields lifted off an [`AuthenticatedIdentity`] for the
 /// structured log line: `(auth_method, principal)`.
 fn caller_fields(identity: &AuthenticatedIdentity) -> (&'static str, String) {
@@ -464,6 +483,9 @@ impl PolicyEvaluationError {
 pub struct PolicyDecisionEvent<'a> {
     /// Which evaluation point produced the decision.
     pub scope: PolicyScope,
+    /// Which evaluation of the scope made the decision, when it is not the scope's own
+    /// `allow`.
+    pub stage: Option<PolicyStage>,
     /// `true` = allowed, `false` = denied.
     pub allow: bool,
     /// Set when the policy could not decide; the request was denied, except
@@ -589,6 +611,9 @@ pub fn record_policy_decision(event: PolicyDecisionEvent<'_>) {
         (None, false) => "deny",
     };
     let scope = event.scope.as_str();
+    let stage = event
+        .stage
+        .map(PolicyStage::as_str);
     let flow = event.flow.as_str();
     let reason = event
         .error
@@ -635,6 +660,7 @@ pub fn record_policy_decision(event: PolicyDecisionEvent<'_>) {
         tracing::debug!(
             target: "policy_audit",
             policy_scope = scope,
+            policy_stage = stage,
             policy_flow = flow,
             policy_decision = decision,
             policy_id = policy_id,
@@ -658,6 +684,7 @@ pub fn record_policy_decision(event: PolicyDecisionEvent<'_>) {
         tracing::warn!(
             target: "policy_audit",
             policy_scope = scope,
+            policy_stage = stage,
             policy_flow = flow,
             policy_decision = decision,
             policy_id = policy_id,
@@ -718,16 +745,20 @@ pub fn record_policy_decision(event: PolicyDecisionEvent<'_>) {
             event.policy_content_hash,
             recorded.caller,
             event.removed_tools,
+            stage,
         );
     }
 
     // Push the full decision into the per-request collector. It is always
     // populated when a scope is active and is never embedded in a minted VP.
     let deny_reason_val = (!allowed && !reason.is_empty()).then(|| reason.to_string());
-    let id = compute_decision_id(scope, policy_id, decision, deny_reason_val.as_deref(), resolved_trace_id.as_deref());
+    let id_scope = stage.map_or_else(|| scope.to_string(), |stage| format!("{scope}:{stage}"));
+    let id =
+        compute_decision_id(&id_scope, policy_id, decision, deny_reason_val.as_deref(), resolved_trace_id.as_deref());
     push_policy_decision(PolicyDecisionSummary {
         id,
         scope: event.scope.as_str(),
+        stage,
         flow,
         policy_name,
         policy_id: if policy_id.is_empty() {
@@ -1288,6 +1319,7 @@ mod tests {
                     caller: None,
                     error: None,
                     removed_tools: None,
+                    stage: None,
                 })
             });
         });
@@ -1346,6 +1378,41 @@ mod tests {
                 other => panic!("expected a policy decision, got {other:?}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_gateway_caller_rule_decision_is_recorded_with_its_stage() {
+        let ((), events) = crate::audit::producer::capture(async {
+            record_policy_decision(PolicyDecisionEvent {
+                scope: PolicyScope::Gateway,
+                stage: Some(PolicyStage::Caller),
+                reason: Some("caller identity not proven"),
+                policy_id: Some(crate::policies::GATEWAY_POLICY_PACKAGE),
+                surface_id: Some("surface-a"),
+                ..Default::default()
+            });
+            record_policy_decision(PolicyDecisionEvent {
+                scope: PolicyScope::Gateway,
+                allow: true,
+                policy_id: Some(crate::policies::GATEWAY_POLICY_PACKAGE),
+                surface_id: Some("surface-a"),
+                ..Default::default()
+            });
+        })
+        .await;
+
+        let stages: Vec<serde_json::Value> = events
+            .iter()
+            .map(|event| serde_json::to_value(&event.event).unwrap()["policy_decision"].clone())
+            .map(|decision| serde_json::json!([decision["decision"], decision["deny_reason"], decision["stage"]]))
+            .collect();
+        assert_eq!(
+            stages,
+            [
+                serde_json::json!(["deny", "caller identity not proven", "caller"]),
+                serde_json::json!(["allow", null, null]),
+            ]
+        );
     }
 
     fn names(names: &[&str]) -> Vec<String> {
@@ -1517,6 +1584,7 @@ mod tests {
             policy_version: None,
             policy_content_hash: None,
             removed_tools: None,
+            stage: None,
         };
         let stored = serde_json::to_value(event).unwrap();
         assert!(
