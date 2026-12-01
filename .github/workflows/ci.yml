@@ -197,7 +197,17 @@ jobs:
           sudo swapoff -a
           sudo rm -f /mnt/swapfile
           df -h /mnt
-          sudo fallocate -l 16G /mnt/swapfile
+          avail_gib=$(( $(df --output=avail -k /mnt | tail -n 1) / 1024 / 1024 ))
+          size_gib=$(( avail_gib - 2 ))
+          if [ "${size_gib}" -gt 16 ]; then size_gib=16; fi
+          if [ "${size_gib}" -lt 1 ]; then
+            echo "::warning::Only ${avail_gib} GiB free on /mnt; continuing without swap."
+            exit 0
+          fi
+          if [ "${size_gib}" -lt 16 ]; then
+            echo "::warning::Only ${avail_gib} GiB free on /mnt; adding ${size_gib} GiB of swap instead of 16 GiB."
+          fi
+          sudo fallocate -l "${size_gib}G" /mnt/swapfile
           sudo chmod 600 /mnt/swapfile
           sudo mkswap /mnt/swapfile
           sudo swapon /mnt/swapfile
