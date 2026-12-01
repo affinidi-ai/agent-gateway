@@ -21,9 +21,19 @@ pub struct GraphApiClient {
     client: Client,
 }
 
+/// How long one call to Microsoft Graph, the token request or the photo, may take. The avatar is
+/// fetched before a SAML sign-in answers the browser, so a provider that hangs must not hold the
+/// answer back for longer.
+const GRAPH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(crate::http_client::EXTERNAL_TIMEOUT_SECS);
+
 impl GraphApiClient {
-    pub fn new(config: GraphApiConfig) -> Self {
-        Self { config, client: Client::new() }
+    /// A client whose every call gives up after [`GRAPH_TIMEOUT`].
+    pub fn new(config: GraphApiConfig) -> Result<Self> {
+        let client = Client::builder()
+            .timeout(GRAPH_TIMEOUT)
+            .build()
+            .context("Failed to build the Microsoft Graph HTTP client")?;
+        Ok(Self { config, client })
     }
 
     /// Get an access token for Microsoft Graph API using client credentials flow

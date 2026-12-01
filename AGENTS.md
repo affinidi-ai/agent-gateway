@@ -236,7 +236,10 @@ at `/api/saml/login`; see _Login page_ in [`www/default/AGENTS.md`](www/default/
 An explicit sign-out (the topbar's **Sign Out**, the Terms page's **Sign out**) goes through
 `App` once: it takes the dashboard down first, then follows the `end_session_url` an OIDC
 sign-out answers with, when it is an `http(s)` address, so the person is signed out at the
-provider too; a session that times out never does. The login page shows only "You have signed
+provider too; a session that times out never does. A dashboard WebSocket closed with `1008`,
+`4401` or `1002` (the gateway closes an ended session's socket with `1008`) returns to sign-in
+without a logout request and never reconnects; any other close checks `/api/auth/check` and
+reconnects. The login page shows only "You have signed
 out." when reached with `?signed_out=1` and removes the marker and the provider's `state` from
 the address; see _Login page_ and _Signing out_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#signing-out).
 

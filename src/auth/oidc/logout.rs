@@ -21,7 +21,6 @@ use url::Url;
 use super::handlers::OidcState;
 use super::pending::random_token;
 use super::tokens::{TokenFailure, verify_logout_token};
-use crate::auth::session::OidcSessionBinding;
 use crate::observability::loggable;
 
 /// The largest back-channel logout request accepted.
@@ -181,26 +180,34 @@ pub async fn oidc_logout(
     State(oidc): State<Arc<OidcState>>,
     headers: HeaderMap,
 ) -> Response {
-    let session = match crate::auth_manager::middleware::extract_session_token_from_headers(&headers) {
+    let token = crate::auth_manager::middleware::extract_session_token_from_headers(&headers);
+    let session = match &token {
         Some(token) => {
             oidc.session_manager
-                .end_session(&token)
+                .end_session(token)
                 .await
         }
         None => None,
     };
-    let end_session_url = match session
-        .as_ref()
-        .and_then(|session| session.oidc.as_ref())
-    {
-        Some(binding)
+    let end_session_url = match (&session, &token) {
+        (Some(session), Some(token))
             if oidc
                 .config
                 .logout
                 .rp_initiated
-                && binding.issuer == oidc.config.issuer =>
+                && session
+                    .oidc
+                    .as_ref()
+                    .is_some_and(|binding| binding.issuer == oidc.config.issuer) =>
         {
-            end_session_url(&oidc, binding).await
+            let id_token_hint = session.id_token_hint(token);
+            end_session_url(
+                &oidc,
+                id_token_hint
+                    .as_deref()
+                    .map(String::as_str),
+            )
+            .await
         }
         _ => None,
     };
@@ -217,13 +224,14 @@ pub async fn oidc_logout(
     response
 }
 
-/// The provider's `end_session_endpoint` with `id_token_hint` (the session's ID token, which a
-/// provider accepts even once it has expired), `client_id`, `post_logout_redirect_uri` when
-/// configured, and a fresh `state`. `None` when the provider has no such endpoint or cannot be
-/// reached.
+/// The provider's `end_session_endpoint` with `id_token_hint` (the session's ID token, opened with
+/// the session token the sign-out came with, which a provider accepts even once it has expired;
+/// left out when the session kept none or it did not open), `client_id`,
+/// `post_logout_redirect_uri` when configured, and a fresh `state`. `None` when the provider has
+/// no such endpoint or cannot be reached.
 async fn end_session_url(
     oidc: &OidcState,
-    binding: &OidcSessionBinding,
+    id_token_hint: Option<&str>,
 ) -> Option<String> {
     let metadata = oidc
         .discovery
@@ -239,7 +247,7 @@ async fn end_session_url(
     .ok()?;
     {
         let mut query = url.query_pairs_mut();
-        if let Some(id_token) = &binding.id_token {
+        if let Some(id_token) = id_token_hint {
             query.append_pair("id_token_hint", id_token);
         }
         query.append_pair("client_id", &oidc.config.client_id);

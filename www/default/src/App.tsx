@@ -121,7 +121,10 @@ const App: React.FC = () => {
       };
       if (!data.authenticated) {
         setAuthState('signed_out');
-      } else if (data.consent_required) {
+        return;
+      }
+      sessionManager.clearSessionExpiredError();
+      if (data.consent_required) {
         setAuthState('consent_pending');
       } else {
         setAuthState('authenticated');

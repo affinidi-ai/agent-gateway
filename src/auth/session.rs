@@ -5,6 +5,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::auth::sealed_id_token::{SealedFor, SealedIdToken};
 
 use crate::storage::filesystem::{
     StorableEntity, StorageBackend, in_memory_storage_with_timeout, loggable_id, remove_entities_not_named_by_id,
@@ -60,23 +63,36 @@ pub struct Session {
 /// The OpenID provider sign-in a session came from, so a logout from that provider can find the
 /// session: the provider, the account (`sub`), and the provider's own session id (`sid`) when its
 /// ID token carried one. The ID token is kept only to name the sign-in when the dashboard asks the
-/// provider to sign the person out (`id_token_hint`); its `Debug` output is redacted.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// provider to sign the person out (`id_token_hint`), sealed under the session token
+/// ([`SealedIdToken`]), so the record alone does not give it. An `id_token` an earlier version
+/// stored in clear is not read, and so never written back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OidcSessionBinding {
     pub issuer: String,
     pub subject: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id_token: Option<String>,
+    pub sealed_id_token: Option<SealedIdToken>,
 }
 
-impl std::fmt::Debug for OidcSessionBinding {
+/// The OpenID provider sign-in a new session comes from: the account, the provider's session id
+/// and the ID token the provider issued, which the session stores only sealed under its own token
+/// ([`OidcSessionBinding`]). Its `Debug` output never shows the ID token.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OidcSignIn {
+    pub issuer: String,
+    pub subject: String,
+    pub sid: Option<String>,
+    pub id_token: Option<Zeroizing<String>>,
+}
+
+impl std::fmt::Debug for OidcSignIn {
     fn fmt(
         &self,
         f: &mut std::fmt::Formatter<'_>,
     ) -> std::fmt::Result {
-        f.debug_struct("OidcSessionBinding")
+        f.debug_struct("OidcSignIn")
             .field("issuer", &self.issuer)
             .field("subject", &self.subject)
             .field("sid", &self.sid)
@@ -88,6 +104,63 @@ impl std::fmt::Debug for OidcSessionBinding {
                     .map(|_| crate::observability::loggable::REDACTED),
             )
             .finish()
+    }
+}
+
+impl OidcSignIn {
+    /// The binding the session named by `session_token`, stored under `token_hash`, keeps of this
+    /// sign-in, with the ID token sealed under that token. An ID token that cannot be sealed is
+    /// left out, and the person is later signed out at the provider without the hint.
+    fn bind(
+        self,
+        session_token: &str,
+        token_hash: &str,
+    ) -> OidcSessionBinding {
+        let sealed_for = SealedFor {
+            token_hash,
+            issuer: &self.issuer,
+            subject: &self.subject,
+        };
+        let sealed_id_token = self
+            .id_token
+            .as_deref()
+            .and_then(|id_token| {
+                SealedIdToken::seal(id_token, session_token, &sealed_for).or_else(|| {
+                    tracing::error!("The session's ID token could not be sealed; it is not kept");
+                    None
+                })
+            });
+        OidcSessionBinding {
+            issuer: self.issuer,
+            subject: self.subject,
+            sid: self.sid,
+            sealed_id_token,
+        }
+    }
+}
+
+impl Session {
+    /// The ID token of the OpenID provider sign-in this session came from, opened with
+    /// `session_token`, the token that names this session. `None` when the session kept none, and
+    /// when it does not open (another token, or an altered record), which is logged.
+    pub fn id_token_hint(
+        &self,
+        session_token: &str,
+    ) -> Option<Zeroizing<String>> {
+        let binding = self.oidc.as_ref()?;
+        let sealed = binding
+            .sealed_id_token
+            .as_ref()?;
+        let sealed_for = SealedFor {
+            token_hash: &self.token_hash,
+            issuer: &binding.issuer,
+            subject: &binding.subject,
+        };
+        let opened = sealed.open(session_token, &sealed_for);
+        if opened.is_none() {
+            tracing::warn!(user_id = %self.user_id, "The session's sealed ID token did not open");
+        }
+        opened
     }
 }
 
@@ -130,7 +203,9 @@ impl SessionManager {
     /// `timeout_minutes` after its last use, and never later than `max_lifetime_minutes`
     /// after it was created. A session file not named by its token hash, such as one an
     /// earlier version named by the token itself, is removed first, and its user signs in
-    /// again.
+    /// again. Every session from an OpenID provider sign-in is then written back once, so one
+    /// an earlier version stored with its ID token in clear keeps it no longer, and stays
+    /// signed in.
     pub async fn with_storage(
         timeout_minutes: u64,
         max_lifetime_minutes: u64,
@@ -182,6 +257,24 @@ impl SessionManager {
 
         if !expired_ids.is_empty() {
             tracing::info!("Cleaned up {} expired session(s) on load", expired_ids.len());
+        }
+
+        let provider_sessions: Vec<Session> = manager
+            .sessions()
+            .read()
+            .await
+            .values()
+            .filter(|session| session.oidc.is_some())
+            .cloned()
+            .collect();
+        for session in &provider_sessions {
+            if let Err(e) = manager
+                .storage
+                .save(session)
+                .await
+            {
+                tracing::warn!("Failed to write back session {}: {}", loggable_id::<Session>(&session.token_hash), e);
+            }
         }
 
         let loaded = manager
@@ -257,29 +350,30 @@ impl SessionManager {
     }
 
     /// Create a session for a user, bound to the OpenID provider sign-in `oidc` names when it
-    /// came from one.
+    /// came from one, whose ID token is sealed under the new session's token.
     pub async fn create_session_with_terms_gate(
         &self,
         username: String,
         user_id: String,
         terms_gate: TermsSessionGate,
-        oidc: Option<OidcSessionBinding>,
+        oidc: Option<OidcSignIn>,
     ) -> String {
         let _guard = self
             .terms_gate_update_lock
             .read()
             .await;
         let session_token = Uuid::new_v4().to_string();
+        let token_hash = token_storage_id(&session_token);
         let now = chrono::Utc::now();
 
         let session = Session {
-            token_hash: token_storage_id(&session_token),
+            oidc: oidc.map(|sign_in| sign_in.bind(&session_token, &token_hash)),
+            token_hash,
             username,
             user_id: user_id.clone(),
             created_at: now,
             expires_at: now + chrono::Duration::seconds(self.timeout_seconds() as i64),
             terms_gate,
-            oidc,
         };
 
         if let Err(e) = self
@@ -643,6 +737,25 @@ impl SessionManager {
             terms_gate_update_lock: RwLock::new(()),
             oidc_issuer: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Change the stored record of the session `token` names, as an edit of its file would.
+    pub(crate) async fn edit_stored_session(
+        &self,
+        token: &str,
+        edit: impl FnOnce(&mut Session),
+    ) {
+        let mut session = self
+            .storage
+            .get(&token_storage_id(token))
+            .await
+            .unwrap()
+            .expect("the session is stored");
+        edit(&mut session);
+        self.storage
+            .save(&session)
+            .await
+            .unwrap();
     }
 
     /// Stores `session` as it is, so a test can set its creation and expiry times.
@@ -1104,13 +1217,21 @@ mod tests {
         );
     }
 
-    fn binding(sid: &str) -> OidcSessionBinding {
-        OidcSessionBinding {
+    /// An ID token whose payload carries an email address and a name.
+    const ID_TOKEN: &str = "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ1c2VyLTEiLCJlbWFpbCI6ImlkLXRva2VuLWNsYWltQGNsYWltcy5leGFtcGxlIiwibmFtZSI6IkNsYWltIEhvbGRlciJ9.secret-signature";
+
+    fn binding(sid: &str) -> OidcSignIn {
+        OidcSignIn {
             issuer: "https://idp.example.com".to_string(),
             subject: "user-1".to_string(),
             sid: Some(sid.to_string()),
-            id_token: Some("eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ1c2VyLTEifQ.secret-signature".to_string()),
+            id_token: Some(Zeroizing::new(ID_TOKEN.to_string())),
         }
+    }
+
+    /// The issuer, subject and `sid` a stored binding keeps.
+    fn account_of(binding: Option<&OidcSessionBinding>) -> Option<(&str, &str, Option<&str>)> {
+        binding.map(|binding| (binding.issuer.as_str(), binding.subject.as_str(), binding.sid.as_deref()))
     }
 
     #[tokio::test]
@@ -1147,7 +1268,18 @@ mod tests {
 
         assert_eq!(removed.failed, 0);
         assert_eq!(removed.ended.len(), 1);
-        assert_eq!(removed.ended[0].oidc, Some(binding("op-1")));
+        assert_eq!(
+            account_of(removed.ended[0].oidc.as_ref()),
+            Some(("https://idp.example.com", "user-1", Some("op-1")))
+        );
+        assert_eq!(
+            removed.ended[0]
+                .id_token_hint(&first)
+                .as_deref()
+                .map(String::as_str),
+            Some(ID_TOKEN),
+            "an ended session still opens its ID token with its own token"
+        );
         assert!(
             mgr.validate_session(&first)
                 .await
@@ -1234,7 +1366,15 @@ mod tests {
             .validate_session_record(&bound)
             .await
             .unwrap();
-        assert_eq!(record.oidc, Some(binding("op-1")));
+        assert_eq!(account_of(record.oidc.as_ref()), Some(("https://idp.example.com", "user-1", Some("op-1"))));
+        assert_eq!(
+            record
+                .id_token_hint(&bound)
+                .as_deref()
+                .map(String::as_str),
+            Some(ID_TOKEN),
+            "the sealed ID token survives the restart and a refresh"
+        );
         let older = reloaded
             .validate_session_record(TOKEN)
             .await
@@ -1242,15 +1382,282 @@ mod tests {
         assert_eq!(older.oidc, None);
     }
 
+    /// The parts of [`ID_TOKEN`] and what its payload carries, none of which a stored session may
+    /// hold in clear.
+    fn id_token_in_clear() -> Vec<&'static str> {
+        let mut segments: Vec<&str> = ID_TOKEN.split('.').collect();
+        segments.extend([ID_TOKEN, "id-token-claim@claims.example", "Claim Holder"]);
+        segments
+    }
+
+    /// The stored file of the session `token` names, as JSON.
+    fn stored_file(
+        directory: &std::path::Path,
+        token: &str,
+    ) -> (String, serde_json::Value) {
+        let text = std::fs::read_to_string(directory.join(format!("{}.json", token_storage_id(token)))).unwrap();
+        let json = serde_json::from_str(&text).unwrap();
+        (text, json)
+    }
+
+    /// Asserts the stored file of the session `token` names holds the ID token only sealed.
+    fn assert_stored_sealed(
+        directory: &std::path::Path,
+        token: &str,
+    ) {
+        let (text, json) = stored_file(directory, token);
+        for plain in id_token_in_clear()
+            .into_iter()
+            .chain([token])
+        {
+            assert!(!text.contains(plain), "the session file holds {plain:?}: {text}");
+        }
+        let mut fields: Vec<&String> = json["oidc"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect();
+        fields.sort();
+        assert_eq!(fields, ["issuer", "sealed_id_token", "sid", "subject"], "{text}");
+    }
+
+    async fn stored_sessions(directory: &tempfile::TempDir) -> SessionManager {
+        SessionManager::with_storage(20, DEFAULT_SESSION_LIFETIME_MINUTES, directory.path().to_path_buf())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_stored_session_holds_its_id_token_only_sealed() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = stored_sessions(&directory).await;
+
+        let token = manager
+            .create_session_with_terms_gate(
+                "alice".into(),
+                "user-a".into(),
+                TermsSessionGate::AllowedAtLogin,
+                Some(binding("op-1")),
+            )
+            .await;
+        manager
+            .validate_session(&token)
+            .await
+            .unwrap();
+
+        assert_stored_sealed(directory.path(), &token);
+        let record = manager
+            .validate_session_record(&token)
+            .await
+            .unwrap();
+        assert_eq!(
+            record
+                .id_token_hint(&token)
+                .as_deref()
+                .map(String::as_str),
+            Some(ID_TOKEN)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_ended_after_a_restart_still_opens_its_id_token() {
+        let directory = tempfile::tempdir().unwrap();
+        let token = stored_sessions(&directory)
+            .await
+            .create_session_with_terms_gate(
+                "alice".into(),
+                "user-a".into(),
+                TermsSessionGate::AllowedAtLogin,
+                Some(binding("op-1")),
+            )
+            .await;
+
+        let ended = stored_sessions(&directory)
+            .await
+            .end_session(&token)
+            .await
+            .expect("a live session");
+
+        assert_eq!(
+            ended
+                .id_token_hint(&token)
+                .as_deref()
+                .map(String::as_str),
+            Some(ID_TOKEN)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_whose_terms_are_accepted_keeps_its_id_token_sealed() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = stored_sessions(&directory).await;
+        let token = manager
+            .create_session_with_terms_gate(
+                "alice".into(),
+                "user-a".into(),
+                TermsSessionGate::ConsentPending,
+                Some(binding("op-1")),
+            )
+            .await;
+
+        let allowed = manager
+            .allow_pending_terms_sessions("user-a")
+            .await
+            .unwrap();
+
+        assert_eq!(allowed, 1);
+        assert_stored_sealed(directory.path(), &token);
+        let record = manager
+            .validate_session_record(&token)
+            .await
+            .unwrap();
+        assert_eq!(record.terms_gate, TermsSessionGate::AllowedAtLogin);
+        assert_eq!(
+            record
+                .id_token_hint(&token)
+                .as_deref()
+                .map(String::as_str),
+            Some(ID_TOKEN)
+        );
+    }
+
+    /// Writes a session an earlier version stored, with its ID token in clear, under [`TOKEN`].
+    fn write_older_record(directory: &tempfile::TempDir) -> std::path::PathBuf {
+        let mut older = serde_json::to_value(session_with_token(TOKEN, "user-b", 20)).unwrap();
+        older["oidc"] = serde_json::json!({
+            "issuer": "https://idp.example.com",
+            "subject": "user-1",
+            "sid": "op-1",
+            "id_token": ID_TOKEN,
+        });
+        let path = directory
+            .path()
+            .join(format!("{}.json", token_storage_id(TOKEN)));
+        std::fs::write(&path, older.to_string()).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn an_older_record_with_a_plain_id_token_is_written_back_without_it_at_startup() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = write_older_record(&directory);
+
+        let manager = stored_sessions(&directory).await;
+
+        let rewritten = std::fs::read_to_string(&path).unwrap();
+        for plain in id_token_in_clear() {
+            assert!(!rewritten.contains(plain), "the session file still holds {plain:?}: {rewritten}");
+        }
+        assert!(!rewritten.contains("id_token"), "{rewritten}");
+        let record = manager
+            .validate_session_record(TOKEN)
+            .await
+            .expect("the older record loads and stays signed in");
+        assert_eq!(account_of(record.oidc.as_ref()), Some(("https://idp.example.com", "user-1", Some("op-1"))));
+        assert!(
+            record
+                .id_token_hint(TOKEN)
+                .is_none(),
+            "the plain ID token is not used as a hint"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sealed_id_token_does_not_open_with_another_sessions_token_or_once_moved_to_another_record() {
+        let manager = SessionManager::new();
+        let token = manager
+            .create_session_with_terms_gate(
+                "alice".into(),
+                "user-a".into(),
+                TermsSessionGate::AllowedAtLogin,
+                Some(binding("op-1")),
+            )
+            .await;
+        let other = manager
+            .create_session_with_terms_gate(
+                "alice".into(),
+                "user-a".into(),
+                TermsSessionGate::AllowedAtLogin,
+                Some(binding("op-2")),
+            )
+            .await;
+        let record = manager
+            .validate_session_record(&token)
+            .await
+            .unwrap();
+        let logs = FormattedLogs::capture();
+
+        assert!(
+            record
+                .id_token_hint(&other)
+                .is_none(),
+            "another session's token"
+        );
+        let mut moved = record.clone();
+        moved.oidc = manager
+            .validate_session_record(&other)
+            .await
+            .unwrap()
+            .oidc;
+        assert!(
+            moved
+                .id_token_hint(&other)
+                .is_none(),
+            "a sealed token moved to another record"
+        );
+        assert_eq!(
+            record
+                .id_token_hint(&token)
+                .as_deref()
+                .map(String::as_str),
+            Some(ID_TOKEN)
+        );
+        let text = logs.text();
+        assert_eq!(
+            text.matches("sealed ID token did not open")
+                .count(),
+            2,
+            "{text}"
+        );
+        for secret in id_token_in_clear()
+            .into_iter()
+            .chain([token.as_str(), other.as_str()])
+        {
+            assert!(!text.contains(secret), "the log holds {secret:?}: {text}");
+        }
+    }
+
     #[test]
     fn a_session_never_shows_its_id_token_in_debug_output() {
         let mut session = session_with_token(TOKEN, "user-a", 20);
-        session.oidc = Some(binding("op-1"));
+        session.oidc = Some(binding("op-1").bind(TOKEN, &token_storage_id(TOKEN)));
+        let sealed = serde_json::to_value(
+            &session
+                .oidc
+                .as_ref()
+                .unwrap()
+                .sealed_id_token,
+        )
+        .unwrap();
 
-        let shown = format!("{session:?}");
+        let shown = format!("{session:?} {:?}", binding("op-1"));
 
-        assert!(!shown.contains("secret-signature") && !shown.contains("eyJ"), "{shown}");
-        assert!(shown.contains(loggable::REDACTED) && shown.contains("op-1"), "{shown}");
+        for secret in id_token_in_clear()
+            .into_iter()
+            .chain([
+                sealed["nonce"]
+                    .as_str()
+                    .unwrap(),
+                sealed["ciphertext"]
+                    .as_str()
+                    .unwrap(),
+            ])
+        {
+            assert!(!shown.contains(secret), "the debug output shows {secret:?}: {shown}");
+        }
+        assert!(shown.contains(&format!("sealed_id_token: Some({})", loggable::REDACTED)), "{shown}");
+        assert!(shown.contains(&format!("id_token: Some({:?})", loggable::REDACTED)), "{shown}");
+        assert!(shown.contains("op-1"), "{shown}");
         assert!(
             !serde_json::to_string(&session_with_token(TOKEN, "user-a", 20))
                 .unwrap()
@@ -1264,7 +1671,7 @@ mod tests {
         let failing = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let manager = SessionManager::with_failing_deletes(failing.clone());
         let mut stored = session_with_token(TOKEN, "user-a", 5);
-        stored.oidc = Some(binding("op-1"));
+        stored.oidc = Some(binding("op-1").bind(TOKEN, &token_storage_id(TOKEN)));
         manager
             .storage
             .save(&stored)
@@ -1284,7 +1691,7 @@ mod tests {
             .await
             .expect("a live session");
         assert_eq!(ended.expires_at, stored.expires_at);
-        assert_eq!(ended.oidc, Some(binding("op-1")));
+        assert_eq!(ended.oidc, stored.oidc);
         assert_eq!(expires_at().await, Some(stored.expires_at), "a session whose delete failed is not extended");
 
         failing.store(false, std::sync::atomic::Ordering::SeqCst);

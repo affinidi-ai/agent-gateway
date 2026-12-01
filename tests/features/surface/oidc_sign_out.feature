@@ -2,7 +2,8 @@ Feature: OpenID Connect sign-out
   In OIDC mode a sign-out reaches both ends. Signing out of the dashboard ends the session and,
   while logout.rp_initiated is on and the provider publishes a sign-out address, sends the browser
   there with the session's ID token as the hint and the dashboard as the way back, so the person is
-  signed out at the provider too (RP-initiated logout). Signing out at the provider ends the
+  signed out at the provider too (RP-initiated logout); the stored session keeps that ID token
+  only encrypted. Signing out at the provider ends the
   dashboard sessions of that provider session: the provider posts a signed logout token
   (back-channel logout), which the gateway accepts only from the provider, once, and never an ID
   token in its place. logout.backchannel set to false removes the back-channel logout address.
@@ -19,6 +20,10 @@ Feature: OpenID Connect sign-out
     Given "mallory" has signed in with OpenID Connect in the provider session "op-session-1" carrying the roles "gw-all"
     When "mallory" signs out of the dashboard
     Then the sign-out sends the browser to the provider, naming the sign-in of "mallory" in the provider session "op-session-1"
+
+  Scenario: A dashboard session keeps the ID token of its sign-in only encrypted
+    When "mallory" signs in with OpenID Connect carrying the roles "gw-all"
+    Then the stored session of "mallory" holds no ID token in clear
 
   Scenario: With RP-initiated logout off, signing out of the dashboard stays in the dashboard
     Given oidc.json sets "logout.rp_initiated" to false

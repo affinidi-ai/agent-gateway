@@ -259,6 +259,15 @@ impl ValueMatcher {
         build(&format!("^(?:{pattern})$")).map(Self::Regex)
     }
 
+    /// A compiled pattern as `oidc.json` wrote it, without the anchoring [`Self::from_text`] adds.
+    fn written_pattern(pattern: &regex::Regex) -> &str {
+        pattern
+            .as_str()
+            .strip_prefix("^(?:")
+            .and_then(|written| written.strip_suffix(")$"))
+            .unwrap_or(pattern.as_str())
+    }
+
     /// Whether a claim value from a token matches.
     pub fn matches(
         &self,
@@ -496,9 +505,10 @@ fn logout(
 }
 
 /// Refuse a file that does not tie sign-in to one tenant at the provider, unless it opts out
-/// with `allow_any_account` and refuses unmapped accounts; and refuse an `unmapped` role that a
-/// weak binding (only booleans or patterns) would give to every tenant's accounts. Log how far
-/// the binding goes.
+/// with `allow_any_account` and refuses unmapped accounts; refuse an `unmapped` role that a weak
+/// binding (only booleans or patterns) would give to every tenant's accounts; and, with no exact
+/// tenant value, a role mapping that accounts of any tenant could meet
+/// ([`check_role_mapping_without_tenant_value`]). Log how far the binding goes.
 fn check_tenant_binding(
     issuer: &str,
     required_claims: &BTreeMap<String, Vec<ValueMatcher>>,
@@ -520,6 +530,7 @@ fn check_tenant_binding(
                  unmapped role would go to every account at the provider"
                 .to_string());
         }
+        check_role_mapping_without_tenant_value(role_mapping)?;
         warn!(
             event = "oidc_tenant_binding_disabled",
             issuer = %issuer,
@@ -532,7 +543,9 @@ fn check_tenant_binding(
     let bound = exact_value_claims(required_claims);
     if !bound.is_empty() {
         info!(issuer = %issuer, claims = %bound.join(", "), "required_claims ties sign-in to the tenant");
-    } else if role_mapping
+        return Ok(());
+    }
+    if role_mapping
         .unmapped
         .is_some()
     {
@@ -546,7 +559,9 @@ fn check_tenant_binding(
              which match accounts of every tenant, so an unmapped role would go to all of them. List an exact tenant \
              value such as org_id, or set role_mapping.unmapped to deny"
         ));
-    } else if holds_exact_value(required_claims) {
+    }
+    check_role_mapping_without_tenant_value(role_mapping)?;
+    if holds_exact_value(required_claims) {
         info!(
             issuer = %issuer,
             "every required_claims entry mixes exact values with patterns or booleans: check that each allowed \
@@ -560,6 +575,82 @@ fn check_tenant_binding(
         );
     }
     Ok(())
+}
+
+/// Role claim values as an OpenID provider writes them for accounts of other tenants: an id,
+/// numbers, an opaque token, email addresses at unrelated domains, plain names, a display name,
+/// and the strings a provider may send in place of a boolean, such as a string `email_verified`
+/// (`true` and `false` in lower, title and upper case, and `yes`, `no`, `on` and `off`). A role
+/// pattern that matches one of them can match accounts of any tenant.
+const FOREIGN_CLAIM_VALUES: &[&str] = &[
+    "3f2b8c1e-9d4a-4b7e-a6f0-1c5d2e8b9a74",
+    "104857600123",
+    "1",
+    "0",
+    "eyJhbGciOi_x-Z9qR3vT0kLmN8pW",
+    "j.doe+test@unrelated-tenant.example",
+    "alice@gmail.com",
+    "Engineering.Admins_2024",
+    "john.smith",
+    "jdoe",
+    "Zoë Ångström 東京 42",
+    "true",
+    "false",
+    "True",
+    "False",
+    "TRUE",
+    "FALSE",
+    "yes",
+    "no",
+    "on",
+    "off",
+];
+
+/// What a role mapping must not rely on while `required_claims` lists no exact tenant value.
+const WITHOUT_TENANT_VALUE: &str =
+    "while required_claims lists no exact tenant value (allow_any_account, or only booleans and patterns)";
+
+/// Refuse a role mapping that accounts of any tenant could meet while `required_claims` lists no
+/// exact tenant value: a role claim tied to the issuer and `client_id` ([`NON_TENANT_CLAIMS`]), a
+/// boolean value, or a `regex:` value that matches one of [`FOREIGN_CLAIM_VALUES`]. Exact values
+/// pass.
+fn check_role_mapping_without_tenant_value(role_mapping: &RoleMapping) -> Result<(), String> {
+    if NON_TENANT_CLAIMS.contains(&role_mapping.claim.as_str()) {
+        return Err(format!(
+            "role_mapping.claim must not be {} {WITHOUT_TENANT_VALUE}: it is tied to the issuer and client_id, so \
+             every account at the provider carries the same value",
+            role_mapping.claim
+        ));
+    }
+    for (value, role) in &role_mapping.values {
+        if is_boolean_like(value) {
+            return Err(format!(
+                "role_mapping.values must not map a boolean value to {role} {WITHOUT_TENANT_VALUE}: accounts of \
+                 every tenant carry it"
+            ));
+        }
+        if let Some((pattern, probe)) = foreign_value_match(value) {
+            return Err(format!(
+                "role_mapping.values pattern regex:{pattern} matches values of other tenants' accounts, such as \
+                 {probe:?}, so {role} could go to them {WITHOUT_TENANT_VALUE}. Map exact values, a pattern that \
+                 only your accounts' values match, or add an exact tenant value to required_claims"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The pattern, as `oidc.json` wrote it, of a `regex:` value that matches one of
+/// [`FOREIGN_CLAIM_VALUES`], and the value it matches. `None` for an exact value, a boolean or a
+/// pattern that matches none of them.
+fn foreign_value_match(value: &ValueMatcher) -> Option<(&str, &'static str)> {
+    let ValueMatcher::Regex(pattern) = value else {
+        return None;
+    };
+    FOREIGN_CLAIM_VALUES
+        .iter()
+        .find(|probe| pattern.is_match(probe))
+        .map(|probe| (ValueMatcher::written_pattern(pattern), *probe))
 }
 
 fn required_claims(file: BTreeMap<String, Vec<RawClaimValue>>) -> Result<BTreeMap<String, Vec<ValueMatcher>>, String> {
@@ -609,15 +700,23 @@ fn binds_anything(required: &BTreeMap<String, Vec<ValueMatcher>>) -> bool {
         .is_some()
 }
 
-/// A boolean, or the string `"true"` or `"false"` in any case that a provider may send in its
-/// place.
+/// A boolean, or a string a provider may send in its place ([`BOOLEAN_LIKE`]).
 fn is_boolean_like(value: &ValueMatcher) -> bool {
     match value {
         ValueMatcher::Bool(_) => true,
-        ValueMatcher::Exact(text) => text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("false"),
+        ValueMatcher::Exact(text) => {
+            let text = text.trim();
+            BOOLEAN_LIKE
+                .iter()
+                .any(|boolean| text.eq_ignore_ascii_case(boolean))
+        }
         ValueMatcher::Regex(_) => false,
     }
 }
+
+/// The strings a provider may send in place of a boolean, matched in any case and ignoring
+/// surrounding spaces.
+const BOOLEAN_LIKE: &[&str] = &["true", "false", "1", "0", "yes", "no", "on", "off"];
 
 /// Whether a value can name one tenant: an exact string. A boolean-like value or a `regex:`
 /// pattern can match accounts of any tenant.
@@ -1448,6 +1547,137 @@ mod tests {
             .unwrap();
         assert_eq!(config.role_mapping.unmapped, Some(UserRole::User), "a bound file may still grant a role");
         assert_eq!(config.required_claims["org_id"], [ValueMatcher::Exact("org_123".to_string())]);
+    }
+
+    /// `file` with `required_claims` replaced by `claims`, or opted out of the tenant binding when
+    /// `claims` is `None`, and `role_mapping` mapping `values` of `claim`.
+    fn role_mapping_file(
+        claims: Option<Value>,
+        claim: &str,
+        values: Value,
+    ) -> Value {
+        let file = match claims {
+            Some(claims) => with(valid_file(), &["required_claims"], claims),
+            None => with(without(valid_file(), "required_claims"), &["allow_any_account"], json!(true)),
+        };
+        with(file, &["role_mapping"], json!({ "claim": claim, "values": values }))
+    }
+
+    #[tokio::test]
+    async fn without_a_tenant_binding_a_role_mapping_that_accounts_of_any_tenant_meet_is_refused() {
+        for pattern in [
+            ".+",
+            ".*",
+            "\\S+",
+            "[a-z0-9-]+",
+            ".+@.+",
+            "[0-9]+",
+            "[ -~]+",
+            "true",
+            "(?i)TRUE",
+            "t.*",
+            "(?i)true|yes",
+            "[a-z.]+@[a-z.]+",
+            "[\\w.]+@[\\w.]+",
+            "[a-z]+\\.[a-z]+",
+            "[01]",
+        ] {
+            let file = role_mapping_file(
+                None,
+                "roles",
+                json!({ "admin": "administrator", format!("regex:{pattern}"): "user" }),
+            );
+            let refused = load(file).await.unwrap_err();
+            assert!(
+                refused.contains(&format!("pattern regex:{pattern} matches values of other tenants")),
+                "{pattern}: {refused}"
+            );
+            assert!(refused.contains("user could go to them"), "{pattern}: {refused}");
+        }
+        for claim in ["iss", "aud", "azp"] {
+            let refused = load(role_mapping_file(None, claim, json!({ "admin": "administrator" })))
+                .await
+                .unwrap_err();
+            assert!(refused.contains(&format!("role_mapping.claim must not be {claim}")), "{refused}");
+        }
+        for boolean in ["true", "FALSE", "yes", " On ", "1"] {
+            let refused = load(role_mapping_file(None, "email_verified", json!({ boolean: "user" })))
+                .await
+                .unwrap_err();
+            assert!(refused.contains("must not map a boolean value to user"), "{boolean}: {refused}");
+        }
+
+        let config = load(role_mapping_file(
+            None,
+            "email",
+            json!({
+                "regex:[^@]+@example\\.com": "user",
+                "regex:ops-[0-9]+": "poweruser",
+                "regex:trusted-[0-9]+": "poweruser",
+                "jo.doe@example.com": "administrator",
+            }),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            config
+                .role_mapping
+                .values
+                .len(),
+            4,
+            "anchored patterns and exact values are accepted"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_role_mapping_guard_also_runs_under_a_binding_with_no_exact_tenant_value() {
+        let weak = Some(json!({ "email_verified": [true] }));
+
+        let refused = load(role_mapping_file(weak.clone(), "roles", json!({ "regex:.*": "administrator" })))
+            .await
+            .unwrap_err();
+        let exact = load(role_mapping_file(weak, "roles", json!({ "admin": "administrator" }))).await;
+        let bound =
+            load(role_mapping_file(Some(json!({ "org_id": ["org_123"] })), "roles", json!({ "regex:.*": "user" })))
+                .await;
+
+        assert!(refused.contains("pattern regex:.* matches values of other tenants"), "{refused}");
+        assert!(refused.contains("only booleans and patterns"), "{refused}");
+        assert!(exact.is_ok(), "exact role values still load under a weak binding: {exact:?}");
+        assert!(bound.is_ok(), "an exact tenant value keeps the accounts to one tenant: {bound:?}");
+    }
+
+    #[test]
+    fn a_role_pattern_is_foreign_when_it_matches_a_value_of_another_tenants_account() {
+        let matcher = |text: &str| ValueMatcher::from_text("role_mapping.values", text).unwrap();
+
+        for (text, probe) in [
+            ("regex:.+", "3f2b8c1e-9d4a-4b7e-a6f0-1c5d2e8b9a74"),
+            ("regex:[0-9]+", "104857600123"),
+            ("regex:.+@.+", "j.doe+test@unrelated-tenant.example"),
+            ("regex:\\p{Lu}\\p{Ll}+ .+", "Zoë Ångström 東京 42"),
+            ("regex:true", "true"),
+            ("regex:(?i)TRUE", "true"),
+            ("regex:t.*", "true"),
+            ("regex:FALSE", "FALSE"),
+            ("regex:[01]", "1"),
+            ("regex:[a-z]+\\.[a-z]+", "john.smith"),
+            ("regex:[a-z.]+@[a-z.]+", "alice@gmail.com"),
+            ("regex:(?i)ON|OFF", "on"),
+        ] {
+            assert_eq!(foreign_value_match(&matcher(text)), Some((&text["regex:".len()..], probe)), "{text}");
+        }
+        for text in [
+            "regex:[^@]+@example\\.com",
+            "regex:ops-[0-9]+",
+            "regex:trusted-[0-9]+",
+            "regex:(?i)gw-admins",
+            ".+",
+            "admin",
+        ] {
+            assert_eq!(foreign_value_match(&matcher(text)), None, "{text}");
+        }
+        assert_eq!(foreign_value_match(&ValueMatcher::Bool(true)), None);
     }
 
     #[tokio::test]

@@ -9,14 +9,14 @@ use axum::{
 use std::sync::Arc;
 use tracing::error;
 
-use super::{SessionManager, session::OidcSessionBinding, session_cookie};
+use super::{SessionManager, session::OidcSignIn, session_cookie};
 use crate::observability::loggable;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AuthenticatedPrincipal {
     pub(crate) username: String,
     pub(crate) user_id: String,
-    pub(crate) oidc: Option<OidcSessionBinding>,
+    pub(crate) oidc: Option<OidcSignIn>,
 }
 
 impl AuthenticatedPrincipal {
@@ -27,13 +27,13 @@ impl AuthenticatedPrincipal {
         Self { username, user_id, oidc: None }
     }
 
-    /// The same principal, signed in through the OpenID provider sign-in `binding` names, so the
-    /// session is created bound to it.
+    /// The same principal, signed in through the OpenID provider sign-in `sign_in` names, so the
+    /// session is created bound to it, its ID token sealed under the session token.
     pub(crate) fn with_oidc(
         self,
-        binding: OidcSessionBinding,
+        sign_in: OidcSignIn,
     ) -> Self {
-        Self { oidc: Some(binding), ..self }
+        Self { oidc: Some(sign_in), ..self }
     }
 }
 
@@ -272,15 +272,15 @@ mod tests {
         let sessions = Arc::new(SessionManager::new());
         let finalizer =
             SessionManagerFinalizer::new(sessions.clone(), Arc::new(crate::terms::TermsManager::disabled()));
-        let binding = OidcSessionBinding {
+        let sign_in = OidcSignIn {
             issuer: "https://idp.example.com".to_string(),
             subject: "user-1".to_string(),
             sid: Some("op-1".to_string()),
-            id_token: None,
+            id_token: Some(zeroize::Zeroizing::new("header.payload.signature".to_string())),
         };
 
         let bound = finalizer
-            .finalize_session(AuthenticatedPrincipal::new("alice".into(), "user-1".into()).with_oidc(binding.clone()))
+            .finalize_session(AuthenticatedPrincipal::new("alice".into(), "user-1".into()).with_oidc(sign_in))
             .await
             .unwrap();
         let unbound = finalizer
@@ -297,11 +297,22 @@ mod tests {
                     .unwrap()
             }
         };
+        let bound_record = record(bound.session_token.clone()).await;
+        let binding = bound_record
+            .oidc
+            .as_ref()
+            .unwrap();
         assert_eq!(
-            record(bound.session_token)
-                .await
-                .oidc,
-            Some(binding)
+            (binding.issuer.as_str(), binding.subject.as_str(), binding.sid.as_deref()),
+            ("https://idp.example.com", "user-1", Some("op-1"))
+        );
+        assert_eq!(
+            bound_record
+                .id_token_hint(&bound.session_token)
+                .as_deref()
+                .map(String::as_str),
+            Some("header.payload.signature"),
+            "the ID token is sealed under the new session's token"
         );
         assert_eq!(
             record(unbound.session_token)

@@ -1,7 +1,7 @@
 use axum::{
     Extension, Form, Json,
     extract::{Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Redirect, Response},
 };
 use serde::{Deserialize, Serialize};
@@ -10,14 +10,12 @@ use tracing::{error, info, warn};
 
 use super::service::{SamlService, TooManyPendingAuthnRequests};
 use super::user_provisioning::{
-    AmbiguousAttribute, RoleRefused, UserNotApproved, UsernameTaken, provision_user_from_saml,
+    AmbiguousAttribute, RoleRefused, UserNotApproved, UsernameTaken, fetch_avatar, provision_user_from_saml,
 };
 use crate::auth::session::SessionManager;
-use crate::auth::session_finalizer::{
-    AuthenticatedPrincipal, SessionFinalizationError, SessionFinalizer, SessionManagerFinalizer,
-};
+use crate::auth::session_finalizer::{AuthenticatedPrincipal, SessionFinalizationError, SessionManagerFinalizer};
 use crate::auth::sign_in_pages::{
-    is_allowed_return_target, sign_in_error_page, sign_in_success_response, throttled_sign_in_page,
+    is_allowed_return_target, not_navigation, sign_in_error_page, sign_in_success_response, throttled_sign_in_page,
 };
 use crate::auth::storage::PasskeyStorage;
 use crate::observability::loggable;
@@ -95,16 +93,22 @@ pub struct SamlLoginQuery {
 /// Initiate SAML login (SP-initiated flow)
 /// GET /saml/login
 ///
-/// A client IP over its login limit gets 429 before any AuthnRequest is recorded. The IP is
-/// resolved from the connection by [`crate::source_auth::client_ip`], which trusts forwarded
-/// headers only from `client_auth.trusted_proxies`. When the cap on outstanding sign-ins is
-/// reached the answer is 503, since a request the gateway cannot record would be rejected at the
-/// ACS anyway. Both answers are readable pages.
+/// A request that is not a page the browser opens is refused ([`not_navigation`]) before it
+/// counts against the login limit. A client IP over its login limit gets 429 before any
+/// AuthnRequest is recorded. The IP is resolved from the connection by
+/// [`crate::source_auth::client_ip`], which trusts forwarded headers only from
+/// `client_auth.trusted_proxies`. When the cap on outstanding sign-ins is reached the answer is
+/// 503, since a request the gateway cannot record would be rejected at the ACS anyway. Every
+/// answer is a readable page.
 pub async fn saml_login(
     State(saml_state): State<Arc<SamlState>>,
     client_ip: Option<Extension<ClientIp>>,
+    headers: HeaderMap,
     Query(query): Query<SamlLoginQuery>,
 ) -> Response {
+    if let Some(refusal) = not_navigation(&headers, "SAML") {
+        return refusal;
+    }
     info!("Initiating SAML login");
 
     if let Some(retry_after) = saml_state
@@ -184,38 +188,33 @@ pub async fn saml_acs(
         })?;
 
     // Provision or update user
-    let provisioned = match provision_user_from_saml(
-        &saml_state.storage,
-        &attributes,
-        saml_state
-            .saml_service
-            .config(),
-        &saml_state.avatars_storage_path,
-    )
-    .await
-    {
+    let config = saml_state
+        .saml_service
+        .config();
+    let provisioned = match provision_user_from_saml(&saml_state.storage, &attributes, config).await {
         Ok(provisioned) => provisioned,
         Err(e) => return Ok(provisioning_refusal(&e)),
     };
     let user = &provisioned.user;
-    let finalized_session = SessionManagerFinalizer::new(
+    let finalizer = SessionManagerFinalizer::new(
         saml_state
             .session_manager
             .clone(),
         saml_state
             .terms_manager
             .clone(),
+    );
+    let finalized_session = crate::auth::sign_in_events::finish_sign_in(
+        &provisioned,
+        AuthenticatedPrincipal::new(user.username.clone(), user.user_id.clone()),
+        &finalizer,
+        crate::integrations::LoginMethod::Saml,
+        metric_store,
     )
-    .finalize_session(AuthenticatedPrincipal::new(user.username.clone(), user.user_id.clone()))
     .await?;
 
     info!(user_id = %user.user_id, role = %user.role, "SAML login successful");
-
-    crate::auth::sign_in_events::raise_sign_in_events(
-        &provisioned,
-        crate::integrations::LoginMethod::Saml,
-        metric_store,
-    );
+    fetch_avatar(&saml_state.storage, config, user, &saml_state.avatars_storage_path).await;
 
     tracing::info!("Setting SAML session cookie");
 
@@ -477,6 +476,17 @@ mod tests {
         peer: Option<&str>,
         forwarded_for: Option<&str>,
     ) -> Response {
+        let forwarded = forwarded_for.map(|value| ("x-forwarded-for", value));
+        login_with_headers(state, peer, forwarded.as_slice()).await
+    }
+
+    /// Sends a login with `headers` through the client IP layer, from a TCP connection at `peer`
+    /// when given.
+    async fn login_with_headers(
+        state: &Arc<SamlState>,
+        peer: Option<&str>,
+        headers: &[(&str, &str)],
+    ) -> Response {
         use tower::ServiceExt;
 
         let router = axum::Router::new()
@@ -493,8 +503,8 @@ mod tests {
                 crate::source_auth::client_ip::resolve_client_ip_layer,
             ));
         let mut request = axum::http::Request::builder().uri("/saml/login");
-        if let Some(value) = forwarded_for {
-            request = request.header("x-forwarded-for", value);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
         }
         let mut request = request
             .body(axum::body::Body::empty())
@@ -525,14 +535,19 @@ mod tests {
         state: Arc<SamlState>,
         next: Option<&str>,
     ) -> String {
-        saml_login(State(state), None, Query(SamlLoginQuery { next: next.map(str::to_string) }))
-            .await
-            .headers()
-            .get(LOCATION)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_string()
+        saml_login(
+            State(state),
+            None,
+            axum::http::HeaderMap::new(),
+            Query(SamlLoginQuery { next: next.map(str::to_string) }),
+        )
+        .await
+        .headers()
+        .get(LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string()
     }
 
     fn relay_state_key(location: &str) -> &str {
@@ -733,6 +748,50 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn a_saml_login_loaded_as_an_image_is_refused_and_spends_no_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = saml_state_with_throttle(dir.path(), throttle_of(true, 1)).await;
+
+        for destination in ["image", "iframe", "empty"] {
+            let refused = login_with_headers(&state, Some("203.0.113.7"), &[("sec-fetch-dest", destination)]).await;
+
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{destination}");
+            assert!(
+                refused
+                    .headers()
+                    .get(LOCATION)
+                    .is_none()
+            );
+            assert_eq!(
+                refused
+                    .headers()
+                    .get(header::CACHE_CONTROL)
+                    .unwrap(),
+                "no-store"
+            );
+            assert!(
+                page_text(refused)
+                    .await
+                    .contains("Open the sign-in page to sign in.")
+            );
+        }
+        assert_eq!(
+            state
+                .saml_service
+                .pending_requests()
+                .len(),
+            0,
+            "a refused load records no AuthnRequest"
+        );
+
+        let page = login_with_headers(&state, Some("203.0.113.7"), &[("sec-fetch-dest", "document")]).await;
+        let over = login_from(&state, Some("203.0.113.7")).await;
+
+        assert!(page.status().is_redirection(), "the client's one request in the window is still unspent");
+        assert_eq!(over.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 
     #[tokio::test]

@@ -1,0 +1,102 @@
+use cucumber::{given, then, when};
+use serde_json::json;
+
+use crate::steps::sign_in_browser::{browser, gateway_url, record_sign_in_link_answer};
+use crate::steps::when::ensure_gateway_running;
+use crate::world::SurfaceWorld;
+
+/// The SAML sign-in address.
+const SAML_LOGIN: &str = "/api/saml/login";
+
+/// Where the identity provider of the scenario's `saml.json` signs people in.
+const IDP_SSO_URL: &str = "https://idp.example.test/sso";
+
+#[given(expr = "saml.json allows {int} sign-in start(s) a minute from each IP address")]
+fn saml_json_limits_sign_in_starts(
+    world: &mut SurfaceWorld,
+    requests: u32,
+) {
+    world
+        .surface_config
+        .saml_settings
+        .insert(
+            "login_throttle".to_string(),
+            json!({ "enabled": true, "per_ip": { "requests": requests, "window_secs": 60 } }),
+        );
+}
+
+/// The SAML sign-in address, loaded as an image another site's page embeds.
+async fn load_saml_login_as_an_image(world: &mut SurfaceWorld) -> reqwest::Response {
+    ensure_gateway_running(world).await;
+    browser()
+        .get(gateway_url(world, SAML_LOGIN))
+        .header("sec-fetch-dest", "image")
+        .header("sec-fetch-site", "cross-site")
+        .send()
+        .await
+        .expect("the SAML sign-in address")
+}
+
+#[when("another site loads the SAML sign-in address as an image")]
+async fn another_site_loads_saml_login_as_image(world: &mut SurfaceWorld) {
+    let response = load_saml_login_as_an_image(world).await;
+    record_sign_in_link_answer(world, response).await;
+}
+
+#[given(expr = "another site has loaded the SAML sign-in address as an image {int} times")]
+async fn another_site_has_loaded_saml_login_as_image(
+    world: &mut SurfaceWorld,
+    times: u32,
+) {
+    for attempt in 1..=times {
+        let response = load_saml_login_as_an_image(world).await;
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST, "load {attempt} is refused");
+    }
+}
+
+#[when("the browser opens the SAML sign-in address")]
+async fn browser_opens_saml_login(world: &mut SurfaceWorld) {
+    ensure_gateway_running(world).await;
+    let response = browser()
+        .get(gateway_url(world, SAML_LOGIN))
+        .header("sec-fetch-dest", "document")
+        .send()
+        .await
+        .expect("the SAML sign-in address");
+    record_sign_in_link_answer(world, response).await;
+}
+
+#[given("the browser has opened the SAML sign-in address and been sent to the identity provider")]
+async fn browser_has_opened_saml_login(world: &mut SurfaceWorld) {
+    browser_opens_saml_login(world).await;
+    assert_sent_to_identity_provider(world);
+}
+
+/// The recorded answer sends the browser to the identity provider with an AuthnRequest.
+fn assert_sent_to_identity_provider(world: &SurfaceWorld) {
+    let answer = world
+        .caller_response
+        .as_ref()
+        .expect("the gateway answered");
+    let location = answer
+        .headers
+        .get("location")
+        .unwrap_or_else(|| panic!("a redirect, got {} {}", answer.status, answer.body));
+    assert_eq!(answer.status, 303, "{location}");
+    assert!(location.starts_with(&format!("{IDP_SSO_URL}?SAMLRequest=")), "{location}");
+}
+
+#[then("the browser is not redirected")]
+fn browser_is_not_redirected(world: &mut SurfaceWorld) {
+    let answer = world
+        .caller_response
+        .as_ref()
+        .expect("the gateway answered");
+    assert!(
+        !answer
+            .headers
+            .contains_key("location"),
+        "{:?}",
+        answer.headers
+    );
+}
