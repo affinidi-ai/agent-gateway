@@ -42,10 +42,12 @@ without an id is not a notification and gets `null`. A per-gateway or surface po
 `allow` or failed to compile adds nothing, though the gateway still records its own reason for
 the decision. The appliance-wide Gateway plane adds no reason; the appliance-wide Agent Surface
 plane adds the gateway's own text for its decision (`Blocked by appliance-wide policy`, or why
-the policy could not run). A policy that could not be evaluated adds nothing. Any other request refused on Fabric receive (any request on an A2A or AP2 surface,
-a `tools/call` included, a batch, or a body that is neither a JSON-RPC request nor a
-`tools/call`) gets a `403` with the message alone, except that a surface policy's `403` also
-carries its deny reason.
+the policy could not run). A policy that could not be evaluated adds nothing. Any other request
+refused by policy on Fabric receive (any request on an A2A or AP2 surface, a `tools/call`
+included, or an MCP object that is neither a JSON-RPC request nor a `tools/call`) gets a `403`
+with the message alone, except that a surface policy's `403` also carries its deny reason. An MCP
+batch or a body that is not JSON never reaches policy: admission refuses it first (`422`
+`batch_not_supported` for a legacy batch).
 
 A surface's own policy is skipped only for a public discovery read: a `GET` or `HEAD` of a path
 ending in `/agent-card.json`, `/agent.json`, `/.well-known/agent-card`, `/.well-known/ucp` or
@@ -1005,7 +1007,9 @@ the peer and the sending surface's here. When the receiving surface's response p
 the answer to a single JSON-RPC request on an MCP surface reached over Fabric, the peer gets
 `403` with a `-32001` error under the request's id (no id for a notification), message `Response
 blocked` and `data.code` `response_policy_denied`, which the sending gateway relays on the legacy
-and modern paths alike; any other refused answer gets the `403` `response_policy_denied` body.
+and modern paths alike. A modern result the Target answered as an event stream has already sent
+its status, so its refusal ends the stream instead, and an MCP Proxy Target keeps its own refusal
+(below). Any other refused answer gets the `403` `response_policy_denied` body.
 On an `a2a-proxy://` Target it checks a successful
 answer only; the proxy's own JSON-RPC errors pass unchecked. On a modern MCP response it checks
 the complete result only; notifications sent before it, JSON-RPC errors, `input_required` and
@@ -1057,7 +1061,8 @@ a policy that denies by default refuses them with its own `403`. Such a policy s
 captured for the answer. A denied answer is refused with `403 response_policy_denied`,
 or, on an MCP Proxy Target, with a JSON-RPC `-32000` error that carries the deny reason. A
 denied modern MCP result ends its stream when the Target answered with an event stream, and is
-refused with `502` when it answered with a single JSON response. Without a policy manager to
+refused with `502` when it answered with a single JSON response, except on Fabric receive, where
+that JSON answer gets the `403` MCP error above. Without a policy manager to
 evaluate it with, a buffered answer goes back unchecked, logged at error level and recorded as an
 `error` decision (`no_policy_manager`); unlike every other `error` decision, this one means the
 answer was delivered. On a request received over Fabric `input.caller.did` is

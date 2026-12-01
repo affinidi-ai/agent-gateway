@@ -10095,6 +10095,7 @@ async fn proxy_charged_request(
                 Ok(crate::mcp::modern_sse::ProcessedResponse {
                     message: serde_json::from_slice(&body).map_err(|_| SseReadError::InvalidMessage)?,
                     headers: Some(headers),
+                    refused: None,
                 })
             },
             move |message| async move {
@@ -15633,6 +15634,7 @@ async fn handle_fabric_request_inner(
                 Ok(crate::mcp::modern_sse::ProcessedResponse {
                     message,
                     headers: Some(headers),
+                    refused: None,
                 })
             },
             move |message| async move {

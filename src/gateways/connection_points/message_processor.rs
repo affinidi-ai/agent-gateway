@@ -3392,14 +3392,21 @@ where
             else {
                 return Err(SseReadError::ResponseRejected);
             };
-            if response_type != MessageType::ForwardResponse.to_string()
-                || response_body
-                    .get("status")
-                    .and_then(Value::as_u64)
-                    != Some(u64::from(status.as_u16()))
-            {
+            let processed_status = response_body
+                .get("status")
+                .and_then(Value::as_u64)
+                .and_then(|code| u16::try_from(code).ok())
+                .and_then(|code| axum::http::StatusCode::from_u16(code).ok());
+            if response_type != MessageType::ForwardResponse.to_string() {
                 return Err(SseReadError::ResponseRejected);
             }
+            // A refusal of the result (the response policy) answers with its own
+            // client error; the adapter accepts it only as a JSON-RPC error.
+            let refused = match processed_status {
+                Some(processed) if processed == status => None,
+                Some(processed) if processed.is_client_error() => Some(processed),
+                _ => return Err(SseReadError::ResponseRejected),
+            };
             let body = response_body
                 .get("body")
                 .and_then(Value::as_str)
@@ -3409,6 +3416,7 @@ where
             Ok(ProcessedResponse {
                 message: serde_json::from_str(body).map_err(|_| SseReadError::InvalidMessage)?,
                 headers: Some(headers),
+                refused,
             })
         },
         move |message| async move {

@@ -34,7 +34,9 @@ changes:
         When the receiving surface's response policy refuses the answer to an MCP request reached
         over Fabric, the caller now gets a 403 MCP error under the request's id with
         response_policy_denied in its data, which replaces the generic 502 a modern (2026-07-28)
-        caller got before because the refusal was not a JSON-RPC response.
+        caller got before: the receiving gateway's modern adapter now passes the refusal of a
+        single JSON answer under its own status. A refused event-stream answer still ends its
+        stream, since its status has already been sent.
   removed: []
   security: []
   breaking: []

@@ -256,6 +256,107 @@ async fn modern_fabric_response_reuses_final_processing_in_json_and_sse() {
     }
 }
 
+/// A refusal of a complete modern result (the response policy) reaches the peer as
+/// its client error and JSON-RPC error when the Target answered JSON; an event
+/// stream has already sent its status, so the refusal ends the stream instead.
+#[tokio::test]
+async fn modern_fabric_response_passes_a_refusal_of_a_json_result() {
+    use crate::mcp::request_validation::{LegacySessionEvidence, McpRequestClassification, validate_mcp_post};
+
+    let request_headers = super::fabric_mcp_headers(
+        json!({
+            "mcp-protocol-version": MCP_MODERN_VERSION, "mcp-method": "tools/list",
+        })
+        .as_object(),
+    )
+    .unwrap();
+    let request_body = json!({"jsonrpc": "2.0", "id": "stream", "method": "tools/list", "params": {"_meta": {
+        "io.modelcontextprotocol/protocolVersion": MCP_MODERN_VERSION,
+        "io.modelcontextprotocol/clientCapabilities": {}
+    }}});
+    let classification = validate_mcp_post(
+        &request_headers,
+        &serde_json::to_vec(&request_body).unwrap(),
+        LegacySessionEvidence::Absent,
+        crate::mcp::request_validation::MODERN_CAPABLE_POLICY,
+    )
+    .unwrap();
+    let McpRequestClassification::Modern(request) = classification else { panic!("expected modern fixture") };
+    let message = json!({"jsonrpc": "2.0", "id": "stream", "result": {
+        "resultType": "complete", "tools": [], "ttlMs": 0, "cacheScope": "private",
+    }});
+    let refusal = json!({"jsonrpc": "2.0", "id": "stream", "error": {
+        "code": -32001, "message": "Response blocked", "data": {"code": "response_policy_denied"},
+    }});
+    for (case, sse, refusal_status, refusal_body) in [
+        ("a JSON answer refused", false, 403, refusal.clone()),
+        ("an event stream refused", true, 403, refusal.clone()),
+        ("a JSON answer given a server error", false, 502, refusal.clone()),
+        ("a JSON answer refused with a result", false, 403, message.clone()),
+    ] {
+        let (content_type, wire_body) = if sse {
+            ("text/event-stream", format!("data: {message}\n\n"))
+        } else {
+            ("application/json", message.to_string())
+        };
+        let upstream = reqwest::Response::from(
+            axum::http::Response::builder()
+                .header("content-type", content_type)
+                .body(reqwest::Body::from(wire_body))
+                .unwrap(),
+        );
+        let headers = upstream.headers().clone();
+        let processing_headers =
+            std::collections::HashMap::from([("content-type".to_string(), vec!["application/json".to_string()])]);
+        let refusal_body = refusal_body.to_string();
+        let response = super::process_modern_fabric_response(
+            upstream,
+            headers,
+            (*request).clone(),
+            crate::mcp::modern_sse::SseLimits::from(&crate::config::McpHttpConfig::default()),
+            processing_headers,
+            crate::mcp::modern::ForwardingSupport::for_endpoint(
+                false,
+                crate::mcp::request_validation::McpPathKind::FabricReceive,
+            ),
+            None,
+            move |_, _| async move {
+                ProcessingResult::RequiresResponse {
+                    response_type: MessageType::ForwardResponse.to_string(),
+                    response_body: json!({
+                        "status": refusal_status,
+                        "body": refusal_body,
+                        "headers": {"content-type": "application/json"},
+                    }),
+                }
+            },
+        )
+        .await;
+        if case == "a JSON answer refused" {
+            let response = response.expect(case);
+            assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN, "{case}");
+            let bytes = axum::body::to_bytes(response.into_body(), 8192)
+                .await
+                .unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), refusal, "{case}");
+        } else if sse {
+            assert!(
+                axum::body::to_bytes(
+                    response
+                        .expect(case)
+                        .into_body(),
+                    8192
+                )
+                .await
+                .is_err(),
+                "{case}"
+            );
+        } else {
+            assert!(response.is_err(), "{case}");
+        }
+    }
+}
+
 /// An upstream result carrying every preservation field
 /// leaves the receiving gateway's modern response adapter intact, in JSON and
 /// SSE. The final processing here is the metadata normalization; identity

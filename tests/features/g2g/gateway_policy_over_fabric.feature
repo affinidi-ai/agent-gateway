@@ -21,7 +21,7 @@ Feature: Gateway-level policies control fabric callers
     Then the MCP response is a JSON-RPC error with code -32001
     And the MCP response id matches the request id
     And the response says "Agent trust policy denied the request: listing tools is not allowed"
-    And MCP server "bravo" was not called
+    And MCP server "bravo" did not receive a forwarded MCP request
 
   Scenario: A tool call refused by the Gateway-level policy over fabric gets the tool policy error with the reason
     Given a fabric with 2 gateways
@@ -59,7 +59,7 @@ Feature: Gateway-level policies control fabric callers
     And the MCP response is a JSON-RPC error with code -32001
     And the MCP response id matches the request id
     And the response says "Agent trust policy denied the request: listing tools is not allowed"
-    And MCP server "bravo" was not called
+    And MCP server "bravo" did not receive a forwarded MCP request
 
   Scenario: An MCP caller refused by the surface policy over fabric gets an MCP error with the reason
     Given a fabric with 2 gateways
@@ -71,7 +71,7 @@ Feature: Gateway-level policies control fabric callers
     And the MCP response is a JSON-RPC error with code -32001
     And the MCP response id matches the request id
     And the response says "Agent trust policy denied the request: listing tools is not allowed"
-    And MCP server "bravo" was not called
+    And MCP server "bravo" did not receive a forwarded MCP request
 
   Scenario: Gateway-level policy rejects gateway 3 when only gateway 1 is allowed
     Given a fabric with 3 gateways

@@ -1686,6 +1686,25 @@ pub async fn actor_did_not_receive_forwarded_message(
     );
 }
 
+/// A surface policy reads the Target's agent card before it decides, so a refused
+/// request leaves that read on the server; only a forwarded MCP request counts.
+#[then(regex = r#"^MCP server "([^"]+)" did not receive a forwarded MCP request$"#)]
+pub async fn mcp_server_did_not_receive_forwarded_request(
+    world: &mut G2gWorld,
+    target_name: String,
+) {
+    world
+        .topology
+        .actors
+        .expect_target_kind(&target_name, TargetActorKind::McpServer);
+    let messages = forwarded_messages_for(world, &target_name).await;
+    assert!(
+        messages.is_empty(),
+        "MCP server '{target_name}' should not receive a forwarded MCP request (agent card reads excluded), got {}: {messages:?}",
+        messages.len()
+    );
+}
+
 #[then(regex = r"^the ping from gateway (\d+) to gateway (\d+) succeeds$")]
 pub async fn ping_succeeds(
     world: &mut G2gWorld,
