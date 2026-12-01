@@ -1727,9 +1727,11 @@ gateway:
 | Minted only for the audit log (`consent_required`, `consent_granted`, and a direct request's presentation the surface does not inject) | `urn:affinidi:audit-only`, which no gateway accepts |
 | In a direct answer to a caller | The reserved label `urn:agent-gateway:label:answer` |
 | Sent to a `proxy://` Transit Point destination or Target (one of the gateway's own MCP Proxies) | The reserved label `urn:agent-gateway:label:proxy` |
-| On a public agent card, or to any other Target | None |
+| On a public agent card | None |
 
 A label names no receiver: a verifier that expects a receiver refuses a presentation naming one.
+A Target that none of these rows names gets no presentation, and a Transit Point that would sign
+one for such a destination answers `500`.
 
 Every verifier refuses a presentation whose `domain` is `urn:affinidi:audit-only`. Over Fabric,
 every presentation, from any issuer, must name the Connection Point DID the request was received
@@ -1779,8 +1781,7 @@ Accepted risk: the audit log keeps the copy of a presentation injected into a re
 or `https` Target, which is bound to that Target and accepted by no Access Point of this gateway
 unless the Target shares its origin. The audit log keeps that Target-bound copy even when a
 surface that injects finds no place for it in the request, such as an A2A `tasks/get` with no
-message. A request to a Target that is not `http` or `https` and not `proxy://` carries a
-presentation with no `domain`, as does a public agent card, and no gateway accepts one over
+message. A public agent card's presentation carries no `domain`, and no gateway accepts one over
 Fabric. A presentation is accepted once at one node only, from a record kept in that node's
 memory (see [Identity presentation receiver and single
 use](#identity-presentation-receiver-and-single-use)).
@@ -1825,7 +1826,10 @@ See [`PROTOCOLS.md`](PROTOCOLS.md#generated-agent-cards) for which cards qualify
 An Access Point and the STS token endpoint accept a presentation only when its proof's `domain`, a
 string or an array, names a receiver they expect, built from configuration and never from the
 `Host` header or the envelope's `to`. Over Fabric the check in [Who an identity presentation is
-for](#who-an-identity-presentation-is-for) applies.
+for](#who-an-identity-presentation-is-for) applies. A Transit Point is not the receiver of its
+managed agent's presentation and checks none, on A2A and MCP alike: it passes the presentation on
+unchanged to an `http` or `https` destination and removes it before a `fabric://` hop (see [What a
+peer receives over Fabric](#what-a-peer-receives-over-fabric)).
 
 | Where | Expected receivers | Refused with |
 | --- | --- | --- |
@@ -1922,8 +1926,8 @@ node it replaces. After a restart, or on another Active node, a copy of a presen
 within its lifetime (at most 7 minutes) can be used once more, at the receiver it names. Only the
 `disk` [single-use store](CONFIGURATION_REFERENCE.md#single-use-store) backend is supported: with
 `dynamodb` the records stay in memory, nothing is written to the table and the gateway logs one
-warning at startup. A disk store that does not hold its journals, on a Standby node, refuses every
-claim with `503`.
+warning at startup. A disk store that does not hold its journals, on a Standby node or on an
+Active node still waiting for them, refuses every claim with `503`.
 
 The limits are fixed, with no setting: 250,000 records in total (`503`) and 25,000 per holder DID
 within 420 seconds (`429`). Both refuse when reached. The holder is counted by DID, so each DID has
@@ -2433,9 +2437,7 @@ Every Transit Point policy reads the managed agent's DID and its **Counts as** v
   `422` for it, since such a request carries no message to read the identity from.
 - Without a VC issuer (`vc_issuer_missing`), or when issuance fails (`vc_issuer_error`), an API
   key or client certificate caller is not refused: it resolves no managed agent identity and
-  policy decides. Without a VC issuer, an MCP request whose `_meta` carries an identity
-  presentation is still refused before policy, with `422` and the detail `Invalid MCP identity
-  presentation`, since the gateway cannot verify the presentation. A JWT caller is refused as
+  policy decides. A JWT caller is refused as
   on the Access Point's `from_jwt_claim`: `500`
   `Identity resolution failed: from_jwt_claim requires a configured VC issuer` without a VC
   issuer, and `502` `Identity resolution failed: VCIssuer failure during from_jwt_claim

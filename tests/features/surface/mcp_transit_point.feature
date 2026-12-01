@@ -47,6 +47,13 @@ Feature: MCP Transit Point forwarding
     And the MCP response id matches MCP server "bravo" forwarded request id
     And the MCP response result matches MCP server "bravo" response result
 
+  Scenario: A Transit Point passes the managed agent's presentation to the MCP server unchecked
+    Given MCP server "bravo" supports tool invocation
+    When managed agent "example-agent" invokes MCP tool "search" through Transit Point "alpha" with a presentation the gateway cannot verify
+    Then the response status is 200
+    And MCP server "bravo" received MCP method "tools/call"
+    And MCP server "bravo" received the managed agent's presentation unchanged
+
   Scenario: A transit token the Access Point issued opens its surface's Transit Point
     Given Transit Point "alpha" requires a transit token
     And managed agent "example-agent" holds the transit token the Access Point gave it

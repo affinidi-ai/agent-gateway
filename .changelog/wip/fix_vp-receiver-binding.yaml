@@ -7,8 +7,10 @@ changes:
         `agent_gateway_vp_presentation_refused_total{flow,reason}` counts each agent Verifiable
         Presentation refused, by where (`access_point`, `fabric_request`, `fabric_answer`, `sts`)
         and why (`replay`, `domain_missing`, `domain_wrong`, `domain_label`, `lifetime`, `suite`,
-        `store_unavailable`, `limit_total`, `limit_holder`). `agent_gateway_vp_proof_records` is a
-        gauge of the presentation proof records this node holds, against its limit of 250,000.
+        `store_unavailable`, `limit_total`, `limit_holder`), a Fabric request's identity binding
+        presentation that fails for its lifetime included. `agent_gateway_vp_proof_records` is a
+        gauge of the presentation proof records this node holds, against its limit of 250,000,
+        updated on every claim and every 60 seconds as expired records are dropped.
     - timestamp: '2026-11-30T20:00:00Z'
       title: Warn at startup when no inbound listener lists external_urls
       description: >-
@@ -25,7 +27,9 @@ changes:
         to one of the gateway's own MCP Proxies (`proxy://`) carries
         `urn:agent-gateway:label:proxy`, so no verifier accepts either as addressed to it. A
         presentation sent to a Transit Point's `http` or `https` destination names that
-        destination's origin.
+        destination's origin. Every origin the gateway signs for an `http` or `https` Target or
+        destination is normalised as receivers normalise it (lower case, no default port, no
+        trailing dot on the host).
     - timestamp: '2026-11-27T12:00:00Z'
       title: Sign a new agent presentation for every retry the gateway sends to a Target
       description: >-
@@ -43,11 +47,6 @@ changes:
         Log, is refused as a reserved label at every site and counted as `domain_label`. An A2A or
         AP2 Access Point now refuses the request with 422 instead of serving it without a caller
         identity, and the token exchange answers `invalid_grant` with its fixed receiver text.
-    - timestamp: '2026-12-01T09:00:00Z'
-      title: Send Retry-After on agent presentation 429 and 503 refusals
-      description: >-
-        A presentation refused because its holder is over its limit (429), the record is full or
-        the record cannot be written (503) carries `Retry-After`: 420, 540 and 5 seconds.
     - timestamp: '2026-12-01T10:00:00Z'
       title: Write no vp_injected record for a request refused before it is sent
       description: >-
@@ -56,35 +55,11 @@ changes:
         already used, a refused payment, an open circuit breaker or, on a Fabric send, a refused
         Target authentication, leaves no `vp_injected` record for a presentation that never left.
     - timestamp: '2026-12-01T11:00:00Z'
-      title: Give back the presentation and payment when a Fabric stream never opens
-      description: >-
-        A modern request whose Fabric stream to the remote gateway could not be opened never left
-        the gateway, so its presentation claim and payment are given back and the caller can
-        resend it. A stream that failed after it opened keeps them, since the peer may have acted.
-    - timestamp: '2026-12-01T11:00:00Z'
       title: Record a Fabric binding presentation as received only once admitted
       description: >-
         On Fabric receive the `vp_injected` record (`request_path_fabric_received`) is written only
-        once the request is admitted, so a replayed copy, refused with 422, or a request a policy
-        denies, is no longer recorded as received. The binding presentation is also verified once
-        per request instead of twice.
-    - timestamp: '2026-12-01T10:00:00Z'
-      title: Count Fabric binding presentation lifetime refusals on fabric_request
-      description: >-
-        An identity binding presentation on a Fabric request that fails verification for its
-        lifetime is counted in `agent_gateway_vp_presentation_refused_total` as `lifetime` on
-        `fabric_request`, as Access Point refusals are.
-    - timestamp: '2026-12-01T09:00:00Z'
-      title: Drop expired presentation records from the records gauge every minute
-      description: >-
-        `agent_gateway_vp_proof_records` is also updated every 60 seconds as expired records are
-        dropped, so a quiet node no longer reports records that have expired.
-    - timestamp: '2026-12-01T09:00:00Z'
-      title: Drop a trailing dot from the host in a signed presentation domain
-      description: >-
-        The `domain` the gateway signs for an `http` or `https` destination is normalised as
-        receivers normalise it, so a Target configured with a trailing-dot host gets its origin
-        without the dot.
+        once the request is admitted, so a request a policy denies is no longer recorded as
+        received.
     - timestamp: '2026-11-30T22:00:00Z'
       title: Keep a paid request's idempotency key across newly signed presentations
       description: >-
@@ -101,10 +76,16 @@ changes:
         `vp_challenges` store, since it never issued a challenge to present. An agent Verifiable
         Presentation that carries a `challenge` is refused, because no challenge it names was
         issued by this gateway. An `issuer_config.json` that still has the setting loads, and a
-        leftover `vp_challenges` folder is not read and can be deleted. A gateway whose
-        `issuer_config.json` set `is_vp_challenge_required` to `true` refused every agent
-        presentation, and now accepts one that passes the domain, lifetime and replay checks.
+        leftover `vp_challenges` folder is not read and can be deleted.
   security:
+    - timestamp: '2026-12-01T12:00:00Z'
+      title: Stop refusing every agent presentation when is_vp_challenge_required is set
+      description: >-
+        A gateway whose `issuer_config.json` set `is_vp_challenge_required` to `true` refused every
+        agent Verifiable Presentation, since it never issued a challenge. It now accepts one that
+        passes the receiver (`domain`), lifetime, proof format and replay checks. Migration: a
+        gateway that relied on the setting to refuse agent presentations must refuse them in a
+        surface or gateway policy.
     - timestamp: '2026-11-30T10:30:00Z'
       title: Refuse agent presentations that carry more than four proofs
       description: >-
@@ -120,10 +101,11 @@ changes:
         proof carrying both `proofValue` and `jws`) is refused wherever the gateway claims a
         presentation: with 422 at an Access Point and on a Fabric request, 502 on a Fabric answer,
         and `invalid_grant` at the token exchange, counted as `suite` in
-        `agent_gateway_vp_presentation_refused_total`. Accepted: `eddsa-rdfc-2022`,
-        `eddsa-jcs-2022`, `Ed25519Signature2020`, `Ed25519Signature2018` (`EdDSA` JWS),
-        `JsonWebSignature2020` with `EdDSA`, `ES256` or `ES256K`, `ecdsa-rdfc-2019` (P-256), and
-        `EcdsaSecp256r1Signature2019` and `EcdsaSecp256k1Signature2019` as a detached JWS.
+        `agent_gateway_vp_presentation_refused_total`. Accepted: `eddsa-rdfc-2022` and
+        `eddsa-jcs-2022`, `Ed25519Signature2020`, `Ed25519Signature2018` with an `EdDSA` or `ES256`
+        JWS, `JsonWebSignature2020` with `EdDSA`, `ES256` or `ES256K`, `ecdsa-rdfc-2019` and
+        `ecdsa-jcs-2019` (P-256), and `EcdsaSecp256r1Signature2019` and
+        `EcdsaSecp256k1Signature2019` as a `proofValue` or a detached JWS.
         Presentations the gateway signs are unaffected, and so is the agent card presentation.
         Migration: sign presentations in one of the accepted formats.
     - timestamp: '2026-11-27T15:00:00Z'
@@ -132,7 +114,8 @@ changes:
         An agent Verifiable Presentation is refused unless its proof's `domain`, a string or an
         array, names this gateway, built from configuration and never from the request's `Host`:
         an origin of the inbound `external_urls` at an Access Point (none configured refuses every
-        one), and the gateway DID or one of its `alsoKnownAs` aliases at the token exchange. A
+        one), and the gateway DID, the `id` of its stored DID document or one of its `alsoKnownAs`
+        aliases at the token exchange. A
         missing domain, a reserved label, a value that is not a DID or an http(s) origin, or
         another receiver refuses the request with 422 at an Access Point, and a token exchange
         with `invalid_grant`. Over Fabric every presentation, from any issuer, must name the
@@ -158,7 +141,9 @@ changes:
         `invalid_grant` ("VP subject_token was already used") at the token exchange. A holder over
         its limit gets 429 at an Access Point and on a Fabric request and
         `temporarily_unavailable` (429) at the token exchange; a gateway that cannot record
-        presentations answers 503, or `temporarily_unavailable` (503). A Fabric answer whose
+        presentations answers 503, or `temporarily_unavailable` (503). These 429 and 503 refusals
+        carry `Retry-After`: 420 seconds for a holder over its limit, 540 for a full record and 5
+        for a record that cannot be written. A Fabric answer whose
         presentation the calling gateway cannot record, because the holder or the node is at its
         limit or the record cannot be written, is refused with 502 as well: the agent is not
         stored, an `identity_binding_failed` record (`invalid`) names the reason, the refusal is
@@ -173,7 +158,8 @@ changes:
         bound by external consent had no grant to send, the connection to a direct HTTP Target
         failed (a proxy Target keeps the claim when its backend refuses the connection), a request
         over Fabric failed because the remote gateway was not connected, its stream peer did not
-        match or the message could not be handed to the mediator, or a request whose credential
+        match, its stream could not be opened or the message could not be handed to the mediator,
+        or a request whose credential
         delegation could not continue was answered 503 before forwarding, paid or not), and after
         a Fabric message redelivered unanswered. Records and their limits are kept in each node's
         memory: after a restart, or on another active node, a copy within its lifetime (at most 7

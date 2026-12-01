@@ -1,6 +1,6 @@
 Feature: Identity bindings are audited
   The gateway that receives a request over fabric checks the identity
-  presentation the sending gateway attached when a surface policy relies on it.
+  presentation the sending gateway attached to every A2A request.
   The VP Audit Log records a presentation it can rely on, and records why when
   it cannot.
 

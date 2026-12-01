@@ -305,6 +305,46 @@ async fn caller_sends_presentation_again_in_mcp_tool_call(world: &mut SurfaceWor
     send_mcp_tool_call_with_presentation(world, presentation).await;
 }
 
+#[when(
+    expr = "managed agent {string} invokes MCP tool {string} through Transit Point {string} with a presentation the gateway cannot verify"
+)]
+async fn managed_agent_invokes_tool_through_transit_point_with_unverifiable_presentation(
+    world: &mut SurfaceWorld,
+    agent_name: String,
+    tool_name: String,
+    transit_point: String,
+) {
+    let holder = format!("did:example:{agent_name}");
+    let presentation = json!({ "type": ["VerifiablePresentation"], "holder": holder });
+    let body = build_mcp_tool_call_with_meta(
+        &tool_name,
+        json!({
+            MCP_AGENT_IDENTITY_CREDENTIAL_KEY: {
+                "did": holder,
+                "verifiablePresentation": presentation.to_string(),
+            }
+        }),
+    );
+    crate::steps::when::send_mcp_request_through_transit_point(world, &agent_name, &transit_point, body).await;
+}
+
+#[then(expr = "MCP server {string} received the managed agent's presentation unchanged")]
+fn mcp_server_received_the_managed_agents_presentation_unchanged(
+    world: &mut SurfaceWorld,
+    server_name: String,
+) {
+    let sent = world
+        .sent_body
+        .as_ref()
+        .expect("the managed agent must have sent a request")["params"]["_meta"][MCP_AGENT_IDENTITY_CREDENTIAL_KEY]
+        .clone();
+    assert!(!sent.is_null(), "the request sent must carry a presentation");
+    let received = crate::steps::then::get_mcp_request_for_actor(world, &server_name).json_body()["params"]["_meta"]
+        [MCP_AGENT_IDENTITY_CREDENTIAL_KEY]
+        .clone();
+    assert_eq!(received, sent, "MCP server '{server_name}' must receive the presentation as it was sent");
+}
+
 #[then("the response says only that the MCP identity presentation is invalid")]
 fn response_says_only_the_mcp_identity_presentation_is_invalid(world: &mut SurfaceWorld) {
     let expected = json!({

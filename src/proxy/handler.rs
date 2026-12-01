@@ -27810,6 +27810,225 @@ allow if {
         );
     }
 
+    /// A proxy state that verifies agent presentations and accepts those naming
+    /// `https://gateway.example`, the origin of its one inbound listener.
+    fn presentation_checking_state(
+        surface: crate::config::agent_surface::AgentSurface,
+        policies: std::sync::Arc<crate::policies::SurfacePolicyManager>,
+        issuer: &std::sync::Arc<crate::identity::vc_issuer::VCIssuer>,
+    ) -> crate::state::ProxyState {
+        crate::state::ProxyState {
+            vc_issuer: Some(issuer.clone()),
+            identity_selector: Some(std::sync::Arc::new(
+                crate::identity::IdentitySelector::new(&serde_json::json!({"type": "object"}), issuer.clone()).unwrap(),
+            )),
+            network_config: std::sync::Arc::new(
+                serde_json::from_value(serde_json::json!({
+                    "did": {"domain": "gateway.example"},
+                    "webauthn": {"rp_id": "gateway.example", "external_origin": "https://gateway.example"},
+                    "integration": {"types": [], "categories": []},
+                    "listeners": [{"id": "in", "name": "in", "bind_address": "127.0.0.1", "port": 8080,
+                        "protocol": "http", "external_urls": ["https://gateway.example"]}],
+                    "routes": {}
+                }))
+                .unwrap(),
+            ),
+            ..bare_proxy_state(surface, Some(policies))
+        }
+    }
+
+    /// The circuit breaker of a surface whose Target fails once to open it and
+    /// stays open for a minute, with the surface's policies.
+    async fn surface_breaker(
+        surface: &crate::config::agent_surface::AgentSurface
+    ) -> (std::sync::Arc<crate::policies::SurfacePolicyManager>, std::sync::Arc<crate::policies::CircuitBreaker>) {
+        let policies = std::sync::Arc::new(crate::policies::SurfacePolicyManager::new());
+        policies
+            .update_channel_policy(surface)
+            .await
+            .unwrap();
+        let breaker = policies
+            .get_circuit_breaker(&surface.surface_id)
+            .await
+            .expect("the surface configures a circuit breaker");
+        (policies, breaker)
+    }
+
+    /// Sends a paid MCP tool call carrying `signed`'s presentation and, while
+    /// the payment gate holds it, checks that its presentation was claimed and
+    /// opens the Target's circuit, so the request meets the open circuit only
+    /// after it was claimed and charged. Answers the response and the gate.
+    async fn paid_call_meeting_a_circuit_opened_after_its_charge(
+        surface: crate::config::agent_surface::AgentSurface,
+        state_for: impl FnOnce(
+            crate::config::agent_surface::AgentSurface,
+            std::sync::Arc<crate::policies::SurfacePolicyManager>,
+        ) -> crate::state::ProxyState,
+        gateway_id: &str,
+        signed: &crate::identity::test_helpers::SignedAgentPresentation,
+        presented: &crate::identity::ssi::vp_replay::Presented,
+    ) -> (axum::http::StatusCode, std::sync::Arc<super::agent_pay_gate::tests::MockGate>) {
+        use super::agent_pay_gate::{install_test_transport, tests::MockGate};
+        use crate::identity::ssi::vp_replay::{FLOW_ACCESS_POINT, VpRefusal, admit};
+
+        let gate = MockGate::answering(200, &[("Payment-Receipt", "held-receipt")], serde_json::json!({}))
+            .delayed(std::time::Duration::from_millis(300));
+        install_test_transport(gateway_id, gate.clone());
+        let (policies, breaker) = surface_breaker(&surface).await;
+        let state = state_for(surface.clone(), policies);
+        let route = surface
+            .access_point
+            .route
+            .clone();
+        let call = serde_json::json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
+            "name": "alpha", "arguments": {},
+            "_meta": {crate::config::MCP_AGENT_IDENTITY_CREDENTIAL_KEY: {
+                "did": signed.holder_did, "verifiablePresentation": signed.presentation.to_string()
+            }}
+        }});
+        let mut request = legacy_mcp_request(&route, &call);
+        request
+            .headers_mut()
+            .insert("payment-signature", "held-proof".parse().unwrap());
+
+        let (response, ()) = tokio::join!(send_to_surface(&state, surface, request), async {
+            while gate.calls() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(
+                matches!(admit(FLOW_ACCESS_POINT, presented).await, Err(VpRefusal::Duplicate)),
+                "the request claimed its presentation before it was charged"
+            );
+            let _ = breaker
+                .call(async { Err::<(), _>("the Target failed") })
+                .await;
+        });
+        (response.status(), gate)
+    }
+
+    /// A circuit that opens while a paid request is at its payment gate gives
+    /// the request's presentation back, so the caller can send it again.
+    #[tokio::test]
+    async fn a_circuit_opened_after_the_charge_gives_the_presentation_back() {
+        use crate::identity::ssi::vp_replay::{FLOW_ACCESS_POINT, VpReplayLimits, admit};
+
+        let _record = crate::identity::ssi::vp_replay::use_limits_on_this_thread(VpReplayLimits::default());
+        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("https://gateway.example").await;
+        let presented = signed
+            .issuer
+            .verify_agent_presentation_unaddressed(
+                &signed
+                    .presentation
+                    .to_string(),
+            )
+            .await
+            .unwrap()
+            .presented;
+        let surface: crate::config::agent_surface::AgentSurface = serde_json::from_value(serde_json::json!({
+            "surface_id": "mcp-late-breaker", "name": "MCP late breaker",
+            "access_point": {"listen_address": "https://gateway.example", "route": "/mcp-late-breaker", "protocol": "mcp"},
+            "target": {
+                "endpoint": unreachable_endpoint().await,
+                "networking": {"circuit_breaker": {"failure_threshold": 1, "success_threshold": 1, "timeout_secs": 60, "window_secs": 60}},
+                "payment_policy": {"type": "agent_pay", "payment_gateway_id": "late-breaker-gate",
+                    "payment_surface_id": "pay-1", "mcp_payment_triggers": {"mode": "all"}}
+            }
+        }))
+        .unwrap();
+
+        let (status, gate) = paid_call_meeting_a_circuit_opened_after_its_charge(
+            surface,
+            |surface, policies| presentation_checking_state(surface, policies, &signed.issuer),
+            "late-breaker-gate",
+            &signed,
+            &presented,
+        )
+        .await;
+
+        assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(gate.calls(), 1, "the request was charged before it met the open circuit");
+        assert!(
+            admit(FLOW_ACCESS_POINT, &presented)
+                .await
+                .is_ok(),
+            "the presentation was given back"
+        );
+    }
+
+    /// On a `proxy://` surface, a circuit that opens while a paid request is
+    /// at its payment gate gives the request's presentation back.
+    #[tokio::test]
+    async fn a_circuit_opened_after_the_charge_of_an_mcp_proxy_call_gives_the_presentation_back() {
+        use crate::identity::ssi::vp_replay::{FLOW_ACCESS_POINT, VpReplayLimits, admit};
+        use crate::mcp_proxies::filesystem::McpProxyStore;
+
+        let _record = crate::identity::ssi::vp_replay::use_limits_on_this_thread(VpReplayLimits::default());
+        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("https://gateway.example").await;
+        let presented = signed
+            .issuer
+            .verify_agent_presentation_unaddressed(
+                &signed
+                    .presentation
+                    .to_string(),
+            )
+            .await
+            .unwrap()
+            .presented;
+        let directory = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(
+            crate::mcp_proxies::FileSystemMcpProxyStore::new(directory.path().to_path_buf())
+                .await
+                .unwrap(),
+        );
+        let proxy = crate::mcp_proxies::types::McpProxy::new(
+            "Late breaker".into(),
+            String::new(),
+            unreachable_endpoint().await,
+            serde_json::json!({"openapi": "3.0.0", "info": {"title": "Tools", "version": "1.0"}, "paths": {
+                "/alpha": {"get": {"operationId": "alpha", "responses": {"200": {"description": "OK"}}}}
+            }})
+            .to_string(),
+            "/mcp".into(),
+            "/late-breaker".into(),
+        );
+        store
+            .create(&proxy)
+            .await
+            .unwrap();
+        let surface: crate::config::agent_surface::AgentSurface = serde_json::from_value(serde_json::json!({
+            "surface_id": "proxy-late-breaker", "name": "Proxy late breaker",
+            "access_point": {"listen_address": "https://gateway.example", "route": "/proxy-late-breaker", "protocol": "mcp"},
+            "target": {
+                "endpoint": format!("proxy://{}", proxy.id),
+                "networking": {"circuit_breaker": {"failure_threshold": 1, "success_threshold": 1, "timeout_secs": 60, "window_secs": 60}},
+                "payment_policy": {"type": "agent_pay", "payment_gateway_id": "proxy-late-breaker-gate",
+                    "payment_surface_id": "pay-1", "mcp_payment_triggers": {"mode": "all"}}
+            }
+        }))
+        .unwrap();
+
+        let (status, gate) = paid_call_meeting_a_circuit_opened_after_its_charge(
+            surface,
+            |surface, policies| crate::state::ProxyState {
+                mcp_proxy_store: Some(store),
+                ..presentation_checking_state(surface, policies, &signed.issuer)
+            },
+            "proxy-late-breaker-gate",
+            &signed,
+            &presented,
+        )
+        .await;
+
+        assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(gate.calls(), 1, "the request was charged before it met the open circuit");
+        assert!(
+            admit(FLOW_ACCESS_POINT, &presented)
+                .await
+                .is_ok(),
+            "the presentation was given back"
+        );
+    }
+
     /// A request refused for a presentation already used leaves no
     /// `vp_injected` record of the presentation signed for its Target, while
     /// one that passes admission records it.
