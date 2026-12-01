@@ -32,7 +32,8 @@ use crate::bdd_support::temp::{TempDirGuard, create_project_temp_dir};
 
 use crate::bdd_support::mediator::{
     Mediator, MediatorCrossBridge, RemoteMediator, ScenarioDockerMediator, bridge_mediator_pairs,
-    configured_mediator_tunnels, remote_mediator_env, remote_mediator_urls,};
+    configured_mediator_tunnels, remote_mediator_env, remote_mediator_urls,
+};
 
 const FEDERATION_SECRET: &str = "g2g-bdd-secret";
 const FEDERATION_TIMEOUT: Duration = Duration::from_secs(60);
@@ -314,11 +315,12 @@ impl MultiGatewayHarness {
                     // Tunnels exist for mediator-to-mediator relay between
                     // containers this harness started, so they never apply to a
                     // deployed mediator, which is already publicly addressable.
-                    None if use_tunnels => {
-                        HarnessMediator::Docker(ScenarioDockerMediator::start_on_tunnel(&tunnels[mediators.len()]).await?)
-                    }
+                    None if use_tunnels => HarnessMediator::Docker(
+                        ScenarioDockerMediator::start_on_tunnel(&tunnels[mediators.len()]).await?,
+                    ),
                     None if mediators.is_empty() => HarnessMediator::Docker(ScenarioDockerMediator::start().await?),
-                    None => HarnessMediator::Docker(ScenarioDockerMediator::start_with_free_port().await?),                };
+                    None => HarnessMediator::Docker(ScenarioDockerMediator::start_with_free_port().await?),
+                };
                 let index = mediators.len();
                 mediators.push(mediator);
                 alias_to_index.insert(key, index);

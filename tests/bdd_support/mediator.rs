@@ -24,7 +24,9 @@ const BRIDGE_TARGET_HOST_ENV: &str = "G2G_MEDIATOR_BRIDGE_TARGET_HOST";
 /// multi-mediator scenario starts, in start order. See [`MediatorTunnel`].
 const MEDIATOR_TUNNELS_ENV: &str = "G2G_BDD_MEDIATOR_TUNNELS";
 
-const REMOTE_MEDIATOR_ENV: &str = "G2G_REMOTE_MEDIATOR_URLS";const DEFAULT_MEDIATOR_PORT: u16 = 7037;
+const REMOTE_MEDIATOR_ENV: &str = "G2G_REMOTE_MEDIATOR_URLS";
+
+const DEFAULT_MEDIATOR_PORT: u16 = 7037;
 const MEDIATOR_READY_TIMEOUT: Duration = Duration::from_secs(60);
 static NEXT_MEDIATOR_ID: AtomicUsize = AtomicUsize::new(1);
 
@@ -730,24 +732,61 @@ impl Mediator for RemoteMediator {
 /// The deployed mediators this run uses, in the order scenarios claim them.
 /// `None` means the harness starts its own per scenario, as it always has.
 pub fn remote_mediator_urls() -> Option<Vec<String>> {
-    parse_remote_mediator_urls(&std::env::var(REMOTE_MEDIATOR_ENV).ok()?)
+    match remote_mediator_selection() {
+        RemoteMediatorSelection::Urls(urls) => Some(urls),
+        _ => None,
+    }
+}
+
+/// What `G2G_REMOTE_MEDIATOR_URLS` selects.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RemoteMediatorSelection {
+    /// Not set: the harness starts its own mediator per scenario.
+    Unset,
+    /// Set, and naming at least one deployed mediator.
+    Urls(Vec<String>),
+    /// Set, but naming none. Never a local run — see
+    /// [`check_remote_mediator_env`].
+    Blank,
+}
+
+pub fn remote_mediator_selection() -> RemoteMediatorSelection {
+    match std::env::var(REMOTE_MEDIATOR_ENV) {
+        Ok(raw) => parse_remote_mediator_selection(&raw),
+        Err(_) => RemoteMediatorSelection::Unset,
+    }
 }
 
 /// Split the variable's value into mediator URLs, dropping blank entries.
-///
-/// A value that holds no URL at all (empty, or only separators) yields `None`,
-/// which puts the run back on the harness's own mediator. That is deliberate:
-/// an unset variable and a blank one mean the same thing, and the suite says
-/// which mediator it used at startup, so a blank value cannot pass as a remote
-/// run.
-pub fn parse_remote_mediator_urls(raw: &str) -> Option<Vec<String>> {
+pub fn parse_remote_mediator_selection(raw: &str) -> RemoteMediatorSelection {
     let urls: Vec<String> = raw
         .split(',')
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
         .collect();
-    (!urls.is_empty()).then_some(urls)
+    if urls.is_empty() {
+        RemoteMediatorSelection::Blank
+    } else {
+        RemoteMediatorSelection::Urls(urls)
+    }
+}
+
+/// Refuse a run whose mediator variable is set but names no mediator.
+///
+/// Falling back to the harness's own mediator would be worse than stopping:
+/// the suite would pass, and the result would be read as evidence about the
+/// deployed mediator the operator meant to name. Someone who wants a local
+/// run unsets the variable.
+pub fn check_remote_mediator_env() -> std::result::Result<(), String> {
+    match remote_mediator_selection() {
+        RemoteMediatorSelection::Blank => Err(format!(
+            "{REMOTE_MEDIATOR_ENV} is set but names no mediator. Give one or more URLs \
+             separated by commas, or unset it to run against a mediator started beside \
+             the tests."
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// How long a gateway waits for a fabric reply, and how long the mediator
@@ -1104,26 +1143,39 @@ mod tests {
         }
     }
 
+    fn urls(values: &[&str]) -> super::RemoteMediatorSelection {
+        super::RemoteMediatorSelection::Urls(
+            values
+                .iter()
+                .map(|v| v.to_string())
+                .collect(),
+        )
+    }
+
     #[test]
     fn remote_mediator_urls_are_split_and_trimmed() {
         assert_eq!(
-            super::parse_remote_mediator_urls(" https://a.example , https://b.example "),
-            Some(vec!["https://a.example".to_string(), "https://b.example".to_string()])
+            super::parse_remote_mediator_selection(" https://a.example , https://b.example "),
+            urls(&["https://a.example", "https://b.example"])
         );
     }
 
     #[test]
     fn blank_entries_are_dropped_rather_than_kept_as_urls() {
         assert_eq!(
-            super::parse_remote_mediator_urls("https://a.example,,  ,https://b.example,"),
-            Some(vec!["https://a.example".to_string(), "https://b.example".to_string()])
+            super::parse_remote_mediator_selection("https://a.example,,  ,https://b.example,"),
+            urls(&["https://a.example", "https://b.example"])
         );
     }
 
     #[test]
-    fn a_value_holding_no_url_selects_no_remote_mediator() {
+    fn a_value_naming_no_mediator_is_blank_rather_than_a_local_run() {
         for raw in ["", "   ", ",", " , , "] {
-            assert_eq!(super::parse_remote_mediator_urls(raw), None, "{raw:?} should select no mediator");
+            assert_eq!(
+                super::parse_remote_mediator_selection(raw),
+                super::RemoteMediatorSelection::Blank,
+                "{raw:?} must not be read as a local run"
+            );
         }
     }
 
@@ -1142,13 +1194,23 @@ mod tests {
     #[test]
     fn an_empty_log_is_an_error_rather_than_an_empty_document() {
         let error = super::did_document_from_log("\n  \n").expect_err("an empty log has no document");
-        assert!(error.to_string().contains("DID log is empty"), "unexpected error: {error}");
+        assert!(
+            error
+                .to_string()
+                .contains("DID log is empty"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]
     fn a_last_entry_without_state_is_an_error() {
         let error = super::did_document_from_log(r#"{"versionId":"1"}"#).expect_err("no state means no document");
-        assert!(error.to_string().contains("no `state`"), "unexpected error: {error}");
+        assert!(
+            error
+                .to_string()
+                .contains("no `state`"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]
@@ -1175,9 +1237,6 @@ mod tests {
 
     #[test]
     fn a_remote_run_waits_as_long_as_production_does() {
-        assert_eq!(
-            super::fabric_timeout_settings_for(Some(&["https://a.example".to_string()])),
-            (60_000, 90)
-        );
+        assert_eq!(super::fabric_timeout_settings_for(Some(&["https://a.example".to_string()])), (60_000, 90));
     }
 }

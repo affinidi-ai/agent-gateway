@@ -24,6 +24,15 @@ changes:
         did.jsonl nor did.json. A mediator with a path in its URL is now read
         at that path instead.
   fixed:
+    - timestamp: '2026-12-01T12:00:00Z'
+      title: Stop a run whose mediator variable names no mediator
+      description: >-
+        Setting G2G_REMOTE_MEDIATOR_URLS to a value holding no URL, such as a
+        lone comma, silently put the run back on a mediator started beside the
+        tests. The suite then passed, and that pass could be read as evidence
+        about the deployed mediator the operator meant to name. Such a value
+        now stops the run and says what to set; a local run means leaving the
+        variable unset.
     - timestamp: '2026-12-01T11:00:00Z'
       title: Keep the fabric timeout scenarios meaningful against a deployed mediator
       description: >-

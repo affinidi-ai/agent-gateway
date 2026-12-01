@@ -22,6 +22,11 @@ use world::G2gWorld;
 
 #[tokio::main]
 async fn main() {
+    if let Err(message) = check_remote_mediator_env() {
+        eprintln!("{message}");
+        std::process::exit(2);
+    }
+
     let parallelism = match configured_parallelism() {
         Ok(parallelism) => parallelism,
         Err(message) => {

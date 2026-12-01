@@ -140,7 +140,11 @@ served from a path rather than the host root publishes at `{base}/did.jsonl` ins
 `{base}/.well-known/did.jsonl`, and both forms are handled.
 
 Give a comma-separated list when a scenario homes gateways on different mediators
-(`tests/features/g2g/mediator_federation.feature`).
+(`tests/features/g2g/mediator_federation.feature`). Setting the variable to something
+that names no mediator at all — empty, or only commas — stops the run rather than
+quietly falling back to a mediator started beside the tests: that fallback would pass
+and be read as evidence about the deployed mediator you meant to name. Unset the
+variable for a local run.
 
 Two things to know before reading a result:
 
