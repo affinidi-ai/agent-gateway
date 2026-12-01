@@ -44,13 +44,17 @@ fn set_target_response(
 }
 
 /// Has the Target `target_name` answer with `response` once the fabric routes
-/// are ready, for an answer the calling gateway refuses.
+/// are ready, for an answer the calling gateway refuses. Until then it answers
+/// with `ready_answer`, an identity the calling gateway accepts, so the route
+/// probe sees the route answer.
 fn set_target_answer_after_ready(
     world: &mut G2gWorld,
     target_name: &str,
+    ready_answer: Value,
     response: Value,
 ) {
     assert!(world.harness.is_none(), "an answer the calling gateway refuses is declared before the fabric starts");
+    set_target_response(world, target_name, ready_answer);
     world
         .answers_after_ready
         .insert(target_name.to_string(), response);
@@ -1382,15 +1386,18 @@ pub fn managed_agent_response_contains_agent_identity_extension(
     world: &mut G2gWorld,
     agent_name: String,
 ) {
-    use crate::bdd_support::json_rpc::AGENT_IDENTITY_EXTENSION_URI as AGENT_IDENTITY_URI;
     world
         .topology
         .actors
         .expect_target_kind(&agent_name, TargetActorKind::ManagedAgent);
-    set_target_response(
-        world,
-        &agent_name,
-        serde_json::json!({
+    set_target_response(world, &agent_name, managed_agent_identity_answer());
+}
+
+/// A managed agent's A2A answer carrying its `agent-identity/v1` payload and
+/// no presentation.
+fn managed_agent_identity_answer() -> Value {
+    use crate::bdd_support::json_rpc::AGENT_IDENTITY_EXTENSION_URI as AGENT_IDENTITY_URI;
+    serde_json::json!({
             "jsonrpc": "2.0",
             "id": 1,
             "result": {
@@ -1406,8 +1413,7 @@ pub fn managed_agent_response_contains_agent_identity_extension(
                     }
                 }
             }
-        }),
-    );
+    })
 }
 
 /// The MCP server's tool result carries its `agent-identity/v1` payload in
@@ -1422,9 +1428,29 @@ pub fn mcp_server_response_contains_agent_identity_extension(
         .topology
         .actors
         .expect_target_kind(&server_name, TargetActorKind::McpServer);
+    set_target_response(world, &server_name, mcp_server_identity_answer());
+}
+
+/// An MCP server's tool result carrying its identity payload in `_meta`
+/// `agentIdentity`, where a calling gateway with managed identity reads an MCP
+/// answer's identity, and no presentation.
+fn mcp_server_meta_identity_answer() -> Value {
+    let mut response = build_mcp_tools_call_response();
+    response["result"]["_meta"] = serde_json::json!({
+        "agentIdentity": {
+            "softwareInfo": { "name": "mcp-server", "version": "2.0" },
+            "cloudProvider": "local"
+        }
+    });
+    response
+}
+
+/// An MCP server's tool result carrying its `agent-identity/v1` payload and no
+/// presentation.
+fn mcp_server_identity_answer() -> Value {
     let mut response = build_mcp_tools_call_response();
     response["result"]["metadata"] = mcp_server_agent_identity_metadata();
-    set_target_response(world, &server_name, response);
+    response
 }
 
 /// The modern counterpart of
@@ -1478,7 +1504,7 @@ pub async fn mcp_server_response_contains_presentation_addressed_elsewhere(
     let (signer, credential) = own_credential_addressed_to_another_connection_point().await;
     let mut response = build_mcp_tools_call_response();
     response["result"]["_meta"] = serde_json::json!({ MCP_AGENT_IDENTITY_CREDENTIAL_KEY: credential });
-    set_target_answer_after_ready(world, &server_name, response);
+    set_target_answer_after_ready(world, &server_name, mcp_server_meta_identity_answer(), response);
     world
         .target_presentation_signers
         .insert(server_name, signer);
@@ -1534,6 +1560,7 @@ pub async fn managed_agent_response_contains_presentation_addressed_to_gateway(
         .topology
         .actors
         .expect_target_kind(&agent_name, TargetActorKind::ManagedAgent);
+    set_target_response(world, &agent_name, managed_agent_identity_answer());
     world.start().await;
     let (answering_gw, _) = world.target(&agent_name);
     let receiver = world
@@ -1567,7 +1594,12 @@ fn set_managed_agent_credential_response(
         .topology
         .actors
         .expect_target_kind(&agent_name, TargetActorKind::ManagedAgent);
-    set_target_answer_after_ready(world, &agent_name, managed_agent_credential_answer(credential));
+    set_target_answer_after_ready(
+        world,
+        &agent_name,
+        managed_agent_identity_answer(),
+        managed_agent_credential_answer(credential),
+    );
     world
         .target_presentation_signers
         .insert(agent_name, signer);
