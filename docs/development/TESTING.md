@@ -146,7 +146,7 @@ quietly falling back to a mediator started beside the tests: that fallback would
 and be read as evidence about the deployed mediator you meant to name. Unset the
 variable for a local run.
 
-Two things to know before reading a result:
+Three things to know before reading a result:
 
 - Scenarios that drive the mediator itself — flushing its store — are tagged
   `@managed-mediator` and are left out of a remote run. They cannot pass against a

@@ -647,7 +647,6 @@ pub struct RemoteMediator {
     did: String,
     did_document: Value,
     did_method: String,
-    base_url: String,
 }
 
 /// Resolved identities, keyed by base URL: one fetch per URL per process,
@@ -680,7 +679,6 @@ impl RemoteMediator {
                 did: did.clone(),
                 did_document: did_document.clone(),
                 did_method,
-                base_url: base.to_string(),
             });
         }
 
@@ -706,12 +704,7 @@ impl RemoteMediator {
             .with_context(|| format!("the DID document published by {base} has no `id`"))?
             .to_string();
         resolved.insert(base.to_string(), (did.clone(), did_document.clone()));
-        Ok(Self {
-            did,
-            did_document,
-            did_method,
-            base_url: base.to_string(),
-        })
+        Ok(Self { did, did_document, did_method })
     }
 }
 
