@@ -16229,6 +16229,13 @@ async fn handle_mcp_proxy_request_inner(
             if let Some(receipt) = receipt_out.as_ref() {
                 receipt.commit().await;
             }
+            crate::audit::request_events::request_forwarded(crate::audit::request_events::Forwarding {
+                surface: &state.surface,
+                trace_id: &trace_id,
+                agent_identity_did: None,
+                identity: authenticated_identity,
+                actor_did: None,
+            });
             // Use the MCP proxy request handler with full policy support (timeout, retry, circuit breaker, mirroring)
             let executed = crate::mcp_proxies::handlers::execute_mcp_request(
                 &proxy,

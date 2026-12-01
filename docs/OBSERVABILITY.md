@@ -864,7 +864,9 @@ Reasons are fixed codes; no record carries a credential, token or validator mess
   and no caller.
 - `request_forwarded`: an Access Point handed a request to an `http`, `https`, gateway-owned
   MCP Proxy, `a2a-proxy://` or `fabric://` Target, after every check and any payment, just before the send. One per request,
-  written whether or not a policy ran. `event.request_forwarded.flow` is `access_point`. The
+  written whether or not a policy ran. A session revision request to an MCP Proxy (`proxy://`)
+  Target is recorded once the MCP Proxy accepted it (a known method and tool), over plain HTTP,
+  Streamable HTTP and Legacy SSE alike; one it refuses writes none. `event.request_forwarded.flow` is `access_point`. The
   record carries the request's `trace_id`, `request_id` and `span_id`, `parent_span_id` when the
   caller named one, `trace_source`, the surface (`surface_id`, `channel_name`,
   `surface_variant`, `tenant_id`, `protocol`), `target_endpoint` without user name, password,

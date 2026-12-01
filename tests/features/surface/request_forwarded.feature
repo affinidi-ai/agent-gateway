@@ -1,15 +1,14 @@
 Feature: Forwarded requests in the VP Audit Log
   An Access Point records each request it hands to its Target as one
-  request_forwarded record, whether or not a policy runs. The record names the
-  caller only when source authentication verified it. A request refused before
-  it is forwarded is not recorded as forwarded.
-
-  Background:
-    Given MCP surface "alpha" targets MCP server "bravo"
-    And MCP server "bravo" publishes a tool catalog
+  request_forwarded record, whether or not a policy runs, also when its Target
+  is an MCP proxy. The record names the caller only when source authentication
+  verified it. A request refused before it is forwarded is not recorded as
+  forwarded.
 
   Scenario: A forwarded request is recorded once with its caller
-    Given the surface requires "API Key" source authentication
+    Given MCP surface "alpha" targets MCP server "bravo"
+    And MCP server "bravo" publishes a tool catalog
+    And the surface requires "API Key" source authentication
     And the VP Audit Log keeps only audit events "request_forwarded"
     When the caller sends a request to the surface with a valid API key and a traceparent set
     Then the response status is 200
@@ -18,9 +17,27 @@ Feature: Forwarded requests in the VP Audit Log
     And the VP Audit Log record matches the request
 
   Scenario: A refused request is not recorded as forwarded
-    Given the MCP surface has a request policy that denies all requests
+    Given MCP surface "alpha" targets MCP server "bravo"
+    And MCP server "bravo" publishes a tool catalog
+    And the MCP surface has a request policy that denies all requests
     And the VP Audit Log keeps only audit events "request_forwarded"
     When the caller sends a request to the surface with a traceparent set
     Then the response status is 403
     And MCP server "bravo" was not called
+    And the VP Audit Log records no forwarded request
+
+  Scenario: A request to an MCP proxy Target is recorded once as forwarded
+    Given MCP surface "alpha" exists for route "/example" targeting an MCP proxy endpoint backed by REST API "bravo"
+    And the VP Audit Log keeps only audit events "request_forwarded"
+    When the caller invokes the MCP tool "get_weather" for city "Paris"
+    Then the response status is 200
+    And the VP Audit Log records the forwarded request once
+
+  Scenario: A refused request to an MCP proxy Target is not recorded as forwarded
+    Given MCP surface "alpha" exists for route "/example" targeting an MCP proxy endpoint backed by REST API "bravo"
+    And the MCP surface has a request policy that denies all requests
+    And the VP Audit Log keeps only audit events "request_forwarded"
+    When the caller invokes the MCP tool "get_weather" for city "Paris"
+    Then the response status is 200
+    And the MCP response is a JSON-RPC error with code -32001
     And the VP Audit Log records no forwarded request
