@@ -96,6 +96,27 @@ changes:
         listener registered one of the two and callers could reach the other point's Target. The
         save that sets such a path is now refused with listen_path_route_clash, and a surface
         already stored with it gets the clash as a Warning header on every save.
+    - timestamp: '2026-12-01T12:00:00Z'
+      title: Keep an Access Point's route while its Custom Path is emptied
+      description: >-
+        Emptying the Custom Path in the Surface Builder cleared the Access Point's route as well as
+        a Transit Point's Listen Path. An Access Point has no derived route, so switching variants
+        before typing a new path could save a generated fallback route and leave existing callers
+        without their entry point. The Access Point now keeps the route it holds until a new path
+        is composed.
+    - timestamp: '2026-12-01T12:10:00Z'
+      title: Keep a stored Transit Point path under an unoffered prefix saveable
+      description: >-
+        A Transit Point stored with a Listen Path under a prefix the gateway no longer offers loads
+        with its path and no prefix, which the Surface Builder took for a path typed without one
+        and blocked every save. The prefix is now required only when the typed path differs from
+        the stored one, as the gateway exempts a path a surface already holds.
+    - timestamp: '2026-12-01T12:20:00Z'
+      title: Say a cleared Listen Path that was the derived route still answers
+      description: >-
+        The gateway always registers a Transit Point's derived route, so clearing a Listen Path
+        equal to it removes no route. The save toast said that URL stopped answering. It now says
+        the URL is the route the gateway derives from the point's alias and still answers there.
   removed: []
   security: []
   breaking:

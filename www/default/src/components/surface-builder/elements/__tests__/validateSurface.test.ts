@@ -117,6 +117,23 @@ describe('validateSurfacePayload', () => {
       ).toEqual([]);
     });
 
+    it('says a cleared path that was the derived route still answers', () => {
+      const routed = (listen_path?: string) => ({
+        ...surface(listen_path),
+        access_point: { ...ok().access_point, route: '/agents/orders/' },
+      });
+      const [warning, ...rest] = clearedListenPathWarnings(
+        routed(),
+        routed('/outbound/agents/orders/partner-a')
+      );
+      expect(warning).toContain(
+        '"/outbound/agents/orders/partner-a" is the route the gateway derives'
+      );
+      expect(warning).toContain('still answers');
+      expect(warning).not.toContain('stops answering');
+      expect(rest).toEqual([]);
+    });
+
     it('tells a variant that clears its copy that the base path still serves it', () => {
       const [warning, ...rest] = clearedListenPathWarnings(
         surface(),

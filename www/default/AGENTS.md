@@ -491,7 +491,14 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
   against the base as saved: a variant copy cleared while the base point still holds a path
   removes no route, since the variant's route is built from the base path, so its warning says
   the route still answers and the base point's Listen Path must be cleared instead, and in a
-  variant view the Custom Path field says so under it (`route-listener-variant-path-note`). A base Transit Point's Listen Path edit is carried into every variant snapshot
+  variant view the Custom Path field says so under it (`route-listener-variant-path-note`). A base
+  path that was the point's own derived route (`/outbound` + the surface route + `/` + alias) is
+  still registered for the point, so its warning says that URL still answers. Emptying the
+  Custom Path clears a Transit Point's Listen Path only; an Access Point has no derived route, so
+  it keeps the route it holds until a new path is composed. A Transit Point path typed with no
+  prefix blocks Save ("Pick a surface prefix for the Listen Path") unless the node's stored
+  `listen_path` already ends in it, which is how a stored path under a prefix no longer offered
+  loads, so an untouched one stays saveable. A base Transit Point's Listen Path edit is carried into every variant snapshot
   whose copy of that alias held the base's previous path (`propagateBaseListenPaths`), since a
   variant path that differs from its base point's is never served (`listen_path_variant_unserved`
   on a save that introduces it); a variant whose path already differed keeps it. The save then

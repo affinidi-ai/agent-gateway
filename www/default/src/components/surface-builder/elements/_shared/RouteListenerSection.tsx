@@ -320,18 +320,21 @@ const RouteListenerSection: React.FC<RouteListenerSectionProps> = ({
     const trimmed = suffix.trim();
     const path = trimmed ? (trimmed.startsWith('/') ? trimmed : `/${trimmed}`) : '';
     const composed = prefix && path ? `${prefix}${path}` : '';
-    // Emptying the path clears the route: that is how the dashboard asks for the
-    // derived one, and both refusals tell the operator to do it. What must not
-    // clear a stored route is the other half of the pair going missing, which is
-    // what a prefix the picker cannot place looks like while a path is typed
-    // under it; the Transit Point's `incompleteReason` blocks the save on that.
+    // Emptying a Transit Point's path clears its Listen Path: that is how the dashboard
+    // asks for the derived route, and both refusals tell the operator to do it. An
+    // Access Point has no derived route, so emptying its path keeps the route it holds
+    // until a new one is composed. What must not clear a stored route either is the
+    // other half of the pair going missing, which is what a prefix the picker cannot
+    // place looks like while a path is typed under it; the Transit Point's
+    // `incompleteReason` blocks the save on that.
+    const clearsRoute = routeFieldName === 'listen_path' && !trimmed;
     const fields: Record<string, any> = { route_prefix: prefix, route_suffix: suffix };
-    if (composed || !composedRoute || !trimmed) fields[routeFieldName] = composed;
+    if (composed || !composedRoute || clearsRoute) fields[routeFieldName] = composed;
     // A Transit Point whose path is emptied has no Listen Path at all, so the prefix goes
     // too: one left behind would mark the empty pair invalid after a save attempt. Only
     // the emptying itself does this: picking a prefix while the path is still empty
     // keeps the prefix, so the operator may choose it before typing the path.
-    if (routeFieldName === 'listen_path' && !trimmed && customPath.trim()) {
+    if (clearsRoute && customPath.trim()) {
       fields.route_prefix = '';
     }
     updateFields(fields);

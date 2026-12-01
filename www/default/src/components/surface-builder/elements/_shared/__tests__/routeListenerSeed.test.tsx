@@ -30,7 +30,7 @@ type NodeConfig = Record<string, unknown>;
  * returns the config as the section leaves it, applying each update the way the
  * builder does.
  */
-function renderTransitPoint(config: NodeConfig = {}) {
+function renderTransitPoint(config: NodeConfig = {}, accessPoint = false) {
   const held: NodeConfig = { ...config };
   const updateFields = jest.fn();
 
@@ -48,8 +48,8 @@ function renderTransitPoint(config: NodeConfig = {}) {
         config={node}
         updateField={(field, value) => apply({ [field]: value })}
         updateFields={apply}
-        addressSource="outbound"
-        routeFieldName="listen_path"
+        addressSource={accessPoint ? 'inbound' : 'outbound'}
+        routeFieldName={accessPoint ? 'route' : 'listen_path'}
         bannerLabel="Listener URL"
         bannerTestId="transit-point-listener-url"
       />
@@ -172,5 +172,28 @@ describe('a Transit Point on an outbound address with a hostname of its own', ()
     await waitFor(() => expect(screen.getAllByRole('option').length).toBeGreaterThan(1));
     const select = screen.getAllByRole('combobox').at(-1) as HTMLSelectElement;
     expect(select.value).toBe('/outbound/agents');
+  });
+});
+
+describe('an Access Point whose Custom Path is emptied', () => {
+  // An Access Point has no derived route to fall back to, so the route it holds stays
+  // until a new path is typed.
+  it('keeps its stored route', async () => {
+    const { held } = renderTransitPoint(
+      {
+        listen_address: 'https://gateway.example.com',
+        route: '/agents/orders',
+        route_prefix: '/agents',
+        route_suffix: 'orders',
+      },
+      true
+    );
+
+    await waitFor(() => expect(screen.getAllByRole('option').length).toBeGreaterThan(1));
+    fireEvent.change(screen.getByPlaceholderText('my-agent/v1'), { target: { value: '' } });
+
+    expect(held.route_suffix).toBe('');
+    expect(held.route).toBe('/agents/orders');
+    expect(held.route_prefix).toBe('/agents');
   });
 });

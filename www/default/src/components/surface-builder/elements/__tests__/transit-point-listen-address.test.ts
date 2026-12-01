@@ -111,6 +111,28 @@ describe('transit-point Listen Path typed without a prefix', () => {
       );
     }
   });
+
+  it('blocks a typed path that differs from the stored one', () => {
+    expect(
+      incompleteReason({
+        ...typedWithoutPrefix,
+        target_endpoint: 'https://upstream.example.com',
+        listen_path: '/legacy/partner-b',
+      })
+    ).toBe('Pick a surface prefix for the Listen Path');
+  });
+
+  // A stored path whose prefix is no longer offered loads with its path and no prefix.
+  it('keeps a stored path the picker cannot place saveable while it is untouched', () => {
+    for (const target of [
+      { target_endpoint: 'https://upstream.example.com' },
+      { endpoint_type: 'gateway', gateway_id: 'gw-1', target_endpoint: 'fabric://gw-1/surface-1' },
+    ]) {
+      expect(
+        incompleteReason({ ...typedWithoutPrefix, ...target, listen_path: '/legacy/partner-a' })
+      ).toBeNull();
+    }
+  });
 });
 
 describe('a stored Transit Point with no listener of its own', () => {

@@ -226,9 +226,14 @@ export function makeTransitPointDefinition(opts: TransitPointVariantOpts): NodeD
       // keeps the one the node holds and the typed path would be dropped on
       // save. Block it here, where the node is all that has to be read, for
       // every routing target: the Listen Path is the same on a gateway route.
+      // A stored path whose prefix is no longer offered loads the same way, with
+      // its path and no prefix; it is the path the node still holds, so nothing
+      // is dropped and the save keeps it, as the gateway's exemption does.
       const suffix = typeof config.route_suffix === 'string' ? config.route_suffix.trim() : '';
       const prefix = typeof config.route_prefix === 'string' ? config.route_prefix.trim() : '';
-      if (suffix && !prefix) return 'Pick a surface prefix for the Listen Path';
+      const held = typeof config.listen_path === 'string' ? config.listen_path.trim() : '';
+      const holdsTypedPath = held.endsWith(`/${suffix.replace(/^\/+/, '')}`);
+      if (suffix && !prefix && !holdsTypedPath) return 'Pick a surface prefix for the Listen Path';
       // Whether the path itself is refused depends on what the surface already
       // holds, which this node cannot see; that check lives in
       // `validateSurfacePayload`, which is given the stored surface.

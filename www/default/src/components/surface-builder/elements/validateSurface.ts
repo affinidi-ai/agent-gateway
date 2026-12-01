@@ -128,6 +128,13 @@ export function variantListenPathProblem(payload: unknown, stored: unknown): str
   return null;
 }
 
+/** The route a base Transit Point answers on without a `listen_path`, as the gateway's
+ * `transit_point_outbound_path` builds it from the surface route and the point's alias. */
+function derivedOutboundPath(view: unknown, alias: string): string {
+  const route = text((view as { access_point?: { route?: unknown } } | null)?.access_point?.route);
+  return `/outbound${route.replace(/\/+$/, '')}/${alias}`;
+}
+
 export interface ValidateSurfaceOptions {
   /**
    * The stored surface, or null when there is none to compare with. When given, the Target
@@ -161,6 +168,8 @@ export interface ValidateSurfaceOptions {
  * For a variant view, `base` is the base surface as saved. The gateway builds a variant's
  * routes from the base Transit Point's path, so a variant copy cleared while the base point
  * still holds a path removes no route, and the warning says the base path must be cleared.
+ * A base path that was the point's own derived route removes no route either, since the
+ * gateway registers that route for the point whatever its `listen_path`.
  */
 export function clearedListenPathWarnings(
   view: unknown,
@@ -189,6 +198,12 @@ export function clearedListenPathWarnings(
       const where = base?.variant ? `variant "${base.variant}"` : 'this variant';
       warnings.push(
         `Transit point "${alias}" no longer has a Listen Path in ${where}, but its route there is built from the base Transit Point's "${basePath}" and still answers. Clear the Listen Path on the base Transit Point to remove it.`
+      );
+      continue;
+    }
+    if (!base && was === derivedOutboundPath(view, alias)) {
+      warnings.push(
+        `Transit point "${alias}" no longer has a Listen Path, but "${was}" is the route the gateway derives from its alias, so it still answers there.`
       );
       continue;
     }
