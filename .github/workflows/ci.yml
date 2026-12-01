@@ -194,19 +194,21 @@ jobs:
       - &add-swap
         name: Add swap space
         run: |
-          sudo swapoff -a
-          sudo rm -f /mnt/swapfile
           df -h /mnt
-          avail_gib=$(( $(df --output=avail -k /mnt | tail -n 1) / 1024 / 1024 ))
+          avail_kib=$(df --output=avail -k /mnt | tail -n 1)
+          if [ -f /mnt/swapfile ]; then avail_kib=$(( avail_kib + $(stat -c %s /mnt/swapfile) / 1024 )); fi
+          avail_gib=$(( avail_kib / 1024 / 1024 ))
           size_gib=$(( avail_gib - 2 ))
           if [ "${size_gib}" -gt 16 ]; then size_gib=16; fi
           if [ "${size_gib}" -lt 1 ]; then
-            echo "::warning::Only ${avail_gib} GiB free on /mnt; continuing without swap."
+            echo "::warning::Only ${avail_gib} GiB available on /mnt; keeping the runner's existing swap."
             exit 0
           fi
           if [ "${size_gib}" -lt 16 ]; then
-            echo "::warning::Only ${avail_gib} GiB free on /mnt; adding ${size_gib} GiB of swap instead of 16 GiB."
+            echo "::warning::Only ${avail_gib} GiB available on /mnt; adding ${size_gib} GiB of swap instead of 16 GiB."
           fi
+          sudo swapoff -a
+          sudo rm -f /mnt/swapfile
           sudo fallocate -l "${size_gib}G" /mnt/swapfile
           sudo chmod 600 /mnt/swapfile
           sudo mkswap /mnt/swapfile

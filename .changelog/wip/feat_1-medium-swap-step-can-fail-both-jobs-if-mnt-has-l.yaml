@@ -6,9 +6,11 @@ changes:
     - timestamp: '2026-12-01T00:00:00Z'
       title: Stop the CI swap step failing test jobs when /mnt is short of space
       description: >-
-        The CI swap step now sizes the swap file to the space free on /mnt, up to 16 GiB with
-        2 GiB left over, and warns instead of failing when less than 3 GiB is free, so a runner
-        with a smaller /mnt no longer fails the unit and coverage test jobs.
+        The CI swap step of the unit and coverage test jobs now sizes the swap file to the space
+        free on /mnt, counting the runner's existing swap file, up to 16 GiB with 2 GiB left over.
+        With less than 3 GiB available it keeps the runner's existing swap and warns instead of
+        failing, so a runner with a smaller /mnt no longer fails at the swap step; the build then
+        runs with less swap, and the warning says how much space was available.
   removed: []
   security: []
   breaking: []
