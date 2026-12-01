@@ -233,8 +233,10 @@ pub fn build_tools_call_policy_denied_response(
 /// error ([`build_tools_call_policy_denied_envelope`]); for any other method of
 /// a single JSON-RPC request, `403` with a `-32001` error carrying `message` and
 /// the policy's `deny_reason`. A single JSON-RPC request's answer carries its
-/// id as [`json_rpc_request_id`] reads it, with no id for a notification.
-/// `None` for any other body.
+/// id as [`json_rpc_request_id`] reads it; a notification, `tools/call`
+/// included, gets `403` and an error with no id, as an HTTP transport answers a
+/// notification it does not accept. Any other answer carries an id that is not
+/// a string or integer as `null`. `None` for any other body.
 pub fn policy_refusal_answer(
     body_bytes: &[u8],
     message: &str,
@@ -249,8 +251,13 @@ pub fn policy_refusal_answer(
                 if let Some(envelope) = envelope.as_object_mut() {
                     envelope.remove("id");
                 }
+                return Some((StatusCode::FORBIDDEN, envelope));
             }
-            None => {}
+            None => {
+                if !request_validation::is_valid_request_id(&envelope["id"]) {
+                    envelope["id"] = JsonValue::Null;
+                }
+            }
         }
         return Some((StatusCode::OK, envelope));
     }
@@ -409,14 +416,19 @@ mod tests {
                 );
             body(request)
         };
-        for (case, request, id) in [
-            ("an invalid id", call(json!({"jsonrpc": "2.0", "id": {"a": 1}})), Some(JsonValue::Null)),
-            ("a notification", call(json!({"jsonrpc": "2.0"})), None),
-            ("a legacy body without jsonrpc", call(json!({"id": 7})), Some(json!(7))),
+        let ok = StatusCode::OK;
+        for (case, request, expected_status, id) in [
+            ("an invalid id", call(json!({"jsonrpc": "2.0", "id": {"a": 1}})), ok, Some(JsonValue::Null)),
+            ("a notification", call(json!({"jsonrpc": "2.0"})), StatusCode::FORBIDDEN, None),
+            ("a legacy body without jsonrpc", call(json!({"id": 7})), ok, Some(json!(7))),
+            ("a legacy body with a string id", call(json!({"id": "req-1"})), ok, Some(json!("req-1"))),
+            ("a legacy body with an invalid id", call(json!({"id": {"a": 1}})), ok, Some(JsonValue::Null)),
+            ("a legacy body with a fractional id", call(json!({"id": 1.5})), ok, Some(JsonValue::Null)),
+            ("a legacy body without an id", call(json!({})), ok, Some(JsonValue::Null)),
         ] {
             let refusal = policy_refusal_answer(&request, "Request blocked by gateway policy", None);
             let (status, envelope) = refusal.expect(case);
-            assert_eq!(status, StatusCode::OK, "{case}");
+            assert_eq!(status, expected_status, "{case}");
             assert_eq!(envelope.get("id").cloned(), id, "{case}");
             assert_eq!(envelope["error"], json!({"code": -32001, "message": message}), "{case}");
         }

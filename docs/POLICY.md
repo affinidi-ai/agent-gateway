@@ -33,9 +33,11 @@ which the sending gateway relays to its caller on the legacy and modern (`2026-0
 alike. A `tools/call`, with or without `"jsonrpc": "2.0"`, gets the tool policy error (`200`,
 `-32001`, `Tool '<name>' is not allowed by policy`); any other method gets `403` with `-32001`
 and `Request blocked by appliance-wide policy`, `Request blocked by gateway policy` or `Agent
-trust policy denied the request`. For a JSON-RPC request, a notification's error has no id and
-an id that is not a string or an integer is answered as `null`; a `tools/call` without
-`"jsonrpc": "2.0"` gets the id as sent. A per-gateway or surface policy's message is followed by
+trust policy denied the request`. An id that is not a string or an integer is answered as
+`null` (a `2026-07-28` request with such an id is refused at admission, before policy). A JSON-RPC
+notification, a `tools/call` included, gets `403` and an error with no id, as an HTTP transport
+answers a notification it does not accept; a `tools/call` without `"jsonrpc": "2.0"` and
+without an id is not a notification and gets `null`. A per-gateway or surface policy's message is followed by
 `: <deny_reason>` when the policy sets one. The appliance-wide Gateway plane adds no reason; the
 appliance-wide Agent Surface plane adds the gateway's own text for its decision (`Blocked by
 appliance-wide policy`, or why the policy could not run). A policy that could not be evaluated
