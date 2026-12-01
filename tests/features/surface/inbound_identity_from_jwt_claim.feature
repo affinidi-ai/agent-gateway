@@ -64,6 +64,14 @@ Feature: Inbound identity derived from a JWT claim
     And managed agent "bravo" received header "x-caller-identity-source" with value "gateway-computed"
     And managed agent "bravo" received the forwarded request without the caller's own identity credential
 
+  Scenario: An MCP surface deriving the inbound identity from a JWT claim forwards no identity credential of a token caller's own
+    Given MCP surface "alpha" targets MCP server "bravo"
+    And the surface requires "JWT Bearer" source authentication
+    And the surface derives the inbound identity from a JWT claim
+    When the caller asks the MCP surface for available tools with a valid token and an identity credential of its own
+    Then the response status is 200
+    And MCP server "bravo" did not receive MCP _meta key "https://fabric.affinidi.io/extensions/agent-identity-credential/v1"
+
   Scenario: A surface deriving the inbound identity from a JWT claim gives a token caller beside an API key method its identity
     Given an A2A surface targeting managed agent "bravo"
     And the surface accepts "JWT Bearer" and "API Key" source authentication

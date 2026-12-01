@@ -767,8 +767,10 @@ gateway established.
 On a direct request to a surface whose inbound identity is read from the caller's credential
 (`from_api_key` or `from_jwt_claim`), the caller is that credential: the API key it presents
 (see [`SOURCE_AUTH.md`](SOURCE_AUTH.md#from_api_key-on-the-inbound-slot)) or the token it
-presents (see [`SOURCE_AUTH.md`](SOURCE_AUTH.md#from_jwt_claim)). The identity proofs the caller
-puts in its request are dropped before anything reads them. Fabric receive does not read these
+presents (see [`SOURCE_AUTH.md`](SOURCE_AUTH.md#from_jwt_claim)). The identity credential the
+caller puts in its request is dropped before anything reads it; an identity binding presentation
+an upstream gateway injected stays, as `input.identity_binding`, and a body the gateway cannot
+read is forwarded unchanged. Fabric receive does not read these
 modes; the request body sets the caller there (see [`FABRIC.md`](FABRIC.md)). On a direct
 request:
 
@@ -787,7 +789,7 @@ request:
 - On a `fabric://` target only `access_point.inbound_policy` sees the credential's DID, in
   `input.extension_identity` (and `input.agent` when the Access Point has a Trust Check).
   `target.policy` keeps its existing input, the target agent's card and the request body
-  without the caller's identity proofs, so a per-caller rule there matches
+  without the caller's identity credential, so a per-caller rule there matches
   `input.source_auth.key_name` or the token's claims.
 - A key that also identifies a Managed Agent gives its callers the Managed Agent's DID; see
   [One key in both roles](SOURCE_AUTH.md#one-key-in-both-roles) for the surface policy that

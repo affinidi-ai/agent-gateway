@@ -159,8 +159,9 @@ configured DID directly without hashing or issuance; see
 and an API Key Provider key on an inbound `from_api_key` slot are reported to policy as verified
 (`source_auth`); payload-derived, `from_mtls`, `static`, stored-key `from_api_key` and plain API
 Key inbound `from_api_key` identities are `unverified`. An identity presentation reports
-`vp` / `vp_unanchored`, except on an inbound `from_api_key` slot, where the presented key's DID
-replaces it (see
+`vp` / `vp_unanchored`, except on an inbound `from_api_key` or `from_jwt_claim` slot, where the
+DID the presented key or token derives replaces it and the caller's own identity credential is
+dropped from the request (see
 [`docs/POLICY.md`](POLICY.md#caller-identity-verification-in-policy-input)).
 
 Target `custom_metadata` is merged into outbound extension metadata. A secret reference must occupy

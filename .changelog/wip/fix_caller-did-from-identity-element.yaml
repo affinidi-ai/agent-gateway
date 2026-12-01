@@ -18,20 +18,18 @@ changes:
       title: Identify a caller by its token or key, never by a presentation it sends
       description: >-
         On a surface whose inbound identity is from_jwt_claim or from_api_key, the identity
-        proofs a caller puts in its request are dropped before anything reads them, so the
-        caller is always the DID its token or key derives. For a token caller that also sends
-        a presentation this moves, from the presentation holder to the token's DID, the
-        transit token subject and the Workload Binding userIdentity.id, input.agent.did and
-        input.extension_identity in request and response policy, the audit actor, the delegation
-        vault entries keyed by the caller DID (consents stored under the presentation holder no
-        longer match), and the identity sent to the Target or over Fabric, where the caller's
-        own presentation no longer travels. On every from_jwt_claim surface, as already on
-        from_api_key, input.agent now drops the trust-registry, provider and Agent DNA claims
-        the body makes for a DID other than the token's, and gateway policy and MCP Proxy
-        policies see no input.agent.did; a Trust Check reading input.agent.provider_did there
-        denies unless the body asserts the token's own DID. A stored from_jwt_claim surface
-        without JWT Bearer caller authentication now refuses a request whose body carried a
-        presentation or x-identity fields with 500 instead of serving it under that identity.
+        credential a caller puts in its request is dropped before anything reads it, so the
+        caller is always the DID its token or key derives. An identity binding presentation an
+        upstream gateway injected stays (input.identity_binding), and a body the gateway cannot
+        read is forwarded unchanged. For a token caller that also sends its own credential this
+        moves, from the credential holder to the token's DID, the transit token subject and the
+        Workload Binding userIdentity.id, input.agent.did and input.extension_identity in
+        request and response policy, the audit actor, the delegation vault entries keyed by the
+        caller DID, and the identity sent to the Target or over Fabric, where the caller's own
+        credential no longer travels. On every from_jwt_claim surface, as already on
+        from_api_key, input.agent drops the trust-registry, provider and Agent DNA claims the
+        body makes for a DID other than the token's, and gateway policy and MCP Proxy policies
+        see no input.agent.did.
   fixed:
     - timestamp: '2026-11-27T16:00:00Z'
       title: Tell the Target the caller DID the surface's inbound identity resolved
@@ -42,4 +40,20 @@ changes:
         x-caller-dna-uai is sent only beside the DID its Agent DNA came with.
   removed: []
   security: []
-  breaking: []
+  breaking:
+    - timestamp: '2026-12-01T12:00:00Z'
+      title: Re-consent and check policies after the from_jwt_claim identity change
+      description: >-
+        Because a from_jwt_claim caller is now always identified by its token, three things that
+        worked before can stop after the upgrade. Delegated credentials a token caller consented
+        to while sending its own identity credential are keyed by that credential's DID and are
+        no longer found, so the caller is asked to consent again, which a deactivated provider
+        cannot take; see Grants keyed by a presented identity in docs/CREDENTIAL_DELEGATION.md.
+        A Trust Check reading input.agent.provider_did on a from_jwt_claim surface denies unless
+        the body asserts the token's own DID, and gateway policy, the appliance-wide policy and
+        MCP Proxy policies there no longer see the DID and trust-registry claims the body
+        asserts in input.agent, so a rule that read them must be changed. A stored from_jwt_claim
+        surface without JWT Bearer
+        caller authentication, which a save refuses, now refuses a request carrying a
+        presentation or x-identity fields with 500 as it already refused every other verified
+        caller, instead of serving it under that identity.

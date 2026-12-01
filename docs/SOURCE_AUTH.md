@@ -224,7 +224,9 @@ request body sets the caller there.
 
 A stored surface whose inbound `from_jwt_claim` or `from_api_key` identity has no method of its
 kind, which a save refuses, refuses its verified callers as earlier releases did (`500`) rather
-than serving them without an identity. A caller whose credential failed is handled as before:
+than serving them without an identity. Earlier releases made one exception, a request whose body
+carried an identity presentation or `x-identity` fields, which they served under that identity;
+it is refused too now. A caller whose credential failed is handled as before:
 refused with `401` beside `from_jwt_claim`, and passed to policy with no identity beside
 `from_api_key` on a public Access Point.
 
@@ -1778,10 +1780,11 @@ Per-key caller identity therefore needs an API Key Provider.
 - On one node, revoking, rotating and deleting a key are serialized. A rotation re-reads only
   that key's record from disk and refuses a key another node revoked before the rotation
   started.
-- The identity proofs the caller puts in its request (an identity presentation or a credential
-  extension) are dropped before anything reads them, so they reach neither policy, the Target
-  nor a peer gateway, and on a direct request the key's DID replaces any DID the request body
-  asserts. [`POLICY.md`](POLICY.md#caller-identity-verification-in-policy-input)
+- The identity credential the caller puts in its request is dropped before anything reads it,
+  so it reaches neither policy, the Target nor a peer gateway, and on a direct request the key's
+  DID replaces any DID the request body asserts. An identity binding presentation an upstream
+  gateway injected stays, as `input.identity_binding`. A body the gateway cannot read is
+  forwarded unchanged. [`POLICY.md`](POLICY.md#caller-identity-verification-in-policy-input)
   describes what that does to `input.agent`. On a `fabric://` target only
   `access_point.inbound_policy` sees the key's DID; `target.policy` keeps the target agent's
   card and the request body without those proofs, so a per-caller rule there matches
@@ -2307,9 +2310,11 @@ credential is missing or invalid, for any method, is refused with `401` before t
 called; a caller verified by another method, such as an API key, is served with no identity (see
 [Several methods on one Access Point](#several-methods-on-one-access-point)). A token caller's
 DID is the one its token's claim derives, never one the request body asserts: as on
-`from_api_key`, the identity proofs the caller puts in its request (an identity presentation or
-a credential extension) are dropped before anything reads them, so they reach neither policy,
-the Target nor a peer gateway. On a Transit
+`from_api_key`, the identity credential the caller puts in its request is dropped before anything
+reads it, so it reaches neither policy, the Target nor a peer gateway. An identity binding
+presentation an upstream gateway injected stays: it never names the caller, and policy reads it
+as `input.identity_binding`. A body the gateway cannot read is forwarded unchanged, credential
+included, since nothing on the gateway reads an identity from it. On a Transit
 Point's own identity it requires the Transit Point's `source_auth` to be `jwt_bearer` instead,
 and reads the token the Transit Point verified; see
 [Transit Point identity from its caller](#transit-point-identity-from-its-caller).
@@ -2357,12 +2362,14 @@ forwards to its Target, or on an MCP request that protocol-native DID injection 
 Target behind one of those gets no `x-caller-did`.
 
 Earlier releases set these headers differently; a Target that branched on them should be
-checked against this table:
+checked against this table (the before column is for the default build with the `didwebvh`
+feature; without it every earlier label was `gateway-computed`):
 
 | Caller | `x-caller-did`, `x-caller-identity-source` before | Now |
 | --- | --- | --- |
 | Inbound identity resolved, surface without a request policy or caller-leg Trust Check | `anonymous`, `self-presented` | The resolved DID, labelled as above |
 | Managed Agent identity resolved on a surface with no inbound identity, without a policy | `anonymous`, `self-presented` | `anonymous`, `gateway-computed` |
+| Managed Agent identity resolved on a surface with no inbound identity, with a policy | A DID the body asserted or `anonymous`, `self-presented` | A DID the body asserted, `self-presented`, else `anonymous`, `gateway-computed` |
 | `from_api_key` caller, surface with a policy | The key's DID, `self-presented` | The key's DID, `gateway-computed` |
 | `from_jwt_claim` or `x-identity` caller, surface with a policy | A DID the body asserted or `anonymous`, `self-presented` | The resolved DID, `gateway-computed` |
 | Caller presenting its own presentation, surface with a policy | The body's DID, `self-presented` | The presentation's DID, `self-presented` |

@@ -69,7 +69,7 @@ impl std::fmt::Display for IdentitySource {
 /// caller-info headers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CallerIdentity {
-    /// The caller's DID (gateway-computed or self-presented).
+    /// The caller's DID, or `anonymous`.
     pub did: String,
 
     /// The caller's resolved DID document in JSON form, when available.
@@ -90,7 +90,7 @@ pub struct CallerIdentity {
 }
 
 impl CallerIdentity {
-    /// Construct from a gateway-computed identity (classical HTTP-client path).
+    /// A DID the gateway derived itself (see [`IdentitySource::GatewayComputed`]).
     pub fn from_gateway_computed(
         did: String,
         identity_fields: HashMap<String, serde_json::Value>,
@@ -104,7 +104,7 @@ impl CallerIdentity {
         }
     }
 
-    /// Construct from a self-presented DID (DID-aware client — unverified by the gateway).
+    /// A DID that is only the caller's claim (see [`IdentitySource::SelfPresented`]).
     pub fn from_self_presented(
         did: String,
         did_document: Option<serde_json::Value>,
@@ -153,8 +153,8 @@ impl CallerIdentity {
         Self { agent_dna, ..caller }
     }
 
-    /// Construct from a verified presentation (DID-aware client, `did.jsonl` proof chain
-    /// verified by the gateway).
+    /// A DID from an identity presentation that verified and whose issuer is a
+    /// trust anchor (see [`IdentitySource::VerifiedPresentation`]).
     pub fn from_verified_presentation(
         did: String,
         did_document: Option<serde_json::Value>,

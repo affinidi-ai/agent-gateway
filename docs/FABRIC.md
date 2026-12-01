@@ -367,10 +367,12 @@ either. On that path no audit record is written, and a presentation it cannot ve
 because no verifier is configured counts as rejected. A surface-configured
 `inbound_identity`, meaning `static`, `from_mtls`, `from_api_key`, or `from_jwt_claim`,
 still applies, except on public discovery paths where none is resolved. An inbound
-`from_api_key` replaces even a verified presentation with the presented key's DID. On a Fabric
-send it does so for `access_point.inbound_policy` only; `target.policy` keeps the target agent's
-card and the request body (see
-[`POLICY.md`](POLICY.md#caller-identity-verification-in-policy-input)).
+`from_api_key` or `from_jwt_claim` replaces even a verified presentation with the DID the
+presented key or token derives, and the caller's own identity credential is dropped from the
+request before the Fabric send, so the peer never receives it; an identity binding an upstream
+gateway injected stays. On a Fabric send the credential's DID reaches `access_point.inbound_policy`
+only; `target.policy` keeps the target agent's card and the request body without the caller's
+credential (see [`POLICY.md`](POLICY.md#caller-identity-verification-in-policy-input)).
 
 The fabric receive path does not read an inbound `from_api_key`: there the presentation or
 the identity extension in the request body sets the caller.
