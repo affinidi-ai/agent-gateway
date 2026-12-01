@@ -399,15 +399,17 @@ impl TransitTokenIssuer {
         }))
     }
 
-    /// Whether `kid` is the one the last read found on disk, while no read of the key file runs.
+    /// Whether `kid` is the one the last read found on disk and not the current key's, while no
+    /// read of the key file runs.
     fn names_kid_on_disk(
         &self,
         kid: &str,
     ) -> bool {
-        !self
-            .shared
-            .read_running
-            .load(Ordering::Acquire)
+        self.key().kid != kid
+            && !self
+                .shared
+                .read_running
+                .load(Ordering::Acquire)
             && self
                 .shared
                 .kid_on_disk
