@@ -5706,3 +5706,288 @@ async fn fabric_mcp_presentation_must_name_the_receiving_connection_point() {
         "one missing, one foreign and two label domains are counted on fabric_request"
     );
 }
+
+const PRESENTATION_RECEIVER_DID: &str = "did:web:receiver.example";
+
+/// A receiving gateway paired with a sender whose issuer signed `signed`'s
+/// presentation, with `surfaces` saved under its storage path.
+async fn receiver_trusting(
+    root: &std::path::Path,
+    signed: &crate::identity::test_helpers::SignedAgentPresentation,
+    surfaces: &[AgentSurface],
+) -> tempfile::TempDir {
+    let issuer_dir = install_listener_manager_with_peers(
+        root,
+        &[remote_peer(SENDER_CONNECTION_POINT_DID, Some(&signed.issuer_did), &[])],
+    )
+    .await;
+    super::init_vc_issuer(signed.issuer.clone(), None).await;
+    let store = FileSystemAgentSurfaceStore::new(root.join("surfaces"))
+        .await
+        .unwrap();
+    for surface in surfaces {
+        store
+            .save(surface)
+            .await
+            .unwrap();
+    }
+    issuer_dir
+}
+
+/// A legacy MCP call of `tool` with `arguments` to `surface_id`, received over
+/// Fabric with `signed`'s presentation and the payment credential `proof`.
+fn paid_presenting_call(
+    root: &std::path::Path,
+    surface_id: &str,
+    tool: &str,
+    arguments: Value,
+    signed: &crate::identity::test_helpers::SignedAgentPresentation,
+    proof: &str,
+) -> ReceivedMessage {
+    let body = json!({"jsonrpc": "2.0", "id": "paid", "method": "tools/call", "params": {
+        "name": tool, "arguments": arguments, "_meta": {
+            crate::config::MCP_AGENT_IDENTITY_CREDENTIAL_KEY: {
+                "did": signed.holder_did, "verifiablePresentation": signed.presentation.to_string()
+            }
+        }
+    }});
+    ReceivedMessage::new(
+        "receiver-connection".to_string(),
+        "receiver-gateway".to_string(),
+        MessageType::ForwardRequest.to_string(),
+        uuid::Uuid::new_v4().to_string(),
+        None,
+        Some(SENDER_CONNECTION_POINT_DID.to_string()),
+        vec![PRESENTATION_RECEIVER_DID.to_string()],
+        None,
+        Some(super::super::envelope_replay::now_secs() + 60),
+        json!({
+            "channel_id": surface_id, "method": "POST", "path": "/mcp",
+            "headers": {"MCP-Protocol-Version": MCP_LEGACY_VERSION, "PAYMENT-SIGNATURE": proof}, "body": body
+        }),
+        MessageMetadata {
+            encrypted: true,
+            authenticated: true,
+            from_key: None,
+            extra: Value::Null,
+        },
+    )
+    .on_its_recipient()
+    .with_context("agent_surface_storage_path", json!(root.join("surfaces")))
+}
+
+/// A payment policy charging every `^paid_` tool through `gate_id`.
+pub(super) fn paid_tools_through(gate_id: &str) -> Value {
+    json!({
+        "type": "agent_pay", "payment_gateway_id": gate_id, "payment_surface_id": "pay-1",
+        "mcp_payment_triggers": {"mode": "match", "patterns": ["^paid_"]}
+    })
+}
+
+/// A gate holding the funds of every payment it takes, after `delay`, until
+/// the receiver captures or voids them, and the settlement client recording which.
+pub(super) fn holding_gate(
+    gate_id: &str,
+    delay: Duration,
+) -> (
+    std::sync::Arc<crate::proxy::handler::agent_pay_gate::tests::MockGate>,
+    std::sync::Arc<crate::payments_ledger::settlement::tests::Scripted>,
+) {
+    use crate::payments_ledger::settlement::{SettlementStatus, install_test_client, tests};
+
+    let gate = crate::proxy::handler::agent_pay_gate::tests::MockGate::answering(
+        200,
+        &[
+            ("Payment-Receipt", "held-receipt"),
+            ("payment-authorization", "auth-held"),
+            ("payment-capture-deadline", "2099-01-01T00:00:00Z"),
+        ],
+        json!({}),
+    )
+    .delayed(delay);
+    crate::proxy::handler::agent_pay_gate::install_test_transport(gate_id, gate.clone());
+    let settlement = tests::Scripted::settling(vec![
+        tests::answer(SettlementStatus::Voided),
+        tests::answer(SettlementStatus::Captured),
+    ]);
+    install_test_client(gate_id, settlement.clone());
+    (gate, settlement)
+}
+
+/// The status and body text of a Fabric receive's buffered answer.
+fn answered(result: ProcessingResult) -> (u64, String) {
+    let ProcessingResult::RequiresResponse { response_body, .. } = result else {
+        panic!("expected a ForwardResponse, got {result:?}");
+    };
+    (
+        response_body["status"]
+            .as_u64()
+            .unwrap_or_default(),
+        response_body.to_string(),
+    )
+}
+
+/// A paid request whose Target refuses the connection never reached it: the
+/// held payment is voided, and the caller's presentation and payment
+/// credential are given back, so the same request is taken and charged again.
+#[tokio::test]
+async fn a_paid_fabric_request_whose_target_refuses_the_connection_gives_its_presentation_and_payment_back() {
+    if super::fabric_transit_tests::ran_in_child("AG_FABRIC_CONNECT_GIVE_BACK_CHILD").await {
+        return;
+    }
+    let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to(PRESENTATION_RECEIVER_DID).await;
+    let refusing = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let surface: AgentSurface = serde_json::from_value(json!({
+        "surface_id": "fabric-paid-refusing", "name": "fabric-paid-refusing",
+        "access_point": {"listen_address": "127.0.0.1:8080", "route": "/mcp", "protocol": "mcp"},
+        "target": {"endpoint": format!("http://{refusing}"), "payment_policy": paid_tools_through("fabric-connect-gate")}
+    }))
+    .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let _issuer_dir = receiver_trusting(root.path(), &signed, &[surface]).await;
+    let (gate, settlement) = holding_gate("fabric-connect-gate", Duration::ZERO);
+
+    for attempt in 1..=2 {
+        let message =
+            paid_presenting_call(root.path(), "fabric-paid-refusing", "paid_tool", json!({}), &signed, "connect-proof");
+        let (status, body) = answered(Box::pin(process_forward_request(&message)).await);
+
+        assert_eq!(status, 502, "attempt {attempt}: {body}");
+        assert_eq!(gate.calls(), attempt, "attempt {attempt}: the same payment credential is taken again");
+        assert_eq!(
+            settlement
+                .actions_once(attempt)
+                .await,
+            vec![crate::payments_ledger::SettleAction::Void; attempt],
+            "attempt {attempt}: the held payment is voided"
+        );
+    }
+}
+
+/// A paid MCP proxy request whose circuit opens while it is being charged
+/// never reached the backend: the held payment is voided, and the caller's
+/// presentation and payment credential are given back, so the same request is
+/// taken and charged again once the circuit lets requests through.
+#[tokio::test]
+async fn a_paid_fabric_request_meeting_a_circuit_opened_after_its_charge_gives_its_presentation_and_payment_back() {
+    use crate::mcp_proxies::filesystem::McpProxyStore;
+
+    if super::fabric_transit_tests::ran_in_child("AG_FABRIC_CIRCUIT_GIVE_BACK_CHILD").await {
+        return;
+    }
+    let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to(PRESENTATION_RECEIVER_DID).await;
+    let backend = MockServer::start_with_response(r#"{"ok": true}"#).await;
+    let proxy_directory = tempfile::tempdir().unwrap();
+    let proxies = std::sync::Arc::new(
+        crate::mcp_proxies::FileSystemMcpProxyStore::new(
+            proxy_directory
+                .path()
+                .to_path_buf(),
+        )
+        .await
+        .unwrap(),
+    );
+    let mut proxy = crate::mcp_proxies::types::McpProxy::new(
+        "Echo".into(),
+        String::new(),
+        backend.url(),
+        json!({"openapi": "3.0.0", "info": {"title": "Tools", "version": "1.0"}, "paths": {
+            "/echo": {"post": {"operationId": "paid_echo", "summary": "Echo",
+                "requestBody": {"required": true, "content": {"application/json": {"schema": {
+                    "type": "object", "properties": {"q": {"type": "string"}}
+                }}}},
+                "responses": {"200": {"description": "OK"}}}}
+        }})
+        .to_string(),
+        "/mcp".into(),
+        "/echo-proxy".into(),
+    );
+    proxy.flatten_post_params = true;
+    proxies
+        .create(&proxy)
+        .await
+        .unwrap();
+    super::init_mcp_proxy_store(proxies).await;
+    let surface: AgentSurface = serde_json::from_value(json!({
+        "surface_id": "fabric-proxy-late-breaker", "name": "fabric-proxy-late-breaker",
+        "access_point": {"listen_address": "127.0.0.1:8080", "route": "/mcp", "protocol": "mcp"},
+        "target": {
+            "endpoint": format!("proxy://{}", proxy.id),
+            "networking": {"circuit_breaker": {"failure_threshold": 1, "success_threshold": 1, "timeout_secs": 1, "window_secs": 60}},
+            "payment_policy": paid_tools_through("fabric-circuit-gate")
+        }
+    }))
+    .unwrap();
+    let policies = std::sync::Arc::new(crate::policies::SurfacePolicyManager::new());
+    policies
+        .update_channel_policy(&surface)
+        .await
+        .unwrap();
+    super::init_policy_manager(policies.clone()).await;
+    let breaker = policies
+        .get_circuit_breaker(&surface.surface_id)
+        .await
+        .expect("the surface has a circuit breaker");
+    let root = tempfile::tempdir().unwrap();
+    let _issuer_dir = receiver_trusting(root.path(), &signed, &[surface]).await;
+    let (gate, settlement) = holding_gate("fabric-circuit-gate", Duration::from_millis(300));
+    let call = || {
+        paid_presenting_call(
+            root.path(),
+            "fabric-proxy-late-breaker",
+            "paid_echo",
+            json!({"q": "1"}),
+            &signed,
+            "circuit-proof",
+        )
+    };
+
+    let message = call();
+    let (result, ()) = tokio::join!(Box::pin(process_forward_request(&message)), async {
+        while gate.calls() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = breaker
+            .call(async { Err::<(), &str>("backend down") })
+            .await;
+    });
+    let (status, body) = answered(result);
+    assert_eq!(status, 200, "the refusal is a JSON-RPC error: {body}");
+    assert!(body.contains("Circuit breaker open"), "{body}");
+    assert_eq!(gate.calls(), 1, "the request was charged before it met the open circuit");
+    assert_eq!(
+        settlement
+            .actions_once(1)
+            .await,
+        vec![crate::payments_ledger::SettleAction::Void],
+        "the held payment is voided"
+    );
+    assert_eq!(
+        backend
+            .request_count
+            .load(Ordering::SeqCst),
+        0,
+        "the backend was never called"
+    );
+
+    while breaker
+        .refusing_for()
+        .await
+        .is_some()
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let message = call();
+    let (status, body) = answered(Box::pin(process_forward_request(&message)).await);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(gate.calls(), 2, "the same payment credential is taken again");
+    assert_eq!(
+        backend
+            .request_count
+            .load(Ordering::SeqCst),
+        1
+    );
+}

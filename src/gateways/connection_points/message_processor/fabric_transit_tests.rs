@@ -53,7 +53,7 @@ pub(super) async fn ran_in_child(variable: &str) -> bool {
         .await
         .unwrap();
     assert!(
-        output.status.success(),
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed;"),
         "isolated {test_name} failed:\n{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
@@ -1830,6 +1830,81 @@ async fn a_legacy_sse_session_endpoint_outside_the_base_path_gets_no_credential_
                 assert_eq!(calls[0].1["params"]["_meta"], meta, "{case} {endpoint}");
             }
         }
+    }
+}
+
+/// A paid legacy MCP request carrying a credential the sender delegated, on a kept Legacy SSE
+/// session whose endpoint is outside the Target base path, is refused without being posted:
+/// the held payment is voided, and the caller's presentation and payment credential are given
+/// back, so the same request is taken and charged again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paid_request_refused_on_a_kept_legacy_sse_session_outside_the_base_path_gives_its_presentation_and_payment_back()
+ {
+    if ran_in_child("ATG_FABRIC_RECEIVE_LEGACY_SSE_GIVE_BACK_CHILD").await {
+        return;
+    }
+    let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("did:web:receiver.example").await;
+    let server = crate::proxy::handler::legacy_sse_fallback_tests::legacy_server("/other-app/messages").await;
+    let mut paid = surface("mcp", &format!("{}/base", server.url), &[]);
+    paid.target.payment_policy = Some(
+        serde_json::from_value(super::mcp_receive_tests::paid_tools_through("legacy-sse-give-back-gate")).unwrap(),
+    );
+    let root = tempfile::tempdir().unwrap();
+    let strategies = Arc::new(
+        crate::jwt_bearer::storage::FileSystemJwtVerificationStrategyStore::new(root.path().join("strategies"))
+            .await
+            .unwrap(),
+    );
+    let _receiver = receiver_trusting(root.path(), &paid, strategies, vec![signed.issuer_did.clone()]).await;
+    super::init_vc_issuer(signed.issuer.clone(), None).await;
+    let (gate, settlement) =
+        super::mcp_receive_tests::holding_gate("legacy-sse-give-back-gate", std::time::Duration::ZERO);
+    let headers = json!({ "content-type": "application/json", "accept": "application/json, text/event-stream",
+        "mcp-protocol-version": crate::mcp::MCP_LEGACY_VERSION, "x-api-key": CALLER_KEY });
+
+    let opened = forward_response(&forward_request(
+        root.path(),
+        headers.clone(),
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "lookup", "arguments": {} } }),
+    ))
+    .await;
+    assert_eq!(opened["status"], 200, "a free call opens the Legacy SSE session: {opened}");
+    let posted = server.tool_calls().len();
+
+    let mut paid_headers = headers;
+    paid_headers["PAYMENT-SIGNATURE"] = json!("legacy-sse-proof");
+    for attempt in 1..=2 {
+        let mut message = forward_request(
+            root.path(),
+            paid_headers.clone(),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "name": "paid_lookup", "arguments": {}, "_meta": {
+                    "calendar": "sender-grant",
+                    crate::config::MCP_AGENT_IDENTITY_CREDENTIAL_KEY: {
+                        "did": signed.holder_did, "verifiablePresentation": signed.presentation.to_string()
+                    }
+                }
+            } }),
+        );
+        message.message_body[crate::proxy::credential_delegation::DELEGATED_META_FIELDS] = json!(["calendar"]);
+        let response = forward_response(&message).await;
+
+        assert_eq!(response["status"], 400, "attempt {attempt}: {response}");
+        assert!(
+            response
+                .to_string()
+                .contains("target_path_refused"),
+            "attempt {attempt}: {response}"
+        );
+        assert_eq!(server.tool_calls().len(), posted, "attempt {attempt}: nothing is posted to the session");
+        assert_eq!(gate.calls(), attempt, "attempt {attempt}: the same payment credential is taken again");
+        assert_eq!(
+            settlement
+                .actions_once(attempt)
+                .await,
+            vec![crate::payments_ledger::SettleAction::Void; attempt],
+            "attempt {attempt}: the held payment is voided"
+        );
     }
 }
 

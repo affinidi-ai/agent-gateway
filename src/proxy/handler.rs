@@ -29755,6 +29755,18 @@ mod fabric_send_tests {
             })
         })
         .await;
+        read_payload_identity(&mut peer, protocol, issuer);
+        peer
+    }
+
+    /// Makes the peer's surface verify and claim a caller's presentation
+    /// `issuer` can check and sign one for its managed agent, read from the
+    /// request's payload as [`presenting_peer_speaking`] describes.
+    fn read_payload_identity(
+        peer: &mut FabricPeer,
+        protocol: &str,
+        issuer: Arc<crate::identity::VCIssuer>,
+    ) {
         let fields = json!({
             "cloudProvider": {"type": "string", "x-identity": true},
             "model": {"type": "string", "x-identity": true}
@@ -29779,7 +29791,6 @@ mod fabric_send_tests {
             },
         ));
         peer.state.surface = Arc::new(surface);
-        peer
     }
 
     /// An HTTP Target answering every request with a JSON-RPC result.
@@ -31032,6 +31043,434 @@ mod fabric_send_tests {
             .map(|(authorization, action, _)| (authorization.clone(), *action))
             .collect();
         assert_eq!(settled, vec![("auth-unrecorded-answer".to_string(), SettleAction::Void)]);
+    }
+
+    /// A paid MCP surface in front of a Fabric peer reached over a framed
+    /// stream: this gateway's stream listener for the peer, held for the
+    /// fixture's life, and the binding its streams to the peer carry.
+    struct StreamPeer {
+        peer: FabricPeer,
+        binding: crate::proxy::fabric_stream::registry::StreamBinding,
+        _listener: crate::proxy::fabric_stream::ListenerGeneration,
+    }
+
+    /// A [`StreamPeer`] charging through `gate_id` whose surface verifies and
+    /// claims a caller's presentation `issuer` can check, with its listener on a
+    /// Connection Point of its own in the process-wide stream runtime.
+    async fn stream_peer(
+        gate_id: &str,
+        issuer: Arc<crate::identity::VCIssuer>,
+    ) -> StreamPeer {
+        let mut peer = fabric_peer_fronted_by(200, json!({}), |id| paid_mcp_surface(id, gate_id)).await;
+        read_payload_identity(&mut peer, "mcp", issuer);
+        let gateway_id = peer
+            .state
+            .surface
+            .target
+            .endpoint
+            .strip_prefix("fabric://")
+            .and_then(|route| route.split('/').next())
+            .unwrap()
+            .to_string();
+        let connection_point_id = format!("cp-{}", uuid::Uuid::new_v4());
+        let mut listener = crate::gateways::test_helpers::test_listener("fabric-stream").await;
+        listener.id = connection_point_id.clone();
+        listener.connection_point_id = connection_point_id.clone();
+        listener.gateway_id = gateway_id;
+        let recipient_did = listener.gateway_did.clone();
+        let manager = peer
+            .state
+            .listener_manager
+            .read()
+            .await
+            .clone()
+            .unwrap();
+        manager
+            .register_test_listener(listener)
+            .await;
+        let runtime = crate::proxy::fabric_stream::global().unwrap();
+        let generation = runtime
+            .listener(connection_point_id.clone(), recipient_did.clone())
+            .unwrap();
+        let (listener_instance_id, _) = runtime
+            .listener_context(&connection_point_id)
+            .unwrap();
+        let binding = crate::proxy::fabric_stream::registry::StreamBinding {
+            peer_did: peer.peer_did.clone(),
+            recipient_did,
+            connection_point_id,
+            listener_instance_id,
+            surface_id: "remote-surface".into(),
+        };
+        StreamPeer {
+            peer,
+            binding,
+            _listener: generation,
+        }
+    }
+
+    /// A message from the stream peer on `binding`'s listener, threaded `thid`.
+    fn from_stream_peer(
+        binding: &crate::proxy::fabric_stream::registry::StreamBinding,
+        thid: uuid::Uuid,
+    ) -> crate::gateways::connection_points::messages::ReceivedMessage {
+        crate::gateways::connection_points::messages::ReceivedMessage::new(
+            binding
+                .connection_point_id
+                .clone(),
+            "peer".into(),
+            crate::messages::MessageType::ForwardStreamFrame.to_string(),
+            uuid::Uuid::new_v4().to_string(),
+            Some(thid.to_string()),
+            Some(binding.peer_did.clone()),
+            vec![binding.recipient_did.clone()],
+            None,
+            None,
+            json!({}),
+            crate::gateways::connection_points::messages::MessageMetadata {
+                encrypted: true,
+                authenticated: true,
+                from_key: None,
+                extra: json!({}),
+            },
+        )
+    }
+
+    /// Records that the stream peer disclosed full stream support, as its
+    /// answer to a capability query would.
+    fn agree_on_streams(binding: &crate::proxy::fabric_stream::registry::StreamBinding) {
+        use crate::proxy::fabric_stream::peer::{CapabilityMessage, StreamCapabilities};
+
+        let peers = &crate::proxy::fabric_stream::global()
+            .unwrap()
+            .peers;
+        let nonce = peers
+            .begin(binding.clone(), None, std::time::Instant::now())
+            .unwrap()
+            .nonce();
+        peers
+            .accept(
+                &from_stream_peer(binding, nonce),
+                &binding.listener_instance_id,
+                CapabilityMessage {
+                    nonce,
+                    capabilities: StreamCapabilities::local(true, true),
+                },
+                std::time::Instant::now(),
+            )
+            .unwrap();
+        peers.leave_probe(nonce);
+    }
+
+    /// Takes every stream slot this gateway gives the stream peer.
+    fn fill_stream_cap(
+        binding: &crate::proxy::fabric_stream::registry::StreamBinding
+    ) -> Vec<crate::proxy::fabric_stream::registry::ReceiveLease> {
+        let registry = &crate::proxy::fabric_stream::global()
+            .unwrap()
+            .registry;
+        let capabilities = crate::proxy::fabric_stream::peer::StreamCapabilities::local(true, true);
+        let mut leases = Vec::new();
+        while let Ok(lease) = registry.register_negotiated(
+            uuid::Uuid::new_v4(),
+            binding.clone(),
+            crate::proxy::fabric_stream::registry::StreamKind::Request,
+            crate::proxy::fabric_stream::wire::StreamDirection::Response,
+            capabilities.max_window_bytes as usize,
+            &capabilities,
+        ) {
+            leases.push(lease);
+        }
+        leases
+    }
+
+    /// The frames a stream peer answers an `Open` it refuses with `code`.
+    fn refused_with(
+        code: crate::proxy::fabric_stream::wire::StreamErrorCode
+    ) -> Vec<crate::proxy::fabric_stream::wire::FramePayload> {
+        vec![crate::proxy::fabric_stream::wire::FramePayload::Error { code }]
+    }
+
+    /// The frames of a stream peer that starts a `200` JSON answer and then
+    /// fails, as when its Target stops part way through.
+    fn started_then_failed() -> Vec<crate::proxy::fabric_stream::wire::FramePayload> {
+        use crate::proxy::fabric_stream::wire::{FramePayload, StreamErrorCode};
+
+        vec![
+            FramePayload::Start {
+                status: 200,
+                headers: std::collections::BTreeMap::from([("content-type".into(), vec!["application/json".into()])]),
+            },
+            FramePayload::Error {
+                code: StreamErrorCode::UpstreamFailed,
+            },
+        ]
+    }
+
+    /// Answers the next stream opened to the stream peer, one not among
+    /// `known`, with `frames`, as the peer answers an `Open`.
+    async fn answer_the_next_open(
+        binding: crate::proxy::fabric_stream::registry::StreamBinding,
+        known: Vec<uuid::Uuid>,
+        frames: Vec<crate::proxy::fabric_stream::wire::FramePayload>,
+    ) {
+        let registry = &crate::proxy::fabric_stream::global()
+            .unwrap()
+            .registry;
+        let stream_id = loop {
+            if let Some(stream_id) = registry
+                .receiving_on(&binding.connection_point_id)
+                .into_iter()
+                .find(|stream_id| !known.contains(stream_id))
+            {
+                break stream_id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        for payload in frames {
+            registry
+                .deliver(
+                    &from_stream_peer(&binding, stream_id),
+                    &binding.listener_instance_id,
+                    crate::proxy::fabric_stream::wire::StreamFrame { stream_id, payload },
+                )
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Sends a `2026-07-28` paid tool call carrying `signed`'s presentation and
+    /// the payment credential `proof`, with the stream peer answering its
+    /// `Open` with `frames` (none when the call opens no stream); the status,
+    /// body and audit records it answered with.
+    async fn send_paid_stream_call(
+        stream: &StreamPeer,
+        signed: &crate::identity::test_helpers::SignedAgentPresentation,
+        proof: &str,
+        frames: Vec<crate::proxy::fabric_stream::wire::FramePayload>,
+    ) -> (axum::http::StatusCode, serde_json::Value, Vec<crate::delegation_vault::audit::DelegationAuditEvent>) {
+        let body = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
+            "name": "paid_tool", "arguments": {}, "_meta": {
+                "io.modelcontextprotocol/protocolVersion": crate::mcp::MCP_MODERN_VERSION,
+                "io.modelcontextprotocol/clientCapabilities": {},
+                "agentIdentity": {"cloudProvider": "local", "model": "gpt-4"},
+                crate::config::MCP_AGENT_IDENTITY_CREDENTIAL_KEY: {
+                    "did": signed.holder_did, "verifiablePresentation": signed.presentation.to_string()
+                }
+            }
+        }});
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("https://gateway.example/mcp")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-protocol-version", crate::mcp::MCP_MODERN_VERSION)
+            .header("mcp-method", "tools/call")
+            .header("mcp-name", "paid_tool")
+            .header("payment-signature", proof)
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let known = crate::proxy::fabric_stream::global()
+            .unwrap()
+            .registry
+            .receiving_on(
+                &stream
+                    .binding
+                    .connection_point_id,
+            );
+        let answering = tokio::spawn(answer_the_next_open(stream.binding.clone(), known, frames));
+        let (response, events) = crate::audit::producer::capture(post_request(&stream.peer.state, request)).await;
+        answering.abort();
+        let (status, _, body) = answer(response).await;
+        (status, body, events)
+    }
+
+    async fn post_request(
+        state: &crate::state::ProxyState,
+        request: axum::http::Request<axum::body::Body>,
+    ) -> axum::response::Response {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            Box::pin(super::proxy_handler_with_mcp_runtime(
+                "127.0.0.1:12345"
+                    .parse()
+                    .unwrap(),
+                state.clone(),
+                request,
+                crate::mcp::request_validation::MODERN_CAPABLE_POLICY,
+                None,
+            )),
+        )
+        .await
+        .expect("the request is answered")
+        .unwrap_or_else(|response| response)
+    }
+
+    /// A gate holding the funds of every payment it takes until this gateway
+    /// captures or voids them, and the settlement client that records which.
+    fn holding_gate(gate_id: &str) -> (Arc<MockGate>, Arc<crate::payments_ledger::settlement::tests::Scripted>) {
+        use crate::payments_ledger::settlement::{SettlementStatus, install_test_client, tests};
+
+        let gate = MockGate::answering(
+            200,
+            &[
+                ("Payment-Receipt", RECEIPT),
+                ("payment-authorization", "auth-stream"),
+                ("payment-capture-deadline", "2099-01-01T00:00:00Z"),
+            ],
+            json!({}),
+        );
+        install_test_transport(gate_id, gate.clone());
+        let settlement = tests::Scripted::settling(vec![
+            tests::answer(SettlementStatus::Voided),
+            tests::answer(SettlementStatus::Voided),
+        ]);
+        install_test_client(gate_id, settlement.clone());
+        (gate, settlement)
+    }
+
+    /// A paid call whose stream never reached the peer answers `status`, voids
+    /// its held payment and records no presentation as sent to the peer; its
+    /// presentation and payment credential are given back, so the same call
+    /// is taken and charged again. With no `refusal` the stream cap is full.
+    async fn a_paid_stream_never_dispatched_gives_its_presentation_and_payment_back(
+        gate_id: &str,
+        refusal: Option<crate::proxy::fabric_stream::wire::StreamErrorCode>,
+        status: axum::http::StatusCode,
+    ) {
+        use crate::identity::ssi::vp_replay::{VpReplayLimits, use_limits_on_this_thread};
+
+        let _record = use_limits_on_this_thread(VpReplayLimits::default());
+        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("https://gateway.example").await;
+        let (gate, settlement) = holding_gate(gate_id);
+        let stream = stream_peer(gate_id, signed.issuer.clone()).await;
+        let _full = refusal
+            .is_none()
+            .then(|| fill_stream_cap(&stream.binding));
+        let proof = format!("{gate_id}-proof");
+
+        for attempt in 1..=2 {
+            agree_on_streams(&stream.binding);
+            let frames = refusal
+                .map(refused_with)
+                .unwrap_or_default();
+            let (answered, body, events) = send_paid_stream_call(&stream, &signed, &proof, frames).await;
+
+            assert_eq!(answered, status, "attempt {attempt}: {body}");
+            assert_eq!(gate.calls(), attempt, "attempt {attempt}: the same payment credential is taken again");
+            assert!(
+                fabric_vp_injections(&events).is_empty(),
+                "attempt {attempt}: nothing was sent to the peer: {events:?}"
+            );
+            assert_eq!(
+                settlement
+                    .actions_once(attempt)
+                    .await,
+                vec![crate::payments_ledger::SettleAction::Void; attempt],
+                "attempt {attempt}: the held payment is voided"
+            );
+        }
+    }
+
+    /// Runs `flow` on a large stack in a child process of its own: a stream
+    /// test's streams live in the process-wide stream runtime, which a gateway
+    /// record written by another test revokes.
+    fn run_alone_on_large_stack<F>(flow: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        const CHILD: &str = "ATG_FABRIC_SEND_STREAM_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return run_on_large_stack(flow);
+        }
+        let test_name = std::thread::current()
+            .name()
+            .unwrap()
+            .to_string();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test_name, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "isolated {test_name} failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn a_paid_stream_the_peer_refuses_as_a_stale_offer_gives_its_presentation_and_payment_back() {
+        run_alone_on_large_stack(a_paid_stream_never_dispatched_gives_its_presentation_and_payment_back(
+            "stream-stale-offer-gate",
+            Some(crate::proxy::fabric_stream::wire::StreamErrorCode::StaleOffer),
+            axum::http::StatusCode::BAD_GATEWAY,
+        ));
+    }
+
+    #[test]
+    fn a_paid_stream_the_peer_refuses_as_legacy_only_gives_its_presentation_and_payment_back() {
+        run_alone_on_large_stack(a_paid_stream_never_dispatched_gives_its_presentation_and_payment_back(
+            "stream-legacy-only-gate",
+            Some(crate::proxy::fabric_stream::wire::StreamErrorCode::LegacyOnly),
+            axum::http::StatusCode::BAD_REQUEST,
+        ));
+    }
+
+    #[test]
+    fn a_paid_stream_over_a_full_local_stream_cap_gives_its_presentation_and_payment_back() {
+        run_alone_on_large_stack(a_paid_stream_never_dispatched_gives_its_presentation_and_payment_back(
+            "stream-full-cap-gate",
+            None,
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+        ));
+    }
+
+    /// A paid call whose stream the peer answered, with `frames`, keeps its
+    /// presentation claimed, so the same presentation is refused as a replay,
+    /// and records the presentation sent to the peer; the first call answers
+    /// `status`.
+    async fn a_paid_stream_the_peer_answered_keeps_its_presentation_claimed(
+        gate_id: &str,
+        frames: Vec<crate::proxy::fabric_stream::wire::FramePayload>,
+        status: axum::http::StatusCode,
+    ) {
+        use crate::identity::ssi::vp_replay::{VpReplayLimits, use_limits_on_this_thread};
+
+        let _record = use_limits_on_this_thread(VpReplayLimits::default());
+        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("https://gateway.example").await;
+        let (gate, _) = holding_gate(gate_id);
+        let stream = stream_peer(gate_id, signed.issuer.clone()).await;
+        let proof = format!("{gate_id}-proof");
+
+        agree_on_streams(&stream.binding);
+        let (answered, body, events) = send_paid_stream_call(&stream, &signed, &proof, frames.clone()).await;
+        assert_eq!(answered, status, "{body}");
+        assert_eq!(fabric_vp_injections(&events).len(), 1, "the presentation went to the peer: {events:?}");
+
+        let (answered, body, events) = send_paid_stream_call(&stream, &signed, &proof, frames).await;
+        assert_eq!(answered, axum::http::StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(gate.calls(), 1, "the replay is refused before it is charged");
+        assert!(fabric_vp_injections(&events).is_empty(), "{events:?}");
+    }
+
+    #[test]
+    fn a_paid_stream_that_failed_after_dispatch_keeps_its_presentation_claimed() {
+        run_alone_on_large_stack(a_paid_stream_the_peer_answered_keeps_its_presentation_claimed(
+            "stream-failed-gate",
+            refused_with(crate::proxy::fabric_stream::wire::StreamErrorCode::UpstreamFailed),
+            axum::http::StatusCode::BAD_GATEWAY,
+        ));
+    }
+
+    #[test]
+    fn a_paid_stream_the_peer_started_answering_keeps_its_presentation_claimed() {
+        run_alone_on_large_stack(a_paid_stream_the_peer_answered_keeps_its_presentation_claimed(
+            "stream-started-gate",
+            started_then_failed(),
+            axum::http::StatusCode::BAD_GATEWAY,
+        ));
     }
 
     #[test]
