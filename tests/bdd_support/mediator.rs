@@ -18,6 +18,9 @@ const MEDIATOR_PORT_ENV: &str = "FABRIC_BDD_MEDIATOR_PORT";
 const LEGACY_MEDIATOR_PORT_ENV: &str = "G2G_MEDIATOR_PORT";
 const PARALLELISM_ENV: &str = "G2G_BDD_PARALLELISM";
 const BRIDGE_TARGET_HOST_ENV: &str = "G2G_MEDIATOR_BRIDGE_TARGET_HOST";
+/// Comma-separated `<public https URL>=<host port>` pairs, one per mediator a
+/// multi-mediator scenario starts, in start order. See [`MediatorTunnel`].
+const MEDIATOR_TUNNELS_ENV: &str = "G2G_BDD_MEDIATOR_TUNNELS";
 const DEFAULT_MEDIATOR_PORT: u16 = 7037;
 const MEDIATOR_READY_TIMEOUT: Duration = Duration::from_secs(60);
 static NEXT_MEDIATOR_ID: AtomicUsize = AtomicUsize::new(1);
@@ -52,6 +55,74 @@ pub trait Mediator: std::fmt::Debug + Send + Sync {
     fn internal_port(&self) -> u16 {
         0
     }
+
+    /// Whether the mediator advertises a public https URL instead of
+    /// `http://localhost:<port>`, so peers reach it without a bridge.
+    fn is_published(&self) -> bool {
+        false
+    }
+}
+
+/// A public https URL that reaches a host port, so a mediator can advertise an
+/// address another mediator's egress policy accepts.
+///
+/// A mediator forwards only to https URLs that resolve to public addresses, so
+/// the `http://localhost:<port>` a BDD mediator advertises by default cannot be
+/// the target of a mediator-to-mediator relay. Point each tunnel at the host
+/// port its mediator publishes (see `scripts/g2g-tunnels.sh`) and list them in
+/// `G2G_BDD_MEDIATOR_TUNNELS`. Each tunnel forwards to one fixed port, so
+/// scenarios that use tunnels run one at a time (see `MultiGatewayHarness`),
+/// whatever `G2G_BDD_PARALLELISM` is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediatorTunnel {
+    pub public_url: String,
+    pub port: u16,
+}
+
+/// Parses `G2G_BDD_MEDIATOR_TUNNELS`: `https://a.example=7037,https://b.example=7038`.
+pub fn parse_mediator_tunnels(value: &str) -> std::result::Result<Vec<MediatorTunnel>, String> {
+    let mut tunnels: Vec<MediatorTunnel> = Vec::new();
+    for entry in value
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+    {
+        let (url, port) = entry
+            .rsplit_once('=')
+            .ok_or_else(|| format!("{MEDIATOR_TUNNELS_ENV} entry {entry:?} is not <https url>=<port>"))?;
+        let public_url = url
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        if !public_url.starts_with("https://") || public_url.len() <= "https://".len() {
+            return Err(format!(
+                "{MEDIATOR_TUNNELS_ENV} URL {public_url:?} must be https: a mediator's egress policy refuses anything else"
+            ));
+        }
+        let port = port
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port != 0)
+            .ok_or_else(|| format!("{MEDIATOR_TUNNELS_ENV} port in {entry:?} is not a TCP port"))?;
+        if tunnels
+            .iter()
+            .any(|tunnel| tunnel.public_url == public_url || tunnel.port == port)
+        {
+            return Err(format!("{MEDIATOR_TUNNELS_ENV} lists {entry:?} twice, or reuses a URL or port"));
+        }
+        tunnels.push(MediatorTunnel { public_url, port });
+    }
+    Ok(tunnels)
+}
+
+/// The tunnels configured for this run; empty when `G2G_BDD_MEDIATOR_TUNNELS`
+/// is unset.
+pub fn configured_mediator_tunnels() -> std::result::Result<Vec<MediatorTunnel>, String> {
+    match std::env::var(MEDIATOR_TUNNELS_ENV) {
+        Ok(value) => parse_mediator_tunnels(&value),
+        Err(_) => Ok(Vec::new()),
+    }
 }
 
 #[derive(Debug)]
@@ -70,6 +141,7 @@ pub struct ScenarioDockerMediator {
     network_name: String,
     port: u16,
     bridges: Vec<MediatorPortBridge>,
+    public_url: Option<String>,
     _port_reservations: Vec<ReservedPort>,
     temp_dir: Option<TempDir>,
 }
@@ -106,7 +178,14 @@ impl ScenarioDockerMediator {
     }
 
     pub async fn start() -> Result<Self> {
-        Self::start_impl(false).await
+        Self::start_impl(false, None).await
+    }
+
+    /// Start the mediator on the tunnel's host port, advertising the tunnel's
+    /// public https URL as its own address, so another mediator's egress
+    /// policy accepts it as a relay target.
+    pub async fn start_on_tunnel(tunnel: &MediatorTunnel) -> Result<Self> {
+        Self::start_impl(false, Some(tunnel)).await
     }
 
     /// Start the mediator on a dynamically-reserved free port, bypassing the
@@ -116,7 +195,7 @@ impl ScenarioDockerMediator {
     /// so it never collides with a first mediator already bound to the
     /// default/fixed port.
     pub async fn start_with_free_port() -> Result<Self> {
-        Self::start_impl(true).await
+        Self::start_impl(true, None).await
     }
 
     /// Empties the mediator's store while the mediator keeps running, so every
@@ -129,9 +208,18 @@ impl ScenarioDockerMediator {
             .with_context(|| format!("flush the store of mediator {}", self.label))
     }
 
-    async fn start_impl(force_free_port: bool) -> Result<Self> {
+    async fn start_impl(
+        force_free_port: bool,
+        tunnel: Option<&MediatorTunnel>,
+    ) -> Result<Self> {
         let parallelism = configured_parallelism().map_err(anyhow::Error::msg)?;
-        let mut port = mediator_port(parallelism, force_free_port)?;
+        let mut port = match tunnel {
+            Some(tunnel) => MediatorPort {
+                number: tunnel.port,
+                reservation: None,
+            },
+            None => mediator_port(parallelism, force_free_port)?,
+        };
         let label =
             format!("g2g-bdd-mediator-{}-{}", std::process::id(), NEXT_MEDIATOR_ID.fetch_add(1, Ordering::Relaxed));
         let temp_dir = mediator_temp_dir(&label)?;
@@ -139,7 +227,8 @@ impl ScenarioDockerMediator {
             .to_string_lossy()
             .to_string();
 
-        generate_mediator_config(&relative_dir, port.number, &label).await?;
+        generate_mediator_config(&relative_dir, port.number, &label, tunnel.map(|tunnel| tunnel.public_url.as_str()))
+            .await?;
 
         // mediator-setup writes `mediator_did` into `conf/mediator.toml` and the
         // resolved DID document into the last JSONL entry of `conf/did.jsonl`
@@ -183,6 +272,7 @@ impl ScenarioDockerMediator {
             label,
             port: port.number,
             bridges,
+            public_url: tunnel.map(|tunnel| tunnel.public_url.clone()),
             _port_reservations: reservations,
             temp_dir: Some(temp_dir),
         };
@@ -248,6 +338,10 @@ impl Mediator for ScenarioDockerMediator {
 
     fn internal_port(&self) -> u16 {
         self.port
+    }
+
+    fn is_published(&self) -> bool {
+        self.public_url.is_some()
     }
 }
 
@@ -491,6 +585,13 @@ async fn network_gateway_ip(network: &str) -> Result<String> {
 /// unset). See [`MediatorCrossBridge`] for why this is needed.
 pub async fn bridge_mediator_pairs(mediators: &[&dyn Mediator]) -> Result<Vec<MediatorCrossBridge>> {
     let mut bridges = Vec::new();
+    // Mediators on public tunnels reach each other by their public URLs.
+    if mediators
+        .iter()
+        .any(|mediator| mediator.is_published())
+    {
+        return Ok(bridges);
+    }
     for (i, a) in mediators.iter().enumerate() {
         let (Some(a_name), a_network) = (a.container_name(), a.docker_network()) else {
             continue;
@@ -601,18 +702,25 @@ async fn generate_mediator_config(
     relative_dir: &str,
     port: u16,
     label: &str,
+    public_url: Option<&str>,
 ) -> Result<()> {
     let script = repo_root()
         .join("scripts")
         .join("g2g-mediator.sh");
 
-    let output = TokioCommand::new(&script)
+    let mut command = TokioCommand::new(&script);
+    command
         .arg("--target-dir")
         .arg(relative_dir)
         .arg("--force")
         .env("G2G_MEDIATOR_DIR", relative_dir)
         .env("G2G_MEDIATOR_PORT", port.to_string())
         .env("G2G_MEDIATOR_NAME", label)
+        .env_remove("G2G_MEDIATOR_PUBLIC_URL");
+    if let Some(public_url) = public_url {
+        command.env("G2G_MEDIATOR_PUBLIC_URL", public_url);
+    }
+    let output = command
         .current_dir(repo_root())
         .output()
         .await
@@ -722,4 +830,50 @@ fn read_did_document_from_file(path: &Path) -> Result<Value> {
         .get("state")
         .cloned()
         .with_context(|| format!("no 'state' field in last JSONL entry of {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn parses_url_and_port_pairs_in_order() {
+        let tunnels = super::parse_mediator_tunnels("https://a.example.io/=7037, https://b.example.io=7038").unwrap();
+
+        assert_eq!(
+            tunnels,
+            vec![
+                super::MediatorTunnel {
+                    public_url: "https://a.example.io".to_string(),
+                    port: 7037
+                },
+                super::MediatorTunnel {
+                    public_url: "https://b.example.io".to_string(),
+                    port: 7038
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_value_means_no_tunnels() {
+        assert!(
+            super::parse_mediator_tunnels("")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn rejects_http_urls_bad_ports_and_duplicates() {
+        for value in [
+            "http://a.example.io=7037",
+            "https://a.example.io",
+            "https://a.example.io=0",
+            "https://a.example.io=70370",
+            "https://a.example.io=7037,https://b.example.io=7037",
+            "https://a.example.io=7037,https://a.example.io=7038",
+            "https://=7037",
+        ] {
+            assert!(super::parse_mediator_tunnels(value).is_err(), "{value} should be rejected");
+        }
+    }
 }

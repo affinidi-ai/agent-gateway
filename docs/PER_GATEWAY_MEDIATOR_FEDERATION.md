@@ -7,11 +7,19 @@ flows `GW1 → M1 → M2 → GW2`, relayed between the mediators by **mediator
 federation**, the mediator-to-mediator relay layer of
 `affinidi-messaging-mediator` (§3, §6).
 
-> **Status: experimental.** Choosing an acceptor mediator is behind the
-> `mediator_federation` feature flag, off by default (§7). A connection made
-> with one becomes Active, but requests between gateways on different mediators
-> are not relayed: the relay scenarios in
-> `tests/features/g2g/mediator_federation.feature` are tagged `@known-bug`.
+> **Relay needs a mediator that relays.** A connection homed on its own mediator
+> becomes Active on any mediator, but requests between gateways on different
+> mediators arrive only when both mediators relay (§6): mediator v0.33.2 or
+> later. The relay scenarios in
+> `tests/features/g2g/mediator_federation.feature` are tagged
+> `@public-mediators`: a mediator forwards only to https URLs that resolve to
+> public addresses, and the BDD mediators advertise `http://localhost`, so the
+> sending mediator refuses them. `make gw-e2e` runs them in their own
+> pass through `scripts/g2g-tunnels.sh`, which uses the `ASP_PAT` access token
+> (environment or `.env`) to create two short-lived tunnels so each mediator
+> has a public https URL, and deletes them when that pass ends. Without a usable token a local run warns and skips these scenarios;
+> CI sets `G2G_REQUIRE_PUBLIC_MEDIATORS=1` and fails instead, except for pull
+> requests from forks and Dependabot, which cannot read the secret.
 
 ---
 
@@ -114,10 +122,9 @@ endpoints in its DID document, and the origin derived from its `did:web`. Two
 mediators on the same host and port are treated as one. A forward is logged at
 `info`.
 
-The route follows the connection, not the feature flag. Shared-mediator
-connections are always sent directly, and a connection homed on another
-mediator is always forwarded, including after the flag is turned off and on an
-inviter that never turned it on.
+The route follows the connection. Shared-mediator connections are always sent
+directly, and a connection homed on another mediator is always forwarded,
+including on an inviter that never chose a mediator of its own.
 
 Every `pack_and_send_message` caller is routed this way, including the
 `fabric://` send leg (`forward_via_fabric` in
@@ -202,12 +209,10 @@ Validate the two mediators on their own with `cross_mediator_forwarding`
 
 - Register M1 on GW1 and M2 on GW2 as `Mediator` records, each pointing at that
   mediator's public URL.
-- Turn on `mediator_federation` under **Settings › System › Feature Flags** on
-  the acceptor. While it is off, `connect-via-oob` refuses
-  `acceptor_mediator_id` with `400`. While it is on, the **Connect via OOB**
-  wizard shows a mediator picker listing the gateway's active, registered
-  mediators. The inviter does not need the flag. It is system-only: a user's own
-  settings cannot turn it on or off.
+- The **Connect via OOB** wizard shows a mediator picker listing the gateway's
+  active, registered mediators, and `connect-via-oob` accepts
+  `acceptor_mediator_id`. Only the acceptor chooses; the inviter needs no
+  setting.
 - Connect: GW1 issues the invitation, and GW2 accepts it with M2 selected.
   Leaving the picker on its default keeps the shared mediator (§2).
 

@@ -3,7 +3,7 @@
 //! Off by default. While off, this gateway connects no new payment gateway and
 //! turns no peer into one; payment gateways already connected keep taking
 //! payments and stay readable. Read per request from the system settings, like
-//! `mediator_federation`, so a user's own flag overrides never change it.
+//! `policy_input_capture`, so a user's own flag overrides never change it.
 
 use axum::{
     extract::{Request, State},

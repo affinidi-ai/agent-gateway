@@ -1072,10 +1072,11 @@ async fn caller_fetches_agent_card_for_surface(
     let content_type = headers
         .get("content-type")
         .cloned();
-    let body = response
-        .json()
+    let text = response
+        .text()
         .await
-        .expect("agent card response should be JSON");
+        .expect("read agent card response");
+    let body = serde_json::from_str(&text).expect("agent card response should be JSON");
     record_caller_response(
         world,
         RecordedHttpResponse {
@@ -1083,6 +1084,7 @@ async fn caller_fetches_agent_card_for_surface(
             headers,
             body,
             content_type,
+            text,
         },
     );
     record_mock_observation(world).await;
@@ -2768,6 +2770,12 @@ pub(crate) fn build_valid_api_key_source_auth_header(world: &SurfaceWorld) -> (S
     api_key_source_auth(world)
 }
 
+pub(crate) fn build_valid_token_source_auth_header(world: &SurfaceWorld) -> (String, String) {
+    let token =
+        create_valid_jwt_for_issuer_with_audience(get_jwt_source_auth_issuer(world), caller_token_audience(world));
+    ("Authorization".to_string(), format!("Bearer {token}"))
+}
+
 #[when("the caller sends a request to the surface with an invalid API key")]
 async fn request_with_invalid_api_key(world: &mut SurfaceWorld) {
     let header = build_api_key_source_auth_header(world, "bdd-invalid-api-key".to_string());
@@ -2824,6 +2832,17 @@ async fn caller_asks_mcp_surface_with_valid_api_key_and_own_identity_proof(world
     let mut body = build_mcp_list_tools_body_with_id(serde_json::json!("mcp-tools-list-alpha"));
     body["params"]["_meta"] = serde_json::json!({
         AGENT_IDENTITY_BINDING_URI: {"verifiablePresentation": "caller-made-presentation"}
+    });
+    send_json_request_and_record(world, body, vec![header]).await;
+}
+
+#[when("the caller asks the MCP surface for available tools with a valid token and an identity credential of its own")]
+async fn caller_asks_mcp_surface_with_valid_token_and_own_identity_credential(world: &mut SurfaceWorld) {
+    ensure_gateway_running(world).await;
+    let header = build_valid_token_source_auth_header(world);
+    let mut body = build_mcp_list_tools_body_with_id(serde_json::json!("mcp-tools-list-alpha"));
+    body["params"]["_meta"] = serde_json::json!({
+        AGENT_IDENTITY_CREDENTIAL_URI: {"did": "did:web:asserted.example", "verifiablePresentation": "caller-made-presentation"}
     });
     send_json_request_and_record(world, body, vec![header]).await;
 }

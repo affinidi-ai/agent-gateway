@@ -94,6 +94,30 @@ make gw-e2e
 with `G2G_BDD_PARALLELISM` scenarios at once, 8 by default. Set
 `G2G_BDD_PARALLELISM=1` when a failure is hard to attribute.
 
+The two mediator-to-mediator relay scenarios (`@public-mediators`, in
+`mediator_federation.feature`) need each mediator reachable at a public https URL, because a
+mediator forwards only to https URLs that resolve to public addresses. So `make gw-e2e` runs in
+two passes, after compiling once. First it runs only those scenarios
+(`G2G_BDD_PUBLIC_MEDIATORS=only`) through [`scripts/g2g-tunnels.sh`](../../scripts/g2g-tunnels.sh),
+which uses the `ASP_PAT` access token (`tunnels.manage` and `tunnels.read`; put it in the
+gitignored `.env` or the environment) to create two short-lived affinidi-simple-proxy tunnels,
+sets `G2G_BDD_MEDIATOR_TUNNELS`, and deletes the tunnels as soon as that pass ends. Then it runs
+every other scenario (`G2G_BDD_PUBLIC_MEDIATORS=skip`) with no tunnels, so a tunnel is held for
+minutes, not for the whole suite. The script needs `curl`, `docker` and `python3`; the proxy
+serves a Linux arm64 client only, so an amd64 host needs qemu binfmt for Docker. Without a usable
+token, or if the tunnels cannot be set up, a local run prints a warning and skips those two
+scenarios. CI sets `G2G_REQUIRE_PUBLIC_MEDIATORS=1`, so the same gap fails the job, except for pull
+requests from forks and from Dependabot, which cannot read the repository secret and skip those
+two scenarios with a warning. The tunnels
+forward to fixed ports (`G2G_TUNNEL_PORTS`, default `17037 17038`), so scenarios that start two
+mediators with tunnels configured run one at a time, and only one relay pass can run per host. A token lasts at most 3 months.
+
+Tunnels are named `g2g-bdd-<GITHUB_RUN_ID or local>-<GITHUB_RUN_ATTEMPT or 0>-<6 hex>-<n>`. A
+cancelled or killed run can leave tunnels behind: CI deletes its own run's tunnels in an
+`if: always()` step (`scripts/g2g-tunnels.sh cleanup-run`), and each run's start removes older
+leftovers of the same kind (CI-created ones in CI, local ones locally; see
+`G2G_TUNNEL_STALE_HOURS`). Anything else can be deleted in the dashboard.
+
 Feature files use the vocabulary in [`CONTEXT.md`](../../CONTEXT.md). Use the glossary's
 terms rather than code identifiers, so a scenario reads as behaviour rather than
 implementation. Each scenario describes one behaviour, exercises the real gateway through
@@ -168,7 +192,8 @@ make npm-test
 | `make test-unit` | The binary's tests only |
 | `make test-policies` | The OPA policy engine tests |
 | `make test-all` | Rust, frontend, and dashboard tests |
-| `make test-rust-ci` | The CI flow locally: coverage plus `surface_bdd`, against the coverage threshold |
+| `make test-rust-ci` | Coverage plus `surface_bdd`, against the coverage threshold |
+| `make ci-happy-full` | The blocking CI jobs as CI runs them, side by side; `make ci-happy-quick` runs only the checks ([`DEVELOPMENT.md`](DEVELOPMENT.md#full-local-preflight)) |
 | `make test-junit` | Nextest with a JUnit report at `test-results.xml` |
 | `make test-coverage` | Coverage at `coverage.xml` plus the JUnit report |
 

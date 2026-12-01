@@ -30,7 +30,9 @@ use crate::bdd_support::json_rpc::McpVersion;
 use crate::bdd_support::mock_server::{MockResponse, MockServer};
 use crate::bdd_support::temp::{TempDirGuard, create_project_temp_dir};
 
-use crate::bdd_support::mediator::{Mediator, MediatorCrossBridge, ScenarioDockerMediator, bridge_mediator_pairs};
+use crate::bdd_support::mediator::{
+    Mediator, MediatorCrossBridge, ScenarioDockerMediator, bridge_mediator_pairs, configured_mediator_tunnels,
+};
 
 const FEDERATION_SECRET: &str = "g2g-bdd-secret";
 const FEDERATION_TIMEOUT: Duration = Duration::from_secs(60);
@@ -188,7 +190,15 @@ pub struct MultiGatewayHarness {
     pub restart_while_paused: bool,
     /// gw_index -> the roles of the DIDs its pause waited for, in order.
     pub mediator_access_pauses: HashMap<usize, Vec<String>>,
+    /// Held while this scenario's mediators use the shared tunnels; declared
+    /// last so it is released only after the mediators are torn down.
+    _tunnel_lock: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
+
+/// Each tunnel forwards to one fixed host port, so one scenario at a time may
+/// run its mediators on them.
+static TUNNEL_LOCK: std::sync::LazyLock<std::sync::Arc<tokio::sync::Mutex<()>>> =
+    std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Mutex::new(())));
 
 impl MultiGatewayHarness {
     /// Boot one gateway per plan. Mocks are started first so surface targets
@@ -211,6 +221,38 @@ impl MultiGatewayHarness {
             bail!("mediator_aliases must have exactly one entry per gateway plan");
         }
 
+        // Mediators that must relay to each other need public https URLs (see
+        // `MediatorTunnel`), so when tunnels are configured every mediator of a
+        // multi-mediator scenario takes the next one, in start order.
+        let tunnels = configured_mediator_tunnels().map_err(anyhow::Error::msg)?;
+        let distinct_mediators = mediator_aliases
+            .iter()
+            .map(|alias| {
+                alias
+                    .as_deref()
+                    .unwrap_or("__default__")
+            })
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        let use_tunnels = distinct_mediators > 1 && !tunnels.is_empty();
+        if use_tunnels && tunnels.len() < distinct_mediators {
+            bail!(
+                "this scenario starts {distinct_mediators} mediators but G2G_BDD_MEDIATOR_TUNNELS lists {}",
+                tunnels.len()
+            );
+        }
+
+        // Declared before the mediators so it drops after them.
+        let tunnel_lock = if use_tunnels {
+            Some(
+                std::sync::Arc::clone(&TUNNEL_LOCK)
+                    .lock_owned()
+                    .await,
+            )
+        } else {
+            None
+        };
+
         let mut alias_to_index: HashMap<String, usize> = HashMap::new();
         let mut mediators: Vec<ScenarioDockerMediator> = Vec::new();
         let mut node_mediator_index: Vec<usize> = Vec::with_capacity(plans.len());
@@ -226,7 +268,9 @@ impl MultiGatewayHarness {
                 // A second (or later) distinct alias always reserves its own
                 // free port so it never collides with an already-running
                 // mediator in this same test process.
-                let mediator = if mediators.is_empty() {
+                let mediator = if use_tunnels {
+                    ScenarioDockerMediator::start_on_tunnel(&tunnels[mediators.len()]).await?
+                } else if mediators.is_empty() {
                     ScenarioDockerMediator::start().await?
                 } else {
                     ScenarioDockerMediator::start_with_free_port().await?
@@ -284,6 +328,7 @@ impl MultiGatewayHarness {
             pause_for_mediator_access: false,
             restart_while_paused: false,
             mediator_access_pauses: HashMap::new(),
+            _tunnel_lock: tunnel_lock,
         })
     }
 
@@ -1129,8 +1174,16 @@ async fn spawn_node(
         })
         .unwrap_or_default();
     let mut surfaces = plan.surfaces.clone();
+    let mut extra_env: HashMap<String, String> = HashMap::new();
     for surface in surfaces.iter_mut() {
-        if let Some(response) = plan
+        if let Some(proxy) = &mut surface.a2a_proxy {
+            let mock = MockServer::start_direct_line(direct_line_reply_text(&surface.surface_id)).await;
+            proxy.base_url = format!("{}/v3/directline", mock.url());
+            // The A2A proxy dial refuses loopback backends unless the gateway's
+            // dev/test hatch is on.
+            extra_env.insert("AG_ALLOW_LOCAL_A2A_PROXY".to_string(), "true".to_string());
+            mocks.insert(surface.surface_id.clone(), mock);
+        } else if let Some(response) = plan
             .mock_responses
             .get(&surface.surface_id)
         {
@@ -1140,6 +1193,15 @@ async fn spawn_node(
                 .get(&surface.surface_id)
             {
                 response.stream = *stream;
+                if matches!(
+                    stream,
+                    crate::bdd_support::mock_server::MockStream::Sse
+                        | crate::bdd_support::mock_server::MockStream::Events
+                ) {
+                    response
+                        .headers
+                        .insert("content-type".to_string(), "text/event-stream".to_string());
+                }
             }
             if let Some(status) = plan
                 .mock_statuses
@@ -1243,7 +1305,6 @@ async fn spawn_node(
     if let Some(reservation) = &mut outbound_port_reservation {
         reservation.release_listener();
     }
-    let mut extra_env: HashMap<String, String> = HashMap::new();
     if !egress_allowlist.is_empty() {
         extra_env.insert("AG_BDD_EGRESS_ALLOWLIST".to_string(), egress_allowlist.join(","));
     }
@@ -1446,6 +1507,11 @@ fn mediator_http_endpoint(doc: &Value) -> Option<String> {
         }
     }
     None
+}
+
+/// The text the non-A2A managed agent behind an A2A proxy surface replies with.
+pub(crate) fn direct_line_reply_text(surface_id: &str) -> String {
+    serde_json::json!({ "agent": surface_id }).to_string()
 }
 
 pub(crate) fn fabric_route_ready_timeout() -> Duration {

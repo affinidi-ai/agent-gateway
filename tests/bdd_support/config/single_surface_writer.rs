@@ -381,6 +381,9 @@ fn write_single_surface_config_inner(
     if let Some(policy) = &surface_config.request_policy {
         surface_fixture = surface_fixture.with_target_policy_definition_id(&policy.id);
     }
+    if let Some(policy) = &surface_config.response_policy {
+        surface_fixture = surface_fixture.with_target_response_policy_definition_id(&policy.id);
+    }
     if let Some(cm) = &surface_config.custom_metadata {
         let mut payload = serde_json::Map::new();
         payload.insert(cm.key.clone(), serde_json::Value::String(cm.value.clone()));
@@ -579,6 +582,10 @@ fn write_single_surface_config_inner(
     if let Some(did) = &surface_config.inbound_static_did {
         surface_fixture =
             surface_fixture.with_identity_slot("inbound", serde_json::json!({ "type": "static", "did": did }));
+    }
+    if let Some(did) = &surface_config.protected_static_did {
+        surface_fixture =
+            surface_fixture.with_identity_slot("protected", serde_json::json!({ "type": "static", "did": did }));
     }
 
     if let Some(key_id) = &surface_config.protected_identity_api_key_id {
@@ -1548,6 +1555,9 @@ fn policy_fixtures(surface_config: &SurfaceConfigBuilder) -> Vec<PolicyDefinitio
         ));
     }
     if let Some(policy) = &surface_config.request_policy {
+        policies.push(policy.clone());
+    }
+    if let Some(policy) = &surface_config.response_policy {
         policies.push(policy.clone());
     }
     if let Some(policy) = &surface_config.mcp_tool_gating_condition_policy {

@@ -107,6 +107,12 @@ always stays. The Payments page needs only `payments.view`, so the payment ledge
 x402/MPP history stay readable with the flag off. See _Feature flags_ in
 [`www/default/AGENTS.md`](www/default/AGENTS.md#feature-flags).
 
+The connect wizards' details step (`components/gateway-add-via-oob/EnterDetailsStep.tsx`, shared by
+Connect via OOB and Connect Payment Gateway) shows an optional **Mediator for this connection**
+picker only to users with `mediators.view`. The gateway API accepts `acceptor_mediator_id` from any
+caller who may connect a gateway, so the gating is a dashboard choice; see _Feature flags_ in
+[`www/default/AGENTS.md`](www/default/AGENTS.md#feature-flags).
+
 The Surface Builder's Payment manifest preview shows each payment method with the logo agent-pay
 sent beside the manifest, served by `GET /v1/gateways/payment-logos/{sha256}`, or a generic icon;
 see _Payment_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#surface-builder) and
@@ -742,6 +748,8 @@ directly.
 | Frontend unit tests                                     | `make npm-test`                                    |
 | Playwright UI tests                                     | `make ui-test`                                     |
 | Lint everything (fmt check, Clippy, ESLint, ShellCheck) | `make lint`                                        |
+| CI's format, lint and dependency checks, no tests       | `make ci-happy-quick`                              |
+| Blocking CI jobs as CI runs them, side by side          | `make ci-happy-full` (alias `make ci-happy`)       |
 | Format Rust and frontend                                | `make fmt`                                         |
 | Local CI preflight                                      | `make ci`                                          |
 | MCP conformance                                         | `make mcp-conformance`                             |

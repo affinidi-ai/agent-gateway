@@ -5,7 +5,7 @@ source "$(dirname "$0")/_url.sh"
 
 # must contain trailing slash
 TARGET_DIR="${current_dir}/envs/mediator/"
-VERSION="v0.33.1"
+VERSION="v0.33.2"
 MEDIATOR_IMAGE="public.ecr.aws/affinidi/messaging-mediator:${VERSION}"
 MEDIATOR_PORT="7037"
 # Plain host:port — used for the prompt, the recipe public_url, and the healthchecker

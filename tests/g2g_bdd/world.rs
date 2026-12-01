@@ -7,7 +7,7 @@
 //! `surface_bdd` (config accrues in Givens, the gateway starts in the When)
 //! while supporting the multi-gateway fabric topology.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 use cucumber::World;
 use serde_json::Value;
@@ -82,9 +82,6 @@ pub struct TopologyBuilder {
     /// gateways naming distinct aliases each get their own independent
     /// `ScenarioDockerMediator`.
     pub gateway_mediator_alias: HashMap<usize, String>,
-    /// Gateways that turn on the `mediator_federation` feature flag after boot,
-    /// before any pairing.
-    pub mediator_federation_gateways: HashSet<usize>,
     /// gw_index -> the only peer gw_index it accepts fabric calls from. The
     /// rego is authored after federation (it needs the peer's DID), so this is
     /// kept separate from the static `gateway_policies`.
@@ -378,6 +375,9 @@ pub struct G2gWorld {
     pub sent_body: Option<Value>,
     pub response_status: Option<u16>,
     pub response_body: Option<Value>,
+    /// The last surface response body as received, for steps that record it;
+    /// `response_body` keeps only the first JSON event of an event stream.
+    pub response_text: Option<String>,
     pub response_content_type: Option<String>,
     /// Headers of the last surface response, for steps that record them.
     pub response_headers: HashMap<String, String>,
@@ -462,6 +462,7 @@ impl G2gWorld {
             sent_body: None,
             response_status: None,
             response_body: None,
+            response_text: None,
             response_content_type: None,
             response_headers: HashMap::new(),
             response_elapsed: None,
@@ -520,17 +521,6 @@ impl G2gWorld {
         let mut harness = MultiGatewayHarness::spawn(plans, mediator_aliases)
             .await
             .expect("spawn multi-gateway harness");
-        for gw_index in &self
-            .topology
-            .mediator_federation_gateways
-        {
-            harness
-                .gw(*gw_index)
-                .admin
-                .set_feature_flags(&[("mediator_federation", true)])
-                .await
-                .expect("enable mediator federation");
-        }
         let federation_pairs = self
             .topology
             .federation_pairs(count);

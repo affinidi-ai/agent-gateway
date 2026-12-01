@@ -809,12 +809,6 @@ export interface FeatureFlags {
    *  masked policy input on its Capture view. Default off (treated as `false` when
    *  undefined); the gateway refuses to listen while it is off. */
   policy_input_capture?: boolean;
-  /** Experimental per-gateway mediator choice. Default off (treated as `false`
-   *  when undefined); set explicitly to `true` to enable. When on, the Connect
-   *  via OOB wizard shows the mediator picker and the API accepts
-   *  `acceptor_mediator_id`. Requests between gateways on different mediators
-   *  are not relayed yet. */
-  mediator_federation?: boolean;
   /** Whether Terms enforcement and management are enabled by the appliance. */
   terms?: boolean;
 }

@@ -56,7 +56,7 @@ Forward responses are correlated to pending requests by message ID. Resolving th
 The listener deletes a message from the mediator only after processing it, so every in-flight
 fabric request stays queued at the mediator until it is answered. A mediator from v0.27 caps the
 messages one sender may have queued for one recipient at `[limits] queued_send_messages_per_peer`
-(default `50`, and not settable by environment variable in v0.33.1). A forward over the cap is
+(default `50`, and not settable by environment variable in v0.33.2). A forward over the cap is
 refused with `e.p.limits.queue.peer`, and the caller sees a fabric timeout (`504`; on an MCP surface the JSON-RPC
 `target_unreachable` error, see [`MCP_METADATA.md`](MCP_METADATA.md)). Size the cap
 for the concurrent requests expected between two gateways, below the recipient's
@@ -147,8 +147,7 @@ Connection Point left to derive a status from, the gateway list keeps showing it
 
 The handshake always runs on the inviter's mediator. The acceptor's permanent connection point uses
 the inviter's mediator too, unless `connect-via-oob` names one of the acceptor's own mediators in
-`acceptor_mediator_id`. The field is refused with `400` unless the experimental `mediator_federation`
-feature flag is on (it is off by default). That mediator must be within the caller's tenant and token
+`acceptor_mediator_id`. That mediator must be within the caller's tenant and token
 scope, referenceable by the new gateway's tenant (as for connection points), Active, and registered
 (`our_did` / `our_secrets`), otherwise the request fails with `400`
 before any outbound call. If the pending connection is lost before `connection-accepted` arrives, the
@@ -161,7 +160,7 @@ recovery and its listener read that record by id, never a mediator found by DID.
 `pack_and_send_message` chooses each send's route from the recipient's DID: when its
 `DIDCommMessaging` service endpoint names a mediator other than the sender's own, the send is wrapped
 in a `routing/2.0/forward` addressed to the sender's mediator, which relays it. Otherwise it is sent
-directly. The route does not depend on the feature flag. Fabric stream frames always send
+directly. Fabric stream frames always send
 directly. Delegated `agent_pay` payment requests are ordinary fabric forwards and are routed like
 any other send.
 
@@ -368,10 +367,12 @@ either. On that path no audit record is written, and a presentation it cannot ve
 because no verifier is configured counts as rejected. A surface-configured
 `inbound_identity`, meaning `static`, `from_mtls`, `from_api_key`, or `from_jwt_claim`,
 still applies, except on public discovery paths where none is resolved. An inbound
-`from_api_key` replaces even a verified presentation with the presented key's DID. On a Fabric
-send it does so for `access_point.inbound_policy` only; `target.policy` keeps the target agent's
-card and the request body (see
-[`POLICY.md`](POLICY.md#caller-identity-verification-in-policy-input)).
+`from_api_key` or `from_jwt_claim` replaces even a verified presentation with the DID the
+presented key or token derives, and the caller's own identity credential is dropped from the
+request before the Fabric send, so the peer never receives it; an identity binding an upstream
+gateway injected stays. On a Fabric send the credential's DID reaches `access_point.inbound_policy`
+only; `target.policy` keeps the target agent's card and the request body without the caller's
+credential (see [`POLICY.md`](POLICY.md#caller-identity-verification-in-policy-input)).
 
 The fabric receive path does not read an inbound `from_api_key`: there the presentation or
 the identity extension in the request body sets the caller.
@@ -681,11 +682,21 @@ request received by the destination gateway:
    The sending gateway also sends `Accept-Encoding: identity` on every buffered forward and card
    read, from an Access Point's `fabric://` Target and from a Transit Point alike, so a receiving
    gateway without this check still gets an uncompressed answer.
-9. Apply response processing, including MCP tool-list filtering when configured, before packaging
-   the DIDComm response.
+9. Apply response processing, including MCP tool-list filtering when configured, then the response
+   policy of the surface variant serving the request, before packaging the DIDComm response (see
+   [`POLICY.md`](POLICY.md)). An answer the response policy refuses is not delivered, so the
+   payment agent-pay holds for it is voided rather than captured.
 
 The sending and receiving gateways enforce their own policies independently. For MCP surfaces, tool
-gating on each side composes: a tool hidden or denied by either surface remains unavailable.
+gating on each side composes: a tool hidden or denied by either surface remains unavailable. The
+same holds for response policies: the answer meets the receiving surface's, then the sending
+surface's. The receiving surface settles a payment it took on its own delivery, so a refusal by
+the sending surface's response policy does not void a payment the receiving surface already
+captured. The sending surface checks every body of a buffered answer it relays, including the
+peer's `402`s and its answers marked with an `error` field, and the error it writes itself with
+the peer's `error` text; on a modern MCP response it checks the complete result only, as on every
+other path. A policy that denies by default must allow the peer answers its callers need, such
+as a `402` payment challenge or a `429`. See [`POLICY.md`](POLICY.md).
 
 Fabric finds the destination surface by id, never by its Access Point route, but a surface reached
 only over Fabric, or used only for its Transit Points, still needs a route a surface prefix serves:

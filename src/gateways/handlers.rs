@@ -2505,16 +2505,6 @@ mod tests {
     }
 
     #[test]
-    fn acceptor_mediator_id_is_refused_while_mediator_federation_is_off() {
-        let error = check_acceptor_mediator_allowed_by_flag(true, false).unwrap_err();
-        assert_eq!(error.0, StatusCode::BAD_REQUEST);
-        assert_eq!(error.1, "acceptor_mediator_id requires the mediator_federation feature flag");
-
-        assert!(check_acceptor_mediator_allowed_by_flag(true, true).is_ok());
-        assert!(check_acceptor_mediator_allowed_by_flag(false, false).is_ok());
-    }
-
-    #[test]
     fn acceptor_mediator_in_scope_active_and_registered_is_accepted() {
         let (context, scope) = tenant_a_caller();
         let mediator = check_acceptor_mediator(
@@ -2634,23 +2624,6 @@ pub struct ConnectViaOOBRequest {
     /// sent by `POST /v1/gateways/{id}/continue`.
     #[serde(default)]
     pub await_mediator_access: bool,
-}
-
-/// Refuses `acceptor_mediator_id` while the `mediator_federation` flag is off.
-fn check_acceptor_mediator_allowed_by_flag(
-    acceptor_mediator_requested: bool,
-    federation_enabled: bool,
-) -> Result<(), (StatusCode, String)> {
-    if acceptor_mediator_requested && !federation_enabled {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!(
-                "acceptor_mediator_id requires the {} feature flag",
-                crate::mediators::federation::FLAG_MEDIATOR_FEDERATION
-            ),
-        ));
-    }
-    Ok(())
 }
 
 /// Looks up and validates the acceptor mediator, returning its DID and the
@@ -3224,11 +3197,6 @@ pub async fn connect_via_oob<
     ) {
         return Err((StatusCode::FORBIDDEN, "Gateway is outside this token's permitted scope".to_string()));
     }
-    check_acceptor_mediator_allowed_by_flag(
-        req.acceptor_mediator_id
-            .is_some(),
-        crate::mediators::federation::mediator_federation_enabled(),
-    )?;
     let acceptor_mediator = match req
         .acceptor_mediator_id
         .as_deref()

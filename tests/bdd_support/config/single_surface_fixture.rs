@@ -47,6 +47,7 @@ pub struct SurfaceConfigBuilder {
     pub mcp_tool_gating_condition_policy: Option<RequestPolicyFixture>,
     pub mcp_wildcard_tool_policy: Option<McpWildcardToolPolicyFixture>,
     pub request_policy: Option<RequestPolicyFixture>,
+    pub response_policy: Option<RequestPolicyFixture>,
     pub alternate_variant_inbound_policy: Option<VariantInboundPolicyFixture>,
     pub alternate_variant_target_policy: Option<VariantTargetPolicyFixture>,
     pub custom_response_headers: HashMap<String, String>,
@@ -173,6 +174,8 @@ pub struct SurfaceConfigBuilder {
     pub unnamed_certificate_identity_slot: Option<String>,
     /// The seeded surface's inbound Identity gives every caller this static DID.
     pub inbound_static_did: Option<String>,
+    /// The seeded surface's managed agent has this static DID (`protected` slot).
+    pub protected_static_did: Option<String>,
     /// An enabled variant, by alias, whose Transit Points are the surface's but with the one
     /// named taking the managed agent's identity from its caller's API key.
     pub variant_caller_key_transit_point: Option<(String, String)>,
@@ -325,6 +328,7 @@ impl Default for SurfaceConfigBuilder {
             mcp_tool_gating_condition_policy: None,
             mcp_wildcard_tool_policy: None,
             request_policy: None,
+            response_policy: None,
             alternate_variant_inbound_policy: None,
             alternate_variant_target_policy: None,
             custom_response_headers: HashMap::new(),
@@ -394,6 +398,7 @@ impl Default for SurfaceConfigBuilder {
             protected_identity_api_key_id: None,
             unnamed_certificate_identity_slot: None,
             inbound_static_did: None,
+            protected_static_did: None,
             variant_caller_key_transit_point: None,
             api_key_provider_key_created_at: None,
             starts_standby: false,
