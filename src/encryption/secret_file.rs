@@ -646,7 +646,6 @@ async fn read_encrypted_secret_file(
 /// callers (VC issuer / DID stores) treat the key as absent and regenerate it,
 /// persisting fresh plaintext key material beside the unreadable ciphertext.
 pub async fn read_secret_file(path: &Path) -> Result<Option<String>> {
-    let enc_path = secret_enc_path(path);
     match active_encryption() {
         Some(service) => {
             if let Some(plaintext) = read_encrypted_secret_file(&service, path).await? {
@@ -671,32 +670,39 @@ pub async fn read_secret_file(path: &Path) -> Result<Option<String>> {
             write_secret_file(path, &content).await?;
             Ok(Some(content))
         }
-        None => {
-            if path.exists() {
-                let content = tokio::fs::read_to_string(path)
-                    .await
-                    .with_context(|| format!("Failed to read secret file {}", path.display()))?;
-                Ok(Some(content))
-            } else if enc_path.exists() {
-                // Encrypted-only secret with encryption at rest disabled: it cannot be
-                // decrypted. Fail loudly rather than reporting it missing, so callers do
-                // not regenerate the key and persist new plaintext beside the ciphertext.
-                crate::metrics::backends::prometheus::track_storage_load_error(
-                    "secret_file",
-                    "encrypted_but_encryption_disabled",
-                );
-                anyhow::bail!(
-                    "Secret file {} exists only as an encrypted sibling ({}) but encryption at rest \
-                     is disabled; refusing to treat it as missing. Re-enable encryption or migrate \
-                     this file to plaintext.",
-                    path.display(),
-                    enc_path.display()
-                );
-            } else {
-                Ok(None)
-            }
-        }
+        None => read_plaintext_secret_file(path, "secret file").await,
     }
+}
+
+/// The plaintext file `path` while encryption at rest is disabled, or `None` when neither it nor
+/// its `.enc` sibling exists. An encrypted-only secret cannot be decrypted, so it is an error,
+/// naming the file with `name`, rather than missing: callers would otherwise regenerate the key
+/// and persist new plaintext beside the ciphertext.
+async fn read_plaintext_secret_file(
+    path: &Path,
+    name: &str,
+) -> Result<Option<String>> {
+    if let Some(content) = read_if_present(path)
+        .await
+        .with_context(|| format!("Failed to read {} {}", name, path.display()))?
+    {
+        return Ok(Some(content));
+    }
+    let enc_path = secret_enc_path(path);
+    let encrypted_only = tokio::fs::try_exists(&enc_path)
+        .await
+        .with_context(|| format!("Failed to check for encrypted {} {}", name, enc_path.display()))?;
+    if !encrypted_only {
+        return Ok(None);
+    }
+    crate::metrics::backends::prometheus::track_storage_load_error("secret_file", "encrypted_but_encryption_disabled");
+    anyhow::bail!(
+        "The {} {} exists only as an encrypted sibling ({}) but encryption at rest is disabled; refusing to \
+         treat it as missing. Re-enable encryption or migrate this file to plaintext.",
+        name,
+        path.display(),
+        enc_path.display()
+    );
 }
 
 /// The key stored in `path`, read once and left exactly as it is on disk: nothing is migrated,
@@ -733,29 +739,9 @@ pub async fn read_key<K>(
                 path,
             ),
         },
-        None => match read_if_present(path)
-            .await
-            .with_context(|| format!("Failed to read secret file {}", path.display()))?
-        {
+        None => match read_plaintext_secret_file(path, name).await? {
             Some(content) => (content, path),
-            None => {
-                let encrypted_only = tokio::fs::try_exists(&enc_path)
-                    .await
-                    .with_context(|| format!("Failed to check for encrypted secret file {}", enc_path.display()))?;
-                if !encrypted_only {
-                    return Ok(None);
-                }
-                crate::metrics::backends::prometheus::track_storage_load_error(
-                    "secret_file",
-                    "encrypted_but_encryption_disabled",
-                );
-                anyhow::bail!(
-                    "The {} {} exists only as an encrypted sibling ({}) but encryption at rest is disabled",
-                    name,
-                    path.display(),
-                    enc_path.display()
-                );
-            }
+            None => return Ok(None),
         },
     };
     let stored = zeroize::Zeroizing::new(stored);
@@ -1089,6 +1075,30 @@ mod tests {
         assert!(msg.contains("encryption at rest"), "error must explain the encryption-disabled cause, got: {msg}");
         // The unreadable ciphertext is left intact for recovery.
         assert!(secret_enc_path(&path).exists(), "encrypted sibling must not be deleted");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_errors_when_the_plaintext_secret_path_cannot_be_checked() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        let path = locked.join("key.json");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let read = if std::fs::read_dir(&locked).is_ok() {
+            eprintln!("skipped: a directory with mode 000 is still readable here");
+            None
+        } else {
+            Some(read_secret_file(&path).await)
+        };
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        if let Some(read) = read {
+            assert!(read.is_err(), "an I/O error must not read as a missing secret, got: {read:?}");
+        }
     }
 
     #[tokio::test]

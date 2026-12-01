@@ -43,6 +43,7 @@ const RELOAD_INTERVAL_AFTER_FAILURE: Duration = Duration::from_secs(5);
 pub(crate) const TRANSIT_KEY_RELOAD_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What a reload of the transit token signing key did.
+#[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyReload {
     /// The key on disk differs from the current one in its `kid` or its secret and is in use from
@@ -388,7 +389,7 @@ impl TransitTokenIssuer {
         let issuer = self.clone();
         let kid = kid.to_string();
         Some(runtime.spawn(async move {
-            issuer
+            let _ = issuer
                 .reload_locked_until(
                     &mut guard,
                     Instant::now() + TRANSIT_KEY_RELOAD_TIMEOUT,

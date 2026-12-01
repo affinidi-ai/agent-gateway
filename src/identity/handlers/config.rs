@@ -10,6 +10,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::config::GatewayConfig;
 use crate::identity::state::IdentityApiState;
+use crate::proxy::transit_token::KeyReload;
 use crate::storage::ConfigurationStore;
 use crate::surfaces::AgentSurfaceStore;
 
@@ -70,7 +71,7 @@ pub async fn reload_configuration(
             .await;
         perform_config_reload(&state).await
     };
-    let key_not_reloaded = crate::proxy::server::reload_transit_token_key_best_effort().await;
+    let key_reload = crate::proxy::server::reload_transit_token_key_best_effort().await;
     let (channels_count, surfaces_count, is_fallback, warning) =
         reloaded.map_err(|e| AppError::InternalError(format!("Failed to reload channels: {}", e)))?;
     if is_fallback {
@@ -82,7 +83,7 @@ pub async fn reload_configuration(
     Ok(Json(ReloadConfigResponse {
         channels_count,
         surfaces_count,
-        warning: with_key_reload_warning(warning, key_not_reloaded),
+        warning: with_key_reload_warning(warning, key_reload),
     }))
 }
 
@@ -92,12 +93,12 @@ const TRANSIT_KEY_NOT_RELOADED: &str = "The transit token signing key was not re
 /// signing key could not be read again.
 fn with_key_reload_warning(
     warning: Option<String>,
-    key_not_reloaded: bool,
+    key_reload: KeyReload,
 ) -> Option<String> {
-    match (warning, key_not_reloaded) {
-        (warning, false) => warning,
-        (None, true) => Some(TRANSIT_KEY_NOT_RELOADED.to_string()),
-        (Some(warning), true) => Some(format!("{warning}; {TRANSIT_KEY_NOT_RELOADED}")),
+    match (warning, key_reload) {
+        (warning, KeyReload::Replaced | KeyReload::Unchanged) => warning,
+        (None, KeyReload::NotReloaded) => Some(TRANSIT_KEY_NOT_RELOADED.to_string()),
+        (Some(warning), KeyReload::NotReloaded) => Some(format!("{warning}; {TRANSIT_KEY_NOT_RELOADED}")),
     }
 }
 
@@ -857,16 +858,21 @@ pub async fn get_networking_config(
 
 #[cfg(test)]
 mod tests {
-    use super::{TRANSIT_KEY_NOT_RELOADED, outbound_prefixes, served_prefixes, with_key_reload_warning};
+    use super::{KeyReload, TRANSIT_KEY_NOT_RELOADED, outbound_prefixes, served_prefixes, with_key_reload_warning};
     use crate::config::network::ChannelPrefix;
 
     #[test]
     fn a_reload_warns_when_the_transit_token_key_was_not_reloaded() {
-        assert_eq!(with_key_reload_warning(None, false), None);
-        assert_eq!(with_key_reload_warning(Some("port 8080".into()), false).as_deref(), Some("port 8080"));
-        assert_eq!(with_key_reload_warning(None, true).as_deref(), Some(TRANSIT_KEY_NOT_RELOADED));
+        for read in [KeyReload::Replaced, KeyReload::Unchanged] {
+            assert_eq!(with_key_reload_warning(None, read), None);
+            assert_eq!(with_key_reload_warning(Some("port 8080".into()), read).as_deref(), Some("port 8080"));
+        }
         assert_eq!(
-            with_key_reload_warning(Some("port 8080".into()), true),
+            with_key_reload_warning(None, KeyReload::NotReloaded).as_deref(),
+            Some(TRANSIT_KEY_NOT_RELOADED)
+        );
+        assert_eq!(
+            with_key_reload_warning(Some("port 8080".into()), KeyReload::NotReloaded),
             Some(format!("port 8080; {TRANSIT_KEY_NOT_RELOADED}"))
         );
     }
