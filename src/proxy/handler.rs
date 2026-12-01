@@ -11308,7 +11308,15 @@ pub(crate) async fn enforce_gateway_caller_rule(
         Ok(Some((decision, evidence))) => (decision, evidence, false),
         Err(e) => {
             warn!(gateway_id = %self_gateway_id, "Gateway caller rule evaluation error (denying request): {}", e);
-            (crate::policies::PolicyDecision { allow: false, reason: None }, e.evidence, true)
+            (
+                crate::policies::PolicyDecision {
+                    allow: false,
+                    reason: None,
+                    authored_reason: None,
+                },
+                e.evidence,
+                true,
+            )
         }
     };
     let (policy_definition_id, policy_version, policy_content_hash) = match evidence {

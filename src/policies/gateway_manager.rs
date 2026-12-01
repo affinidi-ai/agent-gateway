@@ -578,14 +578,23 @@ impl GatewayPolicyManager {
                         crate::policies::PolicyDecision {
                             allow: false,
                             reason: Some(reason),
+                            authored_reason: None,
                         },
                         Some(evidence),
                     )));
                 }
             }
         }
-        Ok(first_defining
-            .map(|evidence| (crate::policies::PolicyDecision { allow: true, reason: None }, Some(evidence))))
+        Ok(first_defining.map(|evidence| {
+            (
+                crate::policies::PolicyDecision {
+                    allow: true,
+                    reason: None,
+                    authored_reason: None,
+                },
+                Some(evidence),
+            )
+        }))
     }
 
     /// Returns true when the gateway's policy is config-enabled (enforced),
