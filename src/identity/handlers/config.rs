@@ -867,10 +867,7 @@ mod tests {
             assert_eq!(with_key_reload_warning(None, read), None);
             assert_eq!(with_key_reload_warning(Some("port 8080".into()), read).as_deref(), Some("port 8080"));
         }
-        assert_eq!(
-            with_key_reload_warning(None, KeyReload::NotReloaded).as_deref(),
-            Some(TRANSIT_KEY_NOT_RELOADED)
-        );
+        assert_eq!(with_key_reload_warning(None, KeyReload::NotReloaded).as_deref(), Some(TRANSIT_KEY_NOT_RELOADED));
         assert_eq!(
             with_key_reload_warning(Some("port 8080".into()), KeyReload::NotReloaded),
             Some(format!("port 8080; {TRANSIT_KEY_NOT_RELOADED}"))
