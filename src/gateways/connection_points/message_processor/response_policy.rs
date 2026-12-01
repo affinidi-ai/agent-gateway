@@ -24,6 +24,9 @@ pub(super) struct FabricResponsePolicy {
     path: String,
     identity: Option<crate::source_auth::AuthenticatedIdentity>,
     actor_did: Option<String>,
+    /// The id of a single JSON-RPC request on an MCP surface (`None` inside for a
+    /// notification), whose refusal is answered as an MCP error.
+    mcp_request_id: Option<Option<Value>>,
 }
 
 /// The Fabric request a [`FabricResponsePolicy`] decides for.
@@ -35,6 +38,7 @@ pub(super) struct FabricResponseRequest<'a> {
     pub(super) identity: Option<&'a crate::source_auth::AuthenticatedIdentity>,
     pub(super) caller_identity: Option<&'a str>,
     pub(super) verification: crate::surface_context::IdentityVerification,
+    pub(super) request_body: &'a [u8],
 }
 
 impl FabricResponsePolicy {
@@ -66,7 +70,39 @@ impl FabricResponsePolicy {
             actor_did: request
                 .caller_identity
                 .map(str::to_string),
+            mcp_request_id: (served.channel_protocol() == crate::config::ChannelProtocol::Mcp)
+                .then(|| crate::mcp::json_rpc_request_id(request.request_body))
+                .flatten(),
         })
+    }
+
+    /// What the peer gets in place of a refused Target answer: on an MCP surface,
+    /// a `403` carrying a `-32001` JSON-RPC error under the request's id, so a
+    /// modern sender can relay it; otherwise the response policy's `403`.
+    pub(super) async fn denied(&self) -> ProcessingResult {
+        if self.mcp_request_id.is_none() {
+            return axum_response_to_forward_result(denied_response()).await;
+        }
+        ProcessingResult::RequiresResponse {
+            response_type: super::MessageType::ForwardResponse.to_string(),
+            response_body: super::forward_refusal::mcp_error_forward_body(
+                axum::http::StatusCode::FORBIDDEN,
+                self.denied_body(),
+            ),
+        }
+    }
+
+    /// The refusal [`Self::denied`] answers with, as a refused exchange is recorded.
+    pub(super) fn denied_body(&self) -> Value {
+        match &self.mcp_request_id {
+            Some(id) => crate::mcp::errors::create_mcp_error_envelope(
+                id.clone(),
+                -32001,
+                "Response blocked",
+                Some(serde_json::json!({ "code": "response_policy_denied" })),
+            ),
+            None => crate::proxy::response_policy::denied_body(),
+        }
     }
 
     /// Evaluates the policy on a Target answer `response` with the gateway's
@@ -156,7 +192,7 @@ impl FabricResponsePolicy {
         {
             return None;
         }
-        Some(axum_response_to_forward_result(denied_response()).await)
+        Some(self.denied().await)
     }
 
     /// The A2A proxy's `answer`, or the `403` the policy gives when it refuses a
@@ -811,6 +847,95 @@ mod tests {
             identity: None,
             caller_identity: Some("did:example:caller"),
             verification: crate::surface_context::IdentityVerification::Vp,
+            request_body: br#"{"jsonrpc":"2.0","id":3,"method":"message/send"}"#,
+        }
+    }
+
+    fn mcp_surface_with_response_policy() -> crate::config::agent_surface::AgentSurface {
+        serde_json::from_value(serde_json::json!({
+            "surface_id": "surface-1", "name": "surface-1",
+            "access_point": {"listen_address": "0.0.0.0:9000", "route": "/mcp", "protocol": "mcp"},
+            "target": {
+                "endpoint": "https://mcp.example",
+                "response_policy": {"policy_definition_id": "base-response"}
+            }
+        }))
+        .unwrap()
+    }
+
+    async fn forward_body(result: ProcessingResult) -> Value {
+        match result {
+            ProcessingResult::RequiresResponse { response_body, .. } => response_body,
+            other => panic!("expected a forward-response, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_mcp_answer_is_an_mcp_error_under_the_request_id() {
+        for (case, request, id) in [
+            (
+                "a request",
+                &br#"{"jsonrpc":"2.0","id":"modern-1","method":"tools/list"}"#[..],
+                Some(serde_json::json!("modern-1")),
+            ),
+            ("a notification", &br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#[..], None),
+        ] {
+            let policy = FabricResponsePolicy::for_request(
+                &mcp_surface_with_response_policy(),
+                FabricResponseRequest {
+                    request_body: request,
+                    ..fabric_response_request()
+                },
+            )
+            .unwrap();
+
+            let response = forward_body(policy.denied().await).await;
+
+            assert_eq!(response["status"], 403, "{case}");
+            assert_eq!(response["headers"]["content-type"], "application/json", "{case}");
+            let body: Value = serde_json::from_str(
+                response["body"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body, policy.denied_body(), "{case}");
+            assert_eq!(body.get("id").cloned(), id, "{case}");
+            assert_eq!(body["error"]["code"], -32001, "{case}");
+            assert_eq!(body["error"]["data"]["code"], "response_policy_denied", "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_answer_outside_an_mcp_json_rpc_request_keeps_the_response_policy_403() {
+        for (case, surface, request) in [
+            ("an A2A surface", served(None), &br#"{"jsonrpc":"2.0","id":3,"method":"message/send"}"#[..]),
+            (
+                "an MCP batch",
+                mcp_surface_with_response_policy(),
+                &br#"[{"jsonrpc":"2.0","id":1,"method":"tools/list"}]"#[..],
+            ),
+        ] {
+            let policy = FabricResponsePolicy::for_request(
+                &surface,
+                FabricResponseRequest {
+                    request_body: request,
+                    ..fabric_response_request()
+                },
+            )
+            .unwrap();
+
+            let response = forward_body(policy.denied().await).await;
+
+            assert_eq!(response["status"], 403, "{case}");
+            assert_eq!(policy.denied_body(), crate::proxy::response_policy::denied_body(), "{case}");
+            assert!(
+                response["body"]
+                    .as_str()
+                    .unwrap()
+                    .contains("response_policy_denied"),
+                "{case}: {response}"
+            );
         }
     }
 

@@ -1773,7 +1773,7 @@ pub(crate) async fn forward_request_refusal_before_dispatch(
     if let Err(refusal) = authorize_fabric_sender(message, channel_id, gateways).await {
         return Some(
             refusal
-                .into_forward_response(&[])
+                .into_forward_response()
                 .await,
         );
     }
@@ -2427,7 +2427,7 @@ async fn evaluate_gateway_policy_for_fabric(
                     policy_content_hash: gw_policy_hash.as_deref(),
                     ..Default::default()
                 });
-                return Err(ForwardRefusal::GatewayPolicyDenied);
+                return Err(ForwardRefusal::GatewayPolicyDenied { reason: decision.reason });
             }
             Err(e) => {
                 info!(channel = config_id, "[GW-POLICY] GW2: gateway-level policy evaluation error (denying): {}", e);
@@ -3471,39 +3471,21 @@ fn fabric_legacy_session_evidence(
     }
 }
 
-/// Reshape MCP `tools/call` denials into JSON-RPC `-32001` (HTTP 200) so the
-/// MCP client sees a protocol error; non-MCP falls back to HTTP 403.
-fn build_surface_policy_denied_forward_body(
-    body_bytes: &[u8],
-    deny_reason: Option<&str>,
-) -> serde_json::Value {
-    if crate::mcp::is_tools_call_request(body_bytes) {
-        let envelope = crate::mcp::build_tools_call_policy_denied_envelope(body_bytes, deny_reason);
-        let body_str = serde_json::to_string(&envelope).unwrap_or_else(|_| envelope.to_string());
-        serde_json::json!({
-            "status": 200,
-            "body": body_str,
-            "headers": { "content-type": "application/json" },
-        })
-    } else {
-        let message = match deny_reason {
-            Some(reason) if !reason.is_empty() => {
-                format!("Agent trust policy denied the request: {reason}")
-            }
-            _ => "Agent trust policy denied the request".to_string(),
-        };
-        let body = serde_json::json!({
-            "error": "Forbidden",
-            "message": message,
-        });
-        let body_str = serde_json::to_string(&body).unwrap_or_else(|_| body.to_string());
-        serde_json::json!({
-            "status": 403,
-            "body": body_str,
-            "headers": { "content-type": "application/json" },
-            "error": message,
-        })
-    }
+/// The `403` a surface policy refusal answers outside an MCP JSON-RPC request,
+/// with the policy's `deny_reason` after the message.
+fn build_surface_policy_denied_forward_body(deny_reason: Option<&str>) -> serde_json::Value {
+    let message = crate::mcp::policy_refusal_message(forward_refusal::SURFACE_POLICY_DENIED, deny_reason);
+    let body = serde_json::json!({
+        "error": "Forbidden",
+        "message": message,
+    });
+    let body_str = serde_json::to_string(&body).unwrap_or_else(|_| body.to_string());
+    serde_json::json!({
+        "status": 403,
+        "body": body_str,
+        "headers": { "content-type": "application/json" },
+        "error": message,
+    })
 }
 
 /// A forward-request is honoured only when its authenticated sender is a
@@ -4960,7 +4942,7 @@ async fn process_charged_forward_request(
         Ok(sender) => sender,
         Err(refusal) => {
             return refusal
-                .into_forward_response(&[])
+                .into_forward_response()
                 .await;
         }
     };
@@ -5755,7 +5737,7 @@ async fn process_charged_forward_request(
     .await
     {
         return refusal
-            .into_forward_response(&body_bytes)
+            .into_surface_forward_response(&surface, &body_bytes)
             .await;
     }
 
@@ -5857,7 +5839,7 @@ async fn process_charged_forward_request(
     .await
     {
         return refusal
-            .into_forward_response(&body_bytes)
+            .into_surface_forward_response(&surface, &body_bytes)
             .await;
     }
 
@@ -5913,7 +5895,7 @@ async fn process_charged_forward_request(
         // JSON-RPC id and tool name a denial answers with.
         Err(refusal) => {
             return refusal
-                .into_forward_response(&body_bytes)
+                .into_surface_forward_response(&surface, &body_bytes)
                 .await;
         }
     };
@@ -6111,6 +6093,7 @@ async fn process_charged_forward_request(
             identity: authenticated_identity.as_ref(),
             caller_identity: caller_identity.as_deref(),
             verification: caller_identity_verification,
+            request_body: &body_bytes,
         },
     );
     let tools_list_gate = FabricToolsListGate {
@@ -7256,7 +7239,7 @@ async fn process_charged_forward_request(
                         }
                         None => (None, body),
                     },
-                    Err(error) => return ForwardRefusal::from(error).into_forward_response(&body_bytes).await,
+                    Err(error) => return ForwardRefusal::from(error).into_forward_response().await,
                 }
             };
             let channel_id_owned = channel_id.to_string();
@@ -7562,7 +7545,7 @@ async fn process_charged_forward_request(
                         request_bytes,
                         latency_ms: start_time.elapsed().as_millis() as u64,
                     }
-                    .record(&crate::proxy::response_policy::denied_body())
+                    .record(&policy.denied_body())
                     .await;
                 }
                 return refusal;
@@ -10276,7 +10259,6 @@ mod tests {
 
     #[tokio::test]
     async fn fabric_surface_policy_error_records_error_without_engine_detail() {
-        let body = bytes::Bytes::from_static(br#"{"jsonrpc":"2.0","id":1,"method":"message/send"}"#);
         let (result, decisions) = collect_policy_decisions(|| {
             fabric_surface_policy_error(
                 crate::observability::PolicyEvaluationError::EvaluationError,
@@ -10291,7 +10273,7 @@ mod tests {
         assert!(matches!(result, ForwardRefusal::SurfacePolicyError), "{result:?}");
         let response = forward_response_body(
             &result
-                .into_forward_response(&body)
+                .into_forward_response()
                 .await,
         );
         assert!(response.contains("Agent trust policy denied the request"));
@@ -10457,7 +10439,7 @@ mod tests {
         let result = match result {
             Ok(bytes) => Ok(bytes),
             Err(refusal) => Err(refusal
-                .into_forward_response(GATED_BODY)
+                .into_forward_response()
                 .await),
         };
         (result, decisions)
@@ -11533,7 +11515,7 @@ mod tests {
             Err(error) => error,
         };
         match ForwardRefusal::from(error)
-            .into_forward_response(b"")
+            .into_forward_response()
             .await
         {
             ProcessingResult::RequiresResponse { response_type, response_body } => {
@@ -11709,34 +11691,8 @@ mod tests {
     }
 
     #[test]
-    fn surface_policy_denied_body_is_mcp_envelope_for_tools_call() {
-        let req = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 42,
-            "method": "tools/call",
-            "params": { "name": "delete_account" },
-        });
-        let body_bytes = serde_json::to_vec(&req).unwrap();
-        let result = build_surface_policy_denied_forward_body(&body_bytes, Some("admin only"));
-
-        assert_eq!(result["status"], 200);
-        assert_eq!(result["headers"]["content-type"], "application/json");
-        let inner: serde_json::Value = serde_json::from_str(
-            result["body"]
-                .as_str()
-                .expect("body string"),
-        )
-        .expect("valid JSON-RPC body");
-        assert_eq!(inner["jsonrpc"], "2.0");
-        assert_eq!(inner["id"], 42);
-        assert_eq!(inner["error"]["code"], -32001);
-        assert_eq!(inner["error"]["message"], "Tool 'delete_account' is not allowed by policy: admin only");
-    }
-
-    #[test]
-    fn surface_policy_denied_body_is_403_for_non_mcp() {
-        let body_bytes = br#"{"hello":"world"}"#;
-        let result = build_surface_policy_denied_forward_body(body_bytes, Some("missing scope"));
+    fn surface_policy_denied_body_is_403_with_the_reason() {
+        let result = build_surface_policy_denied_forward_body(Some("missing scope"));
 
         assert_eq!(result["status"], 403);
         assert_eq!(result["headers"]["content-type"], "application/json");
@@ -11753,8 +11709,7 @@ mod tests {
 
     #[test]
     fn surface_policy_denied_body_omits_empty_reason_suffix() {
-        let body_bytes = br#"{}"#;
-        let result = build_surface_policy_denied_forward_body(body_bytes, None);
+        let result = build_surface_policy_denied_forward_body(None);
 
         assert_eq!(result["status"], 403);
         assert_eq!(result["error"], "Agent trust policy denied the request");

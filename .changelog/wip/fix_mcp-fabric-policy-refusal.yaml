@@ -1,0 +1,29 @@
+branch: fix/mcp-fabric-policy-refusal
+changes:
+  added: []
+  changed: []
+  fixed:
+    - timestamp: '2026-12-01T00:00:00Z'
+      title: Answer a policy refusal of an MCP method over Fabric with an MCP error
+      description: >-
+        When a gateway-level or surface policy on the receiving gateway refuses an MCP request
+        reached over Fabric, the caller now gets an MCP error under the request's id with the
+        policy's deny reason. Before, a modern (2026-07-28) caller got a generic 502 for any
+        method other than a tool call, and a gateway-level refusal never carried its reason, so
+        callers could not tell a policy refusal from an outage. Legacy callers, who got a plain
+        403, now get it as an MCP error under the request's id, with a per-gateway policy's reason
+        too. The appliance-wide gateway policy's refusal carries no reason. A tool call refused by
+        an appliance-wide or per-gateway gateway policy now answers 200 with the tool policy error
+        instead of a 403, and a per-gateway policy's deny reason now reaches MCP callers over
+        Fabric. A tool call body sent over Fabric to an A2A or AP2 surface is now refused with a
+        403 instead of the 200 tool policy error.
+    - timestamp: '2026-12-01T00:00:00Z'
+      title: Answer a response-policy refusal of an MCP answer over Fabric with an MCP error
+      description: >-
+        When the receiving surface's response policy refuses the answer to an MCP request reached
+        over Fabric, the caller now gets a 403 MCP error under the request's id with
+        response_policy_denied in its data, which replaces the generic 502 a modern (2026-07-28)
+        caller got before because the refusal was not a JSON-RPC response.
+  removed: []
+  security: []
+  breaking: []
