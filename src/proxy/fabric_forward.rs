@@ -91,10 +91,18 @@ pub(crate) enum FabricForwardError {
     /// The stream was opened and then failed: the request may have been sent.
     #[error("The Fabric stream to the remote gateway failed")]
     StreamFailed,
+    /// The remote gateway refused the stream's `Open` before serving it,
+    /// because it holds no live capability offer for it.
+    #[error("The remote gateway refused the Fabric stream")]
+    OpenRefused,
     #[error("The remote surface serves legacy MCP only")]
     RemoteLegacyOnly,
+    /// The remote gateway's stream cap is full.
     #[error("A Fabric stream cap is full")]
     CapacityReached,
+    /// This gateway's own stream cap is full, so no stream was opened.
+    #[error("A Fabric stream cap is full")]
+    LocalCapacityReached,
 }
 
 impl FabricForwardError {
@@ -111,13 +119,17 @@ impl FabricForwardError {
                 | Self::SendFailed(_)
                 | Self::ReplyNotReceived(_)
                 | Self::CapacityReached
+                | Self::LocalCapacityReached
         )
     }
 
-    /// Whether the request was never handed to the mediator, so the remote
-    /// gateway cannot have received it; a stream that could not be opened is
-    /// one. A reply that could not be picked up, a full stream cap and a
-    /// stream that failed once opened are not: the request may have been sent.
+    /// Whether the request never reached the remote gateway's Target: it was
+    /// never handed to the mediator, a stream could not be opened (this
+    /// gateway's cap was full), or the remote gateway refused the stream's
+    /// `Open` before serving it (no live capability offer, or a legacy MCP
+    /// only surface). A reply that could not be picked up, the remote's full
+    /// stream cap and a stream that failed once opened are not: the request
+    /// may have been served.
     pub(crate) fn was_never_dispatched(&self) -> bool {
         matches!(
             self,
@@ -127,6 +139,9 @@ impl FabricForwardError {
                 | Self::PeerDidMismatch(_)
                 | Self::SendFailed(_)
                 | Self::StreamingUnavailable
+                | Self::LocalCapacityReached
+                | Self::OpenRefused
+                | Self::RemoteLegacyOnly
         )
     }
 }
@@ -647,7 +662,7 @@ fn register_outbound(
 
 fn registration_failure(error: super::fabric_stream::registry::RegisterError) -> FabricForwardError {
     match error {
-        super::fabric_stream::registry::RegisterError::CapacityReached(_) => FabricForwardError::CapacityReached,
+        super::fabric_stream::registry::RegisterError::CapacityReached(_) => FabricForwardError::LocalCapacityReached,
         super::fabric_stream::registry::RegisterError::Refused(_) => FabricForwardError::StreamingUnavailable,
     }
 }
@@ -665,7 +680,7 @@ fn stream_failure(
         super::fabric_stream::wire::StreamErrorCode::DeadlineExceeded => {
             (FabricForwardError::NoResponse(gateway_id.to_string()), false)
         }
-        super::fabric_stream::wire::StreamErrorCode::StaleOffer => (FabricForwardError::StreamFailed, true),
+        super::fabric_stream::wire::StreamErrorCode::StaleOffer => (FabricForwardError::OpenRefused, true),
         super::fabric_stream::wire::StreamErrorCode::LegacyOnly => (FabricForwardError::RemoteLegacyOnly, false),
         super::fabric_stream::wire::StreamErrorCode::CapacityReached => (FabricForwardError::CapacityReached, false),
         _ => (FabricForwardError::StreamFailed, false),
@@ -1024,7 +1039,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_request_never_handed_to_the_mediator_was_never_dispatched() {
+    fn only_a_request_that_never_reached_the_remote_target_was_never_dispatched() {
         let gateway = || "gw-b".to_string();
         for error in [
             FabricForwardError::ListenerManagerUnavailable,
@@ -1033,6 +1048,9 @@ mod tests {
             FabricForwardError::PeerDidMismatch(gateway()),
             FabricForwardError::SendFailed(gateway()),
             FabricForwardError::StreamingUnavailable,
+            FabricForwardError::LocalCapacityReached,
+            FabricForwardError::OpenRefused,
+            FabricForwardError::RemoteLegacyOnly,
         ] {
             assert!(error.was_never_dispatched(), "{error:?}");
         }
@@ -1504,7 +1522,11 @@ mod tests {
                         message.expires_time, message.body,
                         MessageMetadata { authenticated: metadata.authenticated, encrypted: metadata.encrypted,
                             from_key: None, extra: serde_json::Value::Null },
-                    ).with_context("agent_surface_storage_path", serde_json::json!(surfaces));
+                    ).with_context("agent_surface_storage_path", serde_json::json!(surfaces))
+                    .with_context(
+                        crate::gateways::connection_points::message_processor::CONNECTION_POINT_DID_CONTEXT_KEY,
+                        serde_json::json!(connection.connection_point_did),
+                    );
                     listener.stamp(&mut received);
                     if message_type == MessageType::ForwardStreamFrame
                         && matches!(wire::StreamFrame::parse(received.message_body.clone()).unwrap().payload, wire::FramePayload::Open { .. })
@@ -2310,7 +2332,7 @@ mod tests {
     fn only_a_stale_offer_makes_the_sender_negotiate_again() {
         use crate::proxy::fabric_stream::wire::StreamErrorCode;
 
-        assert!(matches!(stream_failure(StreamErrorCode::StaleOffer, "gw"), (FabricForwardError::StreamFailed, true)));
+        assert!(matches!(stream_failure(StreamErrorCode::StaleOffer, "gw"), (FabricForwardError::OpenRefused, true)));
         assert!(matches!(
             stream_failure(StreamErrorCode::LegacyOnly, "gw"),
             (FabricForwardError::RemoteLegacyOnly, false)
@@ -2341,7 +2363,7 @@ mod tests {
 
         assert!(matches!(
             registration_failure(RegisterError::CapacityReached("full")),
-            FabricForwardError::CapacityReached
+            FabricForwardError::LocalCapacityReached
         ));
         assert!(matches!(
             registration_failure(RegisterError::Refused("duplicate".into())),

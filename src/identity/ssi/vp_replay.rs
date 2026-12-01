@@ -1,9 +1,10 @@
 //! Single use of agent presentations. Each admitted presentation proof is
 //! recorded in this node's memory for [`RECORD_SECS`] from its claim, longer
 //! than any proof verified at the claim stays valid, so the same proof is
-//! refused when it is presented again. Claims are bounded by a total limit and
-//! a per-holder limit, both counted on this node, and are refused while the
-//! single-use store does not hold its journals.
+//! refused when it is presented again. Claims are bounded by a total limit,
+//! with a part of it reserved for each flow, and a per-holder limit, all counted on
+//! this node, and are refused while the single-use store does not hold its
+//! journals.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -44,6 +45,48 @@ pub const FLOW_FABRIC_REQUEST: &str = "fabric_request";
 pub const FLOW_FABRIC_ANSWER: &str = "fabric_answer";
 /// The `flow` label of a presentation refused at the token exchange.
 pub const FLOW_STS: &str = "sts";
+
+/// The flow a claim counts against, with its reservation of the total limit.
+/// A flow label outside the four counts as an Access Point claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlowShare {
+    AccessPoint,
+    FabricRequest,
+    FabricAnswer,
+    Sts,
+}
+
+impl FlowShare {
+    fn of(flow: &str) -> Self {
+        match flow {
+            FLOW_FABRIC_REQUEST => Self::FabricRequest,
+            FLOW_FABRIC_ANSWER => Self::FabricAnswer,
+            FLOW_STS => Self::Sts,
+            _ => Self::AccessPoint,
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    const ALL: [Self; 4] = [Self::AccessPoint, Self::FabricRequest, Self::FabricAnswer, Self::Sts];
+
+    /// The part of `total` reserved for this flow: a fifth for Access Points
+    /// and a tenth for each Fabric flow and the token exchange. The other half
+    /// is shared, so a flow can go past its reservation while the others'
+    /// unused reservations stay free, and a flood on one flow cannot refuse
+    /// another that is within its own.
+    fn reserved(
+        self,
+        total: usize,
+    ) -> usize {
+        match self {
+            Self::AccessPoint => total / 5,
+            Self::FabricRequest | Self::FabricAnswer | Self::Sts => total / 10,
+        }
+    }
+}
 
 /// The replay key of one presentation proof.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -271,7 +314,8 @@ pub enum VpRefusal {
     Duplicate,
     /// The single-use store could not record (503).
     Unavailable,
-    /// This node holds as many records as the total limit allows (503).
+    /// The claim's flow is past its reservation and the total limit has no
+    /// room left beside the other flows' unused reservations (503).
     TotalLimit,
     /// The holder is over its own limit (429).
     HolderLimit,
@@ -532,8 +576,8 @@ pub(crate) fn fresh_presented(holder: &str) -> Presented {
     Presented::new(holder, vec![replay_key(&proof).expect("a proof with a signature")])
 }
 
-/// How many proof records this node holds at once, and how many one holder
-/// may claim within [`HOLDER_WINDOW_SECS`].
+/// How many proof records this node holds at once, part of them reserved for
+/// each flow, and how many one holder may claim within [`HOLDER_WINDOW_SECS`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VpReplayLimits {
     pub total: usize,
@@ -583,7 +627,7 @@ impl VpReplay {
         now: u64,
     ) -> Result<VpAdmission, VpRefusal> {
         let outcome = self
-            .claim_keys(keys, holder, now)
+            .claim_keys(FlowShare::of(flow), keys, holder, now)
             .await;
         if let Err(refusal) = outcome {
             track_refusal(flow, refusal.refusal_reason());
@@ -593,6 +637,7 @@ impl VpReplay {
 
     async fn claim_keys(
         &self,
+        flow: FlowShare,
         keys: &[VpReplayKey],
         holder: &str,
         now: u64,
@@ -618,7 +663,7 @@ impl VpReplay {
             }
         }
         let holder: [u8; 32] = Sha256::digest(holder.as_bytes()).into();
-        self.reserve(&keys, &holder, now, expires_at)?;
+        self.reserve(flow, &keys, &holder, now, expires_at)?;
         Ok(VpAdmission { keys })
     }
 
@@ -642,9 +687,11 @@ impl VpReplay {
         budget.publish();
     }
 
-    /// Records `keys` for `holder` within the limits, or refuses them all.
+    /// Records `keys` for `holder` on `flow` within the limits, or refuses
+    /// them all.
     fn reserve(
         &self,
+        flow: FlowShare,
         keys: &[[u8; 32]],
         holder: &[u8; 32],
         now: u64,
@@ -652,14 +699,14 @@ impl VpReplay {
     ) -> Result<(), VpRefusal> {
         let mut budget = self.lock();
         budget.prune(now, PRUNE_PER_CLAIM.saturating_add(keys.len()));
-        let mut refused = budget.refusal(keys, holder, self.limits);
+        let mut refused = budget.refusal(flow, keys, holder, self.limits);
         if matches!(refused, Some(VpRefusal::TotalLimit | VpRefusal::HolderLimit)) {
             budget.prune(now, usize::MAX);
-            refused = budget.refusal(keys, holder, self.limits);
+            refused = budget.refusal(flow, keys, holder, self.limits);
         }
         if refused.is_none() {
             for digest in keys {
-                budget.insert(digest, expires_at, holder, now);
+                budget.insert(flow, digest, expires_at, holder, now);
             }
         }
         budget.publish();
@@ -695,22 +742,25 @@ fn deduplicate(keys: &[VpReplayKey]) -> Vec<[u8; 32]> {
     digests
 }
 
-/// This node's live proof records, each until its expiry, and its count of
-/// each holder's claims within [`HOLDER_WINDOW_SECS`]. Holders are counted by
-/// the SHA-256 of their identifier.
+/// This node's live proof records, each until its expiry with the flow it
+/// counts against, the count of each flow's records, and the count of each
+/// holder's claims within [`HOLDER_WINDOW_SECS`]. Holders are counted by the
+/// SHA-256 of their identifier.
 #[derive(Default)]
 struct Budget {
-    expiries: HashMap<[u8; 32], u64>,
+    expiries: HashMap<[u8; 32], (u64, FlowShare)>,
     by_expiry: BTreeSet<(u64, [u8; 32])>,
+    per_flow: [usize; 4],
     windows: HashMap<[u8; 32], ([u8; 32], u64)>,
     by_window_end: BTreeSet<(u64, [u8; 32])>,
     per_holder: HashMap<[u8; 32], usize>,
 }
 
 impl Budget {
-    /// Why claiming `keys` for `holder` is refused, if it is.
+    /// Why claiming `keys` for `holder` on `flow` is refused, if it is.
     fn refusal(
         &self,
+        flow: FlowShare,
         keys: &[[u8; 32]],
         holder: &[u8; 32],
         limits: VpReplayLimits,
@@ -720,13 +770,42 @@ impl Budget {
                 .contains_key(digest)
         }) {
             Some(VpRefusal::Duplicate)
-        } else if self.expiries.len() + keys.len() > limits.total {
+        } else if !self.has_room(flow, keys.len(), limits.total) {
             Some(VpRefusal::TotalLimit)
         } else if self.claims_of(holder) + keys.len() > limits.per_holder {
             Some(VpRefusal::HolderLimit)
         } else {
             None
         }
+    }
+
+    /// Whether `count` more records fit on `flow`: within its own reservation,
+    /// or within `total` once every other flow's unused reservation is kept
+    /// free.
+    fn has_room(
+        &self,
+        flow: FlowShare,
+        count: usize,
+        total: usize,
+    ) -> bool {
+        let used = self.per_flow[flow.index()];
+        if used.saturating_add(count) <= flow.reserved(total) {
+            return true;
+        }
+        let held_for_others: usize = FlowShare::ALL
+            .iter()
+            .filter(|other| **other != flow)
+            .map(|other| {
+                other
+                    .reserved(total)
+                    .saturating_sub(self.per_flow[other.index()])
+            })
+            .sum();
+        self.expiries
+            .len()
+            .saturating_add(count)
+            .saturating_add(held_for_others)
+            <= total
     }
 
     fn claims_of(
@@ -741,6 +820,7 @@ impl Budget {
 
     fn insert(
         &mut self,
+        flow: FlowShare,
         digest: &[u8; 32],
         expires_at: u64,
         holder: &[u8; 32],
@@ -749,9 +829,10 @@ impl Budget {
         self.forget(digest);
         let window_ends = now.saturating_add(HOLDER_WINDOW_SECS);
         self.expiries
-            .insert(*digest, expires_at);
+            .insert(*digest, (expires_at, flow));
         self.by_expiry
             .insert((expires_at, *digest));
+        self.per_flow[flow.index()] += 1;
         self.windows
             .insert(*digest, (*holder, window_ends));
         self.by_window_end
@@ -796,9 +877,10 @@ impl Budget {
         &mut self,
         digest: &[u8; 32],
     ) {
-        if let Some(expires_at) = self.expiries.remove(digest) {
+        if let Some((expires_at, flow)) = self.expiries.remove(digest) {
             self.by_expiry
                 .remove(&(expires_at, *digest));
+            self.per_flow[flow.index()] = self.per_flow[flow.index()].saturating_sub(1);
         }
     }
 
@@ -823,10 +905,13 @@ impl Budget {
         }
     }
 
+    /// The record count published as `agent_gateway_vp_proof_records`.
+    fn published_count(&self) -> i64 {
+        i64::try_from(self.expiries.len()).unwrap_or(i64::MAX)
+    }
+
     fn publish(&self) {
-        crate::metrics::backends::prometheus::set_vp_proof_records(
-            i64::try_from(self.expiries.len()).unwrap_or(i64::MAX),
-        );
+        crate::metrics::backends::prometheus::set_vp_proof_records(self.published_count());
     }
 }
 
@@ -945,6 +1030,244 @@ mod tests {
         assert_eq!(claim(&replay, &[key(2)], "did:example:b", NOW).await, Ok(vec![[2; 32]]));
         assert_eq!(claim(&replay, &[key(3)], "did:example:c", NOW + 1).await, Err(VpRefusal::TotalLimit));
         assert_eq!(claim(&replay, &[key(3)], "did:example:c", NOW + RECORD_SECS).await, Ok(vec![[3; 32]]));
+    }
+
+    /// Claims one Access Point key at a time, from `first`, each for a holder
+    /// of its own, until the record refuses one for its total; how many were
+    /// admitted.
+    async fn flood_access_points(
+        replay: &VpReplay,
+        first: u8,
+        now: u64,
+    ) -> u8 {
+        let mut admitted = 0u8;
+        loop {
+            let byte = first + admitted;
+            match claim(replay, &[key(byte)], &format!("did:example:flood{byte}"), now).await {
+                Ok(_) => admitted += 1,
+                Err(refusal) => {
+                    assert_eq!(refusal, VpRefusal::TotalLimit, "the flood ends at the total");
+                    return admitted;
+                }
+            }
+        }
+    }
+
+    fn records_of(
+        replay: &VpReplay,
+        flow: &str,
+    ) -> usize {
+        replay.lock().per_flow[FlowShare::of(flow).index()]
+    }
+
+    #[tokio::test]
+    async fn an_access_point_flood_does_not_refuse_the_token_exchange_or_fabric() {
+        let _store = own_store();
+        let replay = replay(20, 20);
+        let flooded = flood_access_points(&replay, 1, NOW).await;
+
+        assert_eq!(flooded, 14, "the Access Point takes its reservation and the shared half");
+        assert_eq!(
+            replay
+                .claim_at("an_unknown_flow", &[key(50)], "did:example:other", NOW)
+                .await
+                .map(|admission| admission.keys),
+            Err(VpRefusal::TotalLimit),
+            "a flow outside the four counts as an Access Point claim"
+        );
+        for (flow, first) in [(FLOW_STS, 60u8), (FLOW_FABRIC_REQUEST, 70), (FLOW_FABRIC_ANSWER, 80)] {
+            for byte in [first, first + 1] {
+                assert_eq!(
+                    replay
+                        .claim_at(flow, &[key(byte)], "did:example:agent", NOW)
+                        .await
+                        .map(|admission| admission.keys),
+                    Ok(vec![[byte; 32]]),
+                    "{flow} keeps its reservation"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_flow_goes_past_its_reservation_while_the_others_are_idle() {
+        let _store = own_store();
+        let replay = replay(20, 100);
+
+        for byte in 1..=12 {
+            assert!(
+                replay
+                    .claim_at(FLOW_STS, &[key(byte)], "did:example:a", NOW)
+                    .await
+                    .is_ok(),
+                "token exchange claim {byte}, past its reservation of 2"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_flow_past_its_reservation_is_refused_once_only_the_others_reservations_remain() {
+        let _store = own_store();
+        let replay = replay(20, 100);
+        for byte in 1..=12 {
+            assert!(
+                replay
+                    .claim_at(FLOW_STS, &[key(byte)], "did:example:a", NOW)
+                    .await
+                    .is_ok()
+            );
+        }
+
+        assert!(matches!(
+            replay
+                .claim_at(FLOW_STS, &[key(13)], "did:example:a", NOW)
+                .await,
+            Err(VpRefusal::TotalLimit)
+        ));
+        for (flow, keys) in [
+            (FLOW_ACCESS_POINT, [20u8, 21, 22, 23].as_slice()),
+            (FLOW_FABRIC_REQUEST, [30, 31].as_slice()),
+            (FLOW_FABRIC_ANSWER, [40, 41].as_slice()),
+        ] {
+            for byte in keys {
+                assert!(
+                    replay
+                        .claim_at(flow, &[key(*byte)], "did:example:a", NOW)
+                        .await
+                        .is_ok(),
+                    "{flow} still has its reservation"
+                );
+            }
+            assert!(
+                matches!(
+                    replay
+                        .claim_at(flow, &[key(99)], "did:example:a", NOW)
+                        .await,
+                    Err(VpRefusal::TotalLimit)
+                ),
+                "{flow} past its reservation finds no room"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_released_record_frees_room_for_its_own_flow_only() {
+        let _store = own_store();
+        let replay = replay(10, 100);
+        let token_exchange = replay
+            .claim_at(FLOW_STS, &[key(1)], "did:example:a", NOW)
+            .await
+            .expect("within its reservation");
+        assert_eq!(flood_access_points(&replay, 10, NOW).await, 7);
+
+        replay.release(token_exchange);
+
+        assert_eq!((records_of(&replay, FLOW_STS), records_of(&replay, FLOW_ACCESS_POINT)), (0, 7));
+        assert_eq!(
+            claim(&replay, &[key(30)], "did:example:other", NOW).await,
+            Err(VpRefusal::TotalLimit),
+            "the token exchange's freed reservation is not the Access Points' room"
+        );
+        assert!(
+            replay
+                .claim_at(FLOW_STS, &[key(31)], "did:example:a", NOW)
+                .await
+                .is_ok(),
+            "the token exchange has its reservation back"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_expired_record_frees_room_for_its_own_flow_only() {
+        let _store = own_store();
+        let replay = replay(10, 100);
+        assert!(
+            replay
+                .claim_at(FLOW_STS, &[key(1)], "did:example:a", NOW)
+                .await
+                .is_ok()
+        );
+        assert_eq!(flood_access_points(&replay, 10, NOW + 1).await, 7);
+
+        assert_eq!(
+            claim(&replay, &[key(30)], "did:example:other", NOW + RECORD_SECS).await,
+            Err(VpRefusal::TotalLimit),
+            "the token exchange's expired record frees its reservation, not the Access Points' room"
+        );
+        assert_eq!((records_of(&replay, FLOW_STS), records_of(&replay, FLOW_ACCESS_POINT)), (0, 7));
+        assert!(
+            replay
+                .claim_at(FLOW_STS, &[key(31)], "did:example:a", NOW + RECORD_SECS)
+                .await
+                .is_ok(),
+            "the token exchange has its reservation back"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_claim_of_several_proofs_needs_room_for_all_of_them() {
+        let _store = own_store();
+        let replay = replay(20, 100);
+        assert!(
+            replay
+                .claim_at(FLOW_STS, &[key(1)], "did:example:a", NOW)
+                .await
+                .is_ok()
+        );
+        assert_eq!(flood_access_points(&replay, 10, NOW).await, 14);
+
+        assert_eq!(
+            replay
+                .claim_at(FLOW_STS, &[key(40), key(41)], "did:example:a", NOW)
+                .await
+                .map(|admission| admission.keys),
+            Err(VpRefusal::TotalLimit),
+            "two proofs would leave the Fabric reservations short"
+        );
+        assert_eq!(
+            replay
+                .lock()
+                .published_count(),
+            15,
+            "a refused claim records none of its proofs"
+        );
+        assert_eq!(
+            replay
+                .claim_at(FLOW_STS, &[key(43)], "did:example:a", NOW)
+                .await
+                .map(|admission| admission.keys),
+            Ok(vec![[43; 32]]),
+            "one proof fills the total exactly"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_published_record_count_follows_claims_releases_and_prunes() {
+        let _store = own_store();
+        let replay = replay(10, 10);
+        let count = |replay: &VpReplay| {
+            replay
+                .lock()
+                .published_count()
+        };
+
+        let admission = replay
+            .claim_at(FLOW_ACCESS_POINT, &[key(1), key(2)], "did:example:a", NOW)
+            .await
+            .expect("first use");
+        assert_eq!(count(&replay), 2);
+        replay.release(admission);
+        assert_eq!(count(&replay), 0);
+        assert_eq!(claim(&replay, &[key(3)], "did:example:a", NOW).await, Ok(vec![[3; 32]]));
+        assert_eq!(count(&replay), 1);
+        replay.prune_expired(NOW + RECORD_SECS);
+        assert_eq!(count(&replay), 0);
+
+        assert!(
+            crate::metrics::backends::prometheus::get_metrics()
+                .contains(crate::metrics::backends::metric_names::prom::VP_PROOF_RECORDS),
+            "the count is exported"
+        );
     }
 
     #[tokio::test]

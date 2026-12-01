@@ -21,6 +21,23 @@ const SENDER_CONNECTION_POINT_DID: &str = "did:web:sender.example";
 const SENDER_GATEWAY_DID: &str = "did:web:sender-gateway.example";
 const OTHER_SENDER_DID: &str = "did:example:other-sender";
 
+/// A message received on the Connection Point its envelope names, as the
+/// listener records it.
+trait ReceivedOnItsRecipient {
+    fn on_its_recipient(self) -> Self;
+}
+
+impl ReceivedOnItsRecipient for ReceivedMessage {
+    fn on_its_recipient(self) -> Self {
+        let recipient = self
+            .to_dids
+            .first()
+            .cloned()
+            .unwrap_or_default();
+        self.with_context(super::CONNECTION_POINT_DID_CONTEXT_KEY, json!(recipient))
+    }
+}
+
 fn remote_peer(
     connection_point_did: &str,
     issuer_did: Option<&str>,
@@ -559,6 +576,7 @@ async fn fabric_mcp_requests_are_validated_on_receive() {
                 extra: Value::Null,
             },
         )
+        .on_its_recipient()
         .with_context("agent_surface_storage_path", json!(storage_path))
     };
     let modern_body = json!({
@@ -1553,6 +1571,7 @@ async fn fabric_consent_flow() {
                 extra: Value::Null,
             },
         )
+        .on_its_recipient()
         // Fabric receive resolves the sender under the parent of this path,
         // where the paired peers were installed.
         .with_context(
@@ -2917,6 +2936,7 @@ allow if {
                 extra: Value::Null,
             },
         )
+        .on_its_recipient()
         .with_context("agent_surface_storage_path", json!(storage_path))
     };
 
@@ -3154,6 +3174,7 @@ async fn fabric_discovery_flow() {
                 extra: Value::Null,
             },
         )
+        .on_its_recipient()
         .with_context("agent_surface_storage_path", json!(storage_path));
         async move {
             let result = tokio::time::timeout(Duration::from_secs(10), Box::pin(process_forward_request(&message)))
@@ -3349,6 +3370,7 @@ async fn sts_tenant_fabric_flow() {
                 extra: Value::Null,
             },
         )
+        .on_its_recipient()
         .with_context("agent_surface_storage_path", json!(storage_path));
         async move {
             let result = tokio::time::timeout(Duration::from_secs(10), Box::pin(process_forward_request(&message)))
@@ -3508,6 +3530,7 @@ async fn closed_access_point_fabric_flow() {
                 extra: Value::Null,
             },
         )
+        .on_its_recipient()
         .with_context("agent_surface_storage_path", json!(storage_path));
         async move {
             let result = tokio::time::timeout(Duration::from_secs(10), Box::pin(process_forward_request(&message)))
@@ -3677,6 +3700,7 @@ async fn fabric_receive_logs_forwarded_header_names_without_values() {
             extra: Value::Null,
         },
     )
+    .on_its_recipient()
     .with_context("agent_surface_storage_path", json!(storage_path));
 
     let logs = crate::observability::log_redact::CapturedLogs::default();
@@ -3800,6 +3824,7 @@ async fn fabric_tool_call_batch_flow() {
                 extra: Value::Null,
             },
         )
+        .on_its_recipient()
         .with_context("agent_surface_storage_path", json!(storage_path));
 
         let (response, body) = receive(&message).await;
@@ -3852,6 +3877,7 @@ async fn fabric_tool_call_batch_flow() {
                 extra: Value::Null,
             },
         )
+        .on_its_recipient()
         .with_context("agent_surface_storage_path", json!(storage_path));
 
         let (response, envelope) = receive(&message).await;
@@ -3947,6 +3973,7 @@ async fn a_paid_surface_reached_over_the_fabric_is_charged() {
                 extra: Value::Null,
             },
         )
+        .on_its_recipient()
         .with_context("agent_surface_storage_path", json!(storage_path))
     };
     let call = |tool: &str| json!({"jsonrpc": "2.0", "id": "paid", "method": "tools/call", "params": {"name": tool}});
@@ -4449,6 +4476,7 @@ async fn gate_answers_over_fabric_flow() {
                 extra: Value::Null,
             },
         )
+        .on_its_recipient()
         .with_context("agent_surface_storage_path", json!(storage_path));
 
         let (response, envelope) = receive(&message).await;
@@ -4651,6 +4679,7 @@ async fn fabric_multi_method_flow() {
                 extra: Value::Null,
             },
         )
+        .on_its_recipient()
         .with_context("agent_surface_storage_path", json!(storage_path));
         async move {
             let result = tokio::time::timeout(Duration::from_secs(10), Box::pin(process_forward_request(&message)))
@@ -4956,6 +4985,7 @@ async fn refused_mcp_proxy_token_flow(modern: bool) {
                 extra: Value::Null,
             },
         )
+        .on_its_recipient()
         .with_context("agent_surface_storage_path", json!(storage_path))
         .with_context("secrets_storage_path", json!(fixture.secrets_path()));
         let stream = modern.then(|| super::FabricStreamRequest {
@@ -5193,6 +5223,7 @@ fn forwarded_post(
             extra: Value::Null,
         },
     )
+    .on_its_recipient()
     .with_context("agent_surface_storage_path", json!(storage_path))
 }
 
@@ -5403,6 +5434,7 @@ async fn provider_key_fabric_flow() {
                 extra: Value::Null,
             },
         )
+        .on_its_recipient()
         .with_context("agent_surface_storage_path", json!(storage_path));
         async move { receive(&message).await.0 }
     };
@@ -5650,6 +5682,7 @@ async fn fabric_mcp_presentation_must_name_the_receiving_connection_point() {
                 extra: Value::Null,
             },
         )
+        .on_its_recipient()
         .with_context("agent_surface_storage_path", json!(storage_path));
         let (forward_response, _) = receive(&message).await;
         if addressed {

@@ -126,10 +126,7 @@ holds and a node stepping down to Standby releases (see
 [Single-use store](CONFIGURATION_REFERENCE.md#single-use-store)). Instances that each have their
 own `_storage` and serve at the same time need `single_use_store` set to the `dynamodb` backend,
 or a replayed ID-JAG, Fabric envelope or voided payment receipt is accepted by the node that has
-not seen it. Agent presentation records are kept in each node's memory under either backend: a
-restart forgets them, a Standby node that becomes Active does not have the previous Active node's,
-and nothing is written to DynamoDB. With several Active nodes, a copy of a presentation still
-within its lifetime (at most 7 minutes) can be used once on each node, at the receiver it names. The file server must grant each lock to one host at a time:
+not seen it. The file server must grant each lock to one host at a time:
 
 | Volume | Locks hold across hosts |
 | --- | --- |
@@ -137,6 +134,12 @@ within its lifetime (at most 7 minutes) can be used once on each node, at the re
 | Amazon EFS, NFSv4 | Yes |
 | NFS mounted with `nolock`, `local_lock=flock` or `local_lock=all` | No: each host grants its own locks |
 | Azure Files (SMB) | Not verified |
+
+Agent presentation records are kept in each node's memory under either backend: a restart forgets
+them, a Standby node that becomes Active does not have the previous Active node's, and nothing is
+written to DynamoDB. With several Active nodes, a copy of a presentation still within its lifetime
+(at most 7 minutes) can be used once on each node, at the receiver it names. See
+[Identity presentation receiver and single use](SOURCE_AUTH.md#identity-presentation-receiver-and-single-use).
 
 The gateway cannot tell when a mount grants locks only on its own host: the lock is taken
 without an error, so nodes on different hosts may each create their own gateway DID or write

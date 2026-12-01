@@ -219,6 +219,10 @@ pub(super) fn forward_request(
         },
     )
     .with_context("agent_surface_storage_path", json!(root.join("agent_surfaces")))
+    .with_context(
+        crate::gateways::connection_points::message_processor::CONNECTION_POINT_DID_CONTEXT_KEY,
+        json!("did:web:receiver.example"),
+    )
 }
 
 /// The forward-response for `message`, dispatched as the listener dispatches a

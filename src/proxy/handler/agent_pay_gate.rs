@@ -1507,8 +1507,6 @@ pub(crate) struct Receipt {
     /// Funds agent-pay holds until the Target delivers, captured or voided by
     /// [`Self::settled`] and voided when the last copy drops unsettled.
     authorization: Option<Arc<Authorization>>,
-    /// The request's admitted presentations, released by [`Self::revoke`].
-    presentations: Option<crate::identity::ssi::vp_replay::Admitted>,
 }
 
 /// Funds agent-pay holds for one request: captured once, when the Target
@@ -1815,20 +1813,6 @@ impl Receipt {
     pub(crate) fn revoke(&self) {
         if let Some(claim) = &self.claim {
             claim.revoke();
-        }
-        if let Some(presentations) = &self.presentations {
-            presentations.release();
-        }
-    }
-
-    /// This receipt, releasing the request's `presentations` when it is revoked.
-    pub(crate) fn releasing(
-        self,
-        presentations: crate::identity::ssi::vp_replay::Admitted,
-    ) -> Self {
-        Self {
-            presentations: Some(presentations),
-            ..self
         }
     }
 
@@ -2301,7 +2285,6 @@ fn paid_receipt(
         cache_control,
         claim: None,
         authorization: None,
-        presentations: None,
     })
 }
 
@@ -3201,7 +3184,6 @@ async fn evidence_outcome(
                     cache_control: Some("no-store".to_string()),
                     claim: None,
                     authorization: None,
-                    presentations: None,
                 },
             }),
             None => GateOutcome::Answered(continuation_refusal(&intake.shape)),
@@ -4930,7 +4912,6 @@ pub(crate) mod tests {
             cache_control: Some("no-store".into()),
             claim: None,
             authorization: None,
-            presentations: None,
         }
     }
 
@@ -5563,12 +5544,10 @@ pub(crate) mod tests {
         let GateOutcome::Paid(first) = charge(&paid, call(&surface, &fabric)).await else {
             panic!("the call is paid");
         };
-        let receipt = first
-            .receipt
-            .releasing(admitted.clone());
+        let receipt = first.receipt;
         receipt.commit().await;
 
-        receipt.revoke();
+        crate::proxy::handler::give_back(Some(&receipt), &admitted);
 
         assert!(
             admit_presentation(&presented)
@@ -5594,7 +5573,7 @@ pub(crate) mod tests {
         let surface = mcp_surface(&gateway, json!({"require_all": true}));
         let fabric = no_fabric();
         let presented = fresh_presented("did:example:agent");
-        let admitted = admit_presentation(&presented)
+        let _admitted = admit_presentation(&presented)
             .await
             .expect("a first use");
         let proof = unique("proof");
@@ -5602,9 +5581,7 @@ pub(crate) mod tests {
         let GateOutcome::Paid(first) = charge(&paid, call(&surface, &fabric)).await else {
             panic!("the call is paid");
         };
-        let receipt = first
-            .receipt
-            .releasing(admitted);
+        let receipt = first.receipt;
         receipt.commit().await;
 
         let failed = receipt
@@ -6145,7 +6122,6 @@ pub(crate) mod tests {
                 cache_control: Some("no-store".into()),
                 claim: None,
                 authorization: None,
-                presentations: None,
             }
         );
         let forwarded: Value = serde_json::from_slice(paid.body()).unwrap();

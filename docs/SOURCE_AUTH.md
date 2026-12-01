@@ -1884,13 +1884,13 @@ makes one claim. A request that stops for consent ends before the claim.
 | The presentation was already used | `422` | `502` | `invalid_grant`, "VP subject_token was already used" |
 | The proof format cannot be keyed | `422` | `502` | `invalid_grant` |
 | The holder is over its limit | `429` | `502` | `temporarily_unavailable` (`429`) |
-| The record is full or cannot be written | `503` | `502` | `temporarily_unavailable` (`503`) |
+| The record has no room for the flow (below), or cannot be written | `503` | `502` | `temporarily_unavailable` (`503`) |
 
 A `429` and a `503` carry `Retry-After`: 420 seconds for a holder over its limit, 540 when the
-record is full, and 5 when the record cannot be written.
+record has no room for the flow, and 5 when the record cannot be written.
 
-A Fabric answer comes after the Target has acted, so refusing one the record cannot take has a
-cost: the Target already did what the request asked, and the caller, seeing `502`, may retry an
+Accepted risk: a Fabric answer comes after the Target has acted, so refusing one the record
+cannot take has a cost: the Target already did what the request asked, and the caller, seeing `502`, may retry an
 action that happened. The gateway fails closed anyway, because it will not serve an answer whose
 presentation it cannot record. The agent is not stored, the `identity_binding_verified` and
 `vp_injected` records are not written, an `identity_binding_failed` record (`invalid`) names the
@@ -1903,14 +1903,25 @@ A grant retry needs no new presentation. Neither path that sends a consent-bound
 presents the agent to it, so no grant retry carries a gateway presentation. A retry of the
 network request signs a new presentation for each attempt.
 
-The claim is released, so a paid resend with the same presentation is accepted, when the request
-ends in a `402`, `429` or `503` that took no money, when its payment is revoked, and when nothing
-was sent to the Target: the payment continuation could not be recorded, the request could not be
-prepared, the circuit breaker was open, a Target bound by external consent had no grant to send,
-a direct HTTP Target refused the connection (over Fabric, the receiving gateway's direct Target,
-unless a legacy MCP SSE session was tried first), or a request over Fabric failed because the remote gateway was not connected, its stream peer did
-not match, the stream to it could not be opened, or the message could not be handed to the mediator, or a request whose credential
-delegation could not continue was answered `503` before forwarding, paid or not. A proxy Target
+At an Access Point whose Target is reached over HTTP (an `http`, `https` or `proxy://` Target),
+the claim is made before anything is signed for the Target, so a presentation already used is
+refused without signing one; a `fabric://` Target signs the peer's presentation first. The claim
+is released, so a paid resend with the same presentation is
+accepted, when the request ends in a `402`, `429` or `503` that took no money, when its payment
+is revoked, and when nothing was sent to the Target: the identity binding presentation could not
+be added to an MCP request, the payment continuation could not be recorded, the request could not
+be prepared, the circuit breaker was open, a Target bound by external consent had no grant to
+send, a direct HTTP Target refused the connection (over Fabric, the receiving gateway's direct
+Target, unless a legacy MCP SSE session was tried first), the receiving gateway's existing legacy
+MCP SSE session advertised an endpoint outside the Target base path before anything was posted,
+or a request over Fabric failed because the remote gateway was not connected, its stream peer did
+not match, the stream to it could not be opened (this gateway's stream cap was full, among
+others), the remote gateway refused the stream before serving it (it held no live capability
+offer, or the surface serves legacy MCP only), or the message could not be handed to the
+mediator, or a request whose credential delegation could not continue was answered `503` before
+forwarding, paid or not. A request cancelled before it is sent, such as a caller that goes away
+while the Target presentation is being signed, keeps its claim: the caller signs a new
+presentation to send it again. A proxy Target
 (`proxy://`, the owned modern MCP proxy, `a2a-proxy://`) keeps the claim when its backend refuses
 the connection; only an open circuit breaker releases it on the `proxy://` and owned MCP paths, and
 `a2a-proxy://` never does. A Fabric message admitted but never
@@ -1930,11 +1941,22 @@ warning at startup. A disk store that does not hold its journals, on a Standby n
 Active node still waiting for them, refuses every claim with `503`.
 
 The limits are fixed, with no setting: 250,000 records in total (`503`) and 25,000 per holder DID
-within 420 seconds (`429`). Both refuse when reached. The holder is counted by DID, so each DID has
-its own count; on Fabric receive it is the managed agent's DID, which all of a peer surface's
-requests share. The total is shared by every Access Point and flow on the node, and at the limit
-each answers `503` until records expire. Inbound rate limiting is the only other bound on how fast
-presentations arrive. The refusals are counted in
+within 420 seconds (`429`). Part of the total is reserved for each flow: 50,000 for Access Points,
+and 25,000 each for Fabric requests, Fabric answers and the token exchange. The other 125,000 are
+shared. A claim is admitted while its flow is within its own reservation, or while the total has
+room left after the unused part of every other flow's reservation; otherwise it is refused with
+`503` until records expire. So a flow can use the shared part while the others are idle, and a
+flood on one flow cannot refuse another that is within its reservation: presentations flooding
+the Access Points cannot refuse the token exchange or Fabric. The holder is counted by DID, so each
+DID has its own count; on Fabric receive it is the managed agent's DID, which all of a peer
+surface's requests share.
+
+Accepted risk: a caller can make holder DIDs of its own, so the per-holder limit does not stop one
+caller from filling the Access Point reservation and the shared part. Every Access Point on the
+node, of every tenant, shares them, so while they are full each refuses a request that carries a
+presentation with `503`; a flood on the token exchange or on Fabric can likewise take the shared
+part, leaving the Access Points their reservation. Inbound rate limiting is the only other bound
+on how fast presentations arrive. The refusals are counted in
 [`agent_gateway_vp_presentation_refused_total`](OBSERVABILITY.md#presentation-refusal-metrics).
 
 ### `from_api_key` on the inbound slot

@@ -509,19 +509,23 @@ the gateway refuses to start when `[mcp.continuations]` keeps continuations in D
 this store is on disk, since a payment voided on one node would still pay on another. A `table`
 that is not 3 to 255 letters, digits, `_`, `-` or `.` stops the gateway from starting.
 
-The proofs of admitted agent presentations are not kept in this store but in a record in this
-node's memory: never in the journals or in DynamoDB, so a restart forgets them (see [Identity
-presentation receiver and single use](SOURCE_AUTH.md#identity-presentation-receiver-and-single-use)).
-This store only gates them: while a disk store does not hold its journals, every claim is refused
-with `503`. Their
-limits, 250,000 records in total and 25,000 per holder DID within 420 seconds, are fixed, with no
-setting, and counted per node: after a restart, or on another active node, a copy of a presentation
-still within its lifetime (at most 7 minutes) can be used once more at the receiver it names.
-
 Every node also keeps the records it has seen in memory, so a duplicate is refused without a
 backend call. A record the store cannot write fails closed: the ID-JAG is not redeemed
 (`server_error`), and the Fabric envelope is refused (a `forward-request` is answered `503`).
 Voided payment evidence the store cannot read is treated as voided.
+
+The proofs of admitted agent presentations are not kept in this store but in a record in this
+node's memory: never in the journals or in DynamoDB, so a restart forgets them (see [Identity
+presentation receiver and single use](SOURCE_AUTH.md#identity-presentation-receiver-and-single-use)).
+This store only gates them: while a disk store does not hold its journals, every claim is refused
+with `503`. Their limits are fixed, with no setting, and counted per node: 250,000 records in
+total, of which 50,000 are reserved for Access Points and 25,000 each for Fabric requests, Fabric
+answers and the token exchange, the rest shared, and 25,000 per holder DID within 420 seconds. A
+flow past its reservation is admitted while the total has room beside the other flows' unused
+reservations (see [Identity presentation receiver and single
+use](SOURCE_AUTH.md#identity-presentation-receiver-and-single-use)). After a restart,
+or on another active node, a copy of a presentation still within its lifetime (at most 7 minutes)
+can be used once more at the receiver it names.
 
 ### Log redaction
 

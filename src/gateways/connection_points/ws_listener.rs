@@ -2911,7 +2911,8 @@ impl<CS: super::ConnectionPointStore + 'static> OpenAdmission<CS> {
 /// dispatch therefore forgets the envelope it was handling, unless that
 /// envelope was already remembered when it started, so the redelivery is
 /// processed instead of being dropped as a duplicate. The in-flight count
-/// drops either way.
+/// drops either way. The message is stamped with this dispatch, so another
+/// dispatch of the same envelope settles only the presentations it admitted.
 struct DispatchSettlement {
     unanswered: Option<ReceivedMessage>,
     in_flight: Arc<std::sync::atomic::AtomicU64>,
@@ -2921,10 +2922,11 @@ struct DispatchSettlement {
 
 impl DispatchSettlement {
     fn new(
-        message: &ReceivedMessage,
+        message: &mut ReceivedMessage,
         in_flight: Arc<std::sync::atomic::AtomicU64>,
         metrics: Arc<RwLock<ConnectionPointMetrics>>,
     ) -> Self {
+        super::envelope_replay::stamp_dispatch(message);
         Self {
             unanswered: (!super::envelope_replay::is_remembered(message)).then(|| message.clone()),
             in_flight,
@@ -3647,7 +3649,7 @@ async fn process_messages<CS: super::ConnectionPointStore + 'static>(
                                 .clone();
                             let message_sha256_hash_c = message_sha256_hash.clone();
                             let mut settlement =
-                                DispatchSettlement::new(&received_msg, Arc::clone(&in_flight), Arc::clone(metrics));
+                                DispatchSettlement::new(&mut received_msg, Arc::clone(&in_flight), Arc::clone(metrics));
                             let received_msg_c = received_msg.clone();
 
                             dispatch_set.spawn(async move {
@@ -7272,8 +7274,8 @@ mod listener_lifecycle_tests {
     #[tokio::test]
     async fn an_aborted_dispatch_lets_the_redelivered_request_through() {
         let (in_flight, metrics) = one_in_flight();
-        let message = forward_request();
-        let settlement = DispatchSettlement::new(&message, Arc::clone(&in_flight), Arc::clone(&metrics));
+        let mut message = forward_request();
+        let settlement = DispatchSettlement::new(&mut message, Arc::clone(&in_flight), Arc::clone(&metrics));
         let (admitted_tx, admitted_rx) = tokio::sync::oneshot::channel();
         let admitted = message.clone();
         let dispatch = tokio::spawn(async move {
@@ -7308,8 +7310,8 @@ mod listener_lifecycle_tests {
     #[tokio::test]
     async fn an_answered_dispatch_keeps_the_request_remembered() {
         let (in_flight, metrics) = one_in_flight();
-        let message = forward_request();
-        let mut settlement = DispatchSettlement::new(&message, Arc::clone(&in_flight), Arc::clone(&metrics));
+        let mut message = forward_request();
+        let mut settlement = DispatchSettlement::new(&mut message, Arc::clone(&in_flight), Arc::clone(&metrics));
         admit_forward_request(&message)
             .await
             .unwrap();
@@ -7331,14 +7333,63 @@ mod listener_lifecycle_tests {
     #[tokio::test]
     async fn an_aborted_dispatch_of_a_duplicate_keeps_the_original_remembered() {
         let (in_flight, metrics) = one_in_flight();
-        let message = forward_request();
+        let mut message = forward_request();
         admit_forward_request(&message)
             .await
             .unwrap();
 
-        drop(DispatchSettlement::new(&message, Arc::clone(&in_flight), metrics));
+        drop(DispatchSettlement::new(&mut message, Arc::clone(&in_flight), metrics));
 
         assert!(matches!(admit_forward_request(&message).await, Err(EnvelopeRejection::Duplicate { .. })));
         assert_eq!(in_flight.load(Ordering::Relaxed), 0);
+    }
+
+    /// Two dispatches of one envelope, the first holding the presentation it
+    /// admitted.
+    async fn two_dispatches_holding_the_first_admission()
+    -> (DispatchSettlement, DispatchSettlement, crate::identity::ssi::vp_replay::Presented) {
+        use crate::identity::ssi::vp_replay::{FLOW_FABRIC_REQUEST, admit, fresh_presented};
+        let (in_flight, metrics) = one_in_flight();
+        let mut first = forward_request();
+        let mut second = first.clone();
+        let first_dispatch = DispatchSettlement::new(&mut first, Arc::clone(&in_flight), Arc::clone(&metrics));
+        let second_dispatch = DispatchSettlement::new(&mut second, in_flight, metrics);
+        let presented = fresh_presented("did:example:agent");
+        let admitted = admit(FLOW_FABRIC_REQUEST, &presented)
+            .await
+            .expect("a first use");
+        super::super::envelope_replay::hold_admission(&first, &admitted);
+        (first_dispatch, second_dispatch, presented)
+    }
+
+    async fn admitted_again(presented: &crate::identity::ssi::vp_replay::Presented) -> bool {
+        crate::identity::ssi::vp_replay::admit(crate::identity::ssi::vp_replay::FLOW_FABRIC_REQUEST, presented)
+            .await
+            .is_ok()
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_dispatch_answered_leaves_the_first_dispatch_admission_held() {
+        let _record = crate::identity::ssi::vp_replay::use_limits_on_this_thread(Default::default());
+        let (first, mut second, presented) = two_dispatches_holding_the_first_admission().await;
+
+        second.answered();
+        second.finish().await;
+        drop(first);
+
+        assert!(admitted_again(&presented).await, "the aborted first dispatch still gives its presentation back");
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_dispatch_aborted_does_not_release_the_first_dispatch_admission() {
+        let _record = crate::identity::ssi::vp_replay::use_limits_on_this_thread(Default::default());
+        let (mut first, second, presented) = two_dispatches_holding_the_first_admission().await;
+
+        drop(second);
+
+        assert!(!admitted_again(&presented).await, "the first dispatch's presentation stays used");
+        first.answered();
+        first.finish().await;
+        assert!(!admitted_again(&presented).await, "and stays used once the first dispatch answers");
     }
 }

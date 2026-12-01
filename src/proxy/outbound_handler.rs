@@ -8808,7 +8808,9 @@ fn modern_fabric_failure(
         FabricForwardError::RemoteLegacyOnly => OutboundPipelineError::McpValidation(
             crate::mcp::request_validation::McpRequestValidationError::legacy_only(request_id),
         ),
-        FabricForwardError::CapacityReached => OutboundPipelineError::UpstreamCapacityReached(request_id),
+        FabricForwardError::CapacityReached | FabricForwardError::LocalCapacityReached => {
+            OutboundPipelineError::UpstreamCapacityReached(request_id)
+        }
         _ => OutboundPipelineError::UpstreamConnectionFailed("Modern Fabric transport is unavailable".to_string()),
     }
 }
@@ -15573,6 +15575,42 @@ mod tests {
             matches!(err, OutboundPipelineError::IdentityInjectionFailed(_)),
             "expected IdentityInjectionFailed, got: {err:?}"
         );
+    }
+
+    /// A Transit Point destination with no receiver to name, a `fabric://`
+    /// peer this gateway cannot resolve or a scheme other than `http`,
+    /// `https`, `fabric://` and `proxy://`, gets no presentation: the request
+    /// is answered `500` and nothing is signed into it.
+    #[tokio::test]
+    async fn a_destination_that_names_no_receiver_is_answered_500_without_a_presentation() {
+        let (vc_issuer, _issuer_dir) = crate::identity::test_helpers::test_vc_issuer().await;
+        let vc_issuer = Arc::new(vc_issuer);
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"role":"user","messageId":"m-1","parts":[{"kind":"text","text":"hi"}]}}}"#;
+        for destination in ["fabric://unknown-gateway/surface-1", "ws://destination.example/agent"] {
+            let mut state = test_outbound_state();
+            state.vc_issuer = Some(vc_issuer.clone());
+            let mut ctx = test_pipeline_context();
+            ctx.protocol = Some(ChannelProtocol::A2a);
+            ctx.body_bytes = Some(Bytes::from(body));
+            ctx.virtual_channel
+                .target_endpoint = destination.to_string();
+            ctx.resolved_identity = ProtectedAgentIdentity::Managed {
+                did: "did:web:managed.example".to_string(),
+                identity_fields: std::collections::HashMap::new(),
+            };
+
+            let err = step_inject_trusted_identity(&state, &mut ctx)
+                .await
+                .expect_err("a destination that names no receiver is refused");
+
+            assert!(matches!(err, OutboundPipelineError::IdentityInjectionFailed(_)), "{destination}: {err:?}");
+            assert_eq!(err.status_code(), StatusCode::INTERNAL_SERVER_ERROR, "{destination}");
+            assert_eq!(
+                ctx.body_bytes.as_deref(),
+                Some(body.as_bytes()),
+                "{destination}: nothing is signed into the request"
+            );
+        }
     }
 
     /// A TRQP client whose listed trust registries recognise every agent and

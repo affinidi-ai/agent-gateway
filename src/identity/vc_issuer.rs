@@ -282,6 +282,28 @@ pub struct VCIssuerConfig {
     pub storage_path: PathBuf,
 }
 
+#[cfg(test)]
+thread_local! {
+    static PRESENTATIONS_SIGNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many agent presentations this thread has started to sign.
+#[cfg(test)]
+pub(crate) fn presentations_signed_on_this_thread() -> usize {
+    PRESENTATIONS_SIGNED.with(std::cell::Cell::get)
+}
+
+/// Whether a stored `issuer_config.json` still sets `is_vp_challenge_required`
+/// to `true`, a setting the gateway no longer reads.
+fn challenge_setting_ignored(content: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(content).is_ok_and(|saved| {
+        saved
+            .get("is_vp_challenge_required")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    })
+}
+
 /// Saved issuer configuration
 #[derive(Debug, Serialize, Deserialize)]
 struct SavedIssuerConfig {
@@ -1462,6 +1484,14 @@ impl VCIssuer {
     ) -> Result<VCIssuerConfig> {
         use crate::storage::file_lock::LockOutcome;
 
+        if let Ok(Some(content)) = read_issuer_file(&storage_path.join("issuer_config.json")).await
+            && challenge_setting_ignored(&content)
+        {
+            warn!(
+                "issuer_config.json sets is_vp_challenge_required to true, which is ignored: agent presentations are \
+                 accepted after the receiver, lifetime, proof format and replay checks"
+            );
+        }
         if let Some(config) = Self::load_published_config(&storage_path).await? {
             return Ok(config);
         }
@@ -2375,6 +2405,8 @@ impl VCIssuer {
         chained_credentials: Vec<serde_json::Value>,
         scope: &crate::vta::key_directory::KeyScope,
     ) -> Result<String> {
+        #[cfg(test)]
+        PRESENTATIONS_SIGNED.with(|signed| signed.set(signed.get() + 1));
         let display_name = self
             .display_name_for_did(agent_did)
             .await;
@@ -5873,6 +5905,22 @@ mod tests {
         .expect("an issuer_config.json written before the setting was removed must still load");
 
         assert_eq!(saved.proxy_did, "did:web:gateway.example.com");
+    }
+
+    #[test]
+    fn only_a_stored_challenge_setting_of_true_is_reported_as_ignored() {
+        let config = |extra: serde_json::Value| {
+            let mut saved = json!({"proxy_did": "did:web:gateway.example.com", "signing_key": {"kty": "OKP"}});
+            if let (Some(saved), Some(extra)) = (saved.as_object_mut(), extra.as_object()) {
+                saved.extend(extra.clone());
+            }
+            saved.to_string()
+        };
+
+        assert!(challenge_setting_ignored(&config(json!({"is_vp_challenge_required": true}))));
+        assert!(!challenge_setting_ignored(&config(json!({"is_vp_challenge_required": false}))));
+        assert!(!challenge_setting_ignored(&config(json!({}))));
+        assert!(!challenge_setting_ignored("not json"));
     }
 
     #[tokio::test]

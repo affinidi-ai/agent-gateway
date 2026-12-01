@@ -113,9 +113,11 @@ Feature: Gateway DID validation over Fabric
     And surface "alpha" has a policy that requires the caller identity to be issued by gateway 3
     And managed agent "delta" has obtained the identity presentation that gateway 3 issued for managed agent "foxtrot"
     And gateway 2 trusts gateway 3's gateway DID as an issuer of its connection with gateway 1
+    And the VP Audit Log of gateway 2 keeps every audit event
     When managed agent "delta" sends an A2A message/send request through Transit Point "tr1"
     Then the response status is 403
     And managed agent "bravo" did not receive a forwarded message
+    And the VP Audit Log of gateway 2 records a failed identity binding because "no identity presentation was sent"
 
   Scenario: A presentation captured from what a peer's Target received is not passed on by a gateway without managed identity
     Given a fabric with 2 gateways
@@ -156,6 +158,8 @@ Feature: Gateway DID validation over Fabric
     And surface "alpha" has a policy that requires the caller identity to be issued by gateway 1
     And managed agent "foxtrot" has obtained the identity presentation that gateway 1 issued for managed agent "delta"
     And gateway 2 trusts gateway 1's gateway DID as an issuer of its connection with gateway 1
+    And the VP Audit Log of gateway 2 keeps every audit event
     When managed agent "foxtrot" sends an A2A message/send request through Transit Point "tr2"
     Then the response status is 403
     And managed agent "bravo" did not receive a forwarded message
+    And the VP Audit Log of gateway 2 records a failed identity binding because "no identity presentation was sent"

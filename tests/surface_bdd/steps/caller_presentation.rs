@@ -296,6 +296,42 @@ async fn gateway_accepted_mcp_tool_call_with_own_presentation(world: &mut Surfac
     assert_eq!(status, Some(200), "the gateway must accept the caller's first presentation");
 }
 
+async fn send_own_mcp_presentation_naming(
+    world: &mut SurfaceWorld,
+    receiver: Option<&str>,
+) {
+    crate::steps::when::ensure_gateway_running(world).await;
+    let signer = presentation_signer(world);
+    let presentation = match receiver {
+        Some(receiver) => {
+            signer
+                .present_own_credential_addressed_to(receiver)
+                .await
+        }
+        None => {
+            signer
+                .present_own_credential()
+                .await
+        }
+    };
+    send_mcp_tool_call_with_presentation(world, presentation).await;
+}
+
+#[when("the caller sends an MCP tool call with a presentation that names another gateway")]
+async fn caller_sends_mcp_presentation_naming_another_gateway(world: &mut SurfaceWorld) {
+    send_own_mcp_presentation_naming(world, Some("https://another-gateway.example")).await;
+}
+
+#[when("the caller sends an MCP tool call with a presentation that names no receiver")]
+async fn caller_sends_mcp_presentation_naming_no_receiver(world: &mut SurfaceWorld) {
+    send_own_mcp_presentation_naming(world, None).await;
+}
+
+#[when("the caller sends an MCP tool call with a presentation that names a label the gateway reserves for its answers")]
+async fn caller_sends_mcp_presentation_naming_a_label(world: &mut SurfaceWorld) {
+    send_own_mcp_presentation_naming(world, Some("urn:agent-gateway:label:answer")).await;
+}
+
 #[when("the caller sends that presentation again in an MCP tool call")]
 async fn caller_sends_presentation_again_in_mcp_tool_call(world: &mut SurfaceWorld) {
     let presentation = world

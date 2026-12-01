@@ -52,4 +52,4 @@ Feature: Caller presentation receiver
     Given managed agent "bravo" is unreachable
     And the caller has sent a presentation of a credential it issued itself
     When the caller sends that presentation again
-    Then the response status is a gateway error
+    Then the response status is 502

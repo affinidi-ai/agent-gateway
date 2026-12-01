@@ -549,9 +549,12 @@ counts are `identity_binding_failed` records (`invalid`); the token exchange log
 [Identity presentation receiver and single use](SOURCE_AUTH.md#identity-presentation-receiver-and-single-use).
 
 `agent_gateway_vp_proof_records` is a gauge of the presentation proof records this node holds,
-updated on every claim and release and every 60 seconds as expired records are dropped. The
-total limit is 250,000, and it and the per-holder limit are counted per node: another active node
-holds records of its own.
+updated on every claim and release and every 60 seconds as expired records are dropped. It counts
+every flow together. The total limit is 250,000, with a part reserved for each flow (50,000
+`access_point`, 25,000 each for `fabric_request`, `fabric_answer` and `sts`) and the rest shared.
+A flow past its reservation is refused as `limit_total` once the total has no room beside the
+other flows' unused reservations. The limits are counted per node: another active node holds
+records of its own.
 
 ## Credential policy report
 
@@ -695,9 +698,14 @@ only once the request is admitted (a replayed copy, a policy deny or another ref
 admission leaves none, though its `identity_binding_verified` record is still written), and on
 the answer to a `fabric://` Target or to a Transit Point whose destination is `fabric://`, detail
 `response_path_fabric_received`, whose `target_endpoint` is that Target or destination (see
-[`FABRIC.md`](FABRIC.md#peer-issuer-dids)). A request to the Target that is retried carries a
-newly signed presentation on each attempt and records one `vp_injected`, with the same detail as
-the first, for each. A retry whose presentation cannot be signed is not sent. A request refused
+[`FABRIC.md`](FABRIC.md#peer-issuer-dids)). A presentation signed for the Target is recorded as
+`vp_injected` only once a request carrying it may have reached the Target: for an HTTP Target,
+once an attempt got past the connection (a refused connection records nothing); for the owned MCP
+proxy, when the call runs, even if its backend then refuses the connection; and for a `fabric://`
+Target, once the message was handed to the mediator or the stream was dispatched. A
+request to the Target that is retried carries a newly signed presentation on each attempt and
+records one `vp_injected`, with the same detail as the first, for each attempt that may have
+reached the Target. A retry whose presentation cannot be signed is not sent. A request refused
 before it is sent (its own presentation not admitted, its payment refused, the circuit breaker
 already open, or on a Fabric send its Target authentication refused) writes no `vp_injected`
 record for the presentation signed for it, and its per-binding records are written without one.

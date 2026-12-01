@@ -329,11 +329,7 @@ names no receiver, a label or another receiver is refused with `502` as an `inva
 binding, counted as `domain_missing`, `domain_wrong` or `domain_label` on `fabric_answer`. So is
 one in a proof format that cannot be keyed (`suite`), and one that its record cannot take, at a
 limit or with a store that cannot record: the answering agent's DID is neither stored nor recorded
-as verified, no `vp_injected` record is written, and a payment held for the request is voided. The
-Target has already acted on the request, so the caller may retry an action that happened; the
-gateway fails closed rather than serve an answer whose presentation it cannot record. A trusted
-peer agent that answers more than 25,000 times within 420 seconds reaches the per-holder limit and
-gets `502` after the Target acted. On an
+as verified, no `vp_injected` record is written, and a payment held for the request is voided. On an
 A2A answer the calling gateway reads the presentation from the status message; on an MCP answer,
 from the credential in `result._meta`, the top-level `_meta` or `params._meta` (where canonical
 metadata output moves a top-level `_meta` when the answer has `params`)
@@ -379,6 +375,19 @@ presentation's fields follow the paired gateway's schema, so checking them again
 surface's could refuse legitimate agents. A paired gateway whose rules are looser than the
 calling surface's can therefore pass an agent the calling surface's rules would refuse; the issuer
 check is the only check the calling gateway applies.
+
+Accepted risk: an answer is refused with `502` after the Target has acted when its presentation
+cannot be recorded (at a limit, or with a store that cannot record), so the caller may retry an
+action that happened; the gateway fails closed rather than serve an answer whose presentation it
+cannot record. A trusted peer agent that answers more than 25,000 times within 420 seconds reaches
+the per-holder limit and gets `502` after the Target acted. See
+[Identity presentation receiver and single use](SOURCE_AUTH.md#identity-presentation-receiver-and-single-use).
+
+Accepted risk: a sending gateway takes a stream the paired gateway refuses as a stale capability
+offer or as legacy MCP only to have never reached the remote Target, so it gives back the caller's
+payment claim and presentation and the caller can resend both. A paired gateway that sends one of
+those refusals after its Target acted lets the caller reuse that payment credential and
+presentation once more. Only a gateway this one is paired with can send them.
 
 The presentation the receiving gateway signs for its agent's response, when the Target has a
 Workload Binding, names the caller as the user the agent acted for (`userIdentity`, with

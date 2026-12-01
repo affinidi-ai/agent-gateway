@@ -10,7 +10,8 @@ changes:
         `store_unavailable`, `limit_total`, `limit_holder`), a Fabric request's identity binding
         presentation that fails for its lifetime included. `agent_gateway_vp_proof_records` is a
         gauge of the presentation proof records this node holds, against its limit of 250,000,
-        updated on every claim and every 60 seconds as expired records are dropped.
+        part of it reserved for each flow, updated on every claim and release and every 60 seconds
+        as expired records are dropped.
     - timestamp: '2026-11-30T20:00:00Z'
       title: Warn at startup when no inbound listener lists external_urls
       description: >-
@@ -36,24 +37,23 @@ changes:
         When the gateway retries a request to a Target after a 5xx answer or a dropped connection,
         each retry carries a newly signed agent Verifiable Presentation, signed after the backoff
         wait. A retry whose presentation cannot be signed is not sent, and the caller gets the
-        previous attempt's answer. Each presentation sent is recorded as `vp_injected`. On a
+        previous attempt's answer. Each presentation an attempt may have delivered is recorded as
+        `vp_injected`. On a
         `fabric://` Transit Point the peer gateway is looked up once, so the presentation names the
         gateway the request is sent to.
   fixed:
-    - timestamp: '2026-12-01T09:00:00Z'
-      title: Refuse an audit-only agent presentation as a reserved label everywhere
-      description: >-
-        A presentation whose `domain` is `urn:affinidi:audit-only`, a copy taken from the VP Audit
-        Log, is refused as a reserved label at every site and counted as `domain_label`. An A2A or
-        AP2 Access Point now refuses the request with 422 instead of serving it without a caller
-        identity, and the token exchange answers `invalid_grant` with its fixed receiver text.
     - timestamp: '2026-12-01T10:00:00Z'
-      title: Write no vp_injected record for a request refused before it is sent
+      title: Write a vp_injected record only for a presentation that may have left
       description: >-
-        A presentation the gateway signs for its Target is recorded as `vp_injected` only once the
-        request passes its payment gate. A request refused before it is sent, for a presentation
-        already used, a refused payment, an open circuit breaker or, on a Fabric send, a refused
-        Target authentication, leaves no `vp_injected` record for a presentation that never left.
+        A presentation the gateway signs for its Target is recorded as `vp_injected` only once a
+        request carrying it may have reached the Target: for an HTTP Target once an attempt got
+        past the connection, one record per such attempt with the presentation it carried, for
+        the owned MCP proxy when the call runs, even if its backend then refuses the connection,
+        and for a `fabric://` Target once the message was handed to the mediator or the stream was
+        dispatched. A request refused before it is sent, for a presentation already used, a
+        refused payment, an open circuit breaker or, on a Fabric send, a refused Target
+        authentication, and an attempt whose connection was refused, leave no `vp_injected`
+        record for a presentation that never left.
     - timestamp: '2026-12-01T11:00:00Z'
       title: Record a Fabric binding presentation as received only once admitted
       description: >-
@@ -68,24 +68,21 @@ changes:
         presentation for every request, so a retry of a paid request now keeps its key: agent-pay
         replays its paid answer instead of seeing a new request, and a duplicate sent with the
         same payment credential is still answered `402` with `payment_already_used`.
-  removed:
-    - timestamp: '2026-11-30T16:00:00Z'
-      title: Remove the unused agent presentation challenge setting and store
-      description: >-
-        The gateway ignores `is_vp_challenge_required` in `issuer_config.json` and keeps no
-        `vp_challenges` store, since it never issued a challenge to present. An agent Verifiable
-        Presentation that carries a `challenge` is refused, because no challenge it names was
-        issued by this gateway. An `issuer_config.json` that still has the setting loads, and a
-        leftover `vp_challenges` folder is not read and can be deleted.
+  removed: []
   security:
     - timestamp: '2026-12-01T12:00:00Z'
-      title: Stop refusing every agent presentation when is_vp_challenge_required is set
+      title: Ignore is_vp_challenge_required and remove the presentation challenge store
       description: >-
         A gateway whose `issuer_config.json` set `is_vp_challenge_required` to `true` refused every
-        agent Verifiable Presentation, since it never issued a challenge. It now accepts one that
-        passes the receiver (`domain`), lifetime, proof format and replay checks. Migration: a
-        gateway that relied on the setting to refuse agent presentations must refuse them in a
-        surface or gateway policy.
+        agent Verifiable Presentation, since it never issued a challenge to present. The gateway
+        now ignores the setting and keeps no `vp_challenges` store, and accepts a presentation
+        that passes the receiver (`domain`), lifetime, proof format and replay checks. A
+        presentation that carries a `challenge` is refused, because no challenge it names was
+        issued by this gateway. An `issuer_config.json` that still has the setting loads, and one
+        that sets it to `true` logs one warning at startup saying it is ignored. A leftover
+        `vp_challenges` folder is not read and can be deleted. Migration: a gateway that relied
+        on the setting to refuse agent presentations must refuse them in a surface or gateway
+        policy.
     - timestamp: '2026-11-30T10:30:00Z'
       title: Refuse agent presentations that carry more than four proofs
       description: >-
@@ -116,9 +113,11 @@ changes:
         an origin of the inbound `external_urls` at an Access Point (none configured refuses every
         one), and the gateway DID, the `id` of its stored DID document or one of its `alsoKnownAs`
         aliases at the token exchange. A
-        missing domain, a reserved label, a value that is not a DID or an http(s) origin, or
-        another receiver refuses the request with 422 at an Access Point, and a token exchange
-        with `invalid_grant`. Over Fabric every presentation, from any issuer, must name the
+        missing domain, a reserved label (a `urn:agent-gateway:label:` value, or
+        `urn:affinidi:audit-only`, which marks a copy taken from the VP Audit Log), a value that
+        is not a DID or an http(s) origin, or another receiver refuses the request with 422 at an
+        Access Point, A2A and AP2 included, and a token exchange with `invalid_grant` ("VP
+        subject_token does not name this gateway as its receiver"). Over Fabric every presentation, from any issuer, must name the
         receiving Connection Point DID: a missing, foreign or label domain refuses the request with
         422 before the Target is called and before the issuer is attributed, and a trusted answer
         with 502. The refusals are counted as `domain_missing`, `domain_wrong` or `domain_label`
@@ -129,16 +128,20 @@ changes:
         answer's presentation only when the request names its sender's DID, and otherwise sends
         the answer without one. The agent card presentation is not checked. Migration: third-party
         agents must set `domain` to the Access Point's origin or the gateway DID, and keep
-        presentation lifetimes at five minutes or less. Upgrade every paired gateway in one
-        window, since a peer that sends a presentation with no `domain` is refused by an upgraded
-        one.
+        presentation lifetimes at five minutes or less. Before upgrading, list in each inbound
+        listener's `external_urls` every origin agents send to (lower case, no default port), and
+        check the startup log for the `external_urls` warning. Upgrade every paired gateway in
+        one window, since a peer that sends a presentation with no `domain` is refused by an
+        upgraded one.
     - timestamp: '2026-11-27T18:00:00Z'
       title: Accept each agent presentation once on a node
       description: >-
         The gateway records each agent Verifiable Presentation it admits, keyed by its proof's
         signature bytes, and refuses a later request that presents it again before it expires:
         with 422 at an Access Point and on a Fabric request, 502 on a Fabric answer, and
-        `invalid_grant` ("VP subject_token was already used") at the token exchange. A holder over
+        `invalid_grant` ("VP subject_token was already used") at the token exchange. At an Access
+        Point with an `http`, `https` or `proxy://` Target the presentation is claimed before
+        anything is signed for the Target. A holder over
         its limit gets 429 at an Access Point and on a Fabric request and
         `temporarily_unavailable` (429) at the token exchange; a gateway that cannot record
         presentations answers 503, or `temporarily_unavailable` (503). These 429 and 503 refusals
@@ -153,18 +156,27 @@ changes:
         answer it cannot record. A trusted peer agent that answers more than 25,000 times within
         420 seconds reaches the per-holder limit and gets 502 after the Target acted. A resend is
         accepted after a refusal that took no money (402, 429 or 503), after a payment given back,
-        after a request that ended before it reached the Target (the payment continuation could
-        not be recorded, the request could not be prepared, the circuit breaker was open, a Target
-        bound by external consent had no grant to send, the connection to a direct HTTP Target
-        failed (a proxy Target keeps the claim when its backend refuses the connection), a request
-        over Fabric failed because the remote gateway was not connected, its stream peer did not
-        match, its stream could not be opened or the message could not be handed to the mediator,
-        or a request whose credential
+        after a request that ended before it reached the Target (the identity binding presentation
+        could not be added to an MCP request, the payment continuation could not be recorded, the
+        request could not be prepared, the circuit breaker was open, a Target bound by external
+        consent had no grant to send, the connection to a direct HTTP Target failed (a proxy
+        Target keeps the claim when its backend refuses the connection), a receiving gateway's
+        existing legacy MCP SSE session advertised an endpoint outside the Target base path
+        before anything was posted, a request over Fabric failed because the remote gateway was
+        not connected, its stream peer did not match, its stream could not be opened (this
+        gateway's stream cap was full, among others), the remote gateway refused the stream
+        before serving it (no live capability offer, or a surface that serves legacy MCP only) or
+        the message could not be handed to the mediator, or a request whose credential
         delegation could not continue was answered 503 before forwarding, paid or not), and after
-        a Fabric message redelivered unanswered. Records and their limits are kept in each node's
-        memory: after a restart, or on another active node, a copy within its lifetime (at most 7
-        minutes) can be used once more at the receiver it names. Migration: sign a new
-        presentation for every request, retries included.
+        a Fabric message redelivered unanswered; a second delivery of the same message neither
+        keeps nor gives back what the first admitted. Records and their limits are kept in each
+        node's memory: 250,000 records, of which 50,000 are reserved for Access Points and 25,000
+        each for Fabric requests, Fabric answers and the token exchange, the rest shared, so a
+        flood on one flow cannot refuse another within its reservation, and 25,000 per holder
+        DID. A request cancelled before it is sent keeps its claim. After a restart, or on
+        another active node, a copy within its lifetime (at most 7 minutes) can be used once more
+        at the receiver it names. Migration: sign a new presentation for every request, retries
+        included.
     - timestamp: '2026-11-30T17:00:00Z'
       title: Stop passing a caller's own agent presentation to a Fabric peer
       description: >-
@@ -184,9 +196,9 @@ changes:
         destination that has none. A Transit Point that signs a presentation for its destination
         now answers 500 (identity injection failed) instead of forwarding when the destination is
         a `fabric://` peer this gateway cannot resolve (unknown gateway, listener not running) or
-        a scheme other than `http`, `https`, `fabric://` and `proxy://`. A Target that is not
-        `http` or `https` gets no presentation, and an answer sent back over Fabric carries none
-        when the request names no sender DID. Migration: point Transit Points that inject a
+        a scheme other than `http`, `https`, `fabric://` and `proxy://`. A Target with no
+        receiver (not `http`, `https`, `proxy://` or `fabric://`) gets no presentation, and an
+        answer sent back over Fabric carries none when the request names no sender DID. Migration: point Transit Points that inject a
         presentation at an `http(s)` destination or a connected `fabric://` peer.
     - timestamp: '2026-11-30T23:00:00Z'
       title: Stop checking a caller's agent presentation at an MCP Transit Point

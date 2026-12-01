@@ -1462,19 +1462,14 @@ async fn build_gateway_issuer_response(
     }
 }
 
-/// The Connection Point DID a message was received on: the listener records it
-/// in the message context, with the envelope recipient as fallback.
+/// The Connection Point DID a message was received on, as the listener records
+/// it in the message context. The envelope's own recipient list is never read
+/// for it, so a message without the record is refused.
 fn receiving_connection_point_did(message: &ReceivedMessage) -> Option<&str> {
     message
         .context
         .get(CONNECTION_POINT_DID_CONTEXT_KEY)
         .and_then(|v| v.as_str())
-        .or_else(|| {
-            message
-                .to_dids
-                .first()
-                .map(String::as_str)
-        })
 }
 
 async fn process_gateway_issuer_response(message: &ReceivedMessage) -> ProcessingResult {
@@ -4895,8 +4890,8 @@ impl FabricPayment<'_> {
 
     /// Puts the admitted request through the agent-pay payment gate.
     /// `Continue(None)` when it is free and `Continue(Some(receipt))` when it
-    /// was paid for; the receipt releases `admitted` when it is revoked.
-    /// `Break(answer)` is what the caller is answered instead, already recorded
+    /// was paid for, which [`crate::proxy::handler::give_back`] revokes with
+    /// `admitted`. `Break(answer)` is what the caller is answered instead, already recorded
     /// in the connection metrics; a `402`, `429` or `503` releases `admitted`.
     async fn charge(
         &self,
@@ -4947,10 +4942,7 @@ impl FabricPayment<'_> {
         .await
         {
             agent_pay_gate::GateOutcome::Free => ControlFlow::Continue(None),
-            agent_pay_gate::GateOutcome::Paid(paid) => ControlFlow::Continue(Some(
-                paid.receipt
-                    .releasing(admitted.clone()),
-            )),
+            agent_pay_gate::GateOutcome::Paid(paid) => ControlFlow::Continue(Some(paid.receipt)),
             agent_pay_gate::GateOutcome::Answered(answer) => {
                 answer.release_unpaid(admitted);
                 crate::proxy::handler::record_payment_refusal_metric(
@@ -7215,6 +7207,7 @@ async fn process_charged_forward_request(
                     };
                 }
                 Err(crate::mcp::sse_transport::LegacySseError::OutsideTargetBase) => {
+                    crate::proxy::handler::give_back(gate_receipt.as_ref().map(|(receipt, _)| receipt), &admitted);
                     return refuse_legacy_sse_outside_base(&audit_facts);
                 }
                 Err(crate::mcp::sse_transport::LegacySseError::Unauthenticated(failure)) => {
@@ -10686,6 +10679,106 @@ mod tests {
         assert_eq!(status, 422, "a framed stream is never redelivered, so nothing holds its admission");
     }
 
+    /// The agent-pay intake of an MCP tool call on `surface` carrying `headers`.
+    fn tool_call_intake(
+        surface: &crate::config::agent_surface::AgentSurface,
+        headers: &axum::http::HeaderMap,
+    ) -> crate::proxy::handler::agent_pay_gate::Intake {
+        let body = bytes::Bytes::from(
+            serde_json::json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "t", "arguments": {}}})
+                .to_string(),
+        );
+        crate::proxy::handler::agent_pay_gate::Intake::read(
+            surface,
+            crate::proxy::handler::agent_pay_gate::Inbound {
+                method: "POST",
+                path_and_query: "/mcp",
+                variant: None,
+                headers,
+                body: &body,
+                mcp_context: None,
+                signature_header: "PAYMENT-SIGNATURE",
+            },
+        )
+        .expect("an agent_pay surface")
+    }
+
+    #[tokio::test]
+    async fn a_fabric_charge_that_takes_no_money_gives_the_presentation_back() {
+        use crate::proxy::handler::agent_pay_gate::{install_test_transport, tests::MockGate, tests::mcp_surface};
+        install_test_transport(
+            "fabric-refused-charge-gate",
+            MockGate::answering(429, &[("retry-after", "9")], serde_json::json!({"error": "rate_limited"})),
+        );
+        let surface = mcp_surface("fabric-refused-charge-gate", serde_json::json!({"require_all": true}));
+        let intake = tool_call_intake(&surface, &axum::http::HeaderMap::new());
+        let message = presentation_message(&format!("refused-charge-{}", uuid::Uuid::new_v4()));
+        let presented = crate::identity::ssi::vp_replay::fresh_presented("did:example:holder");
+        let payment = FabricPayment {
+            intake: Some(&intake),
+            ..payment_for(&message, &surface, &presented, false)
+        };
+
+        let admitted = payment
+            .admit()
+            .await
+            .expect("the first use is admitted");
+        let ControlFlow::Break(answer) = payment
+            .charge(&admitted)
+            .await
+        else {
+            panic!("the gate's refusal is answered");
+        };
+
+        assert_eq!(answer.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+        assert!(payment.admit().await.is_ok(), "a charge that took no money gives the presentation back");
+    }
+
+    #[tokio::test]
+    async fn a_paid_fabric_request_gives_its_presentation_back_only_when_given_back() {
+        use crate::proxy::handler::agent_pay_gate::{install_test_transport, tests::MockGate, tests::mcp_surface};
+        install_test_transport(
+            "fabric-paid-give-back-gate",
+            MockGate::answering(200, &[("Payment-Receipt", "fabric-held-receipt")], serde_json::json!({})),
+        );
+        let surface = mcp_surface("fabric-paid-give-back-gate", serde_json::json!({"require_all": true}));
+        for given_back in [true, false] {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                "payment-signature",
+                axum::http::HeaderValue::from_str(&format!("proof-{}", uuid::Uuid::new_v4())).unwrap(),
+            );
+            let intake = tool_call_intake(&surface, &headers);
+            let message = presentation_message(&format!("paid-{}", uuid::Uuid::new_v4()));
+            let presented = crate::identity::ssi::vp_replay::fresh_presented("did:example:holder");
+            let payment = FabricPayment {
+                intake: Some(&intake),
+                ..payment_for(&message, &surface, &presented, false)
+            };
+            let admitted = payment
+                .admit()
+                .await
+                .expect("the first use is admitted");
+            let ControlFlow::Continue(Some(receipt)) = payment
+                .charge(&admitted)
+                .await
+            else {
+                panic!("the request is paid for");
+            };
+            receipt.commit().await;
+
+            if given_back {
+                crate::proxy::handler::give_back(Some(&receipt), &admitted);
+            }
+
+            assert_eq!(
+                payment.admit().await.is_ok(),
+                given_back,
+                "given back: {given_back}: only a request that never reached its Target gives its presentation back"
+            );
+        }
+    }
+
     #[test]
     fn only_a_presented_unambiguous_header_credential_is_named_as_refused() {
         let method = api_key_method();
@@ -11824,30 +11917,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn issuer_request_falls_back_to_envelope_recipient_as_connection_point() {
-        use crate::gateways::issuer_attestation::{ExpectedAttestation, verify_issuer_attestation_with_document};
+    async fn issuer_request_without_the_receiving_connection_point_is_refused() {
         let (issuer, _dir) = crate::identity::test_helpers::test_vc_issuer().await;
         let msg = issuer_request_msg(serde_json::json!({ "nonce": "nonce-7" }), false);
 
         let result = build_gateway_issuer_response(&issuer, &msg).await;
 
-        let ProcessingResult::RequiresResponse { response_body, .. } = result else {
-            panic!("expected RequiresResponse, got {result:?}");
-        };
-        let jwt = response_body["issuer_attestation"]
-            .as_str()
-            .unwrap();
-        let document = resolved_issuer_document(&issuer).await;
-        let verified = verify_issuer_attestation_with_document(
-            jwt,
-            ExpectedAttestation {
-                sub: OUR_CP_DID,
-                aud: PEER_CP_DID,
-                nonce: "nonce-7",
-            },
-            &document,
-        );
-        assert!(verified.is_ok(), "{verified:?}");
+        match result {
+            ProcessingResult::Failed { reason } => {
+                assert_eq!(reason, "Receiving connection point DID unknown for gateway-issuer-request")
+            }
+            other => panic!("the envelope recipient is not read as the connection point: {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -12887,6 +12968,7 @@ mod tests {
             authcrypt_metadata(),
         )
         .with_context("agent_surface_storage_path", storage_context(storage_root))
+        .with_context(CONNECTION_POINT_DID_CONTEXT_KEY, serde_json::json!("did:web:receiver.example"))
     }
 
     /// The presentation in an answer over Fabric names the Connection Point

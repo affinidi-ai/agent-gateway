@@ -332,19 +332,69 @@ pub fn forget_unanswered(message: &ReceivedMessage) {
             store.forget_in_background(Namespace::FabricEnvelope, &digest(sender, &message.didcomm_message_id));
         }
         crate::metrics::backends::prometheus::set_fabric_envelope_seen_entries(seen().len() as i64);
-        if let Some((_, (admitted, _))) = admissions().remove(&digest(sender, &message.didcomm_message_id)) {
-            admitted.release();
+        if let Some((_, held)) = take_admission(sender, message) {
+            held.admitted.release();
         }
     }
 }
 
-type HeldAdmissions = DashMap<[u8; 32], (crate::identity::ssi::vp_replay::Admitted, u64)>;
+/// The message context key of the dispatch handling a message, set by
+/// [`stamp_dispatch`].
+const DISPATCH_CONTEXT_KEY: &str = "envelope_dispatch";
+
+/// Marks `message` as handled by a dispatch of its own, so a second dispatch
+/// of the same envelope neither keeps nor releases the presentations this one
+/// admitted.
+pub fn stamp_dispatch(message: &mut ReceivedMessage) {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    message
+        .context
+        .insert(DISPATCH_CONTEXT_KEY.to_string(), serde_json::json!(NEXT.fetch_add(1, Ordering::Relaxed)));
+}
+
+fn dispatch_of(message: &ReceivedMessage) -> Option<u64> {
+    message
+        .context
+        .get(DISPATCH_CONTEXT_KEY)
+        .and_then(serde_json::Value::as_u64)
+}
+
+/// The presentations one dispatch of a message admitted, until `until`.
+struct HeldAdmission {
+    admitted: crate::identity::ssi::vp_replay::Admitted,
+    until: u64,
+    dispatch: Option<u64>,
+}
 
 /// The presentations admitted with each message being answered, until it is
 /// answered or forgotten, and at most as long as their records last.
-fn admissions() -> &'static HeldAdmissions {
-    static ADMISSIONS: OnceLock<HeldAdmissions> = OnceLock::new();
+fn admissions() -> &'static DashMap<[u8; 32], HeldAdmission> {
+    static ADMISSIONS: OnceLock<DashMap<[u8; 32], HeldAdmission>> = OnceLock::new();
     ADMISSIONS.get_or_init(DashMap::new)
+}
+
+/// Removes the admission the dispatch of `message` holds, and none another
+/// dispatch of the same envelope holds.
+fn take_admission(
+    sender: &str,
+    message: &ReceivedMessage,
+) -> Option<([u8; 32], HeldAdmission)> {
+    let dispatch = dispatch_of(message);
+    admissions().remove_if(&digest(sender, &message.didcomm_message_id), |_, held| held.dispatch == dispatch)
+}
+
+/// Drops the held admissions whose records ended, at most once every
+/// [`PRUNE_INTERVAL_SECS`].
+fn prune_admissions(now: u64) {
+    static NEXT_PRUNE_AT: AtomicU64 = AtomicU64::new(0);
+    let due = NEXT_PRUNE_AT.load(Ordering::Acquire);
+    if now >= due
+        && NEXT_PRUNE_AT
+            .compare_exchange(due, now.saturating_add(PRUNE_INTERVAL_SECS), Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    {
+        admissions().retain(|_, held| held.until > now);
+    }
 }
 
 /// Holds the presentations admitted with `message` so that
@@ -358,17 +408,21 @@ pub fn hold_admission(
         return;
     }
     let now = now_secs();
-    admissions().retain(|_, (_, until)| *until > now);
+    prune_admissions(now);
     admissions().insert(
         digest(sender, &message.didcomm_message_id),
-        (admitted.clone(), now.saturating_add(crate::identity::ssi::vp_replay::RECORD_SECS)),
+        HeldAdmission {
+            admitted: admitted.clone(),
+            until: now.saturating_add(crate::identity::ssi::vp_replay::RECORD_SECS),
+            dispatch: dispatch_of(message),
+        },
     );
 }
 
 /// Lets `message`, now answered, keep its admitted presentations recorded.
 pub fn answered(message: &ReceivedMessage) {
     if let Ok(sender) = sender_of(message) {
-        admissions().remove(&digest(sender, &message.didcomm_message_id));
+        take_admission(sender, message);
     }
 }
 
