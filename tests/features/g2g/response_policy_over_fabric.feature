@@ -152,6 +152,8 @@ Feature: Surface response policies over Fabric
     And surface "alpha" has a response policy that denies every response
     When the caller asks gateway 1 MCP surface "charlie" for available tools
     Then the response status is 403
+    And the MCP response is a JSON-RPC error with code -32001
+    And the MCP response id matches the request id
     And the response says "response_policy_denied"
     And MCP server "bravo" received the forwarded MCP request
     And the VP Audit Log of gateway 2 records a response policy "deny" on the Fabric request

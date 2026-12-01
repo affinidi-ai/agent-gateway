@@ -2427,7 +2427,10 @@ async fn evaluate_gateway_policy_for_fabric(
                     policy_content_hash: gw_policy_hash.as_deref(),
                     ..Default::default()
                 });
-                return Err(ForwardRefusal::GatewayPolicyDenied { reason: decision.reason });
+                return Err(ForwardRefusal::GatewayPolicyDenied {
+                    reason: crate::policies::gateway_manager::policy_authored_reason(decision.reason.as_deref())
+                        .map(str::to_string),
+                });
             }
             Err(e) => {
                 info!(channel = config_id, "[GW-POLICY] GW2: gateway-level policy evaluation error (denying): {}", e);

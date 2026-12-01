@@ -8,6 +8,19 @@ Feature: Gateway-level policies control fabric callers
     Then the response status is 403
     And the MCP response is a JSON-RPC error with code -32001
     And the MCP response id matches the request id
+    And the response says "Request blocked by gateway policy"
+    And the response does not say ": Request blocked by gateway policy"
+    And MCP server "bravo" was not called
+
+  Scenario: An MCP caller in a Legacy SSE session refused by the surface policy over fabric gets an MCP error with the reason
+    Given a fabric with 2 gateways
+    And gateway 2 has an MCP surface "alpha" targeting MCP server "bravo"
+    And gateway 1 has an MCP surface "charlie" forwarding over fabric to gateway 2 surface "alpha"
+    And surface "alpha" has a request policy that denies all requests with reason "listing tools is not allowed"
+    When the caller asks gateway 1 MCP surface "charlie" for available tools twice over one Legacy SSE session
+    Then the MCP response is a JSON-RPC error with code -32001
+    And the MCP response id matches the request id
+    And the response says "Agent trust policy denied the request: listing tools is not allowed"
     And MCP server "bravo" was not called
 
   Scenario: A tool call refused by the Gateway-level policy over fabric gets the tool policy error with the reason
