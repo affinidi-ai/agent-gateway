@@ -524,10 +524,11 @@ pub async fn migrate_didcomm_secret_to_disk(
 
     let tr_keys_path = storage_path.join(trust_registry_id);
 
-    // Ensure keys exist on disk (write + verify) before touching the store.
-    if load_trust_registry_secrets(trust_registry_id, storage_path)
-        .await
-        .is_err()
+    // Ensure every key loads from disk before touching the store. Keys are derived only when none
+    // exist: a key file that exists but cannot be read fails the migration and is never overwritten.
+    if crate::encryption::secret_file::read_secret_file(&tr_keys_path.join("key_0.json"))
+        .await?
+        .is_none()
     {
         let secrets = derive_didcomm_secrets_from_identity_store(identity_store, Some(secrets_store), did).await?;
         tokio::fs::create_dir_all(&tr_keys_path).await?;
@@ -539,8 +540,8 @@ pub async fn migrate_didcomm_secret_to_disk(
             )
             .await?;
         }
-        load_trust_registry_secrets(trust_registry_id, storage_path).await?;
     }
+    load_trust_registry_secrets(trust_registry_id, storage_path).await?;
 
     if let Some(stored) = secrets_store
         .get_by_secret_id(&secret_id)
@@ -915,8 +916,19 @@ mod tests {
     }
 
     #[cfg(feature = "didwebvh")]
-    #[tokio::test]
-    async fn test_migrate_didcomm_secret_to_disk() {
+    struct LegacyWebvhRegistry {
+        _temp_dir: TempDir,
+        storage_path: std::path::PathBuf,
+        identity_store: std::sync::Arc<dyn crate::identity::didwebvh::DidWebVhIdentityStore>,
+        secrets_store: std::sync::Arc<dyn crate::secrets::SecretsStore>,
+        did: String,
+        secret_id: String,
+    }
+
+    /// A `did:webvh` registry in its pre-disk-persistence state: its DIDComm key in the secrets
+    /// store, referenced from the identity's metadata. Its key files are still on disk.
+    #[cfg(feature = "didwebvh")]
+    async fn legacy_webvh_registry(trust_registry_id: &str) -> LegacyWebvhRegistry {
         use crate::identity::didwebvh::FileSystemDidWebVhIdentityStore;
         use crate::secrets::FilesystemSecretsStore;
         use crate::storage::FileDidLogStorage;
@@ -951,7 +963,7 @@ mod tests {
         ) as std::sync::Arc<dyn crate::secrets::SecretsStore>;
 
         let (did, secrets, _did_doc) = generate_trust_registry_identity(
-            "test-tr-migrate",
+            trust_registry_id,
             "example.com",
             &storage_path,
             "https://mediator.example.com",
@@ -963,8 +975,6 @@ mod tests {
         .await
         .expect("Failed to generate webvh identity");
 
-        // Recreate the pre-disk-persistence state: X25519 in the operator-facing
-        // store, referenced from identity metadata, and no key files on disk.
         let stored = secrets_store
             .create(crate::secrets::CreateSecretRequest {
                 tenant_id: None,
@@ -990,6 +1000,28 @@ mod tests {
             .update(identity)
             .await
             .expect("update identity");
+
+        LegacyWebvhRegistry {
+            _temp_dir: temp_dir,
+            storage_path,
+            identity_store,
+            secrets_store,
+            did,
+            secret_id: stored.secret_id,
+        }
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn test_migrate_didcomm_secret_to_disk() {
+        let LegacyWebvhRegistry {
+            _temp_dir,
+            storage_path,
+            identity_store,
+            secrets_store,
+            did,
+            ..
+        } = legacy_webvh_registry("test-tr-migrate").await;
 
         let keys_path = storage_path.join("test-tr-migrate");
         tokio::fs::remove_file(keys_path.join("key_0.json"))
@@ -1048,5 +1080,75 @@ mod tests {
                 .await
                 .expect("second migration failed");
         assert!(!again, "second migration must be a no-op");
+    }
+
+    /// Leaves `key_file` of a legacy registry only as an encrypted sibling, which cannot be read
+    /// while encryption at rest is disabled, and checks the migration fails without changing it.
+    #[cfg(feature = "didwebvh")]
+    async fn assert_migration_keeps_encrypted_only_key(key_file: &str) {
+        let LegacyWebvhRegistry {
+            _temp_dir,
+            storage_path,
+            identity_store,
+            secrets_store,
+            did,
+            secret_id,
+        } = legacy_webvh_registry("test-tr-enc-only").await;
+
+        let key = storage_path
+            .join("test-tr-enc-only")
+            .join(key_file);
+        let key_enc = crate::encryption::secret_file::secret_enc_path(&key);
+        tokio::fs::rename(&key, &key_enc)
+            .await
+            .expect("leave the key only as an encrypted sibling");
+        let enc_before = tokio::fs::read(&key_enc)
+            .await
+            .expect("read the encrypted key");
+
+        let result =
+            migrate_didcomm_secret_to_disk(&identity_store, &secrets_store, &storage_path, "test-tr-enc-only", &did)
+                .await;
+
+        assert!(result.is_err(), "an unreadable {key_file} must fail the migration, got {result:?}");
+        assert!(!key.exists(), "no plaintext {key_file} may be written beside the encrypted one");
+        assert_eq!(
+            tokio::fs::read(&key_enc)
+                .await
+                .expect("the encrypted key must still exist"),
+            enc_before,
+            "the encrypted {key_file} must be left untouched"
+        );
+        assert!(
+            secrets_store
+                .get_by_secret_id(&secret_id)
+                .await
+                .expect("query secret")
+                .is_some(),
+            "the DIDComm secret must stay in the store"
+        );
+        let after = identity_store
+            .get_by_did(&did)
+            .await
+            .expect("query identity")
+            .expect("identity must exist");
+        assert!(
+            after
+                .metadata
+                .contains_key(E_KEY_SECRET_ID_METADATA_KEY),
+            "e_key_secret_id metadata must be kept"
+        );
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn migrate_didcomm_secret_to_disk_keeps_a_first_key_it_cannot_read() {
+        assert_migration_keeps_encrypted_only_key("key_0.json").await;
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn migrate_didcomm_secret_to_disk_keeps_a_later_key_it_cannot_read() {
+        assert_migration_keeps_encrypted_only_key("key_1.json").await;
     }
 }
