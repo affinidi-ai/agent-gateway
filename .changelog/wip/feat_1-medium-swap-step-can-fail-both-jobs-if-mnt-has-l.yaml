@@ -1,0 +1,26 @@
+branch: feat/1-medium-swap-step-can-fail-both-jobs-if-mnt-has-l
+changes:
+  added: []
+  changed:
+    - timestamp: '2026-12-01T00:00:00Z'
+      title: Say what make clean-stale is cleaning when it starts
+      description: >-
+        make clean-stale, run first by make local and make ci-happy-*, now prints which target
+        folders it is cleaning and the age limits it uses as it starts (the sweep limit only when
+        cargo-sweep will run), a line for Clippy's incremental folder when CI_CLIPPY_TARGET_DIR is
+        outside them, and a line before each cargo-sweep run, so a slow prune no longer
+        looks like a hang. Its lines follow the other make targets' style: blue start lines and a
+        green ✅ result line.
+  fixed:
+    - timestamp: '2026-12-01T00:00:00Z'
+      title: Stop the CI swap step failing test jobs when /mnt is short of space
+      description: >-
+        The CI swap step of the unit and coverage test jobs now sizes the swap file to the space
+        free on /mnt, counting the runner's existing swap file, up to 16 GiB with 2 GiB left over.
+        With less than 18 GiB available it replaces the runner's existing swap with a smaller file
+        and warns; with less than 3 GiB, or when the free space cannot be read, it keeps the
+        runner's existing swap and warns instead of failing. A runner with a smaller /mnt no longer
+        fails at the swap step; the build then runs with less swap, and the warning says why.
+  removed: []
+  security: []
+  breaking: []
