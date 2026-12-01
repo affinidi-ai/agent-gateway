@@ -80,7 +80,7 @@ Feature: MCP Transit Point forwarding
     And the gateway's transit token key file has been replaced with a new key
     And managed agent "example-agent" holds its transit token signed again with the key on disk
     And Transit Point "alpha" has refused managed agent "example-agent"'s transit token
-    When managed agent "example-agent" asks for available tools through Transit Point "alpha" with its transit token until it is answered
+    When managed agent "example-agent" asks for available tools through Transit Point "alpha" with its transit token until it is no longer refused
     Then the response status is 200
     And MCP server "bravo" received MCP method "tools/list"
 

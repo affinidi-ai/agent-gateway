@@ -3369,9 +3369,9 @@ async fn managed_agent_asks_for_tools_through_transit_point_with_its_token(
 /// Repeats the request every 100 ms while the Transit Point answers 401, for up to 10 seconds, and
 /// leaves the first other answer in `world.caller_response`.
 #[when(
-    expr = "managed agent {string} asks for available tools through Transit Point {string} with its transit token until it is answered"
+    expr = "managed agent {string} asks for available tools through Transit Point {string} with its transit token until it is no longer refused"
 )]
-async fn managed_agent_asks_for_tools_through_transit_point_with_its_token_until_answered(
+async fn managed_agent_asks_for_tools_through_transit_point_with_its_token_until_no_longer_refused(
     world: &mut SurfaceWorld,
     agent_name: String,
     transit_point: String,
