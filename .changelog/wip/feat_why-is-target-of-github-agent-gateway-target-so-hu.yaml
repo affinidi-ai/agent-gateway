@@ -10,7 +10,8 @@ changes:
         others once no build touched them in a week (168 hours) and, when cargo-sweep is
         installed, artifacts untouched for 7 days in the repo's target/ and its nested target
         folders, rust-analyzer's included. With CARGO_TARGET_DIR set it prunes that folder
-        instead. It prints how many incremental folders it removed and their size. A setting
+        instead. It prints the size of the target folder before and after, how many incremental
+        folders it removed and their size, and how long it took. A setting
         that is not a positive whole number without leading zeros stops it before it deletes
         anything; any other failure, a cargo-sweep error included, is only a warning.
         SKIP_CLEAN_STALE=1 skips the prune. make verify-rust-deps warns while cargo-sweep is

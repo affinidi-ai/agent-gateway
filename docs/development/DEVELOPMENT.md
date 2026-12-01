@@ -352,9 +352,9 @@ coverage's, Clippy's) included. With `CARGO_TARGET_DIR` set, it prunes and sweep
 instead of `target/`. `cargo-sweep` is optional: `make install-rust-deps` installs it, and
 without it only the incremental caches are pruned, so `make verify-rust-deps` warns while it is
 missing. A checkout set up before `make clean-stale` existed installs it once with
-`cargo install cargo-sweep@0.8.0 --locked`. `make clean-stale` prints how many incremental
-folders it removed and their size, measuring only those folders, and `cargo sweep` prints what
-it cleaned. Either setting must be a positive whole number without leading
+`cargo install cargo-sweep@0.8.0 --locked`. `make clean-stale` prints the size of the target
+folder before and after, how many incremental folders it removed and their size, and how long
+it took. Either setting must be a positive whole number without leading
 zeros, or it stops before deleting anything; any other failure is only a warning. A wrongly
 pruned artifact only costs a rebuild. `SKIP_CLEAN_STALE=1`, in the environment or on the `make` command line, skips the prune.
 

@@ -24,8 +24,8 @@
 # CI_CLIPPY_TARGET_DIR (target/ci-clippy) names Clippy's folder; set outside
 # the target folder, its debug/incremental is still pruned, but not swept.
 #
-# It prints how many incremental folders it removed and their size, measuring
-# only those folders, so it never walks the whole target folder.
+# It prints the size of the target folder before and after, how many
+# incremental folders it removed and their size, and how long it took.
 #
 # A bad INCREMENTAL_KEEP_HOURS, SWEEP_KEEP_DAYS or CLEAN_STALE_ROOT stops the
 # script with an error before anything is deleted. Past that every step is best effort: a
@@ -125,6 +125,8 @@ prune_root() {
     [ "${count}" -eq 0 ] || prune_crate "${group[@]}"
 }
 
+size() { du -sh "${target_dir}" 2>/dev/null | cut -f1; }
+
 human() { # kilobytes
     awk -v k="$1" 'BEGIN {
         if (k >= 1048576) printf "%.1f GB", k / 1048576
@@ -133,6 +135,8 @@ human() { # kilobytes
     }'
 }
 
+SECONDS=0
+before=$(size)
 for root in "${target_dir}/debug/incremental" "${target_dir}/llvm-cov-target/debug/incremental" \
     "${target_dir}/rust-analyzer/debug/incremental" "${CI_CLIPPY_TARGET_DIR:-target/ci-clippy}/debug/incremental"; do
     [ -d "${root}" ] && prune_root "${root}"
@@ -151,5 +155,5 @@ else
     warn "cargo-sweep is not installed, stale build artifacts kept. Run 'make install-rust-deps'."
 fi
 
-echo "${green}🧹 ${target_dir}/: removed ${removed} stale incremental folder(s), $(human "${removed_kb}").${off}"
+echo "${green}🧹 ${target_dir}/: ${before:-?} before, $(size) after, ${removed} incremental folder(s) removed ($(human "${removed_kb}")) in ${SECONDS}s.${off}"
 exit 0
