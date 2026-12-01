@@ -1211,15 +1211,10 @@ mod tests {
             .value;
         let stored_key: Secret = serde_json::from_str(&stored_value).expect("parse stored secret");
 
-        let migrated = migrate_didcomm_secret_to_disk(
-            &identity_store,
-            &secrets_store,
-            &storage_path,
-            "test-tr-empty-key-1",
-            &did,
-        )
-        .await
-        .expect("migration failed");
+        let migrated =
+            migrate_didcomm_secret_to_disk(&identity_store, &secrets_store, &storage_path, "test-tr-empty-key-1", &did)
+                .await
+                .expect("migration failed");
         assert!(migrated, "migration must report work done");
 
         let loaded = load_trust_registry_secrets("test-tr-empty-key-1", &storage_path)
@@ -1257,14 +1252,9 @@ mod tests {
             .await
             .expect("replace key_1");
 
-        let result = migrate_didcomm_secret_to_disk(
-            &identity_store,
-            &secrets_store,
-            &storage_path,
-            "test-tr-other-key-1",
-            &did,
-        )
-        .await;
+        let result =
+            migrate_didcomm_secret_to_disk(&identity_store, &secrets_store, &storage_path, "test-tr-other-key-1", &did)
+                .await;
 
         let err = result.expect_err("a mismatching key_1 must fail the migration");
         assert!(
