@@ -7,8 +7,10 @@ changes:
       description: >-
         A per-gateway policy's own deny_reason, which stayed inside the gateway before, now follows
         the refusal message an MCP caller gets over Fabric. Review per-gateway deny_reason texts
-        before upgrading: they must not include input data the caller should not see. A policy
-        that sets no deny_reason, defines no allow or failed to compile adds no reason, and the
+        before upgrading: they must not include input data the caller should not see. Only a
+        reason the policy itself sets goes out: a gateway or surface policy that sets no
+        deny_reason, defines no allow, failed to compile or has no engine loaded adds none, so
+        the gateway's own text for those cases no longer reaches Fabric callers, and the
         appliance-wide gateway policy adds none.
     - timestamp: '2026-12-01T00:00:00Z'
       title: Refuse a tool call sent over Fabric to an A2A or AP2 surface with a plain 403

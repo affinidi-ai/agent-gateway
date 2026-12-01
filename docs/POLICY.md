@@ -38,9 +38,9 @@ trust policy denied the request`. An id that is not a string or an integer is an
 notification, a `tools/call` included, gets `403` and an error with no id, as an HTTP transport
 answers a notification it does not accept; a `tools/call` without `"jsonrpc": "2.0"` and
 without an id is not a notification and gets `null`. A per-gateway or surface policy's message is followed by
-`: <deny_reason>` when the policy sets one; a per-gateway policy that sets none, defines no
-`allow` or failed to compile adds nothing, though the gateway still records its own reason for
-the decision. The appliance-wide Gateway plane adds no reason; the appliance-wide Agent Surface
+`: <deny_reason>` when the policy itself sets one; a policy that sets none, defines no `allow`,
+failed to compile or has no engine loaded adds nothing, though the gateway still records its own
+reason for the decision. The appliance-wide Gateway plane adds no reason; the appliance-wide Agent Surface
 plane adds the gateway's own text for its decision (`Blocked by appliance-wide policy`, or why
 the policy could not run). A policy that could not be evaluated adds nothing. Any other request
 refused by policy on Fabric receive (any request on an A2A or AP2 surface, a `tools/call`

@@ -4,22 +4,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use tracing::{debug, info, warn};
 
-/// The reason a deny carries when the policy sets no `deny_reason`.
-const DEFAULT_DENY_REASON: &str = "Request blocked by gateway policy";
-/// The reason a deny carries when an enforced policy failed to compile.
-const NOT_COMPILED_REASON: &str = "Gateway policy is enabled but failed to compile";
-/// The start of the reason a deny carries when the policy defines no `allow`.
-const NO_ALLOW_REASON: &str = "Gateway policy produced no `allow` decision";
-
-/// `reason` when the policy's own `deny_reason` set it, or `None` when the
-/// manager wrote it (the default, a policy that failed to compile or defines no
-/// `allow`). Only an author's reason belongs in an answer to a caller.
-pub fn policy_authored_reason(reason: Option<&str>) -> Option<&str> {
-    reason.filter(|reason| {
-        *reason != DEFAULT_DENY_REASON && *reason != NOT_COMPILED_REASON && !reason.starts_with(NO_ALLOW_REASON)
-    })
-}
-
 /// Gateway policy manager that handles OPA policies at the gateway level.
 ///
 /// - For the **self** gateway: policy is enforced on all inbound traffic.
@@ -358,13 +342,21 @@ impl GatewayPolicyManager {
                         return Ok((
                             crate::policies::PolicyDecision {
                                 allow: false,
-                                reason: Some(NOT_COMPILED_REASON.to_string()),
+                                reason: Some("Gateway policy is enabled but failed to compile".to_string()),
+                                authored_reason: None,
                             },
                             None,
                         ));
                     }
                     debug!(gateway_id = %gateway_id, "No gateway policy configured, allowing request");
-                    return Ok((crate::policies::PolicyDecision { allow: true, reason: None }, None));
+                    return Ok((
+                        crate::policies::PolicyDecision {
+                            allow: true,
+                            reason: None,
+                            authored_reason: None,
+                        },
+                        None,
+                    ));
                 }
             }
         };
@@ -418,9 +410,10 @@ impl GatewayPolicyManager {
                         crate::policies::PolicyDecision {
                             allow: false,
                             reason: Some(format!(
-                                "{NO_ALLOW_REASON}; it must declare `package {}` and define `allow` (e.g. `default allow = false`)",
+                                "Gateway policy produced no `allow` decision; it must declare `package {}` and define `allow` (e.g. `default allow = false`)",
                                 super::GATEWAY_POLICY_PACKAGE
                             )),
+                            authored_reason: None,
                         },
                         Some((policy_definition_id.clone(), *version, hash.clone())),
                     ));
@@ -429,24 +422,37 @@ impl GatewayPolicyManager {
             };
 
             if !allow {
-                let reason = engine
+                let authored_reason = engine
                     .eval_rule(format!("data.{}.deny_reason", super::GATEWAY_POLICY_PACKAGE))
                     .ok()
                     .and_then(|v| {
                         v.as_string()
                             .ok()
                             .map(|s| s.to_string())
-                    })
-                    .or_else(|| Some(DEFAULT_DENY_REASON.to_string()));
+                    });
+                let reason = authored_reason
+                    .clone()
+                    .or_else(|| Some("Request blocked by gateway policy".to_string()));
                 return Ok((
-                    crate::policies::PolicyDecision { allow: false, reason },
+                    crate::policies::PolicyDecision {
+                        allow: false,
+                        reason,
+                        authored_reason,
+                    },
                     Some((policy_definition_id.clone(), *version, hash.clone())),
                 ));
             }
         }
 
         // Every member allowed.
-        Ok((crate::policies::PolicyDecision { allow: true, reason: None }, first_evidence))
+        Ok((
+            crate::policies::PolicyDecision {
+                allow: true,
+                reason: None,
+                authored_reason: None,
+            },
+            first_evidence,
+        ))
     }
 
     /// Evaluate the gateway-level policy set, returning just the decision.
@@ -755,7 +761,7 @@ mod tests {
         assert!(!decision.allow);
     }
 
-    async fn deny_reason_of(policy: &str) -> Option<String> {
+    async fn denial_of(policy: &str) -> crate::policies::PolicyDecision {
         let manager = GatewayPolicyManager::new();
         let gateway = create_test_gateway(
             "gw-reason",
@@ -773,7 +779,7 @@ mod tests {
             .evaluate_policy_decision("gw-reason", serde_json::json!({}))
             .unwrap();
         assert!(!decision.allow, "{policy}");
-        decision.reason
+        decision
     }
 
     #[tokio::test]
@@ -784,13 +790,24 @@ mod tests {
                 "package gateway.policy\ndefault allow = false\ndeny_reason := \"partner not admitted\"",
                 Some("partner not admitted"),
             ),
+            (
+                "a deny_reason equal to the default text",
+                "package gateway.policy\ndefault allow = false\ndeny_reason := \"Request blocked by gateway policy\"",
+                Some("Request blocked by gateway policy"),
+            ),
             ("no deny_reason", "package gateway.policy\ndefault allow = false", None),
             ("no allow", "package gateway.policy\nother := 1", None),
             ("a policy that does not compile", "package gateway.policy\nallow if {", None),
         ] {
-            let reason = deny_reason_of(policy).await;
-            assert!(reason.is_some(), "{case}: the decision keeps a reason for the audit");
-            assert_eq!(policy_authored_reason(reason.as_deref()), authored, "{case}");
+            let decision = denial_of(policy).await;
+            assert!(decision.reason.is_some(), "{case}: the decision keeps a reason for the audit");
+            assert_eq!(
+                decision
+                    .authored_reason
+                    .as_deref(),
+                authored,
+                "{case}"
+            );
         }
     }
 

@@ -34,6 +34,11 @@ pub struct PolicyDecision {
     /// Reason for the decision (if denied)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+
+    /// The policy's own `deny_reason`, when it set one. `reason` may instead hold
+    /// the evaluator's text; only this one belongs in an answer to a caller.
+    #[serde(skip)]
+    pub authored_reason: Option<String>,
 }
 
 /// Query base for agent-surface policies: `data.surface.policy`. A legacy
@@ -62,7 +67,11 @@ fn eval_surface_decision(engine: &mut Engine) -> Result<PolicyDecision, String> 
                             .map(|s| s.to_string())
                     })
             };
-            Ok(PolicyDecision { allow, reason })
+            Ok(PolicyDecision {
+                allow,
+                authored_reason: reason.clone(),
+                reason,
+            })
         }
         // Undefined `allow` (the query produced no value): the module does not
         // declare `package surface.policy`, or omits a `default allow`. That is a
@@ -79,6 +88,7 @@ fn eval_surface_decision(engine: &mut Engine) -> Result<PolicyDecision, String> 
                     "Surface policy produced no `allow` decision; it must declare `package surface.policy` and define `allow` (e.g. `default allow = false`)"
                         .to_string(),
                 ),
+                authored_reason: None,
             })
         }
         Err(e) => Err(e.to_string()),
@@ -273,6 +283,7 @@ impl OpaEngine {
                     None
                 }
             }),
+            authored_reason: decision.authored_reason,
         })
     }
 }

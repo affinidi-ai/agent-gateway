@@ -2428,8 +2428,7 @@ async fn evaluate_gateway_policy_for_fabric(
                     ..Default::default()
                 });
                 return Err(ForwardRefusal::GatewayPolicyDenied {
-                    reason: crate::policies::gateway_manager::policy_authored_reason(decision.reason.as_deref())
-                        .map(str::to_string),
+                    reason: decision.authored_reason,
                 });
             }
             Err(e) => {
@@ -3189,7 +3188,9 @@ async fn enrich_and_evaluate_surface_policies(
                         policy_content_hash: channel_opa_hash.as_deref(),
                         ..Default::default()
                     });
-                    return Err(ForwardRefusal::SurfacePolicyDenied { reason: decision.reason });
+                    return Err(ForwardRefusal::SurfacePolicyDenied {
+                        reason: decision.authored_reason,
+                    });
                 }
                 Err(e) => {
                     channel_warn!(config_id, "GW2: Surface-level OPA policy evaluation error (denying request): {}", e);
