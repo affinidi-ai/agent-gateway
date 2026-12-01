@@ -822,7 +822,7 @@ async fn serve_token_endpoint(
             // A server fault or a store that cannot record (`503`) is `error`;
             // every client-side rejection (bad client, policy/target/scope/grant
             // denial, a client over its limit, malformed request) is `denied`.
-            let result = if matches!(e, StsError::ServerError(_) | StsError::TemporarilyUnavailable(_)) {
+            let result = if matches!(e, StsError::ServerError(_) | StsError::TemporarilyUnavailable(..)) {
                 "error"
             } else {
                 "denied"
@@ -1698,9 +1698,11 @@ fn presentation_not_admitted(refusal: crate::identity::ssi::vp_replay::VpRefusal
     match refusal {
         VpRefusal::Duplicate => StsError::InvalidGrant(VP_REPLAY_REFUSED.to_string()),
         VpRefusal::Unsupported => StsError::InvalidGrant(VP_PROOF_UNSUPPORTED.to_string()),
-        VpRefusal::HolderLimit => StsError::TooManyRequests("too many VP subject tokens".to_string()),
+        VpRefusal::HolderLimit => {
+            StsError::TooManyRequests("too many VP subject tokens".to_string(), refusal.retry_after())
+        }
         VpRefusal::Unavailable | VpRefusal::TotalLimit => {
-            StsError::TemporarilyUnavailable("VP subject tokens cannot be recorded".to_string())
+            StsError::TemporarilyUnavailable("VP subject tokens cannot be recorded".to_string(), refusal.retry_after())
         }
     }
 }
@@ -2248,6 +2250,7 @@ mod tests {
             Some("did:web:another-gateway.example"),
             None,
             Some("urn:agent-gateway:label:answer"),
+            Some(crate::identity::vc_issuer::AUDIT_ONLY_VP_DOMAIN),
             Some("https://sts.example"),
         ] {
             match vp_subject_token_for(domain, "did:web:alias.example").await {
@@ -5040,14 +5043,34 @@ mod tests {
         assert_eq!(unsupported.description(), VP_PROOF_UNSUPPORTED);
         assert_eq!(unsupported.http_status(), axum::http::StatusCode::BAD_REQUEST);
 
+        let retry_after = |error: StsError| {
+            error
+                .into_response()
+                .headers()
+                .get(header::RETRY_AFTER)
+                .map(|value| {
+                    value
+                        .to_str()
+                        .unwrap()
+                        .to_string()
+                })
+        };
+        assert_eq!(retry_after(replayed), None);
+        assert_eq!(retry_after(unsupported), None);
+
         let over_limit = presentation_not_admitted(VpRefusal::HolderLimit);
         assert_eq!(over_limit.error_code(), "temporarily_unavailable");
         assert_eq!(over_limit.http_status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(retry_after(over_limit).as_deref(), Some("420"));
 
-        for refusal in [VpRefusal::TotalLimit, VpRefusal::Unavailable] {
+        for (refusal, seconds) in [
+            (VpRefusal::TotalLimit, crate::identity::ssi::vp_replay::RECORD_SECS),
+            (VpRefusal::Unavailable, crate::identity::ssi::vp_replay::UNAVAILABLE_RETRY_SECS),
+        ] {
             let unrecorded = presentation_not_admitted(refusal);
             assert_eq!(unrecorded.error_code(), "temporarily_unavailable", "{refusal:?}");
             assert_eq!(unrecorded.http_status(), axum::http::StatusCode::SERVICE_UNAVAILABLE, "{refusal:?}");
+            assert_eq!(retry_after(unrecorded), Some(seconds.to_string()), "{refusal:?}");
         }
     }
 
@@ -5091,5 +5114,132 @@ mod tests {
                 .err(),
             Some(StsError::InvalidGrant(VP_REPLAY_REFUSED.to_string()))
         );
+    }
+
+    /// VP verifier mock that answers one presentation with `presented`.
+    struct PresentingVpVerifier {
+        vp: &'static str,
+        sub: &'static str,
+        presented: crate::identity::ssi::vp_replay::Presented,
+    }
+
+    #[async_trait::async_trait]
+    impl StsVpVerifier for PresentingVpVerifier {
+        async fn verify_vp(
+            &self,
+            vp: &str,
+        ) -> Result<VerifiedAssertion, StsError> {
+            if vp != self.vp {
+                return Err(StsError::InvalidGrant("unknown test vp".to_string()));
+            }
+            Ok(VerifiedAssertion {
+                presented: self.presented.clone(),
+                ..VerifiedAssertion::named_by_sub(json!({ "sub": self.sub }))
+            })
+        }
+    }
+
+    /// Signer that fails its first signature and signs every later one.
+    struct FailsOnceSigner {
+        failed: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl StsSigner for FailsOnceSigner {
+        async fn issuer(&self) -> Result<String, StsError> {
+            Ok("did:webvh:example:gw".to_string())
+        }
+        async fn sign(
+            &self,
+            claims: &Value,
+        ) -> Result<String, StsError> {
+            if !self
+                .failed
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(StsError::ServerError("signing failed".to_string()));
+            }
+            Ok(serde_json::to_string(claims).unwrap())
+        }
+        async fn sign_id_jag(
+            &self,
+            claims: &Value,
+        ) -> Result<String, StsError> {
+            self.sign(claims).await
+        }
+        async fn public_jwks(&self) -> Result<Value, StsError> {
+            Ok(json!({ "keys": [] }))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_vp_actor_token_is_claimed_and_refused_when_presented_again() {
+        let _store = crate::storage::single_use::use_on_this_thread(Some(
+            crate::storage::single_use::SingleUseStore::in_memory(),
+        ));
+        let mut record = base_record();
+        record.allow_impersonation = true;
+        let mut claims = HashMap::new();
+        claims.insert("subject-tok".to_string(), json!({ "sub": "did:example:user" }));
+        let state = StsState {
+            vp_verifier: Arc::new(PresentingVpVerifier {
+                vp: "actor-vp",
+                sub: "did:example:actor-agent",
+                presented: crate::identity::ssi::vp_replay::fresh_presented("did:example:actor-agent"),
+            }),
+            ..state_with(claims, client(record, Some("s3cret")))
+        };
+        let exchange_with_actor_vp = || {
+            let mut form = exchange_form();
+            form.actor_token = Some("actor-vp".to_string());
+            form.actor_token_type = Some(TOKEN_TYPE_VP.to_string());
+            form
+        };
+
+        let first = dispatch(&state, &HeaderMap::new(), exchange_with_actor_vp())
+            .await
+            .expect("the first exchange with the actor presentation succeeds");
+        let minted: Value = serde_json::from_str(&first.access_token).unwrap();
+        assert_eq!(minted["act"]["sub"], "did:example:actor-agent");
+
+        let again = dispatch(&state, &HeaderMap::new(), exchange_with_actor_vp())
+            .await
+            .unwrap_err();
+        assert_eq!(again, StsError::InvalidGrant(VP_REPLAY_REFUSED.to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_vp_subject_token_whose_exchange_failed_at_signing_can_be_presented_again() {
+        let _store = crate::storage::single_use::use_on_this_thread(Some(
+            crate::storage::single_use::SingleUseStore::in_memory(),
+        ));
+        let state = StsState {
+            signer: Arc::new(FailsOnceSigner {
+                failed: std::sync::atomic::AtomicBool::new(false),
+            }),
+            vp_verifier: Arc::new(PresentingVpVerifier {
+                vp: "subject-vp",
+                sub: "did:example:agent",
+                presented: crate::identity::ssi::vp_replay::fresh_presented("did:example:agent"),
+            }),
+            ..state_with(HashMap::new(), client(base_record(), Some("s3cret")))
+        };
+        let exchange_with_vp = || {
+            let mut form = exchange_form();
+            form.subject_token = Some("subject-vp".to_string());
+            form.subject_token_type = Some(TOKEN_TYPE_VP.to_string());
+            form
+        };
+
+        let failed = dispatch(&state, &HeaderMap::new(), exchange_with_vp())
+            .await
+            .unwrap_err();
+        assert_eq!(failed, StsError::ServerError("signing failed".to_string()));
+
+        let resp = dispatch(&state, &HeaderMap::new(), exchange_with_vp())
+            .await
+            .expect("the presentation was given back when signing failed, so it is accepted again");
+        let minted: Value = serde_json::from_str(&resp.access_token).unwrap();
+        assert_eq!(minted["sub"], "did:example:agent");
     }
 }

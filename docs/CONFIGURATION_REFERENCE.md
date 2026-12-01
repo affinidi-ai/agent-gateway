@@ -509,9 +509,11 @@ the gateway refuses to start when `[mcp.continuations]` keeps continuations in D
 this store is on disk, since a payment voided on one node would still pay on another. A `table`
 that is not 3 to 255 letters, digits, `_`, `-` or `.` stops the gateway from starting.
 
-The proofs of admitted agent presentations are also recorded here, in this node's memory only:
-never in the journals or in DynamoDB, so a restart forgets them (see [Identity presentation
-receiver and single use](SOURCE_AUTH.md#identity-presentation-receiver-and-single-use)). Their
+The proofs of admitted agent presentations are not kept in this store but in a record in this
+node's memory: never in the journals or in DynamoDB, so a restart forgets them (see [Identity
+presentation receiver and single use](SOURCE_AUTH.md#identity-presentation-receiver-and-single-use)).
+This store only gates them: while a disk store does not hold its journals, every claim is refused
+with `503`. Their
 limits, 250,000 records in total and 25,000 per holder DID within 420 seconds, are fixed, with no
 setting, and counted per node: after a restart, or on another active node, a copy of a presentation
 still within its lifetime (at most 7 minutes) can be used once more at the receiver it names.

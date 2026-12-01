@@ -187,7 +187,7 @@ lazy_static! {
         let opts = Opts::new(
             names::VP_PRESENTATION_REFUSED_TOTAL,
             "Agent presentations refused (reason = replay|domain_missing|domain_wrong|domain_label|lifetime|\
-             store_unavailable|limit_total|limit_holder)",
+             store_unavailable|limit_total|limit_holder|suite)",
         );
         let counter = IntCounterVec::new(opts, &["flow", "reason"]).unwrap();
         REGISTRY.register(Box::new(counter.clone())).unwrap();

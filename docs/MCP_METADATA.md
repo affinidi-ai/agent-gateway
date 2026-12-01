@@ -400,8 +400,9 @@ issuer must be one of the sending connection's issuers: the paired gateway's
 attested issuer DID or an issuer DID the operator trusts for that connection
 (see "Peer issuer DIDs" in `AGENTS.md`); a caller-supplied HTTP header is not a
 substitute.
-The verified context is reused so a challenge is not consumed twice, and a request that verifies
-the same VP twice makes one claim.
+A request that verifies the same VP twice makes one claim. An MCP Transit Point verifies no
+caller VP: it is not the VP's receiver, so it passes the VP on to an http(s) destination for that
+destination to verify, and removes it before a `fabric://` hop.
 
 Extracting declaration data for policy is not cryptographic verification.
 Verified identity provenance remains separate. Configured raw identity payloads

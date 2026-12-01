@@ -279,9 +279,9 @@ fn proof_domains(proof: &Value) -> Result<Vec<String>> {
     }
 }
 
-/// Checks one VP proof's lifetime and returns when it expires: its `expires`, or its `created`
-/// plus the VP lifetime when it has none.
-fn verify_vp_proof_lifetime(proof: &Value) -> Result<DateTime<Utc>> {
+/// Checks one VP proof's lifetime: its `expires`, or its `created` plus the VP lifetime when it
+/// has none, must not have passed.
+fn verify_vp_proof_lifetime(proof: &Value) -> Result<()> {
     let now = Utc::now();
     let skew = Duration::seconds(VP_CLOCK_SKEW_SECONDS);
 
@@ -323,7 +323,7 @@ fn verify_vp_proof_lifetime(proof: &Value) -> Result<DateTime<Utc>> {
                 );
             }
         }
-        return Ok(expires_dt);
+        return Ok(());
     }
 
     // Proofs without expires are bounded by their signed created timestamp instead.
@@ -337,11 +337,10 @@ fn verify_vp_proof_lifetime(proof: &Value) -> Result<DateTime<Utc>> {
     if created_dt > now + skew {
         anyhow::bail!("VP proof is created in the future (created: {})", created);
     }
-    let expires_dt = created_dt + Duration::minutes(VP_LIFETIME_MINUTES);
-    if now > expires_dt {
+    if now > created_dt + Duration::minutes(VP_LIFETIME_MINUTES) {
         anyhow::bail!("VP proof has expired (created: {}, no expires)", created);
     }
-    Ok(expires_dt)
+    Ok(())
 }
 
 /// Notes a credential that names a status list. The gateway does not resolve
@@ -1042,9 +1041,9 @@ impl LocalVerifier {
         // Replay bindings come from the holder's proof. `proofs_of` guarantees
         // at least one, every proof's signature was verified above (one suite
         // per document), and the first is the holder proof in every shape the
-        // gateway produces or accepts; the caller compares these against what
-        // it challenged with, so a presentation whose binding does not match is
-        // refused there.
+        // gateway produces or accepts. The caller checks the domains against
+        // the receivers it expects and refuses any challenge, since this
+        // gateway issues none.
         let proof = &proofs[0];
         let domains = proof_domains(proof)?;
         let challenge = proof
@@ -1859,8 +1858,7 @@ mod tests {
     #[test]
     fn proof_lifetime_accepts_expires_within_the_cap() {
         let expires = Utc::now() + Duration::minutes(VP_LIFETIME_MINUTES) + Duration::seconds(60);
-        let expires_at = verify_vp_proof_lifetime(&json!({ "expires": expires.to_rfc3339() })).unwrap();
-        assert_eq!(expires_at, expires);
+        assert!(verify_vp_proof_lifetime(&json!({ "expires": expires.to_rfc3339() })).is_ok());
     }
 
     #[tokio::test]
@@ -1897,11 +1895,10 @@ mod tests {
 
     #[test]
     fn proof_lifetime_without_expires_is_bounded_by_created() {
-        let fresh = Utc::now() - Duration::minutes(1);
-        let expires_at = verify_vp_proof_lifetime(&json!({ "created": fresh.to_rfc3339() })).unwrap();
-        assert_eq!(expires_at, fresh + Duration::minutes(VP_LIFETIME_MINUTES));
+        let within = Utc::now() - Duration::minutes(VP_LIFETIME_MINUTES) + Duration::seconds(5);
+        assert!(verify_vp_proof_lifetime(&json!({ "created": within.to_rfc3339() })).is_ok());
 
-        let stale = (Utc::now() - Duration::minutes(VP_LIFETIME_MINUTES + 1)).to_rfc3339();
+        let stale = (Utc::now() - Duration::minutes(VP_LIFETIME_MINUTES) - Duration::seconds(5)).to_rfc3339();
         let err = verify_vp_proof_lifetime(&json!({ "created": stale })).unwrap_err();
         assert!(
             err.to_string()

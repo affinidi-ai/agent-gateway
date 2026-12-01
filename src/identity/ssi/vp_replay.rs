@@ -1,9 +1,9 @@
 //! Single use of agent presentations. Each admitted presentation proof is
-//! recorded in the single-use store ([`Namespace::VpProof`], held in memory)
-//! for [`RECORD_SECS`] from its claim, longer than any proof verified at the
-//! claim stays valid, so the same proof is refused when it is presented again.
-//! Claims are bounded by a total limit and a per-holder limit, both counted on
-//! this node.
+//! recorded in this node's memory for [`RECORD_SECS`] from its claim, longer
+//! than any proof verified at the claim stays valid, so the same proof is
+//! refused when it is presented again. Claims are bounded by a total limit and
+//! a per-holder limit, both counted on this node, and are refused while the
+//! single-use store does not hold its journals.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -14,10 +14,19 @@ use sha2::{Digest, Sha256};
 
 use super::verifier::VP_CLOCK_SKEW_SECONDS;
 use super::vp_issuer::VP_LIFETIME_MINUTES;
-use crate::storage::single_use::{self, Namespace};
+use crate::storage::single_use;
 
 /// How long a holder's claim counts against its limit.
-const HOLDER_WINDOW_SECS: u64 = 420;
+pub(crate) const HOLDER_WINDOW_SECS: u64 = 420;
+
+/// How long a caller refused because the record cannot take claims is told to
+/// wait: how often a node waiting for the single-use journals tries to take
+/// them over.
+pub(crate) const UNAVAILABLE_RETRY_SECS: u64 = 5;
+
+/// How often expired records and ended windows are dropped and the record
+/// count is published, beside the pruning each claim does.
+const PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// How long a claim records its proofs: the VP lifetime plus the clock skew on
 /// each side.
@@ -281,6 +290,20 @@ impl VpRefusal {
             Self::Unsupported => VpRefusalReason::Suite,
         }
     }
+
+    /// The seconds after which a request refused for this reason may be
+    /// tried again: the holder window for a holder over its limit, the life
+    /// of a record for a full record, and [`UNAVAILABLE_RETRY_SECS`] for a
+    /// record that cannot take claims. `None` for a refusal a retry does not
+    /// clear.
+    pub fn retry_after(self) -> Option<u64> {
+        match self {
+            Self::HolderLimit => Some(HOLDER_WINDOW_SECS),
+            Self::TotalLimit => Some(RECORD_SECS),
+            Self::Unavailable => Some(UNAVAILABLE_RETRY_SECS),
+            Self::Duplicate | Self::Unsupported => None,
+        }
+    }
 }
 
 /// Why an agent presentation was refused, as counted by
@@ -416,9 +439,26 @@ pub async fn admit(
 
 static REPLAY: OnceLock<VpReplay> = OnceLock::new();
 
-/// Opens this process's replay record. It is opened once; later calls keep it.
+/// Opens this process's replay record and, inside a runtime, starts dropping
+/// its expired records every [`PRUNE_INTERVAL`], so the published record count
+/// follows them without waiting for a claim. It is opened once; later calls
+/// keep it.
 pub fn install() {
-    REPLAY.get_or_init(|| VpReplay::new(VpReplayLimits::default()));
+    let mut opened = false;
+    let replay = REPLAY.get_or_init(|| {
+        opened = true;
+        VpReplay::new(VpReplayLimits::default())
+    });
+    if let (true, Ok(runtime)) = (opened, tokio::runtime::Handle::try_current()) {
+        runtime.spawn(async move {
+            let mut interval = tokio::time::interval(PRUNE_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                replay.prune_expired(unix_now());
+            }
+        });
+    }
 }
 
 #[cfg(not(test))]
@@ -428,16 +468,18 @@ fn global() -> Option<&'static VpReplay> {
 
 #[cfg(test)]
 thread_local! {
-    static THREAD_REPLAY: std::cell::RefCell<Option<&'static VpReplay>> = const { std::cell::RefCell::new(None) };
+    static THREAD_REPLAY: std::cell::RefCell<Option<Option<&'static VpReplay>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-/// The record [`use_limits_on_this_thread`] set on this thread, or else the one
-/// every test shares, opened on first use.
+/// The record [`use_limits_on_this_thread`] set on this thread, none after
+/// [`use_no_record_on_this_thread`], or else the one every test shares, opened
+/// on first use.
 #[cfg(test)]
 fn global() -> Option<&'static VpReplay> {
     THREAD_REPLAY
         .with(|replay| *replay.borrow())
-        .or_else(|| Some(REPLAY.get_or_init(|| VpReplay::new(VpReplayLimits::default()))))
+        .unwrap_or_else(|| Some(REPLAY.get_or_init(|| VpReplay::new(VpReplayLimits::default()))))
 }
 
 /// Makes admissions on this thread use an empty record with `limits` until the
@@ -447,13 +489,24 @@ fn global() -> Option<&'static VpReplay> {
 #[cfg(test)]
 pub(crate) fn use_limits_on_this_thread(limits: VpReplayLimits) -> ThreadReplayGuard {
     let replay: &'static VpReplay = Box::leak(Box::new(VpReplay::new(limits)));
+    use_on_this_thread(Some(replay))
+}
+
+/// Makes admissions on this thread find no record open until the guard drops.
+#[cfg(test)]
+pub(crate) fn use_no_record_on_this_thread() -> ThreadReplayGuard {
+    use_on_this_thread(None)
+}
+
+#[cfg(test)]
+fn use_on_this_thread(replay: Option<&'static VpReplay>) -> ThreadReplayGuard {
     let previous = THREAD_REPLAY.with(|current| current.replace(Some(replay)));
     ThreadReplayGuard { previous }
 }
 
 #[cfg(test)]
 pub(crate) struct ThreadReplayGuard {
-    previous: Option<&'static VpReplay>,
+    previous: Option<Option<&'static VpReplay>>,
 }
 
 #[cfg(test)]
@@ -499,24 +552,6 @@ impl Default for VpReplayLimits {
 pub struct VpReplay {
     limits: VpReplayLimits,
     budget: Mutex<Budget>,
-}
-
-/// A claim's reserved keys, of which the first `recorded` are in the store.
-/// Dropped before the claim completes, as when its future is cancelled, it
-/// forgets those records and unreserves the keys.
-struct PendingClaim<'a> {
-    replay: &'a VpReplay,
-    keys: Vec<[u8; 32]>,
-    recorded: usize,
-}
-
-impl Drop for PendingClaim<'_> {
-    fn drop(&mut self) {
-        if !self.keys.is_empty() {
-            self.replay
-                .forget(&self.keys[..self.recorded], &self.keys);
-        }
-    }
 }
 
 impl VpReplay {
@@ -571,37 +606,20 @@ impl VpReplay {
             tracing::error!("Refusing an agent presentation: its record expiry is out of range");
             return Err(VpRefusal::Unavailable);
         };
-        let store = match single_use::global() {
-            Ok(store) => store,
+        match single_use::global() {
+            Ok(store) if store.holds_journals().await => {}
+            Ok(_) => {
+                tracing::error!("Refusing an agent presentation: the single-use store does not hold its journals");
+                return Err(VpRefusal::Unavailable);
+            }
             Err(error) => {
                 tracing::error!(%error, "Refusing an agent presentation: the single-use store is not open");
                 return Err(VpRefusal::Unavailable);
             }
-        };
+        }
         let holder: [u8; 32] = Sha256::digest(holder.as_bytes()).into();
         self.reserve(&keys, &holder, now, expires_at)?;
-        let mut pending = PendingClaim {
-            replay: self,
-            keys,
-            recorded: 0,
-        };
-        while pending.recorded < pending.keys.len() {
-            let digest = pending.keys[pending.recorded];
-            match store
-                .record_unique(Namespace::VpProof, &digest, expires_at, now)
-                .await
-            {
-                Ok(true) => pending.recorded += 1,
-                Ok(false) => return Err(VpRefusal::Duplicate),
-                Err(error) => {
-                    tracing::error!(%error, "Refusing an agent presentation the single-use store could not record");
-                    return Err(VpRefusal::Unavailable);
-                }
-            }
-        }
-        Ok(VpAdmission {
-            keys: std::mem::take(&mut pending.keys),
-        })
+        Ok(VpAdmission { keys })
     }
 
     /// Forgets the proofs `admission` recorded, so their next use is a first
@@ -610,24 +628,21 @@ impl VpReplay {
         &self,
         admission: VpAdmission,
     ) {
-        self.forget(&admission.keys, &admission.keys);
+        self.unreserve(&admission.keys);
     }
 
-    /// Forgets `recorded` in the store, then unreserves `reserved`.
-    fn forget(
+    /// Drops every record expired at `now` and every claim whose window ended,
+    /// and publishes the record count.
+    fn prune_expired(
         &self,
-        recorded: &[[u8; 32]],
-        reserved: &[[u8; 32]],
+        now: u64,
     ) {
-        if let Ok(store) = single_use::global() {
-            for digest in recorded {
-                store.forget_in_background(Namespace::VpProof, digest);
-            }
-        }
-        self.unreserve(reserved);
+        let mut budget = self.lock();
+        budget.prune(now, usize::MAX);
+        budget.publish();
     }
 
-    /// Counts `keys` against the limits for `holder`, or refuses them all.
+    /// Records `keys` for `holder` within the limits, or refuses them all.
     fn reserve(
         &self,
         keys: &[[u8; 32]],
@@ -680,9 +695,9 @@ fn deduplicate(keys: &[VpReplayKey]) -> Vec<[u8; 32]> {
     digests
 }
 
-/// This node's count of live proof records, and of each holder's claims
-/// within [`HOLDER_WINDOW_SECS`]. Holders are counted by the SHA-256 of their
-/// identifier.
+/// This node's live proof records, each until its expiry, and its count of
+/// each holder's claims within [`HOLDER_WINDOW_SECS`]. Holders are counted by
+/// the SHA-256 of their identifier.
 #[derive(Default)]
 struct Budget {
     expiries: HashMap<[u8; 32], u64>,
@@ -748,7 +763,8 @@ impl Budget {
     }
 
     /// Drops up to `limit` records expired at `now` and up to `limit` claims
-    /// whose window ended. Any left over are dropped by later claims.
+    /// whose window ended. Any left over are dropped by later claims or the
+    /// next [`VpReplay::prune_expired`].
     fn prune(
         &mut self,
         now: u64,
@@ -940,34 +956,71 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_claim_dropped_before_it_completes_leaves_nothing_recorded() {
+    async fn a_claim_is_refused_while_the_single_use_store_does_not_hold_its_journals() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SingleUseStore::open(&single_use::SingleUseStoreConfig::Disk {}, dir.path(), None, NOW)
+            .await
+            .expect("a disk store");
+        store.step_down().await;
+        let _store = use_on_this_thread(Some(store));
+        let replay = replay(10, 10);
+
+        assert_eq!(claim(&replay, &[key(6)], "did:example:a", NOW).await, Err(VpRefusal::Unavailable));
+
+        assert!(
+            single_use::global()
+                .expect("the thread's store")
+                .take_over(NOW)
+                .await
+                .expect("the journals are free")
+        );
+        assert_eq!(claim(&replay, &[key(6)], "did:example:a", NOW).await, Ok(vec![[6; 32]]));
+    }
+
+    #[tokio::test]
+    async fn a_presentation_is_refused_when_no_replay_record_is_open() {
+        const FLOW: &str = "test_no_replay_record";
+        let _store = own_store();
+        let _record = use_no_record_on_this_thread();
+        let refused = || {
+            crate::metrics::backends::prometheus::VP_PRESENTATION_REFUSED
+                .with_label_values(&[FLOW, VpRefusalReason::StoreUnavailable.as_str()])
+                .get()
+        };
+        let before = refused();
+
+        assert!(matches!(admit(FLOW, &fresh_presented("did:example:a")).await, Err(VpRefusal::Unavailable)));
+        assert_eq!(refused(), before + 1);
+    }
+
+    #[tokio::test]
+    async fn the_periodic_prune_drops_expired_records_and_ended_windows_only() {
         let _store = own_store();
         let replay = replay(10, 10);
-        let holder: [u8; 32] = Sha256::digest(b"did:example:a").into();
-        let store = single_use::global().expect("the thread's store");
-        for (byte, recorded) in [(6_u8, 0_usize), (7, 1)] {
-            let digest = [byte; 32];
-            replay
-                .reserve(&[digest], &holder, NOW, NOW + RECORD_SECS)
-                .expect("reserved");
-            if recorded == 1 {
-                assert_eq!(
-                    store
-                        .record_unique(Namespace::VpProof, &digest, NOW + RECORD_SECS, NOW)
-                        .await
-                        .ok(),
-                    Some(true)
-                );
-            }
+        assert_eq!(claim(&replay, &[key(1)], "did:example:a", NOW).await, Ok(vec![[1; 32]]));
+        assert_eq!(claim(&replay, &[key(2)], "did:example:a", NOW + 100).await, Ok(vec![[2; 32]]));
 
-            drop(PendingClaim {
-                replay: &replay,
-                keys: vec![digest],
-                recorded,
-            });
+        replay.prune_expired(NOW + RECORD_SECS);
 
-            assert_eq!(claim(&replay, &[key(byte)], "did:example:a", NOW).await, Ok(vec![digest]));
-        }
+        let budget = replay.lock();
+        assert_eq!(
+            budget
+                .expiries
+                .keys()
+                .collect::<Vec<_>>(),
+            vec![&[2; 32]]
+        );
+        assert_eq!(budget.windows.len(), 0, "both holder windows ended");
+        assert!(budget.per_holder.is_empty());
+    }
+
+    #[test]
+    fn a_refusal_a_retry_can_clear_says_when_to_retry() {
+        assert_eq!(VpRefusal::HolderLimit.retry_after(), Some(HOLDER_WINDOW_SECS));
+        assert_eq!(VpRefusal::TotalLimit.retry_after(), Some(RECORD_SECS));
+        assert_eq!(VpRefusal::Unavailable.retry_after(), Some(UNAVAILABLE_RETRY_SECS));
+        assert_eq!(VpRefusal::Duplicate.retry_after(), None);
+        assert_eq!(VpRefusal::Unsupported.retry_after(), None);
     }
 
     #[test]

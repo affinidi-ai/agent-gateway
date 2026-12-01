@@ -36,6 +36,55 @@ changes:
         `fabric://` Transit Point the peer gateway is looked up once, so the presentation names the
         gateway the request is sent to.
   fixed:
+    - timestamp: '2026-12-01T09:00:00Z'
+      title: Refuse an audit-only agent presentation as a reserved label everywhere
+      description: >-
+        A presentation whose `domain` is `urn:affinidi:audit-only`, a copy taken from the VP Audit
+        Log, is refused as a reserved label at every site and counted as `domain_label`. An A2A or
+        AP2 Access Point now refuses the request with 422 instead of serving it without a caller
+        identity, and the token exchange answers `invalid_grant` with its fixed receiver text.
+    - timestamp: '2026-12-01T09:00:00Z'
+      title: Send Retry-After on agent presentation 429 and 503 refusals
+      description: >-
+        A presentation refused because its holder is over its limit (429), the record is full or
+        the record cannot be written (503) carries `Retry-After`: 420, 540 and 5 seconds.
+    - timestamp: '2026-12-01T10:00:00Z'
+      title: Write no vp_injected record for a request refused before it is sent
+      description: >-
+        A presentation the gateway signs for its Target is recorded as `vp_injected` only once the
+        request passes its payment gate. A request refused before it is sent, for a presentation
+        already used, a refused payment, an open circuit breaker or, on a Fabric send, a refused
+        Target authentication, leaves no `vp_injected` record for a presentation that never left.
+    - timestamp: '2026-12-01T11:00:00Z'
+      title: Give back the presentation and payment when a Fabric stream never opens
+      description: >-
+        A modern request whose Fabric stream to the remote gateway could not be opened never left
+        the gateway, so its presentation claim and payment are given back and the caller can
+        resend it. A stream that failed after it opened keeps them, since the peer may have acted.
+    - timestamp: '2026-12-01T11:00:00Z'
+      title: Record a Fabric binding presentation as received only once admitted
+      description: >-
+        On Fabric receive the `vp_injected` record (`request_path_fabric_received`) is written only
+        once the request is admitted, so a replayed copy, refused with 422, or a request a policy
+        denies, is no longer recorded as received. The binding presentation is also verified once
+        per request instead of twice.
+    - timestamp: '2026-12-01T10:00:00Z'
+      title: Count Fabric binding presentation lifetime refusals on fabric_request
+      description: >-
+        An identity binding presentation on a Fabric request that fails verification for its
+        lifetime is counted in `agent_gateway_vp_presentation_refused_total` as `lifetime` on
+        `fabric_request`, as Access Point refusals are.
+    - timestamp: '2026-12-01T09:00:00Z'
+      title: Drop expired presentation records from the records gauge every minute
+      description: >-
+        `agent_gateway_vp_proof_records` is also updated every 60 seconds as expired records are
+        dropped, so a quiet node no longer reports records that have expired.
+    - timestamp: '2026-12-01T09:00:00Z'
+      title: Drop a trailing dot from the host in a signed presentation domain
+      description: >-
+        The `domain` the gateway signs for an `http` or `https` destination is normalised as
+        receivers normalise it, so a Target configured with a trailing-dot host gets its origin
+        without the dot.
     - timestamp: '2026-11-30T22:00:00Z'
       title: Keep a paid request's idempotency key across newly signed presentations
       description: >-
@@ -121,7 +170,8 @@ changes:
         accepted after a refusal that took no money (402, 429 or 503), after a payment given back,
         after a request that ended before it reached the Target (the payment continuation could
         not be recorded, the request could not be prepared, the circuit breaker was open, a Target
-        bound by external consent had no grant to send, the Target connection failed, a request
+        bound by external consent had no grant to send, the connection to a direct HTTP Target
+        failed (a proxy Target keeps the claim when its backend refuses the connection), a request
         over Fabric failed because the remote gateway was not connected, its stream peer did not
         match or the message could not be handed to the mediator, or a request whose credential
         delegation could not continue was answered 503 before forwarding, paid or not), and after
@@ -141,3 +191,26 @@ changes:
         identity, or a Transit Point with its own `managed_identity`. Otherwise the request
         carries none. Migration: pass-through deployments that relied on the caller's presentation
         reaching the peer must turn on `inject_vp` and have an inbound identity resolve.
+    - timestamp: '2026-11-30T23:30:00Z'
+      title: Send no agent presentation to a destination that names no receiver
+      description: >-
+        A presentation the gateway signs must name its receiver, so it is not signed for a
+        destination that has none. A Transit Point that signs a presentation for its destination
+        now answers 500 (identity injection failed) instead of forwarding when the destination is
+        a `fabric://` peer this gateway cannot resolve (unknown gateway, listener not running) or
+        a scheme other than `http`, `https`, `fabric://` and `proxy://`. A Target that is not
+        `http` or `https` gets no presentation, and an answer sent back over Fabric carries none
+        when the request names no sender DID. Migration: point Transit Points that inject a
+        presentation at an `http(s)` destination or a connected `fabric://` peer.
+    - timestamp: '2026-11-30T23:00:00Z'
+      title: Stop checking a caller's agent presentation at an MCP Transit Point
+      description: >-
+        An MCP Transit Point no longer verifies the agent Verifiable Presentation in its managed
+        agent's MCP `_meta`, and no longer refuses an invalid one with 422 ("Invalid MCP identity
+        presentation"). The gateway is not that presentation's receiver: like an A2A Transit
+        Point, it passes the presentation on unchanged to an `http` or `https` destination,
+        removes it before a `fabric://` hop, and signs its own when `inject_vp` or the Transit
+        Point's identity applies. The Transit Point also stops writing `identity_binding_verified`
+        and `identity_binding_failed` records, including the `absent` one every request without a
+        presentation wrote. Migration: a destination that relied on the Transit Point refusing an
+        invalid presentation must verify it itself.

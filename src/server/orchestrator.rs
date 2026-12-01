@@ -1026,17 +1026,22 @@ pub async fn run_axum_proxy(
                 .map(|continuations| &continuations.storage),
         )?;
         let dynamodb = match config {
-            crate::storage::single_use::SingleUseStoreConfig::Dynamodb { .. } => Some(
-                crate::storage::dynamodb_generic_repository::build_dynamodb_client(
-                    bootstrap_config
-                        .aws_region
-                        .as_deref(),
-                    bootstrap_config
-                        .aws_profile
-                        .as_deref(),
+            crate::storage::single_use::SingleUseStoreConfig::Dynamodb { .. } => {
+                warn!(
+                    "Agent presentation replay records are per node: they are kept in this node's memory, not in DynamoDB, so other nodes do not see them"
+                );
+                Some(
+                    crate::storage::dynamodb_generic_repository::build_dynamodb_client(
+                        bootstrap_config
+                            .aws_region
+                            .as_deref(),
+                        bootstrap_config
+                            .aws_profile
+                            .as_deref(),
+                    )
+                    .await?,
                 )
-                .await?,
-            ),
+            }
             crate::storage::single_use::SingleUseStoreConfig::Disk {} => None,
         };
         let dir = crate::storage::single_use::journal_dir(&bootstrap_config.storage_paths);

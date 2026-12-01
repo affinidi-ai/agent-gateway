@@ -85,8 +85,12 @@ pub(crate) enum FabricForwardError {
     ReplyNotReceived(String),
     #[error("Unexpected message type from remote gateway: {0}")]
     UnexpectedResponse(String),
+    /// The stream was not opened, so nothing of the request was sent.
     #[error("Modern Fabric streaming is unavailable")]
     StreamingUnavailable,
+    /// The stream was opened and then failed: the request may have been sent.
+    #[error("The Fabric stream to the remote gateway failed")]
+    StreamFailed,
     #[error("The remote surface serves legacy MCP only")]
     RemoteLegacyOnly,
     #[error("A Fabric stream cap is full")]
@@ -111,8 +115,9 @@ impl FabricForwardError {
     }
 
     /// Whether the request was never handed to the mediator, so the remote
-    /// gateway cannot have received it. A reply that could not be picked up
-    /// and a full stream cap are not: the request may have been sent.
+    /// gateway cannot have received it; a stream that could not be opened is
+    /// one. A reply that could not be picked up, a full stream cap and a
+    /// stream that failed once opened are not: the request may have been sent.
     pub(crate) fn was_never_dispatched(&self) -> bool {
         matches!(
             self,
@@ -121,6 +126,7 @@ impl FabricForwardError {
                 | Self::GatewayDidNotFound(_)
                 | Self::PeerDidMismatch(_)
                 | Self::SendFailed(_)
+                | Self::StreamingUnavailable
         )
     }
 }
@@ -659,10 +665,10 @@ fn stream_failure(
         super::fabric_stream::wire::StreamErrorCode::DeadlineExceeded => {
             (FabricForwardError::NoResponse(gateway_id.to_string()), false)
         }
-        super::fabric_stream::wire::StreamErrorCode::StaleOffer => (FabricForwardError::StreamingUnavailable, true),
+        super::fabric_stream::wire::StreamErrorCode::StaleOffer => (FabricForwardError::StreamFailed, true),
         super::fabric_stream::wire::StreamErrorCode::LegacyOnly => (FabricForwardError::RemoteLegacyOnly, false),
         super::fabric_stream::wire::StreamErrorCode::CapacityReached => (FabricForwardError::CapacityReached, false),
-        _ => (FabricForwardError::StreamingUnavailable, false),
+        _ => (FabricForwardError::StreamFailed, false),
     }
 }
 
@@ -1026,6 +1032,7 @@ mod tests {
             FabricForwardError::GatewayDidNotFound(gateway()),
             FabricForwardError::PeerDidMismatch(gateway()),
             FabricForwardError::SendFailed(gateway()),
+            FabricForwardError::StreamingUnavailable,
         ] {
             assert!(error.was_never_dispatched(), "{error:?}");
         }
@@ -1033,7 +1040,7 @@ mod tests {
             FabricForwardError::ReplyNotReceived(gateway()),
             FabricForwardError::CapacityReached,
             FabricForwardError::NoResponse(gateway()),
-            FabricForwardError::StreamingUnavailable,
+            FabricForwardError::StreamFailed,
         ] {
             assert!(!error.was_never_dispatched(), "{error:?}");
         }
@@ -2303,10 +2310,7 @@ mod tests {
     fn only_a_stale_offer_makes_the_sender_negotiate_again() {
         use crate::proxy::fabric_stream::wire::StreamErrorCode;
 
-        assert!(matches!(
-            stream_failure(StreamErrorCode::StaleOffer, "gw"),
-            (FabricForwardError::StreamingUnavailable, true)
-        ));
+        assert!(matches!(stream_failure(StreamErrorCode::StaleOffer, "gw"), (FabricForwardError::StreamFailed, true)));
         assert!(matches!(
             stream_failure(StreamErrorCode::LegacyOnly, "gw"),
             (FabricForwardError::RemoteLegacyOnly, false)
@@ -2327,10 +2331,7 @@ mod tests {
             StreamErrorCode::Cancelled,
             StreamErrorCode::Unknown,
         ] {
-            assert!(
-                matches!(stream_failure(code, "gw"), (FabricForwardError::StreamingUnavailable, false)),
-                "{code:?}"
-            );
+            assert!(matches!(stream_failure(code, "gw"), (FabricForwardError::StreamFailed, false)), "{code:?}");
         }
     }
 

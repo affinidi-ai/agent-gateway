@@ -872,7 +872,9 @@ fn request_digest(
 
 /// The idempotency key agent-pay is given for one credential on one request:
 /// stable across a client's retry of that request, different for any other
-/// request the same credential is presented with.
+/// request the same credential is presented with. The caller's identity
+/// proofs are not part of the request ([`request_digest`]), so a retry with a
+/// newly signed presentation keeps the key.
 fn idempotency_key(
     surface_id: &str,
     payment_surface_id: &str,

@@ -1897,6 +1897,18 @@ impl InboundPayment<'_> {
     }
 }
 
+/// Gives a request that never reached its Target its payment claim and its
+/// presentations back, so the caller can retry it.
+pub(crate) fn give_back(
+    receipt: Option<&agent_pay_gate::Receipt>,
+    admitted: &crate::identity::ssi::vp_replay::Admitted,
+) {
+    if let Some(receipt) = receipt {
+        receipt.revoke();
+    }
+    admitted.release();
+}
+
 fn access_point_upstream_key(state: &ProxyState) -> crate::mcp::upstream_versions::UpstreamKey {
     crate::mcp::upstream_versions::UpstreamKey {
         surface_id: state
@@ -2070,29 +2082,48 @@ fn refuse_presentation(facts: &crate::audit::request_events::RequestFacts<'_>) -
     response
 }
 
-/// The recorded answer to a request whose presentations were not admitted:
-/// the surface's `422` for a presentation already used or in a format that has
-/// no replay key, `429` for a holder
-/// over its limit and `503` when the replay record cannot take them.
+/// The answer to a request whose presentations were not admitted, at an
+/// Access Point and on Fabric receive: the surface's `422` for a presentation
+/// already used or in a format that has no replay key, `429` for a holder over
+/// its limit and `503` when the replay record cannot take them, both with a
+/// `Retry-After`.
+pub(crate) fn presentation_refusal_response(
+    refusal: crate::identity::ssi::vp_replay::VpRefusal,
+    surface: &crate::config::agent_surface::AgentSurface,
+) -> Response {
+    use crate::identity::ssi::vp_replay::VpRefusal;
+    let (status, message) = match refusal {
+        VpRefusal::Duplicate | VpRefusal::Unsupported
+            if surface.channel_protocol() == crate::config::ChannelProtocol::Mcp =>
+        {
+            (StatusCode::UNPROCESSABLE_ENTITY, "Invalid MCP identity presentation")
+        }
+        VpRefusal::Duplicate | VpRefusal::Unsupported => {
+            (StatusCode::UNPROCESSABLE_ENTITY, crate::protocols::extensions::PRESENTATION_RECEIVER_REFUSED)
+        }
+        VpRefusal::HolderLimit => (StatusCode::TOO_MANY_REQUESTS, "Too many agent presentations"),
+        VpRefusal::Unavailable | VpRefusal::TotalLimit => {
+            (StatusCode::SERVICE_UNAVAILABLE, "Agent presentations cannot be recorded")
+        }
+    };
+    let mut response = create_error_response(status, message);
+    if let Some(seconds) = refusal.retry_after() {
+        response
+            .headers_mut()
+            .insert(axum::http::header::RETRY_AFTER, axum::http::HeaderValue::from(seconds));
+    }
+    response
+}
+
+/// The recorded answer to a request whose presentations were not admitted at
+/// an Access Point; see [`presentation_refusal_response`].
 fn presentation_not_admitted(
     refusal: crate::identity::ssi::vp_replay::VpRefusal,
     surface: &crate::config::agent_surface::AgentSurface,
     facts: &crate::audit::request_events::RequestFacts<'_>,
 ) -> Response {
-    use crate::identity::ssi::vp_replay::VpRefusal;
     warn!(channel = %surface.name, ?refusal, "Agent presentation not admitted");
-    let response = match refusal {
-        VpRefusal::Duplicate | VpRefusal::Unsupported
-            if surface.channel_protocol() == crate::config::ChannelProtocol::Mcp =>
-        {
-            create_error_response(StatusCode::UNPROCESSABLE_ENTITY, "Invalid MCP identity presentation")
-        }
-        VpRefusal::Duplicate | VpRefusal::Unsupported => return refuse_presentation(facts),
-        VpRefusal::HolderLimit => create_error_response(StatusCode::TOO_MANY_REQUESTS, "Too many agent presentations"),
-        VpRefusal::Unavailable | VpRefusal::TotalLimit => {
-            create_error_response(StatusCode::SERVICE_UNAVAILABLE, "Agent presentations cannot be recorded")
-        }
-    };
+    let response = presentation_refusal_response(refusal, surface);
     record_extension_refusal(&response, facts);
     response
 }
@@ -3025,6 +3056,7 @@ async fn proxy_charged_request(
     let caller_identified =
         caller_gets_inbound_identity(&state.surface, authenticated_identity.as_ref(), source_auth_failed);
     let caller_proof_drop = caller_proofs_to_drop(&state.surface, caller_identified);
+    let receivers = access_point_receivers(&state.network_config);
     let mcp_admits_the_body = mcp_http.is_some() && method == Method::POST;
     if let Some(drop) = caller_proof_drop
         && !mcp_admits_the_body
@@ -3158,8 +3190,8 @@ async fn proxy_charged_request(
                 state.vc_issuer.as_ref(),
                 &audit_facts,
                 None,
-                None,
-                &access_point_receivers(&state.network_config),
+                &receivers,
+                crate::identity::ssi::vp_replay::FLOW_ACCESS_POINT,
             )
             .await
             .map_err(|error| {
@@ -5401,7 +5433,6 @@ async fn proxy_charged_request(
             surface = %channel_name
         );
 
-        let receivers = access_point_receivers(&state.network_config);
         let inspection_ctx = crate::a2a::ExtensionInspectionContext {
             config: &state.config,
             channel_name: &channel_name,
@@ -5756,8 +5787,8 @@ async fn proxy_charged_request(
             &state.identity_selector,
             &channel_name,
             None,
-            None,
-            &access_point_receivers(&state.network_config),
+            &receivers,
+            crate::identity::ssi::vp_replay::FLOW_ACCESS_POINT,
         )
         .await;
         crate::observability::identity_binding_audit::audit_extraction(&audit_facts, None, &result);
@@ -7867,6 +7898,10 @@ async fn proxy_charged_request(
         .or_else(|| state.vc_issuer.clone());
     // The presentation signed into the body, which each retry signs again.
     let mut target_presentation: Option<TargetPresentation<'_>> = None;
+    // The presentation signed for this request, audited only once the request
+    // passes its payment gate; the deferred per-binding records go out without
+    // it if the request is refused first.
+    let mut signed_vp: Option<String> = None;
     let record_vp_injected = |vp_jwt: &str| {
         crate::delegation_vault::audit::emit("vp_injected", || {
             crate::delegation_vault::audit::vp_injected_event(crate::delegation_vault::audit::VpInjection {
@@ -7925,21 +7960,16 @@ async fn proxy_charged_request(
                 .is_some())
             && method == "POST"
             && !body_bytes.is_empty();
-        let vp_domain = if inject_vp
-            && state
-                .surface
-                .target
-                .endpoint
-                .starts_with("proxy://")
-        {
-            Some(
-                crate::identity::VpDomain::label(crate::identity::VpLabel::Proxy)
-                    .as_str()
-                    .to_string(),
-            )
-        } else {
-            crate::identity::vc_issuer::request_vp_domain(inject_vp, &state.surface.target.endpoint)
-        };
+        let vp_domain =
+            if inject_vp && crate::mcp_proxies::types::endpoint_proxy_id(&state.surface.target.endpoint).is_some() {
+                Some(
+                    crate::identity::VpDomain::label(crate::identity::VpLabel::Proxy)
+                        .as_str()
+                        .to_string(),
+                )
+            } else {
+                crate::identity::vc_issuer::request_vp_domain(inject_vp, &state.surface.target.endpoint)
+            };
         let final_vp = if inject_vp {
             match vp_domain {
                 Some(domain) => {
@@ -8022,13 +8052,7 @@ async fn proxy_charged_request(
                     }
                 }
 
-                // 2. stamp every deferred per-binding event with the
-                //    canonical VP so each record carries the same signed
-                //    identity binding as the request-level event.
-                deferred_audit.flush_with_vp(&final_vp_jwt);
-
-                // 3. audit the request-path VP injection itself
-                record_vp_injected(&final_vp_jwt);
+                signed_vp = Some(final_vp_jwt);
             }
             Err(e) => {
                 warn!(
@@ -8142,6 +8166,10 @@ async fn proxy_charged_request(
                 .await;
             return Ok(answer.into_response());
         }
+    }
+    if let Some(vp_jwt) = &signed_vp {
+        deferred_audit.flush_with_vp(vp_jwt);
+        record_vp_injected(vp_jwt);
     }
     if let Some(receipt) = &gate_receipt {
         receipt.commit().await;
@@ -8322,10 +8350,7 @@ async fn proxy_charged_request(
         && let Some(proxy) = modern_proxy.as_ref()
     {
         let unprepared = || {
-            gate_receipt
-                .iter()
-                .for_each(|receipt| receipt.revoke());
-            admitted.release();
+            give_back(gate_receipt.as_ref(), &admitted);
             create_error_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to prepare MCP proxy request")
         };
         let prepared = upstream_req
@@ -8376,10 +8401,7 @@ async fn proxy_charged_request(
                 .await
                 .map_err(|error| match error {
                     crate::policies::CircuitBreakerError::Open { .. } => {
-                        gate_receipt
-                            .iter()
-                            .for_each(|receipt| receipt.revoke());
-                        admitted.release();
+                        give_back(gate_receipt.as_ref(), &admitted);
                         target_unreachable_response(
                             &state.surface,
                             StatusCode::SERVICE_UNAVAILABLE,
@@ -8414,10 +8436,7 @@ async fn proxy_charged_request(
             .decrement()
             .await;
         if owned_modern_response.is_none() {
-            gate_receipt
-                .iter()
-                .for_each(|receipt| receipt.revoke());
-            admitted.release();
+            give_back(gate_receipt.as_ref(), &admitted);
         }
         return Ok(crate::proxy::target_grant::refuse_without_the_grant(&state.surface, &body_bytes));
     }
@@ -8640,18 +8659,12 @@ async fn proxy_charged_request(
                         "Circuit breaker is open"
                     );
                     // The breaker opened after the charge: nothing was sent.
-                    gate_receipt
-                        .iter()
-                        .for_each(|receipt| receipt.revoke());
-                    admitted.release();
+                    give_back(gate_receipt.as_ref(), &admitted);
                     return Err(circuit_open_response(&state.surface, &body_bytes, retry_after));
                 }
                 Err(crate::policies::CircuitBreakerError::Inner(e)) => {
                     if sent_nothing(&e) {
-                        gate_receipt
-                            .iter()
-                            .for_each(|receipt| receipt.revoke());
-                        admitted.release();
+                        give_back(gate_receipt.as_ref(), &admitted);
                     }
                     return Err(send_failed(e));
                 }
@@ -8662,10 +8675,7 @@ async fn proxy_charged_request(
                 .await
                 .map_err(|e| {
                     if sent_nothing(&e) {
-                        gate_receipt
-                            .iter()
-                            .for_each(|receipt| receipt.revoke());
-                        admitted.release();
+                        give_back(gate_receipt.as_ref(), &admitted);
                     }
                     send_failed(e)
                 })?
@@ -12205,6 +12215,7 @@ async fn handle_fabric_request_inner(
     }
 
     let fabric_target_url = uri.path().to_string();
+    let receivers = access_point_receivers(&state.network_config);
 
     // ── Extract and verify inbound identity binding VP (from upstream gateway) ──
     // This is the HTTP-facing path: the request has no authenticated fabric
@@ -12225,8 +12236,8 @@ async fn handle_fabric_request_inner(
             &state.identity_selector,
             channel_name,
             None,
-            None,
-            &access_point_receivers(&state.network_config),
+            &receivers,
+            crate::identity::ssi::vp_replay::FLOW_ACCESS_POINT,
         )
         .await;
         crate::observability::identity_binding_audit::audit_extraction(
@@ -12294,7 +12305,6 @@ async fn handle_fabric_request_inner(
             otel.name = "Extension Inspection",
             channel = channel_name
         );
-        let receivers = access_point_receivers(&state.network_config);
         let inspection_ctx = crate::a2a::ExtensionInspectionContext {
             config: &state.config,
             channel_name,
@@ -13657,6 +13667,9 @@ async fn handle_fabric_request_inner(
     // goes to the peer carries only the presentation this gateway signs for it.
     body_bytes = strip_caller_presentations_for_fabric(&body_bytes);
 
+    // The presentation and agent DID injected for the peer, audited only once
+    // the request passes its payment gate.
+    let mut injected_vp: Option<(&str, &str)> = None;
     // Inject VP into outbound request body only if channel toggle is enabled
     if (state
         .surface
@@ -13693,44 +13706,7 @@ async fn handle_fabric_request_inner(
             Ok(modified) => {
                 body_bytes = modified;
                 channel_info!(config_id, "Identity binding VP injected into fabric forward request");
-
-                // Own trace id (not the egress one on the wire) groups this record
-                // with this gateway's policy decisions; when the trace was
-                // terminated the detail names the downstream trace so the
-                // operator can bridge to it locally.
-                crate::delegation_vault::audit::emit("vp_injected", || {
-                    crate::delegation_vault::audit::vp_injected_event(crate::delegation_vault::audit::VpInjection {
-                        agent_did: Some(result.did.as_str()),
-                        user_hash: request_user_hash.as_deref(),
-                        surface_id: Some(
-                            state
-                                .surface
-                                .surface_id
-                                .as_str(),
-                        ),
-                        channel_name,
-                        target_endpoint: &state.surface.target.endpoint,
-                        protocol: &format!(
-                            "{:?}",
-                            state
-                                .surface
-                                .channel_protocol()
-                        )
-                        .to_lowercase(),
-                        mcp_tool_name: None,
-                        vp_jwt,
-                        trace_id: Some(&trace_id),
-                        detail: if egress_trace_id != trace_id {
-                            format!("request_path_fabric; downstream_trace_id={egress_trace_id}")
-                        } else {
-                            "request_path_fabric".to_string()
-                        },
-                        caller: authenticated_identity
-                            .as_ref()
-                            .map(crate::delegation_vault::audit::build_caller_context),
-                        via_fabric: true,
-                    })
-                });
+                injected_vp = Some((vp_jwt.as_str(), result.did.as_str()));
             }
             Err(e) => {
                 channel_warn!(
@@ -13963,6 +13939,44 @@ async fn handle_fabric_request_inner(
             return Ok(answer.into_response());
         }
     }
+    // Own trace id (not the egress one on the wire) groups this record with
+    // this gateway's policy decisions; when the trace was terminated the detail
+    // names the downstream trace so the operator can bridge to it locally.
+    if let Some((vp_jwt, agent_did)) = injected_vp {
+        crate::delegation_vault::audit::emit("vp_injected", || {
+            crate::delegation_vault::audit::vp_injected_event(crate::delegation_vault::audit::VpInjection {
+                agent_did: Some(agent_did),
+                user_hash: request_user_hash.as_deref(),
+                surface_id: Some(
+                    state
+                        .surface
+                        .surface_id
+                        .as_str(),
+                ),
+                channel_name,
+                target_endpoint: &state.surface.target.endpoint,
+                protocol: &format!(
+                    "{:?}",
+                    state
+                        .surface
+                        .channel_protocol()
+                )
+                .to_lowercase(),
+                mcp_tool_name: None,
+                vp_jwt,
+                trace_id: Some(&trace_id),
+                detail: if egress_trace_id != trace_id {
+                    format!("request_path_fabric; downstream_trace_id={egress_trace_id}")
+                } else {
+                    "request_path_fabric".to_string()
+                },
+                caller: authenticated_identity
+                    .as_ref()
+                    .map(crate::delegation_vault::audit::build_caller_context),
+                via_fabric: true,
+            })
+        });
+    }
 
     // Debug: Log payment-related headers to diagnose propagation
     if let Some(payment_sig) = headers_map.get("PAYMENT-SIGNATURE") {
@@ -14114,10 +14128,7 @@ async fn handle_fabric_request_inner(
         .map_err(|error| {
             warn!(%error, "Modern Access Point Fabric transport failed");
             if error.was_never_dispatched() {
-                gate_receipt
-                    .iter()
-                    .for_each(|receipt| receipt.revoke());
-                admitted.release();
+                give_back(gate_receipt.as_ref(), &admitted);
             }
             modern_fabric_failure_response(
                 error,
@@ -14246,8 +14257,7 @@ async fn handle_fabric_request_inner(
     ).await
     .map_err(|e| {
         crate::proxy::fabric_response_waiter::remove_forward_response_waiter(&forward_request_msg.id);
-        gate_receipt.iter().for_each(|receipt| receipt.revoke());
-        admitted.release();
+        give_back(gate_receipt.as_ref(), &admitted);
         channel_error!(config_id, "Failed to send ForwardRequest to gateway {} (DID: {}): {:?}", gateway_id, remote_gateway_did, e);
         channel_warn!(config_id, "If the error mentions DID resolution, the remote gateway may be offline or its DID document unreachable");
         channel_warn!(config_id, "Consider checking if a cached DID document exists but is expired");
@@ -17275,10 +17285,7 @@ async fn handle_mcp_proxy_request_inner(
             if let Err(error) = &executed
                 && crate::mcp_proxies::handlers::is_circuit_open_error(error)
             {
-                receipt_out
-                    .iter()
-                    .for_each(|receipt| receipt.revoke());
-                admitted.release();
+                give_back(receipt_out.as_ref(), &admitted);
             }
             executed
         }
@@ -18183,13 +18190,7 @@ fn strip_caller_identity_proofs(
             "Invalid Request: duplicate or case-variant JSON keys",
         ));
     }
-    let removed = match &mut body {
-        serde_json::Value::Array(requests) => requests
-            .iter_mut()
-            .fold(false, |removed, request| remove(request, &keys) | removed),
-        request => remove(request, &keys),
-    };
-    if !removed {
+    if !remove_from_each_request(&mut body, |request| remove(request, &keys)) {
         return Ok(body_bytes.clone());
     }
     serde_json::to_vec(&body)
@@ -18264,6 +18265,20 @@ fn without_unidentified_caller_claims_a2a(
     context
 }
 
+/// Applies `remove` to a JSON-RPC request, or to each request of a batch;
+/// whether it removed anything.
+fn remove_from_each_request(
+    body: &mut serde_json::Value,
+    remove: impl Fn(&mut serde_json::Value) -> bool,
+) -> bool {
+    match body {
+        serde_json::Value::Array(requests) => requests
+            .iter_mut()
+            .fold(false, |removed, request| remove(request) | removed),
+        request => remove(request),
+    }
+}
+
 /// `body_bytes` without the identity proofs its caller put in it, for a request
 /// sent over Fabric, whose receiver reads a presentation from either carrier
 /// by its own protocol: both the MCP `_meta` and the A2A message `metadata`
@@ -18273,13 +18288,7 @@ pub(crate) fn strip_caller_presentations_for_fabric(body_bytes: &bytes::Bytes) -
     let Ok(mut body) = serde_json::from_slice::<serde_json::Value>(body_bytes) else {
         return body_bytes.clone();
     };
-    let removed = match &mut body {
-        serde_json::Value::Array(requests) => requests
-            .iter_mut()
-            .fold(false, |removed, request| remove_caller_identity_proofs(request) | removed),
-        request => remove_caller_identity_proofs(request),
-    };
-    if !removed {
+    if !remove_from_each_request(&mut body, remove_caller_identity_proofs) {
         return body_bytes.clone();
     }
     serde_json::to_vec(&body)
@@ -25192,17 +25201,17 @@ allow if {
         };
         let receiver_refused = crate::protocols::extensions::PRESENTATION_RECEIVER_REFUSED;
 
-        for (protocol, refusal, status, message) in [
-            ("a2a", VpRefusal::Duplicate, 422, receiver_refused),
-            ("mcp", VpRefusal::Duplicate, 422, "Invalid MCP identity presentation"),
-            ("a2a", VpRefusal::Unsupported, 422, receiver_refused),
-            ("mcp", VpRefusal::Unsupported, 422, "Invalid MCP identity presentation"),
-            ("a2a", VpRefusal::HolderLimit, 429, "Too many agent presentations"),
-            ("mcp", VpRefusal::HolderLimit, 429, "Too many agent presentations"),
-            ("a2a", VpRefusal::TotalLimit, 503, "Agent presentations cannot be recorded"),
-            ("mcp", VpRefusal::TotalLimit, 503, "Agent presentations cannot be recorded"),
-            ("a2a", VpRefusal::Unavailable, 503, "Agent presentations cannot be recorded"),
-            ("mcp", VpRefusal::Unavailable, 503, "Agent presentations cannot be recorded"),
+        for (protocol, refusal, status, message, retry_after) in [
+            ("a2a", VpRefusal::Duplicate, 422, receiver_refused, None),
+            ("mcp", VpRefusal::Duplicate, 422, "Invalid MCP identity presentation", None),
+            ("a2a", VpRefusal::Unsupported, 422, receiver_refused, None),
+            ("mcp", VpRefusal::Unsupported, 422, "Invalid MCP identity presentation", None),
+            ("a2a", VpRefusal::HolderLimit, 429, "Too many agent presentations", Some("420")),
+            ("mcp", VpRefusal::HolderLimit, 429, "Too many agent presentations", Some("420")),
+            ("a2a", VpRefusal::TotalLimit, 503, "Agent presentations cannot be recorded", Some("540")),
+            ("mcp", VpRefusal::TotalLimit, 503, "Agent presentations cannot be recorded", Some("540")),
+            ("a2a", VpRefusal::Unavailable, 503, "Agent presentations cannot be recorded", Some("5")),
+            ("mcp", VpRefusal::Unavailable, 503, "Agent presentations cannot be recorded", Some("5")),
         ] {
             let (response, audit) = crate::audit::producer::capture(async {
                 super::presentation_not_admitted(refusal, &surface(protocol), &facts)
@@ -25210,6 +25219,14 @@ allow if {
             .await;
 
             assert_eq!(response.status().as_u16(), status, "{protocol} {refusal:?}");
+            assert_eq!(
+                response
+                    .headers()
+                    .get(axum::http::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok()),
+                retry_after,
+                "{protocol} {refusal:?}"
+            );
             let body = axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await
                 .expect("body");
@@ -27718,6 +27735,172 @@ allow if {
         );
     }
 
+    /// An open circuit breaker refuses a request before its presentation is
+    /// claimed, so the caller can send the same presentation again.
+    #[tokio::test]
+    async fn an_open_circuit_refuses_before_the_presentation_is_claimed() {
+        use crate::identity::ssi::vp_replay::{FLOW_ACCESS_POINT, VpReplayLimits, admit};
+
+        let _record = crate::identity::ssi::vp_replay::use_limits_on_this_thread(VpReplayLimits::default());
+        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("https://gateway.example").await;
+        let surface: crate::config::agent_surface::AgentSurface = serde_json::from_value(serde_json::json!({
+            "surface_id": "mcp-breaker", "name": "MCP breaker",
+            "access_point": {"listen_address": "https://gateway.example", "route": "/mcp-breaker", "protocol": "mcp"},
+            "target": {
+                "endpoint": unreachable_endpoint().await,
+                "networking": {"circuit_breaker": {"failure_threshold": 1, "success_threshold": 1, "timeout_secs": 60, "window_secs": 60}}
+            }
+        }))
+        .unwrap();
+        let policies = std::sync::Arc::new(crate::policies::SurfacePolicyManager::new());
+        policies
+            .update_channel_policy(&surface)
+            .await
+            .unwrap();
+        let _ = policies
+            .get_circuit_breaker("mcp-breaker")
+            .await
+            .expect("the surface configures a circuit breaker")
+            .call(async { Err::<(), _>("the Target failed") })
+            .await;
+        let state = crate::state::ProxyState {
+            vc_issuer: Some(signed.issuer.clone()),
+            network_config: std::sync::Arc::new(
+                serde_json::from_value(serde_json::json!({
+                    "did": {"domain": "gateway.example"},
+                    "webauthn": {"rp_id": "gateway.example", "external_origin": "https://gateway.example"},
+                    "integration": {"types": [], "categories": []},
+                    "listeners": [{"id": "in", "name": "in", "bind_address": "127.0.0.1", "port": 8080,
+                        "protocol": "http", "external_urls": ["https://gateway.example"]}],
+                    "routes": {}
+                }))
+                .unwrap(),
+            ),
+            ..bare_proxy_state(surface.clone(), Some(policies))
+        };
+        let request = serde_json::json!({"jsonrpc": "2.0", "id": 5, "method": "tools/list", "params": {"_meta": {
+            crate::config::MCP_AGENT_IDENTITY_CREDENTIAL_KEY: {
+                "did": signed.holder_did, "verifiablePresentation": signed.presentation.to_string()
+            }
+        }}});
+
+        for attempt in ["first", "resent"] {
+            let response = send_to_surface(&state, surface.clone(), legacy_mcp_request("/mcp-breaker", &request)).await;
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "{attempt}: the open circuit answers, not a replay refusal"
+            );
+        }
+        let presented = signed
+            .issuer
+            .verify_agent_presentation_unaddressed(
+                &signed
+                    .presentation
+                    .to_string(),
+            )
+            .await
+            .unwrap()
+            .presented;
+        assert!(
+            admit(FLOW_ACCESS_POINT, &presented)
+                .await
+                .is_ok(),
+            "the presentation was never claimed"
+        );
+    }
+
+    /// A request refused for a presentation already used leaves no
+    /// `vp_injected` record of the presentation signed for its Target, while
+    /// one that passes admission records it.
+    #[tokio::test]
+    async fn a_replayed_presentation_at_an_access_point_records_no_vp_injection() {
+        use crate::identity::ssi::vp_replay::{FLOW_ACCESS_POINT, VpReplayLimits, admit};
+
+        let _record = crate::identity::ssi::vp_replay::use_limits_on_this_thread(VpReplayLimits::default());
+        let surface: crate::config::agent_surface::AgentSurface = serde_json::from_value(serde_json::json!({
+            "surface_id": "mcp-replay", "name": "MCP replay",
+            "access_point": {"listen_address": "https://gateway.example", "route": "/mcp-replay", "protocol": "mcp"},
+            "target": {"endpoint": unreachable_endpoint().await}
+        }))
+        .unwrap();
+        let injections = |events: &[crate::delegation_vault::audit::DelegationAuditEvent]| {
+            events
+                .iter()
+                .filter(|event| {
+                    event
+                        .detail
+                        .as_deref()
+                        .is_some_and(|detail| {
+                            detail.starts_with("request_path") && !detail.starts_with("request_path_fabric")
+                        })
+                })
+                .count()
+        };
+
+        for already_used in [false, true] {
+            let signed =
+                crate::identity::test_helpers::signed_agent_presentation_bound_to("https://gateway.example").await;
+            let state = crate::state::ProxyState {
+                vc_issuer: Some(signed.issuer.clone()),
+                identity_selector: Some(std::sync::Arc::new(
+                    crate::identity::IdentitySelector::new(
+                        &serde_json::json!({"type": "object"}),
+                        signed.issuer.clone(),
+                    )
+                    .unwrap(),
+                )),
+                network_config: std::sync::Arc::new(
+                    serde_json::from_value(serde_json::json!({
+                        "did": {"domain": "gateway.example"},
+                        "webauthn": {"rp_id": "gateway.example", "external_origin": "https://gateway.example"},
+                        "integration": {"types": [], "categories": []},
+                        "listeners": [{"id": "in", "name": "in", "bind_address": "127.0.0.1", "port": 8080,
+                            "protocol": "http", "external_urls": ["https://gateway.example"]}],
+                        "routes": {}
+                    }))
+                    .unwrap(),
+                ),
+                ..bare_proxy_state(surface.clone(), None)
+            };
+            if already_used {
+                let presented = signed
+                    .issuer
+                    .verify_agent_presentation_unaddressed(
+                        &signed
+                            .presentation
+                            .to_string(),
+                    )
+                    .await
+                    .unwrap()
+                    .presented;
+                admit(FLOW_ACCESS_POINT, &presented)
+                    .await
+                    .expect("the first use is admitted");
+            }
+            let request = serde_json::json!({"jsonrpc": "2.0", "id": 5, "method": "tools/list", "params": {"_meta": {
+                crate::config::MCP_AGENT_IDENTITY_CREDENTIAL_KEY: {
+                    "did": signed.holder_did, "verifiablePresentation": signed.presentation.to_string()
+                }
+            }}});
+
+            let (response, events) = crate::audit::producer::capture(send_to_surface(
+                &state,
+                surface.clone(),
+                legacy_mcp_request("/mcp-replay", &request),
+            ))
+            .await;
+
+            if already_used {
+                assert_eq!(response.status(), axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+                assert_eq!(injections(&events), 0, "a presentation never sent is not recorded: {events:?}");
+            } else {
+                assert_ne!(response.status(), axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+                assert_eq!(injections(&events), 1, "the presentation sent is recorded: {events:?}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn an_unreachable_target_on_an_mcp_surface_answers_a_notification_with_no_body() {
         let endpoint = unreachable_endpoint().await;
@@ -29393,11 +29576,10 @@ mod fabric_send_tests {
         assert_eq!(first.replace("VP-ONE", "X"), again.replace("VP-TWO", "X"));
     }
 
-    #[tokio::test]
-    async fn the_fabric_forward_vp_injection_record_names_the_authenticated_caller() {
+    /// A Fabric peer whose surface reads the caller's agent identity from its
+    /// payload and signs the presentation it forwards with `vc_issuer`.
+    async fn identity_injecting_peer(vc_issuer: Arc<crate::identity::VCIssuer>) -> FabricPeer {
         let mut peer = fabric_peer_answering(200, json!({"jsonrpc": "2.0", "id": "m-1", "result": {}})).await;
-        let (vc_issuer, _issuer_dir) = crate::identity::test_helpers::test_vc_issuer().await;
-        let vc_issuer = Arc::new(vc_issuer);
         peer.state.identity_selector = Some(Arc::new(
             crate::identity::IdentitySelector::new(
                 &json!({"type": "object", "properties": {
@@ -29421,21 +29603,45 @@ mod fabric_send_tests {
             },
         ));
         peer.state.surface = Arc::new(surface);
-        let body = json!({
+        peer
+    }
+
+    /// An A2A message whose payload names the caller's agent identity.
+    fn identified_message() -> serde_json::Value {
+        json!({
             "jsonrpc": "2.0", "id": "m-1", "method": "message/send",
             "params": {"message": {"role": "user", "parts": [{"kind": "text", "text": "hi"}], "messageId": "m-1",
                 "extensions": ["https://fabric.affinidi.io/extensions/agent-identity/v1"],
                 "metadata": {"https://fabric.affinidi.io/extensions/agent-identity/v1": {"cloudProvider": "local", "model": "gpt-4"}}}}
-        });
-        let caller = crate::source_auth::AuthenticatedIdentity::JwtBearer {
-            strategy_id: None,
-            principal_claim: "sub".to_string(),
-            subject: "user-123".to_string(),
-            claims: json!({"iss": "https://idp.example.com", "email": "ada@example.com"}),
-            verification: Default::default(),
-        };
+        })
+    }
 
-        let (result, events) = crate::audit::producer::capture(Box::pin(super::handle_fabric_request(
+    /// The `vp_injected` records of a Fabric send.
+    fn fabric_vp_injections(
+        events: &[crate::delegation_vault::audit::DelegationAuditEvent]
+    ) -> Vec<&crate::delegation_vault::audit::DelegationAuditEvent> {
+        events
+            .iter()
+            .filter(|event| {
+                event
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.starts_with("request_path_fabric"))
+            })
+            .collect()
+    }
+
+    /// Sends `body` from `caller` through the peer's Access Point, with the
+    /// audit records it wrote.
+    async fn send_over_fabric(
+        peer: &FabricPeer,
+        body: &serde_json::Value,
+        caller: Option<crate::source_auth::AuthenticatedIdentity>,
+    ) -> (
+        Result<axum::response::Response, axum::response::Response>,
+        Vec<crate::delegation_vault::audit::DelegationAuditEvent>,
+    ) {
+        crate::audit::producer::capture(Box::pin(super::handle_fabric_request(
             peer.state.clone(),
             super::FabricSend {
                 channel_name: "Fabric A2A",
@@ -29451,7 +29657,7 @@ mod fabric_send_tests {
                 trace_id: "0af7651916cd43dd8448eb211c80319c".to_string(),
                 outgoing_trace: crate::proxy::trace::request_trace_for("0af7651916cd43dd8448eb211c80319c").outgoing(),
                 ucp_operation: None,
-                authenticated_identity: Some(caller),
+                authenticated_identity: caller,
                 source_auth_context: None,
                 payment_context: None,
                 mcp_metadata_context: crate::mcp::meta::McpMetadataContext::default(),
@@ -29463,7 +29669,22 @@ mod fabric_send_tests {
                 agent_context: None,
             },
         )))
-        .await;
+        .await
+    }
+
+    #[tokio::test]
+    async fn the_fabric_forward_vp_injection_record_names_the_authenticated_caller() {
+        let (vc_issuer, _issuer_dir) = crate::identity::test_helpers::test_vc_issuer().await;
+        let peer = identity_injecting_peer(Arc::new(vc_issuer)).await;
+        let caller = crate::source_auth::AuthenticatedIdentity::JwtBearer {
+            strategy_id: None,
+            principal_claim: "sub".to_string(),
+            subject: "user-123".to_string(),
+            claims: json!({"iss": "https://idp.example.com", "email": "ada@example.com"}),
+            verification: Default::default(),
+        };
+
+        let (result, events) = send_over_fabric(&peer, &identified_message(), Some(caller)).await;
 
         if let Err(refused) = result {
             let status = refused.status();
@@ -29472,15 +29693,7 @@ mod fabric_send_tests {
                 .unwrap();
             panic!("refused with {status}: {}", String::from_utf8_lossy(&body));
         }
-        let injected: Vec<_> = events
-            .iter()
-            .filter(|event| {
-                event
-                    .detail
-                    .as_deref()
-                    .is_some_and(|detail| detail.starts_with("request_path_fabric"))
-            })
-            .collect();
+        let injected = fabric_vp_injections(&events);
         assert_eq!(injected.len(), 1, "{events:?}");
         assert_eq!(
             injected[0]
@@ -29676,6 +29889,38 @@ mod fabric_send_tests {
                     .to_string()
             ),
             "a stream Open writes the trace id hyphenated"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fabric_send_refused_for_a_replayed_presentation_records_no_vp_injection() {
+        use crate::identity::ssi::vp_replay::{VpReplayLimits, use_limits_on_this_thread};
+
+        let _record = use_limits_on_this_thread(VpReplayLimits::default());
+        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("https://gateway.example").await;
+        let peer = identity_injecting_peer(signed.issuer.clone()).await;
+        let mut body = identified_message();
+        body["params"]["message"]["metadata"][crate::config::AFFINIDI_AGENT_IDENTITY_BINDING_EXTENSION] =
+            json!({"verifiablePresentation": signed.presentation.to_string()});
+
+        let (first, first_events) = send_over_fabric(&peer, &body, None).await;
+        let (replayed, replayed_events) = send_over_fabric(&peer, &body, None).await;
+
+        assert!(first.is_ok(), "the first use of the presentation is sent");
+        assert_eq!(fabric_vp_injections(&first_events).len(), 1, "{first_events:?}");
+        let refused = replayed.expect_err("the replayed presentation is refused");
+        assert_eq!(refused.status(), axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            fabric_vp_injections(&replayed_events).is_empty(),
+            "a presentation never sent is not recorded as injected: {replayed_events:?}"
+        );
+        assert_eq!(
+            peer.forwards
+                .lock()
+                .unwrap()
+                .len(),
+            1,
+            "only the first request reached the peer"
         );
     }
 

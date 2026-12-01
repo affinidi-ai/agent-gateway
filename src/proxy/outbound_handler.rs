@@ -198,9 +198,6 @@ pub(crate) enum OutboundPipelineError {
     #[error("MCP request validation failed: {}", .0.message)]
     McpValidation(Box<crate::mcp::request_validation::McpRequestValidationError>),
 
-    #[error("Invalid MCP identity presentation")]
-    McpIdentityInvalid,
-
     #[error("MCP request body refused: {}", .0.reason())]
     McpBodyRefused(crate::mcp::tool_analyzer::BodyRefusal),
 
@@ -392,9 +389,7 @@ impl OutboundPipelineError {
         match self {
             Self::McpValidation(error) => error.status,
             Self::VariantRefused(refusal) => refusal.status(),
-            Self::McpIdentityInvalid | Self::McpBodyRefused(crate::mcp::tool_analyzer::BodyRefusal::Batch) => {
-                StatusCode::UNPROCESSABLE_ENTITY
-            }
+            Self::McpBodyRefused(crate::mcp::tool_analyzer::BodyRefusal::Batch) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::McpBodyRefused(_) => StatusCode::OK,
             Self::McpMetadata { response, .. } => {
                 if *response {
@@ -2717,19 +2712,6 @@ async fn step_extract_protocol_context_with_versions(
             &ctx.surface.surface_id,
             Some(&ctx.trace_id),
         ));
-        crate::protocols::extensions::verify_mcp_metadata_identity(
-            &body,
-            state.vc_issuer.as_ref(),
-            &untraced_audit_facts(ctx),
-            None,
-            None,
-            &crate::identity::ExpectedReceivers::Unchecked,
-        )
-        .await
-        .map_err(|error| {
-            warn!(request_id = %ctx.trace_id, error = %error, "Invalid MCP identity presentation");
-            OutboundPipelineError::McpIdentityInvalid
-        })?;
         if matches!(classification, crate::mcp::request_validation::McpRequestClassification::Modern(_)) {
             crate::mcp::modern_http::strip_protocol_session_headers(&mut ctx.original_headers);
         }
@@ -5365,14 +5347,16 @@ async fn step_inject_trusted_identity(
     )
     .await
     .or_else(|| {
-        ctx.virtual_channel
-            .target_endpoint
-            .starts_with("proxy://")
-            .then(|| {
-                crate::identity::VpDomain::label(crate::identity::VpLabel::Proxy)
-                    .as_str()
-                    .to_string()
-            })
+        crate::mcp_proxies::types::endpoint_proxy_id(
+            &ctx.virtual_channel
+                .target_endpoint,
+        )
+        .is_some()
+        .then(|| {
+            crate::identity::VpDomain::label(crate::identity::VpLabel::Proxy)
+                .as_str()
+                .to_string()
+        })
     })
     .ok_or_else(|| {
         OutboundPipelineError::IdentityInjectionFailed(format!(
@@ -13712,25 +13696,36 @@ mod tests {
         assert_eq!(ctx.original_headers["mcp-method"], "tools/list");
     }
 
-    /// A caller cannot present an Affinidi identity credential the gateway did
-    /// not issue: the Transit Point refuses it with 422 before forwarding.
+    /// An MCP Transit Point is not the receiver of its caller's presentation:
+    /// it checks none and passes it on for the destination to verify.
     #[tokio::test]
-    async fn test_step_extract_protocol_context_rejects_a_spoofed_identity_credential() {
+    async fn test_step_extract_protocol_context_passes_a_caller_presentation_on_unchecked() {
         let state = test_outbound_state();
         let mut ctx = test_pipeline_context();
         Arc::make_mut(&mut ctx.surface)
             .access_point
             .protocol = crate::config::agent_surface::SurfaceProtocol::Mcp;
         ctx.virtual_channel.protocol = crate::config::agent_surface::TransitProtocol::Mcp;
-        let body = json!({"jsonrpc": "2.0", "id": "spoofed", "method": "tools/list", "params": {"_meta": {
-            "io.affinidi.fabric/agent-identity-credential": {"did": "did:example:spoofed"}
+        let body = json!({"jsonrpc": "2.0", "id": "unchecked", "method": "tools/list", "params": {"_meta": {
+            "io.affinidi.fabric/agent-identity-credential": {"did": "did:example:unchecked", "verifiablePresentation": "not-a-presentation"}
         }}});
         ctx.request = Some(axum::http::Request::new(axum::body::Body::from(body.to_string())));
-        let result = step_extract_protocol_context(&state, &mut ctx).await;
-        let Err(error @ OutboundPipelineError::McpIdentityInvalid) = result else {
-            panic!("a spoofed identity credential must be refused: {result:?}");
-        };
-        assert_eq!(error.status_code(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        step_extract_protocol_context(&state, &mut ctx)
+            .await
+            .expect("a caller presentation is not checked at the Transit Point");
+
+        let sent: serde_json::Value = serde_json::from_slice(
+            ctx.body_bytes
+                .as_ref()
+                .expect("the request body is kept"),
+        )
+        .unwrap();
+        assert_eq!(
+            sent["params"]["_meta"]["io.affinidi.fabric/agent-identity-credential"]["verifiablePresentation"],
+            "not-a-presentation",
+            "the caller's presentation is passed on unchanged: {sent}"
+        );
     }
 
     #[tokio::test]

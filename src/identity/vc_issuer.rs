@@ -27,14 +27,11 @@ use super::filesystem::{AgentIdentityRecord, IdentityOrigin, ManagedIdentitySour
 pub const AUDIT_ONLY_VP_DOMAIN: &str = "urn:affinidi:audit-only";
 
 /// The `domain` a presentation sent to `endpoint` is bound to: the endpoint's
-/// origin (`scheme://host[:port]`, default port dropped, host lowercased), or
-/// `None` (unbound) for an endpoint that is not an `http` or `https` URL.
+/// origin, normalised as a receiver normalises it (see
+/// [`crate::identity::vp_domain::normalise_origin`]), or `None` (unbound) for
+/// an endpoint that is not an `http` or `https` URL.
 pub fn vp_domain_for_endpoint(endpoint: &str) -> Option<String> {
-    let url = url::Url::parse(endpoint.trim()).ok()?;
-    matches!(url.scheme(), "http" | "https").then(|| {
-        url.origin()
-            .ascii_serialization()
-    })
+    crate::identity::vp_domain::normalise_origin(&url::Url::parse(endpoint.trim()).ok()?)
 }
 
 /// The `domain` of a request-path presentation for `endpoint`: the endpoint's
@@ -51,11 +48,6 @@ pub fn request_vp_domain(
         Some(AUDIT_ONLY_VP_DOMAIN.to_string())
     }
 }
-
-/// The error a presentation addressed to another recipient is refused with. It
-/// names no domain: the domains come from the caller, and the refusal reaches
-/// STS clients and the audit log.
-const VP_NOT_ADDRESSED_ERROR: &str = "VP is not addressed to this gateway";
 
 /// How many of a refused presentation's domains are logged, and how many
 /// characters of each.
@@ -2533,7 +2525,9 @@ impl VCIssuer {
     /// subject id (`credentialSubject.id`), the primary VC issuer DID, the
     /// credential subject fields, and the raw credentials for re-chaining.
     /// Lifetime (`validUntil` / `expirationDate`) is already enforced by
-    /// `verify_vp`, so an expired credential fails here.
+    /// `verify_vp`, so an expired credential fails here. A presentation naming
+    /// [`AUDIT_ONLY_VP_DOMAIN`] fails with
+    /// [`crate::identity::VpDomainRefusal::Label`].
     pub async fn verify_agent_presentation_full(
         &self,
         vp_input: &str,
@@ -2543,7 +2537,7 @@ impl VCIssuer {
             .await?;
         if names_audit_only(&verified.domains) {
             warn_not_addressed(&verified.domains, None);
-            anyhow::bail!(VP_NOT_ADDRESSED_ERROR);
+            return Err(crate::identity::VpDomainRefusal::Label.into());
         }
         Ok(verified)
     }
@@ -5574,6 +5568,7 @@ mod tests {
             Some("https://target.example")
         );
         assert_eq!(vp_domain_for_endpoint("http://gw2:8080/mcp").as_deref(), Some("http://gw2:8080"));
+        assert_eq!(vp_domain_for_endpoint("https://target.example./a2a").as_deref(), Some("https://target.example"));
         assert_eq!(vp_domain_for_endpoint("fabric://gateway-1/surface"), None);
         assert_eq!(vp_domain_for_endpoint("not a url"), None);
     }
@@ -5656,7 +5651,31 @@ mod tests {
             .await
             .expect_err("an audit-only presentation must not verify on a direct path");
 
-        assert!(format!("{err:#}").contains(VP_NOT_ADDRESSED_ERROR), "{err:#}");
+        assert_eq!(
+            err.downcast_ref::<crate::identity::VpDomainRefusal>(),
+            Some(&crate::identity::VpDomainRefusal::Label)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_audit_only_presentation_is_refused_as_a_label_at_every_receiver_site() {
+        use crate::identity::{ExpectedReceivers, VpDomainRefusal};
+        for receivers in [
+            ExpectedReceivers::origins(["https://gateway.example"]),
+            ExpectedReceivers::dids(["did:web:receiver.example"]),
+            ExpectedReceivers::Unchecked,
+        ] {
+            assert_eq!(
+                domain_outcome(Some(AUDIT_ONLY_VP_DOMAIN), &receivers).await,
+                Err(Some(VpDomainRefusal::Label)),
+                "{receivers:?}"
+            );
+        }
+        assert_eq!(
+            domain_outcome(Some("https://gateway.example"), &ExpectedReceivers::origins(["https://gateway.example"]))
+                .await,
+            Ok(())
+        );
     }
 
     #[tokio::test]
@@ -5743,6 +5762,27 @@ mod tests {
         assert!(
             err.downcast_ref::<crate::identity::VpDomainRefusal>()
                 .is_none(),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_presentation_past_its_lifetime_is_counted_as_a_lifetime_refusal() {
+        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("did:example:cp").await;
+        let mut stale = signed.presentation.clone();
+        let created = chrono::Utc::now() - chrono::Duration::minutes(20);
+        stale["proof"]["created"] = json!(created.to_rfc3339());
+        stale["proof"]["expires"] = json!((created + chrono::Duration::minutes(5)).to_rfc3339());
+
+        let err = signed
+            .issuer
+            .verify_agent_presentation_unaddressed(&stale.to_string())
+            .await
+            .expect_err("a presentation past its lifetime must not verify");
+
+        assert_eq!(
+            crate::identity::ssi::vp_replay::VpRefusalReason::of(&err),
+            Some(crate::identity::ssi::vp_replay::VpRefusalReason::Lifetime),
             "{err:#}"
         );
     }

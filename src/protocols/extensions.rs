@@ -35,8 +35,9 @@ pub struct ExtensionInspectionContext<'a> {
     pub receivers: &'a crate::identity::ExpectedReceivers,
 }
 
-/// The fixed text a request is refused with when its identity presentation
-/// names no receiver of this gateway.
+/// The fixed text a non-MCP request is refused with when an identity
+/// presentation it carries names no receiver of this gateway, was already
+/// used, or has no replay key.
 pub const PRESENTATION_RECEIVER_REFUSED: &str = "Invalid identity presentation";
 
 /// Why an identity binding presentation was not accepted.
@@ -1239,8 +1240,8 @@ pub async fn extract_identity_binding_vp(
     identity_selector: &Option<Arc<crate::identity::IdentitySelector>>,
     channel_name: &str,
     issuer_anchor: Option<&crate::gateways::types::PeerIssuers>,
-    recipient_did: Option<&str>,
     receivers: &crate::identity::ExpectedReceivers,
+    flow: &'static str,
 ) -> Result<Option<crate::surface_context::IdentityBindingContext>, BindingVpError> {
     if *protocol == crate::config::ChannelProtocol::Mcp {
         let Ok(body) = serde_json::from_slice::<JsonValue>(body_bytes) else { return Ok(None) };
@@ -1269,8 +1270,8 @@ pub async fn extract_identity_binding_vp(
                 identity_selector,
                 channel_name,
                 issuer_anchor,
-                recipient_did,
                 receivers,
+                flow,
             )
             .await?;
             match (&mut primary, verified) {
@@ -1286,29 +1287,21 @@ pub async fn extract_identity_binding_vp(
     let Some(vp_jwt) = extract_identity_binding_vp_jwt(body_bytes, protocol) else {
         return Ok(None);
     };
-    verify_identity_binding_presentation(
-        &vp_jwt,
-        None,
-        identity_selector,
-        channel_name,
-        issuer_anchor,
-        recipient_did,
-        receivers,
-    )
-    .await
+    verify_identity_binding_presentation(&vp_jwt, None, identity_selector, channel_name, issuer_anchor, receivers, flow)
+        .await
 }
 
 /// Verifies the identity binding VP in an MCP request's metadata and records
-/// the outcome against `facts`, which names the surface. `recipient_did` is
-/// the Connection Point DID a fabric request was received on, `None` on a
-/// direct request.
+/// the outcome against `facts`, which names the surface. `receivers` are the
+/// Connection Point DID a fabric request was received on, or the Access
+/// Point's origins on a direct request; refusals are counted on `flow`.
 pub async fn verify_mcp_metadata_identity(
     body: &[u8],
     issuer: Option<&Arc<crate::identity::VCIssuer>>,
     facts: &crate::audit::request_events::RequestFacts<'_>,
     issuer_anchor: Option<&crate::gateways::types::PeerIssuers>,
-    recipient_did: Option<&str>,
     receivers: &crate::identity::ExpectedReceivers,
+    flow: &'static str,
 ) -> Result<Option<crate::surface_context::IdentityBindingContext>, BindingVpError> {
     let selector = issuer
         .map(|issuer| crate::identity::IdentitySelector::new(&serde_json::json!({}), issuer.clone()).map(Arc::new))
@@ -1320,8 +1313,8 @@ pub async fn verify_mcp_metadata_identity(
         &selector,
         facts.surface_id,
         issuer_anchor,
-        recipient_did,
         receivers,
+        flow,
     )
     .await;
     crate::observability::identity_binding_audit::audit_extraction(
@@ -1332,14 +1325,18 @@ pub async fn verify_mcp_metadata_identity(
     result
 }
 
+/// Verifies one identity binding presentation. A presentation that names none
+/// of `receivers` is refused, and every refusal for its receiver or lifetime
+/// is counted on `flow`; with [`crate::identity::ExpectedReceivers::Unchecked`]
+/// its `domain` is not read and nothing is counted.
 async fn verify_identity_binding_presentation(
     vp_jwt: &str,
     claimed_did: Option<&str>,
     identity_selector: &Option<Arc<crate::identity::IdentitySelector>>,
     channel_name: &str,
     issuer_anchor: Option<&crate::gateways::types::PeerIssuers>,
-    recipient_did: Option<&str>,
     receivers: &crate::identity::ExpectedReceivers,
+    flow: &'static str,
 ) -> Result<Option<crate::surface_context::IdentityBindingContext>, BindingVpError> {
     info!(channel = channel_name, "Found identity binding VP in inbound request, verifying...");
 
@@ -1355,122 +1352,21 @@ async fn verify_identity_binding_presentation(
     };
 
     let vc_issuer = selector.get_vc_issuer();
-    let verification = match recipient_did {
-        Some(recipient_did) => {
-            vc_issuer
-                .verify_agent_presentation_for(vp_jwt, recipient_did)
-                .await
-        }
-        None => {
-            vc_issuer
-                .verify_agent_presentation_full(vp_jwt)
-                .await
-        }
-    };
-    match verification {
+    match vc_issuer
+        .verify_agent_presentation_full(vp_jwt)
+        .await
+    {
         Ok(verified) => {
-            if let Err(refusal) = receivers.check(&verified.domains) {
-                warn!(channel = channel_name, error = %refusal, "Identity binding VP names no receiver of this gateway");
-                crate::identity::ssi::vp_replay::track_refusal(
-                    crate::identity::ssi::vp_replay::FLOW_ACCESS_POINT,
-                    refusal.into(),
-                );
-                return Err(BindingVpError {
-                    detail: format!("Identity binding VP verification failed: {refusal}"),
-                    refusal: Some(refusal.into()),
-                });
-            }
-            let crate::identity::vc_issuer::VerifiedAgentPresentation {
-                holder_did: agent_did,
-                subject_id,
-                issuer_did,
-                identity_fields,
-                raw_credentials: inbound_credentials,
-                presented,
-                ..
-            } = verified;
-
-            if claimed_did.is_some_and(|did| did != agent_did) {
-                return Err("MCP identity extension DID does not match the verified presentation holder"
-                    .to_string()
-                    .into());
-            }
-
-            // Holder / subject binding: the VP holder must be the same DID as
-            // the primary VC subject (`credentialSubject.id`). A mismatch means
-            // the presentation was assembled from someone else's credential.
-            if let Some(subject) = &subject_id
-                && subject != &agent_did
-            {
-                warn!(
-                    channel = channel_name,
-                    holder = %agent_did,
-                    subject = %subject,
-                    "Identity binding VP holder does not match credential subject"
-                );
-                return Err(format!(
-                    "identity binding VP holder '{}' does not match credential subject '{}'",
-                    agent_did, subject
-                )
-                .into());
-            }
-
-            // Issuer trust. The primary VC issuer must be the fabric-authenticated
-            // sending gateway or one of the surface's configured trusted issuers.
-            // With neither anchor present — the direct, unconfigured path — nothing
-            // vouches for the issuer, so the binding reaches OPA with
-            // `verified: false` and the issuer as `issuer_gateway` for policy to
-            // decide; it is never reported as verified.
-            let issuer = issuer_did
-                .clone()
-                .unwrap_or_default();
-            let issuer_trusted = match evaluate_binding_issuer_trust(&issuer, issuer_anchor) {
-                BindingIssuerDecision::Trusted => true,
-                BindingIssuerDecision::Unanchored => {
-                    warn!(
-                        channel = channel_name,
-                        issuer = %issuer,
-                        "Identity binding VP issuer has no trust anchor; binding surfaced as unverified"
-                    );
-                    false
-                }
-                BindingIssuerDecision::Reject => {
-                    warn!(
-                        channel = channel_name,
-                        issuer = %issuer,
-                        "Identity binding VP issuer is not a trusted gateway"
-                    );
-                    return Err(format!("identity binding VP issuer '{}' is not a trusted gateway", issuer).into());
-                }
-            };
-
-            // The gateway DID exposed to OPA/audit is the real VC issuer. Fall
-            // back to the local issuer only for a degenerate VP with no VC.
-            let gateway_did = match issuer_did {
-                Some(did) => did,
-                None => vc_issuer
-                    .get_issuer_did()
-                    .await
-                    .unwrap_or_default(),
-            };
-            info!(
-                channel = channel_name,
-                agent_did = %agent_did,
-                issuer = %gateway_did,
-                issuer_trusted = issuer_trusted,
-                chained_vcs = inbound_credentials.len(),
-                "Identity binding VP signature verified"
-            );
-            Ok(Some(crate::surface_context::IdentityBindingContext {
-                presented,
-                ..crate::surface_context::IdentityBindingContext::from_verified_parts(
-                    agent_did,
-                    gateway_did,
-                    identity_fields,
-                    inbound_credentials,
-                    issuer_trusted,
-                )
-            }))
+            identity_binding_from_verified(
+                verified,
+                claimed_did,
+                &vc_issuer,
+                channel_name,
+                issuer_anchor,
+                receivers,
+                flow,
+            )
+            .await
         }
         Err(e) => {
             warn!(
@@ -1479,10 +1375,7 @@ async fn verify_identity_binding_presentation(
                 "Identity binding VP verification FAILED"
             );
             if *receivers != crate::identity::ExpectedReceivers::Unchecked {
-                crate::identity::ssi::vp_replay::track_verify_refusal(
-                    crate::identity::ssi::vp_replay::FLOW_ACCESS_POINT,
-                    &e,
-                );
+                crate::identity::ssi::vp_replay::track_verify_refusal(flow, &e);
             }
             Err(BindingVpError {
                 detail: format!("Identity binding VP verification failed: {}", e),
@@ -1493,6 +1386,120 @@ async fn verify_identity_binding_presentation(
             })
         }
     }
+}
+
+/// The identity binding of a presentation whose signatures `vc_issuer` has
+/// verified as `verified`: every check [`extract_identity_binding_vp`] makes
+/// after signature verification (receiver, claimed DID, holder and subject,
+/// issuer trust), with refusals counted on `flow` as there.
+pub async fn identity_binding_from_verified(
+    verified: crate::identity::vc_issuer::VerifiedAgentPresentation,
+    claimed_did: Option<&str>,
+    vc_issuer: &crate::identity::VCIssuer,
+    channel_name: &str,
+    issuer_anchor: Option<&crate::gateways::types::PeerIssuers>,
+    receivers: &crate::identity::ExpectedReceivers,
+    flow: &'static str,
+) -> Result<Option<crate::surface_context::IdentityBindingContext>, BindingVpError> {
+    if let Err(refusal) = receivers.check(&verified.domains) {
+        warn!(channel = channel_name, error = %refusal, "Identity binding VP names no receiver of this gateway");
+        crate::identity::ssi::vp_replay::track_refusal(flow, refusal.into());
+        return Err(BindingVpError {
+            detail: format!("Identity binding VP verification failed: {refusal}"),
+            refusal: Some(refusal.into()),
+        });
+    }
+    let crate::identity::vc_issuer::VerifiedAgentPresentation {
+        holder_did: agent_did,
+        subject_id,
+        issuer_did,
+        identity_fields,
+        raw_credentials: inbound_credentials,
+        presented,
+        ..
+    } = verified;
+
+    if claimed_did.is_some_and(|did| did != agent_did) {
+        return Err("MCP identity extension DID does not match the verified presentation holder"
+            .to_string()
+            .into());
+    }
+
+    // Holder / subject binding: the VP holder must be the same DID as
+    // the primary VC subject (`credentialSubject.id`). A mismatch means
+    // the presentation was assembled from someone else's credential.
+    if let Some(subject) = &subject_id
+        && subject != &agent_did
+    {
+        warn!(
+            channel = channel_name,
+            holder = %agent_did,
+            subject = %subject,
+            "Identity binding VP holder does not match credential subject"
+        );
+        return Err(format!(
+            "identity binding VP holder '{}' does not match credential subject '{}'",
+            agent_did, subject
+        )
+        .into());
+    }
+
+    // Issuer trust. The primary VC issuer must be the fabric-authenticated
+    // sending gateway or one of the surface's configured trusted issuers.
+    // With neither anchor present — the direct, unconfigured path — nothing
+    // vouches for the issuer, so the binding reaches OPA with
+    // `verified: false` and the issuer as `issuer_gateway` for policy to
+    // decide; it is never reported as verified.
+    let issuer = issuer_did
+        .clone()
+        .unwrap_or_default();
+    let issuer_trusted = match evaluate_binding_issuer_trust(&issuer, issuer_anchor) {
+        BindingIssuerDecision::Trusted => true,
+        BindingIssuerDecision::Unanchored => {
+            warn!(
+                channel = channel_name,
+                issuer = %issuer,
+                "Identity binding VP issuer has no trust anchor; binding surfaced as unverified"
+            );
+            false
+        }
+        BindingIssuerDecision::Reject => {
+            warn!(
+                channel = channel_name,
+                issuer = %issuer,
+                "Identity binding VP issuer is not a trusted gateway"
+            );
+            return Err(format!("identity binding VP issuer '{}' is not a trusted gateway", issuer).into());
+        }
+    };
+
+    // The gateway DID exposed to OPA/audit is the real VC issuer. Fall
+    // back to the local issuer only for a degenerate VP with no VC.
+    let gateway_did = match issuer_did {
+        Some(did) => did,
+        None => vc_issuer
+            .get_issuer_did()
+            .await
+            .unwrap_or_default(),
+    };
+    info!(
+        channel = channel_name,
+        agent_did = %agent_did,
+        issuer = %gateway_did,
+        issuer_trusted = issuer_trusted,
+        chained_vcs = inbound_credentials.len(),
+        "Identity binding VP signature verified"
+    );
+    Ok(Some(crate::surface_context::IdentityBindingContext {
+        presented,
+        ..crate::surface_context::IdentityBindingContext::from_verified_parts(
+            agent_did,
+            gateway_did,
+            identity_fields,
+            inbound_credentials,
+            issuer_trusted,
+        )
+    }))
 }
 
 /// Inspect response message extensions for validation
@@ -1727,6 +1734,7 @@ fn identity_failure(error: &anyhow::Error) -> (StatusCode, &'static str) {
 #[cfg(test)]
 mod tests {
     use crate::identity::ExpectedReceivers;
+    use crate::identity::ssi::vp_replay::FLOW_ACCESS_POINT;
     use crate::identity::test_helpers::{SignedAgentPresentation, signed_agent_presentation};
 
     #[test]
@@ -1879,8 +1887,8 @@ mod tests {
                 Some(&issuer),
                 &test_facts(),
                 Some(&peer_issuers(&issuer_did)),
-                None,
                 &crate::identity::ExpectedReceivers::Unchecked,
+                FLOW_ACCESS_POINT,
             )
             .await
             .unwrap()
@@ -1901,8 +1909,8 @@ mod tests {
                     Some(&issuer),
                     &test_facts(),
                     Some(&peer_issuers("did:example:untrusted")),
-                    None,
                     &crate::identity::ExpectedReceivers::Unchecked,
+                    FLOW_ACCESS_POINT,
                 )
                 .await
                 .is_err()
@@ -1914,8 +1922,8 @@ mod tests {
                     Some(&issuer),
                     &test_facts(),
                     Some(&peer_issuers(&issuer_did)),
-                    None,
                     &crate::identity::ExpectedReceivers::Unchecked,
+                    FLOW_ACCESS_POINT,
                 )
                 .await
                 .is_err()
@@ -1970,8 +1978,8 @@ mod tests {
             Some(&issuer),
             &test_facts(),
             None,
-            None,
             &crate::identity::ExpectedReceivers::Unchecked,
+            FLOW_ACCESS_POINT,
         )
         .await
         .unwrap()
@@ -2001,8 +2009,8 @@ mod tests {
                 Some(&issuer),
                 &test_facts(),
                 None,
-                None,
                 &crate::identity::ExpectedReceivers::Unchecked,
+                FLOW_ACCESS_POINT,
             )
             .await
             .is_err()
@@ -2026,8 +2034,8 @@ mod tests {
                 &None,
                 "test",
                 None,
-                None,
                 &crate::identity::ExpectedReceivers::Unchecked,
+                FLOW_ACCESS_POINT,
             )
             .await
             .unwrap_err();
@@ -2049,8 +2057,8 @@ mod tests {
                     &None,
                     "test",
                     None,
-                    None,
-                    &crate::identity::ExpectedReceivers::Unchecked
+                    &crate::identity::ExpectedReceivers::Unchecked,
+                    FLOW_ACCESS_POINT
                 )
                 .await
                 .is_err()
@@ -2296,11 +2304,18 @@ mod tests {
         let body = body.as_bytes();
         let protocol = ChannelProtocol::A2a;
 
-        let unanchored =
-            extract_identity_binding_vp(body, &protocol, &selector, "test", None, None, &ExpectedReceivers::Unchecked)
-                .await
-                .unwrap()
-                .expect("binding is surfaced to OPA");
+        let unanchored = extract_identity_binding_vp(
+            body,
+            &protocol,
+            &selector,
+            "test",
+            None,
+            &ExpectedReceivers::Unchecked,
+            FLOW_ACCESS_POINT,
+        )
+        .await
+        .unwrap()
+        .expect("binding is surfaced to OPA");
         assert!(!unanchored.verified, "a binding with no trust anchor must not report verified");
         assert_eq!(unanchored.agent_did, holder_did);
         assert_eq!(unanchored.gateway_did, issuer_did);
@@ -2315,8 +2330,8 @@ mod tests {
             &selector,
             "test",
             Some(&attested),
-            None,
             &ExpectedReceivers::Unchecked,
+            FLOW_ACCESS_POINT,
         )
         .await
         .unwrap()
@@ -2333,8 +2348,8 @@ mod tests {
             &selector,
             "test",
             Some(&allowed),
-            None,
             &ExpectedReceivers::Unchecked,
+            FLOW_ACCESS_POINT,
         )
         .await
         .unwrap()
@@ -2352,8 +2367,8 @@ mod tests {
                 &selector,
                 "test",
                 Some(&other),
-                None,
-                &ExpectedReceivers::Unchecked
+                &ExpectedReceivers::Unchecked,
+                FLOW_ACCESS_POINT
             )
             .await
             .is_err()
@@ -2445,8 +2460,8 @@ mod tests {
                 &selector,
                 "test",
                 None,
-                None,
                 &receivers,
+                FLOW_ACCESS_POINT,
             )
             .await
             .expect_err("the binding is refused");
@@ -2465,8 +2480,8 @@ mod tests {
             &selector,
             "test",
             None,
-            None,
             &receivers,
+            FLOW_ACCESS_POINT,
         )
         .await
         .unwrap()

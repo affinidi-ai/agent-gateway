@@ -1830,10 +1830,12 @@ for](#who-an-identity-presentation-is-for) applies.
 | Where | Expected receivers | Refused with |
 | --- | --- | --- |
 | Access Point | The origins of the inbound listeners' `external_urls`. None configured refuses every presentation, and the gateway logs a warning at startup. | `422` |
-| Token exchange ([`STS.md`](STS.md)) | The gateway DID and the DIDs its DID document also names it by (`alsoKnownAs`) | `invalid_grant` |
+| Token exchange ([`STS.md`](STS.md)) | The gateway DID, the `id` of its stored DID document and the DIDs that document also names it by (`alsoKnownAs`) | `invalid_grant` |
 
 A missing `domain`, a reserved label and another receiver are all refused there, and so is a
-`domain` array with any value that is neither a DID nor an http(s) origin. At an Access Point the
+`domain` array with any value that is neither a DID nor an http(s) origin. The audit-only value
+`urn:affinidi:audit-only` is refused as a reserved label at every site, Fabric included, so an
+audit-log copy refuses the request at an A2A or AP2 Access Point too. At an Access Point the
 refusals that refuse the request are a `domain` that names no expected receiver, a presentation
 already used, a holder over its limit, a record that cannot take it and a proof format that cannot
 be keyed (below). A presentation that fails verification for another reason (signature, issuer,
@@ -1841,7 +1843,8 @@ lifetime) leaves an A2A or AP2 request without a caller identity; an MCP Access 
 failed verification of the presentation in its metadata with `422` ("Invalid MCP identity
 presentation") and a `request_rejected` record. Origins are
 compared after normalisation (lowercase scheme and host, no default port, one trailing dot dropped
-from the host), so a gateway behind a proxy whose `external_urls` name another host or port than
+from the host; the `domain` the gateway signs for an http(s) destination is normalised the same
+way), so a gateway behind a proxy whose `external_urls` name another host or port than
 the URL its senders use refuses every presentation sent to that URL: keep `external_urls`
 complete. Surfaces that share one origin cannot be told apart by `domain`.
 
@@ -1856,10 +1859,11 @@ Only a proof format whose signature has one encoding can be keyed, so a presenta
 only when every proof on it is in one of these formats:
 
 - `eddsa-rdfc-2022` and `eddsa-jcs-2022` (`DataIntegrityProof`), `Ed25519Signature2020`;
-- `Ed25519Signature2018` with an `EdDSA` JWS, and `JsonWebSignature2020` with `EdDSA`, `ES256` or
-  `ES256K`;
-- `ecdsa-rdfc-2019` (P-256);
-- `EcdsaSecp256r1Signature2019` and `EcdsaSecp256k1Signature2019` as a detached JWS.
+- `Ed25519Signature2018` with an `EdDSA` or `ES256` JWS, and `JsonWebSignature2020` with `EdDSA`,
+  `ES256` or `ES256K`;
+- `ecdsa-rdfc-2019` and `ecdsa-jcs-2019` (P-256);
+- `EcdsaSecp256r1Signature2019` and `EcdsaSecp256k1Signature2019`, as a `proofValue` or a detached
+  JWS (`ES256` and `ES256K`).
 
 A format outside the list is refused or fails verification: `ecdsa-sd-2023`, P-384, RSA, EIP-712,
 an unknown type or algorithm, and a proof that carries both `proofValue` and `jws`. A refusal for
@@ -1877,6 +1881,9 @@ makes one claim. A request that stops for consent ends before the claim.
 | The proof format cannot be keyed | `422` | `502` | `invalid_grant` |
 | The holder is over its limit | `429` | `502` | `temporarily_unavailable` (`429`) |
 | The record is full or cannot be written | `503` | `502` | `temporarily_unavailable` (`503`) |
+
+A `429` and a `503` carry `Retry-After`: 420 seconds for a holder over its limit, 540 when the
+record is full, and 5 when the record cannot be written.
 
 A Fabric answer comes after the Target has acted, so refusing one the record cannot take has a
 cost: the Target already did what the request asked, and the caller, seeing `502`, may retry an
@@ -1898,7 +1905,7 @@ was sent to the Target: the payment continuation could not be recorded, the requ
 prepared, the circuit breaker was open, a Target bound by external consent had no grant to send,
 a direct HTTP Target refused the connection (over Fabric, the receiving gateway's direct Target,
 unless a legacy MCP SSE session was tried first), or a request over Fabric failed because the remote gateway was not connected, its stream peer did
-not match, or the message could not be handed to the mediator, or a request whose credential
+not match, the stream to it could not be opened, or the message could not be handed to the mediator, or a request whose credential
 delegation could not continue was answered `503` before forwarding, paid or not. A proxy Target
 (`proxy://`, the owned modern MCP proxy, `a2a-proxy://`) keeps the claim when its backend refuses
 the connection; only an open circuit breaker releases it on the `proxy://` and owned MCP paths, and
@@ -1915,7 +1922,8 @@ node it replaces. After a restart, or on another Active node, a copy of a presen
 within its lifetime (at most 7 minutes) can be used once more, at the receiver it names. Only the
 `disk` [single-use store](CONFIGURATION_REFERENCE.md#single-use-store) backend is supported: with
 `dynamodb` the records stay in memory, nothing is written to the table and the gateway logs one
-warning.
+warning at startup. A disk store that does not hold its journals, on a Standby node, refuses every
+claim with `503`.
 
 The limits are fixed, with no setting: 250,000 records in total (`503`) and 25,000 per holder DID
 within 420 seconds (`429`). Both refuse when reached. The holder is counted by DID, so each DID has
