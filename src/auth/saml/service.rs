@@ -46,13 +46,6 @@ pub struct SamlService {
     /// SAML configuration
     config: SamlConfig,
 
-    /// SHA-256 thumbprints of the trusted IdP signing cert(s), used to pin
-    /// the certificate embedded in the response signature. `idp_cert_path`
-    /// may hold more than one concatenated PEM certificate — IdPs such as
-    /// Azure AD keep multiple signing certs valid at once during a rotation
-    /// window, so pinning to exactly one would break login mid-rotation.
-    idp_cert_thumbprints: Vec<String>,
-
     /// SP private key for signing requests (if sign_requests = true)
     sp_key: Option<PKey<openssl::pkey::Private>>,
 
@@ -69,8 +62,6 @@ pub struct SamlService {
 impl SamlService {
     /// Create a new SAML service
     pub fn new(config: SamlConfig) -> Result<Self> {
-        // Load IdP certificate(s) - idp_cert_path may hold one or more
-        // concatenated PEM certificates (see idp_cert_thumbprints doc).
         let idp_cert_pem = fs::read_to_string(&config.idp_cert_path)
             .with_context(|| format!("Failed to read IdP certificate from {}", config.idp_cert_path))?;
 
@@ -78,13 +69,6 @@ impl SamlService {
         if idp_certs.is_empty() {
             anyhow::bail!("No IdP certificates found in {}", config.idp_cert_path);
         }
-        let idp_cert_thumbprints: Vec<String> = idp_certs
-            .iter()
-            .map(|cert| {
-                cert_sha256_thumbprint(cert)
-                    .context("Could not compute a SHA-256 thumbprint for an IdP signing certificate")
-            })
-            .collect::<Result<_>>()?;
 
         // Load SP signing credentials if request signing is enabled
         let (sp_key, sp_cert) = if config.sign_requests {
@@ -115,7 +99,6 @@ impl SamlService {
 
         Ok(Self {
             config,
-            idp_cert_thumbprints,
             sp_key,
             sp_cert,
             pending_requests: PendingRequests::default(),
@@ -348,9 +331,7 @@ impl SamlService {
 
         // Verify the IdP's XML-DSig signature with the xmlsec1 CLI — which
         // resolves the SAML Assertion `ID` reference that samael 0.0.21
-        // cannot — and pin the signing certificate to the trusted IdP cert
-        // before trusting any content in the response.
-        self.verify_signing_cert_pinned(&response_xml)?;
+        // cannot — before trusting any content in the response.
         verify_xml_signature(response_xml.as_bytes(), &self.config.idp_cert_path)?;
 
         let response: Response = quick_xml::de::from_str(&response_xml).context("Failed to parse SAML response XML")?;
@@ -391,39 +372,6 @@ impl SamlService {
             anyhow::bail!("Assertion is not signed");
         }
         Ok(())
-    }
-
-    /// Ensure the certificate embedded in the response signature is one of
-    /// the trusted IdP signing certs (pinning).
-    fn verify_signing_cert_pinned(
-        &self,
-        xml: &str,
-    ) -> Result<()> {
-        use base64::Engine;
-        let embedded: Vec<String> = extract_cert_b64s(xml)
-            .into_iter()
-            .filter_map(|b64| {
-                base64::engine::general_purpose::STANDARD
-                    .decode(b64.as_bytes())
-                    .ok()
-            })
-            .filter_map(|der| X509::from_der(&der).ok())
-            .filter_map(|cert| cert_sha256_thumbprint(&cert))
-            .collect();
-        if embedded.is_empty() {
-            anyhow::bail!("SAML response has no embedded signing certificate");
-        }
-        if embedded.iter().any(|tp| {
-            self.idp_cert_thumbprints
-                .contains(tp)
-        }) {
-            Ok(())
-        } else {
-            anyhow::bail!(
-                "SAML response signed by an untrusted certificate (got {embedded:?}, trusted {:?})",
-                self.idp_cert_thumbprints
-            )
-        }
     }
 
     /// Validate assertion conditions
@@ -656,9 +604,17 @@ impl Drop for TempFileGuard {
 }
 
 /// Verify an XML digital signature with the `xmlsec1` CLI, registering the SAML
-/// `ID` attributes so the enveloped Assertion/Response references resolve, and
-/// trusting only the configured IdP certificate. `Ok` means the signature is
-/// cryptographically valid and was produced with the trusted IdP key.
+/// `ID` attributes so the enveloped Assertion/Response references resolve.
+///
+/// The key is the first certificate in `idp_cert_path`, loaded directly.
+/// `--enabled-key-data raw-x509-cert` is an allow-list that leaves out
+/// `key-value` and `x509`, so neither a `KeyValue` nor an `X509Data` the sender
+/// puts in `KeyInfo` is read. Adding either back lets xmlsec1 1.2 verify with a
+/// key carried in the response itself. References are limited to the document
+/// itself. `Ok` means the signature was produced with the configured IdP key.
+///
+/// xmlsec1 1.3 also needs `--lax-key-search` to use that key, and 1.2.37
+/// refuses the option, so it is passed only to 1.3 and later.
 fn verify_xml_signature(
     xml_bytes: &[u8],
     idp_cert_path: &str,
@@ -676,11 +632,19 @@ fn verify_xml_signature(
     std::io::Write::write_all(&mut f, xml_bytes).context("Failed to stage SAML response for verification")?;
     drop(f);
 
-    let output = std::process::Command::new("xmlsec1")
+    let mut command = std::process::Command::new("xmlsec1");
+    command.arg("--verify");
+    if xmlsec1_needs_lax_key_search() {
+        command.arg("--lax-key-search");
+    }
+    let output = command
         .args([
-            "--verify",
-            "--trusted-pem",
+            "--pubkey-cert-pem",
             idp_cert_path,
+            "--enabled-key-data",
+            "raw-x509-cert",
+            "--enabled-reference-uris",
+            "empty,same-doc",
             "--id-attr:ID",
             "urn:oasis:names:tc:SAML:2.0:assertion:Assertion",
             "--id-attr:ID",
@@ -698,39 +662,46 @@ fn verify_xml_signature(
     }
 }
 
-/// SHA-256 thumbprint (`XX:XX:…`) of a certificate.
-fn cert_sha256_thumbprint(cert: &X509) -> Option<String> {
-    cert.digest(openssl::hash::MessageDigest::sha256())
-        .ok()
-        .map(|d| {
-            d.iter()
-                .map(|b| format!("{b:02X}"))
-                .collect::<Vec<_>>()
-                .join(":")
-        })
+/// Whether the installed `xmlsec1` is 1.3 or later, asked once per process and
+/// logged. When the version can't be read it is treated as 1.2, which on 1.3
+/// refuses every response rather than accepting one.
+fn xmlsec1_needs_lax_key_search() -> bool {
+    static NEEDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NEEDS.get_or_init(|| {
+        match std::process::Command::new("xmlsec1")
+            .arg("--version")
+            .output()
+        {
+            Ok(output) => {
+                let version = String::from_utf8_lossy(&output.stdout);
+                let needs = needs_lax_key_search(&version);
+                info!(version = %version.trim(), lax_key_search = needs, "SAML signature verification uses xmlsec1");
+                needs
+            }
+            Err(e) => {
+                warn!(error = %e, "Could not read the xmlsec1 version; SAML signature verification treats it as 1.2");
+                false
+            }
+        }
+    })
 }
 
-/// Extract every base64 `X509Certificate` payload embedded in the XML.
-fn extract_cert_b64s(xml: &str) -> Vec<String> {
-    let marker = "X509Certificate>";
-    let mut out = Vec::new();
-    let mut rest = xml;
-    while let Some(i) = rest.find(marker) {
-        let after = &rest[i + marker.len()..];
-        match after.find('<') {
-            Some(end) => {
-                let candidate: String = after[..end]
-                    .split_whitespace()
-                    .collect();
-                if !candidate.is_empty() {
-                    out.push(candidate);
-                }
-                rest = &after[end..];
-            }
-            None => break,
-        }
+/// Whether `xmlsec1 --version` output, such as `xmlsec1 1.3.13 (openssl)`,
+/// names version 1.3 or later.
+fn needs_lax_key_search(version_output: &str) -> bool {
+    let Some(version) = version_output
+        .split_whitespace()
+        .nth(1)
+    else {
+        return false;
+    };
+    let mut parts = version
+        .split('.')
+        .map(str::parse::<u32>);
+    match (parts.next(), parts.next()) {
+        (Some(Ok(major)), Some(Ok(minor))) => (major, minor) >= (1, 3),
+        _ => false,
     }
-    out
 }
 
 #[cfg(test)]
@@ -1007,14 +978,19 @@ mod tests {
     }
 
     #[test]
-    fn extracts_embedded_certificates() {
-        let xml = "<ds:X509Certificate>AAAB\n  BBBB</ds:X509Certificate><X509Certificate>CCCC</X509Certificate>";
-        assert_eq!(extract_cert_b64s(xml), vec!["AAABBBBB".to_string(), "CCCC".to_string()]);
+    fn xmlsec1_1_3_and_later_get_lax_key_search() {
+        assert!(needs_lax_key_search("xmlsec1 1.3.13 (openssl)"));
+        assert!(needs_lax_key_search("xmlsec1 1.3.0 (openssl)\n"));
+        assert!(needs_lax_key_search("xmlsec1 2.0.1 (openssl)"));
     }
 
     #[test]
-    fn extracts_nothing_when_no_certificate_present() {
-        assert!(extract_cert_b64s("<samlp:Response>no certs</samlp:Response>").is_empty());
+    fn xmlsec1_1_2_and_unreadable_versions_get_no_lax_key_search() {
+        assert!(!needs_lax_key_search("xmlsec1 1.2.37 (openssl)"));
+        assert!(!needs_lax_key_search("xmlsec1 1.2.41 (openssl)"));
+        assert!(!needs_lax_key_search(""));
+        assert!(!needs_lax_key_search("xmlsec1"));
+        assert!(!needs_lax_key_search("xmlsec1 unknown"));
     }
 
     #[test]

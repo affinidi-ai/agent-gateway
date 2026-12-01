@@ -1,0 +1,18 @@
+branch: fix/saml-embedded-key
+changes:
+  added: []
+  changed: []
+  fixed: []
+  removed: []
+  security:
+    - timestamp: '2026-12-01T13:00:00Z'
+      title: ⭐ Refuse SAML responses signed with a key the response carries itself
+      description: >-
+        SAML sign-in verified a response with any key the sender embedded in its KeyInfo, so an
+        unauthenticated caller could sign in as any user or as a new administrator. The gateway now
+        verifies only with the key of the configured identity provider certificate and ignores keys
+        and certificates in the response, which also lets a genuine response without a signing
+        certificate in KeyInfo sign in. Operators of SAML gateways should review the users created
+        or promoted through SAML before upgrading, administrators first, against their user.login
+        events and identity provider sign-in records.
+  breaking: []

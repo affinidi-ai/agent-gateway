@@ -632,6 +632,11 @@ Read when `auth_mode = "saml"`. Ignored otherwise.
 | Roles | `role_mapping` from identity-provider role to gateway role (`administrator`, `poweruser` or `user`), and an optional `default_role` for a role with no mapping |
 | Directory | `graph_api` for Microsoft Entra ID group and profile lookup |
 
+`idp_cert_path` names a PEM file holding the identity provider's signing certificate. A
+response is accepted only when it is signed with the key of the first certificate in that file.
+A key or certificate the response carries in `KeyInfo` is never used, and a response without one
+is accepted.
+
 `role_mapping` decides what an authenticated user may do. A mapping that sends an
 unexpected identity-provider role to `administrator` grants full management access, so
 treat it as a security-relevant setting rather than a convenience.

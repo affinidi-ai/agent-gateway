@@ -64,6 +64,24 @@ Feature: Sign-in integration events
     And that event does not contain "member@example.test"
     And the integration receives no other sign-in event
 
+  Scenario: A SAML response signed with a key it carries itself is refused and creates no user
+    Given human users sign in with SAML
+    And "alpha" has signed in with SAML as the first user and that event was received
+    When "mallory" signs in with SAML carrying the identity provider roles "gw-admins" through a response signed with a key it carries itself
+    Then the response status is 401
+    And the gateway issues no session cookie
+    And only the first human user is stored
+    And the integration receives a "user.login_failed" event with login method "saml" and failure reason "saml_rejected"
+    And the integration receives no other sign-in event besides the first user's
+
+  Scenario: A SAML response that carries no signing certificate signs in
+    Given human users sign in with SAML
+    And "alpha" has signed in with SAML as the first user and that event was received
+    When "mallory" signs in with SAML through a response that carries no signing certificate
+    Then the response status is 200
+    And the integration receives a "user.login" event with login method "saml" for user "mallory"
+    And the integration receives no other sign-in event besides the first user's
+
   Scenario: A SAML sign-in whose role is mapped to a gateway role signs in with that role
     Given human users sign in with SAML
     And "alpha" has signed in with SAML as the first user and that event was received
