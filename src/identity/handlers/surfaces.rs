@@ -2591,13 +2591,14 @@ fn listen_path_route_clashes(
     // Every derived route on every listener, with the point and surface it
     // belongs to. The surface being saved is held as `Mine`, never by name or
     // id: two surfaces may carry the same name, and an id is empty on a create,
-    // so only the walk itself says whose route this is. It is inserted last, so
-    // its own routes win over another surface's identical entry and the
-    // exemption in the save gate still applies.
-    let mut derived: std::collections::HashMap<(ListenerKey, String), RouteOwner> = std::collections::HashMap::new();
+    // so only the walk itself says whose route this is. Another surface's
+    // owner is kept beside the saved surface's own, since one route can be
+    // both: a path that is the point's own derived route still clashes with
+    // another surface's point deriving the same route.
+    let mut theirs: std::collections::HashMap<(ListenerKey, String), RouteOwner> = std::collections::HashMap::new();
     for owner in active_other_surfaces(surface, others) {
         for (key, route, point) in outbound_derived_route_claims(owner, resolve_port) {
-            derived.insert(
+            theirs.insert(
                 (key, route),
                 RouteOwner::Theirs {
                     named: names_owner(owner).then(|| (owner.name.clone(), point)),
@@ -2605,8 +2606,9 @@ fn listen_path_route_clashes(
             );
         }
     }
+    let mut mine: std::collections::HashMap<(ListenerKey, String), RouteOwner> = std::collections::HashMap::new();
     for (key, route, point) in outbound_derived_route_claims(surface, resolve_port) {
-        derived.insert((key, route), RouteOwner::Mine { point });
+        mine.insert((key, route), RouteOwner::Mine { point });
     }
 
     let mut clashes = Vec::new();
@@ -2620,18 +2622,24 @@ fn listen_path_route_clashes(
         };
         let path = &path;
         let claim = (key.clone(), path.clone());
-        // A point claiming its own derived route changes nothing: that route is
-        // registered for it either way and reaches the Target it names. Only
-        // that one route is exempt, never a variant form of it, which is a
-        // route of the same point but not the same request: the `listen_path`
-        // registration wins over the variant one, and the handler then reads
-        // the path as the custom route rather than as `route$variant`, so a
-        // caller that named the variant is served by the default variant's
-        // Target instead.
-        if *path == crate::proxy::outbound_handler::transit_point_outbound_path(surface.route(), &tp.alias) {
-            continue;
-        }
-        let reason = match derived.get(&claim) {
+        // A point claiming its own derived route changes nothing on this
+        // surface: that route is registered for it either way and reaches the
+        // Target it names, so only another surface's point on the same route
+        // clashes with it. Only that one route is exempt, never a variant form
+        // of it, which is a route of the same point but not the same request:
+        // the `listen_path` registration wins over the variant one, and the
+        // handler then reads the path as the custom route rather than as
+        // `route$variant`, so a caller that named the variant is served by the
+        // default variant's Target instead.
+        let own_derived =
+            *path == crate::proxy::outbound_handler::transit_point_outbound_path(surface.route(), &tp.alias);
+        let owner = if own_derived {
+            theirs.get(&claim)
+        } else {
+            mine.get(&claim)
+                .or_else(|| theirs.get(&claim))
+        };
+        let reason = match owner {
             None => continue,
             Some(RouteOwner::Mine { point }) if point.alias == tp.alias => {
                 let variant = point
@@ -2670,7 +2678,7 @@ fn listen_path_route_clashes(
             key.label("outbound")
         );
         clashes.push(ListenPathRouteClash {
-            on_own_route: matches!(derived.get(&claim), Some(RouteOwner::Mine { .. })),
+            on_own_route: matches!(owner, Some(RouteOwner::Mine { .. })),
             key,
             alias: tp.alias.clone(),
             path: path.clone(),
@@ -10339,6 +10347,44 @@ mod validation_tests {
             .listen_path = Some("/outbound/api/pb/moved".to_string());
         check_listen_path_shadowing(&moved, Some(&stored), &[], &no_ports)
             .expect("a path under the derived route is a route of its own");
+    }
+
+    /// A path can be the point's own derived route and another surface's at
+    /// once: the other owner is still told, refused on the save that sets the
+    /// path and warned on an unchanged one.
+    #[test]
+    fn a_listen_path_on_its_own_derived_route_still_clashes_with_another_surfaces() {
+        let points =
+            serde_json::json!([{ "alias": "alpha", "target_endpoint": "https://a.example", "protocol": "a2a" }]);
+        let mut other = surface_with_points("s1", "other", points);
+        other.access_point.route = "/agents/a".to_string();
+
+        let mut surface = surface_with_points(
+            "s2",
+            "one",
+            serde_json::json!([{ "alias": "alpha", "target_endpoint": "https://b.example", "protocol": "a2a",
+                                 "listen_path": "/outbound/agents/a/alpha" }]),
+        );
+        surface.access_point.route = "/agents/a".to_string();
+
+        match check_listen_path_shadowing(&surface, None, std::slice::from_ref(&other), &no_ports) {
+            Err(SurfaceApiError::BadRequestCode(code, message)) => {
+                assert_eq!(code, crate::proxy::server::LISTEN_PATH_ROUTE_CLASH);
+                assert!(message.contains("surface 'other'"), "{message}");
+            }
+            result => panic!("another surface's point answers on the path, got {result:?}"),
+        }
+
+        check_listen_path_shadowing(&surface, Some(&surface), std::slice::from_ref(&other), &no_ports)
+            .expect("a path the surface already held, saved unchanged, is exempt");
+        let warnings = listen_path_route_clash_warnings(&surface, std::slice::from_ref(&other), &no_ports, &|_| true);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("surface 'other'"), "{warnings:?}");
+
+        assert!(
+            listen_path_route_clash_warnings(&surface, &[], &no_ports, &|_| true).is_empty(),
+            "alone, a point's own derived route clashes with nothing"
+        );
     }
 
     /// The clash with another surface's route is that surface's save to

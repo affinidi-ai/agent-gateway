@@ -87,6 +87,15 @@ changes:
         several points had to find it by comparing paths. Both now open with that point's alias.
         They name another surface only to a caller that holds surfaces.view and may read that
         surface, and otherwise call the route or path another surface's.
+    - timestamp: '2026-12-01T10:00:00Z'
+      title: Refuse a listen_path on its own derived route that another surface answers on
+      description: >-
+        Two surfaces with the same Access Point route on different inbound listeners, sharing an
+        outbound listener and a Transit Point alias, derive the same outbound route. A listen_path
+        set to that route on one of them was taken for the point's own route and accepted, so the
+        listener registered one of the two and callers could reach the other point's Target. The
+        save that sets such a path is now refused with listen_path_route_clash, and a surface
+        already stored with it gets the clash as a Warning header on every save.
   removed: []
   security: []
   breaking:
