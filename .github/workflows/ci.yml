@@ -108,7 +108,14 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Test the runner behind make local and make ci-happy-*
+        env:
+          LOCAL_LOG_DIR: tmp/outer-run
+          LOCAL_DEPTH: '1'
+          ALLOW_FAIL: 'a b'
         run: bash scripts/local/test-parallel.sh
+
+      - name: Test the stale build artifact prune behind make clean-stale
+        run: bash scripts/local/test-clean-stale.sh
 
   gherkin:
     name: BDD Gherkin lint
@@ -353,8 +360,22 @@ jobs:
       # pulls its own images; running them sequentially (the Makefile default is
       # 8) keeps this job under the public registry's pull rate limit.
       G2G_BDD_PARALLELISM: "1"
-      MEDIATOR_VERSION: v0.33.1
+      MEDIATOR_VERSION: v0.33.2
       VALKEY_VERSION: 8.1.4
+      # Every gateway-to-gateway scenario must run: the mediator-to-mediator relay
+      # scenarios need public https URLs, so a missing ASP_PAT fails the job
+      # instead of skipping them. Pull requests from forks and from Dependabot
+      # cannot read the repository secret, so they skip those two scenarios with a
+      # warning instead of failing. The PR author, not github.actor, names Dependabot:
+      # a maintainer who re-runs the job becomes the actor, but the secret stays withheld. The 'false' (not an empty string) matters: an
+      # empty string is falsy in an expression, so `cond && '' || '1'` would
+      # always give '1'.
+      G2G_REQUIRE_PUBLIC_MEDIATORS: ${{ (github.event.pull_request.head.repo.fork || github.event.pull_request.user.login == 'dependabot[bot]') && 'false' || '1' }}
+      # A cancelled run can leave its tunnels behind, and each run's start removes
+      # CI-created tunnels older than this. It must exceed the 50-minute job
+      # timeout, so a tunnel this old cannot belong to a run that is still going;
+      # 1 hour leaves a margin for queueing and setup.
+      G2G_TUNNEL_STALE_HOURS: "1"
       # Preserve per-gateway temp dirs so gateway.log survives for the artifact.
       BDD_KEEP_TEMP_DIRS: "1"
       # Info-level gateway logs, so a failed scenario's log shows what each
@@ -411,9 +432,26 @@ jobs:
       # The harness starts a DIDComm mediator per scenario from the public
       # image in scripts/g2g-mediator.sh, which needs no registry credentials.
       # The runner's own Docker daemon is used directly, so no port bridging is
-      # required.
+      # required. make gw-e2e runs the relay scenarios first, through
+      # scripts/g2g-tunnels.sh: it creates two short-lived proxy tunnels with the
+      # ASP_PAT access token (tunnels.manage, at most 3 months old), gives those
+      # scenarios public https mediator URLs, and deletes the tunnels when that
+      # pass ends. Everything else then runs with no tunnels. The secret is
+      # unavailable to pull requests from forks.
       - name: Run gateway-to-gateway BDD scenarios
+        env:
+          ASP_PAT: ${{ secrets.ASP_PAT }}
         run: make gw-e2e
+
+      # Tunnels exist only while the few relay scenarios run, and the script
+      # deletes them when that pass ends. This also frees them when the run was
+      # cancelled or the script was killed, instead of waiting for the next
+      # run's sweep, so concurrent runs do not exhaust the tunnel quota.
+      - name: Delete this run's tunnels
+        if: always()
+        env:
+          ASP_PAT: ${{ secrets.ASP_PAT }}
+        run: scripts/g2g-tunnels.sh cleanup-run
 
       - name: Upload gateway logs
         if: failure()

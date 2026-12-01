@@ -593,6 +593,10 @@ fn write_single_surface_config_inner(
         surface_fixture =
             surface_fixture.with_identity_slot("inbound", serde_json::json!({ "type": "static", "did": did }));
     }
+    if let Some(did) = &surface_config.protected_static_did {
+        surface_fixture =
+            surface_fixture.with_identity_slot("protected", serde_json::json!({ "type": "static", "did": did }));
+    }
 
     if let Some(key_id) = &surface_config.protected_identity_api_key_id {
         surface_fixture = surface_fixture

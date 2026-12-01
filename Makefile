@@ -21,7 +21,7 @@ SHELL := /bin/bash
         config-docker \
 	test test-unit test-bins test-policies test-coverage test-junit test-rust-ci npm-test npm-test-ci npm-build npm-build-ci npm-install npm-install-ci clippy clippy-ci fmt fmt-www-all fmt-check lint lint-changelog npm-lint shellcheck npm-lint-www-all npm-lint-ci check cargo-build-ci node-ci rust-ci ci-happy ci-happy-full ci-happy-quick ci-fmt ci-clippy ci-audit ci-deny ci-frontend ci-frontend-lint ci-local-tooling ci-docs ci-gherkin ci-changelog ci-toolchain ci-test ci-coverage ci-surface-bdd ci-g2g-bdd ci-mcp-conformance ci-suites g2g-bdd-run node-local rust-local local audit-www-all audit-fix-www-all browserslist-update license-check \
         www www-dev \
-        clean clean-all clear-storage clear-storage-local \
+        clean clean-all clean-stale clear-storage clear-storage-local \
 		demo-multi-tenancy \
         generate-cert trust-cert \
         ngrok pre-commit pre-commit-rust pre-commit-node dev full-setup release \
@@ -74,6 +74,17 @@ export CMAKE_PREFIX_PATH := $(BREW_OPENSSL_PREFIX)$(if $(CMAKE_PREFIX_PATH),:$(C
 endif
 endif
 CARGO_TOOLS := cargo-llvm-cov cargo-nextest cargo-audit cargo-deny cargo-watch
+# Only clean-stale needs these, and a missing one costs disk, not a broken
+# build, so a failed install is not fatal and verify-rust-deps and clean-stale
+# only warn about it.
+OPTIONAL_CARGO_TOOLS := cargo-sweep@0.8.0
+# clean-stale keeps the newest incremental cache of each crate name and drops
+# the others once no build touched them for this many hours,
+INCREMENTAL_KEEP_HOURS ?= 168
+# and other build artifacts untouched for this many days.
+SWEEP_KEEP_DAYS ?= 7
+# 1 makes clean-stale, and so make local and ci-happy-*, prune nothing.
+SKIP_CLEAN_STALE ?= 0
 # What verify-rust-deps checks besides the Homebrew formulae; ci-happy-quick
 # narrows it to the cargo tools its checks run.
 VERIFY_CARGO_TOOLS ?= $(CARGO_TOOLS)
@@ -137,6 +148,7 @@ install-rust-deps: ## Install Rust build toolchain dependencies (sccache, lld, e
 	@brew install $(RUST_DEPS) || echo "$(YELLOW)⚠️  brew could not install one or more of: $(RUST_DEPS). 'make verify-rust-deps' will name anything still missing.$(NC)"
 	@rustup component add llvm-tools-preview
 	@for tool in $(CARGO_TOOLS); do cargo install $$tool --locked; done
+	@for tool in $(OPTIONAL_CARGO_TOOLS); do cargo install $$tool --locked || true; done
 	@echo "$(GREEN)✅ Rust dependencies installed!$(NC)"
 
 verify-rust-deps: ## Verify Rust build toolchain dependencies (sccache, lld, etc.)
@@ -148,6 +160,9 @@ verify-rust-deps: ## Verify Rust build toolchain dependencies (sccache, lld, etc
 		command -v $$tool >/dev/null 2>&1 || (echo "$(RED)❌ $$tool not found. Please run 'make install-rust-deps' to install it.$(NC)" && exit 1); \
 	done
 	@[ "$(VERIFY_LLVM_TOOLS)" = 0 ] || rustup component list --installed 2>/dev/null | grep -q llvm-tools || (echo "$(RED)❌ llvm-tools-preview not installed. Please run 'make install-rust-deps'.$(NC)" && exit 1)
+	@for tool in $(OPTIONAL_CARGO_TOOLS); do \
+		command -v $${tool%@*} >/dev/null 2>&1 || echo "$(YELLOW)⚠️  $${tool%@*} not found, so make clean-stale prunes only the incremental caches. Install it with 'cargo install $$tool --locked'.$(NC)"; \
+	done
 	@echo "$(GREEN)✅ Rust dependencies verified!$(NC)"
 
 install-python-deps: ## Install the Python packages the changelog tooling needs, into .venv
@@ -838,8 +853,9 @@ ci-changelog: ## CI job changelog: validator tests, fragment check, and a commit
 ci-toolchain: ## CI job release guards: workflow toolchain pins match the MSRV
 	@bash scripts/check-toolchain-sync.sh
 
-ci-local-tooling: ## CI job local-tooling: tests of scripts/local/parallel.sh, the runner behind make local and ci-happy-*
+ci-local-tooling: ## CI job local-tooling: tests of scripts/local/parallel.sh, the runner behind make local and ci-happy-*, and of scripts/local/clean-stale.sh
 	@bash scripts/local/test-parallel.sh
+	@bash scripts/local/test-clean-stale.sh
 
 ci-test: ## CI job test: unit and component tests of the gateway binary (needs make config-test)
 	@cargo test --bin agent-gateway --all-features --no-run
@@ -899,6 +915,7 @@ CI_HAPPY_GROUPS := $(CI_CHECK_GROUPS) \
 CI_HAPPY_QUICK_GROUPS := $(CI_CHECK_GROUPS) "frontend-lint=ci-frontend-lint"
 
 ci-happy-full: ## Run the blocking CI jobs locally as CI runs them, side by side, no autofix (PARALLEL=0: one at a time; CI_BASE=origin/main)
+	@$(MAKE) --no-print-directory clean-stale
 	@$(MAKE) --no-print-directory verify-rust-deps
 	@$(MAKE) --no-print-directory config-test
 	@MAKE="$(MAKE)" PARALLEL=$(PARALLEL) bash scripts/local/parallel.sh "CI" $(CI_HAPPY_GROUPS)
@@ -908,6 +925,7 @@ ci-happy-full: ## Run the blocking CI jobs locally as CI runs them, side by side
 ci-happy: ci-happy-full ## Alias of ci-happy-full
 
 ci-happy-quick: ## Run the CI format, lint and dependency checks side by side, no tests or frontend build (PARALLEL=0: one at a time)
+	@$(MAKE) --no-print-directory clean-stale
 	@$(MAKE) --no-print-directory verify-rust-deps VERIFY_CARGO_TOOLS="cargo-audit cargo-deny" VERIFY_LLVM_TOOLS=0
 	@MAKE="$(MAKE)" PARALLEL=$(PARALLEL) bash scripts/local/parallel.sh "CI checks" $(CI_HAPPY_QUICK_GROUPS)
 	@secs=$$(( $$(date +%s) - $(LOCAL_STARTED) )); \
@@ -934,8 +952,8 @@ rust-local: ## Run Rust checks locally with autofix (fmt + clippy --fix + audit 
 # When this make started, for the run's total on local's last line.
 LOCAL_STARTED := $(shell date +%s)
 
-# `make local`: formatting first, alone, since everything after it reads the
-# files it rewrites. Then the checks as groups side by side, then the tests
+# `make local`: clean-stale first, then formatting, alone, since everything
+# after it reads the files it rewrites. Then the checks as groups side by side, then the tests
 # (scripts/local/parallel.sh; each run's logs and summary in
 # tmp/local/<date>_<time>/, tmp/local/latest the newest). The frontend and
 # backend groups touch different folders, so nothing writes what another reads.
@@ -944,7 +962,8 @@ LOCAL_STARTED := $(shell date +%s)
 PARALLEL ?= 1
 LOCAL_CHECKS := "frontend=node-local" "backend=clippy audit cargo-build"
 LOCAL_TESTS := "backend-tests=test"
-local: ## Run all local checks with autofix: fmt, then the frontend and backend checks side by side, then the tests (PARALLEL=0: one at a time); ends with the time taken
+local: ## Run all local checks with autofix: clean-stale, fmt, then the frontend and backend checks side by side, then the tests (PARALLEL=0: one at a time); ends with the time taken
+	@$(MAKE) --no-print-directory clean-stale
 	@$(MAKE) fmt
 	@$(MAKE) verify-rust-deps
 	@MAKE="$(MAKE)" PARALLEL=$(PARALLEL) bash scripts/local/parallel.sh "Checks" $(LOCAL_CHECKS)
@@ -1039,28 +1058,39 @@ G2G_MEDIATOR_PORT ?= 7037
 # The command that runs the suite; ci-suites points it at the test binary it built.
 G2G_BDD_RUN ?= cargo test --test g2g_bdd $(CARGO_TEST_ARGS)
 
-gw-e2e: clean-e2e ## Run the gateway-to-gateway BDD E2E suite (federation)
+gw-e2e: clean-e2e ## Run the gateway-to-gateway BDD E2E suite (federation; needs ASP_PAT for the mediator relay scenarios)
 	@$(MAKE) --no-print-directory g2g-bdd-run
 
 # The suite without gw-e2e's clean-up, which removes the BDD mediators of every
 # checkout on the Docker daemon.
+#
+# Two passes, so the public tunnels the @public-mediators scenarios need are held
+# only while those few scenarios run: the relay scenarios first, through
+# scripts/g2g-tunnels.sh, then everything else with no tunnels. The suite is
+# compiled first so the tunnels are not held during the build; that is skipped
+# when G2G_BDD_RUN is given (ci-suites passes a prebuilt binary, and a cargo call
+# here would take the lock on target/ that it avoids). Only scripts/g2g-tunnels.sh
+# receives ASP_PAT: the build and the pass without tunnels run without it, and the
+# second pass also starts with no inherited G2G_BDD_MEDIATOR_TUNNELS.
 g2g-bdd-run:
 	@echo "$(BLUE)🧪 Running g2g_bdd...$(NC)"
 	@parallelism="$${G2G_BDD_PARALLELISM:-8}"; \
-	if [ "$$parallelism" = "1" ]; then \
-		G2G_BDD_PARALLELISM="$$parallelism" \
-		FABRIC_BDD_MANAGED_MEDIATOR="1" \
-		FABRIC_BDD_MEDIATOR_PORT="$(G2G_MEDIATOR_PORT)" \
-		FABRIC_BDD_DID_METHOD="peer" \
-		RUST_LOG="$(if $(RUST_LOG),$(RUST_LOG),info)" \
-			$(G2G_BDD_RUN); \
-	else \
-		G2G_BDD_PARALLELISM="$$parallelism" \
-		FABRIC_BDD_MANAGED_MEDIATOR="1" \
-		FABRIC_BDD_DID_METHOD="peer" \
-		RUST_LOG="$(if $(RUST_LOG),$(RUST_LOG),info)" \
-			$(G2G_BDD_RUN); \
-	fi
+	export G2G_BDD_PARALLELISM="$$parallelism" FABRIC_BDD_MANAGED_MEDIATOR="1" FABRIC_BDD_DID_METHOD="peer" \
+		RUST_LOG="$(if $(RUST_LOG),$(RUST_LOG),info)"; \
+	if [ "$$parallelism" = "1" ]; then export FABRIC_BDD_MEDIATOR_PORT="$(G2G_MEDIATOR_PORT)"; fi; \
+	$(if $(filter file,$(origin G2G_BDD_RUN)),env -u ASP_PAT cargo test --test g2g_bdd --no-run $(CARGO_TEST_ARGS) || exit $$?;) \
+	status=0; \
+	feature_path="$${BDD_FEATURE_PATH:-}"; feature_path="$${feature_path#./}"; feature_path="$${feature_path%%:*}"; \
+	relay=1; \
+	if [ -n "$$feature_path" ]; then \
+		[ -e "$$feature_path" ] || echo "BDD_FEATURE_PATH $$feature_path does not exist, so the relay pass is skipped" >&2; \
+		grep -rqs "@public-mediators" "$$feature_path" || relay=0; \
+	fi; \
+	if [ "$$relay" = "1" ]; then \
+		G2G_BDD_PUBLIC_MEDIATORS=only scripts/g2g-tunnels.sh run -- $(G2G_BDD_RUN) || status=$$?; \
+	fi; \
+	env -u ASP_PAT -u G2G_BDD_MEDIATOR_TUNNELS G2G_BDD_PUBLIC_MEDIATORS=skip $(G2G_BDD_RUN) || status=$$?; \
+	exit $$status
 
 # Prune any leftover BDD mediator containers + networks + temp dirs from a
 # prior run that panicked before its Drop could tear the mediator down. Runs
@@ -1115,6 +1145,12 @@ clean-cargo: INFO="cargo build artifacts"
 clean-cargo: clean-info ## Clean cargo build artifacts
 	@cargo clean 2>/dev/null || true
 	@echo "$(GREEN)✅ Cargo build artifacts cleaned!$(NC)"
+
+# scripts/local/clean-stale.sh says what it prunes and why. A bad setting stops
+# it; every other failure is only a warning.
+clean-stale: ## Keep the newest incremental cache per crate name and remove the others once untouched for INCREMENTAL_KEEP_HOURS hours (168), and build artifacts for SWEEP_KEEP_DAYS days (7), in target/ and in CARGO_TARGET_DIR too when set, showing its size before and after, the incremental folders it removed and their size, and the time taken; make local and ci-happy-* run it first (SKIP_CLEAN_STALE=1: skip it)
+	@SKIP_CLEAN_STALE='$(SKIP_CLEAN_STALE)' INCREMENTAL_KEEP_HOURS='$(INCREMENTAL_KEEP_HOURS)' SWEEP_KEEP_DAYS='$(SWEEP_KEEP_DAYS)' \
+		CI_CLIPPY_TARGET_DIR='$(CI_CLIPPY_TARGET_DIR)' bash scripts/local/clean-stale.sh
 
 clean-www: INFO="www artifacts"
 clean-www: clean-info ## Clean www artifacts

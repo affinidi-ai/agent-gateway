@@ -3173,7 +3173,11 @@ name, description, id and DID.
 root `wizard-add-payment-gateway`) reuses the Connect via OOB step components in
 `components/gateway-add-via-oob/` with payment wording (`AddPaymentGatewayWizardPage/wording.ts`);
 their `wording` props (and ConnectStep's `endpoint` and `title`) default to the gateway
-wizard's, so `/gateways/connect` is unchanged. Steps:
+wizard's, so `/gateways/connect` is unchanged. The details step's optional mediator picker
+(`wizard-oob-acceptor-mediator`, see _Feature flags_) shows here too, to users with
+`mediators.view`, with payment wording (`DETAILS_WORDING`: the default option and the help text
+name agent-pay's mediator and say payment requests arrive only when both mediators relay), and the
+choice goes to `POST /payment-gateways/connect-via-oob` as `acceptor_mediator_id`. Steps:
 
 1. **Enter Details**, then **Connection Point Link**, then **Connect**, which posts to
    `POST /payment-gateways/connect-via-oob` (a 409 says the connection point is already a
@@ -3603,7 +3607,7 @@ Settings → **Admin** → **Feature Flags** is a table of the shared `FeatureFl
   gated: its sidebar entry and `/x402payments` need only
   `payments.view`, so the ledger and the legacy x402/MPP list stay readable with the flag off;
   only its empty state changes, naming the flag instead of the Payment element.
-  Like `mediator_federation`, it is
+  Like `policy_input_capture`, it is
   system-only: a user's own flag overrides never change it, so the UI always matches the gateway,
   which refuses to add a payment gateway while it is off. The gateway turns it on at startup when a
   payment gateway already exists and no operator has set it either way. The Connections permission
@@ -3615,11 +3619,16 @@ Settings → **Admin** → **Feature Flags** is a table of the shared `FeatureFl
   (`policyInputCaptureEnabled`, `usePolicyInputCaptureFlag`), never inline. The gateway checks the
   same system flag: it refuses a listen while the flag is off and stops every listen at the next
   keep-alive check after it is turned off.
-- `mediator_federation` is default off and experimental. On, the Connect via OOB wizard's
-  details step (`gateway-add-via-oob/EnterDetailsStep.tsx`) shows a mediator picker
-  (`wizard-oob-acceptor-mediator`) that lists only mediators with `status === 'active'` and
-  `registered` true, and sends the choice as `acceptor_mediator_id`; the default option
-  sends nothing. When the list is empty it shows `wizard-oob-acceptor-mediator-empty`, and
+- The Connect via OOB wizard's details step
+  (`gateway-add-via-oob/EnterDetailsStep.tsx`) shows a mediator picker
+  (`wizard-oob-acceptor-mediator`) only to users with `mediators.view`, since it reads
+  `/mediators`; without it the picker is hidden and nothing is fetched. The gating is a UI choice:
+  the API accepts `acceptor_mediator_id` from any caller who may connect a gateway. The gateway
+  wizard's help text says modern MCP requests (Fabric stream frames) are not relayed and reach only
+  gateways on the same mediator; the payment wizard's does not, since payment requests are ordinary
+  forwards. It lists only mediators
+  with `status === 'active'` and `registered` true, and sends the choice as
+  `acceptor_mediator_id`; the default option sends nothing. When the list is empty it shows `wizard-oob-acceptor-mediator-empty`, and
   when `/mediators` fails, `wizard-oob-acceptor-mediator-load-error`.
 
 ## Restore from backup

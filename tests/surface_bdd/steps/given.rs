@@ -1353,6 +1353,96 @@ async fn managed_agent_holds_a_transit_token_for_another_surface(
     ));
 }
 
+#[given("the gateway's transit token key file has been replaced with a new key")]
+fn transit_token_key_file_replaced(world: &mut SurfaceWorld) {
+    let replacement = serde_json::json!({
+        "kid": format!("replaced-{}", hex::encode(rand::random::<[u8; 8]>())),
+        "key": hex::encode(rand::random::<[u8; 32]>()),
+    });
+    replace_transit_token_key_file(world, &replacement.to_string());
+}
+
+#[given("the gateway's transit token key file has been replaced with damaged content")]
+fn transit_token_key_file_damaged(world: &mut SurfaceWorld) {
+    replace_transit_token_key_file(world, "not a transit token key");
+}
+
+/// Replaces the gateway's transit token key file with `content`, staged as an owner-only file
+/// beside it and renamed over it, as an operator replaces the key.
+fn replace_transit_token_key_file(
+    world: &SurfaceWorld,
+    content: &str,
+) {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let vc_keys = world
+        .infra
+        .as_ref()
+        .expect("scenario infra must exist")
+        ._temp_dir
+        .path()
+        .join("_storage/vc_keys");
+    let key_file = vc_keys.join("transit_token_key.json");
+    let staged = vc_keys.join("transit_token_key.json.new");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&staged)
+        .expect("stage the replacement transit token key");
+    file.write_all(content.as_bytes())
+        .expect("write the replacement transit token key");
+    file.sync_all()
+        .expect("flush the replacement transit token key");
+    std::fs::rename(&staged, &key_file).expect("replace the transit token key file");
+}
+
+#[given(expr = "managed agent {string} holds its transit token signed again with the key on disk")]
+fn managed_agent_holds_its_transit_token_signed_again(
+    world: &mut SurfaceWorld,
+    agent_name: String,
+) {
+    world
+        .actors
+        .expect_target_kind(&agent_name, TargetActorKind::ManagedAgent);
+    let token = world
+        .transit_token
+        .clone()
+        .expect("the managed agent must hold a transit token");
+    world.transit_token = Some(crate::steps::when::reissued_transit_token(world, &token, serde_json::json!({})));
+}
+
+#[given(expr = "Transit Point {string} has refused managed agent {string}'s transit token")]
+async fn transit_point_has_refused_the_transit_token(
+    world: &mut SurfaceWorld,
+    transit_point: String,
+    agent_name: String,
+) {
+    crate::steps::when::ask_for_tools_through_transit_point_with_its_token(world, &agent_name, &transit_point).await;
+    let status = world
+        .caller_response
+        .as_ref()
+        .expect("the Transit Point must answer")
+        .status;
+    assert_eq!(status, 401, "Transit Point {transit_point:?} must refuse the transit token first");
+}
+
+/// Waits up to 10 seconds for the gateway log to record the transit token key replaced on disk.
+#[given("the gateway has replaced its transit token key with the one on disk")]
+async fn gateway_has_replaced_its_transit_token_key(world: &mut SurfaceWorld) {
+    const REPLACED: &str = "Transit token signing key replaced on disk";
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !crate::steps::then::gateway_log(world).contains(REPLACED) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the gateway log must record {REPLACED:?}:\n{}",
+            crate::steps::then::gateway_log(world)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
 #[given(expr = "managed agent {string} holds a transit token whose signature was altered")]
 async fn managed_agent_holds_a_transit_token_with_an_altered_signature(
     world: &mut SurfaceWorld,
@@ -3489,6 +3579,16 @@ fn surface_has_mcp_inbound_identity(world: &mut SurfaceWorld) {
     world
         .surface_config
         .mcp_inbound_identity = true;
+}
+
+#[given(expr = "the surface gives its managed agent the static DID {string}")]
+fn surface_gives_managed_agent_static_did(
+    world: &mut SurfaceWorld,
+    did: String,
+) {
+    world
+        .surface_config
+        .protected_static_did = Some(did);
 }
 
 #[given("the surface has an explicit inbound identity slot for MCP with strip raw metadata enabled")]

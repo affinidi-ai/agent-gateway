@@ -1,0 +1,36 @@
+branch: feat/why-is-target-of-github-agent-gateway-target-so-hu
+changes:
+  added:
+    - timestamp: '2026-11-30T23:45:00Z'
+      title: Prune stale cargo build artifacts before make local and ci-happy runs
+      description: >-
+        make local, ci-happy-quick and ci-happy-full now run the new make clean-stale first. It
+        always keeps one incremental cache per crate name, the most recently built, and removes
+        the others once no build touched them in a week (168 hours) and, when cargo-sweep is
+        installed, artifacts untouched for 7 days in the repo's target/ and its nested target
+        folders, rust-analyzer's included. With CARGO_TARGET_DIR set it prunes and sweeps that
+        folder as well as the repo's target/, where Clippy and mcp-conformance still build, and
+        a CARGO_TARGET_DIR that does not exist is a warning. It prints the size of the target
+        folders before and after, how many incremental folders it removed and their size, and
+        how long it took. A setting that is not a positive whole number without leading zeros
+        stops it before it deletes anything; any other failure, a cargo-sweep error included,
+        is only a warning. SKIP_CLEAN_STALE=1 skips the prune. make verify-rust-deps warns
+        while cargo-sweep is missing; an existing checkout installs it once with
+        cargo install cargo-sweep@0.8.0 --locked. Cargo never deletes caches of old build
+        configurations, so target/ had grown to hundreds of GB. The local-tooling CI job
+        tests the prune.
+  changed: []
+  fixed:
+    - timestamp: '2026-11-30T23:50:00Z'
+      title: Pass the local-tooling check when it runs inside make ci-happy
+      description: >-
+        The parallel runner's self-test inherited the outer run's log folder and depth from
+        make ci-happy-quick and ci-happy-full, so its cases ran as nested runs, printed into the
+        terminal and failed their checks. The self-test now clears those settings, and any
+        ALLOW_FAIL or KEEP_RUNS, first, and keeps its own nested runs, including the ones that
+        fail on purpose, off the terminal. CI runs it inside a simulated outer run that sets
+        the log folder, depth and ALLOW_FAIL; KEEP_RUNS and the terminal setting are not
+        exercised there, since CI has no terminal and no case depends on run retention.
+  removed: []
+  security: []
+  breaking: []

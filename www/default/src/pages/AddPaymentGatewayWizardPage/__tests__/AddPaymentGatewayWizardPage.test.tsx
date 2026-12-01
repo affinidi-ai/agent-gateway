@@ -6,6 +6,11 @@ import AddPaymentGatewayWizardPage from '../../AddPaymentGatewayWizardPage';
 import { APPROVAL_POLL_MS } from '../AwaitApprovalStep';
 import { VERIFY_RETRY_MS } from '../VerifyPaymentGatewayStep';
 import { ApiError, apiClient } from '../../../api';
+import { useOptionalPermissions } from '../../../context/PermissionsContext';
+
+jest.mock('../../../context/PermissionsContext', () => ({
+  useOptionalPermissions: jest.fn(),
+}));
 
 jest.mock('../../../api', () => {
   const actual = jest.requireActual('../../../api');
@@ -26,21 +31,25 @@ jest.mock(
       endpoint,
       name,
       oobLink,
+      acceptorMediatorId,
       onConnected,
     }: {
       endpoint: string;
       name: string;
       oobLink: string;
+      acceptorMediatorId?: string;
       onConnected: (gateway: { id: string }) => void;
     }) => (
       <div data-testid="stub-connect">
         {endpoint} {name} {oobLink}
+        <span data-testid="stub-connect-mediator">{acceptorMediatorId ?? ''}</span>
         <button onClick={() => onConnected({ id: 'gw-new' })}>connected</button>
       </div>
     )
 );
 
 const mockGet = apiClient.get as jest.Mock;
+const mockedPermissions = useOptionalPermissions as jest.Mock;
 const mockInfo = apiClient.getPaymentGatewayInfo as jest.Mock;
 
 const INFO = {
@@ -89,6 +98,7 @@ function renderWizard(path = '/payment-gateways/connect') {
 
 beforeEach(() => {
   jest.clearAllMocks();
+  mockedPermissions.mockReturnValue(null);
   mockGet.mockResolvedValue({ data: record('active') });
   mockInfo.mockResolvedValue(INFO);
 });
@@ -111,6 +121,68 @@ describe('AddPaymentGatewayWizardPage', () => {
       'Payment gateway name is required'
     );
     expect(screen.queryByTestId('wizard-step-link')).not.toBeInTheDocument();
+  });
+
+  it('offers no mediator picker without mediators.view and connects with no mediator chosen', () => {
+    renderWizard();
+
+    expect(screen.queryByTestId('wizard-oob-acceptor-mediator')).not.toBeInTheDocument();
+    expect(mockGet).not.toHaveBeenCalledWith('/mediators');
+    fireEvent.change(screen.getByTestId('wizard-oob-name-input'), {
+      target: { value: 'Agent Pay' },
+    });
+    fireEvent.click(screen.getByTestId('wizard-next'));
+    fireEvent.change(screen.getByTestId('wizard-oob-link-input'), {
+      target: { value: 'https://mediator.example/oob?_oobid=abc' },
+    });
+    fireEvent.change(screen.getByTestId('wizard-oob-secret-input'), {
+      target: { value: 's3cret' },
+    });
+    fireEvent.click(screen.getByTestId('wizard-next'));
+
+    expect(screen.getByTestId('stub-connect-mediator')).toBeEmptyDOMElement();
+  });
+
+  it('offers the mediator picker in payment wording and hands the choice to the connect step', async () => {
+    mockedPermissions.mockReturnValue({
+      hasPermission: (feature: string) => feature === 'mediators.view',
+    });
+    mockGet.mockImplementation((url: string) =>
+      Promise.resolve({
+        data:
+          url === '/mediators'
+            ? [{ id: 'm-own', name: 'Own mediator', registered: true, status: 'active' }]
+            : record('active'),
+      })
+    );
+    renderWizard();
+
+    const picker = await screen.findByTestId('wizard-oob-acceptor-mediator');
+    expect(await screen.findByText('Own mediator')).toBeInTheDocument();
+    expect(mockGet).toHaveBeenCalledWith('/mediators');
+    expect(screen.getByText("Use agent-pay's mediator (default)")).toBeInTheDocument();
+    expect(screen.getByTestId('wizard-step-details')).toHaveTextContent(
+      "By default the connection is homed on agent-pay's mediator."
+    );
+    expect(screen.getByTestId('wizard-step-details')).not.toHaveTextContent("inviter's mediator");
+
+    fireEvent.change(picker, { target: { value: 'm-own' } });
+    fireEvent.change(screen.getByTestId('wizard-oob-name-input'), {
+      target: { value: 'Agent Pay' },
+    });
+    fireEvent.click(screen.getByTestId('wizard-next'));
+    fireEvent.change(screen.getByTestId('wizard-oob-link-input'), {
+      target: { value: 'https://mediator.example/oob?_oobid=abc' },
+    });
+    fireEvent.change(screen.getByTestId('wizard-oob-secret-input'), {
+      target: { value: 's3cret' },
+    });
+    fireEvent.click(screen.getByTestId('wizard-next'));
+
+    expect(screen.getByTestId('stub-connect')).toHaveTextContent(
+      '/payment-gateways/connect-via-oob'
+    );
+    expect(screen.getByTestId('stub-connect-mediator')).toHaveTextContent('m-own');
   });
 
   it('connects through the payment gateway route, waits for approval, verifies and completes', async () => {

@@ -21,7 +21,13 @@
 #                            other containers piggyback on the mediator's
 #                            netns via `network_mode: container:<mediator>`
 #                            (they can't publish their own ports in that mode).
-#   MEDIATOR_VERSION         Mediator image tag (default: v0.33.1)
+#   G2G_MEDIATOR_PUBLIC_URL  Public URL the mediator advertises and treats as itself
+#                            (default: http://localhost:<port>). A mediator that
+#                            must forward to another one needs a public https URL:
+#                            its egress policy refuses http and private addresses.
+#                            Applied when the config is generated: pass --force
+#                            to regenerate an existing target dir after changing it.
+#   MEDIATOR_VERSION         Mediator image tag (default: v0.33.2)
 #   VALKEY_VERSION           Valkey image tag (default: 8.1.4)
 
 set -euo pipefail
@@ -31,9 +37,10 @@ if ! command -v docker >/dev/null 2>&1; then
   exit 127
 fi
 
-MEDIATOR_VERSION="${MEDIATOR_VERSION:-v0.33.1}"
+MEDIATOR_VERSION="${MEDIATOR_VERSION:-v0.33.2}"
 VALKEY_VERSION="${VALKEY_VERSION:-8.1.4}"
 MEDIATOR_PORT="${G2G_MEDIATOR_PORT:-7037}"
+PUBLIC_URL_OVERRIDE="${G2G_MEDIATOR_PUBLIC_URL:-}"
 MEDIATOR_NAME="${G2G_MEDIATOR_NAME:-g2g-mediator}"
 TARGET_DIR="${G2G_MEDIATOR_DIR:-tmp/g2g-mediator}"
 # Extra ports to publish on the mediator container (for services that share its
@@ -116,7 +123,7 @@ if [[ "${needs_regen}" -eq 1 ]]; then
     --deployment container \
     --protocol didcomm \
     --did-method webvh \
-    --public-url "http://localhost:${MEDIATOR_PORT}" \
+    --public-url "${PUBLIC_URL_OVERRIDE:-http://localhost:${MEDIATOR_PORT}}" \
     --secret-storage file \
     --ssl none \
     --admin generate \
@@ -202,6 +209,6 @@ fi
 CONFIG_PORT="$(sed -n 's/^listen_address *= *"[^"]*:\([0-9]*\)"/\1/p' "${CONF_DIR}/mediator.toml" | head -1)"
 "${REPO_ROOT}/scripts/mediator/reconcile-mediator-config.sh" \
   "${CONF_DIR}/mediator.toml" \
-  "http://localhost:${CONFIG_PORT:-${MEDIATOR_PORT}}"
+  "${PUBLIC_URL_OVERRIDE:-http://localhost:${CONFIG_PORT:-${MEDIATOR_PORT}}}"
 
 echo "TARGET_DIR=${ABS_TARGET}"

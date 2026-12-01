@@ -63,15 +63,16 @@ pub struct ReloadConfigResponse {
 pub async fn reload_configuration(
     State(state): State<IdentityApiState>
 ) -> Result<Json<ReloadConfigResponse>, AppError> {
-    let (channels_count, surfaces_count, is_fallback, warning) = {
+    let reloaded = {
         let _reloading = state
             .surface_reload_lock
             .lock()
             .await;
-        perform_config_reload(&state)
-            .await
-            .map_err(|e| AppError::InternalError(format!("Failed to reload channels: {}", e)))?
+        perform_config_reload(&state).await
     };
+    let key_not_reloaded = crate::proxy::server::reload_transit_token_key_best_effort().await;
+    let (channels_count, surfaces_count, is_fallback, warning) =
+        reloaded.map_err(|e| AppError::InternalError(format!("Failed to reload channels: {}", e)))?;
     if is_fallback {
         return Err(AppError::InternalError(
             warning.unwrap_or_else(|| "The configuration could not be loaded and was not reloaded".to_string()),
@@ -81,8 +82,23 @@ pub async fn reload_configuration(
     Ok(Json(ReloadConfigResponse {
         channels_count,
         surfaces_count,
-        warning,
+        warning: with_key_reload_warning(warning, key_not_reloaded),
     }))
+}
+
+const TRANSIT_KEY_NOT_RELOADED: &str = "The transit token signing key was not reloaded; the current key stays in use";
+
+/// The reload's `warning`, with [`TRANSIT_KEY_NOT_RELOADED`] added when the transit token
+/// signing key could not be read again.
+fn with_key_reload_warning(
+    warning: Option<String>,
+    key_not_reloaded: bool,
+) -> Option<String> {
+    match (warning, key_not_reloaded) {
+        (warning, false) => warning,
+        (None, true) => Some(TRANSIT_KEY_NOT_RELOADED.to_string()),
+        (Some(warning), true) => Some(format!("{warning}; {TRANSIT_KEY_NOT_RELOADED}")),
+    }
 }
 
 /// Reusable reload routine: rebuilds the gateway config from the configured
@@ -841,8 +857,19 @@ pub async fn get_networking_config(
 
 #[cfg(test)]
 mod tests {
-    use super::{outbound_prefixes, served_prefixes};
+    use super::{TRANSIT_KEY_NOT_RELOADED, outbound_prefixes, served_prefixes, with_key_reload_warning};
     use crate::config::network::ChannelPrefix;
+
+    #[test]
+    fn a_reload_warns_when_the_transit_token_key_was_not_reloaded() {
+        assert_eq!(with_key_reload_warning(None, false), None);
+        assert_eq!(with_key_reload_warning(Some("port 8080".into()), false).as_deref(), Some("port 8080"));
+        assert_eq!(with_key_reload_warning(None, true).as_deref(), Some(TRANSIT_KEY_NOT_RELOADED));
+        assert_eq!(
+            with_key_reload_warning(Some("port 8080".into()), true),
+            Some(format!("port 8080; {TRANSIT_KEY_NOT_RELOADED}"))
+        );
+    }
 
     fn prefix(path: &str) -> ChannelPrefix {
         ChannelPrefix {

@@ -876,7 +876,9 @@ surface with only those sends the request on without delegated credentials. Such
 uses delegated credentials on legacy MCP, A2A and HTTP requests. The agent half of the key is the Transit Point's
 [managed identity](SOURCE_AUTH.md#managed-identity), else the caller DID the transit token
 carries, so a `source_auth` caller without a transit token needs a managed identity for the
-Transit Point.
+Transit Point. On a `from_jwt_claim` Access Point that DID is the one the token derives, never a
+presentation the caller sent; see
+[Grants keyed by a presented identity](#grants-keyed-by-a-presented-identity).
 
 A transit token the gateway issued for a request that arrived over Fabric (see
 [`SOURCE_AUTH.md`](SOURCE_AUTH.md#transit-token)) keys a grant only on a Transit Point that
@@ -3605,6 +3607,23 @@ curl -X DELETE "$GATEWAY/api/v1/delegation-vault/by-user/$OLD_HASH" -H "Authoriz
 When the subjects are not known, list the vault and revoke by `id` every entry, other than
 service tokens (under `__client_credentials__`), whose `created_at` is before the upgrade. Do this after every
 instance runs the new release, as an instance still on the old one writes the old hash.
+
+### Grants keyed by a presented identity
+
+Earlier releases identified a token caller on a `from_jwt_claim` surface by an identity
+presentation or credential it put in its request, when it sent one, instead of by its token. The
+agent half of a grant such a caller consented to is that presentation's DID, on the Access Point
+and, through the transit token, on a Transit Point. The caller is now always the DID its token
+derives (see [`SOURCE_AUTH.md`](SOURCE_AUTH.md#from_jwt_claim)), so those grants are never found
+again: the caller is asked to consent once more, and the old entry stays in the vault, with its
+refresh token, until it is revoked. A [deactivated](#deactivating-a-provider) provider takes no
+new consent, so such a caller has no delegated credentials for it until the provider is
+activated again. Callers that never sent their own presentation, and `from_api_key` surfaces,
+which already identified the caller by its key, are not affected.
+
+After every instance runs the new release, list the vault and revoke by `id` the entries whose
+agent DID is a presentation holder's rather than one a `from_jwt_claim` surface derives, or every
+entry of those surfaces' providers created before the upgrade when they cannot be told apart.
 
 Credential providers have their own management routes in
 [`src/credential_providers/router.rs`](../src/credential_providers/router.rs), gated on
