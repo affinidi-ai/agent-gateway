@@ -482,6 +482,20 @@ impl A2aContext {
             message,
         }
     }
+
+    /// The context of an A2A JSON-RPC request body.
+    pub fn from_request_body(body: &serde_json::Value) -> Self {
+        let method = body
+            .get("method")
+            .and_then(|m| m.as_str())
+            .map(str::to_string);
+        let message = body
+            .get("params")
+            .and_then(|p| p.get("message"))
+            .or_else(|| body.get("message"))
+            .cloned();
+        Self::new(method, message)
+    }
 }
 
 fn is_false(v: &bool) -> bool {

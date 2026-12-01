@@ -2478,6 +2478,20 @@ fn fabric_caller_extension_identity(
     })
 }
 
+/// `input.a2a` of a Fabric receive request to an A2A or AP2 surface, as surface policy sees it.
+fn fabric_receive_a2a_context(
+    surface: &crate::config::agent_surface::AgentSurface,
+    body_bytes: &[u8],
+) -> Option<crate::surface_context::A2aContext> {
+    if !matches!(surface.channel_protocol(), crate::config::ChannelProtocol::A2a | crate::config::ChannelProtocol::Ap2)
+    {
+        return None;
+    }
+    serde_json::from_slice::<Value>(body_bytes)
+        .ok()
+        .map(|body| crate::surface_context::A2aContext::from_request_body(&body))
+}
+
 /// The caller of a Fabric receive request, as the gateway caller rule sees it.
 struct FabricCaller<'a> {
     identity: Option<&'a str>,
@@ -2498,9 +2512,15 @@ async fn enforce_gateway_caller_rule_for_fabric(
     source_auth_context: Option<&crate::surface_context::SourceAuthContext>,
     mcp_context: Option<&crate::surface_context::McpContext>,
     payment: Option<&crate::surface_context::PaymentContext>,
+    body_bytes: &[u8],
     caller: FabricCaller<'_>,
 ) -> Result<(), ForwardRefusal> {
-    if crate::proxy::paths::is_public_request(method, path) {
+    let gateway_policy_manager = GLOBAL_GATEWAY_POLICY_MANAGER
+        .get()
+        .map(Arc::as_ref);
+    if crate::proxy::paths::is_public_request(method, path)
+        || !crate::proxy::handler::gateway_caller_rule_defined(gateway_policy_manager)
+    {
         return Ok(());
     }
     let mut input = crate::surface_context::PolicyInput::new(
@@ -2517,6 +2537,7 @@ async fn enforce_gateway_caller_rule_for_fabric(
     );
     input.source_auth = source_auth_context.cloned();
     input.mcp = mcp_context.cloned();
+    input.a2a = fabric_receive_a2a_context(surface, body_bytes);
     input.payment = payment.cloned();
     input.extension_identity = fabric_caller_extension_identity(caller.identity, caller.verification);
     let input = crate::proxy::handler::gateway_caller_rule_input(input, caller.issuer_did);
@@ -2524,9 +2545,7 @@ async fn enforce_gateway_caller_rule_for_fabric(
         .identity
         .filter(|id| id.starts_with("did:"));
     crate::proxy::handler::enforce_gateway_caller_rule(
-        GLOBAL_GATEWAY_POLICY_MANAGER
-            .get()
-            .map(Arc::as_ref),
+        gateway_policy_manager,
         &input,
         crate::observability::PolicyDecisionEvent {
             flow: crate::observability::PolicyFlow::Fabric,
@@ -5818,6 +5837,7 @@ async fn process_charged_forward_request(
         source_auth_context.as_ref(),
         policy_mcp_context.as_ref(),
         payment_context.as_ref(),
+        &body_bytes,
         FabricCaller {
             identity: caller_identity.as_deref(),
             issuer_did: caller_issuer_did.as_deref(),

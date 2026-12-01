@@ -43,6 +43,7 @@ pub struct GatewayPolicyManager {
 /// definition; `content_hash` binds the exact Rego bytes enforced.
 struct CompiledGatewayPolicy {
     engine: regorus::Engine,
+    defines_caller_rule: bool,
     policy_definition_id: Option<String>,
     policy_name: Option<String>,
     version: Option<u32>,
@@ -217,6 +218,7 @@ impl GatewayPolicyManager {
                 .add_policy(format!("gateway_{}", gateway_id), rego)
                 .map_err(|e| format!("Failed to compile gateway policy: {}", e))?;
             return Ok(vec![CompiledGatewayPolicy {
+                defines_caller_rule: super::caller_rule::defines(&engine, super::GATEWAY_POLICY_PACKAGE),
                 engine,
                 policy_definition_id: None,
                 policy_name: None,
@@ -246,6 +248,7 @@ impl GatewayPolicyManager {
                 .add_policy(format!("gateway_{}_{}", gateway_id, def_id), def.policy)
                 .map_err(|e| format!("Failed to compile gateway policy {}: {}", def_id, e))?;
             compiled.push(CompiledGatewayPolicy {
+                defines_caller_rule: super::caller_rule::defines(&engine, super::GATEWAY_POLICY_PACKAGE),
                 engine,
                 policy_definition_id: Some(def_id.clone()),
                 policy_name: Some(def.name.clone()),
@@ -437,12 +440,16 @@ impl GatewayPolicyManager {
                 .expect("engines lock poisoned");
             let Some(set) = engines
                 .get(gateway_id)
-                .filter(|set| !set.is_empty())
+                .filter(|set| {
+                    set.iter()
+                        .any(|c| c.defines_caller_rule)
+                })
             else {
                 return Ok(None);
             };
             (
                 set.iter()
+                    .filter(|c| c.defines_caller_rule)
                     .map(|c| (c.engine.clone(), c.policy_definition_id.clone(), c.version, c.content_hash.clone()))
                     .collect(),
                 listened.then(|| {
@@ -525,6 +532,21 @@ impl GatewayPolicyManager {
             .read()
             .expect("enforced lock poisoned")
             .contains(gateway_id)
+    }
+
+    /// Whether a member of the gateway's compiled policy set defines the caller rule.
+    pub fn has_caller_rule(
+        &self,
+        gateway_id: &str,
+    ) -> bool {
+        self.engines
+            .read()
+            .expect("engines lock poisoned")
+            .get(gateway_id)
+            .is_some_and(|set| {
+                set.iter()
+                    .any(|c| c.defines_caller_rule)
+            })
     }
 
     /// Attestation evidence (definition id + version + content hash) of the **first** member of

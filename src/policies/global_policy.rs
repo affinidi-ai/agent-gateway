@@ -209,6 +209,7 @@ impl FileSystemGlobalPolicyStore {
 /// One compiled globally-enforced policy plus its attestation evidence.
 struct GlobalCompiledPolicy {
     engine: regorus::Engine,
+    defines_caller_rule: bool,
     monitor_only: bool,
     policy_id: String,
     policy_name: String,
@@ -372,6 +373,8 @@ impl GlobalPolicyManager {
                             .unwrap_or_else(|| content_hash(&def.policy_type, &def.policy));
                         set.policies
                             .push(GlobalCompiledPolicy {
+                                defines_caller_rule: plane == PLANE_GATEWAY
+                                    && super::caller_rule::defines(&engine, super::GATEWAY_POLICY_PACKAGE),
                                 engine,
                                 monitor_only: a.monitor_only,
                                 policy_id: a.policy_id.clone(),
@@ -412,6 +415,22 @@ impl GlobalPolicyManager {
             .get(plane)
             .map(|s| !s.policies.is_empty() || s.broken)
             .unwrap_or(false)
+    }
+
+    /// Whether a member of a plane's appliance-wide set defines the caller rule.
+    pub fn has_global_caller_rule(
+        &self,
+        plane: &str,
+    ) -> bool {
+        self.engines
+            .read()
+            .expect("engines lock poisoned")
+            .get(plane)
+            .is_some_and(|s| {
+                s.policies
+                    .iter()
+                    .any(|p| p.defines_caller_rule)
+            })
     }
 
     /// Evaluate the appliance-wide set for a plane, deny-overrides. A monitor-only
@@ -544,7 +563,11 @@ impl GlobalPolicyManager {
             return Some(errored("Failed to serialize policy input", None));
         };
         let mut first_defining: Option<&GlobalCompiledPolicy> = None;
-        for p in &set.policies {
+        for p in set
+            .policies
+            .iter()
+            .filter(|p| p.defines_caller_rule)
+        {
             let mut engine = p.engine.clone();
             if engine
                 .set_input_json(&input_json)
@@ -568,8 +591,9 @@ impl GlobalPolicyManager {
                     }
                     return Some(denied(&reason, Some(p)));
                 }
-                Err(_) if p.monitor_only => {
+                Err(e) if p.monitor_only => {
                     first_defining.get_or_insert(p);
+                    warn!(policy_id = %p.policy_id, plane = %plane, error = %e, "monitor-only appliance-wide caller rule failed to evaluate");
                 }
                 Err(_) => return Some(errored("Appliance-wide caller rule evaluation error", Some(p))),
             }

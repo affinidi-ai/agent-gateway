@@ -331,6 +331,10 @@ const readName = (rule: PolicyRule) => ruleName(rule).split('.')[0];
 /** The gateway caller rule: a set of reasons that refuses the caller, which `allow` never reads. */
 const CALLER_RULE = 'caller_deny';
 
+/** The rules a policy of this type decides on: `allow`, and on a Gateway policy the caller rule. */
+const decidingRules = (policyType: PolicyType) =>
+  policyType === 'gateway' ? ['allow', CALLER_RULE] : ['allow'];
+
 /**
  * The rule names the `roots` read, directly or through other rules, walking every rule the
  * predicate doesn't exclude. `deny_reason` is never a starting point: the gateway decides on
@@ -340,7 +344,7 @@ const CALLER_RULE = 'caller_deny';
 function reachableFrom(
   rules: PolicyRule[],
   excluded: (rule: PolicyRule) => boolean,
-  roots: string[] = ['allow', CALLER_RULE]
+  roots: string[]
 ): { reached: Set<string>; readers: PolicyRule[] } {
   const patterns = new Map(
     Array.from(new Set(rules.map(readName)), name => [name, referencePattern(name)])
@@ -378,7 +382,7 @@ const setsAllow = (rule: PolicyRule) => readName(rule) === 'allow' && !isPlainAl
 
 /**
  * The first rule, by line, among `readers` that reads one of `names` and defines none of them;
- * a reason without a reader when none is found, so a name `allow` reaches is always refused.
+ * a reason without a reader when none is found, so a name a deciding rule reaches is always refused.
  */
 function firstReader(readers: PolicyRule[], names: Set<string>): RuleUse {
   const reader = readers
@@ -391,46 +395,61 @@ function firstReader(readers: PolicyRule[], names: Set<string>): RuleUse {
 }
 
 /**
- * Why removing a rule would change what `allow` or the caller rule decides, or null when it
- * wouldn't: either reads its name, directly or through other rules, from outside the rule (the
- * reason names the first rule, by line, that reads it), the Rego reads its package as a whole
- * document, or the rule defines `allow` without being a plain allow. Removing a plain `allow` or
- * a `caller_deny` rule, or a rule with an
+ * Why removing a rule would change what `allow` or, on a Gateway policy, the caller rule
+ * decides, or null when it wouldn't: either reads its name, directly or through other rules, from
+ * outside the rule (the reason names the first rule, by line, that reads it), the Rego reads its
+ * package as a whole document, or the rule defines `allow` without being a plain allow. Removing
+ * a plain `allow` or a Gateway policy's `caller_deny` rule, or a rule with an
  * identical definition left from the same template added twice, is always allowed; one of
  * several different definitions is in use.
  */
-export function ruleUse(parsed: ParsedPolicy, rule: PolicyRule): RuleUse | null {
+export function ruleUse(
+  parsed: ParsedPolicy,
+  policyType: PolicyType,
+  rule: PolicyRule
+): RuleUse | null {
   const name = ruleName(rule);
-  if (!parsed.ok || (name === 'allow' && isPlainAllow(rule)) || name === CALLER_RULE) return null;
+  const roots = decidingRules(policyType);
+  if (
+    !parsed.ok ||
+    (name === 'allow' && isPlainAllow(rule)) ||
+    (name !== 'allow' && roots.includes(name))
+  ) {
+    return null;
+  }
   const rules = allRules(parsed);
   const self = (r: PolicyRule) => r.startLine === rule.startLine;
   if (rules.some(r => !self(r) && ruleName(r) === name && sameCode(r, rule))) return null;
   if (setsAllow(rule)) return { kind: 'sets-allow' };
   if (parsed.readsPackageDocument) return { kind: 'document' };
-  const { reached, readers } = reachableFrom(rules, self);
+  const { reached, readers } = reachableFrom(rules, self, roots);
   return reached.has(readName(rule)) ? firstReader(readers, new Set([readName(rule)])) : null;
 }
 
 /**
- * Why removing a template group would change what `allow` or the caller rule decides, or null
- * when it wouldn't: either reads a name the group defines through rules outside the group, or the
- * Rego reads its
+ * Why removing a template group would change what `allow` or, on a Gateway policy, the caller
+ * rule decides, or null when it wouldn't: either reads a name the group defines through rules
+ * outside the group, or the Rego reads its
  * package as a whole document, and some definition of that name in the group has no identical
  * copy outside it; or the group defines `allow` without a plain allow and no identical copy.
  */
-export function groupUse(parsed: ParsedPolicy, group: RuleGroup): RuleUse | null {
+export function groupUse(
+  parsed: ParsedPolicy,
+  policyType: PolicyType,
+  group: RuleGroup
+): RuleUse | null {
   if (!parsed.ok) return null;
   const rules = allRules(parsed);
+  const roots = decidingRules(policyType);
   const inGroup = (r: PolicyRule) => r.startLine >= group.startLine && r.endLine <= group.endLine;
   const outside = rules.filter(r => !inGroup(r));
   const copied = (rule: PolicyRule) =>
     outside.some(r => ruleName(r) === ruleName(rule) && sameCode(r, rule));
   if (group.rules.some(r => setsAllow(r) && !copied(r))) return { kind: 'sets-allow' };
-  const { reached, readers } = reachableFrom(rules, inGroup);
+  const { reached, readers } = reachableFrom(rules, inGroup, roots);
   const used = group.rules.filter(
     rule =>
-      ruleName(rule) !== 'allow' &&
-      ruleName(rule) !== CALLER_RULE &&
+      !roots.includes(ruleName(rule)) &&
       (parsed.readsPackageDocument || reached.has(readName(rule))) &&
       !copied(rule)
   );
@@ -617,7 +636,7 @@ export function ruleRoles(
   const document = !parsed.ok || parsed.readsPackageDocument;
   const rules = allRules(parsed);
   const byAllow = reachableFrom(rules, () => false, ['allow']).reached;
-  const gateway = policyType === 'gateway';
+  const gateway = decidingRules(policyType).includes(CALLER_RULE);
   const byCallerRule = gateway
     ? reachableFrom(rules, () => false, [CALLER_RULE]).reached
     : new Set<string>();

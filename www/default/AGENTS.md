@@ -2563,8 +2563,9 @@ examples card and the catalogue test in `src/policies/builtin_templates_tests.rs
   Gateway policy, the gateway caller rule, which `allow` never reads and Remove takes out like
   any unread rule; title "The gateway caller rule: any reason it gives refuses the caller once
   its identity is checked"; on an Agent Surface policy, where the gateway ignores it, it is "Not
-  used by allow"), Used by caller rule (a rule only that caller rule reads, directly or through
-  other rules, whose Remove is disabled like a rule `allow` reads; title "The caller rule reads
+  used by allow" and a rule only it reads stays removable), Used by caller rule (a rule only
+  that caller rule reads, directly or through other rules, on a Gateway policy, whose Remove is
+  disabled like a rule `allow` reads; title "The caller rule reads
   this rule, directly or through other rules; allow doesn't"), or, for every
   other name, `deny` included, "Used by allow" when `allow` reads it, directly or through other
   rules, or while the Rego reads its package as a whole document (title "allow reads this rule,

@@ -37,6 +37,19 @@ Feature: Gateway caller rule
     Then the response status is 403
     And managed agent "bravo" was not called
 
+  Scenario: A gateway caller rule that fails to evaluate refuses the caller
+    Given the gateway has a caller rule that fails to evaluate
+    When the caller sends a request with a presentation of a credential it issued itself
+    Then the response status is 403
+    And the response body is error "request_denied_gateway_policy"
+    And managed agent "bravo" was not called
+
+  Scenario: A monitor-only appliance-wide caller rule does not refuse the caller
+    Given an appliance-wide gateway policy "BDD monitor-only caller rule" has a monitor-only caller rule that refuses a caller without a verified identity
+    When the caller sends a request to the surface
+    Then the response status is 200
+    And managed agent "bravo" received the forwarded request
+
   Scenario: A discovery read is not judged by the gateway caller rule
     Given the gateway has a caller rule that refuses a caller without a verified identity
     When the caller sends a GET request to the surface route path "/agent-card.json"

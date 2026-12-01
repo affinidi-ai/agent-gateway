@@ -54,6 +54,17 @@ pub fn evaluate(
     Ok(CallerRuleOutcome::Deny(joined.join(", ")))
 }
 
+/// Whether a compiled policy defines `caller_deny`, decided once when it is compiled so a
+/// policy without one is never evaluated for it. A policy whose rule fails to evaluate
+/// without input counts as defining it, so each request still decides, failing closed.
+pub fn defines(
+    engine: &regorus::Engine,
+    package: &str,
+) -> bool {
+    let mut engine = engine.clone();
+    !matches!(evaluate(&mut engine, package), Ok(CallerRuleOutcome::NotDefined))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,6 +97,29 @@ caller_deny contains "caller identity not proven" if {
         let result = outcome("package gateway.policy\n\ndefault allow := true\n", serde_json::json!({}));
 
         assert_eq!(result, Ok(CallerRuleOutcome::NotDefined));
+    }
+
+    fn compiled(rego: &str) -> regorus::Engine {
+        let mut engine = regorus::Engine::new();
+        engine
+            .add_policy("caller_rule_test".to_string(), rego.to_string())
+            .expect("the test policy compiles");
+        engine
+    }
+
+    #[test]
+    fn only_a_policy_with_a_caller_rule_defines_it() {
+        let package = crate::policies::GATEWAY_POLICY_PACKAGE;
+
+        assert!(!defines(&compiled("package gateway.policy\n\ndefault allow := true\n"), package));
+        assert!(defines(&compiled(UNVERIFIED_ONLY), package));
+    }
+
+    #[test]
+    fn a_caller_rule_that_fails_without_input_still_defines_it() {
+        let rego = "package gateway.policy\n\ndefault allow := true\n\ncaller_deny contains msg if {\n    msg := concat(\", \", 7)\n}\n";
+
+        assert!(defines(&compiled(rego), crate::policies::GATEWAY_POLICY_PACKAGE));
     }
 
     #[test]

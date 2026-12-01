@@ -20,8 +20,10 @@ import {
 import { insertTemplateRules } from '../regoTemplate';
 import type { PolicyType } from '../types';
 
-const ruleInUse = (parsed: ParsedPolicy, rule: PolicyRule) => ruleUse(parsed, rule) !== null;
-const groupInUse = (parsed: ParsedPolicy, group: RuleGroup) => groupUse(parsed, group) !== null;
+const ruleInUse = (parsed: ParsedPolicy, rule: PolicyRule) =>
+  ruleUse(parsed, 'gateway', rule) !== null;
+const groupInUse = (parsed: ParsedPolicy, group: RuleGroup) =>
+  groupUse(parsed, 'gateway', group) !== null;
 
 const groupsOf = (rego: string) => {
   const parsed = parsePolicyRules(rego);
@@ -646,12 +648,12 @@ describe('ruleUse and groupUse', () => {
       ].join('\n')
     );
     const [first] = parsed.groups[0].rules.filter(r => r.head.startsWith('values'));
-    expect(ruleUse(parsed, first)).toEqual({ kind: 'reader', name: 'allow', line: 9 });
+    expect(ruleUse(parsed, 'gateway', first)).toEqual({ kind: 'reader', name: 'allow', line: 9 });
   });
 
   it('gives the whole-document read as the reason', () => {
     const parsed = groupsOf('package p\n\nblocked if input.x\n\nallow if not data.p["blocked"]\n');
-    expect(ruleUse(parsed, parsed.groups[0].rules[0])).toEqual({ kind: 'document' });
+    expect(ruleUse(parsed, 'gateway', parsed.groups[0].rules[0])).toEqual({ kind: 'document' });
   });
 
   it('names the rule outside a group that reads it, and null when nothing does', () => {
@@ -659,9 +661,9 @@ describe('ruleUse and groupUse', () => {
       'package p\n\n# Inserted from template: T\nblocked if input.x\n# End of template: T\n\nallow if not blocked\n'
     );
     const group = parsed.groups.find(g => g.source.kind === 'template')!;
-    expect(groupUse(parsed, group)).toEqual({ kind: 'reader', name: 'allow', line: 7 });
+    expect(groupUse(parsed, 'gateway', group)).toEqual({ kind: 'reader', name: 'allow', line: 7 });
     expect(
-      ruleUse(parsed, parsed.groups.find(g => g.source.kind === 'editor')!.rules[0])
+      ruleUse(parsed, 'gateway', parsed.groups.find(g => g.source.kind === 'editor')!.rules[0])
     ).toBeNull();
   });
 });
@@ -682,7 +684,7 @@ describe('split rule heads', () => {
   it('refuses Remove on a deny rule an allow with its if on the next line reads', () => {
     const parsed = groupsOf(splitHead);
     const deny = parsed.groups[0].rules.find(r => ruleName(r) === 'deny')!;
-    expect(ruleUse(parsed, deny)).toEqual({ kind: 'reader', name: 'allow', line: 3 });
+    expect(ruleUse(parsed, 'gateway', deny)).toEqual({ kind: 'reader', name: 'allow', line: 3 });
   });
 
   it('joins a head and its if body on the next line into one rule', () => {
@@ -1127,7 +1129,7 @@ describe('ruleRoles', () => {
     const role = ruleRoles(parsed, 'gateway');
     const helpers = parsed.groups.flatMap(g => g.rules).filter(r => r.head === 'unsafe');
     expect(helpers.map(role)).toEqual(['used-by-allow', 'used-by-allow']);
-    expect(helpers.map(r => ruleUse(parsed, r))).toEqual([null, null]);
+    expect(helpers.map(r => ruleUse(parsed, 'gateway', r))).toEqual([null, null]);
   });
 
   it('reads a deny set an allow with its if on the next line counts as used by allow', () => {
@@ -1152,7 +1154,7 @@ describe('ruleRoles', () => {
       'package gateway.policy\ndefault allow := true\ncaller_deny contains "no" if {\n  not input.extension_identity.verified\n}'
     );
     const callerRule = parsed.groups.flatMap(g => g.rules).find(r => r.head === 'caller_deny');
-    expect(callerRule && ruleUse(parsed, callerRule)).toBeNull();
+    expect(callerRule && ruleUse(parsed, 'gateway', callerRule)).toBeNull();
   });
 
   it('lets one of two caller_deny rules be removed', () => {
@@ -1160,7 +1162,7 @@ describe('ruleRoles', () => {
       'package gateway.policy\ndefault allow := true\ncaller_deny contains "a" if {\n  not input.extension_identity.verified\n}\ncaller_deny contains "b" if {\n  input.agent.identity_issuer_did == ""\n}'
     );
     const [first] = parsed.groups.flatMap(g => g.rules).filter(r => r.head === 'caller_deny');
-    expect(ruleUse(parsed, first)).toBeNull();
+    expect(ruleUse(parsed, 'gateway', first)).toBeNull();
   });
 
   it('reads a caller_deny set on an Agent Surface policy as not used, since only gateway policies have a caller rule', () => {
@@ -1170,6 +1172,15 @@ describe('ruleRoles', () => {
         'agent_surface'
       )
     ).toEqual([['caller_deny', 'not-used-by-allow']]);
+  });
+
+  it('lets a rule only caller_deny reads be removed from an Agent Surface policy', () => {
+    const parsed = groupsOf(
+      'package surface.policy\ndefault allow := true\ntrusted if input.agent.identity_issuer_did == "did:web:a"\ncaller_deny contains "untrusted" if {\n  not trusted\n}'
+    );
+    const trusted = parsed.groups.flatMap(g => g.rules).find(r => r.head === 'trusted');
+    expect(trusted && ruleUse(parsed, 'agent_surface', trusted)).toBeNull();
+    expect(groupUse(parsed, 'agent_surface', parsed.groups[0])).toBeNull();
   });
 
   it('reads a rule only the caller rule reads as used by the caller rule', () => {
@@ -1188,7 +1199,7 @@ describe('ruleRoles', () => {
       'package gateway.policy\ndefault allow := true\ntrusted if input.agent.identity_issuer_did == "did:web:a"\ncaller_deny contains "untrusted" if {\n  not trusted\n}'
     );
     const trusted = parsed.groups.flatMap(g => g.rules).find(r => r.head === 'trusted');
-    expect(trusted && ruleUse(parsed, trusted)).toEqual({
+    expect(trusted && ruleUse(parsed, 'gateway', trusted)).toEqual({
       kind: 'reader',
       name: 'caller_deny',
       line: 4,
@@ -1249,14 +1260,14 @@ describe('import lines', () => {
     const deny = rules.find(r => r.head === 'deny')!;
     expect(rules.map(r => r.head)).toEqual(['deny', 'allow']);
     expect(ruleRoles(parsed, 'gateway')(deny)).toBe('used-by-allow');
-    expect(ruleUse(parsed, deny)).toEqual({ kind: 'reader', name: 'allow', line: 8 });
+    expect(ruleUse(parsed, 'gateway', deny)).toEqual({ kind: 'reader', name: 'allow', line: 8 });
   });
 });
 
 describe('a dotted allow starts the walk', () => {
   it('refuses Remove on a rule allow.x reads', () => {
     const parsed = groupsOf('package p\nh if input.a\nallow.x := h');
-    expect(ruleUse(parsed, parsed.groups[0].rules[0])).toEqual({
+    expect(ruleUse(parsed, 'gateway', parsed.groups[0].rules[0])).toEqual({
       kind: 'reader',
       name: 'allow.x',
       line: 3,
@@ -1268,7 +1279,11 @@ describe('a dotted allow starts the walk', () => {
       'package p\nallow.x := h\n# Inserted from template: T\nh if input.a\n# End of template: T\n'
     );
     const group = parsed.groups.find(g => g.source.kind === 'template')!;
-    expect(groupUse(parsed, group)).toEqual({ kind: 'reader', name: 'allow.x', line: 2 });
+    expect(groupUse(parsed, 'gateway', group)).toEqual({
+      kind: 'reader',
+      name: 'allow.x',
+      line: 2,
+    });
   });
 });
 
@@ -1288,7 +1303,7 @@ describe('ruleUse through other rules', () => {
       ].join('\n')
     );
     const denyX = parsed.groups[0].rules.find(r => r.head === 'deny_x')!;
-    expect(ruleUse(parsed, denyX)).toEqual({ kind: 'reader', name: 'h', line: 7 });
+    expect(ruleUse(parsed, 'gateway', denyX)).toEqual({ kind: 'reader', name: 'h', line: 7 });
   });
 });
 
@@ -1297,36 +1312,36 @@ describe('an allow rule that is not plain', () => {
 
   it('refuses Remove on an allow that sets allow to false under default allow', () => {
     const parsed = groupsOf(BLOCK_LIST);
-    expect(ruleUse(parsed, parsed.groups[0].rules[0])).toEqual({ kind: 'sets-allow' });
+    expect(ruleUse(parsed, 'gateway', parsed.groups[0].rules[0])).toEqual({ kind: 'sets-allow' });
   });
 
   it('refuses Remove on a dotted allow.x', () => {
     const parsed = groupsOf('package p\nallow.x if input.b\n');
-    expect(ruleUse(parsed, parsed.groups[0].rules[0])).toEqual({ kind: 'sets-allow' });
+    expect(ruleUse(parsed, 'gateway', parsed.groups[0].rules[0])).toEqual({ kind: 'sets-allow' });
   });
 
   it('still removes a plain allow beside it', () => {
     const parsed = groupsOf(`${BLOCK_LIST}allow if input.y\n`);
-    expect(ruleUse(parsed, parsed.groups[0].rules[1])).toBeNull();
+    expect(ruleUse(parsed, 'gateway', parsed.groups[0].rules[1])).toBeNull();
   });
 
   it('removes one of two identical copies', () => {
     const parsed = groupsOf(`${BLOCK_LIST}allow := false if input.x\n`);
-    expect(parsed.groups[0].rules.map(r => ruleUse(parsed, r))).toEqual([null, null]);
+    expect(parsed.groups[0].rules.map(r => ruleUse(parsed, 'gateway', r))).toEqual([null, null]);
   });
 
   it('refuses Remove group on a template that holds one', () => {
     const parsed = groupsOf(
       'package p\ndefault allow := true\n# Inserted from template: Block x\nallow := false if input.x\n# End of template: Block x\n'
     );
-    expect(groupUse(parsed, parsed.groups[0])).toEqual({ kind: 'sets-allow' });
+    expect(groupUse(parsed, 'gateway', parsed.groups[0])).toEqual({ kind: 'sets-allow' });
   });
 
   it('still removes a template group whose allow rules are all plain', () => {
     const parsed = groupsOf(
       'package p\ndefault allow := false\n# Inserted from template: T\nallow if input.x\n# End of template: T\n'
     );
-    expect(groupUse(parsed, parsed.groups[0])).toBeNull();
+    expect(groupUse(parsed, 'gateway', parsed.groups[0])).toBeNull();
   });
 });
 
@@ -1349,7 +1364,11 @@ describe('a rule body on the line after a word that continues it', () => {
     );
     const rules = parsed.groups[0].rules;
     expect(rules.map(r => r.head)).toEqual(['allow', 'blocked', 'blocked']);
-    expect(ruleUse(parsed, rules[1])).toEqual({ kind: 'reader', name: 'allow', line: 3 });
+    expect(ruleUse(parsed, 'gateway', rules[1])).toEqual({
+      kind: 'reader',
+      name: 'allow',
+      line: 3,
+    });
   });
 
   it('never continues an import that ends in a keyword', () => {
@@ -1388,7 +1407,7 @@ describe('raw strings over several lines', () => {
     );
     const blocked = parsed.groups[0].rules.filter(r => r.head === 'blocked');
     expect(blocked).toHaveLength(2);
-    expect(blocked.map(r => ruleUse(parsed, r))).toEqual([
+    expect(blocked.map(r => ruleUse(parsed, 'gateway', r))).toEqual([
       { kind: 'reader', name: 'allow', line: 7 },
       { kind: 'reader', name: 'allow', line: 7 },
     ]);
@@ -1399,7 +1418,7 @@ describe('raw strings over several lines', () => {
       'package p\nblocked if input.x == `a\nb`\nblocked if input.x == `a\n\nb`\nallow if not blocked\n'
     );
     const blocked = parsed.groups[0].rules.filter(r => r.head === 'blocked');
-    expect(blocked.map(r => ruleUse(parsed, r) !== null)).toEqual([true, true]);
+    expect(blocked.map(r => ruleUse(parsed, 'gateway', r) !== null)).toEqual([true, true]);
   });
 
   it('changes only the real default, not a default line inside a raw string', () => {

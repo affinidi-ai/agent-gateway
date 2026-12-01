@@ -1,7 +1,8 @@
 use cucumber::{given, then};
 
 use crate::bdd_support::policies::{
-    build_gateway_issuer_caller_rule_policy, build_gateway_verified_caller_rule_policy,
+    build_gateway_failing_caller_rule_policy, build_gateway_issuer_caller_rule_policy,
+    build_gateway_verified_caller_rule_policy,
 };
 use crate::steps::then::expect_vp_audit_record;
 use crate::world::SurfaceWorld;
@@ -11,6 +12,13 @@ fn gateway_caller_rule_refuses_unverified_callers(world: &mut SurfaceWorld) {
     world
         .surface_config
         .gateway_policy = Some(build_gateway_verified_caller_rule_policy());
+}
+
+#[given("the gateway has a caller rule that fails to evaluate")]
+fn gateway_caller_rule_fails_to_evaluate(world: &mut SurfaceWorld) {
+    world
+        .surface_config
+        .gateway_policy = Some(build_gateway_failing_caller_rule_policy());
 }
 
 #[given(expr = "gateway {string} has a caller rule that refuses a caller without a verified identity")]

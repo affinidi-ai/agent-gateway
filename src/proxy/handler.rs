@@ -5679,56 +5679,40 @@ async fn proxy_charged_request(
     // ── Gateway caller rule ──────────────────────────────────────────────────
     // The gateway policy's `caller_deny`, on the caller resolved above. Its
     // refusal is final, as a gateway deny is.
-    if !crate::proxy::paths::is_public_request(method.as_str(), uri.path()) {
-        let mut caller_input = crate::surface_context::PolicyInput::new(
-            method.as_ref(),
-            uri.path(),
-            crate::surface_context::filter_sensitive_headers(&headers),
-            "inbound",
-            None,
-            None,
-            state
-                .surface
-                .config_id()
-                .map(|s| s.to_string()),
-            &state.surface.name,
-        );
-        caller_input.source_auth = source_auth_context.clone();
-        caller_input.agent = agent_context.clone();
-        caller_input.mcp = mcp_context.clone();
-        caller_input.a2a = a2a_context.clone();
-        caller_input.extension_identity = extension_identity.clone();
-        caller_input.payment = payment_context.clone();
-        caller_input.identity_binding = identity_binding.clone();
-        let caller_input = gateway_caller_rule_input(
-            caller_input,
-            identity_result
+    if let Err(refusal) = check_gateway_caller_rule(
+        &state,
+        &method,
+        &uri,
+        &headers,
+        CallerRuleContexts {
+            source_auth: source_auth_context.as_ref(),
+            agent: agent_context.as_ref(),
+            mcp: mcp_context.as_ref(),
+            a2a: a2a_context.as_ref(),
+            extension_identity: extension_identity.as_ref(),
+            payment: payment_context.as_ref(),
+            identity_binding: identity_binding.as_ref(),
+            presentation_issuer_did: identity_result
                 .as_ref()
                 .and_then(|r| r.issuer_did.as_deref()),
-        );
-        if let Err(refusal) = enforce_gateway_caller_rule(
-            state
-                .gateway_policy_manager
-                .as_deref(),
-            &caller_input,
-            crate::observability::PolicyDecisionEvent {
-                surface_id: state.surface.config_id(),
-                surface_name: Some(state.surface.name.as_str()),
-                trace_id: Some(&trace_id),
-                http_method: Some(method.as_ref()),
-                path: Some(uri.path()),
-                identity: authenticated_identity.as_ref(),
-                actor_did: request_agent_did.as_deref(),
-                ..Default::default()
-            },
-        )
-        .await
-        {
-            connection_guard
-                .decrement()
-                .await;
-            return Err(create_error_response(StatusCode::FORBIDDEN, refusal.message()));
-        }
+        },
+        crate::observability::PolicyDecisionEvent {
+            surface_id: state.surface.config_id(),
+            surface_name: Some(state.surface.name.as_str()),
+            trace_id: Some(&trace_id),
+            http_method: Some(method.as_ref()),
+            path: Some(uri.path()),
+            identity: authenticated_identity.as_ref(),
+            actor_did: request_agent_did.as_deref(),
+            ..Default::default()
+        },
+    )
+    .await
+    {
+        connection_guard
+            .decrement()
+            .await;
+        return Err(create_error_response(StatusCode::FORBIDDEN, refusal.message()));
     }
 
     // ── Identity binding VP: minted later ────────────────────────────────
@@ -11072,6 +11056,78 @@ mod gateway_caller_rule_input_tests {
     }
 }
 
+/// The policy contexts the gateway caller rule reads on the direct and Fabric send paths.
+struct CallerRuleContexts<'a> {
+    source_auth: Option<&'a crate::surface_context::SourceAuthContext>,
+    agent: Option<&'a crate::surface_context::AgentContext>,
+    mcp: Option<&'a crate::surface_context::McpContext>,
+    a2a: Option<&'a crate::surface_context::A2aContext>,
+    extension_identity: Option<&'a crate::surface_context::ExtensionIdentityContext>,
+    payment: Option<&'a crate::surface_context::PaymentContext>,
+    identity_binding: Option<&'a crate::surface_context::IdentityBindingContext>,
+    presentation_issuer_did: Option<&'a str>,
+}
+
+/// Evaluate the gateway caller rule on a direct or Fabric send request. A public discovery
+/// read, and a request no gateway policy in force defines a caller rule for, skip it.
+async fn check_gateway_caller_rule(
+    state: &ProxyState,
+    method: &Method,
+    uri: &axum::http::Uri,
+    headers: &HeaderMap,
+    contexts: CallerRuleContexts<'_>,
+    event: crate::observability::PolicyDecisionEvent<'_>,
+) -> Result<(), GatewayCallerRefusal> {
+    let gateway_policy_manager = state
+        .gateway_policy_manager
+        .as_deref();
+    if crate::proxy::paths::is_public_request(method.as_str(), uri.path())
+        || !gateway_caller_rule_defined(gateway_policy_manager)
+    {
+        return Ok(());
+    }
+    let mut input = crate::surface_context::PolicyInput::new(
+        method.as_ref(),
+        uri.path(),
+        crate::surface_context::filter_sensitive_headers(headers),
+        "inbound",
+        None,
+        None,
+        state
+            .surface
+            .config_id()
+            .map(|s| s.to_string()),
+        &state.surface.name,
+    );
+    input.source_auth = contexts.source_auth.cloned();
+    input.agent = contexts.agent.cloned();
+    input.mcp = contexts.mcp.cloned();
+    input.a2a = contexts.a2a.cloned();
+    input.extension_identity = contexts
+        .extension_identity
+        .cloned();
+    input.payment = contexts.payment.cloned();
+    input.identity_binding = contexts
+        .identity_binding
+        .cloned();
+    let input = gateway_caller_rule_input(input, contexts.presentation_issuer_did);
+    enforce_gateway_caller_rule(gateway_policy_manager, &input, event).await
+}
+
+/// Whether a gateway policy in force, appliance-wide or the gateway's own, defines a caller
+/// rule.
+pub(crate) fn gateway_caller_rule_defined(
+    gateway_policy_manager: Option<&crate::policies::GatewayPolicyManager>
+) -> bool {
+    crate::gateways::get_appliance_policy_manager()
+        .is_some_and(|global| global.has_global_caller_rule(crate::policies::global_policy::PLANE_GATEWAY))
+        || gateway_policy_manager.is_some_and(|manager| {
+            manager
+                .get_self_gateway_id()
+                .is_some_and(|id| manager.has_caller_rule(&id))
+        })
+}
+
 /// How a request a gateway caller rule refused is answered.
 pub(crate) enum GatewayCallerRefusal {
     Appliance,
@@ -11996,26 +12052,27 @@ async fn handle_fabric_request_inner(
             identity_hash: crate::surface_context::ExtensionIdentityContext::hash_field(&result.hash),
         });
 
+    let fabric_body_json: Option<serde_json::Value> = serde_json::from_slice(&body_bytes).ok();
+    let fabric_mcp_context: Option<crate::surface_context::McpContext> = if state
+        .surface
+        .channel_protocol()
+        == crate::config::ChannelProtocol::Mcp
+    {
+        modern_mcp_context
+            .clone()
+            .or_else(|| crate::mcp::build_mcp_context(&body_bytes))
+    } else {
+        None
+    };
     let fabric_a2a_context: Option<crate::surface_context::A2aContext> = if matches!(
         state
             .surface
             .channel_protocol(),
         crate::config::ChannelProtocol::A2a | crate::config::ChannelProtocol::Ap2
     ) {
-        serde_json::from_slice::<serde_json::Value>(&body_bytes)
-            .ok()
-            .map(|body| {
-                let a2a_method = body
-                    .get("method")
-                    .and_then(|m| m.as_str())
-                    .map(|s| s.to_string());
-                let message = body
-                    .get("params")
-                    .and_then(|p| p.get("message"))
-                    .or_else(|| body.get("message"))
-                    .cloned();
-                crate::surface_context::A2aContext::new(a2a_method, message)
-            })
+        fabric_body_json
+            .as_ref()
+            .map(crate::surface_context::A2aContext::from_request_body)
     } else {
         None
     };
@@ -12023,66 +12080,42 @@ async fn handle_fabric_request_inner(
     // ── Gateway caller rule (fabric:// path) ─────────────────────────────────
     // The sending gateway's `caller_deny`, on the caller resolved above, before
     // anything crosses Fabric.
-    if !crate::proxy::paths::is_public_request(method.as_str(), uri.path()) {
-        let mut caller_input = crate::surface_context::PolicyInput::new(
-            method.as_ref(),
-            uri.path(),
-            crate::surface_context::filter_sensitive_headers(&headers),
-            "inbound",
-            None,
-            None,
-            state
-                .surface
-                .config_id()
-                .map(|s| s.to_string()),
-            &state.surface.name,
-        );
-        caller_input.source_auth = source_auth_context.clone();
-        caller_input.mcp = modern_mcp_context
-            .clone()
-            .or_else(|| {
-                (state
-                    .surface
-                    .channel_protocol()
-                    == crate::config::ChannelProtocol::Mcp)
-                    .then(|| crate::mcp::build_mcp_context(&body_bytes))
-                    .flatten()
-            });
-        caller_input.a2a = fabric_a2a_context.clone();
-        caller_input.extension_identity = extension_identity.clone();
-        caller_input.payment = payment_context.clone();
-        caller_input.identity_binding = identity_binding.clone();
-        let caller_input = gateway_caller_rule_input(
-            caller_input,
-            identity_result
+    if let Err(refusal) = check_gateway_caller_rule(
+        &state,
+        &method,
+        &uri,
+        &headers,
+        CallerRuleContexts {
+            source_auth: source_auth_context.as_ref(),
+            agent: None,
+            mcp: fabric_mcp_context.as_ref(),
+            a2a: fabric_a2a_context.as_ref(),
+            extension_identity: extension_identity.as_ref(),
+            payment: payment_context.as_ref(),
+            identity_binding: identity_binding.as_ref(),
+            presentation_issuer_did: identity_result
                 .as_ref()
                 .and_then(|r| r.issuer_did.as_deref()),
-        );
-        if let Err(refusal) = enforce_gateway_caller_rule(
-            state
-                .gateway_policy_manager
-                .as_deref(),
-            &caller_input,
-            crate::observability::PolicyDecisionEvent {
-                surface_id: state.surface.config_id(),
-                surface_name: Some(state.surface.name.as_str()),
-                trace_id: Some(&trace_id),
-                http_method: Some(method.as_ref()),
-                path: Some(uri.path()),
-                identity: authenticated_identity.as_ref(),
-                actor_did: identity_result
-                    .as_ref()
-                    .map(|r| r.did.as_str()),
-                ..Default::default()
-            },
-        )
-        .await
-        {
-            connection_guard
-                .decrement()
-                .await;
-            return Err(create_error_response(StatusCode::FORBIDDEN, refusal.message()));
-        }
+        },
+        crate::observability::PolicyDecisionEvent {
+            surface_id: state.surface.config_id(),
+            surface_name: Some(state.surface.name.as_str()),
+            trace_id: Some(&trace_id),
+            http_method: Some(method.as_ref()),
+            path: Some(uri.path()),
+            identity: authenticated_identity.as_ref(),
+            actor_did: identity_result
+                .as_ref()
+                .map(|r| r.did.as_str()),
+            ..Default::default()
+        },
+    )
+    .await
+    {
+        connection_guard
+            .decrement()
+            .await;
+        return Err(create_error_response(StatusCode::FORBIDDEN, refusal.message()));
     }
 
     // Access-Point Inbound OPA Policy check (fabric:// path).
@@ -12101,21 +12134,8 @@ async fn handle_fabric_request_inner(
             .inbound_opa_enabled()
         && let Some(config_id_str) = state.surface.config_id()
     {
-        let body_json: Option<serde_json::Value> = serde_json::from_slice(&body_bytes).ok();
-        let body_ref = body_json.as_ref();
-
-        let mcp_context: Option<crate::surface_context::McpContext> = if state
-            .surface
-            .channel_protocol()
-            == crate::config::ChannelProtocol::Mcp
-        {
-            modern_mcp_context
-                .clone()
-                .or_else(|| crate::mcp::build_mcp_context(&body_bytes))
-        } else {
-            None
-        };
-
+        let body_ref = fabric_body_json.as_ref();
+        let mcp_context = fabric_mcp_context.clone();
         let a2a_context = fabric_a2a_context.clone();
 
         let mut agent_ctx = if !state

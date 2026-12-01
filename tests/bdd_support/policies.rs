@@ -76,6 +76,20 @@ caller_deny contains "caller identity not proven" if {
     .to_string()
 }
 
+/// A gateway policy that allows every request and whose caller rule compiles but fails to
+/// evaluate for every input: `concat` of a value that is not an array.
+pub fn build_gateway_failing_caller_rule_policy() -> String {
+    r#"package gateway.policy
+
+default allow := true
+
+caller_deny contains msg if {
+    msg := concat(", ", input.http.method)
+}
+"#
+    .to_string()
+}
+
 /// A gateway policy that allows every request and whose caller rule admits only a caller
 /// proven by an identity presentation from one of the connection's issuers (`vp`).
 pub fn build_gateway_connection_presentation_caller_rule_policy() -> String {

@@ -177,8 +177,8 @@ const PolicyEditorSection: React.FC<PolicyEditorSectionProps> = ({
           onWriteRego={() => onViewChange('rego')}
           onRemoveGroup={onRemoveGroup}
           onRemoveRule={onRemoveRule}
-          ruleUse={rule => ruleUse(parsed, rule)}
-          groupUse={group => groupUse(parsed, group)}
+          ruleUse={rule => ruleUse(parsed, policyType, rule)}
+          groupUse={group => groupUse(parsed, policyType, group)}
           startedFrom={startedFrom}
           onSetDefaultDeny={onSetDefaultDeny}
           onShowRule={showRule}

@@ -41,6 +41,39 @@ fn a_caller_known_only_by_its_identity_hash_has_no_did() {
     assert_eq!(input["extension_identity"]["verified"], false);
 }
 
+fn surface(protocol: &str) -> crate::config::agent_surface::AgentSurface {
+    serde_json::from_value(serde_json::json!({
+        "surface_id": "alpha",
+        "name": "alpha",
+        "access_point": { "listen_address": "127.0.0.1:8080", "route": "/alpha", "protocol": protocol },
+        "target": { "endpoint": "http://127.0.0.1:9/" }
+    }))
+    .unwrap()
+}
+
+#[test]
+fn the_caller_rule_sees_the_a2a_message_of_a_request_to_an_a2a_surface() {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "message/send",
+        "params": { "message": { "role": "user", "messageId": "m-1", "parts": [] } }
+    })
+    .to_string();
+
+    let a2a = serde_json::to_value(super::fabric_receive_a2a_context(&surface("a2a"), body.as_bytes())).unwrap();
+
+    assert_eq!(a2a["method"], "message/send");
+    assert_eq!(a2a["message"]["messageId"], "m-1");
+}
+
+#[test]
+fn a_request_to_an_mcp_surface_has_no_a2a_context() {
+    let body = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string();
+
+    assert!(super::fabric_receive_a2a_context(&surface("mcp"), body.as_bytes()).is_none());
+}
+
 #[test]
 fn a_request_without_a_caller_has_no_caller_identity() {
     let input = caller_rule_input(None, None, IdentityVerification::Unverified);
