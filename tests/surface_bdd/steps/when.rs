@@ -3378,7 +3378,12 @@ async fn managed_agent_asks_for_tools_through_transit_point_with_its_token_until
 ) {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
-        ask_for_tools_through_transit_point_with_its_token(world, &agent_name, &transit_point).await;
+        tokio::time::timeout_at(
+            deadline,
+            ask_for_tools_through_transit_point_with_its_token(world, &agent_name, &transit_point),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("Transit Point {transit_point:?} must answer within 10 seconds"));
         let status = world
             .caller_response
             .as_ref()
