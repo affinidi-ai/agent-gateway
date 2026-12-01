@@ -32,6 +32,25 @@ Feature: The caller DID a Target is told
     And managed agent "bravo" received header "x-caller-did" with value "anonymous"
     And managed agent "bravo" received header "x-caller-identity-source" with value "gateway-computed"
 
+  Scenario: A surface with a request policy never tells its managed agent its own static DID as the caller's
+    Given an A2A surface targeting managed agent "bravo"
+    And the surface requires "API Key" source authentication
+    And the surface gives its managed agent the static DID "did:web:managed-agent.example"
+    And the surface has a request policy that allows all requests
+    When the caller sends a request to the surface with a valid API key
+    Then the response status is 200
+    And managed agent "bravo" received header "x-caller-did" with value "anonymous"
+    And managed agent "bravo" received header "x-caller-identity-source" with value "gateway-computed"
+
+  Scenario: A surface without a request policy tells its managed agent no DID the caller asserts
+    Given an A2A surface targeting managed agent "bravo"
+    And the surface requires "API Key" source authentication
+    And the operator has created the surface for route "/example"
+    When the caller sends a request to the surface with a valid API key and a trust-registry agent DID "did:web:asserted.example"
+    Then the response status is 200
+    And managed agent "bravo" received header "x-caller-did" with value "anonymous"
+    And managed agent "bravo" received header "x-caller-identity-source" with value "gateway-computed"
+
   Scenario: A surface tells its managed agent the DID of a caller's unanchored presentation as self-presented
     Given an A2A surface targeting managed agent "bravo"
     And the surface has managed identity enabled

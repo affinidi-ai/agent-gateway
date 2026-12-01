@@ -29,10 +29,10 @@ pub enum IdentitySource {
     /// authenticated (`from_jwt_claim`, `from_api_key`) or from `x-identity`
     /// fields. Also the label of an `anonymous` caller.
     GatewayComputed,
-    /// The request asserts the DID, for example in its A2A metadata, or carries
-    /// an identity presentation no trust anchor vouches for, which is not bound
-    /// to the request and could be a replayed copy. The transit token and
-    /// response policy also use it for any DID the inbound identity resolved.
+    /// The DID is only the caller's claim: the request asserts it, for example
+    /// in its A2A metadata, or carries it in an identity presentation no trust
+    /// anchor vouches for, which is not bound to the request and could be a
+    /// replayed copy.
     SelfPresented,
     /// The DID comes from an identity presentation that verified and whose
     /// issuer is a trust anchor.

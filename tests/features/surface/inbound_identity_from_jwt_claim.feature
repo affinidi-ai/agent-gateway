@@ -62,6 +62,7 @@ Feature: Inbound identity derived from a JWT claim
     And managed agent "bravo" received the forwarded request with a VP proving the Agent DID of the token's subject
     And managed agent "bravo" received header "x-caller-did" with the Agent DID its identity proof names
     And managed agent "bravo" received header "x-caller-identity-source" with value "gateway-computed"
+    And managed agent "bravo" received the forwarded request without the caller's own identity credential
 
   Scenario: A surface deriving the inbound identity from a JWT claim gives a token caller beside an API key method its identity
     Given an A2A surface targeting managed agent "bravo"

@@ -3283,6 +3283,21 @@ fn named_managed_agent_received_no_caller_identity(
     }
 }
 
+#[then(expr = "managed agent {string} received the forwarded request without the caller's own identity credential")]
+fn named_managed_agent_received_no_caller_identity_credential(
+    world: &mut SurfaceWorld,
+    agent_name: String,
+) {
+    let request = get_observed_request_for_actor(world, &agent_name, TargetActorKind::ManagedAgent);
+    let body = request.json_body();
+    let pointer = format!("/params/message/metadata/{}", AGENT_IDENTITY_CREDENTIAL_URI.replace('/', "~1"));
+    assert!(
+        body.pointer(&pointer)
+            .is_none(),
+        "managed agent '{agent_name}' should receive no identity credential of the caller's own, got body: {body}"
+    );
+}
+
 #[then(expr = "managed agent {string} received two forwarded requests with VPs proving the same caller Agent DID")]
 fn named_managed_agent_received_two_binding_vps_for_same_did(
     world: &mut SurfaceWorld,

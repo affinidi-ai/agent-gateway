@@ -764,28 +764,31 @@ body's trust-registry extension, so a policy that requires the caller to be reco
 requires `input.agent.did_verified == true`: the recognised DID is then the caller identity the
 gateway established.
 
-On a direct request to a surface whose inbound identity is `from_api_key`, the
-caller is the API key it presents (see
-[`SOURCE_AUTH.md`](SOURCE_AUTH.md#from_api_key-on-the-inbound-slot)). Fabric
-receive does not read this mode; the request body sets the caller there (see
-[`FABRIC.md`](FABRIC.md)). On a direct request:
+On a direct request to a surface whose inbound identity is read from the caller's credential
+(`from_api_key` or `from_jwt_claim`), the caller is that credential: the API key it presents
+(see [`SOURCE_AUTH.md`](SOURCE_AUTH.md#from_api_key-on-the-inbound-slot)) or the token it
+presents (see [`SOURCE_AUTH.md`](SOURCE_AUTH.md#from_jwt_claim)). The identity proofs the caller
+puts in its request are dropped before anything reads them. Fabric receive does not read these
+modes; the request body sets the caller there (see [`FABRIC.md`](FABRIC.md)). On a direct
+request:
 
 - `input.extension_identity` and `input.agent.did`, `did_verified` and
-  `did_verification` are the key's DID, replacing any DID or identity
-  presentation in the request body.
-- When the body does not assert the key's own DID, including when it names no DID,
+  `did_verification` are the credential's DID, replacing any DID the request body asserts.
+- When the body does not assert the credential's own DID, including when it names no DID,
   the trust-registry claims it made are dropped: `provider_did`, `trust_registry_did`,
   `authority_did`, `identity_issuer_did`, `agent_dna` and the trust verifications. A Trust Check
   preset that reads `input.agent.provider_did` therefore denies unless the body
-  asserts the key's own DID.
+  asserts the credential's own DID.
 - With no caller identity, such as after a failed key, `input.agent.did` is absent and
   those trust-registry claims are always dropped.
-- Gateway-plane policy, including its global policy, runs before the key resolves, so it
-  sees no `input.agent.did` and none of those claims on these surfaces.
-- On a `fabric://` target only `access_point.inbound_policy` sees the key's DID, in
+- Gateway-plane policy, including its global policy, and the MCP Proxy policies run before the
+  credential's DID resolves, so they see no `input.agent.did` and none of those claims on these
+  surfaces.
+- On a `fabric://` target only `access_point.inbound_policy` sees the credential's DID, in
   `input.extension_identity` (and `input.agent` when the Access Point has a Trust Check).
-  `target.policy` keeps its existing input, the target agent's card and the request body, so
-  a per-caller rule there matches `input.source_auth.key_name`.
+  `target.policy` keeps its existing input, the target agent's card and the request body
+  without the caller's identity proofs, so a per-caller rule there matches
+  `input.source_auth.key_name` or the token's claims.
 - A key that also identifies a Managed Agent gives its callers the Managed Agent's DID; see
   [One key in both roles](SOURCE_AUTH.md#one-key-in-both-roles) for the surface policy that
   refuses it.
@@ -962,7 +965,7 @@ keep the rule in the Transit Point's own `response_policy`.
 | | `unverified` | A valid transit token names a caller DID but carries no verified principal: the DID was asserted or derived from request fields on the Access Point. |
 | | `fabric_peer` | The call carries a valid transit token this gateway issued for a request a paired gateway sent over Fabric (see [`SOURCE_AUTH.md`](SOURCE_AUTH.md#transit-token)). The peer gateway is verified, and named in `fabric`. The caller it sent the request for is verified only when the receiving surface's own `source_auth` or resource token verified a credential on that request with caller authentication that tells a partner's users apart (see [`CREDENTIAL_DELEGATION.md`](CREDENTIAL_DELEGATION.md#the-caller-on-a-transit-point)): then `verified` is `true` and `user_identity_hash` names that caller. An API key or other shared credential leaves it unverified. Whatever the peer says about its caller never verifies it. A rule on `verification == "transit_token"` never matches it. |
 | | `anonymous` | The call carries no valid transit token: none on a Transit Point that does not require one, or one there that does not verify (see [`SOURCE_AUTH.md`](SOURCE_AUTH.md#transit-token)). A Transit Point that does not require a token still verifies one the agent sends, so a valid token is reported as above. There it names the caller to policy and to the Transit Point's [per-caller rate limit](SOURCE_AUTH.md#per-caller-rate-limit-on-a-transit-point) only: delegated credentials, Workload Binding and stream expiry still treat the call as carrying no token. A discovery read with a valid transit token is not anonymous; policy sees the named caller and can enforce rules on it. A client the Transit Point authenticated does not change this. |
-| `input.transit.caller.identity_source` | `gateway-computed`, `self-presented`, `verified-presentation` | How the Access Point established the caller DID. Absent when the token has none. |
+| `input.transit.caller.identity_source` | `gateway-computed`, `self-presented` | The Access Point's own label for the caller: `self-presented` whenever its inbound identity resolved a DID or the caller brought Agent DNA, otherwise `gateway-computed` (always `gateway-computed` on a gateway built without the `didwebvh` feature). It is not the `x-caller-identity-source` header the Target gets, which says how that DID was established (see [`SOURCE_AUTH.md`](SOURCE_AUTH.md#the-caller-did-a-target-is-told)). Absent when the token has none. |
 | | `fabric-presentation`, `fabric-asserted` | For a `fabric_peer` caller: the DID came from a presentation one of the connection's issuers signed, or from anything else the peer sent (or the request names no DID). |
 | `input.transit.caller.user_identity_hash` | lowercase hex SHA-256 | The caller's [identity hash](CREDENTIAL_DELEGATION.md#the-callers-identity-hash) the Access Point computed: the source-auth method, its issuer, the surface's tenant and the principal (for a JWT the value of its strategy's [`principal_claim`](SOURCE_AUTH.md#which-claim-names-a-jwt-caller), `sub` by default, with the claim's name when it is not `sub`; the API key name, DID or mTLS principal). The same subject verified by another method, issuer or tenant has another hash. For a `fabric_peer` caller it is the caller the receiving surface verified on the Fabric request, the same value for the same credential as on its Access Point. Present only when `verified`, and absent for a JWT without a non-empty string in its strategy's principal claim. |
 | `input.transit.caller.did` | DID | The caller DID an Access Point's transit token carries. Always asserted, even when `verified` is `true`: `verified` is about the principal behind `user_identity_hash`, not this DID. Never present for a `fabric_peer` caller, whose DID is in `fabric.caller_did`. Absent when the token has none. |

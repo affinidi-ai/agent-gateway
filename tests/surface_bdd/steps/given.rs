@@ -3570,6 +3570,16 @@ fn surface_has_mcp_inbound_identity(world: &mut SurfaceWorld) {
         .mcp_inbound_identity = true;
 }
 
+#[given(expr = "the surface gives its managed agent the static DID {string}")]
+fn surface_gives_managed_agent_static_did(
+    world: &mut SurfaceWorld,
+    did: String,
+) {
+    world
+        .surface_config
+        .protected_static_did = Some(did);
+}
+
 #[given("the surface has an explicit inbound identity slot for MCP with strip raw metadata enabled")]
 fn surface_has_mcp_inbound_identity_strip_raw(world: &mut SurfaceWorld) {
     world

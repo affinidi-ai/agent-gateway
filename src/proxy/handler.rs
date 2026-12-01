@@ -2909,12 +2909,15 @@ async fn proxy_charged_request(
     })?;
     // A caller verified by a method the inbound identity does not read (an API
     // key beside `from_jwt_claim`, a token beside `from_api_key`) gets no
-    // inbound identity: none its request body asserts or proves either. An MCP
-    // POST loses its proofs once admitted, so admission reads the bytes sent.
+    // inbound identity: none its request body asserts or proves either. On an
+    // inbound identity read from the caller's credential, the caller's own
+    // proofs are dropped too, so they cannot replace the credential's DID. An
+    // MCP POST loses its proofs once admitted, so admission reads the bytes sent.
     let caller_identified =
         caller_gets_inbound_identity(&state.surface, authenticated_identity.as_ref(), source_auth_failed);
+    let caller_proofs_ignored = caller_proofs_are_ignored(&state.surface, caller_identified);
     let mcp_admits_the_body = mcp_http.is_some() && method == Method::POST;
-    if !caller_identified && !mcp_admits_the_body {
+    if caller_proofs_ignored && !mcp_admits_the_body {
         body_bytes = match strip_caller_identity_proofs(
             &body_bytes,
             &state
@@ -2977,7 +2980,7 @@ async fn proxy_charged_request(
                     .await;
                 return Ok(refusal.into_response_for(&classification, &body_bytes));
             }
-            if !caller_identified {
+            if caller_proofs_ignored {
                 body_bytes = match strip_caller_identity_proofs(
                     &body_bytes,
                     &state
@@ -3225,7 +3228,7 @@ async fn proxy_charged_request(
                     "Header Metadata Mapping evaluated"
                 );
                 if mapped_count > 0 {
-                    body_bytes = if caller_identified {
+                    body_bytes = if !caller_proofs_ignored {
                         modified_body
                     } else {
                         match strip_caller_identity_proofs(
@@ -3510,7 +3513,7 @@ async fn proxy_charged_request(
             None
         };
     let mut pre_identity_agent_context = agent_context.clone();
-    bind_api_key_caller_did(
+    bind_credential_caller_did(
         &state.surface,
         caller_identified,
         method.as_str(),
@@ -5370,11 +5373,8 @@ async fn proxy_charged_request(
         .await
         {
             Ok(resolved) => {
-                identity_is_the_managed_agents = resolved.is_some()
-                    && state
-                        .surface
-                        .inbound_identity()
-                        .is_none();
+                identity_is_the_managed_agents =
+                    resolved.is_some() && configured_identity_slot(&state.surface).is_some_and(|(_, managed)| managed);
                 identity_result = resolved;
             }
             Err(response) => {
@@ -5570,7 +5570,7 @@ async fn proxy_charged_request(
             did: Some(result.did.clone()),
             identity_hash: crate::surface_context::ExtensionIdentityContext::hash_field(&result.hash),
         });
-    bind_api_key_caller_did(
+    bind_credential_caller_did(
         &state.surface,
         caller_identified,
         method.as_str(),
@@ -6895,7 +6895,7 @@ async fn proxy_charged_request(
     // The transit token and response policy keep their own `identity_source`,
     // apart from the caller-info headers: `self-presented` whenever the inbound
     // identity resolved a DID or the caller brought Agent DNA.
-    let caller_identity_source: Option<String>;
+    let transit_identity_source: Option<String>;
     {
         use crate::proxy::caller_identity::{CallerHeaders, CallerIdentity};
 
@@ -6908,7 +6908,7 @@ async fn proxy_charged_request(
         #[cfg(not(feature = "didwebvh"))]
         let caller = CallerIdentity { agent_dna: None, ..caller };
 
-        caller_identity_source = Some(
+        transit_identity_source = Some(
             direct_caller_identity(agent_context.as_ref(), extension_identity.as_ref())
                 .identity_source
                 .to_string(),
@@ -6975,7 +6975,7 @@ async fn proxy_charged_request(
         match issuer.issue_with_caller_context(
             surface_id,
             caller_did_for_token,
-            caller_identity_source.as_deref(),
+            transit_identity_source.as_deref(),
             caller_dna_uai,
             transit_user_hash.as_deref(),
             Some(egress_trace_id.as_str()),
@@ -8722,7 +8722,7 @@ async fn proxy_charged_request(
                     did: agent_context
                         .as_ref()
                         .and_then(|context| context.did.clone()),
-                    identity_source: caller_identity_source.clone(),
+                    identity_source: transit_identity_source.clone(),
                     dna_uai: agent_context
                         .as_ref()
                         .and_then(|context| context.agent_dna.as_ref())
@@ -10753,18 +10753,8 @@ async fn resolve_configured_caller_identity(
         )
         .await;
     }
-    let (mi, from_managed_slot) = match state
-        .surface
-        .inbound_identity()
-    {
-        Some(inbound) => (inbound.clone(), false),
-        None => match state
-            .surface
-            .managed_identity()
-        {
-            Some(managed) => (managed, true),
-            None => return Ok(None),
-        },
+    let Some((mi, from_managed_slot)) = configured_identity_slot(&state.surface) else {
+        return Ok(None);
     };
     if !matches!(
         mi,
@@ -10894,6 +10884,20 @@ async fn resolve_configured_caller_identity(
     Ok(Some(identity))
 }
 
+/// The slot [`resolve_configured_caller_identity`] reads: the inbound slot, else
+/// the managed agent's own slot (`true`), whose DID is the managed agent's and
+/// never the caller's.
+fn configured_identity_slot(
+    surface: &crate::config::agent_surface::AgentSurface
+) -> Option<(crate::source_auth::ManagedIdentityConfig, bool)> {
+    match surface.inbound_identity() {
+        Some(inbound) => Some((inbound.clone(), false)),
+        None => surface
+            .managed_identity()
+            .map(|managed| (managed, true)),
+    }
+}
+
 pub(crate) const CALLER_IDENTITY_UNRESOLVED: &str = "Caller identity could not be resolved";
 const CALLER_IDENTITY_NEEDS_API_KEY: &str = "Caller identity requires API key authentication";
 
@@ -10911,11 +10915,12 @@ fn configured_caller_identity_applies(
         || (surface.inbound_identity_from_api_key() && !crate::proxy::paths::is_public_request(method, path))
 }
 
-/// On an inbound `from_api_key` surface the caller is the presented key, so
-/// `input.agent.did` is the key's DID (or absent when none was resolved), never
-/// a DID the request body asserts; a caller that gets no inbound identity
-/// (`caller_identified` false) has none either. Other callers keep the body DID.
-fn bind_api_key_caller_did(
+/// On an inbound identity read from the caller's credential (`from_api_key`,
+/// `from_jwt_claim`) the caller is that credential, so `input.agent.did` is its
+/// DID (or absent when none was resolved), never a DID the request body
+/// asserts; a caller that gets no inbound identity (`caller_identified` false)
+/// has none either. Other callers keep the body DID.
+fn bind_credential_caller_did(
     surface: &crate::config::agent_surface::AgentSurface,
     caller_identified: bool,
     method: &str,
@@ -10923,7 +10928,7 @@ fn bind_api_key_caller_did(
     agent: Option<&mut crate::surface_context::AgentContext>,
     extension_identity: Option<&crate::surface_context::ExtensionIdentityContext>,
 ) {
-    if (surface.inbound_identity_from_api_key() || !caller_identified)
+    if (surface.inbound_identity_reads_a_credential() || !caller_identified)
         && !crate::proxy::paths::is_public_request(method, path)
         && let Some(agent) = agent
     {
@@ -11288,7 +11293,7 @@ async fn handle_fabric_request_inner(
         matches!(source_auth_context, Some(crate::surface_context::SourceAuthContext::Failed { .. }));
     let caller_identified =
         caller_gets_inbound_identity(&state.surface, authenticated_identity.as_ref(), source_auth_failed);
-    let body_bytes = if caller_identified {
+    let body_bytes = if !caller_proofs_are_ignored(&state.surface, caller_identified) {
         body_bytes
     } else {
         match strip_caller_identity_proofs(
@@ -11798,7 +11803,7 @@ async fn handle_fabric_request_inner(
         } else {
             None
         };
-        bind_api_key_caller_did(
+        bind_credential_caller_did(
             &state.surface,
             caller_identified,
             method.as_str(),
@@ -15648,7 +15653,14 @@ async fn evaluate_mcp_proxy_opa_policies(
             .await,
         );
     }
-    bind_api_key_caller_did(&state.surface, caller_identified, method, uri.path(), policy_input.agent.as_mut(), None);
+    bind_credential_caller_did(
+        &state.surface,
+        caller_identified,
+        method,
+        uri.path(),
+        policy_input.agent.as_mut(),
+        None,
+    );
     policy_input.normalize_caller_did();
 
     // ── Trust Check stage (caller leg) ─────────────────────────────────────
@@ -16959,6 +16971,17 @@ fn caller_gets_inbound_identity(
         Some(caller) => surface.inbound_identity_reads(caller),
         None => !(source_auth_failed && surface.inbound_identity_reads_a_credential()),
     }
+}
+
+/// Whether the identity proofs in the caller's request body are dropped
+/// before anything reads them: for a caller that gets no inbound identity, and
+/// on an inbound identity read from the caller's credential (`from_jwt_claim`,
+/// `from_api_key`), whose DID a presentation the caller sends must not replace.
+fn caller_proofs_are_ignored(
+    surface: &crate::config::agent_surface::AgentSurface,
+    caller_identified: bool,
+) -> bool {
+    !caller_identified || surface.inbound_identity_reads_a_credential()
 }
 
 /// The identity proofs a caller can put in its request body: the identity
@@ -24581,23 +24604,23 @@ allow if {
             };
 
             let mut agent = asserted_agent();
-            super::super::bind_api_key_caller_did(&api_key, true, "POST", "/mcp", Some(&mut agent), Some(&key));
+            super::super::bind_credential_caller_did(&api_key, true, "POST", "/mcp", Some(&mut agent), Some(&key));
             assert_eq!(agent.did.as_deref(), Some("did:webvh:key"));
             assert_eq!(agent.did_verification, Some(IdentityVerification::SourceAuth));
 
             let mut agent = asserted_agent();
-            super::super::bind_api_key_caller_did(&api_key, true, "POST", "/mcp", Some(&mut agent), None);
+            super::super::bind_credential_caller_did(&api_key, true, "POST", "/mcp", Some(&mut agent), None);
             assert_eq!(agent.did, None);
 
             let mut agent = asserted_agent();
             agent.did = None;
             agent.provider_did = Some("did:web:provider.example".into());
-            super::super::bind_api_key_caller_did(&api_key, true, "POST", "/mcp", Some(&mut agent), None);
+            super::super::bind_credential_caller_did(&api_key, true, "POST", "/mcp", Some(&mut agent), None);
             assert_eq!(agent.did, None);
             assert_eq!(agent.provider_did, None);
 
             let mut agent = asserted_agent();
-            super::super::bind_api_key_caller_did(
+            super::super::bind_credential_caller_did(
                 &api_key,
                 true,
                 "GET",
@@ -24683,7 +24706,7 @@ allow if {
             ];
             for surface in &surfaces {
                 let mut agent = asserted_agent();
-                super::super::bind_api_key_caller_did(surface, true, "POST", "/mcp", Some(&mut agent), Some(&key));
+                super::super::bind_credential_caller_did(surface, true, "POST", "/mcp", Some(&mut agent), Some(&key));
                 assert_eq!(agent.did.as_deref(), Some("did:web:asserted.example"));
                 assert_eq!(agent.did_verification, None);
             }
@@ -24702,7 +24725,7 @@ allow if {
 
             let mut agent = asserted_agent();
             agent.provider_did = Some("did:web:provider.example".into());
-            super::super::bind_api_key_caller_did(&surface, false, "POST", "/mcp", Some(&mut agent), None);
+            super::super::bind_credential_caller_did(&surface, false, "POST", "/mcp", Some(&mut agent), None);
 
             assert_eq!(agent.did, None);
             assert_eq!(agent.provider_did, None);
@@ -26418,6 +26441,139 @@ mod fabric_send_tests {
             "the caller's own proof reached the peer: {message}"
         );
         assert_eq!(message["extensions"], json!([binding]), "the request for the response credential stays");
+    }
+
+    /// Sends a request carrying the caller's own identity credential over Fabric
+    /// from a surface whose inbound identity `inbound` reads the `caller`'s
+    /// credential, and asserts the peer gets none of the caller's own proof and
+    /// an identity VP for a DID the gateway derived from the credential.
+    async fn assert_fabric_send_names_the_credential_not_a_presentation(
+        method: serde_json::Value,
+        inbound: serde_json::Value,
+        caller: crate::source_auth::AuthenticatedIdentity,
+    ) {
+        let mut peer = fabric_peer_fronted_by(200, json!({"jsonrpc": "2.0", "id": "m-1", "result": {}}), |peer_id| {
+            json!({
+                "surface_id": "fabric-a2a", "name": "Fabric A2A",
+                "access_point": {
+                    "listen_address": "https://gateway.example", "route": "/a2a", "protocol": "a2a",
+                    "caller_authentication": {"methods": [method]}
+                },
+                "identity_slots": {"inbound": inbound},
+                "target": {"endpoint": format!("fabric://{peer_id}/remote-surface"),
+                    "identity_injection": {"inject_vp": true}}
+            })
+        })
+        .await;
+        let (vc_issuer, _issuer_dir) = crate::identity::test_helpers::test_vc_issuer().await;
+        let vc_issuer = Arc::new(vc_issuer);
+        peer.state.identity_selector = Some(Arc::new(
+            crate::identity::IdentitySelector::new(&json!({"type": "object", "properties": {}}), vc_issuer.clone())
+                .unwrap(),
+        ));
+        peer.state.vc_issuer = Some(vc_issuer);
+        let credential = crate::config::AFFINIDI_AGENT_IDENTITY_CREDENTIAL_EXTENSION;
+        let body = json!({
+            "jsonrpc": "2.0", "id": "m-1", "method": "message/send",
+            "params": {"message": {"role": "user", "parts": [{"kind": "text", "text": "hi"}], "messageId": "m-1",
+                "extensions": [credential],
+                "metadata": {credential: {"did": "did:web:presented.example",
+                    "verifiablePresentation": "caller-made-presentation"}}}}
+        });
+
+        let (result, events) = crate::audit::producer::capture(Box::pin(super::handle_fabric_request(
+            peer.state.clone(),
+            super::FabricSend {
+                channel_name: "Fabric A2A",
+                method: axum::http::Method::POST,
+                uri: "https://gateway.example/a2a"
+                    .parse()
+                    .unwrap(),
+                headers: axum::http::HeaderMap::new(),
+                source_addr: "127.0.0.1:12345".to_string(),
+                start_time: std::time::Instant::now(),
+                connection_guard: super::ConnectionGuard::new(None, None),
+                body_bytes: axum::body::Bytes::from(body.to_string()),
+                trace_id: "trace-1".to_string(),
+                ucp_operation: None,
+                authenticated_identity: Some(caller),
+                source_auth_context: None,
+                payment_context: None,
+                mcp_metadata_context: crate::mcp::meta::McpMetadataContext::default(),
+                mcp_verified_binding: None,
+                mcp_classification: None,
+                subscription_lifetime: None,
+                mcp_continuations: None,
+                payment: None,
+                agent_context: None,
+            },
+        )))
+        .await;
+
+        if let Err(refused) = result {
+            panic!("refused with {}", refused.status());
+        }
+        let sent = peer
+            .forwards
+            .lock()
+            .unwrap()
+            .clone();
+        assert_eq!(sent.len(), 1);
+        let message = &sent[0]["body"]["params"]["message"];
+        assert!(
+            message["metadata"]
+                .get(credential)
+                .is_none(),
+            "the caller's own presentation reached the peer: {message}"
+        );
+        let injected: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                event
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.starts_with("request_path_fabric"))
+            })
+            .collect();
+        assert_eq!(injected.len(), 1, "the hop carries the caller's identity VP: {events:?}");
+        let named = injected[0]
+            .agent_identity_did
+            .as_deref()
+            .unwrap_or_default();
+        assert!(
+            named.starts_with("did:") && named != "did:web:presented.example",
+            "the hop's identity VP names the credential's DID, not the presentation's: {named}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fabric_send_identifies_a_token_caller_by_its_token_not_a_presentation_it_sends() {
+        assert_fabric_send_names_the_credential_not_a_presentation(
+            json!({"type": "jwt_bearer", "jwt_verification_strategy_id": "idp", "audiences": ["aud"]}),
+            json!({"type": "from_jwt_claim", "claim": "sub"}),
+            crate::source_auth::AuthenticatedIdentity::JwtBearer {
+                subject: "agent".to_string(),
+                principal_claim: "sub".to_string(),
+                claims: json!({"sub": "agent"}),
+                verification: Default::default(),
+                strategy_id: None,
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn fabric_send_identifies_a_key_caller_by_its_key_not_a_presentation_it_sends() {
+        assert_fabric_send_names_the_credential_not_a_presentation(
+            json!({"type": "api_key_provider", "agent_id": "provider-agent",
+                "extraction": {"source": "http_header", "field": "X-API-Key"}}),
+            json!({"type": "from_api_key"}),
+            crate::source_auth::AuthenticatedIdentity::ApiKey {
+                key_name: "atgk_pak_fabric_presenting_caller".to_string(),
+                provider_agent_id: Some("provider-agent".to_string()),
+            },
+        )
+        .await;
     }
 
     #[tokio::test]
