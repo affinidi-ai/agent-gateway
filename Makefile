@@ -1137,7 +1137,7 @@ clean-cargo: clean-info ## Clean cargo build artifacts
 
 # scripts/local/clean-stale.sh says what it prunes and why. A bad setting stops
 # it; every other failure is only a warning.
-clean-stale: ## Keep the newest incremental cache per crate name and remove the others once untouched for INCREMENTAL_KEEP_HOURS hours (168), and build artifacts for SWEEP_KEEP_DAYS days (7), in CARGO_TARGET_DIR when set, showing its size before and after, the incremental folders it removed and their size, and the time taken; make local and ci-happy-* run it first (SKIP_CLEAN_STALE=1: skip it)
+clean-stale: ## Keep the newest incremental cache per crate name and remove the others once untouched for INCREMENTAL_KEEP_HOURS hours (168), and build artifacts for SWEEP_KEEP_DAYS days (7), in target/ and in CARGO_TARGET_DIR too when set, showing its size before and after, the incremental folders it removed and their size, and the time taken; make local and ci-happy-* run it first (SKIP_CLEAN_STALE=1: skip it)
 	@SKIP_CLEAN_STALE='$(SKIP_CLEAN_STALE)' INCREMENTAL_KEEP_HOURS='$(INCREMENTAL_KEEP_HOURS)' SWEEP_KEEP_DAYS='$(SWEEP_KEEP_DAYS)' \
 		CI_CLIPPY_TARGET_DIR='$(CI_CLIPPY_TARGET_DIR)' bash scripts/local/clean-stale.sh
 

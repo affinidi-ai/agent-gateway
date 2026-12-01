@@ -334,34 +334,37 @@ make ci-happy-full    # every blocking CI job, tests included (make ci-happy is 
 make ci
 ```
 
-`make ci-happy-quick` runs the quick part of CI side by side, usually in a minute or two once
-the builds are warm: rustfmt, Clippy, cargo audit and deny, the docs, Gherkin, changelog and
+`make ci-happy-quick` runs `make clean-stale`, then the quick part of CI side by side, usually
+in a minute or two once the builds are warm (the prune's own time is on its last line): rustfmt, Clippy, cargo audit and deny, the docs, Gherkin, changelog and
 toolchain checks, the local tooling tests, and the frontend's `npm ci`, format check and lint.
 It runs no gateway or frontend test, no coverage and no frontend build, so it does not need
 `make config-test`, Docker or Node beyond what the frontend lint uses, and of the cargo tools
 `make install-rust-deps` installs it checks only for `cargo-audit` and `cargo-deny`.
 
-`make local`, `make ci-happy-quick` and `make ci-happy-full` first run `make clean-stale`, which
-keeps `target/` from growing without bound. Cargo gives each build configuration (dependency
+`make local`, `make ci-happy-quick` and `make ci-happy-full` first run `make clean-stale`, which,
+with `cargo-sweep` installed, keeps `target/` from growing without bound. Cargo gives each build configuration (dependency
 versions, features, flags, rustc) its own folder and never removes old ones. `make clean-stale`
 always keeps one incremental cache per crate name, the most recently built, and deletes the
 others once no build has touched them in `INCREMENTAL_KEEP_HOURS` (168, a week, since one crate
 name can have several live caches: binary, tests, check, Clippy). `cargo sweep` then deletes
 artifacts untouched for `SWEEP_KEEP_DAYS` (7) in `target/` only, the nested target folders (rust-analyzer's,
-coverage's, Clippy's) included. With `CARGO_TARGET_DIR` set, it prunes and sweeps that folder
-instead of `target/`. `cargo-sweep` is optional: `make install-rust-deps` installs it, and
+coverage's, Clippy's) included: it finds them without `--recursive`, never touches the
+incremental caches and takes no cargo build lock. With `CARGO_TARGET_DIR` set, it prunes and
+sweeps that folder as well as `target/`, where Clippy (`CI_CLIPPY_TARGET_DIR`) and
+`make mcp-conformance` still build; a `CARGO_TARGET_DIR` that does not exist is a warning.
+`cargo-sweep` is optional: `make install-rust-deps` installs it, and
 without it only the incremental caches are pruned, so `make verify-rust-deps` warns while it is
 missing. A checkout set up before `make clean-stale` existed installs it once with
 `cargo install cargo-sweep@0.8.0 --locked`. `make clean-stale` prints the size of the target
-folder before and after, how many incremental folders it removed and their size, and how long
+folders before and after, how many incremental folders it removed and their size, and how long
 it took. Either setting must be a positive whole number without leading
 zeros, or it stops before deleting anything; any other failure is only a warning. A wrongly
 pruned artifact only costs a rebuild. `SKIP_CLEAN_STALE=1`, in the environment or on the `make` command line, skips the prune.
 
 `make ci-happy-full` (or `make ci-happy`) runs the blocking jobs of `.github/workflows/ci.yml`, `checks.yml` and
 `release-guards.yml` with each job's own commands and no autofix, one `ci-<job>` target per job
-(`make help` lists them), so a single failing job can be rerun alone. It differs from CI in three
-ways: it uses the tools installed locally rather than CI's pinned versions (see the
+(`make help` lists them), so a single failing job can be rerun alone. It differs from CI in four
+ways: it runs `make clean-stale` first, which CI does not; it uses the tools installed locally rather than CI's pinned versions (see the
 `toolchain:`, `--version` and action pins in `.github/workflows/`); it leaves `ci-test` out, since coverage runs the same
 unit and component tests; and the gateway-to-gateway suite runs its scenarios 8 at a time
 (`G2G_BDD_PARALLELISM`), where CI runs them one by one.

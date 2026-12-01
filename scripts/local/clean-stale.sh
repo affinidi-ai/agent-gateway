@@ -2,8 +2,10 @@
 # Prune stale cargo build artifacts under the repo's target/, for
 # `make clean-stale` (run first by `make local` and `make ci-happy-*`), from
 # whatever folder it is started in. CLEAN_STALE_ROOT names another folder whose
-# target/ is pruned instead. CARGO_TARGET_DIR, when set, is the target folder
-# pruned, read from that folder as cargo reads it. SKIP_CLEAN_STALE=1 makes it
+# target/ is pruned instead. CARGO_TARGET_DIR, when set, is pruned too, read
+# from that folder as cargo reads it; the repo's target/ is still pruned beside
+# it, since Clippy and mcp-conformance build there whatever it says. A
+# CARGO_TARGET_DIR that does not exist is a warning. SKIP_CLEAN_STALE=1 makes it
 # do nothing.
 #
 # Cargo gives each crate hash (version, Cargo.lock, features, flags, rustc) its
@@ -17,14 +19,16 @@
 # its locks is newer than INCREMENTAL_KEEP_HOURS (168). One crate name can have
 # several live folders (binary, tests, check, Clippy), hence a week.
 #
-# cargo-sweep then removes artifacts older than SWEEP_KEEP_DAYS (7) in the
+# cargo-sweep then removes artifacts older than SWEEP_KEEP_DAYS (7) in each
 # target folder only, nested target folders (rust-analyzer's, coverage's,
-# Clippy's) included. Without cargo-sweep, or with CLEAN_STALE_SWEEP=0, that
-# step is skipped; cargo-sweep exiting non-zero or logging [ERROR] is a warning.
+# Clippy's) included: it walks the whole folder for every .fingerprint, without
+# --recursive. It never touches incremental folders and takes no cargo build
+# lock. Without cargo-sweep, or with CLEAN_STALE_SWEEP=0, that step is
+# skipped; cargo-sweep exiting non-zero or logging [ERROR] is a warning.
 # CI_CLIPPY_TARGET_DIR (target/ci-clippy) names Clippy's folder; set outside
 # the target folder, its debug/incremental is still pruned, but not swept.
 #
-# It prints the size of the target folder before and after, how many
+# It prints the size of the target folders before and after, how many
 # incremental folders it removed and their size, and how long it took.
 #
 # A bad INCREMENTAL_KEEP_HOURS, SWEEP_KEEP_DAYS or CLEAN_STALE_ROOT stops the
@@ -63,8 +67,18 @@ minutes=$((hours * 60))
 
 unset CDPATH
 cd "${CLEAN_STALE_ROOT:-$(dirname "${BASH_SOURCE[0]}")/../..}" || exit 1
+targets=() n_targets=0
 target_dir=${CARGO_TARGET_DIR:-target}
-[ -d "${target_dir}" ] || exit 0
+if [ -d "${target_dir}" ]; then
+    targets+=("${target_dir}") n_targets=1
+elif [ "${target_dir}" != target ]; then
+    warn "CARGO_TARGET_DIR ${target_dir} does not exist, so it is not pruned."
+fi
+if [ "${target_dir}" != target ] && [ -d target ] &&
+    [ "$(cd target && pwd -P)" != "$(cd "${target_dir}" 2>/dev/null && pwd -P)" ]; then
+    targets+=(target) n_targets=$((n_targets + 1))
+fi
+[ "${n_targets}" -gt 0 ] || exit 0
 removed=0 removed_kb=0
 
 newest_lock() { # folder: prints its newest *.lock, nothing when it has none
@@ -125,7 +139,7 @@ prune_root() {
     [ "${count}" -eq 0 ] || prune_crate "${group[@]}"
 }
 
-size() { du -sh "${target_dir}" 2>/dev/null | cut -f1; }
+size() { du -shc "${targets[@]}" 2>/dev/null | tail -n 1 | cut -f1; }
 
 human() { # kilobytes
     awk -v k="$1" 'BEGIN {
@@ -137,23 +151,31 @@ human() { # kilobytes
 
 SECONDS=0
 before=$(size)
-for root in "${target_dir}/debug/incremental" "${target_dir}/llvm-cov-target/debug/incremental" \
-    "${target_dir}/rust-analyzer/debug/incremental" "${CI_CLIPPY_TARGET_DIR:-target/ci-clippy}/debug/incremental"; do
-    [ -d "${root}" ] && prune_root "${root}"
+label=''
+for target in "${targets[@]}"; do
+    label="${label:+${label}, }${target}/"
+    for root in "${target}/debug/incremental" "${target}/llvm-cov-target/debug/incremental" \
+        "${target}/rust-analyzer/debug/incremental"; do
+        [ -d "${root}" ] && prune_root "${root}"
+    done
 done
+root="${CI_CLIPPY_TARGET_DIR:-target/ci-clippy}/debug/incremental"
+[ -d "${root}" ] && prune_root "${root}"
 
 if [ "${CLEAN_STALE_SWEEP:-1}" = 0 ]; then
     :
 elif command -v cargo-sweep >/dev/null 2>&1; then
-    sweep_rc=0
-    sweep_out=$(CARGO_TARGET_DIR="$(cd "${target_dir}" && pwd)" cargo sweep --time "${days}" "${PWD}" 2>&1) || sweep_rc=$?
-    [ -z "${sweep_out}" ] || printf '%s\n' "${sweep_out}"
-    if [ "${sweep_rc}" -ne 0 ] || [[ ${sweep_out} == *'[ERROR]'* ]]; then
-        warn "cargo sweep failed, stale build artifacts kept."
-    fi
+    for target in "${targets[@]}"; do
+        sweep_rc=0
+        sweep_out=$(CARGO_TARGET_DIR="$(cd "${target}" && pwd)" cargo sweep --time "${days}" "${PWD}" 2>&1) || sweep_rc=$?
+        [ -z "${sweep_out}" ] || printf '%s\n' "${sweep_out}"
+        if [ "${sweep_rc}" -ne 0 ] || [[ ${sweep_out} == *'[ERROR]'* ]]; then
+            warn "cargo sweep failed in ${target}/, stale build artifacts kept."
+        fi
+    done
 else
     warn "cargo-sweep is not installed, stale build artifacts kept. Run 'make install-rust-deps'."
 fi
 
-echo "${green}🧹 ${target_dir}/: ${before:-?} before, $(size) after, ${removed} incremental folder(s) removed ($(human "${removed_kb}")) in ${SECONDS}s.${off}"
+echo "${green}🧹 ${label}: ${before:-?} before, $(size) after, ${removed} incremental folder(s) removed ($(human "${removed_kb}")) in ${SECONDS}s.${off}"
 exit 0

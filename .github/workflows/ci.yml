@@ -111,6 +111,7 @@ jobs:
         env:
           LOCAL_LOG_DIR: tmp/outer-run
           LOCAL_DEPTH: '1'
+          ALLOW_FAIL: 'a b'
         run: bash scripts/local/test-parallel.sh
 
       - name: Test the stale build artifact prune behind make clean-stale

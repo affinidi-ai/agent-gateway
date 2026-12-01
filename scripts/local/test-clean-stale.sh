@@ -81,8 +81,11 @@ touch -t "${OLDER}" "${TEMP_DIR}/prune/target/${inc}/bare2-bbb"
 folder prune "${inc}/week-aaa"
 folder prune "${inc}/week-bbb" "${RECENT}"
 folder prune "${inc}/alone-aaa" none
-# pre-* and pre_a-* catch a missing LC_ALL=C only on a host whose UTF-8 locale
-# ignores punctuation when sorting, such as Linux glibc.
+# pre-* and pre_a-* catch a missing LC_ALL=C only in a locale that ignores
+# punctuation when sorting, such as glibc's en_US.UTF-8, so this case runs
+# under that locale where one is installed (CI's Ubuntu). macOS locales keep
+# each crate's folders together, so there the case only documents the rule.
+glibc_locale=$(locale -a 2>/dev/null | grep -i -m 1 -x -E 'en_US\.utf-?8' || true)
 folder prune "${inc}/pre-aaa"
 folder prune "${inc}/pre_a-aaa" "${STALE}"
 folder prune "${inc}/pre-bbb" "${STALE}"
@@ -92,7 +95,7 @@ folder prune "llvm-cov-target/${inc}/cov-aaa"
 folder prune "llvm-cov-target/${inc}/cov-bbb" "${STALE}"
 folder prune "ci-clippy/${inc}/clippy-aaa"
 folder prune "ci-clippy/${inc}/clippy-bbb" "${STALE}"
-run_case prune 0
+run_case prune 0 ${glibc_locale:+"LC_ALL=${glibc_locale}"}
 kept prune "${inc}/fresh-aaa"
 removed prune "${inc}/fresh-bbb"
 kept prune "${inc}/idle-aaa"
@@ -129,9 +132,24 @@ folder cargo-target "${inc}/repo-bbb" "${STALE}"
 run_case cargo-target 0 CARGO_TARGET_DIR=shared
 kept cargo-target "../shared/${inc}/shared-aaa"
 removed cargo-target "../shared/${inc}/shared-bbb"
-kept cargo-target "${inc}/repo-bbb"
-said cargo-target "🧹 shared/:"
-said cargo-target "after, 1 incremental folder(s) removed ("
+kept cargo-target "${inc}/repo-aaa"
+removed cargo-target "${inc}/repo-bbb"
+said cargo-target "🧹 shared/, target/:"
+said cargo-target "after, 2 incremental folder(s) removed ("
+
+folder cargo-target-same "${inc}/same-aaa"
+folder cargo-target-same "${inc}/same-bbb" "${STALE}"
+run_case cargo-target-same 0 "CARGO_TARGET_DIR=${TEMP_DIR}/cargo-target-same/target"
+removed cargo-target-same "${inc}/same-bbb"
+said cargo-target-same "after, 1 incremental folder(s) removed ("
+not_said cargo-target-same ", target/:"
+
+folder cargo-target-missing "${inc}/missing-aaa"
+folder cargo-target-missing "${inc}/missing-bbb" "${STALE}"
+run_case cargo-target-missing 0 CARGO_TARGET_DIR=nowhere
+removed cargo-target-missing "${inc}/missing-bbb"
+said cargo-target-missing "CARGO_TARGET_DIR nowhere does not exist, so it is not pruned."
+said cargo-target-missing "🧹 target/:"
 
 folder clippy-dir "../clippy-out/${inc}/clip-aaa"
 folder clippy-dir "../clippy-out/${inc}/clip-bbb" "${STALE}"
@@ -196,30 +214,49 @@ mkdir -p "${stub_bin}"
 printf '#!/bin/sh\nexit 0\n' >"${stub_bin}/cargo-sweep"
 cat >"${stub_bin}/cargo" <<'EOF'
 #!/bin/sh
-printf '%s\n%s\n' "${CARGO_TARGET_DIR-}" "$*" >"${CARGO_STUB_LOG}"
+printf '%s\n%s\n' "${CARGO_TARGET_DIR-}" "$*" >>"${CARGO_STUB_LOG}"
 [ -z "${CARGO_STUB_SAY-}" ] || echo "${CARGO_STUB_SAY}"
 exit "${CARGO_STUB_EXIT:-0}"
 EOF
 chmod +x "${stub_bin}/cargo-sweep" "${stub_bin}/cargo"
 
-sweep_case() { # name, cargo exit status, text cargo prints
-    folder "$1" "${inc}/sweep-aaa"
-    run_case "$1" 0 CLEAN_STALE_SWEEP=1 PATH="${stub_bin}:${PATH}" \
-        CARGO_STUB_LOG="${TEMP_DIR}/$1.cargo" CARGO_STUB_EXIT="$2" CARGO_STUB_SAY="$3"
-    [ "$(cat "${TEMP_DIR}/$1.cargo" 2>/dev/null)" = "${TEMP_DIR}/$1/target
-sweep --time 7 ${TEMP_DIR}/$1" ] || fail "$1: cargo was not run as 'cargo sweep --time 7 <root>' on <root>/target"
+sweep_case() { # name, cargo exit status, text cargo prints, VAR=value settings...
+    local name=$1 rc=$2 say=$3
+    shift 3
+    folder "${name}" "${inc}/sweep-aaa"
+    run_case "${name}" 0 CLEAN_STALE_SWEEP=1 PATH="${stub_bin}:${PATH}" \
+        CARGO_STUB_LOG="${TEMP_DIR}/${name}.cargo" CARGO_STUB_EXIT="${rc}" CARGO_STUB_SAY="${say}" "$@"
+}
+
+swept() { # case, the target folders cargo sweep must run on, in order
+    local name=$1 dir
+    shift
+    [ "$(cat "${TEMP_DIR}/${name}.cargo" 2>/dev/null)" = "$(for dir in "$@"; do
+        printf '%s\nsweep --time 7 %s\n' "${dir}" "${TEMP_DIR}/${name}"
+    done)" ] || fail "${name}: cargo was not run as 'cargo sweep --time 7 <root>' on exactly: $*"
 }
 
 sweep_case sweep-ok 0 'Cleaned 0 B'
+swept sweep-ok "${TEMP_DIR}/sweep-ok/target"
 said sweep-ok "Cleaned 0 B"
 not_said sweep-ok "cargo sweep failed"
 
 sweep_case sweep-fails 1 ''
-said sweep-fails "cargo sweep failed, stale build artifacts kept."
+swept sweep-fails "${TEMP_DIR}/sweep-fails/target"
+said sweep-fails "cargo sweep failed in target/, stale build artifacts kept."
 
 sweep_case sweep-error 0 '[ERROR] x'
+swept sweep-error "${TEMP_DIR}/sweep-error/target"
 said sweep-error "[ERROR] x"
-said sweep-error "cargo sweep failed, stale build artifacts kept."
+said sweep-error "cargo sweep failed in target/, stale build artifacts kept."
+
+folder sweep-relative "../shared/${inc}/shared-aaa"
+sweep_case sweep-relative 0 '' CARGO_TARGET_DIR=shared
+swept sweep-relative "${TEMP_DIR}/sweep-relative/shared" "${TEMP_DIR}/sweep-relative/target"
+
+folder sweep-absolute "../shared/${inc}/shared-aaa"
+sweep_case sweep-absolute 0 '' "CARGO_TARGET_DIR=${TEMP_DIR}/sweep-absolute/shared"
+swept sweep-absolute "${TEMP_DIR}/sweep-absolute/shared" "${TEMP_DIR}/sweep-absolute/target"
 
 folder sweep-missing "${inc}/sweep-aaa"
 run_case sweep-missing 0 CLEAN_STALE_SWEEP=1 PATH=/usr/bin:/bin
