@@ -80,6 +80,35 @@ async fn operator_has_reloaded_while_surfaces_unreadable(world: &mut SurfaceWorl
     world.admin_response = Some(reload.expect("reload the configuration"));
 }
 
+#[given("the operator has reloaded the configuration")]
+async fn operator_has_reloaded_the_configuration(world: &mut SurfaceWorld) {
+    ensure_admin_session(world).await;
+    let reload = world
+        .admin_client
+        .as_ref()
+        .expect("the operator must be signed in")
+        .send_recorded_json::<()>(reqwest::Method::POST, "/v1/config/reload", None)
+        .await
+        .expect("reload the configuration");
+    assert_eq!(reload.status, 200, "{reload:?}");
+    world.admin_response = Some(reload);
+}
+
+#[then("the configuration reload warned that the transit token signing key was not reloaded")]
+fn configuration_reload_warned_key_not_reloaded(world: &mut SurfaceWorld) {
+    let reload = world
+        .admin_response
+        .as_ref()
+        .expect("the operator must have reloaded the configuration");
+    let warning = reload.body["warning"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        warning.contains("The transit token signing key was not reloaded; the current key stays in use"),
+        "{reload:?}"
+    );
+}
+
 #[when(expr = "the operator changes the description of surface {string}")]
 async fn operator_changes_description(
     world: &mut SurfaceWorld,

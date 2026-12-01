@@ -278,6 +278,15 @@ async fn gateway_starts(world: &mut SurfaceWorld) {
 
 #[when("the gateway becomes Active")]
 async fn gateway_becomes_active(world: &mut SurfaceWorld) {
+    promote_the_gateway(world).await;
+}
+
+#[given("the gateway has become Active")]
+async fn gateway_has_become_active(world: &mut SurfaceWorld) {
+    promote_the_gateway(world).await;
+}
+
+async fn promote_the_gateway(world: &mut SurfaceWorld) {
     ensure_gateway_running(world).await;
     let pid = world
         .infra
