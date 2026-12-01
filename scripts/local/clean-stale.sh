@@ -1,8 +1,10 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # Prune stale cargo build artifacts under the repo's target/, for
 # `make clean-stale` (run first by `make local` and `make ci-happy-*`), from
 # whatever folder it is started in. CLEAN_STALE_ROOT names another folder whose
-# target/ is pruned instead. SKIP_CLEAN_STALE=1 makes it do nothing.
+# target/ is pruned instead. CARGO_TARGET_DIR, when set, is the target folder
+# pruned, read from that folder as cargo reads it. SKIP_CLEAN_STALE=1 makes it
+# do nothing.
 #
 # Cargo gives each crate hash (version, Cargo.lock, features, flags, rustc) its
 # own incremental folder and never removes old ones. Every build that runs
@@ -15,17 +17,21 @@
 # its locks is newer than INCREMENTAL_KEEP_HOURS (168). One crate name can have
 # several live folders (binary, tests, check, Clippy), hence a week.
 #
-# cargo-sweep then removes artifacts older than SWEEP_KEEP_DAYS (7) in
-# target/ only, nested target folders (rust-analyzer's, coverage's, Clippy's)
-# included. Without cargo-sweep, or with CLEAN_STALE_SWEEP=0, that step is
-# skipped; cargo-sweep exiting non-zero or logging [ERROR] is a warning.
+# cargo-sweep then removes artifacts older than SWEEP_KEEP_DAYS (7) in the
+# target folder only, nested target folders (rust-analyzer's, coverage's,
+# Clippy's) included. Without cargo-sweep, or with CLEAN_STALE_SWEEP=0, that
+# step is skipped; cargo-sweep exiting non-zero or logging [ERROR] is a warning.
 # CI_CLIPPY_TARGET_DIR (target/ci-clippy) names Clippy's folder; set outside
-# target/, its debug/incremental is still pruned, but not swept.
+# the target folder, its debug/incremental is still pruned, but not swept.
+#
+# It prints how many incremental folders it removed and their size, measuring
+# only those folders, so it never walks the whole target folder.
 #
 # A bad INCREMENTAL_KEEP_HOURS, SWEEP_KEEP_DAYS or CLEAN_STALE_ROOT stops the
 # script with an error before anything is deleted. Past that every step is best effort: a
 # failure is a warning and the script exits 0, since a missed prune only costs
 # disk and a wrong one only a rebuild.
+# No -e or pipefail: being best effort is the point, so no failure stops it.
 set -u
 shopt -s nullglob
 export LC_ALL=C
@@ -57,7 +63,9 @@ minutes=$((hours * 60))
 
 unset CDPATH
 cd "${CLEAN_STALE_ROOT:-$(dirname "${BASH_SOURCE[0]}")/../..}" || exit 1
-[ -d target ] || exit 0
+target_dir=${CARGO_TARGET_DIR:-target}
+[ -d "${target_dir}" ] || exit 0
+removed=0 removed_kb=0
 
 newest_lock() { # folder: prints its newest *.lock, nothing when it has none
     local newest='' lock
@@ -76,7 +84,7 @@ is_stale() {
 }
 
 prune_crate() { # the folders of one crate in one incremental root
-    local keep='' keep_lock='' dir lock
+    local keep='' keep_lock='' dir lock kb
     for dir in "$@"; do
         lock=$(newest_lock "${dir}")
         if [ -n "${lock}" ]; then
@@ -90,32 +98,43 @@ prune_crate() { # the folders of one crate in one incremental root
     for dir in "$@"; do
         [ "${dir}" = "${keep}" ] && continue
         is_stale "${dir}" || continue
-        rm -rf "${dir}" || warn "Could not remove ${dir}."
+        kb=$(du -sk "${dir}" 2>/dev/null | cut -f1)
+        if rm -rf "${dir}"; then
+            removed=$((removed + 1)) removed_kb=$((removed_kb + ${kb:-0}))
+        else
+            warn "Could not remove ${dir}."
+        fi
     done
 }
 
 # Folders are <crate>-<hash> and crate names have no '-', so in C order each
 # crate's folders are next to each other.
 prune_root() {
-    local crate='' dir name group=()
+    local crate='' dir name count=0 group=()
     for dir in "$1"/*/; do
         dir=${dir%/}
         name=${dir##*/}
-        if [ "${name%-*}" != "${crate}" ] && [ "${#group[@]}" -gt 0 ]; then
+        if [ "${name%-*}" != "${crate}" ] && [ "${count}" -gt 0 ]; then
             prune_crate "${group[@]}"
-            group=()
+            group=() count=0
         fi
         crate=${name%-*}
         group+=("${dir}")
+        count=$((count + 1))
     done
-    [ "${#group[@]}" -eq 0 ] || prune_crate "${group[@]}"
+    [ "${count}" -eq 0 ] || prune_crate "${group[@]}"
 }
 
-size() { du -sh target 2>/dev/null | cut -f1; }
+human() { # kilobytes
+    awk -v k="$1" 'BEGIN {
+        if (k >= 1048576) printf "%.1f GB", k / 1048576
+        else if (k >= 1024) printf "%.1f MB", k / 1024
+        else printf "%d KB", k
+    }'
+}
 
-before=$(size)
-for root in target/debug/incremental target/llvm-cov-target/debug/incremental \
-    target/rust-analyzer/debug/incremental "${CI_CLIPPY_TARGET_DIR:-target/ci-clippy}/debug/incremental"; do
+for root in "${target_dir}/debug/incremental" "${target_dir}/llvm-cov-target/debug/incremental" \
+    "${target_dir}/rust-analyzer/debug/incremental" "${CI_CLIPPY_TARGET_DIR:-target/ci-clippy}/debug/incremental"; do
     [ -d "${root}" ] && prune_root "${root}"
 done
 
@@ -123,7 +142,7 @@ if [ "${CLEAN_STALE_SWEEP:-1}" = 0 ]; then
     :
 elif command -v cargo-sweep >/dev/null 2>&1; then
     sweep_rc=0
-    sweep_out=$(CARGO_TARGET_DIR="${PWD}/target" cargo sweep --time "${days}" "${PWD}" 2>&1) || sweep_rc=$?
+    sweep_out=$(CARGO_TARGET_DIR="$(cd "${target_dir}" && pwd)" cargo sweep --time "${days}" "${PWD}" 2>&1) || sweep_rc=$?
     [ -z "${sweep_out}" ] || printf '%s\n' "${sweep_out}"
     if [ "${sweep_rc}" -ne 0 ] || [[ ${sweep_out} == *'[ERROR]'* ]]; then
         warn "cargo sweep failed, stale build artifacts kept."
@@ -132,5 +151,5 @@ else
     warn "cargo-sweep is not installed, stale build artifacts kept. Run 'make install-rust-deps'."
 fi
 
-echo "${green}🧹 target/: ${before:-?} before, $(size) after.${off}"
+echo "${green}🧹 ${target_dir}/: removed ${removed} stale incremental folder(s), $(human "${removed_kb}").${off}"
 exit 0

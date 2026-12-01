@@ -348,9 +348,13 @@ always keeps one incremental cache per crate name, the most recently built, and 
 others once no build has touched them in `INCREMENTAL_KEEP_HOURS` (168, a week, since one crate
 name can have several live caches: binary, tests, check, Clippy). `cargo sweep` then deletes
 artifacts untouched for `SWEEP_KEEP_DAYS` (7) in `target/` only, the nested target folders (rust-analyzer's,
-coverage's, Clippy's) included. `cargo-sweep` is optional: `make install-rust-deps` installs it,
-and without it only the incremental caches are pruned. `make clean-stale` prints the size of
-`target/` before and after. Either setting must be a positive whole number without leading
+coverage's, Clippy's) included. With `CARGO_TARGET_DIR` set, it prunes and sweeps that folder
+instead of `target/`. `cargo-sweep` is optional: `make install-rust-deps` installs it, and
+without it only the incremental caches are pruned, so `make verify-rust-deps` warns while it is
+missing. A checkout set up before `make clean-stale` existed installs it once with
+`cargo install cargo-sweep@0.8.0 --locked`. `make clean-stale` prints how many incremental
+folders it removed and their size, measuring only those folders, and `cargo sweep` prints what
+it cleaned. Either setting must be a positive whole number without leading
 zeros, or it stops before deleting anything; any other failure is only a warning. A wrongly
 pruned artifact only costs a rebuild. `SKIP_CLEAN_STALE=1`, in the environment or on the `make` command line, skips the prune.
 

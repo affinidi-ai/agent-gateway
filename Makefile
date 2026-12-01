@@ -75,7 +75,8 @@ endif
 endif
 CARGO_TOOLS := cargo-llvm-cov cargo-nextest cargo-audit cargo-deny cargo-watch
 # Only clean-stale needs these, and a missing one costs disk, not a broken
-# build, so a failed install is not fatal and only clean-stale warns about it.
+# build, so a failed install is not fatal and verify-rust-deps and clean-stale
+# only warn about it.
 OPTIONAL_CARGO_TOOLS := cargo-sweep@0.8.0
 # clean-stale keeps the newest incremental cache of each crate name and drops
 # the others once no build touched them for this many hours,
@@ -159,6 +160,9 @@ verify-rust-deps: ## Verify Rust build toolchain dependencies (sccache, lld, etc
 		command -v $$tool >/dev/null 2>&1 || (echo "$(RED)❌ $$tool not found. Please run 'make install-rust-deps' to install it.$(NC)" && exit 1); \
 	done
 	@[ "$(VERIFY_LLVM_TOOLS)" = 0 ] || rustup component list --installed 2>/dev/null | grep -q llvm-tools || (echo "$(RED)❌ llvm-tools-preview not installed. Please run 'make install-rust-deps'.$(NC)" && exit 1)
+	@for tool in $(OPTIONAL_CARGO_TOOLS); do \
+		command -v $${tool%@*} >/dev/null 2>&1 || echo "$(YELLOW)⚠️  $${tool%@*} not found, so make clean-stale prunes only the incremental caches. Install it with 'cargo install $$tool --locked'.$(NC)"; \
+	done
 	@echo "$(GREEN)✅ Rust dependencies verified!$(NC)"
 
 install-python-deps: ## Install the Python packages the changelog tooling needs, into .venv
@@ -1133,7 +1137,7 @@ clean-cargo: clean-info ## Clean cargo build artifacts
 
 # scripts/local/clean-stale.sh says what it prunes and why. A bad setting stops
 # it; every other failure is only a warning.
-clean-stale: ## Keep the newest incremental cache per crate name and remove the others once untouched for INCREMENTAL_KEEP_HOURS hours (168), and build artifacts for SWEEP_KEEP_DAYS days (7), showing target/ before and after; make local and ci-happy-* run it first (SKIP_CLEAN_STALE=1: skip it)
+clean-stale: ## Keep the newest incremental cache per crate name and remove the others once untouched for INCREMENTAL_KEEP_HOURS hours (168), and build artifacts for SWEEP_KEEP_DAYS days (7), in CARGO_TARGET_DIR when set, showing what it removed; make local and ci-happy-* run it first (SKIP_CLEAN_STALE=1: skip it)
 	@SKIP_CLEAN_STALE='$(SKIP_CLEAN_STALE)' INCREMENTAL_KEEP_HOURS='$(INCREMENTAL_KEEP_HOURS)' SWEEP_KEEP_DAYS='$(SWEEP_KEEP_DAYS)' \
 		CI_CLIPPY_TARGET_DIR='$(CI_CLIPPY_TARGET_DIR)' bash scripts/local/clean-stale.sh
 

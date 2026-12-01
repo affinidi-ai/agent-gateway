@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # Tests for clean-stale.sh, the prune behind `make clean-stale`: each case
 # builds a fake target/ whose incremental folders carry dated session locks,
 # runs the script on it with cargo-sweep switched off unless the case stubs
@@ -10,7 +10,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CLEAN_STALE_SH="${HERE}/clean-stale.sh"
 TEMP_DIR="$(cd "$(mktemp -d)" && pwd -P)"
 trap 'rm -rf "${TEMP_DIR}"' EXIT
-unset INCREMENTAL_KEEP_HOURS SWEEP_KEEP_DAYS CI_CLIPPY_TARGET_DIR SKIP_CLEAN_STALE CLEAN_STALE_ROOT
+unset INCREMENTAL_KEEP_HOURS SWEEP_KEEP_DAYS CI_CLIPPY_TARGET_DIR SKIP_CLEAN_STALE CLEAN_STALE_ROOT CARGO_TARGET_DIR
 export CLEAN_STALE_SWEEP=0
 
 STALE=202001010000
@@ -119,7 +119,17 @@ kept prune "llvm-cov-target/${inc}/cov-aaa"
 removed prune "llvm-cov-target/${inc}/cov-bbb"
 kept prune "ci-clippy/${inc}/clippy-aaa"
 removed prune "ci-clippy/${inc}/clippy-bbb"
-said prune "🧹 target/:"
+said prune "🧹 target/: removed 11 stale incremental folder(s)"
+
+folder cargo-target "../shared/${inc}/shared-aaa"
+folder cargo-target "../shared/${inc}/shared-bbb" "${STALE}"
+folder cargo-target "${inc}/repo-aaa"
+folder cargo-target "${inc}/repo-bbb" "${STALE}"
+run_case cargo-target 0 CARGO_TARGET_DIR=shared
+kept cargo-target "../shared/${inc}/shared-aaa"
+removed cargo-target "../shared/${inc}/shared-bbb"
+kept cargo-target "${inc}/repo-bbb"
+said cargo-target "🧹 shared/: removed 1 stale incremental folder(s)"
 
 folder clippy-dir "../clippy-out/${inc}/clip-aaa"
 folder clippy-dir "../clippy-out/${inc}/clip-bbb" "${STALE}"
