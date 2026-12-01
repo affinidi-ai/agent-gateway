@@ -145,6 +145,11 @@ reload lock held outside the listener reload lock above. A change from storage t
 therefore runs only after that reload has finished, and cannot replace what the reload serves with
 an older surface.
 
+`POST /v1/config/reload` and the reload a node runs when it becomes Active also read the transit
+token signing key again, also after a failed surface reload. When the key could not be read, or
+the read was given up after 10 seconds, the current key stays in use and a
+`POST /v1/config/reload` that otherwise succeeds says so in its `warning`; see [`SOURCE_AUTH.md`](SOURCE_AUTH.md#transit-token).
+
 ## Single-surface reload
 
 A single-surface reload keeps the existing inbound listener bound:
@@ -235,7 +240,8 @@ background.
 
 Also on becoming Active, before it reloads its configuration, a node reconciles with disk its
 policy definitions, global policies, agent surfaces, gateways, API keys and trust agent
-connections, and re-reads the dashboard settings, which hold Gateway signing. Clients it built
+connections, re-reads the dashboard settings, which hold Gateway signing, and re-reads the
+transit token signing key (see [Transit token](SOURCE_AUTH.md#transit-token)). Clients it built
 for trust agent connections before the promotion are dropped and rebuilt from the records as
 stored now on their next use, so a connection another node disabled, revoked or repointed, or a
 Gateway signing change it saved, applies from the first request. A control-key rotation the

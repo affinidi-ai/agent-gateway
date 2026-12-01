@@ -2448,7 +2448,8 @@ pub async fn run_axum_proxy(
                     .did
                     .domain
                     .clone(),
-            );
+            )
+            .with_key_directory(vc_keys);
             crate::proxy::server::init_transit_token_issuer(Arc::new(issuer));
         }
 
@@ -4999,14 +5000,16 @@ pub async fn run_axum_proxy(
 /// listeners is not enough: request-time PEPs read from derived state (channel
 /// runtime, surface + gateway OPA engines, MCP gating, appliance-wide policy)
 /// that a periodic cache refresh never rebuilds. This reconciles each cached
-/// store with disk and then rebuilds every derived plane, so a promoted node
-/// serves the active writer's latest state on its first request — even when the
-/// periodic `cache_refresh_interval_secs` loop is disabled. Best-effort: a
+/// store with disk, re-reads the transit token key, and then rebuilds every
+/// derived plane, so a promoted node serves the active writer's latest state
+/// on its first request — even when the periodic
+/// `cache_refresh_interval_secs` loop is disabled. Best-effort: a
 /// failure in one plane is logged and does not abort the others.
 async fn rederive_planes_on_activation(
     identity_state: &crate::identity::IdentityApiState,
     gateway_store: &Option<Arc<crate::gateways::FileSystemGatewayStore>>,
 ) {
+    crate::proxy::server::reload_transit_token_key_best_effort().await;
     // 1. Reconcile every cached store this promotion reads from with disk.
     if let Some(store) = identity_state
         .policy_definition_store
