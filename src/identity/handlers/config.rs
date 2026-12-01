@@ -90,7 +90,7 @@ pub async fn reload_configuration(
 const TRANSIT_KEY_NOT_RELOADED: &str = "The transit token signing key was not reloaded; the current key stays in use";
 
 /// The reload's `warning`, with [`TRANSIT_KEY_NOT_RELOADED`] added when the transit token
-/// signing key could not be read again.
+/// signing key was not reloaded ([`KeyReload::NotReloaded`]).
 fn with_key_reload_warning(
     warning: Option<String>,
     key_reload: KeyReload,

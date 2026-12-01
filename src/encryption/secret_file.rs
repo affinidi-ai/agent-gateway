@@ -645,6 +645,8 @@ async fn read_encrypted_secret_file(
 /// `encrypted_but_encryption_disabled` behaviour. Reporting `None` would let
 /// callers (VC issuer / DID stores) treat the key as absent and regenerate it,
 /// persisting fresh plaintext key material beside the unreadable ciphertext.
+/// With encryption at rest disabled, an error checking the plaintext file or its
+/// `.enc` sibling is returned, never read as missing.
 pub async fn read_secret_file(path: &Path) -> Result<Option<String>> {
     match active_encryption() {
         Some(service) => {
@@ -1099,6 +1101,24 @@ mod tests {
         if let Some(read) = read {
             assert!(read.is_err(), "an I/O error must not read as a missing secret, got: {read:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn read_errors_when_the_encrypted_sibling_cannot_be_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join(format!("{}.json", "k".repeat(250)));
+
+        let err = read_secret_file(&path)
+            .await
+            .expect_err("a sibling name too long to check must not read as a missing secret");
+
+        assert!(
+            err.to_string()
+                .starts_with("Failed to check for encrypted secret file"),
+            "the error must come from checking the encrypted sibling, got: {err:#}"
+        );
     }
 
     #[tokio::test]
