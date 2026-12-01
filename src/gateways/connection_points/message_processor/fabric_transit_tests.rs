@@ -1144,7 +1144,13 @@ fn assert_no_planted_trace(
     case: &str,
 ) {
     for planted in ["traceparent", "tracestate", "rojo=", "0af7651916cd", "0af76519-", "planted-trace-id"] {
-        assert!(!trace.received.contains(planted), "{case}: the agent received {planted}: {}", trace.received);
+        assert!(
+            !trace
+                .received
+                .contains(planted),
+            "{case}: the agent received {planted}: {}",
+            trace.received
+        );
     }
 }
 

@@ -1421,12 +1421,21 @@ pub async fn managed_agent_did_not_receive_the_callers_trace_id(
     let carried: Vec<(&String, &String)> = request
         .header_values
         .iter()
-        .flat_map(|(name, values)| values.iter().map(move |value| (name, value)))
+        .flat_map(|(name, values)| {
+            values
+                .iter()
+                .map(move |value| (name, value))
+        })
         .filter(|(_, value)| value.contains(caller_trace) || value.contains(hyphenated))
         .collect();
     assert!(carried.is_empty(), "managed agent '{agent_name}' received the caller's trace id in {carried:?}");
     assert!(
-        !request.raw_body.contains(caller_trace) && !request.raw_body.contains(hyphenated),
+        !request
+            .raw_body
+            .contains(caller_trace)
+            && !request
+                .raw_body
+                .contains(hyphenated),
         "managed agent '{agent_name}' received the caller's trace id in its body: {}",
         request.raw_body
     );

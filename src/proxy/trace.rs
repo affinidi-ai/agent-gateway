@@ -1345,7 +1345,10 @@ mod tests {
             ("an invalid traceparent", &[("traceparent", b"00-not-a-traceparent-01")]),
             ("a repeated traceparent", &[("traceparent", unsampled), ("traceparent", unsampled)]),
             ("X-Gateway-Trace-Id alone", &[("x-gateway-trace-id", named)]),
-            ("traceparent of another trace than X-Gateway-Trace-Id", &[("traceparent", unsampled), ("x-gateway-trace-id", named)]),
+            (
+                "traceparent of another trace than X-Gateway-Trace-Id",
+                &[("traceparent", unsampled), ("x-gateway-trace-id", named)],
+            ),
         ];
         for (case, fields) in started {
             assert_eq!(sent(fields), "01", "{case}");
@@ -1366,7 +1369,11 @@ mod tests {
             &[],
             own_span(),
         );
-        assert_eq!(sent_flags(&token_trace.outgoing()), "00", "a transit token's trace the agent's traceparent continues");
+        assert_eq!(
+            sent_flags(&token_trace.outgoing()),
+            "00",
+            "a transit token's trace the agent's traceparent continues"
+        );
     }
 
     #[test]

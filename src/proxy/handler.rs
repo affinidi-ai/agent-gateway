@@ -23119,10 +23119,8 @@ allow if {
     #[test]
     fn an_access_point_fabric_send_carries_none_of_the_callers_trace_headers() {
         let mut caller = HeaderMap::new();
-        caller.insert(
-            "traceparent",
-            HeaderValue::from_static("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"),
-        );
+        caller
+            .insert("traceparent", HeaderValue::from_static("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"));
         caller.insert("tracestate", HeaderValue::from_static("rojo=00f067aa0ba902b7"));
         caller.insert("x-gateway-trace-id", HeaderValue::from_static("0af76519-16cd-43dd-8448-eb211c80319c"));
         caller.insert("x-partner-context", HeaderValue::from_static("kept"));
