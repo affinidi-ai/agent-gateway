@@ -3642,6 +3642,23 @@ fn role_is_granted(
         .push((feature, role));
 }
 
+#[given("rbac.json is not valid JSON")]
+fn rbac_json_is_not_valid_json(world: &mut SurfaceWorld) {
+    world
+        .surface_config
+        .rbac_file_text = Some("{ not json".to_string());
+    world
+        .surface_config
+        .keeps_gateway_log = true;
+}
+
+#[given("there is no rbac.json")]
+fn there_is_no_rbac_json(world: &mut SurfaceWorld) {
+    world
+        .surface_config
+        .keeps_gateway_log = true;
+}
+
 #[given(expr = "operator {string} has the {string} role")]
 async fn operator_has_role(
     world: &mut SurfaceWorld,

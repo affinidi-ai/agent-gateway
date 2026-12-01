@@ -205,6 +205,8 @@ pub struct SurfaceConfigBuilder {
     /// `rbac.json` permissions the gateway starts with, feature name to required role,
     /// on top of the defaults.
     pub rbac_permissions: Vec<(String, String)>,
+    /// Text written verbatim as `rbac.json` instead of `rbac_permissions`.
+    pub rbac_file_text: Option<String>,
     /// The surface's `caller_key`, and the secret it names when that is stored.
     pub caller_key: Option<CallerKeyFixture>,
     /// The surface's `target.response_auth` by API key, and the secret it names.
@@ -412,6 +414,7 @@ impl Default for SurfaceConfigBuilder {
             session_max_lifetime_minutes: None,
             refuses_to_start: false,
             rbac_permissions: Vec::new(),
+            rbac_file_text: None,
             caller_key: None,
             response_auth: None,
         }
