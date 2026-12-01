@@ -473,21 +473,70 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
   `/outbound/`) is dropped, both fields being re-derived from the stored route instead. Seeding
   writes a prefix only when the route starts with one that is offered, so a route under none of
   them is left unresolved rather than relabelled, and a brand-new node seeds the first offered
-  prefix with a two-word random path. After a save attempt (`hasAttemptedSave`) an empty prefix and
+  prefix with a two-word random path. A Transit Point that already holds a listen address but no
+  Listen Path is not seeded: its path was cleared, or never set, and it answers at its derived
+  route. A stored Transit Point with no `listen_address` of its own is hydrated with the surface's
+  `transit.outbound_listen_address`, the listener it answers on, so it is not taken for a new
+  node either, and it is saved without a `listen_address` of its own while its address still
+  equals `transit.outbound_listen_address`, so it keeps following the Outbound Listener Address
+  in Transit Settings rather than being pinned to it by its first dashboard save. The Transit
+  Point coordinator sends that `transit.outbound_listen_address` itself, so such a point never
+  loses its listener on a save. Moving an
+  outbound node to another address keeps its prefix as chosen where the new address offers it,
+  so an `/outbound` path stays `/outbound` between two addresses with hostnames of their own,
+  and otherwise takes the same channel's prefix as the new address offers it
+  (`translatePrefixForNewAddress`). After a save attempt (`hasAttemptedSave`) an empty prefix and
   an empty path are each marked invalid, the prefix with "Pick a surface prefix." naming the stored
   route as under none of those offered and the path with "Enter a path."; `validatePath`'s own
   message still wins over the latter. A Transit Point with no Listen Path at all is exempt from
   both marks, since it answers at its derived `/outbound` route. `listenPathProblem` carries the
-  gateway's own two refusals into `validateSurfacePayload`, which blocks the save while a Listen
-  Path claims no segment under a configured surface prefix (either form, with or without
+  gateway's own refusals into `validateSurfacePayload`, which blocks the save while a Listen Path
+  is one the outbound router cannot register (`listenPathFormatProblem`, the gateway's
+  `listen_path_invalid`), claims no segment under a configured surface prefix (either form, with or without
   `/outbound`, since the admin API takes both) or sits outside `/outbound` on a shared-hostname
   address. Checking it against the narrower offered list instead would block a good `/outbound`
   path on an address with a hostname of its own. It runs only on a path the save introduces or
   changes, compared with `options.stored`, because that is what the admin API refuses: a surface
   already stored with such a path stays editable and its save is answered with a `Warning` header.
+  A disabled surface registers no route, so none of these Listen Path checks runs on a save
+  that sends `status: "disabled"`, and a disabled stored surface claims no path, so enabling one
+  judges every path it holds. Each view is judged with the status the save sends, not the one
+  its variant snapshot was taken with, so disabling a surface from a variant view is never
+  blocked by a path the gateway would not judge. A point is judged on the listener it answers
+  on: its own `listen_address`, else the surface's `transit.outbound_listen_address`.
+  A variant view is also given `options.base`, the base surface as stored and as the save sends
+  it, so a variant repeating a path its base point keeps is exempt as the gateway exempts it,
+  even in a variant added in this session, which has no stored view. A variant point is judged
+  on its base point's listener, where the gateway registers the variant's routes, falling back
+  to the variant copy's own only when the base has no point of that alias.
   That comparison is why the rule cannot live in the node's `incompleteReason`, which sees no
-  stored surface. Clearing the path saves, and `validateSurfacePayload` warns that the stored path
-  stops answering. What the gateway
+  stored surface. Clearing the path saves, and the save toast warns that the stored path stops
+  answering: `clearedListenPathWarnings`, the rule `validateSurfacePayload` uses, reads each view
+  the save returned against the same view as stored and passes its messages to
+  `showSurfaceSaveToast` as `changeWarnings`, after the gateway's. A variant view is also read
+  against the base as saved: a variant copy cleared while the base point still holds a path
+  removes no route, since the variant's route is built from the base path, so its warning says
+  the route still answers and the base point's Listen Path must be cleared instead, and in a
+  variant view the Custom Path field says so under it (`route-listener-variant-path-note`). A base
+  path that was the point's own derived route (`/outbound` + the surface route + `/` + alias) is
+  still registered for the point, so its warning says that URL still answers. Emptying the
+  Custom Path clears a Transit Point's Listen Path only; an Access Point has no derived route, so
+  it keeps the route it holds until a new path is composed. A Transit Point path typed with no
+  prefix blocks Save ("Pick a surface prefix for the Listen Path") unless the node's stored
+  `listen_path` already ends in it, which is how a stored path under a prefix no longer offered
+  loads, so an untouched one stays saveable. A base Transit Point's Listen Path edit is carried into every variant snapshot
+  whose copy of that alias held the base's previous path (`propagateBaseListenPaths`), since a
+  variant path that differs from its base point's is never served (`listen_path_variant_unserved`
+  on a save that introduces it); a variant whose path already differed keeps it. The save then
+  reads the wire payload with `variantListenPathProblem`, which blocks a variant path its base
+  point does not hold unless that variant already held it, as the gateway does, comparing the
+  two with trailing slashes trimmed, as the listener registers them; it runs after
+  `buildVariantsWireSlice`, since the per-view checks run before the base edit reaches the
+  variants, and its Save toast's **Show me** opens that variant on that Transit Point. The
+  Listen Path messages name a point as the gateway does, `Transit Point "<alias>"`; the older
+  `Transit point #N` checks keep their wording. A path that is a route another Transit Point answers on is still left to the API's
+  `listen_path_route_clash`. A Listen Path typed with no prefix blocks the Transit Point through
+  its `incompleteReason` whatever it routes to, a gateway included. What the gateway
   stores and what it refuses is in
   [`docs/CONFIGURATION_REFERENCE.md`](../../docs/CONFIGURATION_REFERENCE.md#transit-point-listen-paths).
 - **Entry point URL** is the label for an Access Point's composed URL, with "The URL used to

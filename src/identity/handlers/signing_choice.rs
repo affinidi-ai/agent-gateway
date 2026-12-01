@@ -152,6 +152,12 @@ impl SigningEditor {
         caller_allows(self.guard.as_ref(), self.user_id.as_deref(), self.pat.as_ref(), &Feature::KeyManagementEdit)
             .await
     }
+
+    /// Whether the caller may read surfaces (`surfaces.view`), so a save may name another
+    /// surface to it. A request without an RBAC guard or an authenticated user may not.
+    pub(crate) async fn may_view_surfaces(&self) -> bool {
+        caller_allows(self.guard.as_ref(), self.user_id.as_deref(), self.pat.as_ref(), &Feature::SurfacesView).await
+    }
 }
 
 #[cfg(test)]
@@ -567,6 +573,19 @@ mod tests {
             with.may_change_signing()
                 .await
         );
+    }
+
+    #[tokio::test]
+    async fn an_access_token_must_carry_surfaces_view_to_view_surfaces() {
+        let role = crate::auth::types::UserRole::Administrator;
+        let without = SigningEditor::with_token(role.clone(), Some(&["surfaces.edit"])).await;
+        assert!(
+            !without
+                .may_view_surfaces()
+                .await
+        );
+        let with = SigningEditor::with_token(role, Some(&["surfaces.edit", "surfaces.view"])).await;
+        assert!(with.may_view_surfaces().await);
     }
 
     #[tokio::test]

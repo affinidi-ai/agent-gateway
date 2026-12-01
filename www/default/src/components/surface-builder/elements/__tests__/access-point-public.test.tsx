@@ -333,6 +333,18 @@ describe('showSurfaceSaveToast', () => {
     expect(successToast.mock.calls).toEqual([['Saved']]);
   });
 
+  it("shows what the save changed after the gateway's warnings, each once", () => {
+    const cleared = 'Transit Point "partner-a" no longer has a Listen Path';
+    showSurfaceSaveToast(
+      'Saved',
+      storedSurface({ public: false, caller_authentication: API_KEY_AUTH }),
+      { headerWarnings: ['from the gateway'], changeWarnings: [cleared, cleared] }
+    );
+    expect(keepOpenToast.mock.calls).toEqual([
+      [`Saved, with warnings:\nfrom the gateway\n${cleared}`],
+    ]);
+  });
+
   it('shows success alone for a closed surface with a Caller Context', () => {
     showSurfaceSaveToast(
       'Saved',

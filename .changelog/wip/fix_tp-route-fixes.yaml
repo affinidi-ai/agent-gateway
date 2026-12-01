@@ -1,0 +1,148 @@
+branch: fix/tp-route-fixes
+changes:
+  added: []
+  changed:
+    - timestamp: '2026-11-25T10:20:00Z'
+      title: Warn on save about a stored route clash between Transit Points
+      description: >-
+        A save that introduces a listen_path equal to a route another Transit Point answers on is
+        refused with listen_path_route_clash, while a surface already stored with such a clash
+        stays editable. Its saves were answered with no word about the clash, which the outbound
+        listener resolves by registering one of the two routes and skipping the other. Every save
+        of either surface, the one
+        holding the listen_path and the one whose route it takes, now carries a Warning header with
+        the refusal's text until one of the two paths moves. It opens with the Transit Point on the
+        saved surface whose route clashes, and names the path, the listener and the other Transit
+        Point, or calls it another surface's for a caller that may not read that surface.
+  fixed:
+    - timestamp: '2026-11-24T18:05:00Z'
+      title: Carry a base Transit Point's Listen Path edit into its variants
+      description: >-
+        A variant in the Surface Builder holds its own copy of each Transit Point, taken from the
+        base surface when it was created or first opened. Changing a base Transit Point's Listen
+        Path left that copy on the base's old path, which no route serves, since the outbound
+        listener builds a variant's routes from the base point's path, so the variant's stored
+        configuration disagreed with where it answers. The copy now follows the base path, together
+        with the prefix and custom path the picker shows, in every variant whose copy held the
+        base's previous path; a variant that had set a different path keeps it.
+    - timestamp: '2026-11-25T10:30:00Z'
+      title: Clear a Transit Point's stored Listen Path when its Custom Path is emptied
+      description: >-
+        Emptying a Transit Point's Custom Path in the Surface Builder kept the stored Listen Path,
+        so there was no way to go back to the route the gateway derives from the point's alias,
+        which is what the gateway's refusals tell the operator to do. Emptying it now clears the
+        Listen Path and its prefix. An Access Point has no derived route, so emptying its Custom
+        Path keeps the route it holds until a new one is composed.
+    - timestamp: '2026-11-25T10:40:00Z'
+      title: Keep a cleared Transit Point Listen Path unset when its panel reopens
+      description: >-
+        Clearing a Transit Point's Custom Path in the Surface Builder asks for the route the
+        gateway derives from its alias. Reopening the panel read the cleared point as a new one,
+        seeded a random Listen Path and moved it to the first outbound listener, so a later
+        unrelated save created a custom route and moved the derived one. A Transit Point that holds
+        a listener address but no Listen Path is now left as it is.
+    - timestamp: '2026-11-25T10:50:00Z'
+      title: Block a Listen Path typed without a prefix, keeping stored ones saveable
+      description: >-
+        A Custom Path typed while no surface prefix is selected composes no Listen Path, so the
+        Surface Builder keeps the stored one and the typed path is dropped on save. That blocked
+        the save of a Transit Point routed to a URL but not of one routed through another gateway,
+        which saved as if the edit had applied. Both are now blocked until a prefix is picked. A
+        stored path under a prefix the gateway no longer offers loads the same way, with its path
+        and no prefix, and blocked every save of its surface; it now stays saveable while it is
+        unchanged, as the gateway exempts a path a surface already holds.
+    - timestamp: '2026-11-25T11:00:00Z'
+      title: Check malformed and unserved variant Listen Paths before a dashboard save
+      description: >-
+        The Surface Builder blocked a Listen Path outside the configured surface prefixes before
+        sending the save, but left two other gateway refusals to the round trip. It now also blocks
+        a path the outbound router cannot register, such as one with a ':partner' or '{id}'
+        segment (listen_path_invalid), and a variant path its base Transit Point does not hold,
+        which no route serves (listen_path_variant_unserved), with the same exemptions the gateway
+        applies to a path the surface or variant already holds. A variant path that differs from
+        its base point's only in trailing slashes is the base point's path, as the listener trims
+        them. The variant block offers Show me,
+        which opens that variant on that Transit Point.
+    - timestamp: '2026-11-25T11:10:00Z'
+      title: Skip the dashboard's Listen Path checks when a surface is saved disabled
+      description: >-
+        A disabled surface registers no route, and the gateway judges no Listen Path on a save that
+        disables one, but the Surface Builder still blocked such a save on a path it would refuse.
+        Its Listen Path checks now skip a save that sends a disabled status, and read the status
+        the save sends rather than the one a variant snapshot was taken with, so a surface can be
+        disabled from a variant view.
+    - timestamp: '2026-11-25T11:20:00Z'
+      title: Keep a Transit Point's /outbound prefix when its listener address moves
+      description: >-
+        Moving a Transit Point to another outbound address in the Surface Builder rewrote an
+        /outbound Listen Path to the plain prefix even where the new address offers the /outbound
+        form. The prefix now stays as chosen wherever the new address offers it, and otherwise
+        takes the same channel's prefix as the new address offers it.
+    - timestamp: '2026-11-27T10:00:00Z'
+      title: Keep a Transit Point on the surface's outbound listener when its panel opens
+      description: >-
+        A Transit Point stored without a listener address of its own answers on the surface's
+        transit.outbound_listen_address. The Surface Builder loaded it with no address, so opening
+        its panel took it for a new point, seeded a random Listen Path and moved it to the first
+        outbound listener, and a later unrelated save took it off the route its callers use. The
+        point now loads on the listener it answers on, its panel leaves it as it is, and a save
+        leaves its listen_address unset while it equals the surface's, so changing the Outbound
+        Listener Address in Transit Settings still moves it. The save sends the surface's
+        transit.outbound_listen_address with the points, so such a point keeps its listener.
+    - timestamp: '2026-11-27T10:10:00Z'
+      title: Say on save which URL a cleared Transit Point Listen Path leaves answering
+      description: >-
+        Clearing a stored Transit Point Listen Path and saving was answered with a plain success
+        toast, although the old URL may stop answering. The save toast now reads each saved view
+        against the same view as stored. It names the path that stopped answering and the derived
+        /outbound route callers reach instead; says a path that was the point's own derived route
+        still answers, since the gateway registers that route either way; and, for a variant whose
+        route is built from the base Transit Point's path, says the route still answers on the base
+        path and that the base point's Listen Path must be cleared to remove it, as the Custom Path
+        field in a variant view does.
+    - timestamp: '2026-11-27T15:00:00Z'
+      title: Judge a variant's copied listen_path on its base Transit Point's listener
+      description: >-
+        The outbound listener registers a variant's routes on its base Transit Point's listener,
+        but a variant copying the base point's listen_path was checked for reachability on the
+        listener its own copy names, by the gateway and by the Surface Builder. A surface whose
+        base point sits on an outbound listener with a hostname of its own, and whose variant
+        names a listener shared with an inbound one, was refused with listen_path_not_served
+        although the route is served, and the reverse case passed the dashboard and was refused by
+        the gateway. Variant points are now judged on the base point's listener by both.
+    - timestamp: '2026-11-27T15:10:00Z'
+      title: Name the Transit Point whose listen_path clashes with another route
+      description: >-
+        The listen_path_route_clash refusal named the Transit Point whose route was claimed but not
+        the one whose listen_path had to change, so an operator with several points had to find it
+        by comparing paths. It now opens with that point's alias. It names another surface only to
+        a caller that holds surfaces.view and may read that surface, and otherwise calls the route
+        or path another surface's.
+    - timestamp: '2026-12-01T10:00:00Z'
+      title: Refuse a listen_path on its own derived route that another surface answers on
+      description: >-
+        Two surfaces with the same Access Point route on different inbound listeners, sharing an
+        outbound listener and a Transit Point alias, derive the same outbound route. A listen_path
+        set to that route on one of them was taken for the point's own route and accepted, so the
+        listener registered one of the two and callers could reach the other point's Target. The
+        save that sets such a path is now refused with listen_path_route_clash.
+  removed: []
+  security: []
+  breaking:
+    - timestamp: '2026-11-25T10:00:00Z'
+      title: Refuse a variant listen_path no route serves as listen_path_variant_unserved
+      description: >-
+        The outbound listener registers routes from the base surface's Transit Points alone and
+        builds each variant's from the base point's alias and path, so a variant's own listen_path
+        is served only where the base point holds the same path, trailing slashes aside. Version
+        1.0.10 refused such a path only on an alias no base Transit Point defines, with the code
+        listen_path_variant_only, and stored one that differs from its base point's path. Both
+        shapes are now refused when a save introduces the path, with 400 and the code
+        listen_path_variant_unserved, which replaces listen_path_variant_only. It is told before
+        any other problem with the path, since the listener never registers it. A variant repeating the path its base point
+        holds before and after the save adds no route and is exempt. Where the same save moves the
+        base point's path, a variant path equal to the old one is refused, unless that variant
+        already held it, in which case the save is answered with a Warning header. Migration: a
+        client matching on listen_path_variant_only matches on listen_path_variant_unserved
+        instead, and a save that sets a variant path differing from its base point's sets the path
+        on the base Transit Point, or leaves the variant's copy as the base point has it.
