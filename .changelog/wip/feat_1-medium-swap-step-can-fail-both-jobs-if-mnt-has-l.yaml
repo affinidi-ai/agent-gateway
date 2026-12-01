@@ -16,9 +16,10 @@ changes:
       description: >-
         The CI swap step of the unit and coverage test jobs now sizes the swap file to the space
         free on /mnt, counting the runner's existing swap file, up to 16 GiB with 2 GiB left over.
-        With less than 3 GiB available it keeps the runner's existing swap and warns instead of
-        failing, so a runner with a smaller /mnt no longer fails at the swap step; the build then
-        runs with less swap, and the warning says how much space was available.
+        With less than 18 GiB available it replaces the runner's existing swap with a smaller file
+        and warns; with less than 3 GiB, or when the free space cannot be read, it keeps the
+        runner's existing swap and warns instead of failing. A runner with a smaller /mnt no longer
+        fails at the swap step; the build then runs with less swap, and the warning says why.
   removed: []
   security: []
   breaking: []

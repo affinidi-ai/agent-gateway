@@ -195,7 +195,13 @@ jobs:
         name: Add swap space
         run: |
           df -h /mnt
-          avail_kib=$(df --output=avail -k /mnt | tail -n 1)
+          avail_kib=$(df --output=avail -k /mnt | tail -n 1 | tr -d ' ')
+          case "${avail_kib}" in
+            '' | *[!0-9]*)
+              echo "::warning::Could not read the free space on /mnt; keeping the runner's existing swap."
+              exit 0
+              ;;
+          esac
           if [ -f /mnt/swapfile ]; then avail_kib=$(( avail_kib + $(stat -c %s /mnt/swapfile) / 1024 )); fi
           avail_gib=$(( avail_kib / 1024 / 1024 ))
           size_gib=$(( avail_gib - 2 ))
@@ -205,7 +211,7 @@ jobs:
             exit 0
           fi
           if [ "${size_gib}" -lt 16 ]; then
-            echo "::warning::Only ${avail_gib} GiB available on /mnt; adding ${size_gib} GiB of swap instead of 16 GiB."
+            echo "::warning::Only ${avail_gib} GiB available on /mnt; replacing the runner's swap with ${size_gib} GiB instead of 16 GiB."
           fi
           sudo swapoff -a
           sudo rm -f /mnt/swapfile
