@@ -325,7 +325,10 @@ export function makeTransitPointDefinition(opts: TransitPointVariantOpts): NodeD
             typeof surfaceListener === 'string' && surfaceListener.trim()
               ? surfaceListener.trim()
               : undefined;
+          // Sent with the points, since a point on it goes without an address of its
+          // own and would otherwise lose its listener.
           const transit: any = {
+            ...(surfaceListenAddress ? { outbound_listen_address: surfaceListenAddress } : {}),
             transit_token_mode: 'embedded',
             points: (() => {
               // Pre-derive aliases with collision dedupe so the backend's

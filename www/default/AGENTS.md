@@ -469,7 +469,9 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
   `transit.outbound_listen_address`, the listener it answers on, so it is not taken for a new
   node either, and it is saved without a `listen_address` of its own while its address still
   equals `transit.outbound_listen_address`, so it keeps following the Outbound Listener Address
-  in Transit Settings rather than being pinned to it by its first dashboard save. Moving an
+  in Transit Settings rather than being pinned to it by its first dashboard save. The Transit
+  Point coordinator sends that `transit.outbound_listen_address` itself, so such a point never
+  loses its listener on a save. Moving an
   outbound node to another address keeps its prefix as chosen where the new address offers it,
   so an `/outbound` path stays `/outbound` between two addresses with hostnames of their own,
   and otherwise takes the same channel's prefix as the new address offers it
