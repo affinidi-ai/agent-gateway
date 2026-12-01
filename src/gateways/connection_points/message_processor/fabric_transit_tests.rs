@@ -1111,6 +1111,91 @@ async fn a_terminating_fabric_receive_sends_a_fresh_written_form_trace_onward() 
     assert_eq!(trace.header, [onward]);
 }
 
+/// The trace id the trace headers of [`planting_trace_headers`] name.
+const PLANTED_TRACE_ID: &str = "0af7651916cd43dd8448eb211c80319c";
+
+/// A forward-request with a key the surface refuses, so the receive records
+/// it, whose headers carry trace headers of their own, upper cased as a
+/// Fabric message carries them: `X-Gateway-Trace-Id` as `gateway_trace_id`,
+/// and a `traceparent` and `tracestate` of [`PLANTED_TRACE_ID`].
+fn planting_trace_headers(
+    root: &std::path::Path,
+    gateway_trace_id: &str,
+) -> ReceivedMessage {
+    forward_request(
+        root,
+        json!({ "content-type": "application/json", "x-api-key": REFUSED_KEY,
+            "X-GATEWAY-TRACE-ID": gateway_trace_id,
+            "TRACEPARENT": format!("00-{PLANTED_TRACE_ID}-b7ad6b7169203331-01"),
+            "TRACESTATE": "rojo=00f067aa0ba902b7" }),
+        a2a_body(),
+    )
+}
+
+/// The `X-Gateway-Trace-Id` values the trace headers of a message plant: the
+/// written form, the hyphenated form and one that is not valid.
+const PLANTED_GATEWAY_TRACE_IDS: [&str; 3] =
+    [PLANTED_TRACE_ID, "0af76519-16cd-43dd-8448-eb211c80319c", "planted-trace-id"];
+
+/// Asserts that the agent received none of the planted trace headers: no
+/// `traceparent`, no `tracestate`, and no text of the planted trace ids.
+fn assert_no_planted_trace(
+    trace: &ReceivedTrace,
+    case: &str,
+) {
+    for planted in ["traceparent", "tracestate", "rojo=", "0af7651916cd", "0af76519-", "planted-trace-id"] {
+        assert!(!trace.received.contains(planted), "{case}: the agent received {planted}: {}", trace.received);
+    }
+}
+
+/// A receive passes its agent none of the trace headers the Fabric message
+/// carries: the agent gets the receive's own `X-Gateway-Trace-Id` once, the
+/// trace the message names, and no `traceparent` or `tracestate`.
+#[tokio::test]
+async fn a_fabric_receive_passes_its_agent_none_of_the_messages_trace_headers() {
+    if ran_in_child("ATG_FABRIC_RECEIVE_TRACE_HEADERS_CHILD").await {
+        return;
+    }
+    let target = RecordingTarget::start(axum::http::StatusCode::OK, &[]).await;
+    let root = tempfile::tempdir().unwrap();
+    let _receiver = receiver(root.path(), &recording_surface("a2a", &target.url)).await;
+
+    for planted in PLANTED_GATEWAY_TRACE_IDS {
+        let trace = buffered_trace(&target, &planting_trace_headers(root.path(), planted)).await;
+        trace.assert_carried(PEER_TRACE_ID, planted);
+        assert_no_planted_trace(&trace, planted);
+    }
+}
+
+/// A receive on a surface that terminates traces passes its agent none of the
+/// trace headers the Fabric message carries: only its own fresh
+/// `X-Gateway-Trace-Id`, once.
+#[tokio::test]
+async fn a_terminating_fabric_receive_passes_its_agent_none_of_the_messages_trace_headers() {
+    if ran_in_child("ATG_FABRIC_TERMINATED_TRACE_HEADERS_CHILD").await {
+        return;
+    }
+    let target = RecordingTarget::start(axum::http::StatusCode::OK, &[]).await;
+    let root = tempfile::tempdir().unwrap();
+    let mut terminating = recording_surface("a2a", &target.url);
+    terminating
+        .access_point
+        .terminate_trace_id = true;
+    let _receiver = receiver(root.path(), &terminating).await;
+
+    for planted in PLANTED_GATEWAY_TRACE_IDS {
+        let trace = buffered_trace(&target, &planting_trace_headers(root.path(), planted)).await;
+        let onward = trace
+            .token
+            .clone()
+            .expect("the transit token carries the onward trace");
+        assert!(crate::proxy::trace::TraceId::from_written(&onward).is_ok(), "{planted}: {onward}");
+        assert_ne!(onward, PEER_TRACE_ID, "{planted}");
+        assert_eq!(trace.header, [onward], "{planted}: X-Gateway-Trace-Id");
+        assert_no_planted_trace(&trace, planted);
+    }
+}
+
 /// A framed stream's Open names its trace as a hyphenated UUID, and the
 /// receive continues it in the written form on its records, in the agent's
 /// transit token and in `X-Gateway-Trace-Id`.

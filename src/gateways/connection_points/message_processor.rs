@@ -8712,9 +8712,10 @@ fn a2a_proxy_receive_caller(
 }
 
 /// Why a Fabric-received header is not forwarded to the Target: the gateway consumed it for
-/// source authentication, sets it itself (caller information, or a Target or delegated
-/// credential header in [`crate::proxy::handler::target_credential_header_names`]), or it is
-/// a mapped header the Access Point strips.
+/// source authentication, sets it itself (caller information, a trace header
+/// ([`crate::proxy::trace::is_trace_header`]), or a Target or delegated credential header in
+/// [`crate::proxy::handler::target_credential_header_names`]), or it is a mapped header the
+/// Access Point strips.
 fn gateway_owned_receive_header(
     key: &str,
     source_cred_headers: &[&str],
@@ -8730,6 +8731,8 @@ fn gateway_owned_receive_header(
         Some("source auth credential")
     } else if crate::proxy::caller_identity::CallerHeaders::is_caller_info_header(key) {
         Some("caller-info")
+    } else if crate::proxy::trace::is_trace_header(key) {
+        Some("trace")
     } else if crate::proxy::handler::is_credential_header(key, credential_headers) {
         Some("credential")
     } else if header_metadata_mapping.is_some_and(|mapping| {
@@ -13267,6 +13270,9 @@ mod tests {
         assert_eq!(owned("X_Caller_Key"), Some("source auth credential"));
         assert_eq!(owned("x-caller-did"), Some("caller-info"));
         assert_eq!(owned("x-tenant"), Some("mapped"));
+        for key in ["TRACEPARENT", "tracestate", "X-GATEWAY-TRACE-ID", "X-Gateway-Trace-Id"] {
+            assert_eq!(owned(key), Some("trace"), "{key}");
+        }
         for key in ["X-Vendor-Tokens", "X-Partner-Context"] {
             assert_eq!(owned(key), None, "{key}");
         }

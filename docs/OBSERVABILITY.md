@@ -375,8 +375,9 @@ A Target bound by external consent is sent the trace id in `X-Gateway-Trace-Id` 
 `traceparent` in an MCP request's `params._meta` is replaced by the one the Managed Agent is sent
 in the header, and none is added; every other `_meta` key stays as the caller sent it. A Target
 bound by external consent receives `params._meta` as the caller sent it. A traffic mirror is sent
-the body the Target is sent. A request to a `fabric://` Target carries the caller's trace headers
-and MCP body as before.
+the body the Target is sent. A request to a `fabric://` Target carries none of the caller's trace
+headers: the Fabric message names the trace id, from which the receiving gateway writes
+`X-Gateway-Trace-Id` for its Managed Agent. Its MCP body goes as the caller sent it.
 
 A traffic mirror's copy is the one place where `X-Gateway-Trace-Id` is not the 32 hex form: it
 carries the request's trace id followed by `-mirror`, so a receiver that follows the trace context
@@ -392,6 +393,9 @@ recorded or sent on. The records carry the message's trace id, never the trace o
 sending gateway exports, which the message carries beside it. That holds for an MCP Proxy Target
 (`proxy://`) too: its audit records carry the receive's trace id, the message's or the new one. A surface with `terminate_trace_id`
 sends its Managed Agent a fresh 32 hex trace id while its own records keep the one it continued.
+The Managed Agent receives exactly one `X-Gateway-Trace-Id`, the receive's own, and none of the
+`traceparent`, `tracestate` or `X-Gateway-Trace-Id` headers the Fabric message carries, in any
+spelling, so neither the caller nor the sending gateway chooses a trace id it receives.
 
 A Transit Point continues the trace of the transit token it verified, whether or not it requires
 one, with `trace_source` `transit_token`. The managed agent's `traceparent` gives the parent span

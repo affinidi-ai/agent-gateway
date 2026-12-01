@@ -145,6 +145,16 @@ changes:
         grant, a grant that could not be prepared, or Strict egress refusing the REST API's address,
         so the VP Audit Log said a request was forwarded that never left the gateway. initialize and
         tools/list, which the MCP Proxy answers itself, are recorded as before.
+    - timestamp: '2026-11-30T18:00:00Z'
+      title: Send a Fabric receive's Managed Agent only the receive's own trace id
+      description: >-
+        A gateway that receives a request over the Fabric no longer passes the traceparent,
+        tracestate or X-Gateway-Trace-Id headers the Fabric message carries to its Managed Agent,
+        in any spelling. The agent received them beside the receive's own X-Gateway-Trace-Id, so it
+        got two trace ids, one of them chosen by the caller, also on a surface with
+        terminate_trace_id. It now receives exactly one X-Gateway-Trace-Id, the receive's own. An
+        Access Point no longer puts the caller's trace headers in the Fabric message it sends to a
+        fabric:// Target; the message names the trace id itself.
   removed: []
   security:
     - timestamp: '2026-11-30T17:00:00Z'

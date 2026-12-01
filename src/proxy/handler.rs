@@ -143,10 +143,11 @@ fn should_forward_ap_request_header_with_mapping(
 
 /// The caller's headers an Access Point's Fabric send carries: those the
 /// Access Point forwards ([`should_forward_ap_request_header_with_mapping`]),
-/// except one named like one of `credential_headers` ([`target_credential_header_names`]),
-/// as a buffered forward's map of upper-cased names and as a framed stream's
-/// headers, with the first Fabric crossing in place of any count the caller
-/// sent.
+/// except one named like one of `credential_headers` ([`target_credential_header_names`])
+/// and a trace header ([`crate::proxy::trace::is_trace_header`]), whose trace
+/// the Fabric message names itself, as a buffered forward's map of upper-cased
+/// names and as a framed stream's headers, with the first Fabric crossing in
+/// place of any count the caller sent.
 fn access_point_fabric_headers(
     headers: &HeaderMap,
     source_auth_headers: &[&str],
@@ -159,6 +160,7 @@ fn access_point_fabric_headers(
         .iter()
         .filter_map(|(k, v)| {
             if is_credential_header(k.as_str(), credential_headers)
+                || crate::proxy::trace::is_trace_header(k.as_str())
                 || !should_forward_ap_request_header_with_mapping(
                     k.as_str(),
                     source_auth_headers,
@@ -23109,6 +23111,30 @@ allow if {
             );
             assert_eq!(buffered["X-PARTNER-CONTEXT"], "kept");
         }
+    }
+
+    /// An Access Point's Fabric send carries none of the caller's trace
+    /// headers, in the buffered or the streamed form: the Fabric message names
+    /// the trace itself.
+    #[test]
+    fn an_access_point_fabric_send_carries_none_of_the_callers_trace_headers() {
+        let mut caller = HeaderMap::new();
+        caller.insert(
+            "traceparent",
+            HeaderValue::from_static("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"),
+        );
+        caller.insert("tracestate", HeaderValue::from_static("rojo=00f067aa0ba902b7"));
+        caller.insert("x-gateway-trace-id", HeaderValue::from_static("0af76519-16cd-43dd-8448-eb211c80319c"));
+        caller.insert("x-partner-context", HeaderValue::from_static("kept"));
+
+        let (buffered, streamed) = access_point_fabric_headers(&caller, &[], None, &[]);
+
+        for name in ["traceparent", "tracestate", "x-gateway-trace-id"] {
+            assert!(!buffered.contains_key(&name.to_uppercase()), "{name}: {buffered:?}");
+            assert!(streamed.get(name).is_none(), "{name}: {streamed:?}");
+        }
+        assert_eq!(buffered["X-PARTNER-CONTEXT"], "kept");
+        assert_eq!(streamed["x-partner-context"], "kept");
     }
 
     #[test]

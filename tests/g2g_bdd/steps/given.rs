@@ -789,6 +789,32 @@ async fn operator_has_closed_the_access_point(
         .expect("close the Access Point");
 }
 
+/// Saves the one surface of the gateway through its admin API with
+/// `access_point.terminate_trace_id: true`: it sends its managed agent a fresh
+/// trace id in place of the one it continues.
+#[given(expr = "the surface on gateway {int} terminates the trace id")]
+async fn the_surface_on_gateway_terminates_the_trace_id(
+    world: &mut G2gWorld,
+    gw_index: usize,
+) {
+    let surface_name = crate::steps::when::only_surface_of(world, gw_index);
+    let (_, surface_id) = world.surface(&surface_name);
+    world.start().await;
+    let admin = &world
+        .harness()
+        .gw(gw_index)
+        .admin;
+    let mut surface = admin
+        .get_surface(&surface_id)
+        .await
+        .expect("read surface");
+    surface["access_point"]["terminate_trace_id"] = serde_json::json!(true);
+    admin
+        .update_surface(&surface_id, &surface)
+        .await
+        .expect("terminate the surface's trace id");
+}
+
 #[given(expr = "surface {string} derives the inbound identity from the API key the caller presents")]
 fn surface_derives_the_inbound_identity_from_the_api_key(
     world: &mut G2gWorld,
