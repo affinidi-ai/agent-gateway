@@ -461,14 +461,8 @@ impl RbacConfig {
             .permissions
             .get(feature_str)
         {
-            let required_role = match required_role_str
-                .to_lowercase()
-                .as_str()
-            {
-                "administrator" => UserRole::Administrator,
-                "poweruser" => UserRole::PowerUser,
-                "user" => UserRole::User,
-                _ => return false, // Invalid role specified
+            let Some(required_role) = UserRole::from_config_name(required_role_str) else {
+                return false;
             };
 
             // Check if user's role meets or exceeds required role
@@ -526,7 +520,7 @@ mod tests {
     fn default_base_role_holds_no_write_and_no_credential_read() {
         let config = RbacConfig::default();
         for (feature, role) in &config.permissions {
-            let base_role_granted = role.to_lowercase() == "user";
+            let base_role_granted = role == "user";
             if !base_role_granted {
                 continue;
             }
@@ -716,5 +710,14 @@ mod tests {
         assert!(!config.has_permission(&UserRole::User, &Feature::IssuersView));
         assert!(!config.has_permission(&UserRole::PowerUser, &Feature::IssuersView));
         assert!(config.has_permission(&UserRole::Administrator, &Feature::IssuersView));
+    }
+
+    #[test]
+    fn an_unrecognised_role_in_the_permissions_map_grants_nothing() {
+        let mut config = RbacConfig::default();
+        config
+            .permissions
+            .insert("users.edit".to_string(), "Administrator".to_string());
+        assert!(!config.has_permission(&UserRole::Administrator, &Feature::UsersEdit));
     }
 }
