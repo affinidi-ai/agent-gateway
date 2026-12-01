@@ -131,6 +131,17 @@ async fn caller_with_api_key_sends_presentation_of_own_credential(world: &mut Su
 }
 
 #[when(
+    "the caller sends a request to the surface with a valid token and a presentation of a credential it issued itself"
+)]
+async fn caller_with_token_sends_presentation_of_own_credential(world: &mut SurfaceWorld) {
+    let header = crate::steps::when::build_valid_token_source_auth_header(world);
+    let presentation = presentation_signer(world)
+        .present_own_credential()
+        .await;
+    send_presentation(world, presentation, vec![header]).await;
+}
+
+#[when(
     expr = "the caller sends a request with a presentation of a credential it issued itself that expires in {int} minutes"
 )]
 async fn caller_sends_presentation_expiring_in(

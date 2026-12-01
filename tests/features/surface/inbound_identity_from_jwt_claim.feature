@@ -50,6 +50,28 @@ Feature: Inbound identity derived from a JWT claim
     Then the response status is 200
     And managed agent "bravo" received the forwarded request with a VP proving the Agent DID of the token's subject
 
+  Scenario: A surface deriving the inbound identity from a JWT claim identifies a token caller by its token, even one that presents an identity of its own
+    Given an A2A surface targeting managed agent "bravo"
+    And the surface requires "JWT Bearer" source authentication
+    And the surface derives the inbound identity from a JWT claim
+    And the surface accepts JWT audience "bdd-test-audience"
+    And the caller's DID document lists its key for assertions
+    And the operator has created the surface for route "/example"
+    When the caller sends a request to the surface with a valid token and a presentation of a credential it issued itself
+    Then the response status is 200
+    And managed agent "bravo" received the forwarded request with a VP proving the Agent DID of the token's subject
+    And managed agent "bravo" received header "x-caller-did" with the Agent DID its identity proof names
+    And managed agent "bravo" received header "x-caller-identity-source" with value "gateway-computed"
+    And managed agent "bravo" received the forwarded request without the caller's own identity credential
+
+  Scenario: An MCP surface deriving the inbound identity from a JWT claim forwards no identity credential of a token caller's own
+    Given MCP surface "alpha" targets MCP server "bravo"
+    And the surface requires "JWT Bearer" source authentication
+    And the surface derives the inbound identity from a JWT claim
+    When the caller asks the MCP surface for available tools with a valid token and an identity credential of its own
+    Then the response status is 200
+    And MCP server "bravo" did not receive MCP _meta key "https://fabric.affinidi.io/extensions/agent-identity-credential/v1"
+
   Scenario: A surface deriving the inbound identity from a JWT claim gives a token caller beside an API key method its identity
     Given an A2A surface targeting managed agent "bravo"
     And the surface accepts "JWT Bearer" and "API Key" source authentication
