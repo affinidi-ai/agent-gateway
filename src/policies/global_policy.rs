@@ -569,11 +569,9 @@ impl GlobalPolicyManager {
             .filter(|p| p.defines_caller_rule)
         {
             let mut engine = p.engine.clone();
-            if engine
-                .set_input_json(&input_json)
-                .is_err()
-            {
+            if let Err(e) = engine.set_input_json(&input_json) {
                 if p.monitor_only {
+                    warn!(policy_id = %p.policy_id, plane = %plane, error = %e, "monitor-only appliance-wide caller rule could not read its input");
                     continue;
                 }
                 return Some(errored("Appliance-wide caller rule input error", Some(p)));
@@ -1307,9 +1305,7 @@ caller_deny contains "caller identity not proven" if {
         assert!(decision.allow, "{decision:?}");
     }
 
-    #[tokio::test]
-    async fn an_appliance_caller_rule_that_fails_to_evaluate_denies() {
-        let failing = r#"package gateway.policy
+    const FAILING_CALLER_RULE: &str = r#"package gateway.policy
 
 default allow := true
 
@@ -1317,7 +1313,22 @@ caller_deny contains msg if {
     msg := concat(", ", input.not_an_array)
 }
 "#;
-        let manager = appliance_gateway_set(&[("failing", failing, false)]).await;
+
+    #[tokio::test]
+    async fn a_monitor_only_appliance_caller_rule_that_fails_to_evaluate_does_not_deny() {
+        let manager = appliance_gateway_set(&[("failing", FAILING_CALLER_RULE, true)]).await;
+
+        let decision = manager
+            .evaluate_global_caller_rule(PLANE_GATEWAY, &serde_json::json!({ "not_an_array": 7 }))
+            .expect("the failing member defines a caller rule");
+
+        assert!(decision.allow, "{decision:?}");
+        assert!(!decision.error, "{decision:?}");
+    }
+
+    #[tokio::test]
+    async fn an_appliance_caller_rule_that_fails_to_evaluate_denies() {
+        let manager = appliance_gateway_set(&[("failing", FAILING_CALLER_RULE, false)]).await;
 
         let decision = manager
             .evaluate_global_caller_rule(PLANE_GATEWAY, &serde_json::json!({ "not_an_array": 7 }))

@@ -46,9 +46,11 @@ Feature: Gateway caller rule
 
   Scenario: A monitor-only appliance-wide caller rule does not refuse the caller
     Given an appliance-wide gateway policy "BDD monitor-only caller rule" has a monitor-only caller rule that refuses a caller without a verified identity
+    And the VP Audit Log keeps every audit event
     When the caller sends a request to the surface
     Then the response status is 200
     And managed agent "bravo" received the forwarded request
+    And the VP Audit Log records a gateway policy allow by the caller rule
 
   Scenario: A discovery read is not judged by the gateway caller rule
     Given the gateway has a caller rule that refuses a caller without a verified identity

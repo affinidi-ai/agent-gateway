@@ -12052,11 +12052,22 @@ async fn handle_fabric_request_inner(
             identity_hash: crate::surface_context::ExtensionIdentityContext::hash_field(&result.hash),
         });
 
-    let fabric_body_json: Option<serde_json::Value> = serde_json::from_slice(&body_bytes).ok();
-    let fabric_mcp_context: Option<crate::surface_context::McpContext> = if state
+    let policy_reads_request = state
         .surface
-        .channel_protocol()
-        == crate::config::ChannelProtocol::Mcp
+        .inbound_opa_enabled()
+        || gateway_caller_rule_defined(
+            state
+                .gateway_policy_manager
+                .as_deref(),
+        );
+    let fabric_body_json: Option<serde_json::Value> = policy_reads_request
+        .then(|| serde_json::from_slice(&body_bytes).ok())
+        .flatten();
+    let fabric_mcp_context: Option<crate::surface_context::McpContext> = if policy_reads_request
+        && state
+            .surface
+            .channel_protocol()
+            == crate::config::ChannelProtocol::Mcp
     {
         modern_mcp_context
             .clone()

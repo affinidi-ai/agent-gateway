@@ -870,7 +870,7 @@ surface policy runs. The caller gets the same answer as for a gateway deny: `403
 detail `Request blocked by gateway policy`, or `Request blocked by appliance-wide policy` when an
 appliance-wide caller rule refused it, never the reasons. On Fabric receive the sending gateway
 gets the same refusal as for a gateway deny on that path. A public discovery read skips the
-caller rule, as it skips surface policy.
+caller rule, as it skips surface policy; an appliance-wide gateway `allow` still judges it.
 
 Caller-rule decisions are recorded like gateway decisions, with scope `gateway`, plus
 `stage: "caller"` on the `policy_decision` record and `policy_stage` on the `policy_audit`
@@ -886,7 +886,7 @@ caller-rule result as `caller_rule` (`allow` and `reason`), beside its `allow`.
 | MCP Streamable HTTP `GET` and `DELETE` | As direct inbound | Not evaluated | Not evaluated |
 | MCP session-revision requests to `proxy://` MCP Targets | As direct inbound | Not evaluated: these requests leave before the caller's identity is resolved | `input.source_auth` and `input.agent` from the request's `_meta`, with no `input.extension_identity` |
 | Legacy SSE `GET /sse` on a `fabric://` MCP Target | As direct inbound | Not evaluated: it only opens the session; each message posted to it is judged as a Fabric send | Not evaluated |
-| Fabric send (a `fabric://` Target) | As direct inbound | The resolved caller, before the Access Point policy and before anything crosses Fabric | The Access Point policy sees the resolved caller in `input.extension_identity`; the Target's request policy keeps the target agent's card and the request body |
+| Fabric send (a `fabric://` Target) | As direct inbound | The resolved caller, after MCP tool policies, before the Access Point policy and before anything crosses Fabric | The Access Point policy sees the resolved caller in `input.extension_identity`; the Target's request policy keeps the target agent's card and the request body |
 | Fabric receive, including `proxy://` MCP Targets | `input.source_auth`, no `input.agent` or `input.extension_identity` | The caller this gateway extracted, before MCP tool policies and surface policy: `vp` with the connection issuer in `input.agent.identity_issuer_did` when a connection issuer presented it. It has `input.a2a` but no `input.identity_binding`, which is verified later, for surface policy | The caller resolved on this gateway, the only path that produces `vp` |
 | Outbound (Transit Point) | The managed agent in `input.extension_identity`, the end user in `input.transit` (see [Caller in Transit Point policy input](#caller-in-transit-point-policy-input)) | Not evaluated; `allow` already sees the resolved identity | As the gateway's `allow` |
 

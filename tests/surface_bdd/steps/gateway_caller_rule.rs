@@ -57,11 +57,20 @@ fn gateway_caller_rule_admits_only_caller_issued(world: &mut SurfaceWorld) {
     gateway_caller_rule_admits_only_issuer(world, caller_did);
 }
 
-#[then("the VP Audit Log records a gateway policy denial by the caller rule")]
-async fn vp_audit_log_records_caller_rule_denial(world: &mut SurfaceWorld) {
-    expect_vp_audit_record(world, "a gateway policy denial by the caller rule", |event| {
+#[then(regex = r"^the VP Audit Log records a gateway policy (denial|allow) by the caller rule$")]
+async fn vp_audit_log_records_caller_rule_decision(
+    world: &mut SurfaceWorld,
+    outcome: String,
+) {
+    let decision_value = if outcome == "denial" {
+        "deny"
+    } else {
+        "allow"
+    };
+    let description = format!("a gateway policy {outcome} by the caller rule");
+    expect_vp_audit_record(world, &description, |event| {
         let decision = &event["event"]["policy_decision"];
-        decision["scope"] == "gateway" && decision["decision"] == "deny" && decision["stage"] == "caller"
+        decision["scope"] == "gateway" && decision["decision"] == decision_value && decision["stage"] == "caller"
     })
     .await;
 }

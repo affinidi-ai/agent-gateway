@@ -15,8 +15,9 @@ changes:
         fields (did_verified, did_verification, identity_issuer_did). Any reason refuses the
         request as a gateway deny does, and no surface policy can admit it again; a policy
         without caller_deny behaves as before. It does not run on direct MCP session-revision
-        requests to proxy:// MCP Targets, MCP Streamable HTTP GET and DELETE, or Transit Points,
-        so surfaces on those paths still need their own rule. Its
+        requests to proxy:// MCP Targets, MCP Streamable HTTP GET and DELETE, the Legacy SSE
+        session open on a fabric:// MCP Target, or Transit Points, so surfaces on those paths
+        still need their own rule. Its
         decisions are recorded as gateway decisions with stage caller, the Capture view shows
         them in a caller rule slot, and the policy simulate endpoint returns its result as
         caller_rule.

@@ -234,10 +234,10 @@ token, which refuses rather than passing to policy) → rate limit → body extr
 over `[a2a] max_body_size`, or over `mcp_http.max_request_bytes` on MCP) → MCP
 wire validation and context → agent
 context → appliance-wide gateway policy → gateway OPA → AP2 gate → A2A version negotiation
-and request validation (A2A and AP2) (a `fabric://` Target leaves here: caller identity, the
-gateway caller rule, its own policy, MCP tool policies and gating for MCP, target authentication
-and credential delegation, delegated payment, fabric dispatch, then on the peer's answer the
-`tools/list` filter and its own response policy) →
+and request validation (A2A and AP2) (a `fabric://` Target leaves here: MCP tool policies for
+MCP, caller identity, the gateway caller rule, its own policy, MCP tool gating, target
+authentication and credential delegation, delegated payment, fabric dispatch, then on the peer's
+answer the `tools/list` filter and its own response policy) →
 forward-target egress check → body-size re-check (a body the gateway grew, and an
 MCP Access Point's body over `max_body_size`) → MCP tool
 policies → extension inspection → caller identity → gateway caller rule (appliance-wide,
