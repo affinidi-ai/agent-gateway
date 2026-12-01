@@ -1843,12 +1843,15 @@ async fn extract_caller_identity_inbound(
     mcp_binding: Option<&crate::surface_context::IdentityBindingContext>,
     peer_issuers: &crate::gateways::types::PeerIssuers,
     vc_issuer: Option<&Arc<crate::identity::VCIssuer>>,
-    recipient_did: Option<&str>,
+    recipient_did: &str,
     presented: &mut crate::identity::ssi::vp_replay::Presented,
-) -> (Option<String>, Option<String>, crate::surface_context::IdentityVerification) {
+) -> Result<
+    (Option<String>, Option<String>, crate::surface_context::IdentityVerification),
+    crate::identity::VpDomainRefusal,
+> {
     use crate::surface_context::IdentityVerification;
     if surface.channel_protocol() == crate::config::ChannelProtocol::Mcp {
-        return mcp_binding
+        return Ok(mcp_binding
             .map(|binding| {
                 let verification = if binding.verified {
                     IdentityVerification::Vp
@@ -1857,7 +1860,7 @@ async fn extract_caller_identity_inbound(
                 };
                 (Some(binding.agent_did.clone()), Some(binding.gateway_did.clone()), verification)
             })
-            .unwrap_or((None, None, IdentityVerification::Unverified));
+            .unwrap_or((None, None, IdentityVerification::Unverified)));
     }
     let mut caller_identity: Option<String> = None;
     // `Vp` only when the DID came from a presentation that verified and whose
@@ -1876,14 +1879,14 @@ async fn extract_caller_identity_inbound(
 
     if body_bytes.is_empty() {
         channel_info!(config_id, "GW2: Body is empty, cannot extract identity");
-        return (None, None, IdentityVerification::Unverified);
+        return Ok((None, None, IdentityVerification::Unverified));
     }
 
     let body_json = match serde_json::from_slice::<serde_json::Value>(body_bytes) {
         Ok(j) => j,
         Err(_) => {
             channel_info!(config_id, "GW2: Failed to parse body as JSON");
-            return (None, None, IdentityVerification::Unverified);
+            return Ok((None, None, IdentityVerification::Unverified));
         }
     };
     info!("GW2: Successfully parsed body as JSON, checking for extensions");
@@ -1950,6 +1953,10 @@ async fn extract_caller_identity_inbound(
                                 }
                             }
                             Err(e) => {
+                                if let Some(refusal) = e.downcast_ref::<crate::identity::VpDomainRefusal>() {
+                                    channel_warn!(config_id, "✗ GW2: VP refused: {:#} - the request is refused", e);
+                                    return Err(*refusal);
+                                }
                                 presentation_rejected = true;
                                 channel_warn!(
                                     config_id,
@@ -2045,6 +2052,14 @@ async fn extract_caller_identity_inbound(
                                 }
                             }
                             Err(e) => {
+                                if let Some(refusal) = e.downcast_ref::<crate::identity::VpDomainRefusal>() {
+                                    channel_warn!(
+                                        config_id,
+                                        "✗ GW2: Binding VP refused: {:#} - the request is refused",
+                                        e
+                                    );
+                                    return Err(*refusal);
+                                }
                                 presentation_rejected = true;
                                 channel_warn!(
                                     config_id,
@@ -2236,6 +2251,14 @@ async fn extract_caller_identity_inbound(
                             }
                         }
                         Err(e) => {
+                            if let Some(refusal) = e.downcast_ref::<crate::identity::VpDomainRefusal>() {
+                                channel_warn!(
+                                    config_id,
+                                    "✗ GW2: VP refused (from _meta): {:#} - the request is refused",
+                                    e
+                                );
+                                return Err(*refusal);
+                            }
                             presentation_rejected = true;
                             channel_warn!(
                                 config_id,
@@ -2277,7 +2300,7 @@ async fn extract_caller_identity_inbound(
         caller_identity_verification,
         presentation_rejected
     );
-    (caller_identity, caller_issuer_did, caller_identity_verification)
+    Ok((caller_identity, caller_issuer_did, caller_identity_verification))
 }
 
 async fn evaluate_gateway_policy_for_fabric(
@@ -3000,16 +3023,22 @@ async fn enrich_and_evaluate_surface_policies(
             )
             .await;
             let binding_trace_id = crate::observability::policy_audit::current_span_trace_id();
-            crate::observability::identity_binding_audit::audit_extraction(
-                &crate::audit::request_events::RequestFacts {
-                    surface_id: config_id,
-                    channel_name: &surface.name,
-                    trace_id: binding_trace_id.as_deref(),
-                    via_fabric: true,
-                },
-                None,
-                &binding_result,
-            );
+            let binding_facts = crate::audit::request_events::RequestFacts {
+                surface_id: config_id,
+                channel_name: &surface.name,
+                trace_id: binding_trace_id.as_deref(),
+                via_fabric: true,
+            };
+            crate::observability::identity_binding_audit::audit_extraction(&binding_facts, None, &binding_result);
+            if let Err(crate::protocols::extensions::BindingVpError {
+                refusal: Some(crate::identity::ssi::vp_replay::PresentationRefusal::Receiver(refusal)),
+                ..
+            }) = &binding_result
+            {
+                channel_warn!(config_id, "GW2: Identity binding VP refused: {}", refusal);
+                record_receiver_refusal(&binding_facts, *refusal);
+                return Err(ForwardRefusal::PresentationRefused);
+            }
             // When an inbound identity-binding VP verified, also record it in the
             // delegation audit log so the *received* VP (carrying any
             // workloadBinding) surfaces as a `vp_injected` event on the Audit
@@ -4715,6 +4744,25 @@ fn resolved_variant_alias(
         .or_else(|| streamed_alias.map(str::to_string))
 }
 
+/// Counts and records a Fabric request refused with `422` because its agent
+/// presentation names no receiver of the Connection Point it arrived on.
+fn record_receiver_refusal(
+    facts: &crate::audit::request_events::RequestFacts<'_>,
+    refusal: crate::identity::VpDomainRefusal,
+) {
+    crate::identity::ssi::vp_replay::track_refusal(
+        crate::identity::ssi::vp_replay::FLOW_FABRIC_REQUEST,
+        refusal.into(),
+    );
+    crate::audit::request_events::request_rejected(
+        facts,
+        crate::audit::request_events::RejectionStage::Admission,
+        crate::audit::request_events::RejectionReason::ExtensionRejected,
+        axum::http::StatusCode::UNPROCESSABLE_ENTITY.as_u16(),
+        None,
+    );
+}
+
 /// What a request received over the fabric needs to be charged, just before it is
 /// dispatched.
 #[derive(Clone, Copy)]
@@ -5643,13 +5691,18 @@ async fn process_charged_forward_request(
             Ok(binding) => binding,
             Err(error) => {
                 channel_warn!(config_id, "Invalid MCP identity presentation: {}", error);
-                crate::audit::request_events::request_rejected(
-                    &audit_facts,
-                    crate::audit::request_events::RejectionStage::Admission,
-                    crate::audit::request_events::RejectionReason::ExtensionRejected,
-                    422,
-                    None,
-                );
+                match error.refusal {
+                    Some(crate::identity::ssi::vp_replay::PresentationRefusal::Receiver(refusal)) => {
+                        record_receiver_refusal(&audit_facts, refusal);
+                    }
+                    _ => crate::audit::request_events::request_rejected(
+                        &audit_facts,
+                        crate::audit::request_events::RejectionStage::Admission,
+                        crate::audit::request_events::RejectionReason::ExtensionRejected,
+                        422,
+                        None,
+                    ),
+                }
                 return axum_response_to_forward_result(crate::a2a::create_error_response(axum::http::StatusCode::UNPROCESSABLE_ENTITY, "Invalid MCP identity presentation")).await;
             }
         };
@@ -5910,7 +5963,7 @@ async fn process_charged_forward_request(
         .map(|binding| binding.presented.clone())
         .unwrap_or_default();
     let (caller_identity, caller_issuer_did, caller_identity_verification) =
-        Box::pin(extract_caller_identity_inbound(
+        match Box::pin(extract_caller_identity_inbound(
             &surface,
             channel_id,
             config_id,
@@ -5919,10 +5972,19 @@ async fn process_charged_forward_request(
             mcp_verified_binding.as_ref(),
             &peer_issuers,
             GLOBAL_VC_ISSUER.get(),
-            Some(receiving_did),
+            receiving_did,
             &mut presented,
         ))
-        .await;
+        .await
+        {
+            Ok(identity) => identity,
+            Err(refusal) => {
+                record_receiver_refusal(&audit_facts, refusal);
+                return ForwardRefusal::PresentationRefused
+                    .into_forward_response(&body_bytes)
+                    .await;
+            }
+        };
 
     if let Err(refusal) = enforce_gateway_caller_rule_for_fabric(
         &surface,
@@ -10637,6 +10699,126 @@ mod tests {
         (result, decisions)
     }
 
+    /// Runs the Fabric surface-policy stage, which verifies the request's
+    /// identity binding presentation, on an A2A request whose binding extension
+    /// carries `presentation`. Returns its result, with the `request_rejected`
+    /// records it wrote.
+    async fn gate_binding_presentation(
+        presentation: &crate::identity::test_helpers::SignedAgentPresentation
+    ) -> (
+        Result<bytes::Bytes, ForwardRefusal>,
+        Vec<(crate::audit::request_events::RejectionStage, crate::audit::request_events::RejectionReason)>,
+        bool,
+    ) {
+        init_vc_issuer(presentation.issuer.clone(), None).await;
+        let body = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "message/send",
+            "params": { "message": { "role": "user", "parts": [],
+                "extensions": [BINDING_EXT],
+                "metadata": { BINDING_EXT: { "verifiablePresentation": presentation.presentation.to_string() } } } }
+        }))
+        .unwrap();
+        let peer_issuers = connection_of(&presentation.issuer_did);
+        let (result, events) = crate::audit::producer::capture(Box::pin(enrich_and_evaluate_surface_policies(
+            None,
+            None,
+            &gated_surface(false),
+            "gated",
+            "gated",
+            "POST",
+            "/rpc",
+            &bytes::Bytes::from(body),
+            None,
+            Some("did:web:peer.example".into()),
+            None,
+            None,
+            crate::surface_context::IdentityVerification::Unverified,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &peer_issuers,
+            None,
+            Some(RECEIVING_CONNECTION_POINT_DID),
+            &mut Default::default(),
+        )))
+        .await;
+        let verified = events.iter().any(|event| {
+            matches!(event.event, crate::delegation_vault::audit::DelegationAuditAction::IdentityBindingVerified { .. })
+        });
+        let rejected = events
+            .into_iter()
+            .filter_map(|event| match event.event {
+                crate::delegation_vault::audit::DelegationAuditAction::RequestRejected { stage, reason, .. } => {
+                    Some((stage, reason))
+                }
+                _ => None,
+            })
+            .collect();
+        (result, rejected, verified)
+    }
+
+    #[tokio::test]
+    async fn the_fabric_gate_refuses_a_misaddressed_binding_presentation_with_422() {
+        use crate::audit::request_events::{RejectionReason, RejectionStage};
+        let refused_count = |reason: &str| {
+            crate::metrics::backends::prometheus::VP_PRESENTATION_REFUSED
+                .with_label_values(&[crate::identity::ssi::vp_replay::FLOW_FABRIC_REQUEST, reason])
+                .get()
+        };
+        let reasons = ["domain_missing", "domain_wrong", "domain_label"];
+        let before = reasons.map(refused_count);
+        for (domain, _) in misaddressed_domains() {
+            let signed = presentation_naming(domain).await;
+            let (result, rejected, _) = gate_binding_presentation(&signed).await;
+
+            let Err(refusal) = result else {
+                panic!("{domain:?}: a misaddressed binding presentation must refuse the request");
+            };
+            assert!(matches!(refusal, ForwardRefusal::PresentationRefused), "{domain:?}: {refusal:?}");
+            match refusal
+                .into_forward_response(b"")
+                .await
+            {
+                ProcessingResult::RequiresResponse { response_body, .. } => {
+                    assert_eq!(response_body["status"], 422, "{domain:?}");
+                }
+                other => panic!("expected a forward-response, got {other:?}"),
+            }
+            assert_eq!(rejected, vec![(RejectionStage::Admission, RejectionReason::ExtensionRejected)], "{domain:?}");
+        }
+        let after = reasons.map(refused_count);
+        assert_eq!(
+            [after[0] - before[0], after[1] - before[1], after[2] - before[2]],
+            [1, 2, 2],
+            "one missing, two foreign and two label domains are counted on fabric_request"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_fabric_gate_admits_a_binding_presentation_addressed_to_the_receiving_connection_point() {
+        let signed = presentation_naming(Some(RECEIVING_CONNECTION_POINT_DID)).await;
+        let (result, rejected, verified) = gate_binding_presentation(&signed).await;
+
+        assert!(result.is_ok(), "{result:?}");
+        assert!(rejected.is_empty(), "{rejected:?}");
+        assert!(verified, "the binding verified and is recorded as such");
+    }
+
+    #[tokio::test]
+    async fn the_fabric_gate_drops_a_binding_presentation_that_fails_for_another_reason() {
+        let mut signed = presentation_naming(Some(RECEIVING_CONNECTION_POINT_DID)).await;
+        signed.presentation["proof"]["proofValue"] =
+            serde_json::json!("z11111111111111111111111111111111111111111111111111111111111111111111");
+        let (result, rejected, verified) = gate_binding_presentation(&signed).await;
+
+        assert!(!verified, "no binding is recorded as verified");
+        assert!(result.is_ok(), "the request goes on to policy without a binding: {result:?}");
+        assert!(rejected.is_empty(), "{rejected:?}");
+    }
+
     fn denied_status(result: &Result<bytes::Bytes, ProcessingResult>) -> serde_json::Value {
         match result {
             Err(ProcessingResult::RequiresResponse { response_body, .. }) => response_body["status"].clone(),
@@ -11293,32 +11475,63 @@ mod tests {
     const RAW_IDENTITY_EXT: &str = crate::config::AFFINIDI_AGENT_IDENTITY_EXTENSION;
     const RECEIVING_CONNECTION_POINT_DID: &str = "did:example:receiving-cp";
 
-    async fn inbound_caller_identity(
+    type InboundIdentity = (Option<String>, Option<String>, IdentityVerification);
+
+    async fn try_inbound_identity_for_body(
+        body: &serde_json::Value,
+        peer_issuers: &crate::gateways::types::PeerIssuers,
+        vc_issuer: Option<&Arc<crate::identity::VCIssuer>>,
+    ) -> Result<InboundIdentity, crate::identity::VpDomainRefusal> {
+        extract_caller_identity_inbound(
+            &a2a_surface(),
+            "channel-1",
+            "cfg-1",
+            &serde_json::to_vec(body).unwrap(),
+            None,
+            None,
+            peer_issuers,
+            vc_issuer,
+            RECEIVING_CONNECTION_POINT_DID,
+            &mut Default::default(),
+        )
+        .await
+    }
+
+    async fn try_inbound_caller_identity(
         extensions: &[&str],
         metadata: serde_json::Value,
         peer_issuers: &crate::gateways::types::PeerIssuers,
         vc_issuer: Option<&Arc<crate::identity::VCIssuer>>,
-    ) -> (Option<String>, Option<String>, IdentityVerification) {
+    ) -> Result<InboundIdentity, crate::identity::VpDomainRefusal> {
         let body = serde_json::json!({
             "jsonrpc": "2.0",
             "id": "1",
             "method": "message/send",
             "params": { "message": { "role": "user", "parts": [], "extensions": extensions, "metadata": metadata } }
         });
-        extract_caller_identity_inbound(
-            &a2a_surface(),
-            "channel-1",
-            "cfg-1",
-            &serde_json::to_vec(&body).unwrap(),
-            None,
-            None,
-            peer_issuers,
-            vc_issuer,
-            Some(RECEIVING_CONNECTION_POINT_DID),
-            &mut Default::default(),
-        )
-        .await
+        try_inbound_identity_for_body(&body, peer_issuers, vc_issuer).await
     }
+
+    async fn inbound_caller_identity(
+        extensions: &[&str],
+        metadata: serde_json::Value,
+        peer_issuers: &crate::gateways::types::PeerIssuers,
+        vc_issuer: Option<&Arc<crate::identity::VCIssuer>>,
+    ) -> InboundIdentity {
+        try_inbound_caller_identity(extensions, metadata, peer_issuers, vc_issuer)
+            .await
+            .expect("the presentation is not refused for its receiver")
+    }
+
+    fn connection_of(issuer_did: &str) -> crate::gateways::types::PeerIssuers {
+        crate::gateways::types::PeerIssuers {
+            attested: Some(issuer_did.to_string()),
+            trusted: Vec::new(),
+            require_addressed_presentations: false,
+        }
+    }
+
+    const BINDING_EXT: &str = crate::config::AFFINIDI_AGENT_IDENTITY_BINDING_EXTENSION;
 
     async fn audit_record(
         issuer: &crate::identity::VCIssuer,
@@ -11381,12 +11594,9 @@ mod tests {
 
     #[tokio::test]
     async fn presentation_from_a_connection_issuer_is_attributed_as_verified() {
-        let signed = crate::identity::test_helpers::signed_agent_presentation().await;
-        let connection = crate::gateways::types::PeerIssuers {
-            attested: Some(signed.issuer_did.clone()),
-            trusted: Vec::new(),
-            require_addressed_presentations: false,
-        };
+        let signed =
+            crate::identity::test_helpers::signed_agent_presentation_bound_to(RECEIVING_CONNECTION_POINT_DID).await;
+        let connection = connection_of(&signed.issuer_did);
         let (identity, issuer_did, verification) = inbound_caller_identity(
             &[CREDENTIAL_EXT],
             serde_json::json!({
@@ -11404,6 +11614,156 @@ mod tests {
                 .await
                 .verified
         );
+    }
+
+    /// A signed presentation whose proof names `domain` (none when `None`).
+    async fn presentation_naming(domain: Option<&str>) -> crate::identity::test_helpers::SignedAgentPresentation {
+        match domain {
+            Some(domain) => crate::identity::test_helpers::signed_agent_presentation_bound_to(domain).await,
+            None => crate::identity::test_helpers::signed_agent_presentation().await,
+        }
+    }
+
+    /// The domains a Fabric request's presentation may name that are not the
+    /// receiving Connection Point, with the refusal each one earns.
+    fn misaddressed_domains() -> [(Option<&'static str>, crate::identity::VpDomainRefusal); 5] {
+        use crate::identity::VpDomainRefusal;
+        [
+            (None, VpDomainRefusal::Missing),
+            (Some("did:example:another-cp"), VpDomainRefusal::Wrong),
+            (Some("https://target.example"), VpDomainRefusal::Wrong),
+            (Some("urn:agent-gateway:label:answer"), VpDomainRefusal::Label),
+            (Some(crate::identity::vc_issuer::AUDIT_ONLY_VP_DOMAIN), VpDomainRefusal::Label),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_misaddressed_credential_extension_presentation_refuses_the_request() {
+        for (domain, expected) in misaddressed_domains() {
+            let signed = presentation_naming(domain).await;
+            let refused = try_inbound_caller_identity(
+                &[CREDENTIAL_EXT],
+                serde_json::json!({
+                    CREDENTIAL_EXT: { "did": signed.holder_did, "verifiablePresentation": signed.presentation.to_string() },
+                }),
+                &connection_of(&signed.issuer_did),
+                Some(&signed.issuer),
+            )
+            .await;
+            assert_eq!(refused.err(), Some(expected), "{domain:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_misaddressed_binding_extension_presentation_refuses_the_request() {
+        for (domain, expected) in misaddressed_domains() {
+            let signed = presentation_naming(domain).await;
+            let refused = try_inbound_caller_identity(
+                &[BINDING_EXT],
+                serde_json::json!({
+                    BINDING_EXT: { "verifiablePresentation": signed.presentation.to_string() },
+                }),
+                &connection_of(&signed.issuer_did),
+                Some(&signed.issuer),
+            )
+            .await;
+            assert_eq!(refused.err(), Some(expected), "{domain:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_misaddressed_meta_presentation_refuses_the_request() {
+        for (domain, expected) in misaddressed_domains() {
+            let signed = presentation_naming(domain).await;
+            let body = serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "_meta": { crate::config::MCP_AGENT_IDENTITY_CREDENTIAL_KEY: {
+                    "did": signed.holder_did, "verifiablePresentation": signed.presentation.to_string(),
+                } } }
+            });
+            let refused =
+                try_inbound_identity_for_body(&body, &connection_of(&signed.issuer_did), Some(&signed.issuer)).await;
+            assert_eq!(refused.err(), Some(expected), "{domain:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_presentation_addressed_to_the_receiving_connection_point_is_admitted_at_every_site() {
+        let signed =
+            crate::identity::test_helpers::signed_agent_presentation_bound_to(RECEIVING_CONNECTION_POINT_DID).await;
+        let connection = connection_of(&signed.issuer_did);
+        let presentation = signed
+            .presentation
+            .to_string();
+        let bodies = [
+            serde_json::json!({ "params": { "message": { "extensions": [CREDENTIAL_EXT], "metadata": {
+                CREDENTIAL_EXT: { "did": signed.holder_did, "verifiablePresentation": presentation },
+            } } } }),
+            serde_json::json!({ "params": { "message": { "extensions": [BINDING_EXT], "metadata": {
+                BINDING_EXT: { "verifiablePresentation": presentation },
+            } } } }),
+            serde_json::json!({ "params": { "_meta": { crate::config::MCP_AGENT_IDENTITY_CREDENTIAL_KEY: {
+                "did": signed.holder_did, "verifiablePresentation": presentation,
+            } } } }),
+        ];
+        for body in bodies {
+            let (identity, _, verification) = try_inbound_identity_for_body(&body, &connection, Some(&signed.issuer))
+                .await
+                .expect("a correctly addressed presentation is not refused");
+            assert_eq!(identity.as_deref(), Some(signed.holder_did.as_str()), "{body}");
+            assert_eq!(verification, IdentityVerification::Vp, "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_misaddressed_presentation_from_an_untrusted_issuer_refuses_before_issuer_attribution() {
+        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("did:example:another-cp").await;
+        let refused = try_inbound_caller_identity(
+            &[CREDENTIAL_EXT],
+            serde_json::json!({
+                CREDENTIAL_EXT: { "did": signed.holder_did, "verifiablePresentation": signed.presentation.to_string() },
+            }),
+            &peer_issuers(&[]),
+            Some(&signed.issuer),
+        )
+        .await;
+        assert_eq!(refused.err(), Some(crate::identity::VpDomainRefusal::Wrong));
+    }
+
+    #[tokio::test]
+    async fn a_relayed_presentation_naming_another_receiver_is_still_admitted() {
+        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("did:example:another-cp").await;
+        let (identity, issuer_did, verification) = inbound_caller_identity(
+            &[CREDENTIAL_EXT],
+            serde_json::json!({
+                CREDENTIAL_EXT: { "did": signed.holder_did, "verifiablePresentation": signed.presentation.to_string() },
+            }),
+            &peer_issuers(&[signed.issuer_did.as_str()]),
+            Some(&signed.issuer),
+        )
+        .await;
+        assert_eq!(identity.as_deref(), Some(signed.holder_did.as_str()));
+        assert_eq!(issuer_did.as_deref(), Some(signed.issuer_did.as_str()));
+        assert_eq!(verification, IdentityVerification::Vp);
+    }
+
+    #[tokio::test]
+    async fn a_binding_extension_that_fails_verification_for_another_reason_yields_no_identity() {
+        let signed =
+            crate::identity::test_helpers::signed_agent_presentation_bound_to(RECEIVING_CONNECTION_POINT_DID).await;
+        let mut tampered = signed.presentation.clone();
+        tampered["proof"]["proofValue"] =
+            serde_json::json!("z11111111111111111111111111111111111111111111111111111111111111111111");
+        let (identity, issuer_did, verification) = inbound_caller_identity(
+            &[BINDING_EXT],
+            serde_json::json!({ BINDING_EXT: { "verifiablePresentation": tampered.to_string() } }),
+            &connection_of(&signed.issuer_did),
+            Some(&signed.issuer),
+        )
+        .await;
+        assert_eq!(identity, None, "a bad signature drops the identity and the request goes to policy");
+        assert_eq!(issuer_did, None);
+        assert_eq!(verification, IdentityVerification::Unverified);
     }
 
     #[tokio::test]
@@ -11429,30 +11789,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn presentation_bound_to_another_recipient_yields_no_identity() {
+    async fn presentation_bound_to_a_target_refuses_the_request() {
         let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("https://target.example").await;
-        let connection = crate::gateways::types::PeerIssuers {
-            attested: Some(signed.issuer_did.clone()),
-            trusted: Vec::new(),
-            require_addressed_presentations: false,
-        };
-        let (identity, issuer_did, verification) = inbound_caller_identity(
+        let refused = try_inbound_caller_identity(
             &[CREDENTIAL_EXT],
             serde_json::json!({
                 CREDENTIAL_EXT: { "did": signed.holder_did, "verifiablePresentation": signed.presentation.to_string() },
             }),
-            &connection,
+            &connection_of(&signed.issuer_did),
             Some(&signed.issuer),
         )
         .await;
-        assert_eq!(identity, None, "a presentation minted for a Target must not identify a fabric caller");
-        assert_eq!(issuer_did, None);
-        assert_eq!(verification, IdentityVerification::Unverified);
+        assert_eq!(
+            refused.err(),
+            Some(crate::identity::VpDomainRefusal::Wrong),
+            "a presentation minted for a Target must not identify a fabric caller"
+        );
     }
 
     #[tokio::test]
     async fn presentation_from_a_foreign_issuer_yields_no_identity_and_no_fallback() {
-        let signed = crate::identity::test_helpers::signed_agent_presentation().await;
+        let signed =
+            crate::identity::test_helpers::signed_agent_presentation_bound_to(RECEIVING_CONNECTION_POINT_DID).await;
         let (identity, issuer_did, verification) = inbound_caller_identity(
             &[CREDENTIAL_EXT, RAW_IDENTITY_EXT],
             serde_json::json!({

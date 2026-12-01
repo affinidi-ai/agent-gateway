@@ -79,10 +79,13 @@ changes:
         one), and the gateway DID or one of its `alsoKnownAs` aliases at the token exchange. A
         missing domain, a reserved label, a value that is not a DID or an http(s) origin, or
         another receiver refuses the request with 422 at an Access Point, and a token exchange
-        with `invalid_grant`. Over Fabric the receiving Connection Point DID is checked as before,
-        and a presentation with no domain is still accepted. The agent card presentation is not
-        checked. Migration: third-party agents must set `domain` to the Access Point's origin or
-        the gateway DID, and keep presentation lifetimes at five minutes or less.
+        with `invalid_grant`. Over Fabric a presentation must name the receiving Connection Point
+        DID: a missing, foreign or label domain refuses the request with 422 before the Target is
+        called, also when its issuer is not one the connection trusts, except a relayed
+        presentation from an issuer the connection trusts. A trusted Fabric answer whose
+        presentation names no receiver of the calling Connection Point is refused with 502. The agent card presentation is not checked. Migration:
+        third-party agents must set `domain` to the Access Point's origin or the gateway DID, and
+        keep presentation lifetimes at five minutes or less.
     - timestamp: '2026-11-27T18:00:00Z'
       title: Accept each agent presentation once at this gateway
       description: >-

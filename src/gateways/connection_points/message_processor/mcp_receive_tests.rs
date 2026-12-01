@@ -1419,7 +1419,7 @@ async fn fabric_consent_flow() {
             holder_did: Cow::Borrowed(&holder_did),
             verifiable_credentials: Cow::Owned(vec![credential]),
             challenge: None,
-            domain: None,
+            domain: Some(Cow::Borrowed("did:example:receiver")),
             proof_purpose: ssi::verification_methods::ProofPurpose::Assertion,
         }))
         .await
@@ -5533,4 +5533,123 @@ async fn card_location_target_credential_flow() {
             })
             .await;
     }
+}
+
+/// An agent presentation in the `_meta` of an MCP request received over Fabric
+/// must name the Connection Point it arrived on: one that names none, another
+/// receiver or a label is refused with `422` before the Target is called.
+#[tokio::test]
+async fn fabric_mcp_presentation_must_name_the_receiving_connection_point() {
+    if super::fabric_transit_tests::ran_in_child("AG_MCP_RECEIVE_PRESENTATION_CHILD").await {
+        return;
+    }
+    const RECEIVING_DID: &str = "did:web:receiver.example";
+    let cases = [
+        (None, false),
+        (Some("did:web:another-receiver.example"), false),
+        (Some("urn:agent-gateway:label:proxy"), false),
+        (Some(crate::identity::vc_issuer::AUDIT_ONLY_VP_DOMAIN), false),
+        (Some(RECEIVING_DID), true),
+    ];
+    let mut presentations = Vec::new();
+    for (domain, _) in cases {
+        presentations.push(match domain {
+            Some(domain) => crate::identity::test_helpers::signed_agent_presentation_bound_to(domain).await,
+            None => crate::identity::test_helpers::signed_agent_presentation().await,
+        });
+    }
+    let sender_did = |index: usize| format!("did:web:sender-{index}.example");
+    let peers: Vec<Gateway> = presentations
+        .iter()
+        .enumerate()
+        .map(|(index, signed)| remote_peer(&sender_did(index), Some(&signed.issuer_did), &[]))
+        .collect();
+    let temp_dir = tempfile::tempdir().unwrap();
+    let _issuer_dir = install_listener_manager_with_peers(temp_dir.path(), &peers).await;
+    super::init_vc_issuer(
+        presentations[0]
+            .issuer
+            .clone(),
+        None,
+    )
+    .await;
+    let target = MockServer::start_with_response(json!({"jsonrpc": "2.0", "id": "p", "result": {}}).to_string()).await;
+    let storage_path = temp_dir
+        .path()
+        .join("surfaces");
+    let surface: AgentSurface = serde_json::from_value(json!({
+        "surface_id": "fabric-mcp-presentation",
+        "name": "Fabric MCP presentation",
+        "access_point": { "listen_address": "127.0.0.1:8080", "route": "/mcp", "protocol": "mcp" },
+        "target": { "endpoint": format!("http://{}", target.addr) }
+    }))
+    .unwrap();
+    FileSystemAgentSurfaceStore::new(storage_path.clone())
+        .await
+        .unwrap()
+        .save(&surface)
+        .await
+        .unwrap();
+
+    let refused_count = |reason: &str| {
+        crate::metrics::backends::prometheus::VP_PRESENTATION_REFUSED
+            .with_label_values(&[crate::identity::ssi::vp_replay::FLOW_FABRIC_REQUEST, reason])
+            .get()
+    };
+    let reasons = ["domain_missing", "domain_wrong", "domain_label"];
+    let before = reasons.map(refused_count);
+    let mut admitted = 0;
+    for (index, ((domain, addressed), signed)) in cases
+        .into_iter()
+        .zip(&presentations)
+        .enumerate()
+    {
+        let body = json!({"jsonrpc": "2.0", "id": "p", "method": "tools/list", "params": {"_meta": {
+            crate::config::MCP_AGENT_IDENTITY_CREDENTIAL_KEY: {
+                "did": signed.holder_did, "verifiablePresentation": signed.presentation.to_string()
+            }
+        }}});
+        let message = ReceivedMessage::new(
+            "receiver-connection".to_string(),
+            "receiver-gateway".to_string(),
+            MessageType::ForwardRequest.to_string(),
+            uuid::Uuid::new_v4().to_string(),
+            None,
+            Some(sender_did(index)),
+            vec![RECEIVING_DID.to_string()],
+            None,
+            Some(super::super::envelope_replay::now_secs() + 60),
+            json!({
+                "channel_id": surface.surface_id, "method": "POST", "path": "/mcp",
+                "headers": {"MCP-Protocol-Version": MCP_LEGACY_VERSION}, "body": body
+            }),
+            MessageMetadata {
+                encrypted: true,
+                authenticated: true,
+                from_key: None,
+                extra: Value::Null,
+            },
+        )
+        .with_context("agent_surface_storage_path", json!(storage_path));
+        let (forward_response, _) = receive(&message).await;
+        if addressed {
+            admitted += 1;
+            assert_eq!(forward_response["status"], 200, "{domain:?}");
+        } else {
+            assert_eq!(forward_response["status"], 422, "{domain:?}");
+        }
+        assert_eq!(
+            target
+                .request_count
+                .load(Ordering::SeqCst),
+            admitted,
+            "{domain:?}: only the correctly addressed request reaches the Target"
+        );
+    }
+    let after = reasons.map(refused_count);
+    assert_eq!(
+        [after[0] - before[0], after[1] - before[1], after[2] - before[2]],
+        [1, 1, 2],
+        "one missing, one foreign and two label domains are counted on fabric_request"
+    );
 }

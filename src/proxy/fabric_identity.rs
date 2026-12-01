@@ -522,6 +522,7 @@ async fn record_response_presentation(
     };
     let mut attribution = attribute_response_presentation(presentation, &peer_issuers, facts.channel_name);
     if attribution == ResponseAttribution::Verified
+        && let Some(recipient_did) = recipient_did
         && let Err(error) = crate::identity::vc_issuer::check_presentation_audience(
             &presentation.domains,
             Some(&presentation.issuer_did),
@@ -963,6 +964,40 @@ mod tests {
         .await;
 
         assert!(matches!(attribution, ResponseAttribution::Unaddressed(_)), "{attribution:?}");
+        assert_eq!(events.len(), 1, "{events:?}");
+        match &events[0].event {
+            DelegationAuditAction::IdentityBindingFailed { outcome, .. } => {
+                assert_eq!(*outcome, crate::audit::events::IdentityBindingFailure::Invalid);
+            }
+            other => panic!("expected IdentityBindingFailed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_domainless_answer_from_the_answering_gateway_is_unaddressed() {
+        use crate::delegation_vault::audit::DelegationAuditAction;
+        let signed = crate::identity::test_helpers::signed_agent_presentation().await;
+        let selector = Some(&signed.issuer);
+        let presentation = presented(&credential_response(&signed.presentation), selector).await;
+        let root = tempfile::tempdir().unwrap();
+        let (manager, gateway_id, _issuer_dir) = manager_with_peer(root.path(), &signed.issuer_did).await;
+
+        let (attribution, events) = crate::audit::producer::capture(record_response_presentation(
+            &presentation,
+            connection(Some(manager), &gateway_id, Some("did:example:local-cp")),
+            &surface(),
+            &facts(),
+            None,
+        ))
+        .await;
+
+        assert!(matches!(attribution, ResponseAttribution::Unaddressed(_)), "{attribution:?}");
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event.event, DelegationAuditAction::IdentityBindingVerified { .. })),
+            "{events:?}"
+        );
         assert_eq!(events.len(), 1, "{events:?}");
         match &events[0].event {
             DelegationAuditAction::IdentityBindingFailed { outcome, .. } => {

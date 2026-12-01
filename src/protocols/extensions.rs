@@ -1309,7 +1309,7 @@ pub async fn verify_mcp_metadata_identity(
     issuer_anchor: Option<&crate::gateways::types::PeerIssuers>,
     recipient_did: Option<&str>,
     receivers: &crate::identity::ExpectedReceivers,
-) -> Result<Option<crate::surface_context::IdentityBindingContext>, String> {
+) -> Result<Option<crate::surface_context::IdentityBindingContext>, BindingVpError> {
     let selector = issuer
         .map(|issuer| crate::identity::IdentitySelector::new(&serde_json::json!({}), issuer.clone()).map(Arc::new))
         .transpose()
@@ -1329,7 +1329,7 @@ pub async fn verify_mcp_metadata_identity(
         issuer_anchor.and_then(|anchor| anchor.attested.as_deref()),
         &result,
     );
-    result.map_err(|error| error.detail)
+    result
 }
 
 async fn verify_identity_binding_presentation(
@@ -1355,10 +1355,19 @@ async fn verify_identity_binding_presentation(
     };
 
     let vc_issuer = selector.get_vc_issuer();
-    match vc_issuer
-        .verify_agent_presentation_for(vp_jwt, recipient_did, issuer_anchor)
-        .await
-    {
+    let verification = match recipient_did {
+        Some(recipient_did) => {
+            vc_issuer
+                .verify_agent_presentation_for(vp_jwt, recipient_did, issuer_anchor)
+                .await
+        }
+        None => {
+            vc_issuer
+                .verify_agent_presentation_full(vp_jwt)
+                .await
+        }
+    };
+    match verification {
         Ok(verified) => {
             if let Err(refusal) = receivers.check(&verified.domains) {
                 warn!(channel = channel_name, error = %refusal, "Identity binding VP names no receiver of this gateway");
