@@ -191,10 +191,11 @@ pub(super) fn filter_direct_tools_list(
     );
 }
 
-/// The direct caller as the managed agent and its response policy are told:
-/// the identity source comes from caller-presented metadata, not from the
+/// The direct caller as the response policy and the transit token see it: the
+/// identity source comes from caller-presented metadata, not from the
 /// channel's own DID:webvh identity, which represents the managed agent or
-/// gateway.
+/// gateway. The caller-info headers come from
+/// [`crate::proxy::caller_identity::CallerIdentity::for_target`] instead.
 pub(super) fn direct_caller_identity(
     agent_context: Option<&crate::surface_context::AgentContext>,
     extension_identity: Option<&crate::surface_context::ExtensionIdentityContext>,

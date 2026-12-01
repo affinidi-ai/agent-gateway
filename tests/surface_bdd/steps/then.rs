@@ -2440,6 +2440,34 @@ fn named_mcp_server_received_header(
     );
 }
 
+#[then(expr = "MCP server {string} received header {string} with the Agent DID its identity proof names")]
+fn named_mcp_server_received_header_with_the_proven_agent_did(
+    world: &mut SurfaceWorld,
+    server_name: String,
+    header_name: String,
+) {
+    let context = format!("MCP server '{server_name}'");
+    let request = get_mcp_request_for_actor(world, &server_name);
+    let did = get_did_from_mcp_binding_request(request, &context);
+    assert_collaborator_header_value(&request.headers, &header_name, &did, &context);
+}
+
+#[then(
+    expr = "MCP server {string} received the forwarded request with a VP proving the Agent DID of the token's subject"
+)]
+fn named_mcp_server_received_a_binding_vp_for_the_token_subject(
+    world: &mut SurfaceWorld,
+    server_name: String,
+) {
+    let context = format!("MCP server '{server_name}'");
+    let request = get_mcp_request_for_actor(world, &server_name);
+    assert_binding_vp_identifies(
+        &get_mcp_binding_extension(request, &context),
+        &context,
+        &[("credential_type", "jwt_claim"), ("claim", "sub"), ("value", "test-user")],
+    );
+}
+
 #[then(expr = "MCP server {string} received the discovery read without header {string}")]
 fn named_mcp_server_received_the_discovery_read_without_header(
     world: &mut SurfaceWorld,
@@ -3191,7 +3219,14 @@ fn assert_managed_agent_vp_identifies(
 ) {
     let request = get_observed_request_for_actor(world, agent_name, TargetActorKind::ManagedAgent);
     let context = format!("managed agent '{agent_name}'");
-    let binding = get_a2a_binding_extension(request, &context);
+    assert_binding_vp_identifies(&get_a2a_binding_extension(request, &context), &context, expected);
+}
+
+fn assert_binding_vp_identifies(
+    binding: &serde_json::Value,
+    context: &str,
+    expected: &[(&str, &str)],
+) {
     let vp = &binding["verifiablePresentation"];
     assert!(is_valid_vp(vp), "{context} identity-binding VP should be valid, got: {vp}");
     let subject = first_credential_subject_from_vp(vp);
@@ -3263,6 +3298,21 @@ fn named_managed_agent_received_no_caller_identity(
     }
 }
 
+#[then(expr = "managed agent {string} received the forwarded request without the caller's own identity credential")]
+fn named_managed_agent_received_no_caller_identity_credential(
+    world: &mut SurfaceWorld,
+    agent_name: String,
+) {
+    let request = get_observed_request_for_actor(world, &agent_name, TargetActorKind::ManagedAgent);
+    let body = request.json_body();
+    let pointer = format!("/params/message/metadata/{}", AGENT_IDENTITY_CREDENTIAL_URI.replace('/', "~1"));
+    assert!(
+        body.pointer(&pointer)
+            .is_none(),
+        "managed agent '{agent_name}' should receive no identity credential of the caller's own, got body: {body}"
+    );
+}
+
 #[then(expr = "managed agent {string} received two forwarded requests with VPs proving the same caller Agent DID")]
 fn named_managed_agent_received_two_binding_vps_for_same_did(
     world: &mut SurfaceWorld,
@@ -3319,6 +3369,32 @@ fn named_managed_agent_received_header(
     expected_value: String,
 ) {
     assert_actor_received_header(world, &agent_name, TargetActorKind::ManagedAgent, &header_name, &expected_value);
+}
+
+#[then(expr = "managed agent {string} received header {string} with the Agent DID its identity proof names")]
+fn named_managed_agent_received_header_with_the_proven_agent_did(
+    world: &mut SurfaceWorld,
+    agent_name: String,
+    header_name: String,
+) {
+    let request = get_observed_request_for_actor(world, &agent_name, TargetActorKind::ManagedAgent);
+    let did = get_did_from_a2a_binding_request(request, &format!("managed agent '{agent_name}'"));
+    assert_actor_received_header(world, &agent_name, TargetActorKind::ManagedAgent, &header_name, &did);
+}
+
+#[then(expr = "managed agent {string} received header {string} with the DID of the caller's presentation")]
+fn named_managed_agent_received_header_with_the_presenting_callers_did(
+    world: &mut SurfaceWorld,
+    agent_name: String,
+    header_name: String,
+) {
+    let did = world
+        .presentation_signer
+        .as_ref()
+        .expect("the caller must have published its DID")
+        .did()
+        .to_string();
+    assert_actor_received_header(world, &agent_name, TargetActorKind::ManagedAgent, &header_name, &did);
 }
 
 #[then(expr = "managed agent {string} received the caller's {string} header unchanged")]

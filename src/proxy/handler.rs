@@ -2909,17 +2909,23 @@ async fn proxy_charged_request(
     })?;
     // A caller verified by a method the inbound identity does not read (an API
     // key beside `from_jwt_claim`, a token beside `from_api_key`) gets no
-    // inbound identity: none its request body asserts or proves either. An MCP
-    // POST loses its proofs once admitted, so admission reads the bytes sent.
+    // inbound identity: none its request body asserts or proves either. On an
+    // inbound identity read from the caller's credential, the caller's own
+    // proofs are dropped too, so they cannot replace the credential's DID. An
+    // MCP POST loses its proofs once admitted, so admission reads the bytes sent.
     let caller_identified =
         caller_gets_inbound_identity(&state.surface, authenticated_identity.as_ref(), source_auth_failed);
+    let caller_proof_drop = caller_proofs_to_drop(&state.surface, caller_identified);
     let mcp_admits_the_body = mcp_http.is_some() && method == Method::POST;
-    if !caller_identified && !mcp_admits_the_body {
+    if let Some(drop) = caller_proof_drop
+        && !mcp_admits_the_body
+    {
         body_bytes = match strip_caller_identity_proofs(
             &body_bytes,
             &state
                 .surface
                 .channel_protocol(),
+            drop,
         ) {
             Ok(body) => body,
             Err(refusal) => {
@@ -2977,12 +2983,13 @@ async fn proxy_charged_request(
                     .await;
                 return Ok(refusal.into_response_for(&classification, &body_bytes));
             }
-            if !caller_identified {
+            if let Some(drop) = caller_proof_drop {
                 body_bytes = match strip_caller_identity_proofs(
                     &body_bytes,
                     &state
                         .surface
                         .channel_protocol(),
+                    drop,
                 ) {
                     Ok(body) => body,
                     Err(refusal) => {
@@ -3225,14 +3232,13 @@ async fn proxy_charged_request(
                     "Header Metadata Mapping evaluated"
                 );
                 if mapped_count > 0 {
-                    body_bytes = if caller_identified {
-                        modified_body
-                    } else {
+                    body_bytes = if let Some(drop) = caller_proof_drop {
                         match strip_caller_identity_proofs(
                             &modified_body,
                             &state
                                 .surface
                                 .channel_protocol(),
+                            drop,
                         ) {
                             Ok(body) => body,
                             Err(refusal) => {
@@ -3242,6 +3248,8 @@ async fn proxy_charged_request(
                                 return Err(refusal);
                             }
                         }
+                    } else {
+                        modified_body
                     };
                 }
             }
@@ -3510,7 +3518,7 @@ async fn proxy_charged_request(
             None
         };
     let mut pre_identity_agent_context = agent_context.clone();
-    bind_api_key_caller_did(
+    bind_credential_caller_did(
         &state.surface,
         caller_identified,
         method.as_str(),
@@ -5354,6 +5362,7 @@ async fn proxy_charged_request(
     if !caller_identified {
         identity_result = None;
     }
+    let mut identity_is_the_managed_agents = false;
     if caller_identified
         && configured_caller_identity_applies(&state.surface, identity_result.is_some(), method.as_str(), uri.path())
     {
@@ -5368,7 +5377,11 @@ async fn proxy_charged_request(
         )
         .await
         {
-            Ok(resolved) => identity_result = resolved,
+            Ok(resolved) => {
+                identity_is_the_managed_agents =
+                    resolved.is_some() && configured_identity_slot(&state.surface).is_some_and(|(_, managed)| managed);
+                identity_result = resolved;
+            }
             Err(response) => {
                 connection_guard
                     .decrement()
@@ -5390,9 +5403,10 @@ async fn proxy_charged_request(
     // Skipped on public/discovery paths (`is_public_path`): source auth is
     // bypassed there, so no JWT claims exist and there is no caller identity to
     // resolve — mirrors the Trust Check and surface OPA discovery bypasses.
+    // It replaces an identity the request body presented, as `from_api_key`
+    // does, so a token caller cannot trade its token for a presentation's DID.
     if caller_identified
         && !crate::proxy::paths::is_public_request(method.as_str(), uri.path())
-        && identity_result.is_none()
         && let Some(inbound_identity @ crate::source_auth::ManagedIdentityConfig::FromJwtClaim { .. }) = state
             .surface
             .inbound_identity()
@@ -5561,7 +5575,7 @@ async fn proxy_charged_request(
             did: Some(result.did.clone()),
             identity_hash: crate::surface_context::ExtensionIdentityContext::hash_field(&result.hash),
         });
-    bind_api_key_caller_did(
+    bind_credential_caller_did(
         &state.surface,
         caller_identified,
         method.as_str(),
@@ -6883,20 +6897,24 @@ async fn proxy_charged_request(
         }
     }
 
-    // Inject unified caller-info headers so every managed agent knows who is calling
-    // and how the gateway verified that claim.  Both the HTTP identity-extraction path
-    // (gateway-computed DID) and the DID-aware path (self-presented / verified DID)
-    // contribute a DID through `agent_context.did`; the source discriminator tells the
-    // agent which trust level to apply.
-    let caller_identity_source: Option<String>;
+    // The transit token and response policy keep their own `identity_source`,
+    // apart from the caller-info headers: `self-presented` whenever the inbound
+    // identity resolved a DID or the caller brought Agent DNA.
+    let transit_identity_source: Option<String>;
     {
-        use crate::proxy::caller_identity::CallerHeaders;
+        use crate::proxy::caller_identity::{CallerHeaders, CallerIdentity};
 
-        let caller = direct_caller_identity(agent_context.as_ref(), extension_identity.as_ref());
+        let caller = CallerIdentity::for_target(
+            extension_identity
+                .as_ref()
+                .filter(|_| !identity_is_the_managed_agents),
+            agent_context.as_ref(),
+        );
+        #[cfg(not(feature = "didwebvh"))]
+        let caller = CallerIdentity { agent_dna: None, ..caller };
 
-        // Preserve identity_source for transit token enrichment (used after this block).
-        caller_identity_source = Some(
-            caller
+        transit_identity_source = Some(
+            direct_caller_identity(agent_context.as_ref(), extension_identity.as_ref())
                 .identity_source
                 .to_string(),
         );
@@ -6962,7 +6980,7 @@ async fn proxy_charged_request(
         match issuer.issue_with_caller_context(
             surface_id,
             caller_did_for_token,
-            caller_identity_source.as_deref(),
+            transit_identity_source.as_deref(),
             caller_dna_uai,
             transit_user_hash.as_deref(),
             Some(egress_trace_id.as_str()),
@@ -8709,7 +8727,7 @@ async fn proxy_charged_request(
                     did: agent_context
                         .as_ref()
                         .and_then(|context| context.did.clone()),
-                    identity_source: caller_identity_source.clone(),
+                    identity_source: transit_identity_source.clone(),
                     dna_uai: agent_context
                         .as_ref()
                         .and_then(|context| context.agent_dna.as_ref())
@@ -10740,18 +10758,8 @@ async fn resolve_configured_caller_identity(
         )
         .await;
     }
-    let (mi, from_managed_slot) = match state
-        .surface
-        .inbound_identity()
-    {
-        Some(inbound) => (inbound.clone(), false),
-        None => match state
-            .surface
-            .managed_identity()
-        {
-            Some(managed) => (managed, true),
-            None => return Ok(None),
-        },
+    let Some((mi, from_managed_slot)) = configured_identity_slot(&state.surface) else {
+        return Ok(None);
     };
     if !matches!(
         mi,
@@ -10881,6 +10889,20 @@ async fn resolve_configured_caller_identity(
     Ok(Some(identity))
 }
 
+/// The slot [`resolve_configured_caller_identity`] reads: the inbound slot, else
+/// the managed agent's own slot (`true`), whose DID is the managed agent's and
+/// never the caller's.
+fn configured_identity_slot(
+    surface: &crate::config::agent_surface::AgentSurface
+) -> Option<(crate::source_auth::ManagedIdentityConfig, bool)> {
+    match surface.inbound_identity() {
+        Some(inbound) => Some((inbound.clone(), false)),
+        None => surface
+            .managed_identity()
+            .map(|managed| (managed, true)),
+    }
+}
+
 pub(crate) const CALLER_IDENTITY_UNRESOLVED: &str = "Caller identity could not be resolved";
 const CALLER_IDENTITY_NEEDS_API_KEY: &str = "Caller identity requires API key authentication";
 
@@ -10898,11 +10920,12 @@ fn configured_caller_identity_applies(
         || (surface.inbound_identity_from_api_key() && !crate::proxy::paths::is_public_request(method, path))
 }
 
-/// On an inbound `from_api_key` surface the caller is the presented key, so
-/// `input.agent.did` is the key's DID (or absent when none was resolved), never
-/// a DID the request body asserts; a caller that gets no inbound identity
-/// (`caller_identified` false) has none either. Other callers keep the body DID.
-fn bind_api_key_caller_did(
+/// On an inbound identity read from the caller's credential (`from_api_key`,
+/// `from_jwt_claim`) the caller is that credential, so `input.agent.did` is its
+/// DID (or absent when none was resolved), never a DID the request body
+/// asserts; a caller that gets no inbound identity (`caller_identified` false)
+/// has none either. Other callers keep the body DID.
+fn bind_credential_caller_did(
     surface: &crate::config::agent_surface::AgentSurface,
     caller_identified: bool,
     method: &str,
@@ -10910,7 +10933,7 @@ fn bind_api_key_caller_did(
     agent: Option<&mut crate::surface_context::AgentContext>,
     extension_identity: Option<&crate::surface_context::ExtensionIdentityContext>,
 ) {
-    if (surface.inbound_identity_from_api_key() || !caller_identified)
+    if caller_proofs_to_drop(surface, caller_identified).is_some()
         && !crate::proxy::paths::is_public_request(method, path)
         && let Some(agent) = agent
     {
@@ -11275,14 +11298,14 @@ async fn handle_fabric_request_inner(
         matches!(source_auth_context, Some(crate::surface_context::SourceAuthContext::Failed { .. }));
     let caller_identified =
         caller_gets_inbound_identity(&state.surface, authenticated_identity.as_ref(), source_auth_failed);
-    let body_bytes = if caller_identified {
-        body_bytes
-    } else {
-        match strip_caller_identity_proofs(
+    let body_bytes = match caller_proofs_to_drop(&state.surface, caller_identified) {
+        None => body_bytes,
+        Some(drop) => match strip_caller_identity_proofs(
             &body_bytes,
             &state
                 .surface
                 .channel_protocol(),
+            drop,
         ) {
             Ok(body) => body,
             Err(refusal) => {
@@ -11291,7 +11314,7 @@ async fn handle_fabric_request_inner(
                     .await;
                 return Err(refusal);
             }
-        }
+        },
     };
     let modern_mcp_context = mcp_classification.and_then(crate::mcp::modern_mcp_context);
     let mut modern_request = match mcp_classification {
@@ -11554,9 +11577,10 @@ async fn handle_fabric_request_inner(
     // Skipped on public/discovery paths (`is_public_path`): source auth is
     // bypassed there, so no JWT claims exist and there is no caller identity to
     // resolve — mirrors the Trust Check and surface OPA discovery bypasses.
+    // It replaces an identity the request body presented, as `from_api_key`
+    // does, so a token caller cannot trade its token for a presentation's DID.
     if caller_identified
         && !crate::proxy::paths::is_public_request(method.as_str(), uri.path())
-        && identity_result.is_none()
         && let Some(inbound_identity @ crate::source_auth::ManagedIdentityConfig::FromJwtClaim { .. }) = state
             .surface
             .inbound_identity()
@@ -11784,7 +11808,7 @@ async fn handle_fabric_request_inner(
         } else {
             None
         };
-        bind_api_key_caller_did(
+        bind_credential_caller_did(
             &state.surface,
             caller_identified,
             method.as_str(),
@@ -15634,7 +15658,14 @@ async fn evaluate_mcp_proxy_opa_policies(
             .await,
         );
     }
-    bind_api_key_caller_did(&state.surface, caller_identified, method, uri.path(), policy_input.agent.as_mut(), None);
+    bind_credential_caller_did(
+        &state.surface,
+        caller_identified,
+        method,
+        uri.path(),
+        policy_input.agent.as_mut(),
+        None,
+    );
     policy_input.normalize_caller_did();
 
     // ── Trust Check stage (caller leg) ─────────────────────────────────────
@@ -16954,20 +16985,64 @@ const CALLER_IDENTITY_PROOFS: [&str; 2] = [
     crate::config::AFFINIDI_AGENT_IDENTITY_CREDENTIAL_EXTENSION,
 ];
 
-/// `body_bytes` without the identity proofs its caller put in it, for a caller
-/// that gets no inbound identity, so none of its own reaches the Target: the
-/// MCP `_meta` entries, and the A2A and AP2 message `metadata` entries (at each
-/// of [`crate::a2a::extensions::MESSAGE_POINTERS`]), of a request or of each
+/// Which identity proofs [`strip_caller_identity_proofs`] removes from a
+/// caller's request body, and whether a body it cannot read is refused.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CallerProofDrop {
+    keys: &'static [&'static str],
+    refuse_unreadable: bool,
+}
+
+impl CallerProofDrop {
+    /// Both proofs of a caller that gets no inbound identity; a body whose
+    /// proofs cannot be removed is refused.
+    const ALL: Self = Self {
+        keys: &CALLER_IDENTITY_PROOFS,
+        refuse_unreadable: true,
+    };
+    /// The identity credential of a caller its own credential names, whose DID
+    /// a credential it presents must not replace. An identity binding an
+    /// upstream gateway injected stays, and a body nothing can read a
+    /// credential from goes on unchanged.
+    const CREDENTIAL: Self = Self {
+        keys: &[crate::config::AFFINIDI_AGENT_IDENTITY_CREDENTIAL_EXTENSION],
+        refuse_unreadable: false,
+    };
+}
+
+/// The identity proofs dropped from the caller's request body before anything
+/// reads them: all of them for a caller that gets no inbound identity, and the
+/// identity credential on an inbound identity read from the caller's credential
+/// (`from_jwt_claim`, `from_api_key`). `None` when the body's proofs count.
+fn caller_proofs_to_drop(
+    surface: &crate::config::agent_surface::AgentSurface,
+    caller_identified: bool,
+) -> Option<CallerProofDrop> {
+    if !caller_identified {
+        Some(CallerProofDrop::ALL)
+    } else if surface.inbound_identity_reads_a_credential() {
+        Some(CallerProofDrop::CREDENTIAL)
+    } else {
+        None
+    }
+}
+
+/// `body_bytes` without the identity proofs `drop` names, so none of the
+/// caller's own reaches the Target: the MCP `_meta` entries, and the A2A and
+/// AP2 message `metadata` entries (at each of
+/// [`crate::a2a::extensions::MESSAGE_POINTERS`]), of a request or of each
 /// request of a JSON-RPC batch. The extension URIs in `extensions` stay: they
 /// also ask for the responding agent's credential. A body with no proof, an
 /// empty one, or one of another protocol is returned byte for byte. A body the
 /// gateway cannot read (not JSON, or nested past what the parser reads) is
-/// refused with a JSON-RPC parse error, since its proofs cannot be removed.
+/// refused with a JSON-RPC parse error when `drop` refuses an unreadable body,
+/// since its proofs cannot be removed, and otherwise returned unchanged.
 fn strip_caller_identity_proofs(
     body_bytes: &bytes::Bytes,
     protocol: &crate::config::ChannelProtocol,
+    drop: CallerProofDrop,
 ) -> Result<bytes::Bytes, Response> {
-    let remove: fn(&mut serde_json::Value) -> bool = match protocol {
+    let remove: fn(&mut serde_json::Value, &[&str]) -> bool = match protocol {
         crate::config::ChannelProtocol::Mcp => remove_mcp_identity_proofs,
         crate::config::ChannelProtocol::A2a | crate::config::ChannelProtocol::Ap2 => remove_a2a_identity_proofs,
         _ => return Ok(body_bytes.clone()),
@@ -16976,12 +17051,16 @@ fn strip_caller_identity_proofs(
         return Ok(body_bytes.clone());
     }
     let unreadable = || create_jsonrpc_error_response(StatusCode::BAD_REQUEST, -32700, "Parse error: invalid JSON");
-    let mut body = serde_json::from_slice::<serde_json::Value>(body_bytes).map_err(|_| unreadable())?;
+    let mut body = match serde_json::from_slice::<serde_json::Value>(body_bytes) {
+        Ok(body) => body,
+        Err(_) if drop.refuse_unreadable => return Err(unreadable()),
+        Err(_) => return Ok(body_bytes.clone()),
+    };
     let removed = match &mut body {
         serde_json::Value::Array(requests) => requests
             .iter_mut()
-            .fold(false, |removed, request| remove(request) | removed),
-        request => remove(request),
+            .fold(false, |removed, request| remove(request, drop.keys) | removed),
+        request => remove(request, drop.keys),
     };
     if !removed {
         return Ok(body_bytes.clone());
@@ -16991,18 +17070,23 @@ fn strip_caller_identity_proofs(
         .map_err(|_| unreadable())
 }
 
-/// Remove the caller identity proofs from an MCP request's `_meta`; whether any was there.
-fn remove_mcp_identity_proofs(request: &mut serde_json::Value) -> bool {
-    CALLER_IDENTITY_PROOFS
-        .iter()
+/// Remove the identity proofs `keys` from an MCP request's `_meta`; whether any was there.
+fn remove_mcp_identity_proofs(
+    request: &mut serde_json::Value,
+    keys: &[&str],
+) -> bool {
+    keys.iter()
         .fold(false, |removed, key| crate::mcp::meta::remove_metadata_key(request, key) | removed)
 }
 
-/// Remove the caller identity proofs from the `metadata` at every A2A or AP2
+/// Remove the identity proofs `keys` from the `metadata` at every A2A or AP2
 /// message location; whether any was there. Unlike a Transit Point's removal of
-/// asserted identity, this removes only the two proofs and keeps the extension
+/// asserted identity, this removes only the proofs and keeps the extension
 /// URIs, by design.
-fn remove_a2a_identity_proofs(request: &mut serde_json::Value) -> bool {
+fn remove_a2a_identity_proofs(
+    request: &mut serde_json::Value,
+    keys: &[&str],
+) -> bool {
     let mut removed = false;
     for pointer in crate::a2a::extensions::MESSAGE_POINTERS {
         if let Some(metadata) = request
@@ -17010,8 +17094,10 @@ fn remove_a2a_identity_proofs(request: &mut serde_json::Value) -> bool {
             .and_then(|message| message.get_mut("metadata"))
             .and_then(serde_json::Value::as_object_mut)
         {
-            for key in CALLER_IDENTITY_PROOFS {
-                removed |= metadata.remove(key).is_some();
+            for key in keys {
+                removed |= metadata
+                    .remove(*key)
+                    .is_some();
             }
         }
     }
@@ -24567,23 +24653,23 @@ allow if {
             };
 
             let mut agent = asserted_agent();
-            super::super::bind_api_key_caller_did(&api_key, true, "POST", "/mcp", Some(&mut agent), Some(&key));
+            super::super::bind_credential_caller_did(&api_key, true, "POST", "/mcp", Some(&mut agent), Some(&key));
             assert_eq!(agent.did.as_deref(), Some("did:webvh:key"));
             assert_eq!(agent.did_verification, Some(IdentityVerification::SourceAuth));
 
             let mut agent = asserted_agent();
-            super::super::bind_api_key_caller_did(&api_key, true, "POST", "/mcp", Some(&mut agent), None);
+            super::super::bind_credential_caller_did(&api_key, true, "POST", "/mcp", Some(&mut agent), None);
             assert_eq!(agent.did, None);
 
             let mut agent = asserted_agent();
             agent.did = None;
             agent.provider_did = Some("did:web:provider.example".into());
-            super::super::bind_api_key_caller_did(&api_key, true, "POST", "/mcp", Some(&mut agent), None);
+            super::super::bind_credential_caller_did(&api_key, true, "POST", "/mcp", Some(&mut agent), None);
             assert_eq!(agent.did, None);
             assert_eq!(agent.provider_did, None);
 
             let mut agent = asserted_agent();
-            super::super::bind_api_key_caller_did(
+            super::super::bind_credential_caller_did(
                 &api_key,
                 true,
                 "GET",
@@ -24641,6 +24727,77 @@ allow if {
         }
 
         #[tokio::test]
+        async fn mcp_proxy_policy_input_has_no_body_asserted_did_on_a_jwt_claim_surface() {
+            let agent = mcp_proxy_policy_agent(Some(ManagedIdentityConfig::FromJwtClaim {
+                claim: "sub".into(),
+                namespace_claims: Vec::new(),
+            }))
+            .await
+            .unwrap();
+
+            assert_eq!(agent.did, None);
+            assert_eq!(agent.provider_did, None);
+        }
+
+        #[test]
+        fn a_token_did_replaces_a_body_asserted_agent_did() {
+            let surface = surface_with(
+                "jwt-claim-token-caller",
+                Some(ManagedIdentityConfig::FromJwtClaim {
+                    claim: "sub".into(),
+                    namespace_claims: Vec::new(),
+                }),
+                None,
+            );
+            let token = crate::surface_context::ExtensionIdentityContext {
+                did: Some("did:webvh:token".into()),
+                identity_hash: Some("hash-token".into()),
+                verification: IdentityVerification::SourceAuth,
+            };
+
+            let mut agent = asserted_agent();
+            super::super::bind_credential_caller_did(&surface, true, "POST", "/a2a", Some(&mut agent), Some(&token));
+            assert_eq!(agent.did.as_deref(), Some("did:webvh:token"));
+            assert_eq!(agent.did_verification, Some(IdentityVerification::SourceAuth));
+
+            let mut agent = asserted_agent();
+            agent.provider_did = Some("did:web:provider.example".into());
+            super::super::bind_credential_caller_did(&surface, true, "POST", "/a2a", Some(&mut agent), None);
+            assert_eq!(agent.did, None);
+            assert_eq!(agent.provider_did, None);
+        }
+
+        #[test]
+        fn the_proofs_dropped_follow_the_inbound_identity_and_whether_it_names_the_caller() {
+            use super::super::{CallerProofDrop, caller_proofs_to_drop};
+            let jwt = surface_with(
+                "drop-jwt",
+                Some(ManagedIdentityConfig::FromJwtClaim {
+                    claim: "sub".into(),
+                    namespace_claims: Vec::new(),
+                }),
+                None,
+            );
+            let key = inbound_from_api_key("drop-key");
+            let mtls = surface_with(
+                "drop-mtls",
+                Some(ManagedIdentityConfig::FromMtls {
+                    certificate_id: Some("cert-1".into()),
+                }),
+                None,
+            );
+            let none = surface_with("drop-none", None, None);
+
+            for surface in [&jwt, &key, &mtls, &none] {
+                assert_eq!(caller_proofs_to_drop(surface, false), Some(CallerProofDrop::ALL));
+            }
+            assert_eq!(caller_proofs_to_drop(&jwt, true), Some(CallerProofDrop::CREDENTIAL));
+            assert_eq!(caller_proofs_to_drop(&key, true), Some(CallerProofDrop::CREDENTIAL));
+            assert_eq!(caller_proofs_to_drop(&mtls, true), None);
+            assert_eq!(caller_proofs_to_drop(&none, true), None);
+        }
+
+        #[tokio::test]
         async fn mcp_proxy_policy_input_keeps_the_body_asserted_did_on_other_surfaces() {
             let agent = mcp_proxy_policy_agent(None)
                 .await
@@ -24669,7 +24826,7 @@ allow if {
             ];
             for surface in &surfaces {
                 let mut agent = asserted_agent();
-                super::super::bind_api_key_caller_did(surface, true, "POST", "/mcp", Some(&mut agent), Some(&key));
+                super::super::bind_credential_caller_did(surface, true, "POST", "/mcp", Some(&mut agent), Some(&key));
                 assert_eq!(agent.did.as_deref(), Some("did:web:asserted.example"));
                 assert_eq!(agent.did_verification, None);
             }
@@ -24688,7 +24845,7 @@ allow if {
 
             let mut agent = asserted_agent();
             agent.provider_did = Some("did:web:provider.example".into());
-            super::super::bind_api_key_caller_did(&surface, false, "POST", "/mcp", Some(&mut agent), None);
+            super::super::bind_credential_caller_did(&surface, false, "POST", "/mcp", Some(&mut agent), None);
 
             assert_eq!(agent.did, None);
             assert_eq!(agent.provider_did, None);
@@ -24857,7 +25014,51 @@ allow if {
             body: &axum::body::Bytes,
             protocol: &crate::config::ChannelProtocol,
         ) -> axum::body::Bytes {
-            super::super::strip_caller_identity_proofs(body, protocol).expect("a body the gateway can read")
+            super::super::strip_caller_identity_proofs(body, protocol, super::super::CallerProofDrop::ALL)
+                .expect("a body the gateway can read")
+        }
+
+        #[test]
+        fn a_caller_named_by_its_credential_loses_its_own_credential_but_keeps_an_identity_binding() {
+            let binding = crate::config::AFFINIDI_AGENT_IDENTITY_BINDING_EXTENSION;
+            let credential = crate::config::AFFINIDI_AGENT_IDENTITY_CREDENTIAL_EXTENSION;
+            let body = serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "message/send",
+                "params": {"message": {"metadata": {
+                    binding: {"verifiablePresentation": "upstream-gateway-binding"},
+                    credential: {"did": "did:web:presented.example", "verifiablePresentation": "caller-made"}
+                }}}
+            });
+            let stripped = super::super::strip_caller_identity_proofs(
+                &axum::body::Bytes::from(body.to_string()),
+                &crate::config::ChannelProtocol::A2a,
+                super::super::CallerProofDrop::CREDENTIAL,
+            )
+            .expect("a body the gateway can read");
+            let metadata =
+                serde_json::from_slice::<serde_json::Value>(&stripped).unwrap()["params"]["message"]["metadata"]
+                    .clone();
+            assert!(
+                metadata
+                    .get(credential)
+                    .is_none(),
+                "{metadata}"
+            );
+            assert_eq!(metadata[binding]["verifiablePresentation"], "upstream-gateway-binding");
+        }
+
+        #[test]
+        fn an_unreadable_body_of_a_caller_named_by_its_credential_goes_on_unchanged() {
+            let body = axum::body::Bytes::from_static(b"not json");
+            for protocol in [crate::config::ChannelProtocol::A2a, crate::config::ChannelProtocol::Mcp] {
+                let forwarded = super::super::strip_caller_identity_proofs(
+                    &body,
+                    &protocol,
+                    super::super::CallerProofDrop::CREDENTIAL,
+                )
+                .expect("an unreadable body has no credential to remove");
+                assert_eq!(forwarded, body);
+            }
         }
 
         #[test]
@@ -24869,8 +25070,12 @@ allow if {
             );
             for body in [axum::body::Bytes::from_static(b"not json"), axum::body::Bytes::from(deep)] {
                 for protocol in [crate::config::ChannelProtocol::A2a, crate::config::ChannelProtocol::Mcp] {
-                    let refused = super::super::strip_caller_identity_proofs(&body, &protocol)
-                        .expect_err("an unreadable body cannot lose its proofs");
+                    let refused = super::super::strip_caller_identity_proofs(
+                        &body,
+                        &protocol,
+                        super::super::CallerProofDrop::ALL,
+                    )
+                    .expect_err("an unreadable body cannot lose its proofs");
                     assert_eq!(refused.status(), axum::http::StatusCode::BAD_REQUEST);
                 }
             }
@@ -26404,6 +26609,150 @@ mod fabric_send_tests {
             "the caller's own proof reached the peer: {message}"
         );
         assert_eq!(message["extensions"], json!([binding]), "the request for the response credential stays");
+    }
+
+    /// Sends a request carrying the caller's own identity credential over Fabric
+    /// from a surface whose inbound identity `inbound` reads the `caller`'s
+    /// credential, and asserts the peer gets none of the caller's own proof and
+    /// an identity VP for a DID the gateway derived from the credential.
+    async fn assert_fabric_send_names_the_credential_not_a_presentation(
+        method: serde_json::Value,
+        inbound: serde_json::Value,
+        caller: crate::source_auth::AuthenticatedIdentity,
+    ) {
+        let mut peer = fabric_peer_fronted_by(200, json!({"jsonrpc": "2.0", "id": "m-1", "result": {}}), |peer_id| {
+            json!({
+                "surface_id": "fabric-a2a", "name": "Fabric A2A",
+                "access_point": {
+                    "listen_address": "https://gateway.example", "route": "/a2a", "protocol": "a2a",
+                    "caller_authentication": {"methods": [method]}
+                },
+                "identity_slots": {"inbound": inbound},
+                "target": {"endpoint": format!("fabric://{peer_id}/remote-surface"),
+                    "identity_injection": {"inject_vp": true}}
+            })
+        })
+        .await;
+        let (vc_issuer, _issuer_dir) = crate::identity::test_helpers::test_vc_issuer().await;
+        let vc_issuer = Arc::new(vc_issuer);
+        peer.state.identity_selector = Some(Arc::new(
+            crate::identity::IdentitySelector::new(&json!({"type": "object", "properties": {}}), vc_issuer.clone())
+                .unwrap(),
+        ));
+        peer.state.vc_issuer = Some(vc_issuer);
+        let credential = crate::config::AFFINIDI_AGENT_IDENTITY_CREDENTIAL_EXTENSION;
+        let body = json!({
+            "jsonrpc": "2.0", "id": "m-1", "method": "message/send",
+            "params": {"message": {"role": "user", "parts": [{"kind": "text", "text": "hi"}], "messageId": "m-1",
+                "extensions": [credential],
+                "metadata": {credential: {"did": "did:web:presented.example",
+                    "verifiablePresentation": "caller-made-presentation"}}}}
+        });
+
+        let (result, events) = crate::audit::producer::capture(Box::pin(super::handle_fabric_request(
+            peer.state.clone(),
+            super::FabricSend {
+                channel_name: "Fabric A2A",
+                method: axum::http::Method::POST,
+                uri: "https://gateway.example/a2a"
+                    .parse()
+                    .unwrap(),
+                headers: axum::http::HeaderMap::new(),
+                source_addr: "127.0.0.1:12345".to_string(),
+                start_time: std::time::Instant::now(),
+                connection_guard: super::ConnectionGuard::new(None, None),
+                body_bytes: axum::body::Bytes::from(body.to_string()),
+                trace_id: "trace-1".to_string(),
+                ucp_operation: None,
+                authenticated_identity: Some(caller),
+                source_auth_context: None,
+                payment_context: None,
+                mcp_metadata_context: crate::mcp::meta::McpMetadataContext::default(),
+                mcp_verified_binding: None,
+                mcp_classification: None,
+                subscription_lifetime: None,
+                mcp_continuations: None,
+                payment: None,
+                agent_context: None,
+            },
+        )))
+        .await;
+
+        if let Err(refused) = result {
+            panic!("refused with {}", refused.status());
+        }
+        let sent = peer
+            .forwards
+            .lock()
+            .unwrap()
+            .clone();
+        assert_eq!(sent.len(), 1);
+        let message = &sent[0]["body"]["params"]["message"];
+        assert!(
+            message["metadata"]
+                .get(credential)
+                .is_none(),
+            "the caller's own presentation reached the peer: {message}"
+        );
+        let injected: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                event
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.starts_with("request_path_fabric"))
+            })
+            .collect();
+        assert_eq!(injected.len(), 1, "the hop carries the caller's identity VP: {events:?}");
+        let named = injected[0]
+            .agent_identity_did
+            .as_deref()
+            .unwrap_or_default();
+        assert!(
+            named.starts_with("did:") && named != "did:web:presented.example",
+            "the hop's identity VP names the credential's DID, not the presentation's: {named}"
+        );
+        let vp =
+            message["metadata"][crate::config::AFFINIDI_AGENT_IDENTITY_BINDING_EXTENSION]["verifiablePresentation"]
+                .as_str()
+                .unwrap_or_else(|| panic!("the peer got no identity binding VP: {message}"));
+        let vp: serde_json::Value = serde_json::from_str(vp).unwrap();
+        assert_eq!(vp["holder"].as_str(), Some(named), "the VP the peer got names the audited DID: {vp}");
+        assert_eq!(
+            vp["verifiableCredential"]["credentialSubject"]["id"].as_str(),
+            Some(named),
+            "the VP's credential names the audited DID: {vp}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fabric_send_identifies_a_token_caller_by_its_token_not_a_presentation_it_sends() {
+        assert_fabric_send_names_the_credential_not_a_presentation(
+            json!({"type": "jwt_bearer", "jwt_verification_strategy_id": "idp", "audiences": ["aud"]}),
+            json!({"type": "from_jwt_claim", "claim": "sub"}),
+            crate::source_auth::AuthenticatedIdentity::JwtBearer {
+                subject: "agent".to_string(),
+                principal_claim: "sub".to_string(),
+                claims: json!({"sub": "agent"}),
+                verification: Default::default(),
+                strategy_id: None,
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn fabric_send_identifies_a_key_caller_by_its_key_not_a_presentation_it_sends() {
+        assert_fabric_send_names_the_credential_not_a_presentation(
+            json!({"type": "api_key_provider", "agent_id": "provider-agent",
+                "extraction": {"source": "http_header", "field": "X-API-Key"}}),
+            json!({"type": "from_api_key"}),
+            crate::source_auth::AuthenticatedIdentity::ApiKey {
+                key_name: "atgk_pak_fabric_presenting_caller".to_string(),
+                provider_agent_id: Some("provider-agent".to_string()),
+            },
+        )
+        .await;
     }
 
     #[tokio::test]

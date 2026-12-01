@@ -13,6 +13,18 @@ Feature: Inbound identity derived from the API key a caller presents
     Then the response status is 200
     And managed agent "bravo" received the forwarded request with a VP proving the Agent DID of the presented API key
 
+  Scenario: A surface deriving the inbound identity from the API key identifies a key caller by its key, even one that presents an identity of its own
+    Given an A2A surface targeting managed agent "bravo"
+    And the surface requires "API Key" source authentication
+    And the surface derives the inbound identity from the API key the caller presents
+    And the caller's DID document lists its key for assertions
+    And the operator has created the surface for route "/example"
+    When the caller sends a request to the surface with a valid API key and a presentation of a credential it issued itself
+    Then the response status is 200
+    And managed agent "bravo" received the forwarded request with a VP proving the Agent DID of the presented API key
+    And managed agent "bravo" received header "x-caller-did" with the Agent DID its identity proof names
+    And managed agent "bravo" received the forwarded request without the caller's own identity credential
+
   Scenario: A surface deriving the inbound identity from the API key serves a token caller with no identity, even one it proves
     Given an A2A surface targeting managed agent "bravo"
     And the surface accepts "JWT Bearer" and "API Key" source authentication
