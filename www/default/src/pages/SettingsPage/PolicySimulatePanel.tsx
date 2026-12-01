@@ -192,6 +192,22 @@ const PolicySimulatePanel: React.FC<PolicySimulatePanelProps> = ({
               </span>
               {result.reason && <span className="small">{result.reason}</span>}
             </div>
+            {result.caller_rule && (
+              <div
+                className="d-flex align-items-center mb-1"
+                data-testid="policy-simulate-caller-rule"
+              >
+                <span className="small me-2">Caller rule</span>
+                <span
+                  className={`badge ${result.caller_rule.allow ? 'text-bg-success' : 'text-bg-danger'} me-2`}
+                >
+                  {result.caller_rule.allow ? 'ALLOW' : 'DENY'}
+                </span>
+                {result.caller_rule.reason && (
+                  <span className="small">{result.caller_rule.reason}</span>
+                )}
+              </div>
+            )}
             <div className="small text-muted">
               <code>{result.query}</code>
               {typeof result.version === 'number' ? ` · v${result.version}` : ' · draft'} ·{' '}

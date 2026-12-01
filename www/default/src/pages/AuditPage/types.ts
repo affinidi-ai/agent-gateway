@@ -15,6 +15,8 @@ export interface PolicyDecisionData {
   policy_version?: number | null;
   /** `sha256:<hex>` content hash of the exact Rego enforced (attestation) — matches the SHA shown on the Policies list. */
   policy_content_hash?: string | null;
+  /** `caller` for a decision of the gateway caller rule (`caller_deny`); absent for the policy's own `allow`. */
+  stage?: string | null;
 }
 
 export interface TrustCheckData {

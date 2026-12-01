@@ -987,7 +987,7 @@ describe('templates for the other type and for tool bindings', () => {
   it('leaves out MCP tool policy templates as whole policies', async () => {
     await renderNew();
     expect(await screen.findByTestId('policy-templates-left-out-note')).toHaveTextContent(
-      /^9 templates left out: 9 are whole policies\. Pick a whole policy under Start from\.$/
+      /^10 templates left out: 9 are whole policies, 1 is for Gateway policies\. Pick a whole policy under Start from\.$/
     );
     expect(
       screen.queryByTestId('policy-templates-row-tool-allow-by-jwt-claim:agent_surface')
@@ -1131,7 +1131,7 @@ describe('insert a template into a saved policy', () => {
     mockGateway();
     renderAt('/policy-definitions/partner-only');
     expect(await screen.findByTestId('policy-templates-left-out-note')).toHaveTextContent(
-      '9 templates left out: 9 are whole policies. Whole policies are offered only when creating a policy.'
+      '10 templates left out: 9 are whole policies, 1 is for Gateway policies. Whole policies are offered only when creating a policy.'
     );
     expect(
       screen.queryByTestId('policy-templates-row-restrict-mcp-tools-by-role:agent_surface')

@@ -20,6 +20,19 @@ changes:
         decisions are recorded as gateway decisions with stage caller, the Capture view shows
         them in a caller rule slot, and the policy simulate endpoint returns its result as
         caller_rule.
+    - timestamp: '2026-12-01T08:17:43Z'
+      title: Show the gateway caller rule in the policy editor, templates and the Audit Log
+      description: >-
+        The dashboard read a caller_deny rule as "Not used by allow", showed only allow in the
+        policy editor's Test panel and showed caller-rule decisions as plain gateway decisions.
+        The Rules view now labels a Gateway policy's caller_deny rule Caller rule and a rule only
+        it reads Used by caller rule, which cannot be removed while the caller rule reads it, and
+        its summary says the caller rule refuses a caller it gives a reason for, a Gateway template Proven callers only
+        refuses callers whose identity is not proven by a trusted credential issuer, template
+        examples count a request the caller rule refuses as denied, the Test (dry-run) panel shows
+        the caller rule's own ALLOW or DENY and reason under allow when the simulate response
+        carries caller_rule, and the Audit Log names a gateway decision with stage caller as the
+        caller rule's, with a Rule row Caller rule.
   changed: []
   fixed: []
   removed: []

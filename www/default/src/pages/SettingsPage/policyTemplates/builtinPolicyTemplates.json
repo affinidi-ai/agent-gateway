@@ -580,6 +580,86 @@
     }
   },
   {
+    "id": "proven-callers-only",
+    "name": "Proven callers only",
+    "summary": "Refuse callers whose identity is not proven by a trusted issuer.",
+    "description": "A gateway caller rule (caller_deny) that refuses a caller once the gateway has checked its identity: when the gateway did not verify the caller's DID (input.extension_identity.verified), or when the credential that proved it was not issued by a listed issuer (input.agent.identity_issuer_did). It allows every other request, and its rules only refuse, so adding them to a policy narrows it. The gateway runs the caller rule after allow and before any surface policy, on direct inbound requests, on the sending gateway of a fabric:// Target and on Fabric receive, and a caller it refuses gets the same answer as a gateway deny. It does not run on proxy:// MCP Targets, MCP Streamable HTTP GET and DELETE, or Transit Points, so a surface on those paths still needs its own rule.",
+    "category": "authentication",
+    "policy_types": ["gateway"],
+    "rules": "default allow := true\n\ncaller_deny contains \"caller identity not proven\" if {\n  not input.extension_identity.verified\n}\n\ncaller_deny contains \"credential issuer not trusted\" if {\n  not input.agent.identity_issuer_did in {{issuers}}\n}",
+    "parameters": [
+      {
+        "key": "issuers",
+        "label": "Trusted credential issuers",
+        "kind": "string_list",
+        "default": [],
+        "sample": ["did:web:partner.example.com"],
+        "help": "Issuer DIDs of the credentials that may prove a caller, separated by commas."
+      }
+    ],
+    "reads": ["extension_identity.verified", "agent.identity_issuer_did"],
+    "examples": [
+      {
+        "name": "Proven caller, trusted issuer",
+        "input": {
+          "extension_identity": {
+            "did": "did:web:agent.example.com",
+            "verification": "vp_unanchored",
+            "verified": true
+          },
+          "agent": {
+            "did": "did:web:agent.example.com",
+            "did_verified": true,
+            "identity_issuer_did": "did:web:partner.example.com"
+          }
+        },
+        "expected": "allow"
+      },
+      {
+        "name": "Unproven caller",
+        "input": {
+          "extension_identity": {
+            "did": "did:web:agent.example.com",
+            "verification": "unverified",
+            "verified": false
+          }
+        },
+        "expected": "deny"
+      },
+      {
+        "name": "Proven caller, other issuer",
+        "input": {
+          "extension_identity": {
+            "did": "did:web:agent.example.com",
+            "verification": "vp_unanchored",
+            "verified": true
+          },
+          "agent": {
+            "did": "did:web:agent.example.com",
+            "did_verified": true,
+            "identity_issuer_did": "did:web:other.example.com"
+          }
+        },
+        "expected": "deny"
+      },
+      {
+        "name": "No caller identity",
+        "input": {
+          "http": {
+            "method": "POST",
+            "path": "/"
+          }
+        },
+        "expected": "deny"
+      }
+    ],
+    "docs": {
+      "page": "opaPoliciesReferencePage",
+      "anchor": "inputextension_identity",
+      "label": "Reference: input.extension_identity"
+    }
+  },
+  {
     "id": "allowlist-outbound-destinations",
     "name": "Allowlist outbound destinations",
     "summary": "Allow Transit Point calls only to the listed destinations.",

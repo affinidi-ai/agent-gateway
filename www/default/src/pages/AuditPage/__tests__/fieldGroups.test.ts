@@ -149,6 +149,23 @@ describe('fieldGroups', () => {
       );
     });
 
+    it('names the gateway caller rule as the rule that decided, and no rule for allow', () => {
+      const rule = (stage?: string) => {
+        const pd: PolicyDecisionData = {
+          scope: 'gateway',
+          policy_id: 'g',
+          decision: 'deny',
+          stage,
+        };
+        return groupByLabel(baseEntry({ event: { policy_decision: pd } }), pd, null)['Policy'].find(
+          item => item.term === 'Rule'
+        );
+      };
+
+      expect(rule('caller')).toEqual({ term: 'Rule', value: 'Caller rule' });
+      expect(rule(undefined)).toBeUndefined();
+    });
+
     it('lays out a refusal with what the caller got and the variant asked for', () => {
       const unknown = groupByLabel(
         baseEntry({

@@ -185,6 +185,26 @@ describe('eventNarrative', () => {
       expect(n.summary).toBe('Gateway-wide policy “X”, applied to Orders, variant beta.');
     });
 
+    it('reads a gateway caller rule decision as the caller rule of the gateway-wide policy', () => {
+      const n = describeEntry(
+        at(
+          {
+            policy_decision: {
+              scope: 'gateway',
+              stage: 'caller',
+              policy_id: 'g',
+              policy_name: 'X',
+              decision: 'deny',
+              deny_reason: 'caller identity not proven',
+            },
+          },
+          { channel_name: 'Orders' }
+        )
+      );
+      expect(n.summary).toBe('Caller rule of gateway-wide policy “X”, applied to Orders.');
+      expect(n.detail).toContain('caller identity not proven');
+    });
+
     it('describes a refusal for an unknown variant with the alias that was asked for', () => {
       const n = describeEntry(
         at(

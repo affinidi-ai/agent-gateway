@@ -70,7 +70,7 @@ const PolicyEditorSection: React.FC<PolicyEditorSectionProps> = ({
 }) => {
   const parsed = useMemo(() => parsePolicyRules(policy), [policy]);
   const summary = useMemo(() => summarizeDecision(parsed), [parsed]);
-  const ruleRole = useMemo(() => ruleRoles(parsed), [parsed]);
+  const ruleRole = useMemo(() => ruleRoles(parsed, policyType), [parsed, policyType]);
   const ruleCount = parsed.ok ? parsed.groups.reduce((n, g) => n + g.rules.length, 0) : 0;
   const valid = policyValid && !packageMismatch;
   // The gateway treats an empty policy as allowing every request.

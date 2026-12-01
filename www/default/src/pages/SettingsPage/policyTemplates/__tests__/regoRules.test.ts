@@ -18,6 +18,7 @@ import {
   type RuleGroup,
 } from '../regoRules';
 import { insertTemplateRules } from '../regoTemplate';
+import type { PolicyType } from '../types';
 
 const ruleInUse = (parsed: ParsedPolicy, rule: PolicyRule) => ruleUse(parsed, rule) !== null;
 const groupInUse = (parsed: ParsedPolicy, group: RuleGroup) => groupUse(parsed, group) !== null;
@@ -1033,9 +1034,9 @@ describe('summarizeDecision', () => {
 });
 
 describe('ruleRoles', () => {
-  const roles = (rego: string) => {
+  const roles = (rego: string, policyType: PolicyType = 'gateway') => {
     const parsed = groupsOf(rego);
-    const role = ruleRoles(parsed);
+    const role = ruleRoles(parsed, policyType);
     return parsed.groups.flatMap(g => g.rules).map(r => [r.head, role(r)]);
   };
 
@@ -1123,7 +1124,7 @@ describe('ruleRoles', () => {
       template
     ).policy;
     const parsed = groupsOf(insertTemplateRules(once, 'Safe paths', template).policy);
-    const role = ruleRoles(parsed);
+    const role = ruleRoles(parsed, 'gateway');
     const helpers = parsed.groups.flatMap(g => g.rules).filter(r => r.head === 'unsafe');
     expect(helpers.map(role)).toEqual(['used-by-allow', 'used-by-allow']);
     expect(helpers.map(r => ruleUse(parsed, r))).toEqual([null, null]);
@@ -1138,8 +1139,64 @@ describe('ruleRoles', () => {
     ]);
   });
 
+  it('reads a caller_deny set as the gateway caller rule, never as used or not used by allow', () => {
+    expect(
+      roles(
+        'package gateway.policy\ndefault allow := true\ncaller_deny contains "caller identity not proven" if {\n  not input.extension_identity.verified\n}'
+      )
+    ).toEqual([['caller_deny', 'caller-rule']]);
+  });
+
+  it('lets a caller_deny rule be removed, since allow does not read it', () => {
+    const parsed = groupsOf(
+      'package gateway.policy\ndefault allow := true\ncaller_deny contains "no" if {\n  not input.extension_identity.verified\n}'
+    );
+    const callerRule = parsed.groups.flatMap(g => g.rules).find(r => r.head === 'caller_deny');
+    expect(callerRule && ruleUse(parsed, callerRule)).toBeNull();
+  });
+
+  it('lets one of two caller_deny rules be removed', () => {
+    const parsed = groupsOf(
+      'package gateway.policy\ndefault allow := true\ncaller_deny contains "a" if {\n  not input.extension_identity.verified\n}\ncaller_deny contains "b" if {\n  input.agent.identity_issuer_did == ""\n}'
+    );
+    const [first] = parsed.groups.flatMap(g => g.rules).filter(r => r.head === 'caller_deny');
+    expect(ruleUse(parsed, first)).toBeNull();
+  });
+
+  it('reads a caller_deny set on an Agent Surface policy as not used, since only gateway policies have a caller rule', () => {
+    expect(
+      roles(
+        'package surface.policy\ndefault allow := true\ncaller_deny contains "no" if {\n  not input.extension_identity.verified\n}',
+        'agent_surface'
+      )
+    ).toEqual([['caller_deny', 'not-used-by-allow']]);
+  });
+
+  it('reads a rule only the caller rule reads as used by the caller rule', () => {
+    expect(
+      roles(
+        'package gateway.policy\ndefault allow := true\ntrusted if input.agent.identity_issuer_did == "did:web:a"\ncaller_deny contains "untrusted" if {\n  not trusted\n}'
+      )
+    ).toEqual([
+      ['trusted', 'used-by-caller-rule'],
+      ['caller_deny', 'caller-rule'],
+    ]);
+  });
+
+  it('refuses to remove a rule the caller rule reads, naming the caller rule', () => {
+    const parsed = groupsOf(
+      'package gateway.policy\ndefault allow := true\ntrusted if input.agent.identity_issuer_did == "did:web:a"\ncaller_deny contains "untrusted" if {\n  not trusted\n}'
+    );
+    const trusted = parsed.groups.flatMap(g => g.rules).find(r => r.head === 'trusted');
+    expect(trusted && ruleUse(parsed, trusted)).toEqual({
+      kind: 'reader',
+      name: 'caller_deny',
+      line: 4,
+    });
+  });
+
   it('reads every rule but allow and deny_reason as used by allow when the policy does not parse', () => {
-    const role = ruleRoles(parsePolicyRules('package p\nallow if {\n'));
+    const role = ruleRoles(parsePolicyRules('package p\nallow if {\n'), 'gateway');
     expect(
       [onlyRule('h if input.a'), onlyRule('allow if h'), onlyRule('deny_reason := "no"')].map(role)
     ).toEqual(['used-by-allow', 'allow', 'deny-reason']);
@@ -1191,7 +1248,7 @@ describe('import lines', () => {
     const rules = parsed.groups.flatMap(g => g.rules);
     const deny = rules.find(r => r.head === 'deny')!;
     expect(rules.map(r => r.head)).toEqual(['deny', 'allow']);
-    expect(ruleRoles(parsed)(deny)).toBe('used-by-allow');
+    expect(ruleRoles(parsed, 'gateway')(deny)).toBe('used-by-allow');
     expect(ruleUse(parsed, deny)).toEqual({ kind: 'reader', name: 'allow', line: 8 });
   });
 });

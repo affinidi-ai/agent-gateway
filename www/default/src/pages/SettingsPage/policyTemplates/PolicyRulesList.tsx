@@ -51,6 +51,8 @@ const ROLE_LABEL: Record<RuleRole, string> = {
   'deny-reason': 'Deny reason',
   'used-by-allow': 'Used by allow',
   'not-used-by-allow': 'Not used by allow',
+  'caller-rule': 'Caller rule',
+  'used-by-caller-rule': 'Used by caller rule',
 };
 
 const ROLE_TITLE: Record<RuleRole, string> = {
@@ -60,6 +62,10 @@ const ROLE_TITLE: Record<RuleRole, string> = {
   'used-by-allow': 'allow reads this rule, directly or through other rules',
   'not-used-by-allow':
     "allow doesn't read this rule, so it doesn't change whether a request is allowed",
+  'caller-rule':
+    'The gateway caller rule: any reason it gives refuses the caller once its identity is checked',
+  'used-by-caller-rule':
+    "The caller rule reads this rule, directly or through other rules; allow doesn't",
 };
 
 const DecisionSummaryText: React.FC<{ summary: DecisionSummary }> = ({ summary }) => {
@@ -179,6 +185,7 @@ const PolicyRulesList: React.FC<PolicyRulesListProps> = ({
 
   const allows = (g: RuleGroup) => g.rules.some(r => r.kind === 'allow');
   const allowRules = parsed.groups.some(allows);
+  const callerRule = parsed.groups.some(g => g.rules.some(r => ruleRole(r) === 'caller-rule'));
   // Default ALLOW makes allow rules moot only while every allow definition is plain.
   const allowByDefault = parsed.defaultDecision === 'allow' && summary?.kind !== 'unsummarised';
   const misfitType = otherTypeGroups.find((t): t is PolicyType => t !== null);
@@ -251,6 +258,8 @@ const PolicyRulesList: React.FC<PolicyRulesListProps> = ({
         <p className="text-muted small mb-2" data-testid="policy-rules-summary">
           <i className="fas fa-info-circle me-1" aria-hidden="true" />
           <DecisionSummaryText summary={summary} />
+          {callerRule &&
+            ' Its caller rule then refuses a caller it gives a reason for, once the caller’s identity is checked.'}
         </p>
       )}
 
