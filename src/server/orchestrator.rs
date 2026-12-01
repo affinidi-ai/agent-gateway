@@ -4999,7 +4999,7 @@ async fn rederive_planes_on_activation(
     identity_state: &crate::identity::IdentityApiState,
     gateway_store: &Option<Arc<crate::gateways::FileSystemGatewayStore>>,
 ) {
-    crate::proxy::server::reload_transit_token_key_best_effort().await;
+    let _ = crate::proxy::server::reload_transit_token_key_best_effort().await;
     // 1. Reconcile every cached store this promotion reads from with disk.
     if let Some(store) = identity_state
         .policy_definition_store
