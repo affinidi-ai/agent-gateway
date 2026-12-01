@@ -993,6 +993,11 @@ Reasons are fixed codes; no record carries a credential, token or validator mess
     pass 8 Fabric crossings, recorded against its surface with the call's trace id, and on Fabric
     receive `transit_token_unavailable` (the peer is answered `503`): the managed agent should
     get a transit token for the request and it could not be issued.
+    `target_path_refused` (`400` on HTTP, no status over Fabric): a request that would carry a
+    delegated credential, and no Target credential, outside the Target base path, on the direct
+    path, Fabric send, Fabric receive or a Transit Point (see
+    [`CREDENTIAL_DELEGATION.md`](CREDENTIAL_DELEGATION.md#target-base-path)); the record carries
+    no `transit_point` alias, so the trace id ties a Transit Point refusal to its call.
     `target_response_auth_failed` (`502`, with `rpc_error_code` `-32603` for a JSON-RPC
     request): the Target's response failed the surface's Response authentication
     (`target.response_auth`), or the request could not be checked and was not sent, so it was
@@ -1010,7 +1015,9 @@ Reasons are fixed codes; no record carries a credential, token or validator mess
     `outcome` follows the `fallback`), the request would have carried it outside the Target
     base path, or a Transit
     Point's resolved credential cannot be sent as a header (the last two always `rejected`,
-    whatever the `fallback`). One record per request, on the direct path, a `proxy://` MCP Target, the
+    whatever the `fallback`). A request that leaves the Target base path while the leg has a
+    Target credential is recorded once as `target_auth_failed`, whatever delegated credential it
+    would also have carried. One record per request, on the direct path, a `proxy://` MCP Target, the
     Fabric send leg, Fabric receive (forward and MCP Proxy), a Transit Point, and the agent card
     fetch and its preview. The record carries the request's trace id, except on the gateway's
     own card fetch with no triggering request (the preview), where `trace_id` is absent; a card
@@ -1032,7 +1039,11 @@ Reasons are fixed codes; no record carries a credential, token or validator mess
     `unsupported_grant_type`, `invalid_scope`, `invalid_token`, `insufficient_scope`), otherwise
     `other`, so a token endpoint cannot write its own text into the record. A token, an
     assertion, a secret, the token endpoint's body and its `error_description` are never
-    recorded.
+    recorded. A caller whose source authentication failed never gets the Target credential; its
+    `auth_failed` record (`blocking` false when the request went on to policy) covers it, and it
+    writes no `target_auth_failed` record for its credential. On a public Access Point it may
+    still write one if its path leaves the Target base path, since that check runs before the
+    credential is resolved (`target_path_refused` when the leg has only a delegated binding).
 
   Requests answered before any gateway handler runs (a path under no configured route) and
   gateway faults (a failed egress check task) are not recorded.
@@ -1490,7 +1501,9 @@ request), `AUDIT_SURFACE_ID`, `AUDIT_SURFACE_NAME`,
 default), `AUDIT_PROTOCOL`, `AUDIT_AGENT_DID`, `AUDIT_VIA_FABRIC`, `AUDIT_PRINCIPAL`,
 `AUDIT_PRINCIPAL_EMAIL`, `AUDIT_PRINCIPAL_NAME`, `AUDIT_AUTH_METHOD`, `AUDIT_DECISION`,
 `AUDIT_DENY_REASON`, `AUDIT_POLICY_NAME`, `AUDIT_POLICY_VERSION`, `AUDIT_POLICY_CONTENT_HASH`,
-`AUDIT_VP_JWT` and `AUDIT_VP_FINGERPRINT`. `AUDIT_RECORD` is the full record in the
+`AUDIT_VP_JWT` and `AUDIT_VP_FINGERPRINT`. `AUDIT_VIA_FABRIC` is `true` on a record of a
+request received over Fabric, every `policy_decision` record among them, including the
+`tools/list` filtering record, which then says flow `fabric`. `AUDIT_RECORD` is the full record in the
 `/v1/audit` row shape. A `payment` record never carries its signed credential out of the appliance:
 `AUDIT_VP_JWT` is empty and `AUDIT_RECORD` has no `vp_jwt` for it, so integrations get only
 `AUDIT_VP_FINGERPRINT`; the full credential stays in the local VP Audit Log as dispute evidence

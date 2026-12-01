@@ -47,6 +47,7 @@ pub struct SurfaceConfigBuilder {
     pub mcp_tool_gating_condition_policy: Option<RequestPolicyFixture>,
     pub mcp_wildcard_tool_policy: Option<McpWildcardToolPolicyFixture>,
     pub request_policy: Option<RequestPolicyFixture>,
+    pub response_policy: Option<RequestPolicyFixture>,
     pub alternate_variant_inbound_policy: Option<VariantInboundPolicyFixture>,
     pub alternate_variant_target_policy: Option<VariantTargetPolicyFixture>,
     pub custom_response_headers: HashMap<String, String>,
@@ -188,6 +189,14 @@ pub struct SurfaceConfigBuilder {
     pub signs_in_with_saml: bool,
     /// Further `saml.json` settings, key to JSON value, written over the SAML fixture's.
     pub saml_settings: serde_json::Map<String, serde_json::Value>,
+    /// Console users sign in with OpenID Connect at the provider with this issuer.
+    pub signs_in_with_oidc: Option<String>,
+    /// Further `oidc.json` settings, key to JSON value, written over the OIDC fixture's.
+    pub oidc_settings: serde_json::Map<String, serde_json::Value>,
+    /// The appliance limit on human users, when the scenario sets one.
+    pub human_user_limit: Option<u64>,
+    /// `session_max_lifetime_minutes` in `config.toml`, when the scenario sets one.
+    pub session_max_lifetime_minutes: Option<u64>,
     /// The gateway is expected to exit at startup, so the harness waits for it to exit
     /// instead of waiting for it to serve.
     pub refuses_to_start: bool,
@@ -317,6 +326,7 @@ impl Default for SurfaceConfigBuilder {
             mcp_tool_gating_condition_policy: None,
             mcp_wildcard_tool_policy: None,
             request_policy: None,
+            response_policy: None,
             alternate_variant_inbound_policy: None,
             alternate_variant_target_policy: None,
             custom_response_headers: HashMap::new(),
@@ -393,6 +403,10 @@ impl Default for SurfaceConfigBuilder {
             streams_sign_in_records: false,
             signs_in_with_saml: false,
             saml_settings: serde_json::Map::new(),
+            signs_in_with_oidc: None,
+            oidc_settings: serde_json::Map::new(),
+            human_user_limit: None,
+            session_max_lifetime_minutes: None,
             refuses_to_start: false,
             rbac_permissions: Vec::new(),
             caller_key: None,

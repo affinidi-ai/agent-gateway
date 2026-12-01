@@ -129,12 +129,16 @@ flowchart TB
         F1[Forward] --> F2["Resolve protected<br/>identity"] --> F3["Response processing,<br/>tools/list filter"] --> F4[Metrics]
     end
     E --> G --> P --> C --> S --> Y --> O --> Z --> F
-    B4 -. fabric:// Target .-> FP["Surface OPA, MCP tool<br/>gating, target auth,<br/>agent_pay payment"] --> FB([Fabric dispatch])
+    B4 -. fabric:// Target .-> FP["Surface OPA, MCP tool<br/>gating, target auth,<br/>agent_pay payment"] --> FB([Fabric dispatch]) --> FR["Peer answer: tools/list<br/>filter, response policy"]
 ```
 
 A `fabric://` Target leaves after request validation. It then runs its own surface policy
 and, for MCP, the MCP tool policies and gating, target authentication and credential delegation,
-and only then the delegated payment, just before fabric dispatch. Payment is the last step on every
+and only then the delegated payment, just before fabric dispatch. It runs its own response
+policy on every body of a buffered answer the peer sends back that it relays: a `402`, an
+`error`-marked JSON-RPC body, or the error it writes with the peer's `error` text, as it arrives,
+and the answer after MCP tool gating on a `tools/list`, before the answer is captured as
+delivered; on a modern MCP response it checks the complete result only. Payment is the last step on every
 path, so a request is never charged and then refused for a reason that does not depend on payment.
 Version negotiation and request validation run on the sending gateway, before
 that; the fabric receive pipeline does not run them again.
@@ -176,7 +180,7 @@ logic.
 | Upstream response bounds | Buffering the upstream response within `[a2a] max_body_size`, the target's `networking.timeout.idle_secs` and its request timeout; `502` over the size or for a compressed body where none was accepted, `504` on a stall. An MCP event-stream passthrough is not buffered. | [`src/proxy/upstream_body.rs`](src/proxy/upstream_body.rs) |
 | A2A event streams | Forwarding a direct Target's `text/event-stream` one event at a time, each event given the response checks below; a refused event ends the stream with a JSON-RPC error event | [`src/a2a/streaming.rs`](src/a2a/streaming.rs), [`src/proxy/handler/a2a_stream.rs`](src/proxy/handler/a2a_stream.rs) |
 | Protected identity resolution | Deriving the managed agent's DID from its response | [`src/proxy/backend_identity.rs`](src/proxy/backend_identity.rs) |
-| Response processing | Rewrites, tool-list filtering, agent cards | [`src/proxy/response_policy.rs`](src/proxy/response_policy.rs) |
+| Response processing | Rewrites, tool-list filtering, agent cards; the surface response policy on direct answers and on answers sent back over Fabric | [`src/proxy/response_policy.rs`](src/proxy/response_policy.rs), [`src/proxy/handler/response_policy.rs`](src/proxy/handler/response_policy.rs), [`src/gateways/connection_points/message_processor/response_policy.rs`](src/gateways/connection_points/message_processor/response_policy.rs) |
 | Metrics | Recording the outcome | [`src/metrics/`](src/metrics/) |
 
 ## Outbound path
@@ -231,7 +235,8 @@ wire validation and context → agent
 context → appliance-wide gateway policy → gateway OPA → AP2 gate → A2A version negotiation
 and request validation (A2A and AP2) (a `fabric://` Target leaves here: its own policy,
 MCP tool policies and gating for MCP, target authentication and credential delegation, delegated
-payment, then fabric dispatch) →
+payment, fabric dispatch, then on the peer's answer the `tools/list` filter and its own response
+policy) →
 forward-target egress check → body-size re-check (a body the gateway grew, and an
 MCP Access Point's body over `max_body_size`) → MCP tool
 policies → extension inspection → caller identity → custom metadata → Trust Check (caller
@@ -258,7 +263,7 @@ agent's records in the background on every request except a discovery read, neve
 [`docs/SOURCE_AUTH.md`](docs/SOURCE_AUTH.md#transit-point-trust-recorder)) → Trust Check (the Transit Point's own list; its
 managed-agent elements ask about the managed agent calling out, see
 [`docs/POLICY.md`](docs/POLICY.md#self-recognition-check)) → gateway OPA →
-surface OPA → Transit Point OPA → MCP tool gating (`tools/call`) → credential injection →
+surface OPA → Transit Point OPA → MCP tool gating (`tools/call`) → delegated credential base path check → credential injection →
 forward (a `proxy://` Transit Point is answered by its MCP Proxy, whose backend gets only a
 `consent_mode: external` grant) → response and agent-card rewrite → metrics. A discovery read (a `GET` or `HEAD` of a discovery document on the Transit Point) runs
 the same stages, transit token validation included, except identity resolution and the self
@@ -363,7 +368,7 @@ Breaking one of these is a correctness bug, not a style question.
 | A managed agent receives the caller-info and `did:webvh` identity headers (`CallerHeaders::NAMES`) only as this gateway sets them: the inbound path and Fabric receive drop every copy a caller or a peer gateway sent, and a Transit Point sends its target none of them. | The agent, or a Transit Point's target, could not rely on these headers. |
 | A transit token issued for a request that arrived over Fabric names the peer gateway, never carries a `sub`, and its only principal (`fabric.principal_hash`) is the caller the receiving surface's own source authentication verified, set only when that authentication tells a partner's users apart; nothing the peer says about its caller becomes one. It opens the Transit Points of the surface that served the request, as an Access Point's token does, keys a delegated credential only on one that sets `delegated_credentials_for_fabric_callers`, and the agent gets only the token this gateway issued. | A partner gateway's word about a user could unlock that user's grants, or a token a peer sent could reach the agent. |
 | Fabric receive releases its Target's per-user delegated credentials only on a view whose HTTP or HTTPS Target sets `delegated_credentials_for_fabric_callers` beside caller authentication that tells a partner's users apart, checked on every request, and then only the grant kept under the receiving surface for the caller that surface verified, never one a partner names; it never starts consent for a legacy Fabric request. The check treats any `jwt_bearer` method with a verification strategy and an audience as telling users apart, so a static `target_auth` JWT the partner presents for every user keys one grant for all of them. A Transit Point's `delegated_credentials_for_fabric_callers` releases a grant only beside caller authentication that tells a partner's users apart, checked when the token is issued and again on the call, and a Transit Point never starts consent, legacy or `2026-07-28`, for a caller a Fabric-issued token names: it releases only a grant that already exists. | One partner credential would key one grant for all of the partner's users, a partner could pick whose grant it is sent, or an authorization URL relayed through a partner would let it bind its own account. |
-| The Target credential is attached only to a request for the Target's origin and under its base path; any other URL is refused with `400 target_path_refused` and the credential never follows a redirect ([Target base path](docs/CREDENTIAL_DELEGATION.md#target-base-path), [Target Credential Scope](docs/PROTOCOLS.md#target-credential-scope)). It is withheld under `target_https` and `target_source_auth` `enforce` where the Target is not https or the leg does not check its callers ([Target credential rules on the request path](docs/CREDENTIAL_DELEGATION.md#target-credential-rules-on-the-request-path)). A caller header spelled like a credential header (compared without regard to case or to `_` against `-`) is dropped on every leg ([Credential headers on a Transit Point](docs/CREDENTIAL_DELEGATION.md#credential-headers-on-a-transit-point)). | The operator's credential would reach another host or path, or a caller could supply or replace it. |
+| The Target credential, and any delegated credential, is attached only to a request for the Target's origin and under its base path; any other URL is refused with `400 target_path_refused` and the credential never follows a redirect or reaches a traffic mirror ([Target base path](docs/CREDENTIAL_DELEGATION.md#target-base-path), [Target Credential Scope](docs/PROTOCOLS.md#target-credential-scope)). It is withheld under `target_https` and `target_source_auth` `enforce` where the Target is not https or the leg does not check its callers ([Target credential rules on the request path](docs/CREDENTIAL_DELEGATION.md#target-credential-rules-on-the-request-path)). A caller header spelled like a credential header (compared without regard to case or to `_` against `-`) is dropped on every leg ([Credential headers on a Transit Point](docs/CREDENTIAL_DELEGATION.md#credential-headers-on-a-transit-point)). | The operator's credential or a delegated grant would reach another host or path, or a caller could supply or replace it. |
 | On a surface with `target.response_auth`, every hop to the Target (the direct forward and its streams, the Legacy SSE fallback, the gateway's own agent card fetch, Fabric receive with its policy card read, MCP tool discovery of a saved surface, and the dashboard's display-name card read) checks the Target's response right after the Target answers, before identity resolution, response policy, payment capture or anything else reads it, and a response that fails is refused with `502` (the display-name read shows no name) and never used; a hop that cannot check the setting on the URL it sends to sends nothing ([Response authentication](docs/SOURCE_AUTH.md#response-authentication)). | A server answering in the managed agent's place would get its responses, and the managed agent's identity, trusted. |
 | Every Fabric send sets its own hop count, never a copy a caller, agent or peer sent, and a request past 8 Fabric crossings is refused. | Agents that call each other through their gateways could pass a request back and forth without end. |
 | The Agent Surface is the only routing unit. | Routing behaviour would drift away from what an operator configured. |
@@ -448,7 +453,7 @@ from.
 
 | Module | Owns | Document |
 | --- | --- | --- |
-| [`auth/`](src/auth/), [`auth_manager/`](src/auth_manager/) | Dashboard login: passkey and SAML, sessions, and `fabric` CLI browser login (in-memory single-use codes, so one gateway instance) | [`CONFIGURATION_REFERENCE.md`](docs/CONFIGURATION_REFERENCE.md#samljson), [`ACCESS_TOKENS.md`](docs/ACCESS_TOKENS.md#cli-browser-login), [`TERMS_AND_CONSENT.md`](docs/TERMS_AND_CONSENT.md#gating-the-session) |
+| [`auth/`](src/auth/), [`auth_manager/`](src/auth_manager/) | Dashboard login: passkey, SAML and OpenID Connect, sessions, and `fabric` CLI browser login (in-memory single-use codes, so one gateway instance) | [`CONFIGURATION_REFERENCE.md`](docs/CONFIGURATION_REFERENCE.md#samljson), [`oidc.json`](docs/CONFIGURATION_REFERENCE.md#oidcjson), [`ACCESS_TOKENS.md`](docs/ACCESS_TOKENS.md#cli-browser-login), [`TERMS_AND_CONSENT.md`](docs/TERMS_AND_CONSENT.md#gating-the-session) |
 | [`rbac/`](src/rbac/) | Management API role enforcement | [`RBAC.md`](docs/RBAC.md) |
 | [`access_tokens/`](src/access_tokens/) | Management PATs, delegation, resource patterns; the permissions that cover each management route for a PAT with feature scopes live in [`auth_manager/route_scopes.rs`](src/auth_manager/route_scopes.rs) | [`ACCESS_TOKENS.md`](docs/ACCESS_TOKENS.md#feature-scopes) |
 | [`tenancy/`](src/tenancy/) | Tenant context and record ownership | [`ACCESS_TOKENS.md`](docs/ACCESS_TOKENS.md) |

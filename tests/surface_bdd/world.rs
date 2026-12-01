@@ -36,6 +36,9 @@ pub use crate::bdd_support::config::single_surface_fixture::{
 
 use tempfile::TempDir;
 
+/// The collaborator key of the server a surface mirrors its requests to.
+pub const MIRROR_COLLABORATOR_KEY: &str = "mirror";
+
 #[derive(Debug, Clone, Default)]
 pub struct TargetObservations {
     pub requests: Vec<ReceivedRequest>,
@@ -206,6 +209,11 @@ pub struct SurfaceWorld {
     pub api_keys: HashMap<String, (String, String)>,
     /// The Redis stream an integration delivers sign-in events to.
     pub sign_in_stream: Option<RedisStreamStandIn>,
+    /// The OpenID provider dashboard users sign in at.
+    pub dashboard_op: Option<crate::bdd_support::dashboard_op::DashboardOp>,
+    /// The dashboard session each human user's OpenID Connect or SAML sign-in handed over, by
+    /// username.
+    pub dashboard_sessions: HashMap<String, String>,
     /// The caller that signs the presentations the scenario sends.
     pub presentation_signer: Option<PresentationSigner>,
     /// The passkeys console users registered in the scenario, by username.
@@ -330,6 +338,8 @@ impl SurfaceWorld {
             surface_agent_id: None,
             api_keys: HashMap::new(),
             sign_in_stream: None,
+            dashboard_op: None,
+            dashboard_sessions: HashMap::new(),
             presentation_signer: None,
             passkeys: HashMap::new(),
             started_sign_in: None,
@@ -630,7 +640,8 @@ pub struct ScenarioInfra {
     pub replacement_mock: Option<MockServer>,
     /// The token endpoint of the Target's credential provider.
     pub target_token_endpoint: Option<MockServer>,
-    /// Destinations of the second and later Transit Points, by collaborator key.
+    /// Destinations of the second and later Transit Points, and the mirror server, by
+    /// collaborator key.
     pub transit_point_mocks: HashMap<String, MockServer>,
     pub affinidi_well: Option<MockServer>,
     pub _jwks_server: Option<JwksServer>,

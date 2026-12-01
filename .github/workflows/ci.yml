@@ -101,6 +101,15 @@ jobs:
       - name: Validate local links and documented Make targets
         run: python3 .github/scripts/check_docs.py
 
+  local-tooling:
+    name: Local tooling tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Test the runner behind make local and make ci-happy-*
+        run: bash scripts/local/test-parallel.sh
+
   gherkin:
     name: BDD Gherkin lint
     runs-on: ubuntu-latest
@@ -169,9 +178,23 @@ jobs:
     # Owned here rather than via pipeline-rust/test.yaml: that workflow runs a
     # bare `cargo test`, which builds six copies of this 260k-LOC crate at once
     # (the bin, the bin under cfg(test), and four BDD binaries) and is
-    # OOM-killed. Scoping to the single bin target is what keeps it in memory.
+    # OOM-killed. Scoping to the single bin target and adding swap is what keeps
+    # it in memory.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - &add-swap
+        name: Add swap space
+        run: |
+          sudo swapoff -a
+          sudo rm -f /mnt/swapfile
+          df -h /mnt
+          sudo fallocate -l 16G /mnt/swapfile
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
+          free -h
 
       - name: Install system dependencies
         run: |
@@ -179,7 +202,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake libclang-dev libcurl4-openssl-dev libdbus-1-dev \
             libsasl2-dev libsasl2-modules libssl-dev libxml2-dev libxmlsec1-dev \
-            pkg-config protobuf-compiler xmlsec1
+            pkg-config protobuf-compiler time xmlsec1
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # v1
@@ -200,7 +223,9 @@ jobs:
       # Compiling and running are separate steps so an OOM is attributable to
       # the build rather than to a test.
       - name: Build test binary
-        run: cargo test --bin agent-gateway --all-features --no-run
+        run: |
+          /usr/bin/time -f 'Peak memory of the largest build process: %M KB' \
+            cargo test --bin agent-gateway --all-features --no-run
 
       - name: Run unit and component tests
         run: cargo test --bin agent-gateway --all-features --no-fail-fast
@@ -211,14 +236,19 @@ jobs:
     needs: changes
     # Always runs on push to main; on pull requests, only for Rust changes.
     if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
+    timeout-minutes: 90
     env:
       # The required line-coverage floor for this service.
       COVERAGE_THRESHOLD: "37"
-      # With the default four jobs the runner was shut down part way through the
-      # instrumented build (exit 143), most likely out of memory.
+      # The instrumented build of the single bin target is one rustc process
+      # that outgrows the runner's memory (exit 143). Fewer jobs, no debuginfo
+      # (coverage mapping does not use it) and extra swap keep it alive.
       CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - *add-swap
 
       - name: Install system dependencies
         run: |
@@ -226,7 +256,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake libclang-dev libcurl4-openssl-dev libdbus-1-dev \
             libsasl2-dev libsasl2-modules libssl-dev libxml2-dev libxmlsec1-dev \
-            pkg-config protobuf-compiler xmlsec1
+            pkg-config protobuf-compiler time xmlsec1
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # v1
@@ -254,7 +284,8 @@ jobs:
         run: |
           set +e
           set -o pipefail
-          cargo llvm-cov --bin agent-gateway --all-features --summary-only \
+          /usr/bin/time -f 'Peak memory of the largest build or test process: %M KB' \
+            cargo llvm-cov --bin agent-gateway --all-features --summary-only \
             --fail-under-lines "${COVERAGE_THRESHOLD}" 2>&1 | tee coverage.txt
           status=$?
           {

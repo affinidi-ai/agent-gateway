@@ -191,14 +191,18 @@ you open any listener:
   endpoint throttle, which is on by default, counts them all as one source: a burst of
   failed client logins through the balancer locks every STS client out for
   `lockout_secs`. The passkey, SAML and CLI login limits, when enabled, share one budget the
-  same way. The
+  same way, and so does the OIDC sign-in limit, which is always on: every person signing in
+  through the balancer spends the balancer address's one budget and lockout. The
   balancer must append the caller's address to `X-Forwarded-For` or overwrite it, and set
   or strip `X-Forwarded-Host` and `X-Forwarded-Proto` rather than pass a caller's through.
-- **Register the first administrator before anyone else can reach the gateway.** The
-  first account to register, by passkey or SAML, becomes the primary administrator and
+- **Register the first administrator before anyone else can reach the gateway.** With
+  passkey or SAML sign-in, the first account to register becomes the primary administrator and
   cannot be deleted or demoted. Allow only your own address to reach 8443 and 8080,
   register at the public URL (passkeys require the browser origin to match
-  `webauthn.external_origin`), then open the ports to everyone else.
+  `webauthn.external_origin`), then open the ports to everyone else. In OIDC mode there is no
+  primary administrator: administrators come only from `role_mapping` in `oidc.json`, so the
+  first sign-in gets whatever role its claims map to (see
+  [Switching a gateway to OIDC](CONFIGURATION_REFERENCE.md#switching-a-gateway-to-oidc)).
 - **Keep port 9000 private, unless every Transit Point on it authenticates its callers.** It
   adds your Transit Points' credentials to the calls it forwards, so only callers you trust
   should reach it. Set its `bind_address` to an internal address, and remove the `localhost`

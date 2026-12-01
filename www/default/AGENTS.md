@@ -69,13 +69,39 @@ Applies to:
 
 ## Toasts
 
-`showToast` and `showUndoToast` (`utils/toaster.ts`) render the message and the action label as
-text (`textContent`), never as HTML, so a name or a server error message in a toast cannot run
-script. Pass plain text only: markup such as `<b>` shows literally, and callers must not
+`showToast`, `showUndoToast`, `showKeepOpenWarningToast` and `showSuccessCountdownToast`
+(`utils/toaster.ts`) render the message and the action label as text (`textContent`), never as
+HTML, so a name or a server error message in a toast cannot run script. Pass plain text only: markup such as `<b>` shows literally, and callers must not
 escape the text themselves. `showUndoToast` returns a function that dismisses that toast
 without Undo, as its close button does. A new toast replaces the one on screen and stops it:
 the replaced toast's timer and `u` key no longer act, and an Undo toast counts as dismissed
-without Undo (its `onExpire` runs). `removeToast` does the same. This holds on every page.
+without Undo (its `onExpire` runs). `removeToast` does the same and also closes a kept toast.
+This holds on every page.
+
+`showKeepOpenWarningToast` is a warning toast that counts down 10 seconds, and the next toast
+replaces it while it does. Its **Keep open** button stops the countdown, removes the bar and
+the button, moves focus to the close button and keeps the toast (`#app-toast-kept`, its close
+button and message renamed `#app-toast-kept-close` and `#app-toast-kept-message` so no id is on
+screen twice) until it is closed: a later toast no longer replaces it but is shown below it,
+capped at the height left in the viewport and scrolling, laid out again on a window resize and
+moving back to the top when the kept toast closes. Keeping a newer warnings toast closes the
+older kept one. `closeKeptToast` closes a kept toast and leaves the replaceable one; the surface
+page calls it when it leaves its surface, for another surface or another page, and
+`showSurfaceSaveToast` calls it before every save's toast, so kept save warnings last no longer
+than the save and the surface they are about.
+`showSuccessCountdownToast` is a success toast that counts down 3 seconds with no other button.
+Both colour the left border with the brand colour (`UI_COLORS`) and the icon with the text-safe
+token (`--warning-text`, `--success-text`), so the icon keeps 3:1 in both themes.
+
+Every toast closes with the same × button (`closeButtonHtml`, `#app-toast-close`, title
+"Dismiss"), the last item of its row. The message beside it shrinks and wraps (`min-width:0`,
+`overflow-wrap:anywhere`), so a long unbroken name never pushes the button out of the toast. The
+countdown toasts (`showUndoToast`, `showKeepOpenWarningToast`, `showSuccessCountdownToast`) are
+announced to screen readers through two live regions that stay in the page between toasts,
+`#app-toast-live-polite` (`role="status"`) and `#app-toast-live-assertive` (`role="alert"`, for
+the warning toast), without taking focus. A toast closed or replaced before its announcement is
+written is not announced. Plain `showToast` toasts are not announced. **Keep open** carries
+`data-testid="app-toast-keep-open-button"`.
 
 ## Test identifiers
 
@@ -97,6 +123,46 @@ the banner for a refused save is `surface-error-alert`, and the delete button is
 `surface-delete-button`, which opens `surface-delete-confirm` with `surface-delete-confirm-name`,
 `surface-delete-confirm-confirm` and `surface-delete-confirm-cancel` (see _Surface delete_).
 
+## Login page
+
+`pages/LoginPage.tsx` reads `GET /api/v1/auth/mode` (`mode` and `label`) and shows one form per
+mode:
+
+- `passkey`: the username field, sign-in and registration.
+- `saml` and `oidc`: no username field, passkeys or registration, only one primary button that
+  sends the browser to `/api/saml/login` or `/api/oidc/login`, with `?next=` from
+  `loginNextTarget` when there is one. The SAML button reads "Sign in with SSO"; the OIDC
+  button reads "Sign in with {label}", the provider name `oidc.json` sets, and "Sign in with
+  SSO" when the answer has no label. The label is rendered as text, never as markup. The
+  button is `login-sso-button` in both modes, and its icon is `aria-hidden`.
+- Reached with `?signed_out=1` (where an OpenID provider sends the browser after signing the
+  person out), the page shows "You have signed out." as its success message: in the SAML and
+  OIDC form a success `Alert` with `role="status"` and `login-signed-out-notice`, in the passkey
+  form the success `Alert` registration uses. The notice is shown alone: a `session_expired`
+  flag left by the session is cleared, not shown. Before anything reads the location, the page
+  removes the marker, and the `state` the provider echoes beside it, with
+  `history.replaceState`, keeping the router's history state, the other query parameters and the
+  hash, so a reload does not show the notice again and `loginNextTarget` never sees it.
+
+### Signing out
+
+`sessionManager.logout()` (`api.ts`) posts `/api/auth/logout`, drops the session token and
+resolves to the answer's `end_session_url` when it parses as an `http:` or `https:` address (an
+OIDC session, see `docs/CONFIGURATION_REFERENCE.md`), else to nothing. It resolves to the
+parsed `href`, so the address checked is the address followed.
+
+`App.tsx` owns sign-out, and both explicit sign-outs go through its `handleLogout` once: the
+topbar user menu's **Sign Out** (`AuthenticatedApp.tsx` only disconnects the WebSocket and calls
+`onLogout`) and the Terms page's **Sign out**. `handleLogout` first shows the page loader with
+`flushSync`, which unmounts the dashboard, its pollers and any `beforeunload` prompt, then calls
+`sessionManager.signOut()`, the one `POST /api/auth/logout`. `signOut()` sends the browser to the
+provider's address with `window.location.assign` and resolves to `true`, and the loader stays
+while the browser leaves; the sign-in page is shown only when it resolves to `false`. Once the
+browser is leaving, `expireSession()` does nothing (and one already under way does not reload),
+and a page restored from the back-forward cache (`pageshow` with `persisted`) reloads, so it shows
+the sign-in page rather than the loader. `expireSession()` calls `logout()` and never follows the
+address, so a session that timed out does not sign the person out of the provider.
+
 ## CLI consent page
 
 `/cli-consent` (`pages/CliConsentPage/`) asks a signed-in user to approve a `fabric` CLI
@@ -114,7 +180,8 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
   loopback callback with `error=access_denied`, built by `loopbackCallbackUrl`, so the CLI
   stops waiting. The not-approved state tells the user to ask an administrator.
 - A signed-out user on `/cli-consent` gets the login page, which returns to the CLI authorize
-  path built from the consent query (`loginNextTarget`), so a SAML sign-in continues the flow.
+  path built from the consent query (`loginNextTarget`), so a SAML or OIDC sign-in continues the
+  flow.
 
 ## Surface Builder
 
@@ -471,11 +538,22 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
   The dashboard shows none of these after a save (`shownSaveWarnings` in
   `elements/saveWarnings.ts` drops them, a variant's prefix ignored). Every other `Warning` header is shown.
   `showSurfaceSaveToast` (`elements/saveWarnings.ts`) shows a save in one toast, since a later
-  toast replaces an earlier one: "<saved>" alone as `success`, or "<saved>, with warnings:"
-  and one line per warning as a `warning` toast, the shown `Warning` headers first, then the
-  dashboard's own non-blocking issues (`validateSurfacePayload`), each message once. The same
-  headers fill `SaveWarningsBanner` on the edit page, and a create that drew any opens the new
-  surface's page so the banner lists them.
+  toast replaces an earlier one: "<saved>" alone, or "<saved>, with warnings:" and one line per
+  warning, the shown `Warning` headers first, then the dashboard's own non-blocking issues
+  (`validateSurfacePayload`), each message once, every one in full (no limit, no cutting),
+  the message scrolling past 40% of the viewport height. Both are laid out as the "Changes discarded."
+  undo toast (`showCountdownToast` in `utils/toaster.ts`), with its countdown bar and inline
+  close button. "<saved>" alone is `showSuccessCountdownToast`: the success icon and colour, no
+  other button, closing after 3 seconds. A toast with warnings is `showKeepOpenWarningToast`:
+  **Keep open** where Undo is, closing after 10 seconds unless Keep open is pressed, which
+  keeps it until it is closed, the next save shows its toast, or the page leaves that surface,
+  with other later toasts (a blocked Save's) shown below it rather than replacing it; screen
+  readers announce it assertively. The close button is that of every toast and the live regions
+  are those of the countdown toasts; see _Toasts_. The warnings toast is the only place a save's
+  warnings are listed, with no banner above the canvas. A create that drew gateway warnings opens
+  the new surface's page, carrying them so the Transit Point a warning names shows it in its
+  panel; one with only the dashboard's own warnings returns to the surface list, where a kept
+  toast stays until it is closed or the next save shows its toast.
 - **Transit Settings** has no listener authentication control: the gateway does not support
   `transit.source_auth` and refuses a save that sets it. **Transit Token Mode** is shown, not
   chosen: only the embedded token exists, signed and readable by the agent, not encrypted, so
@@ -764,8 +842,7 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
     target endpoint does, since the gateway checks it as written. The Managed Agent editors learn whether the
     Access Point checks its callers from `accessPointChecksCallers` in `SurfaceMetaContext`,
     which the surface pages set from the draft payload (`hasCallerAuthentication`). After a
-    save in `warn` the header's message shows in the save toast and the surface page's save
-    warnings banner; in `enforce` the gateway's 400 shows in the page's error alert. The
+    save in `warn` the header's message shows in the save toast; in `enforce` the gateway's 400 shows in the page's error alert. The
     whole-surface caller check is a `warning` issue in `validateSurfacePayload`, left out when
     the stored surface already had it on the same leg with the same setting and endpoint.
   - **Advice with no gateway rule.** The same box also shows a passthrough fallback (the
@@ -1397,8 +1474,8 @@ Management personal access tokens live in the Secrets page's **Access Tokens** t
   Create, and preset scopes they cannot grant render as red unavailable pills. The
   resource-scope card opens when a pattern or header is preset. The link survives sign-in:
   a signed-out visitor sees the login page at that URL, and `loginNextTarget` re-encodes the
-  query and returns to the form after passkey or SAML login (the gateway's SAML return-target
-  allowlist accepts `/access-tokens/new`).
+  query and returns to the form after passkey, SAML or OIDC login (the gateway's return-target
+  allowlist for SAML and OIDC sign-in accepts `/access-tokens/new`).
 - The form footer always has a **Copy creation link** button
   (`access-token-copy-permalink-button`), in create and edit mode, that copies an absolute
   `/access-tokens/new` URL encoding the current name, description, scopes, expiry, resource
@@ -1993,6 +2070,40 @@ Delete is also disabled while a save runs, and Cmd/Ctrl+S does not save while th
 open. A delete succeeds with the toast `Surface "<name>" deleted` and returns to `/surfaces`; a
 failed one closes the popover, returns focus to the delete button and shows the gateway's message
 in `surface-error-alert`. The popover closes if the page moves to another surface.
+
+## User delete
+
+The wording that says what deleting a user does comes from `utils/userDelete.ts`, never inline,
+so every place that deletes a user says the same thing: the delete button title, the confirm
+notice, the success messages, the "Deleted:" and "Provider account:" headings, the label of a
+kept user's provider account and the deleted notice on the Edit User page.
+
+- `DeleteButton` (`components/shared/DeleteButton.tsx`) takes `confirmNotice`, visible text
+  shown during its confirm step, so it also reaches touch devices that never show a title. With
+  a notice the button keeps a `role="status"` region (`delete-confirm-notice`) mounted and fills
+  it only while confirming; without one there is no region.
+- The Users list (Settings → Users, its row and its detail modal) and the Edit User page
+  (`/users/:userId`) pass a notice only for a user whose `sign_in_method` is `oidc` or `saml`,
+  naming the method ("OpenID Connect" or "SAML"); the table row uses the shorter text, on its own
+  line under the row actions. A passkey user gets no notice.
+- The success message follows the `outcome` the `DELETE` answers: "User deleted successfully"
+  for `removed` or no outcome, a kept-record message for `disabled` that names the method for a
+  user whose `sign_in_method` is `oidc` or `saml`. The Notifications page's reject-and-delete
+  message follows the outcome the same way. The Edit User page's toast comes from `useSaveAction` with a
+  `successMessage` built from the answer.
+- A kept record shows its provider account (`oidc` or `saml_id`) under the username in the
+  Users list (`users-kept-account-<user_id>`), in the detail modal
+  (`users-modal-kept-account`, headed "Deleted:" while the user's `deleted` is `true` and
+  "Provider account:" once restored) and on the Edit User page (`edit-user-kept-account`), and
+  the Edit User page shows `edit-user-deleted-notice` while `deleted` is `true`. Deleted wording
+  follows `deleted` alone (`isDeletedKeptUser`), never `status`, so a user who is only disabled
+  never shows it.
+- Restoring: the Edit User page builds its `PUT` body with `userUpdateBody`, which adds
+  `restore: true` only when the record it loaded was `deleted` and the form's status is Approved.
+  The gateway refuses any other approval of a deleted record with `409` (`user_deleted`), and the
+  page shows that message in its error banner. The Users list's Approve (shown for `new` users)
+  and the Notifications page's approve never send `restore`, and show the same message when the
+  user was deleted meanwhile.
 
 ## Confirm popover
 

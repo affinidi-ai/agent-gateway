@@ -290,7 +290,8 @@ fn fabric_route_probe_stage(
 /// A route that never answers `200`, so no probe can show it ready: the target's mock
 /// answers another status or later than the sending gateway waits, the sending surface's Target credential goes in the header the
 /// receiving surface checks with a value it does not accept, or the receiving surface
-/// authenticates its Target's responses, which the mock proves only once the scenario says so.
+/// authenticates its Target's responses, which the mock proves only once the scenario says so,
+/// or the receiving surface sends a service credential, which needs a caller it verified.
 fn route_refuses_by_design(
     topology: &TopologyBuilder,
     link: &FabricLink,
@@ -324,7 +325,13 @@ fn route_refuses_by_design(
         }
         _ => false,
     };
-    mock_refuses || mock_answers_too_late || credential_refused || target.response_auth.is_some()
+    mock_refuses
+        || mock_answers_too_late
+        || credential_refused
+        || target.response_auth.is_some()
+        || target
+            .service_credential
+            .is_some()
 }
 
 fn surface_spec<'a>(
@@ -371,6 +378,9 @@ pub struct G2gWorld {
     pub sent_body: Option<Value>,
     pub response_status: Option<u16>,
     pub response_body: Option<Value>,
+    /// The last surface response body as received, for steps that record it;
+    /// `response_body` keeps only the first JSON event of an event stream.
+    pub response_text: Option<String>,
     pub response_content_type: Option<String>,
     /// Headers of the last surface response, for steps that record them.
     pub response_headers: HashMap<String, String>,
@@ -455,6 +465,7 @@ impl G2gWorld {
             sent_body: None,
             response_status: None,
             response_body: None,
+            response_text: None,
             response_content_type: None,
             response_headers: HashMap::new(),
             response_elapsed: None,

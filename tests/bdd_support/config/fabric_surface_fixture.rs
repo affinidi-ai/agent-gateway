@@ -1,3 +1,4 @@
+use crate::bdd_support::config::a2a_proxy::A2aProxyFixture;
 use crate::bdd_support::config::mcp_proxy::McpProxyFixture;
 use crate::bdd_support::config::single_surface_fixture::{
     McpToolPolicyFixture, ResponseAuthFixture, SurfaceTargetAuthConfig, SurfaceTargetAuthProviderConfig,
@@ -13,6 +14,8 @@ pub type TargetAuthSpec = SurfaceTargetAuthConfig;
 pub type McpToolPolicySpec = McpToolPolicyFixture;
 
 pub type McpProxySpec = McpProxyFixture;
+
+pub type A2aProxySpec = A2aProxyFixture;
 
 #[derive(Debug, Clone)]
 pub struct SurfaceSpec {
@@ -44,6 +47,9 @@ pub struct SurfaceSpec {
     pub inbound_identity_from_api_key: bool,
     pub mcp_tool_policy: Option<McpToolPolicySpec>,
     pub mcp_proxy: Option<McpProxySpec>,
+    /// The `a2a-proxy://` Target's proxy, whose Direct Line backend the harness serves and
+    /// sets as `base_url` before the gateway starts.
+    pub a2a_proxy: Option<A2aProxySpec>,
     /// The target is a real upstream serving one path, not a harness mock.
     pub external_target: bool,
     pub transit_points: Vec<TransitPointSpec>,
@@ -56,6 +62,17 @@ pub struct SurfaceSpec {
     pub access_point_public: Option<bool>,
     /// The Access Point's configured agent card location on the Target's origin.
     pub agent_card_path: Option<String>,
+    /// The Target's base path on the harness mock's origin, such as `/base`.
+    pub target_base_path: Option<String>,
+    /// An API key credential provider a service-level delegated credential
+    /// binding sends to the Target in a header.
+    pub service_credential: Option<ServiceCredentialSpec>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ServiceCredentialSpec {
+    pub provider_id: String,
+    pub header_name: String,
 }
 
 #[derive(Debug, Clone)]
@@ -138,12 +155,15 @@ impl SurfaceSpec {
             inbound_identity_from_api_key: false,
             mcp_tool_policy: None,
             mcp_proxy: None,
+            a2a_proxy: None,
             external_target: false,
             transit_points: Vec::new(),
             delegated_credentials: None,
             legacy_access_point: false,
             access_point_public: None,
             agent_card_path: None,
+            target_base_path: None,
+            service_credential: None,
         }
     }
 }

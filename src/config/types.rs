@@ -1312,6 +1312,22 @@ impl OutboundCredentialBinding {
     pub fn is_external(&self) -> bool {
         self.consent_mode == ConsentMode::External
     }
+
+    /// Whether the binding applies to a request calling `tool`: every request, or only a
+    /// call of one of its tools.
+    pub fn applies_to_tool(
+        &self,
+        tool: Option<&str>,
+    ) -> bool {
+        match &self.required_for {
+            CredentialRequirement::All => true,
+            CredentialRequirement::Tools(tools) => tool.is_some_and(|tool| {
+                tools
+                    .iter()
+                    .any(|named| named == tool)
+            }),
+        }
+    }
 }
 
 fn default_elicit_timeout_secs() -> u64 {
@@ -2912,6 +2928,10 @@ pub struct ConfigFilePaths {
     #[serde(default = "crate::auth::auth_config::default_saml_config_path")]
     pub saml: String,
 
+    /// OpenID Connect sign-in configuration file path (the OpenID provider, client and role mapping)
+    #[serde(default = "crate::auth::auth_config::default_oidc_config_path")]
+    pub oidc: String,
+
     /// x402 payment configuration file path - defines blockchain networks, recipients, and payment settings
     #[serde(default = "default_payment_policy_path")]
     pub x402: String,
@@ -2939,6 +2959,7 @@ impl Default for ConfigFilePaths {
             rbac: default_rbac_config_path(),
             limits: default_limits_config_path(),
             saml: crate::auth::auth_config::default_saml_config_path(),
+            oidc: crate::auth::auth_config::default_oidc_config_path(),
             x402: default_payment_policy_path(),
             x402_proxy: default_x402_proxy_config_path(),
             test_endpoints: default_test_endpoints_config_path(),
@@ -3289,9 +3310,14 @@ pub struct BootstrapConfig {
     #[serde(default = "default_true")]
     pub websocket_require_auth: bool,
 
-    /// Session timeout in minutes (applies to both passkey and SAML)
+    /// Session timeout in minutes (applies in every authentication mode: passkey, SAML and OIDC)
     #[serde(default = "default_session_timeout_minutes")]
     pub session_timeout_minutes: u64,
+
+    /// Longest a dashboard session lasts after sign-in, in minutes, however active it stays
+    /// (1 to 1440, default 720)
+    #[serde(default = "default_session_max_lifetime_minutes")]
+    pub session_max_lifetime_minutes: u64,
 
     /// WebSocket broadcast channel buffer size (default: 500)
     #[serde(default = "default_websocket_broadcast_buffer")]
@@ -3305,7 +3331,7 @@ pub struct BootstrapConfig {
     #[serde(default = "default_metrics_cache_ttl")]
     pub metrics_cache_ttl_seconds_legacy: u64,
 
-    /// Authentication mode (passkey or saml)
+    /// Authentication mode (passkey, saml or oidc)
     #[serde(default)]
     pub auth_mode: crate::auth::auth_config::AuthMode,
 
@@ -3595,6 +3621,10 @@ fn default_x402_proxy_config_path() -> String {
 #[allow(dead_code)]
 fn default_session_timeout_minutes() -> u64 {
     20 // 20 minutes
+}
+
+fn default_session_max_lifetime_minutes() -> u64 {
+    crate::auth::session::DEFAULT_SESSION_LIFETIME_MINUTES
 }
 
 fn default_websocket_broadcast_buffer() -> usize {
@@ -5081,6 +5111,27 @@ mod target_auth_method_tests {
         let secret: TargetAuthMethod =
             serde_json::from_value(json!({"static_secret": {"secret_id": "s", "header_name": "x-key"}})).unwrap();
         assert_eq!(secret.header_name(), Some("x-key"));
+    }
+}
+
+#[cfg(test)]
+mod outbound_credential_binding_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn binding(required_for: serde_json::Value) -> OutboundCredentialBinding {
+        serde_json::from_value(json!({"credential_provider_id": "maps", "required_for": required_for})).unwrap()
+    }
+
+    #[test]
+    fn a_binding_applies_to_every_request_or_only_to_its_tools() {
+        let all = binding(json!("all"));
+        assert!(all.applies_to_tool(None));
+        assert!(all.applies_to_tool(Some("x")));
+        let tools = binding(json!({"tools": ["a"]}));
+        assert!(tools.applies_to_tool(Some("a")));
+        assert!(!tools.applies_to_tool(Some("b")));
+        assert!(!tools.applies_to_tool(None));
     }
 }
 

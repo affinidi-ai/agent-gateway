@@ -26,10 +26,10 @@ use crate::bdd_support::policies::{
 };
 use crate::world::{
     ApiKeyProviderSourceAuthConfig, ApiKeySourceAuthConfig, CallerKeyFixture, CredentialProviderKind,
-    DelegatedCredentialInjection, JwtSourceAuthConfig, RequestPolicyFixture, SurfaceCredentialDelegationConfig,
-    SurfaceSourceAuthConfig, SurfaceTargetAuthConfig, SurfaceTransitPointConfig, SurfaceWorld,
-    TransitPointHeaderMetadataMappingRow, TransitPointManagedIdentityConfig, mcp_identity_schema_with_field,
-    select_identity_schema_field,
+    DelegatedCredentialInjection, JwtSourceAuthConfig, MIRROR_COLLABORATOR_KEY, RequestPolicyFixture,
+    SurfaceCredentialDelegationConfig, SurfaceSourceAuthConfig, SurfaceTargetAuthConfig, SurfaceTransitPointConfig,
+    SurfaceWorld, TransitPointHeaderMetadataMappingRow, TransitPointManagedIdentityConfig,
+    mcp_identity_schema_with_field, select_identity_schema_field,
 };
 use tracing::log::Level;
 
@@ -2481,6 +2481,33 @@ fn a2a_proxy_is_disabled(
         .a2a_proxy_target = Some(proxy.with_disabled());
 }
 
+#[given(regex = r#"^surface "([^"]+)" has a response policy that (allows|denies) every response$"#)]
+fn surface_has_every_response_policy(
+    world: &mut SurfaceWorld,
+    surface_name: String,
+    decision: String,
+) {
+    assert_eq!(
+        world
+            .surface_config
+            .surface_name
+            .as_deref(),
+        Some(surface_name.as_str()),
+        "the response policy must be set on the configured surface"
+    );
+    let rego = match decision.as_str() {
+        "allows" => "package surface.policy\n\ndefault allow := true\n",
+        _ => "package surface.policy\n\ndefault allow := false\n",
+    };
+    world
+        .surface_config
+        .response_policy = Some(RequestPolicyFixture::new(
+        format!("bdd-{decision}-every-response"),
+        "BDD response policy",
+        rego.to_string(),
+    ));
+}
+
 #[given(expr = "non-A2A managed agent {string} does not answer before the proxy timeout")]
 fn non_a2a_managed_agent_does_not_answer_before_proxy_timeout(
     world: &mut SurfaceWorld,
@@ -4374,12 +4401,26 @@ fn surface_injects_delegated_credentials_as_header(
 }
 
 #[given(expr = "the surface injects delegated credentials from OAuth provider {string} into MCP metadata key {string}")]
+#[given(
+    expr = "the surface injects delegated credentials from API-key provider {string} into MCP metadata key {string}"
+)]
 fn surface_injects_delegated_credentials_into_meta(
     world: &mut SurfaceWorld,
     _provider: String,
     field: String,
 ) {
     delegation_config_mut(world).inject_as = DelegatedCredentialInjection::Meta { field };
+}
+
+#[given(expr = "the surface mirrors every request to MCP server {string}")]
+fn surface_mirrors_every_request_to_mcp_server(
+    world: &mut SurfaceWorld,
+    server_name: String,
+) {
+    world
+        .actors
+        .register_target_with_key(&server_name, TargetActorKind::McpServer, MIRROR_COLLABORATOR_KEY);
+    world.register_collaborator(MIRROR_COLLABORATOR_KEY, &server_name, TargetActorKind::McpServer);
 }
 
 #[given(expr = "the surface admits {int} request(s) per minute")]
