@@ -537,7 +537,9 @@ origin), `domain_label` (a reserved `urn:agent-gateway:label:` value or `urn:aff
 `store_unavailable`, `limit_total`, `limit_holder` or `suite` (a proof format whose signature can be
 encoded another way). `fabric_request` counts `replay`, `domain_*`, `store_unavailable`,
 `limit_total`, `limit_holder` and `suite`, and `lifetime` for an identity binding or identity
-credential presentation on a request that reaches the surface policy stage. At an Access Point a `lifetime` count is a presentation that
+credential presentation, once per presentation; on a request gateway policy refuses, only the
+presentation the caller identity stage checked (the identity credential presentation when the
+message's `extensions` names it, otherwise the identity binding presentation it names). At an Access Point a `lifetime` count is a presentation that
 failed verification. An MCP Access Point refuses it with `422` and a `request_rejected` record; an
 A2A or AP2 request goes on without a caller identity. On `fabric_answer` every
 count is an answer refused with `502`, a trusted answer for `domain_*`. Every count on

@@ -1830,18 +1830,46 @@ fn require_peer_issuer(
 }
 
 /// An A2A presentation the caller identity stage verified, with the JWT it was
-/// read from, so the surface policy stage does not verify that JWT again.
+/// read from.
 struct VerifiedIdentityPresentation {
     vp_jwt: String,
     verified: crate::identity::VerifiedAgentPresentation,
 }
 
+/// An A2A presentation the caller identity stage checked, so the surface
+/// policy stage neither verifies nor counts that JWT again.
+enum EarlierPresentation {
+    Verified(VerifiedIdentityPresentation),
+    /// Refused for its lifetime and already counted on `fabric_request`;
+    /// `detail` is the binding error the surface policy stage reports for it.
+    Refused {
+        vp_jwt: String,
+        detail: String,
+    },
+}
+
+/// Counts `error`, the caller identity stage's refusal of `vp_jwt`, on
+/// `fabric_request` when it failed for its lifetime, and hands that refusal on
+/// in `earlier`.
+fn count_identity_stage_refusal(
+    vp_jwt: &str,
+    error: &anyhow::Error,
+    earlier: &mut Option<EarlierPresentation>,
+) {
+    let Some(reason) = crate::identity::ssi::vp_replay::VpRefusalReason::of(error) else { return };
+    crate::identity::ssi::vp_replay::track_refusal(crate::identity::ssi::vp_replay::FLOW_FABRIC_REQUEST, reason);
+    *earlier = Some(EarlierPresentation::Refused {
+        vp_jwt: vp_jwt.to_string(),
+        detail: format!("Identity binding VP verification failed: {}", error),
+    });
+}
+
 /// Verifies `vp_jwt`, the request's identity binding presentation, as
 /// [`crate::protocols::extensions::extract_identity_binding_vp`] does, reusing
-/// `earlier` when it was verified from that same JWT.
+/// `earlier` when the caller identity stage verified or refused that same JWT.
 async fn verify_fabric_binding(
     vp_jwt: Option<&str>,
-    earlier: Option<VerifiedIdentityPresentation>,
+    earlier: Option<EarlierPresentation>,
     original_caller_body: &[u8],
     protocol: &crate::config::ChannelProtocol,
     config_id: &str,
@@ -1850,19 +1878,25 @@ async fn verify_fabric_binding(
 ) -> Result<Option<crate::surface_context::IdentityBindingContext>, crate::protocols::extensions::BindingVpError> {
     let Some(vp_jwt) = vp_jwt else { return Ok(None) };
     let flow = crate::identity::ssi::vp_replay::FLOW_FABRIC_REQUEST;
-    if let Some(earlier) = earlier.filter(|earlier| earlier.vp_jwt == vp_jwt)
-        && let Some(vc_issuer) = GLOBAL_VC_ISSUER.get()
-    {
-        return crate::protocols::extensions::identity_binding_from_verified(
-            earlier.verified,
-            None,
-            vc_issuer,
-            config_id,
-            Some(peer_issuers),
-            receivers,
-            flow,
-        )
-        .await;
+    match earlier {
+        Some(EarlierPresentation::Refused { vp_jwt: refused, detail }) if refused == vp_jwt => {
+            return Err(crate::protocols::extensions::BindingVpError { detail, refusal: None });
+        }
+        Some(EarlierPresentation::Verified(earlier)) if earlier.vp_jwt == vp_jwt => {
+            if let Some(vc_issuer) = GLOBAL_VC_ISSUER.get() {
+                return crate::protocols::extensions::identity_binding_from_verified(
+                    earlier.verified,
+                    None,
+                    vc_issuer,
+                    config_id,
+                    Some(peer_issuers),
+                    receivers,
+                    flow,
+                )
+                .await;
+            }
+        }
+        _ => {}
     }
     let binding_selector = GLOBAL_VC_ISSUER
         .get()
@@ -1894,7 +1928,7 @@ async fn extract_caller_identity_inbound(
     vc_issuer: Option<&Arc<crate::identity::VCIssuer>>,
     recipient_did: &str,
     presented: &mut crate::identity::ssi::vp_replay::Presented,
-    verified_presentation: &mut Option<VerifiedIdentityPresentation>,
+    earlier_presentation: &mut Option<EarlierPresentation>,
 ) -> Result<
     (Option<String>, Option<String>, crate::surface_context::IdentityVerification),
     crate::identity::VpDomainRefusal,
@@ -2001,31 +2035,18 @@ async fn extract_caller_identity_inbound(
                                 {
                                     channel_warn!(config_id, "GW2: Failed to store external DID reference: {}", e);
                                 }
-                                *verified_presentation = Some(VerifiedIdentityPresentation {
-                                    vp_jwt: vp_jwt.to_string(),
-                                    verified,
-                                });
+                                *earlier_presentation =
+                                    Some(EarlierPresentation::Verified(VerifiedIdentityPresentation {
+                                        vp_jwt: vp_jwt.to_string(),
+                                        verified,
+                                    }));
                             }
                             Err(e) => {
                                 if let Some(refusal) = e.downcast_ref::<crate::identity::VpDomainRefusal>() {
                                     channel_warn!(config_id, "✗ GW2: VP refused: {:#} - the request is refused", e);
                                     return Err(*refusal);
                                 }
-                                // The identity binding stage, which a request refused by gateway
-                                // policy never reaches, verifies this presentation again and counts
-                                // it when the request carries no binding of its own.
-                                if crate::protocols::extensions::extract_identity_binding_vp_jwt(
-                                    body_bytes,
-                                    &surface.channel_protocol(),
-                                )
-                                .as_deref()
-                                    != Some(vp_jwt)
-                                {
-                                    crate::identity::ssi::vp_replay::track_verify_refusal(
-                                        crate::identity::ssi::vp_replay::FLOW_FABRIC_REQUEST,
-                                        &e,
-                                    );
-                                }
+                                count_identity_stage_refusal(vp_jwt, &e, earlier_presentation);
                                 presentation_rejected = true;
                                 channel_warn!(
                                     config_id,
@@ -2119,10 +2140,11 @@ async fn extract_caller_identity_inbound(
                                 {
                                     channel_warn!(config_id, "GW2: Failed to store external DID reference: {}", e);
                                 }
-                                *verified_presentation = Some(VerifiedIdentityPresentation {
-                                    vp_jwt: vp_jwt.to_string(),
-                                    verified,
-                                });
+                                *earlier_presentation =
+                                    Some(EarlierPresentation::Verified(VerifiedIdentityPresentation {
+                                        vp_jwt: vp_jwt.to_string(),
+                                        verified,
+                                    }));
                             }
                             Err(e) => {
                                 if let Some(refusal) = e.downcast_ref::<crate::identity::VpDomainRefusal>() {
@@ -2133,6 +2155,7 @@ async fn extract_caller_identity_inbound(
                                     );
                                     return Err(*refusal);
                                 }
+                                count_identity_stage_refusal(vp_jwt, &e, earlier_presentation);
                                 presentation_rejected = true;
                                 channel_warn!(
                                     config_id,
@@ -2732,7 +2755,7 @@ async fn enrich_and_evaluate_surface_policies(
     mcp_context: Option<&crate::surface_context::McpContext>,
     recipient_did: &str,
     presented: &mut crate::identity::ssi::vp_replay::Presented,
-    earlier_presentation: Option<VerifiedIdentityPresentation>,
+    earlier_presentation: Option<EarlierPresentation>,
     received_vp: &mut Option<crate::delegation_vault::audit::DelegationAuditEvent>,
 ) -> Result<bytes::Bytes, ForwardRefusal> {
     // Caller-leg Trust Check stage runs further down (post-identity);
@@ -3023,7 +3046,8 @@ async fn enrich_and_evaluate_surface_policies(
     // is available to surface OPA on the fabric-receive path, mirroring the
     // direct-inbound path in `proxy::handler`. Verification uses the global VC issuer via a
     // permissive selector (the schema is irrelevant to VP verification), and
-    // a JWT the caller identity stage already verified is not verified again.
+    // a JWT the caller identity stage already verified, or refused and counted
+    // for its lifetime, is not verified again.
     // The trust anchor for the binding issuer is the sending connection's
     // issuers (its attested issuer DID plus the issuers an operator trusts
     // for that connection). That connection is resolved from `from_did`,
@@ -6013,7 +6037,7 @@ async fn process_charged_forward_request(
         .as_ref()
         .map(|binding| binding.presented.clone())
         .unwrap_or_default();
-    let mut verified_presentation = None;
+    let mut earlier_presentation = None;
     let (caller_identity, caller_issuer_did, caller_identity_verification) =
         match Box::pin(extract_caller_identity_inbound(
             &surface,
@@ -6026,7 +6050,7 @@ async fn process_charged_forward_request(
             GLOBAL_VC_ISSUER.get(),
             receiving_did,
             &mut presented,
-            &mut verified_presentation,
+            &mut earlier_presentation,
         ))
         .await
         {
@@ -6109,7 +6133,7 @@ async fn process_charged_forward_request(
         policy_mcp_context.as_ref(),
         receiving_did,
         &mut presented,
-        verified_presentation,
+        earlier_presentation,
         &mut received_vp,
     ))
     .await
@@ -11198,7 +11222,7 @@ mod tests {
             None,
             RECEIVING_CONNECTION_POINT_DID,
             &mut presented,
-            earlier,
+            earlier.map(EarlierPresentation::Verified),
             &mut received_vp,
         )))
         .await;
@@ -12346,7 +12370,10 @@ mod tests {
         )
         .await
         .expect("the presentation is not refused for its receiver");
-        handed_on.map(|presentation| presentation.vp_jwt)
+        match handed_on {
+            Some(EarlierPresentation::Verified(presentation)) => Some(presentation.vp_jwt),
+            Some(EarlierPresentation::Refused { .. }) | None => None,
+        }
     }
 
     #[tokio::test]

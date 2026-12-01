@@ -8,8 +8,9 @@ changes:
         Presentation refused, by where (`access_point`, `fabric_request`, `fabric_answer`, `sts`)
         and why (`replay`, `domain_missing`, `domain_wrong`, `domain_label`, `lifetime`, `suite`,
         `store_unavailable`, `limit_total`, `limit_holder`), a Fabric request's identity binding
-        or identity credential presentation that fails for its lifetime included once the request
-        reaches surface policy. `agent_gateway_vp_proof_records` is a
+        or identity credential presentation that fails for its lifetime counted once, and on a
+        request gateway policy refuses, the one the caller identity check read.
+        `agent_gateway_vp_proof_records` is a
         gauge of the presentation proof records this node holds, against its limit of 250,000,
         part of it reserved for each flow, updated on every claim and release and every 60 seconds
         as expired records are dropped.
