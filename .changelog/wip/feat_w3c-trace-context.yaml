@@ -172,6 +172,16 @@ changes:
         is the row's. It was taken from any record naming the trace id, so a tenant's token could be
         shown the policy version and content hash of another tenant's decision, and a caller who
         names a trace id in traceparent or over the Fabric could steer which one.
+    - timestamp: '2026-12-01T12:00:00Z'
+      title: Update react-router to 7.18.7 and patch the dashboard's build tooling
+      description: >-
+        The dashboard's react-router and react-router-dom are updated from 7.18.4 to 7.18.7,
+        which fix a prototype pollution in the vendored turbo-stream deserializer
+        (GHSA-qhgm-jj2j-75wj) and a route-manifest denial of service (GHSA-2rq8-3rm6-2w8f). The
+        build and test tooling also takes patched cross-spawn, follow-redirects,
+        serialize-javascript, body-parser and node-forge. The dashboard's shipped packages now
+        report no known vulnerability; webpack-dev-middleware, used only by the local development
+        server, still needs a react-scripts replacement.
   breaking:
     - timestamp: '2026-11-20T14:02:20Z'
       title: Start trace ids as 32 lowercase hexadecimal digits
