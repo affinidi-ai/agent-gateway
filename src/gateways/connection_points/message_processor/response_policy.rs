@@ -739,10 +739,7 @@ mod tests {
                 .map(|(_, trace)| trace.clone())
                 .unwrap_or_else(|| panic!("no {scope} decision: {traces:?}"))
         };
-        assert_eq!(
-            trace_of("surface"),
-            Some(super::super::fabric_transit_tests::PEER_TRACE_ID.to_string())
-        );
+        assert_eq!(trace_of("surface"), Some(super::super::fabric_transit_tests::PEER_TRACE_ID.to_string()));
         assert_eq!(trace_of("response"), trace_of("surface"));
     }
 
