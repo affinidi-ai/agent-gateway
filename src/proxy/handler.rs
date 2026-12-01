@@ -26772,6 +26772,7 @@ mod fabric_send_tests {
                 connection_guard: super::ConnectionGuard::new(None, None),
                 body_bytes: axum::body::Bytes::from(body.to_string()),
                 trace_id: "trace-1".to_string(),
+                outgoing_trace: crate::proxy::trace::request_trace_for("trace-1").outgoing(),
                 ucp_operation: None,
                 authenticated_identity: Some(caller),
                 source_auth_context: None,
