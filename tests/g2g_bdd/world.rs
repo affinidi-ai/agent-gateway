@@ -278,9 +278,14 @@ fn fabric_route_probe_stage(
         .gateway_allow_only
         .get(&link.to_gw)
     {
-        Some(allowed_from) if *allowed_from == link.from_gw => Some(FabricRouteProbeStage::AfterPolicies),
-        Some(_) => None,
-        None => Some(FabricRouteProbeStage::AfterPolicies),
+        Some(allowed_from) if *allowed_from != link.from_gw => None,
+        _ if topology
+            .gateway_policies
+            .contains_key(&link.from_gw) =>
+        {
+            Some(FabricRouteProbeStage::BeforeBlockingPolicies)
+        }
+        _ => Some(FabricRouteProbeStage::AfterPolicies),
     }
 }
 

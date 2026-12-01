@@ -2238,6 +2238,12 @@ Description are `readOnly`, Type and Enabled are disabled, there is no Create or
 (`policy-simulate-panel`), since the gateway's simulate endpoint also needs `policies.edit`,
 and no gallery, templates column, Add rules or Remove (below).
 
+The Test (dry-run) result (`policy-simulate-result`) shows the ALLOW or DENY badge of `allow` with
+its reason. When the simulate response carries `caller_rule` (a gateway policy that defines the
+gateway caller rule, `caller_deny`), a row under it (`policy-simulate-caller-rule`) labelled
+"Caller rule" shows that rule's own ALLOW or DENY badge and its reason; a policy without a caller
+rule shows only `allow`.
+
 The **Rego reference** panel in the Rego view is collapsed by default. It lists the two inputs a
 policy can get, each with a link to its section of the OPA policies reference page: the
 request's caller context that gateway and surface policies read (`PolicyInput` in
@@ -2264,6 +2270,15 @@ Save as template. No template is marked Recommended. The page's template state a
 the actions that change the Rego, each with Undo, live in `usePolicyTemplateActions`, and the
 Start from gallery's state (open, selected card, focus, what the policy started from, Use and
 Create custom policy) in `useTemplateGallery`.
+
+The Gateway template **Proven callers only** (`proven-callers-only`, category Authentication) is
+built on the gateway caller rule: its `caller_deny` refuses a caller whose identity the gateway
+did not verify, or whose proving credential's issuer (`input.agent.identity_issuer_did`) is not
+in its **Trusted credential issuers** setting, which starts empty with a sample DID as
+placeholder; `default allow := true` lets every other request through, so its rules only
+narrow a policy they are added to. A template example's `expected` is whether the policy admits
+the request: for a gateway policy, `allow` and no caller-rule reason, as both the Template
+examples card and the catalogue test in `src/policies/builtin_templates_tests.rs` read it.
 
 - **Layers.** The folder is kept reusable in three layers, and an import only points down:
   - *Logic* (plain `.ts`, no React): `types.ts` (with `FieldText`, `UsedTemplate`,
@@ -2544,7 +2559,14 @@ Create custom policy) in `useTemplateGallery`.
   without `policies.edit`): Allows (a plain allow rule, as `isPlainAllow` reads it), Sets
   allow (any other rule whose read name is `allow`, such as `allow := false if …` or a dotted
   `allow.x`; title "Sets allow in a way the Rules view can't read; read the Rego"), Deny
-  reason (only a rule named `deny_reason`), or, for every
+  reason (only a rule named `deny_reason`), Caller rule (only a rule named `caller_deny` on a
+  Gateway policy, the gateway caller rule, which `allow` never reads and Remove takes out like
+  any unread rule; title "The gateway caller rule: any reason it gives refuses the caller once
+  its identity is checked"; on an Agent Surface policy, where the gateway ignores it, it is "Not
+  used by allow" and a rule only it reads stays removable), Used by caller rule (a rule only
+  that caller rule reads, directly or through other rules, on a Gateway policy, whose Remove is
+  disabled like a rule `allow` reads; title "The caller rule reads
+  this rule, directly or through other rules; allow doesn't"), or, for every
   other name, `deny` included, "Used by allow" when `allow` reads it, directly or through other
   rules, or while the Rego reads its package as a whole document (title "allow reads this rule,
   directly or through other rules") and "Not used by
@@ -2621,7 +2643,9 @@ Create custom policy) in `useTemplateGallery`.
   `audit-decision audit-decision--deny` DENY pill (`policy-rules-summary-otherwise`), followed
   by "(no default is set)" when there is no `default allow`; and with no allow rule "This
   policy denies every request: no rule allows one." or "… no rule allows one and no default is
-  set.". It is hidden while the Rego doesn't parse or compile, has a mismatched package, is
+  set.". A policy with a `caller_deny` rule (role Caller rule) adds " Its caller rule then
+  refuses a caller it gives a reason for, once the caller’s identity is checked." to whichever
+  sentence applies. It is hidden while the Rego doesn't parse or compile, has a mismatched package, is
   empty, or has no rules; while a compile is pending it shows from the parse. A policy that allows
   by default and has allow rules, all of them plain, shows a warning `InfoBanner` (`policy-rules-allow-default-warning`) with
   **Deny by default** (`policy-rules-set-default-deny-button`), which sets `default allow` to
@@ -2650,7 +2674,9 @@ Create custom policy) in `useTemplateGallery`.
   listing rules.
 - **Adding to a saved policy** also shows the **Template examples**
   card (`policy-template-examples-card`) above Test (dry-run): each example runs through
-  `POST /policy-definitions/{id}/simulate` with the draft Rego. Its columns are Example,
+  `POST /policy-definitions/{id}/simulate` with the draft Rego, and This policy is DENY when
+  `allow` is false or the response's `caller_rule` denies (the gateway caller rule refuses a
+  request `allow` lets through), with the caller rule's reason when `allow` gave none. Its columns are Example,
   Expected, This policy, Result (**Matches** or **Differs** `Badge`) and **Load in Test**
   (`policy-template-example-row-<i>-load-button`), which writes that example's input into
   Test (dry-run)'s sample input, scrolls to it and focuses it, with an Undo toast ("Loaded
@@ -2728,7 +2754,10 @@ word it only through `utils/surfaceVariant.ts`, which the Metrics page uses too.
 - The narratives say "on variant beta", "on the base surface" or "on an unknown variant (“typo”
   was asked for)", naming the refusal's `requested_variant`. A base slot change reads "on the base
   surface and the variants that inherit it". A gateway-scope decision reads "Gateway-wide policy
-  “X”, applied to Orders, variant beta", and its Scope row is **Gateway (all surfaces)**.
+  “X”, applied to Orders, variant beta", and its Scope row is **Gateway (all surfaces)**. One the
+  gateway caller rule made (`stage: "caller"` on the record) reads "Caller rule of gateway-wide
+  policy “X”, …" and adds a **Rule** row, "Caller rule"; a decision without `stage` has no Rule
+  row.
 - `request_rejected` is read with `requestRejected` (`auditHelpers.ts`), titled **Request
   refused** in the deny tone, with a Refusal group of Stage, Reason, HTTP status, JSON-RPC error
   and Requested variant. `http_status` is absent on a Fabric refusal and `rpc_error_code` present

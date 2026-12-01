@@ -660,8 +660,10 @@ request received by the destination gateway:
 6. Build policy input containing the authenticated sending Gateway and any source-auth result. An
    identity presentation is attributed to the caller only when its issuer is one of the sending
    connection's issuers (see [Peer issuer DIDs](#peer-issuer-dids)).
-7. Run Gateway policy, caller identity extraction, MCP per-tool policy, Trust Check, surface
-   policy, and MCP tool gating in that order where configured.
+7. Run Gateway policy, caller identity extraction, the [gateway caller
+   rule](POLICY.md#gateway-caller-rule), MCP per-tool policy, Trust Check, surface policy, and MCP
+   tool gating in that order where configured. The sending gateway of a `fabric://` Target runs
+   its own gateway caller rule on its caller before the request crosses Fabric.
 8. Take the payment of a chargeable request through agent-pay, last, once every refusal that does
    not depend on payment has been made. Then forward to the local surface Target. When the surface
    has Transit Points and the Target is an HTTP or HTTPS URL, the request carries a transit token

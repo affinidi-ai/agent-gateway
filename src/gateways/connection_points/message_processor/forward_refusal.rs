@@ -53,6 +53,15 @@ impl ForwardRefusal {
     }
 }
 
+impl From<crate::proxy::handler::GatewayCallerRefusal> for ForwardRefusal {
+    fn from(refusal: crate::proxy::handler::GatewayCallerRefusal) -> Self {
+        match refusal {
+            crate::proxy::handler::GatewayCallerRefusal::Appliance => Self::AppliancePolicyDenied,
+            crate::proxy::handler::GatewayCallerRefusal::Gateway => Self::GatewayPolicyDenied,
+        }
+    }
+}
+
 fn forbidden(message: &str) -> serde_json::Value {
     serde_json::json!({
         "status": 403,
@@ -99,6 +108,17 @@ mod tests {
                     "error": message,
                 })
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_caller_rule_refusal_answers_as_a_gateway_deny_of_its_plane_does_on_direct_requests() {
+        use crate::proxy::handler::GatewayCallerRefusal;
+        for refusal in [GatewayCallerRefusal::Appliance, GatewayCallerRefusal::Gateway] {
+            let message = refusal.message();
+            let response = forward_response(ForwardRefusal::from(refusal), b"").await;
+            assert_eq!(response["status"], 403);
+            assert_eq!(response["error"], message);
         }
     }
 

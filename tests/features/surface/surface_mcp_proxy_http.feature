@@ -141,6 +141,12 @@ Feature: Routing through a proxy:// MCP target
     And the MCP response is a JSON-RPC error with code -32001
     And REST API "bravo" was not called
 
+  Scenario: A gateway caller rule refuses a 2026-07-28 tool call on a proxy:// MCP target from a caller without a verified identity
+    Given an appliance-wide gateway policy "BDD appliance-wide caller rule" has a caller rule that refuses a caller without a verified identity
+    When the caller invokes the MCP tool "get_weather" for city "Paris" using protocol version "2026-07-28"
+    Then the response status is 403
+    And REST API "bravo" was not called
+
   Scenario: Surface OPA policy allows an MCP proxy request when the policy passes
     Given the MCP surface has a request policy that allows all requests
     When the caller invokes the MCP tool "get_weather" for city "Paris"

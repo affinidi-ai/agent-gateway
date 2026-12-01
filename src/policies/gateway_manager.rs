@@ -43,6 +43,7 @@ pub struct GatewayPolicyManager {
 /// definition; `content_hash` binds the exact Rego bytes enforced.
 struct CompiledGatewayPolicy {
     engine: regorus::Engine,
+    defines_caller_rule: bool,
     policy_definition_id: Option<String>,
     policy_name: Option<String>,
     version: Option<u32>,
@@ -217,6 +218,7 @@ impl GatewayPolicyManager {
                 .add_policy(format!("gateway_{}", gateway_id), rego)
                 .map_err(|e| format!("Failed to compile gateway policy: {}", e))?;
             return Ok(vec![CompiledGatewayPolicy {
+                defines_caller_rule: super::caller_rule::defines(&engine, super::GATEWAY_POLICY_PACKAGE),
                 engine,
                 policy_definition_id: None,
                 policy_name: None,
@@ -246,6 +248,7 @@ impl GatewayPolicyManager {
                 .add_policy(format!("gateway_{}_{}", gateway_id, def_id), def.policy)
                 .map_err(|e| format!("Failed to compile gateway policy {}: {}", def_id, e))?;
             compiled.push(CompiledGatewayPolicy {
+                defines_caller_rule: super::caller_rule::defines(&engine, super::GATEWAY_POLICY_PACKAGE),
                 engine,
                 policy_definition_id: Some(def_id.clone()),
                 policy_name: Some(def.name.clone()),
@@ -420,6 +423,104 @@ impl GatewayPolicyManager {
             .0)
     }
 
+    /// Evaluate the gateway caller rule (`caller_deny`) of the gateway's policy set,
+    /// deny-overrides, with the attestation evidence of the deciding member: the one
+    /// that denied, or the first that defines the rule. `None` when no member defines
+    /// it, including when no policy is configured.
+    pub fn evaluate_caller_rule(
+        &self,
+        gateway_id: &str,
+        input: serde_json::Value,
+    ) -> Result<Option<GatewayPolicyDecisionWithEvidence>, String> {
+        let listened = super::input_capture::is_listened(&input);
+        let (members, captured_policies): (Vec<GatewayMember>, _) = {
+            let engines = self
+                .engines
+                .read()
+                .expect("engines lock poisoned");
+            let Some(set) = engines
+                .get(gateway_id)
+                .filter(|set| {
+                    set.iter()
+                        .any(|c| c.defines_caller_rule)
+                })
+            else {
+                return Ok(None);
+            };
+            (
+                set.iter()
+                    .filter(|c| c.defines_caller_rule)
+                    .map(|c| (c.engine.clone(), c.policy_definition_id.clone(), c.version, c.content_hash.clone()))
+                    .collect(),
+                listened.then(|| {
+                    set.iter()
+                        .map(|c| super::input_capture::CapturedPolicy {
+                            id: c.policy_definition_id.clone(),
+                            name: c.policy_name.clone(),
+                            version: c.version,
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+        };
+        let result = Self::evaluate_caller_members(&members, &input);
+        let outcome = match &result {
+            Ok(None) => None,
+            Ok(Some((decision, evidence))) => Some((
+                Ok((decision.allow, decision.reason.as_deref())),
+                evidence
+                    .as_ref()
+                    .filter(|_| !decision.allow)
+                    .and_then(|(policy_id, _, _)| policy_id.as_deref()),
+            )),
+            Err(error) => Some((Err(error.as_str()), None)),
+        };
+        if let Some((outcome, decided_by)) = outcome
+            && let Some(capture) = captured_policies
+                .and_then(|policies| super::input_capture::begin("gateway", gateway_id, &input, || policies))
+        {
+            capture
+                .caller_rule()
+                .decided_by(decided_by)
+                .finish(outcome);
+        }
+        result
+    }
+
+    /// Evaluate the caller rule of a snapshot of a gateway's compiled set, deny-overrides.
+    fn evaluate_caller_members(
+        members: &[GatewayMember],
+        input: &serde_json::Value,
+    ) -> Result<Option<GatewayPolicyDecisionWithEvidence>, String> {
+        let input_json =
+            serde_json::to_string(input).map_err(|e| format!("Failed to serialize gateway policy input: {}", e))?;
+        let mut first_defining = None;
+        for (engine_tmpl, policy_definition_id, version, hash) in members {
+            let mut engine = engine_tmpl.clone();
+            engine
+                .set_input_json(&input_json)
+                .map_err(|e| format!("Failed to set policy input: {}", e))?;
+            let evidence = (policy_definition_id.clone(), *version, hash.clone());
+            match super::caller_rule::evaluate(&mut engine, super::GATEWAY_POLICY_PACKAGE)? {
+                super::caller_rule::CallerRuleOutcome::NotDefined => {}
+                super::caller_rule::CallerRuleOutcome::Allow => {
+                    first_defining.get_or_insert(evidence);
+                }
+                super::caller_rule::CallerRuleOutcome::Deny(reason) => {
+                    return Ok(Some((
+                        crate::policies::PolicyDecision {
+                            allow: false,
+                            reason: Some(reason),
+                        },
+                        Some(evidence),
+                    )));
+                }
+            }
+        }
+        Ok(first_defining
+            .map(|evidence| (crate::policies::PolicyDecision { allow: true, reason: None }, Some(evidence))))
+    }
+
     /// Returns true when the gateway's policy is config-enabled (enforced),
     /// regardless of whether it compiled. The PEP evaluates whenever this is
     /// true; a missing engine then denies (fail-closed).
@@ -431,6 +532,21 @@ impl GatewayPolicyManager {
             .read()
             .expect("enforced lock poisoned")
             .contains(gateway_id)
+    }
+
+    /// Whether a member of the gateway's compiled policy set defines the caller rule.
+    pub fn has_caller_rule(
+        &self,
+        gateway_id: &str,
+    ) -> bool {
+        self.engines
+            .read()
+            .expect("engines lock poisoned")
+            .get(gateway_id)
+            .is_some_and(|set| {
+                set.iter()
+                    .any(|c| c.defines_caller_rule)
+            })
     }
 
     /// Attestation evidence (definition id + version + content hash) of the **first** member of
@@ -1160,5 +1276,168 @@ allow if {{
                 .unwrap(),
             "with the stale engine dropped, evaluation allows by default"
         );
+    }
+
+    const VERIFIED_CALLERS_ONLY: &str = r#"package gateway.policy
+
+default allow := true
+
+caller_deny contains "caller identity not proven" if {
+    not input.extension_identity.verified
+}
+"#;
+
+    async fn self_gateway_with_inline_policy(
+        id: &str,
+        rego: &str,
+    ) -> GatewayPolicyManager {
+        let manager = GatewayPolicyManager::new();
+        let gateway = create_test_gateway(
+            id,
+            GatewayType::SelfGateway,
+            Some(GatewayOpaPolicyConfig {
+                enabled: true,
+                policy: rego.to_string(),
+                ..Default::default()
+            }),
+        );
+        manager
+            .update_gateway_policy(&gateway)
+            .await
+            .unwrap();
+        manager
+    }
+
+    #[tokio::test]
+    async fn a_gateway_policy_without_a_caller_rule_makes_no_caller_decision() {
+        let manager =
+            self_gateway_with_inline_policy("gw-no-caller-rule", "package gateway.policy\ndefault allow := true").await;
+
+        let decision = manager
+            .evaluate_caller_rule("gw-no-caller-rule", serde_json::json!({}))
+            .unwrap();
+
+        assert!(decision.is_none(), "{decision:?}");
+    }
+
+    #[tokio::test]
+    async fn a_gateway_without_a_policy_makes_no_caller_decision() {
+        let manager = GatewayPolicyManager::new();
+
+        let decision = manager
+            .evaluate_caller_rule("gw-unconfigured", serde_json::json!({}))
+            .unwrap();
+
+        assert!(decision.is_none(), "{decision:?}");
+    }
+
+    #[tokio::test]
+    async fn the_gateway_caller_rule_denies_an_unverified_caller_with_its_reason() {
+        let manager = self_gateway_with_inline_policy("gw-caller-deny", VERIFIED_CALLERS_ONLY).await;
+
+        let (decision, evidence) = manager
+            .evaluate_caller_rule("gw-caller-deny", serde_json::json!({ "extension_identity": { "verified": false } }))
+            .unwrap()
+            .expect("the policy defines a caller rule");
+
+        assert!(!decision.allow);
+        assert_eq!(decision.reason.as_deref(), Some("caller identity not proven"));
+        assert_eq!(evidence.map(|(_, _, hash)| hash), Some(content_hash(&PolicyType::Gateway, VERIFIED_CALLERS_ONLY)));
+    }
+
+    #[tokio::test]
+    async fn the_gateway_caller_rule_allows_a_verified_caller() {
+        let manager = self_gateway_with_inline_policy("gw-caller-allow", VERIFIED_CALLERS_ONLY).await;
+
+        let (decision, _) = manager
+            .evaluate_caller_rule("gw-caller-allow", serde_json::json!({ "extension_identity": { "verified": true } }))
+            .unwrap()
+            .expect("the policy defines a caller rule");
+
+        assert!(decision.allow);
+        assert_eq!(decision.reason, None);
+    }
+
+    #[tokio::test]
+    async fn a_caller_rule_in_any_member_of_the_set_decides() {
+        use crate::policies::policy_definitions::PolicyDefinition;
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            FileSystemPolicyDefinitionStore::new(
+                tmp.path()
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+            .await
+            .unwrap(),
+        );
+        let mk = |id: &str, rego: &str| PolicyDefinition {
+            id: id.into(),
+            tenant_id: None,
+            name: id.into(),
+            description: String::new(),
+            policy_type: PolicyType::Gateway,
+            policy: rego.into(),
+            enabled: true,
+            created_at: "t".into(),
+            updated_at: None,
+            version: None,
+            content_hash: None,
+            sample_input: None,
+        };
+        store
+            .save(mk("gw-plain", "package gateway.policy\ndefault allow := true"))
+            .await
+            .unwrap();
+        store
+            .save(mk("gw-callers", VERIFIED_CALLERS_ONLY))
+            .await
+            .unwrap();
+        let manager = GatewayPolicyManager::new();
+        manager.set_policy_definition_store(store);
+        let gateway = create_test_gateway(
+            "gw-caller-set",
+            GatewayType::SelfGateway,
+            Some(GatewayOpaPolicyConfig {
+                enabled: true,
+                policy: String::new(),
+                policy_definition_id: Some("gw-plain".to_string()),
+                policy_definition_ids: vec!["gw-callers".to_string()],
+            }),
+        );
+        manager
+            .update_gateway_policy(&gateway)
+            .await
+            .unwrap();
+
+        let (decision, evidence) = manager
+            .evaluate_caller_rule("gw-caller-set", serde_json::json!({}))
+            .unwrap()
+            .expect("one member defines a caller rule");
+
+        assert!(!decision.allow);
+        assert_eq!(
+            evidence
+                .and_then(|(id, _, _)| id)
+                .as_deref(),
+            Some("gw-callers")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_caller_rule_that_fails_to_evaluate_is_an_error() {
+        let rego = r#"package gateway.policy
+
+default allow := true
+
+caller_deny contains msg if {
+    msg := concat(", ", input.not_an_array)
+}
+"#;
+        let manager = self_gateway_with_inline_policy("gw-caller-error", rego).await;
+
+        let result = manager.evaluate_caller_rule("gw-caller-error", serde_json::json!({ "not_an_array": 7 }));
+
+        assert!(result.is_err(), "{result:?}");
     }
 }

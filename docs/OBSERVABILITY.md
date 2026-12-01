@@ -337,6 +337,11 @@ reloads and traffic refused before a surface matched. A `policy_decision` of gat
 surface request carries the variant it applied to; the policy itself is the same for every
 surface and variant. Records written before this field existed have none.
 
+A gateway-scope `policy_decision` made by the [gateway caller rule](POLICY.md#gateway-caller-rule)
+carries `stage: "caller"`, and its `policy_audit` event `policy_stage = "caller"`, so it can be
+told apart from the decision of the gateway policy's `allow` on the same request. Every other
+`policy_decision` has no `stage`.
+
 Connection metrics (`ConnectionMetric` and its stored data points) and the `PayloadCaptured`
 WebSocket update read the same value from the request, so a metric never names a variant its audit
 records don't. Earlier releases named the field `variant_alias` and left it empty for the default

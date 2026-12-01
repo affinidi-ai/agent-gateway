@@ -60,7 +60,12 @@ const TemplateExamplesCheck: React.FC<TemplateExamplesCheckProps> = ({
         template.examples.map(async (ex): Promise<Outcome> => {
           try {
             const r = await simulatePolicy(policyId, policyType, draftPolicy, ex.input);
-            return { decision: r.allow ? 'allow' : 'deny', reason: r.reason };
+            // A gateway policy's caller rule refuses a request that allow lets through.
+            const callerRefuses = r.caller_rule?.allow === false;
+            return {
+              decision: r.allow && !callerRefuses ? 'allow' : 'deny',
+              reason: r.reason ?? (callerRefuses ? r.caller_rule?.reason : undefined),
+            };
           } catch (e) {
             return { error: e instanceof Error ? e.message : 'Dry-run failed' };
           }

@@ -48,6 +48,8 @@ pub struct SurfaceConfigBuilder {
     pub mcp_wildcard_tool_policy: Option<McpWildcardToolPolicyFixture>,
     pub request_policy: Option<RequestPolicyFixture>,
     pub response_policy: Option<RequestPolicyFixture>,
+    /// The inline Rego of the gateway-level policy the gateway starts with.
+    pub gateway_policy: Option<String>,
     pub alternate_variant_inbound_policy: Option<VariantInboundPolicyFixture>,
     pub alternate_variant_target_policy: Option<VariantTargetPolicyFixture>,
     pub custom_response_headers: HashMap<String, String>,
@@ -331,6 +333,7 @@ impl Default for SurfaceConfigBuilder {
             mcp_wildcard_tool_policy: None,
             request_policy: None,
             response_policy: None,
+            gateway_policy: None,
             alternate_variant_inbound_policy: None,
             alternate_variant_target_policy: None,
             custom_response_headers: HashMap::new(),

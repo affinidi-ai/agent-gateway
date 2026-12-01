@@ -230,6 +230,7 @@ mod tests {
                 policy_version: Some(3),
                 policy_content_hash: Some("sha256:abc".to_string()),
                 removed_tools: None,
+                stage: None,
             },
             None,
             None,

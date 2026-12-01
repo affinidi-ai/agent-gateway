@@ -179,6 +179,28 @@ test.describe('Policy templates on a new Gateway policy', () => {
         await expect(page.getByTestId('policy-template-gallery-search-input')).toHaveCount(0);
         await captureFullPage(page, 'policy-templates-gateway-start');
     });
+
+    test('labels the rules of the gateway caller rule Caller rule', async ({page}) => {
+        await page.goto(`${BASE_URL}/policy-definitions/new?type=gateway`);
+        await expect(page.getByTestId('policy-template-card-deny-by-default')).toBeVisible();
+        const showAll = page.getByTestId('policy-template-gallery-show-all');
+        if (await showAll.isVisible()) {
+            await showAll.click();
+        }
+        await page.getByTestId('policy-template-card-proven-callers-only').click();
+        const use = galleryDetail(page).getByTestId('policy-template-gallery-use-button');
+        await expect(use).toBeDisabled();
+        await page.getByTestId('policy-template-gallery-param-issuers').fill('did:web:partner.example.com');
+        await use.click();
+
+        const kinds = page.getByTestId(/^policy-rules-group-0-rule-\d+-kind$/);
+        await expect(kinds.filter({hasText: 'Caller rule'})).toHaveCount(2);
+        await expect(kinds.filter({hasText: /used by allow/i})).toHaveCount(0);
+        await expect(page.getByTestId('policy-rules-summary')).toContainText(
+            'Its caller rule then refuses a caller it gives a reason for'
+        );
+        await captureFullPage(page, 'policy-templates-gateway-caller-rule');
+    });
 });
 
 async function deletePolicy(page: Page, policyId: string) {
