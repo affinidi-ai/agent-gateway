@@ -28,7 +28,8 @@
 # CI_CLIPPY_TARGET_DIR (target/ci-clippy) names Clippy's folder; set outside
 # the target folder, its debug/incremental is still pruned, but not swept.
 #
-# It prints the size of the target folders before and after, how many
+# It says which folders it is cleaning and the limits it uses when it starts,
+# and before each cargo-sweep run. It prints the size of the target folders before and after, how many
 # incremental folders it removed and their size, and how long it took.
 #
 # A bad INCREMENTAL_KEEP_HOURS, SWEEP_KEEP_DAYS or CLEAN_STALE_ROOT stops the
@@ -41,9 +42,9 @@ shopt -s nullglob
 export LC_ALL=C
 
 if [ -t 1 ]; then
-    green=$'\033[0;32m' yellow=$'\033[1;33m' red=$'\033[0;31m' off=$'\033[0m'
+    blue=$'\033[0;34m' green=$'\033[0;32m' yellow=$'\033[1;33m' red=$'\033[0;31m' off=$'\033[0m'
 else
-    green='' yellow='' red='' off=''
+    blue='' green='' yellow='' red='' off=''
 fi
 
 warn() { echo "${yellow}⚠️  $1${off}"; }
@@ -150,10 +151,11 @@ human() { # kilobytes
 }
 
 SECONDS=0
-before=$(size)
 label=''
+for target in "${targets[@]}"; do label="${label:+${label}, }${target}/"; done
+echo "${blue}🧹 Cleaning stale build artifacts in ${label}: incremental folders untouched for ${hours}h, then artifacts older than ${days} days...${off}"
+before=$(size)
 for target in "${targets[@]}"; do
-    label="${label:+${label}, }${target}/"
     for root in "${target}/debug/incremental" "${target}/llvm-cov-target/debug/incremental" \
         "${target}/rust-analyzer/debug/incremental"; do
         [ -d "${root}" ] && prune_root "${root}"
@@ -166,6 +168,7 @@ if [ "${CLEAN_STALE_SWEEP:-1}" = 0 ]; then
     :
 elif command -v cargo-sweep >/dev/null 2>&1; then
     for target in "${targets[@]}"; do
+        echo "${blue}🧹 Sweeping build artifacts older than ${days} days in ${target}/...${off}"
         sweep_rc=0
         sweep_out=$(CARGO_TARGET_DIR="$(cd "${target}" && pwd)" cargo sweep --time "${days}" "${PWD}" 2>&1) || sweep_rc=$?
         [ -z "${sweep_out}" ] || printf '%s\n' "${sweep_out}"
@@ -177,5 +180,5 @@ else
     warn "cargo-sweep is not installed, stale build artifacts kept. Run 'make install-rust-deps'."
 fi
 
-echo "${green}🧹 ${label}: ${before:-?} before, $(size) after, ${removed} incremental folder(s) removed ($(human "${removed_kb}")) in ${SECONDS}s.${off}"
+echo "${green}✅ Cleaned ${label}: ${before:-?} before, $(size) after, ${removed} incremental folder(s) removed ($(human "${removed_kb}")) in ${SECONDS}s.${off}"
 exit 0
