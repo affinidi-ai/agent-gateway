@@ -4,6 +4,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use tracing::{debug, info, warn};
 
+/// The reason recorded for a deny whose policy sets no `deny_reason`. It names the
+/// decision for the audit only; callers never see it as a reason.
+const UNSET_DENY_REASON: &str = "Request blocked by gateway policy";
+
 /// Gateway policy manager that handles OPA policies at the gateway level.
 ///
 /// - For the **self** gateway: policy is enforced on all inbound traffic.
@@ -432,7 +436,7 @@ impl GatewayPolicyManager {
                     });
                 let reason = authored_reason
                     .clone()
-                    .or_else(|| Some("Request blocked by gateway policy".to_string()));
+                    .or_else(|| Some(UNSET_DENY_REASON.to_string()));
                 return Ok((
                     crate::policies::PolicyDecision {
                         allow: false,
@@ -793,7 +797,7 @@ mod tests {
             (
                 "a deny_reason equal to the default text",
                 "package gateway.policy\ndefault allow = false\ndeny_reason := \"Request blocked by gateway policy\"",
-                Some("Request blocked by gateway policy"),
+                Some(UNSET_DENY_REASON),
             ),
             ("no deny_reason", "package gateway.policy\ndefault allow = false", None),
             ("no allow", "package gateway.policy\nother := 1", None),
