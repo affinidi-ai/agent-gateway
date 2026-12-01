@@ -9,6 +9,13 @@ PARALLEL_SH="${HERE}/parallel.sh"
 TEMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TEMP_DIR}"' EXIT
 export PARALLEL_SH
+# Run from inside `make ci-happy-*`, the outer runner's settings would make
+# every case a nested run: logged into the outer run's folder, printed to the
+# terminal, and without a tmp/local/latest of its own; its ALLOW_FAIL and
+# KEEP_RUNS would change what each case expects. The cases' own nested runs
+# (nested-ok, nested-fail) stay in their logs, off the terminal.
+unset LOCAL_LOG_DIR LOCAL_DEPTH ALLOW_FAIL KEEP_RUNS
+export LOCAL_NO_TTY=1
 
 # Each target it is given: ok passes, fail fails, slow passes after 3 seconds,
 # die kills the runner's subshell before it can record a status, and
@@ -45,6 +52,7 @@ fail() {
 run_case() { # name, expected exit status, groups...
     local name=$1 want=$2 dir="${TEMP_DIR}/$1" rc=0 waited=0 pid
     shift 2
+    echo "▶ ${name}"
     mkdir -p "${dir}"
     (
         cd "${dir}" &&
