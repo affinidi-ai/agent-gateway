@@ -85,7 +85,7 @@ async fn an_access_point_sends_its_target_one_set_of_trace_headers() {
         .split('-')
         .collect();
     assert_ne!(parts[1].to_ascii_lowercase(), CALLERS_TRACE_ID, "a new trace: {traceparent}");
-    assert_eq!(parts[3], "00", "a trace the gateway starts is not sampled when it does not export: {traceparent}");
+    assert_eq!(parts[3], "01", "a trace the gateway starts is sent sampled: {traceparent}");
     assert_eq!(values(&started, "x-gateway-trace-id"), [parts[1]], "the new trace in X-Gateway-Trace-Id");
     assert!(values(&started, "tracestate").is_empty(), "a new trace drops the caller's tracestate: {started:?}");
 }

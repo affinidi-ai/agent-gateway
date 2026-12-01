@@ -416,7 +416,7 @@ impl OutgoingTrace {
     /// The `traceparent` to send: version `00`, the trace id, this gateway's
     /// span and the sampled flag alone. The flag is the sampler's decision
     /// when the span is exported, else the sampled bit of the continued
-    /// `traceparent`, else unset.
+    /// `traceparent`, else set: a trace this gateway started is sent sampled.
     pub fn traceparent(
         &self,
         export: SpanExport,
@@ -425,7 +425,7 @@ impl OutgoingTrace {
             SpanExport::On { sampled } => sampled,
             SpanExport::Off => self
                 .continued_flags
-                .is_some_and(TraceFlags::is_sampled),
+                .is_none_or(TraceFlags::is_sampled),
         };
         format!("00-{}-{}-{:02x}", self.trace_id.as_str(), self.span_id.as_str(), u8::from(sampled))
     }
@@ -1317,6 +1317,58 @@ mod tests {
         );
     }
 
+    /// A `traceparent` the gateway sends, without exporting its span, keeps
+    /// the sampled flag of the caller's `traceparent` it continues, and is
+    /// sampled when the gateway started the trace: no trace header, an invalid
+    /// or repeated `traceparent`, a trace continued from `X-Gateway-Trace-Id`
+    /// alone or from a transit token, and the fresh trace a surface that
+    /// terminates trace ids sends.
+    #[test]
+    fn a_traceparent_the_gateway_starts_is_sent_sampled_and_a_continued_one_keeps_its_flag() {
+        let sampled = b"00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01".as_slice();
+        let unsampled = b"00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00".as_slice();
+        let named = b"4bf92f3577b34da6a3ce929d0e0e4736".as_slice();
+        let sent_flags = |trace: &OutgoingTrace| {
+            trace
+                .traceparent(SpanExport::Off)
+                .rsplit('-')
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        let sent = |fields: &[(&'static str, &[u8])]| {
+            sent_flags(&RequestTrace::from_request_headers(&request_headers(fields), own_span()).outgoing())
+        };
+
+        let started: [(&str, &[(&'static str, &[u8])]); 5] = [
+            ("no trace header", &[]),
+            ("an invalid traceparent", &[("traceparent", b"00-not-a-traceparent-01")]),
+            ("a repeated traceparent", &[("traceparent", unsampled), ("traceparent", unsampled)]),
+            ("X-Gateway-Trace-Id alone", &[("x-gateway-trace-id", named)]),
+            ("traceparent of another trace than X-Gateway-Trace-Id", &[("traceparent", unsampled), ("x-gateway-trace-id", named)]),
+        ];
+        for (case, fields) in started {
+            assert_eq!(sent(fields), "01", "{case}");
+        }
+        assert_eq!(sent(&[("traceparent", sampled)]), "01", "a continued sampled traceparent");
+        assert_eq!(sent(&[("traceparent", unsampled)]), "00", "a continued unsampled traceparent");
+
+        let continued = RequestTrace::from_request_headers(&request_headers(&[("traceparent", unsampled)]), own_span());
+        assert_eq!(sent_flags(&continued.onward(true)), "01", "the fresh trace of a terminating surface");
+        assert_eq!(sent_flags(&continued.onward(false)), "00", "the caller's trace sent onward");
+
+        let (token_trace, _) =
+            RequestTrace::at_transit_point(Some("4bf92f3577b34da6a3ce929d0e0e4736"), &[], &[], own_span());
+        assert_eq!(sent_flags(&token_trace.outgoing()), "01", "a transit token's trace with no traceparent");
+        let (token_trace, _) = RequestTrace::at_transit_point(
+            Some("0af7651916cd43dd8448eb211c80319c"),
+            &["00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00"],
+            &[],
+            own_span(),
+        );
+        assert_eq!(sent_flags(&token_trace.outgoing()), "00", "a transit token's trace the agent's traceparent continues");
+    }
+
     #[test]
     fn a_terminated_trace_is_sent_onward_as_the_vectors_say() {
         for case in vector_cases("trace_termination") {
@@ -1535,7 +1587,7 @@ mod tests {
     #[test]
     fn every_vector_group_is_run_or_named_and_the_version_is_pinned() {
         let vectors = vectors();
-        assert_eq!(vectors["version"], 7, "the vectors version this gateway is tested against");
+        assert_eq!(vectors["version"], 8, "the vectors version this gateway is tested against");
         let groups = vectors["groups"]
             .as_object()
             .unwrap();
@@ -1548,7 +1600,7 @@ mod tests {
                     .len()
             })
             .sum();
-        assert_eq!(cases, 195, "the case count of vectors version 7");
+        assert_eq!(cases, 195, "the case count of vectors version 8");
         let mut named: Vec<&str> = VECTOR_GROUPS
             .iter()
             .map(|(group, _)| *group)

@@ -3,7 +3,9 @@ Feature: Trace context at an Access Point
   X-Gateway-Trace-Id, and starts a new one otherwise. The record of the forwarded
   request carries the trace id in 32 lowercase hex, the parent span the caller
   named, and the trace source. A trace header that is not valid, or that arrived
-  more than once, is treated as absent.
+  more than once, is treated as absent. The traceparent the Managed Agent
+  receives keeps the sampled flag of a caller's traceparent it continues, and
+  is sampled when the Access Point started the trace.
 
   Background:
     Given MCP surface "alpha" targets MCP server "bravo"
@@ -32,6 +34,17 @@ Feature: Trace context at an Access Point
     And the VP Audit Log records the forwarded request under a newly minted trace
     And the VP Audit Log records the forwarded request with no parent span
     And the gateway log does not contain the caller's invalid trace
+
+  Scenario: An Access Point sends a trace it starts as sampled
+    When the caller sends a request to the surface with an invalid traceparent
+    Then the response status is 200
+    And MCP server "bravo" received a sampled traceparent
+
+  Scenario: An Access Point keeps the caller's decision not to sample
+    When the caller sends a request to the surface with an unsampled traceparent set
+    Then the response status is 200
+    And MCP server "bravo" received a traceparent that continues the caller's trace
+    And MCP server "bravo" received an unsampled traceparent
 
   Scenario: An Access Point starts a trace when traceparent arrives twice
     When the caller sends a request to the surface with duplicate traceparent headers

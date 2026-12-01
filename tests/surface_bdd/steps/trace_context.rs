@@ -152,6 +152,44 @@ fn managed_agent_received_a_traceparent_continuing_the_callers_trace(
     assert_continues_the_callers_trace(world, request, &format!("managed agent '{agent_name}'"));
 }
 
+#[when("the caller sends a request to the surface with an unsampled traceparent set")]
+async fn request_with_unsampled_traceparent(world: &mut SurfaceWorld) {
+    let (name, sampled) = generated_traceparent();
+    let unsampled = format!("{}-00", &sampled[..sampled.len() - 3]);
+    send_request_and_record(world, vec![(name, unsampled)]).await;
+}
+
+/// Asserts `request` carries exactly one `traceparent`, whose flags are
+/// `flags`.
+fn assert_traceparent_flags(
+    request: &ReceivedRequest,
+    flags: &str,
+    who: &str,
+) {
+    let [received] = request.values_of_header(TRACEPARENT) else {
+        panic!("{who} expected exactly one traceparent, received {:?}", request.values_of_header(TRACEPARENT));
+    };
+    assert_eq!(received.get(53..55), Some(flags), "{who} received {received}");
+}
+
+#[then(expr = "MCP server {string} received a sampled traceparent")]
+fn mcp_server_received_a_sampled_traceparent(
+    world: &mut SurfaceWorld,
+    server_name: String,
+) {
+    let request = get_mcp_request_for_actor(world, &server_name);
+    assert_traceparent_flags(request, "01", &format!("MCP server '{server_name}'"));
+}
+
+#[then(expr = "MCP server {string} received an unsampled traceparent")]
+fn mcp_server_received_an_unsampled_traceparent(
+    world: &mut SurfaceWorld,
+    server_name: String,
+) {
+    let request = get_mcp_request_for_actor(world, &server_name);
+    assert_traceparent_flags(request, "00", &format!("MCP server '{server_name}'"));
+}
+
 #[then(expr = "managed agent {string} received the caller's trace in X-Gateway-Trace-Id")]
 fn managed_agent_received_the_callers_trace_in_x_gateway_trace_id(
     world: &mut SurfaceWorld,

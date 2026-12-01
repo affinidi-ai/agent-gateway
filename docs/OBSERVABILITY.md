@@ -368,8 +368,13 @@ recorded or logged.
 The Access Point sends its Managed Agent the trace it continues or starts, never the caller's own
 trace headers: exactly one `traceparent`, naming the trace and the Access Point's span (the
 record's `span_id`), and exactly one `X-Gateway-Trace-Id` with the trace id. The `traceparent`
-is sampled when the caller's continued `traceparent` was, and unsampled when the gateway started
-the trace. The caller's `tracestate` goes on unchanged only when its `traceparent` is continued.
+keeps the sampled flag of the caller's `traceparent` it continues, and is sampled (flags `01`)
+when the gateway started the trace: no trace header, one that is not valid or arrived more than
+once, a trace continued from `X-Gateway-Trace-Id` alone, which carries no flag, and the fresh
+trace of a surface with `terminate_trace_id`. The gateway exports no span of its own, so an
+agent whose OpenTelemetry sampler is ParentBased samples every request that arrived without a
+caller `traceparent`, and follows the caller's decision otherwise. The agent-pay payment call
+carries the same `traceparent`. The caller's `tracestate` goes on unchanged only when its `traceparent` is continued.
 A surface with `terminate_trace_id` sends the fresh trace in both headers, with no `tracestate`.
 A Target bound by external consent is sent the trace id in `X-Gateway-Trace-Id` alone. A
 `traceparent` in an MCP request's `params._meta` is replaced by the one the Managed Agent is sent
@@ -408,7 +413,9 @@ refused body) carry the request's `span_id` and no `trace_id`.
 
 What a Transit Point sends its target follows the target's class, never the managed agent's own
 trace headers. A `fabric://` target is a Fabric target: its gateway receives exactly one
-`traceparent`, naming the trace and the Transit Point's span, and the agent's `tracestate` only
+`traceparent`, naming the trace and the Transit Point's span, sampled by the same rule as an
+Access Point's (the agent's flag when its `traceparent` is continued, else sampled), and the
+agent's `tracestate` only
 when the agent's `traceparent` was continued, and the trace id in the Fabric message itself, from
 which it writes `X-Gateway-Trace-Id` for its Managed Agent (the message carries no
 `X-Gateway-Trace-Id` header, so that agent receives one); a `traceparent` in an MCP

@@ -100,15 +100,21 @@ changes:
         An Access Point now sends its Managed Agent exactly one traceparent, naming the trace and
         the Access Point's own span, and exactly one X-Gateway-Trace-Id. It no longer passes on
         the caller's own traceparent or appends its X-Gateway-Trace-Id beside the caller's. The
-        caller's tracestate goes on only when the caller's traceparent is continued. A Target
-        bound by external consent still receives X-Gateway-Trace-Id alone.
+        traceparent keeps the sampled flag of a caller's traceparent it continues, and is sampled
+        (flags 01) when the gateway started the trace: no trace header, one that is not valid or
+        arrived twice, a trace continued from X-Gateway-Trace-Id alone, or the fresh trace of a
+        surface with terminate_trace_id. An OpenTelemetry agent with a ParentBased sampler
+        therefore samples every request that arrived without a caller traceparent. The caller's
+        tracestate goes on only when the caller's traceparent is continued. A Target bound by
+        external consent still receives X-Gateway-Trace-Id alone.
     - timestamp: '2026-11-23T16:00:00Z'
       title: Pay under the request's own traceparent
       description: >-
         The agent-pay payment call of an Access Point request now carries the traceparent the
-        request is forwarded with: the Access Point's span, sampled only when the caller's
-        continued trace was. It carried a fresh span, always sampled. A payment made by a
-        gateway that received the request over the Fabric is unchanged.
+        request is forwarded with: the Access Point's span, with the sampled flag of the caller's
+        continued traceparent, or sampled when the gateway started the trace. It carried a fresh
+        span, always sampled. A payment made by a gateway that received the request over the
+        Fabric is unchanged.
     - timestamp: '2026-11-23T20:00:00Z'
       title: Send a Transit Point's target its trace by the target's class
       description: >-
