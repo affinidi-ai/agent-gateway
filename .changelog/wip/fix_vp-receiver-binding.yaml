@@ -89,6 +89,13 @@ changes:
         An agent Verifiable Presentation with more than four proofs fails verification before any
         of its proofs is recorded, so one presentation cannot take a large share of the replay
         record's limits. The gateway signs presentations with one proof.
+    - timestamp: '2026-12-01T13:00:00Z'
+      title: Log only the domain count of a presentation not addressed to this gateway
+      description: >-
+        The warning logged when an agent Verifiable Presentation is refused for its `domain`
+        no longer includes the domain values, which the caller chooses and may hold URLs with
+        user information or query parameters. It logs how many domains the proof named and, on
+        Fabric, the receiving Connection Point DID.
   breaking:
     - timestamp: '2026-11-30T19:00:00Z'
       title: Refuse agent presentations signed in a format with no fixed signature encoding

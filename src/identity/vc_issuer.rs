@@ -49,11 +49,6 @@ pub fn request_vp_domain(
     }
 }
 
-/// How many of a refused presentation's domains are logged, and how many
-/// characters of each.
-const LOGGED_VP_DOMAINS: usize = 4;
-const LOGGED_VP_DOMAIN_CHARS: usize = 128;
-
 fn names_audit_only(domains: &[String]) -> bool {
     domains
         .iter()
@@ -64,18 +59,7 @@ fn warn_not_addressed(
     domains: &[String],
     recipient_did: Option<&str>,
 ) {
-    let logged: Vec<String> = domains
-        .iter()
-        .take(LOGGED_VP_DOMAINS)
-        .map(|domain| {
-            domain
-                .chars()
-                .take(LOGGED_VP_DOMAIN_CHARS)
-                .collect()
-        })
-        .collect();
     warn!(
-        domains = ?logged,
         domain_count = domains.len(),
         recipient_did = ?recipient_did,
         "Refusing an identity presentation that is not addressed to this gateway"
