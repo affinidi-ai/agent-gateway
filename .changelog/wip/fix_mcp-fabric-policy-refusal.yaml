@@ -3,16 +3,6 @@ changes:
   added: []
   changed:
     - timestamp: '2026-12-01T00:00:00Z'
-      title: Send a per-gateway policy's deny_reason to MCP callers refused over Fabric
-      description: >-
-        A per-gateway policy's own deny_reason, which stayed inside the gateway before, now follows
-        the refusal message an MCP caller gets over Fabric. Review per-gateway deny_reason texts
-        before upgrading: they must not include input data the caller should not see. Only a
-        reason the policy itself sets goes out: a gateway or surface policy that sets no
-        deny_reason, defines no allow, failed to compile or has no engine loaded adds none, so
-        the gateway's own text for those cases no longer reaches Fabric callers, and the
-        appliance-wide gateway policy adds none.
-    - timestamp: '2026-12-01T00:00:00Z'
       title: Refuse a tool call sent over Fabric to an A2A or AP2 surface with a plain 403
       description: >-
         A tools/call body sent over Fabric to an A2A or AP2 surface and refused by its surface
@@ -23,11 +13,13 @@ changes:
       title: Answer a policy refusal of an MCP method over Fabric with an MCP error
       description: >-
         When a gateway-level or surface policy on the receiving gateway refuses an MCP request
-        reached over Fabric, the caller now gets an MCP error under the request's id with the
-        policy's deny reason. Before, a modern (2026-07-28) caller got a generic 502 for any
-        method other than a tool call, and a gateway-level refusal never carried its reason, so
-        callers could not tell a policy refusal from an outage. Legacy callers, who got a plain
-        403, now get it as an MCP error under the request's id. A tool call refused by an
+        reached over Fabric, the caller now gets an MCP error under the request's id, followed by
+        the deny_reason a per-gateway or surface policy sets; the gateway caller rule and the
+        appliance-wide gateway policy add none, as on direct requests. Before, a modern
+        (2026-07-28) caller got a generic 502 for any method other than a tool call, and a
+        per-gateway policy's reason never reached the caller, so callers could not tell a policy
+        refusal from an outage. Legacy callers, who got a plain 403, now get it as an MCP error
+        under the request's id. A tool call refused by an
         appliance-wide or per-gateway gateway policy now answers 200 with the tool policy error
         instead of a 403.
     - timestamp: '2026-12-01T00:00:00Z'
@@ -40,5 +32,22 @@ changes:
         single JSON answer under its own status. A refused event-stream answer still ends its
         stream, since its status has already been sent.
   removed: []
-  security: []
+  security:
+    - timestamp: '2026-12-01T00:00:00Z'
+      title: Send a per-gateway policy's deny_reason to MCP callers refused over Fabric
+      description: >-
+        A per-gateway policy's own deny_reason, which never left the gateway before, now follows
+        the refusal message an MCP caller on a partner gateway gets over Fabric. Review per-gateway
+        deny_reason texts before upgrading: they must not include input data the caller should not
+        see. Only a reason the policy author sets goes out; a policy that sets no deny_reason,
+        defines no allow or failed to compile adds none, and the gateway caller rule never sends
+        its reasons.
+    - timestamp: '2026-12-01T00:00:00Z'
+      title: Stop sending a surface policy's own error text to callers refused over Fabric
+      description: >-
+        A surface policy refusal over Fabric sent the gateway's own text for the decision to the
+        caller when the policy defined no allow or no policy engine was loaded. It now sends only
+        a deny_reason the policy author set. The appliance-wide surface policy still adds its
+        fixed text, such as Blocked by appliance-wide policy or Appliance-wide policy evaluation
+        error, as before.
   breaking: []

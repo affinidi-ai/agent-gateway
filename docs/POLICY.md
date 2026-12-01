@@ -22,8 +22,9 @@ There are exactly two policy planes — **Gateway** (appliance-to-appliance) and
 **Agent Surface**. Legacy `package channel.policy` is auto-migrated to
 `surface.policy` at boot. Deny reason: `data.surface.policy.deny_reason` /
 `data.gateway.policy.deny_reason`. A Transit Point's own policy and a Fabric receive refusal
-(a per-gateway or surface policy refusing a request reached over Fabric) send their deny reason
-to the caller, so it must not include `input` data the caller should not see. A gateway
+(a surface policy refusing any request reached over Fabric, or a per-gateway policy refusing an
+MCP request reached over Fabric) send their deny reason to the caller, so it must not include
+`input` data the caller should not see. A gateway
 policy may also define `data.gateway.policy.caller_deny`, evaluated once the caller's identity
 is resolved; see [Gateway caller rule](#gateway-caller-rule).
 
@@ -40,9 +41,11 @@ answers a notification it does not accept; a `tools/call` without `"jsonrpc": "2
 without an id is not a notification and gets `null`. A per-gateway or surface policy's message is followed by
 `: <deny_reason>` when the policy itself sets one; a policy that sets none, defines no `allow`,
 failed to compile or has no engine loaded adds nothing, though the gateway still records its own
-reason for the decision. The appliance-wide Gateway plane adds no reason; the appliance-wide Agent Surface
-plane adds the gateway's own text for its decision (`Blocked by appliance-wide policy`, or why
-the policy could not run). A policy that could not be evaluated adds nothing. Any other request
+reason for the decision. The appliance-wide Gateway plane and the [gateway caller
+rule](#gateway-caller-rule) add no reason; the appliance-wide Agent Surface plane adds the
+gateway's own fixed text for its decision (`Blocked by appliance-wide policy`, or why the policy
+could not run, such as `Appliance-wide policy evaluation error`). Any other policy that could not
+be evaluated adds nothing. Any other request
 refused by policy on Fabric receive (any request on an A2A or AP2 surface, a `tools/call`
 included, or an MCP object that is neither a JSON-RPC request nor a `tools/call`) gets a `403`
 with the message alone, except that a surface policy's `403` also carries its deny reason. An MCP
@@ -913,7 +916,8 @@ block. A caller-rule deny is final: no
 surface policy runs. The caller gets the same answer as for a gateway deny: `403` with the
 detail `Request blocked by gateway policy`, or `Request blocked by appliance-wide policy` when an
 appliance-wide caller rule refused it, never the reasons. On Fabric receive the sending gateway
-gets the same refusal as for a gateway deny on that path. A public discovery read skips the
+gets the same refusal as for a gateway deny on that path (an MCP error on an MCP surface), but
+never a reason, even where a per-gateway policy's deny would carry its `deny_reason`. A public discovery read skips the
 caller rule, as it skips surface policy; an appliance-wide gateway `allow` still judges it.
 
 Caller-rule decisions are recorded like gateway decisions, with scope `gateway`, plus
