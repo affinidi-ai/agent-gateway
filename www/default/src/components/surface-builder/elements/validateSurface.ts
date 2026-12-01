@@ -364,6 +364,23 @@ export function validateSurfacePayload(
     !!alias &&
     storedBasePoints.some(p => text(p?.alias) === alias && text(p?.listen_path) === path) &&
     draftBasePoints.some(p => text(p?.alias) === alias && text(p?.listen_path) === path);
+  // The listener a point answers on: its own, else its surface's outbound one. A variant
+  // point is judged on its base point's, where the gateway registers the variant's
+  // routes, and on its own copy's only when the base surface has no point of that alias.
+  const pointListener = (point: StoredTransitPoint | undefined, surface: unknown) =>
+    text(point?.listen_address) ||
+    text(
+      (surface as { transit?: { outbound_listen_address?: unknown } } | null)?.transit
+        ?.outbound_listen_address
+    );
+  const listenerFor = (tp: StoredTransitPoint, alias: string) => {
+    const basePoint = options.base
+      ? draftBasePoints.find(p => !!alias && text(p?.alias) === alias)
+      : undefined;
+    return (
+      (basePoint && pointListener(basePoint, options.base?.draft)) || pointListener(tp, payload)
+    );
+  };
 
   // A Listen Path the gateway will not serve, refused here before the round trip, and
   // only when this save introduces or changes it. That is what the admin API refuses:
@@ -386,7 +403,10 @@ export function validateSurfacePayload(
       const kept = text(before?.listen_path);
       if (kept === path) return;
       if (repeatsKeptBasePath(alias, path)) return;
-      const problem = listenPathProblem(tp, routing);
+      const problem = listenPathProblem(
+        { listen_path: path, listen_address: listenerFor(tp, alias) },
+        routing
+      );
       if (problem) {
         issues.push({
           severity: 'error',

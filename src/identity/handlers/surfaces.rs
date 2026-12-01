@@ -1289,7 +1289,8 @@ type SavedSurface = (axum::http::HeaderMap, Json<SurfaceSaveResponse<SurfaceResp
 /// ([`AgentSurface::unchecked_audience_warnings`]), then one naming
 /// each Transit Point that serves callers it does not authenticate where other hosts reach it, each
 /// whose `listen_path` the gateway cannot serve ([`crate::proxy::server::listen_path_warnings`])
-/// or is a route another Transit Point answers on ([`listen_path_route_clash_warnings`]), each
+/// or clashes with a route another Transit Point answers on, kept from the stored surface
+/// ([`check_listen_path_shadowing`]), each
 /// that accepts the Access Point's own tokens ([`shared_audience_warnings`]),
 /// each whose JWT verification strategy names an issuer the surface also
 /// accepts through another ([`shared_issuer_warnings`]), each whose DID comes
@@ -1316,9 +1317,7 @@ type SavedSurface = (axum::http::HeaderMap, Json<SurfaceSaveResponse<SurfaceResp
 async fn save_warnings(
     state: &IdentityApiState,
     surface: &AgentSurface,
-    others: &ListedSurfaces,
-    context: Option<&PatTenantContext>,
-    scope: Option<&PatResourceScope>,
+    others: &KeptRouteClashes,
 ) -> axum::http::HeaderMap {
     let issuers = jwt_strategy_issuers(state, surface).await;
     let https_proxies = super::surface_target_auth::https_mcp_proxies(state).await;
@@ -1330,7 +1329,6 @@ async fn save_warnings(
         surface,
     )
     .await;
-    let route_clashes = stored_listen_path_route_clash_warnings(state, surface, others, context, scope);
     let mut headers = axum::http::HeaderMap::new();
     for warning in surface
         .access_point_warnings()
@@ -1342,7 +1340,12 @@ async fn save_warnings(
                 .filter_map(crate::proxy::server::OpenTransitPoint::exposure),
         )
         .chain(crate::proxy::server::listen_path_warnings(&state.network_config, surface))
-        .chain(route_clashes)
+        .chain(
+            others
+                .warnings
+                .iter()
+                .cloned(),
+        )
         .chain(shared_audience_warnings(surface))
         .chain(shared_issuer_warnings(surface, &issuers))
         .chain(unnamespaced_transit_claim_warnings(surface))
@@ -2210,18 +2213,7 @@ fn outbound_listen_path_claims(
         .collect()
 }
 
-/// A `listen_path` as the outbound listener registers it, which trims every
-/// trailing slash (a path of only slashes becoming `/`). Two paths that differ
-/// in nothing else register one route, so the checks compare them this way or
-/// miss the clash.
-fn registered_path(path: &str) -> String {
-    let trimmed = path.trim_end_matches('/');
-    if trimmed.is_empty() {
-        "/".to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
+use crate::proxy::server::registered_path;
 
 /// Every `(listener, route)` a surface's Transit Points answer on beside their
 /// own `listen_path`, which is what another point's `listen_path` must not
@@ -2363,8 +2355,9 @@ fn transit_point_listeners<'a>(
 /// still seen. `stored` is the surface as the gateway holds it, `None` on
 /// create.
 ///
-/// Returns the surfaces it listed, empty when `surface` has no Transit Point,
-/// so [`save_warnings`] compares against them without listing the store again.
+/// Returns the route clashes the surface is already stored with, which the
+/// save keeps and [`save_warnings`] answers with, empty when `surface` has no
+/// Transit Point.
 async fn validate_listen_paths(
     surface: &AgentSurface,
     stored: Option<&AgentSurface>,
@@ -2373,7 +2366,7 @@ async fn validate_listen_paths(
     context: Option<&PatTenantContext>,
     scope: Option<&PatResourceScope>,
     editor: &super::signing_choice::SigningEditor,
-) -> Result<ListedSurfaces, SurfaceApiError> {
+) -> Result<KeptRouteClashes, SurfaceApiError> {
     check_listen_paths(surface, stored, network_config)?;
 
     let resolve_port = |addr: &str| network_config.map_url_to_port_for_type(addr, Some("outbound"));
@@ -2385,7 +2378,7 @@ async fn validate_listen_paths(
         .next()
         .is_none()
     {
-        return Ok(ListedSurfaces::default());
+        return Ok(KeptRouteClashes::default());
     }
 
     let existing = store
@@ -2396,22 +2389,21 @@ async fn validate_listen_paths(
         .may_view_surfaces()
         .await;
 
-    // A refusal names another surface only where the caller may read it, as
-    // the save's Warning does.
+    // A refusal or Warning names another surface only where the caller may
+    // read it.
     let visible = |other: &AgentSurface| {
         surface_nameable(may_view, other.tenant_id.as_deref(), &other.surface_id, context, scope)
     };
-    check_listen_path_shadowing(surface, stored, &existing, &resolve_port, &visible)?;
+    let warnings = check_listen_path_shadowing(surface, stored, &existing, &resolve_port, &visible)?;
     check_listen_path_collisions(surface, &existing, resolve_port)?;
-    Ok(ListedSurfaces { surfaces: existing, may_view })
+    Ok(KeptRouteClashes { warnings })
 }
 
-/// The surfaces [`validate_listen_paths`] listed for a save, and whether its
-/// caller holds `surfaces.view`, for [`save_warnings`].
+/// The route clashes a save kept because the surface was already stored with
+/// them ([`check_listen_path_shadowing`]), told by [`save_warnings`].
 #[derive(Default)]
-struct ListedSurfaces {
-    surfaces: Vec<AgentSurface>,
-    may_view: bool,
+struct KeptRouteClashes {
+    warnings: Vec<String>,
 }
 
 /// May a save's message name this other surface: the caller holds
@@ -2426,31 +2418,26 @@ fn surface_nameable(
     may_view && surface_visible(tenant_id, surface_id, context, scope)
 }
 
-/// Refuse a `listen_path` that is a route another Transit Point is reached at
-/// beside its own path: the derived `/outbound<route>/<alias>` and every
-/// variant form of it ([`outbound_derived_route_claims`]), all of which the
-/// outbound listener registers. The two register the same Axum route,
-/// and the listener build keeps whichever came first and skips the other with
-/// an error log, so one point's callers silently reach the other's Target, or
-/// the custom path never answers. Which of the two wins follows registration
-/// order, so it is not something an operator can read off the configuration.
+/// Refuse a route clash between Transit Points on one outbound listener where
+/// at least one side is a `listen_path` ([`listen_path_route_clashes`]). For
+/// every point the listener registers its derived `/outbound<route>/<alias>`,
+/// every variant form of it ([`outbound_derived_route_claims`]), and its
+/// `listen_path`. Two points on the same route make the listener build keep
+/// whichever came first and skip the other with an error log, so one point's
+/// callers reach the other's Target, and which one follows registration order,
+/// not anything an operator reads off the configuration.
 ///
-/// `listen_path` and the derived routes share one namespace, so this compares
-/// across both: the surface being saved against itself and against every other
-/// active surface, keyed by resolved outbound listener as
-/// [`check_listen_path_collisions`] is.
+/// This compares the surface being saved against itself and against every
+/// other active surface, keyed by resolved outbound listener as
+/// [`check_listen_path_collisions`] is, which refuses two equal `listen_path`s.
 ///
-/// A point whose `listen_path` is its own derived route is left alone: the
-/// route is registered for it either way and reaches the Target it names. Its
-/// own variant routes are not, since claiming one makes the point answer the
-/// variant's callers from the default variant.
+/// Only a clash this save introduces is refused: one between two routes the
+/// stored surface already held, or between one it held and another surface's,
+/// is kept, so a surface stored with a clash stays editable. Kept clashes are
+/// returned, for the save to answer with a `Warning` of the same text, and the
+/// listener build still logs them.
 ///
-/// Only a path this save introduces or changes is refused, as in
-/// [`check_listen_paths`], so a surface stored with such a clash stays
-/// editable; its save is answered with a `Warning` of the same text
-/// ([`listen_path_route_clash_warnings`]), and the listener build still logs it.
-///
-/// A refusal names another surface and its Transit Point only where `visible`
+/// A message names another surface and its Transit Point only where `visible`
 /// says the caller may read that surface; otherwise it says the route or path
 /// is another surface's, so probing listen paths discloses no other tenant's
 /// names.
@@ -2460,94 +2447,24 @@ fn check_listen_path_shadowing(
     others: &[AgentSurface],
     resolve_port: &impl Fn(&str) -> Option<u16>,
     visible: &impl Fn(&AgentSurface) -> bool,
-) -> Result<(), SurfaceApiError> {
+) -> Result<Vec<String>, SurfaceApiError> {
     if surface.status == crate::config::agent_surface::SurfaceStatus::Disabled {
-        return Ok(());
+        return Ok(Vec::new());
     }
-    // Keyed by point as well as path: the same path moved to another or a
-    // renamed Transit Point is a new claim.
-    let kept: std::collections::HashSet<(ListenerKey, String, String)> = claiming_stored_surface(stored)
-        .map(|stored| {
-            transit_point_listeners(stored, resolve_port)
-                .filter_map(|(key, tp)| Some((key, tp.alias.clone(), registered_path(tp.listen_path.as_deref()?))))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    // The other direction: a route this save introduces, from a new point, a
-    // new variant or a changed surface route, landing on a `listen_path`
-    // another surface already holds. The clash is the same one, and the save
-    // that introduces it is this one, so it is refused here rather than left
-    // to the listener build.
-    let kept_routes: std::collections::HashSet<(ListenerKey, String)> = claiming_stored_surface(stored)
-        .map(|stored| {
-            outbound_derived_route_claims(stored, resolve_port)
-                .into_iter()
-                .map(|(key, route, _)| (key, route))
-                .collect()
-        })
-        .unwrap_or_default();
-    // The owner's surface name and Transit Point alias, `None` where the
-    // caller may not read that surface.
-    let mut claimed_paths: std::collections::HashMap<(ListenerKey, String), Option<(String, String)>> =
-        std::collections::HashMap::new();
-    for other in active_other_surfaces(surface, others) {
-        for (key, path) in outbound_listen_path_claims(other, resolve_port) {
-            for (_, point) in transit_point_listeners(other, resolve_port) {
-                if point
-                    .listen_path
-                    .as_deref()
-                    .map(registered_path)
-                    .as_deref()
-                    == Some(path.as_str())
-                {
-                    claimed_paths.insert(
-                        (key.clone(), path.clone()),
-                        visible(other).then(|| (other.name.clone(), point.alias.clone())),
-                    );
-                    break;
-                }
-            }
-        }
+    let clashes = listen_path_route_clashes(surface, stored, others, resolve_port, visible);
+    if let Some(clash) = clashes
+        .iter()
+        .find(|clash| clash.introduced)
+    {
+        return Err(SurfaceApiError::BadRequestCode(
+            crate::proxy::server::LISTEN_PATH_ROUTE_CLASH,
+            clash.message.clone(),
+        ));
     }
-    for (key, route, point) in outbound_derived_route_claims(surface, resolve_port) {
-        let claim = (key.clone(), route.clone());
-        if kept_routes.contains(&claim) {
-            continue;
-        }
-        if let Some(owner) = claimed_paths.get(&claim) {
-            let whose = match owner {
-                Some((owner, owner_alias)) => format!("Transit Point '{owner_alias}' of surface '{owner}'"),
-                None => "a Transit Point of another surface".to_string(),
-            };
-            return Err(SurfaceApiError::BadRequestCode(
-                crate::proxy::server::LISTEN_PATH_ROUTE_CLASH,
-                format!(
-                    "{} answers on {route} on {}, which is the listen_path of {whose}; the listener would register \
-                     one of the two and skip the other, so change one of them",
-                    point.describe(),
-                    key.label("outbound")
-                ),
-            ));
-        }
-    }
-
-    for clash in listen_path_route_clashes(surface, others, resolve_port, visible) {
-        let claim = (clash.key.clone(), clash.path.clone());
-        // A path the same Transit Point already held is exempt, unless the route it now
-        // clashes with is one of this surface's own that this save introduces:
-        // adding a point whose derived route is an older point's path is the
-        // same clash, arriving from the other side, and the save that
-        // introduces it is this one. Another surface's route is never this
-        // save's to introduce.
-        let introduced_here = clash.on_own_route && !kept_routes.contains(&claim);
-        if kept.contains(&(clash.key, clash.alias, clash.path)) && !introduced_here {
-            continue;
-        }
-        return Err(SurfaceApiError::BadRequestCode(crate::proxy::server::LISTEN_PATH_ROUTE_CLASH, clash.message));
-    }
-
-    Ok(())
+    Ok(clashes
+        .into_iter()
+        .map(|clash| clash.message)
+        .collect())
 }
 
 /// The surfaces in `others` whose routes the outbound listener registers beside
@@ -2561,188 +2478,242 @@ fn active_other_surfaces<'a>(
     })
 }
 
-/// One `listen_path` of the surface being saved that is a route another
-/// Transit Point answers on ([`listen_path_route_clashes`]).
+/// One route clash of the surface being saved ([`listen_path_route_clashes`]).
 struct ListenPathRouteClash {
-    key: ListenerKey,
-    alias: String,
-    /// The path as the listener registers it ([`registered_path`]).
-    path: String,
-    /// Whether the route it lands on is one of the saved surface's own.
-    on_own_route: bool,
+    /// Whether this save introduces the clash, rather than keeping one the
+    /// stored surface already held.
+    introduced: bool,
     /// What the operator is told, as the refusal of a save that introduces
     /// the clash or as the `Warning` of one that keeps it.
     message: String,
 }
 
-/// Every `listen_path` of `surface` that is a route another Transit Point
-/// answers on, of this surface or of an active one in `others`, whatever the
-/// stored surface held: [`check_listen_path_shadowing`] refuses the ones a
-/// save introduces, and [`listen_path_route_clash_warnings`] tells the rest.
+/// One route a Transit Point answers on, as [`listen_path_route_clashes`]
+/// compares it.
+struct RouteClaim {
+    key: ListenerKey,
+    route: String,
+    point: RoutePoint,
+    /// Whether the route is the point's own `listen_path`, rather than one the
+    /// listener derives from its alias or path.
+    listen_path: bool,
+    owner: RouteOwner,
+}
+
+impl RouteClaim {
+    /// The point that answers on this route, as a message names it.
+    fn whose(&self) -> String {
+        match &self.owner {
+            RouteOwner::Mine => format!("{} of this surface", self.point.describe()),
+            RouteOwner::Theirs { surface: Some(surface) } => {
+                format!("{} of surface '{surface}'", self.point.describe())
+            }
+            RouteOwner::Theirs { surface: None } => "a Transit Point of another surface".to_string(),
+        }
+    }
+
+    /// Whether a message may name the point that answers on this route: any but
+    /// another surface's the caller may not read.
+    fn nameable(&self) -> bool {
+        !matches!(self.owner, RouteOwner::Theirs { surface: None })
+    }
+}
+
+/// Every route `surface`'s Transit Points answer on, owned by `owner`: each
+/// point's `listen_path` as the listener registers it and every route derived
+/// for it ([`outbound_derived_route_claims`]).
+fn route_claims(
+    surface: &AgentSurface,
+    resolve_port: &impl Fn(&str) -> Option<u16>,
+    owner: RouteOwner,
+) -> Vec<RouteClaim> {
+    let paths = transit_point_listeners(surface, resolve_port).filter_map(|(key, tp)| {
+        Some(RouteClaim {
+            key,
+            route: registered_path(tp.listen_path.as_deref()?),
+            point: RoutePoint {
+                alias: tp.alias.clone(),
+                variant: None,
+            },
+            listen_path: true,
+            owner: owner.clone(),
+        })
+    });
+    let derived = outbound_derived_route_claims(surface, resolve_port)
+        .into_iter()
+        .map(|(key, route, point)| RouteClaim {
+            key,
+            route,
+            point,
+            listen_path: false,
+            owner: owner.clone(),
+        });
+    paths.chain(derived).collect()
+}
+
+/// Every clash of `surface` with another Transit Point on the same outbound
+/// listener where at least one side is a `listen_path` and both are one route.
+/// Two equal `listen_path`s are left to [`check_listen_path_collisions`], and
+/// two derived routes to the routes of their Access Points. A point's
+/// `listen_path` is never compared with its own base derived route, which is
+/// registered for it either way and reaches the Target it names. A variant form
+/// of its own route still clashes: the `listen_path` registration wins there,
+/// and the handler reads the path as the custom route rather than as
+/// `route$variant`, so a caller that named the variant reaches the default
+/// variant's Target instead.
+///
+/// The surface being saved is held as `Mine`, never by name or id: two
+/// surfaces may carry the same name, and an id is empty on a create, so only
+/// the walk itself says whose route this is. A clash is `introduced` unless
+/// `stored` already held this surface's side of it and, where the other side
+/// is this surface's too, that side as well: another surface's route is never
+/// this save's to introduce. A `listen_path` held by the same point at the same
+/// path is held, so the same path moved to another or a renamed point is not.
 ///
 /// `names_owner` says whether a message may name another surface and its
 /// Transit Point; one it may not is called another surface's route alone.
 fn listen_path_route_clashes(
     surface: &AgentSurface,
+    stored: Option<&AgentSurface>,
     others: &[AgentSurface],
     resolve_port: &impl Fn(&str) -> Option<u16>,
     names_owner: &impl Fn(&AgentSurface) -> bool,
 ) -> Vec<ListenPathRouteClash> {
-    // Every derived route on every listener, with the point and surface it
-    // belongs to. The surface being saved is held as `Mine`, never by name or
-    // id: two surfaces may carry the same name, and an id is empty on a create,
-    // so only the walk itself says whose route this is. Another surface's
-    // owner is kept beside the saved surface's own, since one route can be
-    // both: a path that is the point's own derived route still clashes with
-    // another surface's point deriving the same route.
-    let mut theirs: std::collections::HashMap<(ListenerKey, String), RouteOwner> = std::collections::HashMap::new();
-    for owner in active_other_surfaces(surface, others) {
-        for (key, route, point) in outbound_derived_route_claims(owner, resolve_port) {
-            theirs.insert(
-                (key, route),
-                RouteOwner::Theirs {
-                    named: names_owner(owner).then(|| (owner.name.clone(), point)),
-                },
-            );
+    let stored = claiming_stored_surface(stored);
+    let kept_paths: std::collections::HashSet<(ListenerKey, String, String)> = stored
+        .map(|stored| {
+            transit_point_listeners(stored, resolve_port)
+                .filter_map(|(key, tp)| Some((key, tp.alias.clone(), registered_path(tp.listen_path.as_deref()?))))
+                .collect()
+        })
+        .unwrap_or_default();
+    let kept_routes: std::collections::HashSet<(ListenerKey, String)> = stored
+        .map(|stored| {
+            outbound_derived_route_claims(stored, resolve_port)
+                .into_iter()
+                .map(|(key, route, _)| (key, route))
+                .collect()
+        })
+        .unwrap_or_default();
+    let held = |claim: &RouteClaim| match claim.owner {
+        RouteOwner::Theirs { .. } => true,
+        RouteOwner::Mine if claim.listen_path => {
+            kept_paths.contains(&(claim.key.clone(), claim.point.alias.clone(), claim.route.clone()))
         }
-    }
-    let mut mine: std::collections::HashMap<(ListenerKey, String), RouteOwner> = std::collections::HashMap::new();
-    for (key, route, point) in outbound_derived_route_claims(surface, resolve_port) {
-        mine.insert((key, route), RouteOwner::Mine { point });
-    }
+        RouteOwner::Mine => kept_routes.contains(&(claim.key.clone(), claim.route.clone())),
+    };
+
+    let mine = route_claims(surface, resolve_port, RouteOwner::Mine);
+    let theirs: Vec<RouteClaim> = active_other_surfaces(surface, others)
+        .flat_map(|other| {
+            let owner = RouteOwner::Theirs {
+                surface: names_owner(other).then(|| other.name.clone()),
+            };
+            route_claims(other, resolve_port, owner)
+        })
+        .collect();
 
     let mut clashes = Vec::new();
-    for (key, tp) in transit_point_listeners(surface, resolve_port) {
-        let Some(path) = tp
-            .listen_path
-            .as_deref()
-            .map(registered_path)
-        else {
-            continue;
-        };
-        let path = &path;
-        let claim = (key.clone(), path.clone());
-        // A point claiming its own derived route changes nothing on this
-        // surface: that route is registered for it either way and reaches the
-        // Target it names, so only another surface's point on the same route
-        // clashes with it. Only that one route is exempt, never a variant form
-        // of it, which is a route of the same point but not the same request:
-        // the `listen_path` registration wins over the variant one, and the
-        // handler then reads the path as the custom route rather than as
-        // `route$variant`, so a caller that named the variant is served by the
-        // default variant's Target instead.
-        let own_derived =
-            *path == crate::proxy::outbound_handler::transit_point_outbound_path(surface.route(), &tp.alias);
-        let owner = if own_derived {
-            theirs.get(&claim)
-        } else {
-            mine.get(&claim)
-                .or_else(|| theirs.get(&claim))
-        };
-        let reason = match owner {
-            None => continue,
-            Some(RouteOwner::Mine { point }) if point.alias == tp.alias => {
-                let variant = point
-                    .variant
-                    .as_deref()
-                    .unwrap_or("this surface's");
-                format!(
-                    "the route this Transit Point answers on for variant '{variant}', where the listen_path \
-                     registration wins and a caller that named the variant reaches the default variant's Target \
-                     instead"
-                )
+    // This surface's derived routes against another surface's `listen_path`s;
+    // against its own, the `listen_path` walk below reports the pair.
+    for claim in mine
+        .iter()
+        .filter(|claim| !claim.listen_path)
+    {
+        for owner in theirs
+            .iter()
+            .filter(|owner| owner.listen_path && owner.key == claim.key && owner.route == claim.route)
+        {
+            clashes.push(ListenPathRouteClash {
+                introduced: !held(claim),
+                message: derived_route_clash_message(claim, owner),
+            });
+        }
+    }
+    for claim in mine
+        .iter()
+        .filter(|claim| claim.listen_path)
+    {
+        for owner in mine.iter().chain(&theirs) {
+            if owner.key != claim.key || owner.route != claim.route || owner.listen_path {
+                continue;
             }
-            Some(RouteOwner::Mine { point }) => {
-                format!(
-                    "the route {} of this surface answers on, so the listener would register one of the two and \
-                     skip the other",
-                    point.describe()
-                )
+            if matches!(owner.owner, RouteOwner::Mine)
+                && owner.point.alias == claim.point.alias
+                && owner.point.variant.is_none()
+            {
+                continue;
             }
-            Some(RouteOwner::Theirs { named: Some((surface, point)) }) => {
-                format!(
-                    "the route {} of surface '{surface}' answers on, so the listener would register one of the \
-                     two and skip the other",
-                    point.describe()
-                )
-            }
-            Some(RouteOwner::Theirs { named: None }) => "a route a Transit Point of another surface answers on, so \
-                                                         the listener would register one of the two and skip the \
-                                                         other"
-                .to_string(),
-        };
-        let message = format!(
-            "Transit Point '{}' has listen_path '{}' on {}, which is {reason}; choose a different listener path",
-            tp.alias,
-            path,
-            key.label("outbound")
-        );
-        clashes.push(ListenPathRouteClash {
-            on_own_route: matches!(owner, Some(RouteOwner::Mine { .. })),
-            key,
-            alias: tp.alias.clone(),
-            path: path.clone(),
-            message,
-        });
+            clashes.push(ListenPathRouteClash {
+                introduced: !(held(claim) && held(owner)),
+                message: listen_path_clash_message(claim, owner),
+            });
+        }
     }
     clashes
 }
 
-/// What an operator is told on a save about each `listen_path` of `surface`
-/// that is a route another Transit Point answers on
-/// ([`listen_path_route_clashes`]). The save that introduces one is refused
-/// ([`check_listen_path_shadowing`]), so a warning is what a clash the surface
-/// is already stored with gets. A disabled surface registers no route, so it
-/// clashes with nothing. Another surface is named only where `visible` says
-/// the caller may read it, so the header discloses nothing a read would not.
-fn listen_path_route_clash_warnings(
-    surface: &AgentSurface,
-    others: &[AgentSurface],
-    resolve_port: &impl Fn(&str) -> Option<u16>,
-    visible: &impl Fn(&AgentSurface) -> bool,
-) -> Vec<String> {
-    if surface.status == crate::config::agent_surface::SurfaceStatus::Disabled {
-        return Vec::new();
-    }
-    listen_path_route_clashes(surface, others, resolve_port, visible)
-        .into_iter()
-        .map(|clash| clash.message)
-        .collect()
-}
-
-/// [`listen_path_route_clash_warnings`] for a surface just saved, against
-/// `others`, the surfaces [`validate_listen_paths`] listed for the same save,
-/// naming only those the caller may read ([`surface_nameable`] for `context`
-/// and `scope`).
-fn stored_listen_path_route_clash_warnings(
-    state: &IdentityApiState,
-    surface: &AgentSurface,
-    others: &ListedSurfaces,
-    context: Option<&PatTenantContext>,
-    scope: Option<&PatResourceScope>,
-) -> Vec<String> {
-    let resolve_port = |addr: &str| {
-        state
-            .network_config
-            .map_url_to_port_for_type(addr, Some("outbound"))
+/// What a clash between this surface's `listen_path` `claim` and the route
+/// `owner` answers on is told ([`listen_path_route_clashes`]).
+fn listen_path_clash_message(
+    claim: &RouteClaim,
+    owner: &RouteClaim,
+) -> String {
+    let reason = if matches!(owner.owner, RouteOwner::Mine) && owner.point.alias == claim.point.alias {
+        format!(
+            "the route this Transit Point answers on for variant '{}', where the listen_path registration wins and \
+             a caller that named the variant reaches the default variant's Target instead",
+            owner
+                .point
+                .variant
+                .as_deref()
+                .unwrap_or("this surface's")
+        )
+    } else {
+        format!(
+            "{} route {} answers on, so the listener would register one of the two and skip the other",
+            if owner.nameable() {
+                "the"
+            } else {
+                "a"
+            },
+            owner.whose()
+        )
     };
-    listen_path_route_clash_warnings(surface, &others.surfaces, &resolve_port, &|other: &AgentSurface| {
-        surface_nameable(others.may_view, other.tenant_id.as_deref(), &other.surface_id, context, scope)
-    })
+    format!(
+        "Transit Point '{}' has listen_path '{}' on {}, which is {reason}; choose a different listener path",
+        claim.point.alias,
+        claim.route,
+        claim.key.label("outbound")
+    )
 }
 
-/// Whose Transit Point answers on a derived route: the surface being saved, or
-/// another one, which a refusal names. Decided by which walk collected the
-/// route, so no two surfaces can be confused for sharing a name or an id.
-#[derive(Debug)]
+/// What a clash between this surface's derived route `claim` and another
+/// surface's `listen_path` `owner` is told ([`listen_path_route_clashes`]).
+fn derived_route_clash_message(
+    claim: &RouteClaim,
+    owner: &RouteClaim,
+) -> String {
+    format!(
+        "{} answers on {} on {}, which is the listen_path of {}; the listener would register one of the two and \
+         skip the other, so change one of them",
+        claim.point.describe(),
+        claim.route,
+        claim.key.label("outbound"),
+        owner.whose()
+    )
+}
+
+/// Whose Transit Point answers on a route: the surface being saved, or another
+/// one, which a message names. Decided by which walk collected the route, so no
+/// two surfaces can be confused for sharing a name or an id.
+#[derive(Debug, Clone)]
 enum RouteOwner {
-    Mine {
-        point: RoutePoint,
-    },
-    /// Another surface's, with its name and point where the message may name
-    /// them, `None` where the caller may not read that surface.
+    Mine,
+    /// Another surface's, with its name where the message may name it, `None`
+    /// where the caller may not read that surface.
     Theirs {
-        named: Option<(String, RoutePoint)>,
+        surface: Option<String>,
     },
 }
 
@@ -4063,7 +4034,7 @@ pub async fn create_surface(
 
     Ok((
         StatusCode::CREATED,
-        save_warnings(&state, &surface, &others, tenant_context(&context), resource_scope(&scope)).await,
+        save_warnings(&state, &surface, &others).await,
         SurfaceSaveResponse::new(SurfaceResponse::with_api_key_references(&state, surface).await, warnings),
     ))
 }
@@ -4170,7 +4141,7 @@ pub async fn update_surface(
     )
     .await?;
     Ok((
-        save_warnings(&state, &saved, &others, tenant_context(&context), resource_scope(&scope)).await,
+        save_warnings(&state, &saved, &others).await,
         SurfaceSaveResponse::new(SurfaceResponse::with_api_key_references(&state, saved).await, warnings),
     ))
 }
@@ -4962,7 +4933,7 @@ async fn validate_and_save_surface(
     resource_scoped: bool,
     actor: Option<&crate::delegation_vault::audit::AuditCallerContext>,
     signing_editor: &super::signing_choice::SigningEditor,
-) -> Result<(AgentSurface, Vec<SurfaceWarning>, ListedSurfaces), SurfaceApiError> {
+) -> Result<(AgentSurface, Vec<SurfaceWarning>, KeptRouteClashes), SurfaceApiError> {
     drop_inbound_api_key_ids(&mut surface);
     // Normalize the route BEFORE the shape check so the historical "missing
     // slash is auto-fixed" behaviour is preserved.
@@ -5220,7 +5191,7 @@ pub async fn patch_surface(
     )
     .await?;
     Ok((
-        save_warnings(&state, &saved, &others, tenant_context(&context), resource_scope(&scope)).await,
+        save_warnings(&state, &saved, &others).await,
         SurfaceSaveResponse::new(SurfaceResponse::with_api_key_references(&state, saved).await, warnings),
     ))
 }
@@ -5342,7 +5313,7 @@ pub async fn patch_variant(
     )
     .await?;
     Ok((
-        save_warnings(&state, &saved, &others, tenant_context(&context), resource_scope(&scope)).await,
+        save_warnings(&state, &saved, &others).await,
         SurfaceSaveResponse::new(SurfaceResponse::with_api_key_references(&state, saved).await, warnings),
     ))
 }
@@ -6102,7 +6073,7 @@ pub async fn create_variant(
 
     info!("Created variant '{}' (id={}) on surface '{}'", new_variant.alias, new_variant.id, surface_id);
 
-    let mut headers = save_warnings(&state, &saved, &others, tenant_context(&context), resource_scope(&scope)).await;
+    let mut headers = save_warnings(&state, &saved, &others).await;
     if left_out_target_binding && let Some(value) = warning_header(&copied_target_binding_warning(&new_variant.alias)) {
         headers.append(axum::http::header::WARNING, value);
     }
@@ -6280,7 +6251,7 @@ pub async fn update_variant(
     info!("Updated variant '{}' (id={}) on surface '{}'", updated.alias, updated.id, surface_id);
 
     Ok((
-        save_warnings(&state, &saved, &others, tenant_context(&context), resource_scope(&scope)).await,
+        save_warnings(&state, &saved, &others).await,
         SurfaceSaveResponse::new(SurfaceResponse::variant(updated, &saved), warnings),
     ))
 }
@@ -6422,7 +6393,7 @@ pub async fn promote_variant_to_default(
     info!("Promoted variant '{}' (id={}) to default on surface '{}'", variant_alias, variant_id, surface_id);
 
     Ok((
-        save_warnings(&state, &saved, &others, tenant_context(&context), resource_scope(&scope)).await,
+        save_warnings(&state, &saved, &others).await,
         SurfaceSaveResponse::new(SurfaceResponse::with_api_key_references(&state, saved).await, warnings),
     ))
 }
@@ -9970,8 +9941,19 @@ mod validation_tests {
         stored: Option<&AgentSurface>,
         others: &[AgentSurface],
         resolve_port: &impl Fn(&str) -> Option<u16>,
-    ) -> Result<(), SurfaceApiError> {
+    ) -> Result<Vec<String>, SurfaceApiError> {
         super::check_listen_path_shadowing(surface, stored, others, resolve_port, &|_| true)
+    }
+
+    /// The `Warning`s a save of `surface`, stored as it is, answers with for
+    /// its route clashes, for a caller that may read the other surfaces or not.
+    fn kept_route_clash_warnings(
+        surface: &AgentSurface,
+        others: &[AgentSurface],
+        visible: bool,
+    ) -> Vec<String> {
+        super::check_listen_path_shadowing(surface, Some(surface), others, &no_ports, &|_| visible)
+            .expect("a surface saved as stored introduces no clash")
     }
 
     /// Both refusals name another surface and its Transit Point only for a
@@ -10349,6 +10331,35 @@ mod validation_tests {
             .expect("a path under the derived route is a route of its own");
     }
 
+    /// The surface whose derived route another surface's `listen_path` takes
+    /// is told on its own saves too, not only the surface holding the path.
+    #[test]
+    fn the_surface_whose_derived_route_is_taken_is_warned_on_save() {
+        let holder = surface_with_points(
+            "s1",
+            "holder",
+            serde_json::json!([{ "alias": "holder", "target_endpoint": "https://a.example", "protocol": "a2a",
+                                 "listen_path": "/outbound/agents/b/delta" }]),
+        );
+        let mut owner = surface_with_points(
+            "s2",
+            "owner",
+            serde_json::json!([{ "alias": "delta", "target_endpoint": "https://d.example", "protocol": "a2a" }]),
+        );
+        owner.access_point.route = "/agents/b".to_string();
+
+        let warnings = kept_route_clash_warnings(&owner, std::slice::from_ref(&holder), true);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("Transit Point 'delta' answers on /outbound/agents/b/delta")
+                && warnings[0].contains("the listen_path of Transit Point 'holder' of surface 'holder'"),
+            "{warnings:?}"
+        );
+        let hidden = kept_route_clash_warnings(&owner, std::slice::from_ref(&holder), false);
+        assert!(hidden[0].contains("the listen_path of a Transit Point of another surface"), "{hidden:?}");
+        assert!(!hidden[0].contains("'holder'"), "{hidden:?}");
+    }
+
     /// A path can be the point's own derived route and another surface's at
     /// once: the other owner is still told, refused on the save that sets the
     /// path and warned on an unchanged one.
@@ -10375,14 +10386,12 @@ mod validation_tests {
             result => panic!("another surface's point answers on the path, got {result:?}"),
         }
 
-        check_listen_path_shadowing(&surface, Some(&surface), std::slice::from_ref(&other), &no_ports)
-            .expect("a path the surface already held, saved unchanged, is exempt");
-        let warnings = listen_path_route_clash_warnings(&surface, std::slice::from_ref(&other), &no_ports, &|_| true);
+        let warnings = kept_route_clash_warnings(&surface, std::slice::from_ref(&other), true);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("surface 'other'"), "{warnings:?}");
 
         assert!(
-            listen_path_route_clash_warnings(&surface, &[], &no_ports, &|_| true).is_empty(),
+            kept_route_clash_warnings(&surface, &[], true).is_empty(),
             "alone, a point's own derived route clashes with nothing"
         );
     }
@@ -10406,11 +10415,8 @@ mod validation_tests {
         );
         stored.access_point.route = "/agents/b".to_string();
 
-        check_listen_path_shadowing(&stored, Some(&stored), std::slice::from_ref(&other), &no_ports)
-            .expect("a path the surface already held, saved unchanged, is exempt");
-
         // Exempt, and still told: the save answers it with a Warning.
-        let warnings = listen_path_route_clash_warnings(&stored, std::slice::from_ref(&other), &no_ports, &|_| true);
+        let warnings = kept_route_clash_warnings(&stored, std::slice::from_ref(&other), true);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(
             warnings[0].starts_with("Transit Point 'beta' has listen_path '/outbound/agents/a/alpha'"),
@@ -10419,14 +10425,14 @@ mod validation_tests {
         assert!(warnings[0].contains("Transit Point 'alpha' of surface 'other'"), "{warnings:?}");
         // A caller that may not read the other surface is told of the clash
         // without its name or its Transit Point's alias.
-        let hidden = listen_path_route_clash_warnings(&stored, std::slice::from_ref(&other), &no_ports, &|_| false);
+        let hidden = kept_route_clash_warnings(&stored, std::slice::from_ref(&other), false);
         assert_eq!(hidden.len(), 1, "{hidden:?}");
         assert!(hidden[0].contains("a Transit Point of another surface"), "{hidden:?}");
         assert!(!hidden[0].contains("'other'") && !hidden[0].contains("'alpha'"), "{hidden:?}");
         let mut disabled = stored.clone();
         disabled.status = SurfaceStatus::Disabled;
         assert!(
-            listen_path_route_clash_warnings(&disabled, std::slice::from_ref(&other), &no_ports, &|_| true).is_empty(),
+            kept_route_clash_warnings(&disabled, std::slice::from_ref(&other), true).is_empty(),
             "a disabled surface registers no route, so it clashes with nothing"
         );
 

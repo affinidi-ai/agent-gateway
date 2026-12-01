@@ -467,7 +467,13 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
   Listen Path is not seeded: its path was cleared, or never set, and it answers at its derived
   route. A stored Transit Point with no `listen_address` of its own is hydrated with the surface's
   `transit.outbound_listen_address`, the listener it answers on, so it is not taken for a new
-  node either. After a save attempt (`hasAttemptedSave`) an empty prefix and
+  node either, and it is saved without a `listen_address` of its own while its address still
+  equals `transit.outbound_listen_address`, so it keeps following the Outbound Listener Address
+  in Transit Settings rather than being pinned to it by its first dashboard save. Moving an
+  outbound node to another address keeps its prefix as chosen where the new address offers it,
+  so an `/outbound` path stays `/outbound` between two addresses with hostnames of their own,
+  and otherwise takes the same channel's prefix as the new address offers it
+  (`translatePrefixForNewAddress`). After a save attempt (`hasAttemptedSave`) an empty prefix and
   an empty path are each marked invalid, the prefix with "Pick a surface prefix." naming the stored
   route as under none of those offered and the path with "Enter a path."; `validatePath`'s own
   message still wins over the latter. A Transit Point with no Listen Path at all is exempt from
@@ -480,9 +486,17 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
   path on an address with a hostname of its own. It runs only on a path the save introduces or
   changes, compared with `options.stored`, because that is what the admin API refuses: a surface
   already stored with such a path stays editable and its save is answered with a `Warning` header.
+  A disabled surface registers no route, so none of these Listen Path checks runs on a save
+  that sends `status: "disabled"`, and a disabled stored surface claims no path, so enabling one
+  judges every path it holds. Each view is judged with the status the save sends, not the one
+  its variant snapshot was taken with, so disabling a surface from a variant view is never
+  blocked by a path the gateway would not judge. A point is judged on the listener it answers
+  on: its own `listen_address`, else the surface's `transit.outbound_listen_address`.
   A variant view is also given `options.base`, the base surface as stored and as the save sends
   it, so a variant repeating a path its base point keeps is exempt as the gateway exempts it,
-  even in a variant added in this session, which has no stored view.
+  even in a variant added in this session, which has no stored view. A variant point is judged
+  on its base point's listener, where the gateway registers the variant's routes, falling back
+  to the variant copy's own only when the base has no point of that alias.
   That comparison is why the rule cannot live in the node's `incompleteReason`, which sees no
   stored surface. Clearing the path saves, and the save toast warns that the stored path stops
   answering: `clearedListenPathWarnings`, the rule `validateSurfacePayload` uses, reads each view

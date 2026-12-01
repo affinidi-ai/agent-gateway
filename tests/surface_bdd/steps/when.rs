@@ -1665,6 +1665,31 @@ async fn operator_adds_variant_with_transit_point_listen_path(
     transit_point: String,
     listen_path: String,
 ) {
+    let response = send_variant_with_transit_point_listen_path(world, &variant, &transit_point, &listen_path).await;
+    record_admin_response(world, response);
+}
+
+/// [`operator_adds_variant_with_transit_point_listen_path`] as a precondition:
+/// the save must succeed.
+#[given(expr = "the operator has added variant {string} in which Transit Point {string} has listen_path {string}")]
+async fn operator_has_added_variant_with_transit_point_listen_path(
+    world: &mut SurfaceWorld,
+    variant: String,
+    transit_point: String,
+    listen_path: String,
+) {
+    let response = send_variant_with_transit_point_listen_path(world, &variant, &transit_point, &listen_path).await;
+    assert_eq!(response.status, 200, "add variant {variant}: {response:?}");
+}
+
+/// The surface saved with a new variant `variant` whose copy of
+/// `transit_point` sets `listen_path`, whatever the appliance answered.
+async fn send_variant_with_transit_point_listen_path(
+    world: &mut SurfaceWorld,
+    variant: &str,
+    transit_point: &str,
+    listen_path: &str,
+) -> crate::world::RecordedResponse {
     ensure_admin_session(world).await;
     let surface_id = get_tracked_surface_id(world, "adding a variant with a Transit Point listen_path");
     let client = world
@@ -1687,7 +1712,7 @@ async fn operator_adds_variant_with_transit_point_listen_path(
         .and_then(|points| {
             points
                 .iter()
-                .find(|point| point["alias"] == transit_point.as_str())
+                .find(|point| point["alias"] == transit_point)
         })
         .cloned()
         .unwrap_or_else(|| panic!("surface '{}' has no Transit Point aliased '{}'", surface_id, transit_point));
@@ -1700,11 +1725,10 @@ async fn operator_adds_variant_with_transit_point_listen_path(
         "overrides": { "transit": { "points": [point] } }
     }]);
 
-    let response = client
+    client
         .update_surface_recorded(&surface_id, &payload)
         .await
-        .unwrap_or_else(|error| panic!("add a variant through admin API: {error}"));
-    record_admin_response(world, response);
+        .unwrap_or_else(|error| panic!("add a variant through admin API: {error}"))
 }
 
 #[when(expr = "the operator saves Transit Point {string} with no way to authenticate its callers")]

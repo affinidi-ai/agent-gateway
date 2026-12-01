@@ -319,6 +319,12 @@ export function makeTransitPointDefinition(opts: TransitPointVariantOpts): NodeD
             tpTypes.includes(n.type as SurfaceNodeType)
           );
           if (transitNodes.length === 0) return undefined;
+          const surfaceListener =
+            ctx.firstNodeOfType('transit-config')?.config?.outbound_listen_address;
+          const surfaceListenAddress =
+            typeof surfaceListener === 'string' && surfaceListener.trim()
+              ? surfaceListener.trim()
+              : undefined;
           const transit: any = {
             transit_token_mode: 'embedded',
             points: (() => {
@@ -431,10 +437,15 @@ export function makeTransitPointDefinition(opts: TransitPointVariantOpts): NodeD
                         headerMetadataNode?.config?.header_metadata_mapping
                       )
                     : undefined;
-                const listenAddress =
+                // A point on the surface's outbound listener is sent without one of its
+                // own, so it keeps following Transit Settings rather than being pinned
+                // to the address it was loaded with.
+                const ownListenAddress =
                   typeof c.listen_address === 'string' && c.listen_address.trim().length > 0
                     ? c.listen_address.trim()
                     : undefined;
+                const listenAddress =
+                  ownListenAddress === surfaceListenAddress ? undefined : ownListenAddress;
                 const listenPath =
                   typeof c.listen_path === 'string' && c.listen_path.trim().length > 0
                     ? c.listen_path.trim()

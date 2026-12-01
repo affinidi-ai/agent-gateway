@@ -148,7 +148,7 @@ the variant row first:
 | One the outbound router cannot register as written: no leading `/`, `/` or `//` alone, a `..` segment, `{` or `}` (axum reads a balanced pair as a path parameter, so the Transit Point silently answers every value in that position, and the listener build panics on a conflict there), or a segment starting with `:` or `*` (axum's pre-0.8 parameter syntax, which it refuses outright) | The outbound listener build panics, taking the gateway down, once the surface is stored; a variant path on an alias the base surface defines that differs from the base point's path is never registered, so it is told the variant row below instead | Refused, `400` with the code `listen_path_invalid` |
 | `/outbound` itself, bare or with a trailing slash | The point answers every `/outbound` request no more specific route matches, the derived routes of other Transit Points still winning | Refused, `400` with the code `listen_path_is_outbound_prefix` |
 | Under no configured surface prefix, or a bare prefix with no segment of its own: `/partner-a-webhook`, `/outbound/not-a-channel/x`, `/<channel>`, `/<channel>/`, `/<channel>//` (the listener trims every trailing slash, so slashes are no segment) | The dashboard cannot compose it, and it claims a route outside the space the gateway serves Transit Points on, or the whole prefix and its wildcard | Refused, `400` with the code `listen_path_not_a_channel_prefix`, naming the prefixes this gateway does offer |
-| A path a variant sets that no route serves, wherever it sits: on an alias only that variant defines, or where the base point holds a different path or none | The outbound listener registers routes from the base surface's Transit Points alone, and builds each variant's from a base point's alias and path, so nothing answers the variant's own path | Refused when the save introduces the path, `400` with the code `listen_path_variant_unserved`, asking for the alias, or the path, on the base surface rather than naming a path to set. For an alias the base surface defines, this is told before any other problem with the path, since the listener never registers it. A variant path equal to the base point's path, stored and kept in that save, is exempt. Where the same save moves the base point's path, a variant path equal to the old one is refused unless that variant already held it, in which case it is stored with a `Warning` header |
+| A path a variant sets that no route serves, wherever it sits: on an alias only that variant defines, or where the base point holds a different path or none | The outbound listener registers routes from the base surface's Transit Points alone, and builds each variant's from a base point's alias and path, so nothing answers the variant's own path | Refused when the save introduces the path, `400` with the code `listen_path_variant_unserved`, asking for the alias, or the path, on the base surface rather than naming a path to set. For an alias the base surface defines, this is told before any other problem with the path, since the listener never registers it. A variant path equal to the base point's path, stored and kept in that save, is exempt, trailing slashes aside, since the listener trims them. Where the same save moves the base point's path, a variant path equal to the old one is refused unless that variant already held it, in which case it is stored with a `Warning` header |
 | A path outside `/outbound`, under a configured prefix: `/<channel>/<name>` | The point answers it on its outbound listener's own address. An inbound listener that shares a hostname with that listener forwards `/outbound` and nothing else, so the path is not reachable through the inbound address | Refused where **the point's own outbound listener** shares a hostname with an inbound listener, `400` with the code `listen_path_not_served`, which is also where the Surface Builder offers the `/outbound` prefixes alone. The listener is the point's `listen_address`, or the surface's `outbound_listen_address`, so one point may be held to the outbound prefix while another on a listener of its own is not. A variant point whose alias the base surface defines is judged on the base point's listener, where the router registers its routes, whatever listener the variant's copy names. Where that listener has a hostname of its own the path is reachable, the picker offers it, and the save stores it; a path already stored gets a `Warning` header naming the point, its variant and the route it would otherwise answer on |
 
 Each refusal names the Transit Point, its variant and what to do instead, and applies only to a
@@ -176,16 +176,24 @@ sits below its channel prefix, since the `$` then falls in a later segment: with
 `/agents` and the route `/agents/orders`, `/outbound/agents/orders$beta/alpha` claims a segment
 of its own under `/outbound/agents`. The two register the same route, and the listener build
 keeps whichever came first and skips the other with an error log, so one point's callers would
-reach the other's Target. A point whose `listen_path` is its **own derived route** is left alone,
-since that route reaches the Target it names either way; its own variant routes are not, because
-the `listen_path` registration wins over the variant one and the request is then read as the
-custom route, so a caller that named the variant is served by the default variant's Target. As
-with the other refusals, only a path a save introduces or changes is refused, with the code
-`listen_path_route_clash`; a clash the surface is already stored with is answered with a
-`Warning` header of the same text on every save, until one of the two paths moves. The refusal and
-the warning open with the Transit Point whose `listen_path` has to change, and name another surface and its Transit Point only where the caller holds `surfaces.view` and may
-read that surface; for a caller whose role or token cannot, they say the route or path is
-another surface's.
+reach the other's Target. A route a save introduces landing on another surface's `listen_path`
+is the same clash and refused the same way.
+
+A point whose `listen_path` is its **own derived route** clashes with nothing on its own surface, since that route reaches the Target it names either way. Another surface whose
+point derives the same route still clashes with it, which happens where two surfaces have the
+same Access Point route on different inbound listeners and share an outbound listener and a
+Transit Point alias. A point's own variant routes are not exempt, because the `listen_path`
+registration wins over the variant one and the request is then read as the custom route, so a
+caller that named the variant is served by the default variant's Target.
+
+As with the other refusals, only a clash a save introduces is refused, with the code
+`listen_path_route_clash`. A clash between two routes the stored surface already held, or
+between one it held and another surface's, is kept: it is answered with a `Warning` header of
+the same text on every save of either surface, the one holding the `listen_path` and the one
+whose route it takes, until one of the two paths moves. The refusal and the warning open with the
+Transit Point on the saved surface whose route clashes, and name another surface and its Transit
+Point only where the caller holds `surfaces.view` and may read that surface; for a caller whose
+role or token cannot, they say the route or path is another surface's.
 
 `shared_hostname_outbound_addresses` of `GET /v1/config/surface-routing` names every outbound
 address whose listener the inbound `/outbound` proxy forwards to, which is where the

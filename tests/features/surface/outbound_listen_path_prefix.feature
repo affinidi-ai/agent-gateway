@@ -14,9 +14,11 @@ Feature: A Transit Point's listen_path is held to the routes the gateway serves
   a deployment whose outbound listener has a hostname of its own serves such a
   path and stores it without a word. A path a surface already holds is answered
   with a Warning rather than refused, and a path that is a route another Transit
-  Point answers on is refused when a save introduces it. A variant answers at
-  its base Transit Point's routes, so a variant listen_path the base point does
-  not hold is served nowhere and refused when a save introduces it.
+  Point answers on is refused when a save introduces it; every surface holding
+  either side of such a clash is warned on its saves. A
+  variant answers at its base Transit Point's routes, so a variant listen_path
+  the base point does not hold is served nowhere and refused when a save
+  introduces it, while a variant that already held it is kept with a Warning.
 
   Background:
     Given A2A surface "example-surface" is defined for route "/example" with managed agent "example-agent" as its target
@@ -94,6 +96,13 @@ Feature: A Transit Point's listen_path is held to the routes the gateway serves
     And the admin API response carries a Warning header containing "a route a Transit Point of another surface answers on"
     And the admin API response carries no Warning header containing "example-surface"
 
+  Scenario: Saving the surface whose route a stored listen_path takes warns about it
+    Given a surface "legacy-surface" is stored on route "/legacy" with Transit Point "gamma" listening on "/outbound/example/alpha"
+    When the operator sets Transit Point "alpha" listen_path to "/outbound/example/partner-alpha"
+    Then the admin API response status is 200
+    And the admin API response carries a Warning header containing "Transit Point 'alpha' answers on /outbound/example/alpha"
+    And the admin API response carries a Warning header containing "the listen_path of Transit Point 'gamma' of surface 'legacy-surface'"
+
   Scenario: A variant listen_path its base Transit Point does not hold is refused
     When the operator adds variant "beta" in which Transit Point "alpha" has listen_path "/outbound/example/partner-beta"
     Then the admin API response status is 400
@@ -104,6 +113,13 @@ Feature: A Transit Point's listen_path is held to the routes the gateway serves
     Given the operator updates Transit Point "alpha" listen_path to "/outbound/example/partner-alpha"
     When the operator adds variant "beta" in which Transit Point "alpha" has listen_path "/outbound/example/partner-alpha"
     Then the admin API response status is 200
+
+  Scenario: A variant that held its base Transit Point's old listen_path is kept with a Warning when the base path moves
+    Given the operator updates Transit Point "alpha" listen_path to "/outbound/example/partner-alpha"
+    And the operator has added variant "beta" in which Transit Point "alpha" has listen_path "/outbound/example/partner-alpha"
+    When the operator sets Transit Point "alpha" listen_path to "/outbound/example/partner-moved"
+    Then the admin API response status is 200
+    And the admin API response carries a Warning header containing "Transit Point 'alpha' in variant 'beta'"
 
   Scenario: The surface routing settings name the prefixes a Transit Point may listen under
     When the operator reads the surface routing settings

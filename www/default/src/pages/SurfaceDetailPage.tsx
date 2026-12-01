@@ -1084,11 +1084,15 @@ const SurfaceDetailPage: React.FC = () => {
           // structural validator anyway.
         }
         // Each snapshot against its own stored view, so a legacy value this save never
-        // touched stays exempt, as it is for the gateway.
-        const variantIssues = validateSurfacePayload(snap, {
-          stored: storedViewFor(vid),
-          base: baseFor(vid),
-        });
+        // touched stays exempt, as it is for the gateway. The status is the one this save
+        // sends, which a snapshot taken before it changed does not hold.
+        const variantIssues = validateSurfacePayload(
+          { ...(snap as object), status },
+          {
+            stored: storedViewFor(vid),
+            base: baseFor(vid),
+          }
+        );
         const variantErr = variantIssues.find(i => i.severity === 'error');
         if (variantErr) {
           return {
@@ -1394,8 +1398,10 @@ const SurfaceDetailPage: React.FC = () => {
         }
       }
       // Read on the wire payload, once a base Listen Path edit has been carried into the
-      // variants that held the old path, which the per-view checks above run before.
-      const unservedVariantPath = variantListenPathProblem(payload, surface);
+      // variants that held the old path, which the per-view checks above run before. With a
+      // named variant active the wire base is the base snapshot, so the status this save
+      // sends is read in.
+      const unservedVariantPath = variantListenPathProblem({ ...payload, status }, surface);
       if (unservedVariantPath) {
         showBlockingToast({ message: unservedVariantPath });
         return;

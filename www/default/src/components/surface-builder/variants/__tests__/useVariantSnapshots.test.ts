@@ -1078,4 +1078,35 @@ describe('propagateBaseListenPaths', () => {
     const { variants } = result.current.buildVariantsWireSlice(result.current.getSnapshot('v1'));
     expect(variants[0].overrides.transit?.points?.[0]?.listen_path).toBe('/outbound/example/new');
   });
+
+  // The common save: the base stays on the canvas, so the wire slice itself carries the
+  // base edit into the variants that held the old path.
+  it('carries a base edit into a variant snapshot when the base is saved from the canvas', () => {
+    const { result } = renderHook(() => useVariantSnapshots());
+    act(() => {
+      result.current.hydrateFromPayload({
+        ...withPath('/outbound/example/old', 'old'),
+        variants: [
+          {
+            id: 'v1',
+            alias: 'cand',
+            name: 'Candidate',
+            overrides: { transit: withPath('/outbound/example/old', 'old').transit },
+          },
+        ],
+      });
+    });
+    expect(result.current.activeVariantId).toBe(BASE_VARIANT_ID);
+    expect(result.current.getSnapshot('v1')?.transit?.points?.[0]?.listen_path).toBe(
+      '/outbound/example/old'
+    );
+
+    const wire = result.current.buildVariantsWireSlice(withPath('/outbound/example/new', 'new'));
+
+    expect(wire.basePayload.transit.points[0].listen_path).toBe('/outbound/example/new');
+    const variantPath =
+      wire.variants[0].overrides.transit?.points?.[0]?.listen_path ??
+      wire.basePayload.transit.points[0].listen_path;
+    expect(variantPath).toBe('/outbound/example/new');
+  });
 });

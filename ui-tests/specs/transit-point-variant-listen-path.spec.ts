@@ -4,7 +4,9 @@
  * The gateway builds a variant's routes from the base Transit Point's path, so a variant
  * copy left on the base's old path is served nowhere and refused as
  * `listen_path_variant_unserved`. Editing the base path, switching to a variant and saving
- * must send that variant the new path, and the reloaded variant must show it.
+ * must send that variant the new path, and the reloaded variant must show it. A path the
+ * outbound router cannot register blocks Save, and clearing a stored path is told in the
+ * save toast.
  *
  * The gateway API is mocked with `page.route`.
  */
@@ -28,7 +30,16 @@ const point = (listenPath: string): Json => ({
     require_transit_token: true,
 });
 
-function surfaceFixture(): Json {
+function surfaceFixture(withVariant: boolean): Json {
+    const variants = [
+        {
+            id: 'variant-beta',
+            alias: 'beta',
+            name: 'Beta',
+            enabled: true,
+            overrides: {transit: {points: [point('/agents/old')]}},
+        },
+    ];
     return {
         surface_id: SURFACE_ID,
         name: 'Variant Listen Path fixture',
@@ -58,20 +69,12 @@ function surfaceFixture(): Json {
             mpp_auto_pay: false,
         },
         transit: {points: [point('/agents/old')]},
-        variants: [
-            {
-                id: 'variant-beta',
-                alias: 'beta',
-                name: 'Beta',
-                enabled: true,
-                overrides: {transit: {points: [point('/agents/old')]}},
-            },
-        ],
+        ...(withVariant ? {variants} : {}),
     };
 }
 
-async function mockGateway(page: Page, saved: Request[]) {
-    let current = surfaceFixture();
+async function mockGateway(page: Page, saved: Request[], withVariant = true) {
+    let current = surfaceFixture(withVariant);
     await page.route(/\/api\/v1\/credential-providers\/?$/, route => route.fulfill({json: []}));
     await page.route('**/api/v1/secrets/', route => route.fulfill({json: []}));
     await page.route(/\/api\/v1\/config\/surface-routing(\?.*)?$/, route =>
@@ -125,8 +128,11 @@ test.describe('A base Transit Point Listen Path edit', () => {
             variants: Array<{overrides?: {transit?: {points?: Array<{listen_path?: string}>}}}>;
         };
         expect(body.transit.points[0].listen_path).toBe('/agents/new');
-        // A variant equal to its base may send no override at all; one it sends holds the new path.
-        for (const variantPoint of body.variants[0].overrides?.transit?.points ?? []) {
+        // A variant equal to its base may send no override at all, and then serves the
+        // base's points; either way the variant's points hold the new path.
+        const variantPoints = body.variants[0].overrides?.transit?.points ?? body.transit.points;
+        expect(variantPoints.length).toBeGreaterThan(0);
+        for (const variantPoint of variantPoints) {
             expect(variantPoint.listen_path ?? '/agents/new').toBe('/agents/new');
         }
 
@@ -134,5 +140,46 @@ test.describe('A base Transit Point Listen Path edit', () => {
         await switchVariant(page, 'Beta');
         await transitPoint(page).click();
         await expect(customPath(page)).toHaveValue('new');
+    });
+});
+
+test.describe('A Transit Point Listen Path save', () => {
+    test('is blocked on a path the outbound router cannot register, and sends nothing', async ({
+        page,
+    }) => {
+        const saved: Request[] = [];
+        await mockGateway(page, saved, false);
+        await page.goto(`${BASE_URL}/surfaces/${SURFACE_ID}`);
+        await transitPoint(page).click();
+        await expect(customPath(page)).toHaveValue('old');
+        await customPath(page).fill(':partner');
+
+        await saveButton(page).click();
+
+        await expect(
+            page.getByText('must not contain a segment starting with ":" or "*"', {exact: false}),
+        ).toBeVisible();
+        expect(saved).toHaveLength(0);
+    });
+
+    test('that clears a stored path says the old path stops answering', async ({page}) => {
+        const saved: Request[] = [];
+        await mockGateway(page, saved, false);
+        await page.goto(`${BASE_URL}/surfaces/${SURFACE_ID}`);
+        await transitPoint(page).click();
+        await expect(customPath(page)).toHaveValue('old');
+        await customPath(page).fill('');
+
+        await saveButton(page).click();
+        await expect.poll(() => saved.length).toBe(1);
+
+        const body = saved[0].postDataJSON() as {transit: {points: Array<{listen_path?: string}>}};
+        expect(body.transit.points[0].listen_path).toBeUndefined();
+        await expect(
+            page.getByText(
+                'Transit point "partner" no longer has a Listen Path, so "/agents/old" stops answering',
+                {exact: false},
+            ),
+        ).toBeVisible();
     });
 });

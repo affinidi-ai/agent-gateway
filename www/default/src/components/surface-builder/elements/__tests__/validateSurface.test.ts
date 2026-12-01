@@ -299,6 +299,66 @@ describe('validateSurfacePayload', () => {
         });
       }
     });
+
+    // The gateway registers a variant's routes on its base point's listener, so that is
+    // where a variant copy's path is judged, whatever listener the copy names.
+    describe('in a variant whose copy names another listener than its base point', () => {
+      const own = 'https://own.example.net';
+      const twoListeners = {
+        ...routing,
+        available_outbound_listen_addresses: ['https://gateway.example.com', own],
+      };
+      const on = (listen_address: string, listen_path?: string) => ({
+        ...ok(),
+        transit: {
+          points: [
+            {
+              alias: 'partner-a',
+              target_endpoint: 'https://partner.example/a',
+              listen_address,
+              ...(listen_path === undefined ? {} : { listen_path }),
+            },
+          ],
+        },
+      });
+      const issue = (variant: unknown, base: unknown) =>
+        validateSurfacePayload(variant, {
+          stored: null,
+          routing: twoListeners,
+          base: { stored: null, draft: base },
+        }).find(i => i.path?.endsWith('listen_path'));
+
+      it('accepts a plain prefix when the base point has a hostname of its own', () => {
+        expect(issue(on('https://gateway.example.com', refused), on(own, refused))).toBeUndefined();
+      });
+
+      it('blocks a plain prefix when the base point shares an inbound hostname', () => {
+        expect(
+          issue(on(own, refused), on('https://gateway.example.com', refused))?.message
+        ).toContain('outside /outbound');
+      });
+    });
+
+    it('judges a point with no listener of its own on the surface outbound listener', () => {
+      const inherited = {
+        ...ok(),
+        transit: {
+          outbound_listen_address: 'https://gateway.example.com',
+          points: [
+            {
+              alias: 'partner-a',
+              target_endpoint: 'https://partner.example/a',
+              listen_path: refused,
+            },
+          ],
+        },
+      };
+      expect(
+        validateSurfacePayload(inherited, { stored: null, routing }).find(i =>
+          i.path?.endsWith('listen_path')
+        )?.message
+      ).toContain('outside /outbound');
+    });
   });
 
   describe('a variant Listen Path its base Transit Point does not hold', () => {

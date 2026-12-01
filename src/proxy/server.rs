@@ -1046,7 +1046,15 @@ fn variant_path_no_route_serves(
     else {
         return Some(VARIANT_ONLY_REMEDY.to_string());
     };
-    if base.listen_path.as_deref() == point.listen_path.as_deref() {
+    if base
+        .listen_path
+        .as_deref()
+        .map(registered_path)
+        == point
+            .listen_path
+            .as_deref()
+            .map(registered_path)
+    {
         return None;
     }
     let base_path = base
@@ -1059,6 +1067,19 @@ fn variant_path_no_route_serves(
          which here is {base_path}, so this variant answers there with its alias after it and never at a path of \
          its own. Set the path on the base Transit Point, or leave this one as the base point has it."
     ))
+}
+
+/// A `listen_path` as the outbound listener registers it, which trims every
+/// trailing slash (a path of only slashes becoming `/`). Two paths that differ
+/// in nothing else register one route, so the checks compare them this way or
+/// miss the clash.
+pub(crate) fn registered_path(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// A Transit Point as every refusal and warning names it.
@@ -2494,14 +2515,7 @@ pub async fn build_outbound_port_router(
             let mut vc_routes = vec![outbound_base, outbound_wildcard];
 
             if let Some(ref custom) = vc.listen_path {
-                let trimmed = custom
-                    .trim_end_matches('/')
-                    .to_string();
-                let trimmed = if trimmed.is_empty() {
-                    "/".to_string()
-                } else {
-                    trimmed
-                };
+                let trimmed = registered_path(custom);
                 let listen_wildcard = format!("{}/{{*path}}", trimmed);
                 info!(
                     surface = %outbound_surface.name,
@@ -4435,6 +4449,22 @@ mod tests {
             "{}",
             problems[0].message
         );
+    }
+
+    /// The listener serves a path with and without trailing slashes at one
+    /// route, so a variant copy differing only in them is the base point's path.
+    #[test]
+    fn a_variant_path_differing_from_its_base_point_only_in_a_trailing_slash_is_served() {
+        let surface = surface_with_points(
+            serde_json::json!([
+                { "alias": "inside", "target_endpoint": "https://b.example", "listen_path": "/outbound/example/b/" }
+            ]),
+            serde_json::json!([
+                { "alias": "inside", "target_endpoint": "https://e.example", "listen_path": "/outbound/example/b" }
+            ]),
+        );
+
+        assert!(listen_path_problems(&surface, &channel_config()).is_empty());
     }
 
     /// The listener never registers that path, so a form check on it would
