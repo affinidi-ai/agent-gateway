@@ -312,7 +312,10 @@ by an earlier release names the provider's `provider_id` slug instead and is sho
 appliance-wide callers, as is the `delegation_failed` of a refused consent, which names the provider
 by its slug. A provider's slug never decides who reads a record, since two tenants can each have a
 provider with the same slug. A line of the log that does not parse as a record names no provider, so
-`dropped_records` counts it only for an appliance-wide caller. Only such a caller is told the size of
+`dropped_records` counts it only for an appliance-wide caller. The policy version and content hash
+a policy decision row stored without them takes from its trace's signed VP come only from a record
+the caller reads by the same rule, never from another tenant's record that names the same trace
+id. Only an appliance-wide caller is told the size of
 the whole history, `history_bytes` and `soft_cap_bytes`; other callers read `0` for both. A PAT
 scoped by required headers alone, or by a resource pattern without a tenant, reads no record. While
 the credential providers cannot be read, a tenant PAT gets `500` from `/api/v1/delegation-audit` and

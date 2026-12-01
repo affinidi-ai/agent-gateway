@@ -2416,7 +2416,7 @@ fn read_audit_window(
         Vec::from(last_page.split_off(from))
     };
 
-    enrich_page_from_signed_vps(path, &mut events, scan_bytes)?;
+    enrich_page_from_signed_vps(path, &mut events, scan_bytes, prepared.reader)?;
 
     // The size of the history describes every tenant's records, so only an
     // appliance-wide caller is told it, and the cap it is shown against.
@@ -2463,6 +2463,8 @@ struct TraceVpCarrier {
     trace_id: Option<String>,
     #[serde(default)]
     vp_jwt: Option<String>,
+    #[serde(default)]
+    provider_id: Option<String>,
 }
 
 /// Fills in the policy version and content hash of the page's policy decisions
@@ -2478,10 +2480,15 @@ struct TraceVpCarrier {
 /// trace's signed presentation is written in the same request as its decision.
 /// A page whose rows are old is the case that costs a second walk, and it costs
 /// it only while such rows are on the page.
+///
+/// A record's VP is evidence only for a caller `reader` lets read that record,
+/// by the rule the page itself is read under, so a trace id another tenant's
+/// record shares fills in nothing.
 fn enrich_page_from_signed_vps(
     path: &Path,
     events: &mut [DelegationAuditEvent],
     scan_bytes: u64,
+    reader: &VaultReadScope,
 ) -> anyhow::Result<()> {
     let traces = traces_needing_evidence(events);
     if traces.is_empty() {
@@ -2508,6 +2515,9 @@ fn enrich_page_from_signed_vps(
         let Ok(carrier) = serde_json::from_str::<TraceVpCarrier>(line.trim()) else {
             continue;
         };
+        if !reader.reads(carrier.provider_id.as_deref()) {
+            continue;
+        }
         let (Some(trace_id), Some(vp_jwt)) = (carrier.trace_id, carrier.vp_jwt) else {
             continue;
         };
@@ -3242,6 +3252,67 @@ mod tests {
         );
         let appliance = read(&VaultReadScope::Appliance);
         assert_eq!((appliance.total, appliance.history_bytes, appliance.soft_cap_bytes), (2, measured, 4096));
+    }
+
+    /// `line` as a record of the credential provider `provider`, or of none.
+    fn of_provider(
+        line: &str,
+        provider: Option<&str>,
+    ) -> String {
+        let mut event: DelegationAuditEvent = serde_json::from_str(line.trim()).unwrap();
+        event.provider_id = provider.map(str::to_string);
+        format!("{}\n", serde_json::to_string(&event).unwrap())
+    }
+
+    /// The policy version a read as `scope` shows on the policy decision of
+    /// `decided_by` under `trace-1`, whose stored row lacks it, when the signed
+    /// VP of that trace is a record of `carried_by`.
+    fn enriched_version(
+        decided_by: Option<&str>,
+        carried_by: Option<&str>,
+        scope: &VaultReadScope,
+    ) -> Option<u32> {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = written(
+            &dir,
+            &format!(
+                "{}{}",
+                of_provider(&vp_evidence_line("trace-1"), carried_by),
+                of_provider(&policy_decision_line("trace-1"), decided_by)
+            ),
+        );
+        let page = scoped_read(&path, &OwnedAuditLogFilter::default(), scope);
+        let decisions: Vec<Option<u32>> = page
+            .events
+            .iter()
+            .filter_map(|event| match &event.event {
+                DelegationAuditAction::PolicyDecision { policy_version, .. } => Some(*policy_version),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(decisions.len(), 1, "the page shows the reader's policy decision: {:?}", page.events);
+        decisions[0]
+    }
+
+    /// The signed VP of another tenant's record never fills in a policy
+    /// decision on a tenant's page, though it names the same trace.
+    #[test]
+    fn another_tenants_signed_vp_never_enriches_a_tenants_page() {
+        assert_eq!(enriched_version(Some("cp-a"), Some("cp-b"), &tenant_a()), None);
+    }
+
+    #[test]
+    fn a_signed_vp_the_reader_may_read_enriches_its_page() {
+        assert_eq!(enriched_version(Some("cp-a"), Some("cp-a"), &tenant_a()), Some(4));
+        assert_eq!(enriched_version(Some("cp-a"), Some("cp-b"), &VaultReadScope::Appliance), Some(4));
+    }
+
+    /// A signed VP whose record names no credential provider is read as the
+    /// audit window reads such a record: by an appliance-wide caller only.
+    #[test]
+    fn a_signed_vp_naming_no_provider_enriches_only_an_appliance_wide_page() {
+        assert_eq!(enriched_version(Some("cp-a"), None, &tenant_a()), None);
+        assert_eq!(enriched_version(None, None, &VaultReadScope::Appliance), Some(4));
     }
 
     #[test]

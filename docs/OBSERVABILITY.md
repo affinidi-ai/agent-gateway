@@ -726,7 +726,10 @@ record shown for a policy decision written before the policy version and content
 existed takes them from its trace's signed VP, which is decoded only for the rows the page
 returns; a text search matches the record as it is stored, so searching for a value only that
 decoding fills in — a policy version or content hash on one of those older rows — does not find
-it.
+it. The signed VP is taken only from a record the reader may read, by the rule the page itself
+is read under (a tenant's token reads only its own credential providers' records, never one
+naming no provider), and only from one whose `trace_id` is the row's, so another tenant's record
+of the same trace id fills in nothing.
 
 That second walk is bounded twice over: by the same scan limit as the first, and by 1024 embedded
 policy decisions collected across the whole page, so one trace whose presentation carries an

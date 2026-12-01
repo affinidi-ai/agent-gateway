@@ -147,6 +147,15 @@ changes:
         tools/list, which the MCP Proxy answers itself, are recorded as before.
   removed: []
   security:
+    - timestamp: '2026-11-30T17:00:00Z'
+      title: Fill in an Audit Log row only from evidence its reader may read
+      description: >-
+        A policy decision row stored without its policy version and content hash takes them from
+        the signed VP of its trace. That VP is now taken only from a record the reader may read, by
+        the same tenant rule the Audit Log page is read under, and only from a record whose trace_id
+        is the row's. It was taken from any record naming the trace id, so a tenant's token could be
+        shown the policy version and content hash of another tenant's decision, and a caller who
+        names a trace id in traceparent or over the Fabric could steer which one.
     - timestamp: '2026-11-30T12:00:00Z'
       title: Update curve25519-dalek 5 to 5.1.0 for RUSTSEC-2026-0620
       description: >-
