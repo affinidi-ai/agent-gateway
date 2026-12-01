@@ -3160,8 +3160,9 @@ fn transit_audit_facts(ctx: &OutboundPipelineContext) -> crate::audit::request_e
 }
 
 /// Records, once per request, that the Transit Point is handing it to its
-/// target. Each send calls it just before it sends, after every check that
-/// could refuse the request.
+/// target. Each send calls it after every check that could refuse the
+/// request: just before it sends, or once an MCP Proxy's tool call went out to
+/// its REST backend.
 fn record_transit_forwarding(ctx: &mut OutboundPipelineContext) {
     if std::mem::replace(&mut ctx.forwarding_recorded, true) {
         return;
@@ -6942,8 +6943,8 @@ async fn step_forward_request_mcp_proxy(
             if grant.is_some() && prepared.sends_a_method_override() {
                 return Err(refuse_external_grant(ctx, "mcp_proxy_spec_overrides_the_method"));
             }
-            record_transit_forwarding(ctx);
-            let records_the_grant = grant.is_some() && prepared.calls_a_tool();
+            let calls_a_tool = prepared.calls_a_tool();
+            let records_the_grant = grant.is_some() && calls_a_tool;
             let answer = tokio::time::timeout(
                 resolve_outbound_timeout(ctx),
                 crate::mcp_proxies::handlers::serve_through_transit_point(
@@ -6959,8 +6960,12 @@ async fn step_forward_request_mcp_proxy(
                 ),
             )
             .await;
-            // The grant's use is recorded only for a tool call that passed
-            // every check, its URL and egress among them, and went out.
+            // A tool call is recorded as forwarded, and the grant's use with
+            // it, only once it passed every check, its URL and egress among
+            // them, and went out; the MCP Proxy answers any other method itself.
+            if !calls_a_tool || progress.sent() {
+                record_transit_forwarding(ctx);
+            }
             if records_the_grant && progress.sent() {
                 record_mcp_proxy_grant_sent(state, ctx);
             }
@@ -11280,7 +11285,8 @@ mod tests {
 
     /// A Transit Point request refused before it is forwarded writes no
     /// `transit_request_forwarded` record: one without its required transit
-    /// token, and one its policy denies.
+    /// token, one its policy denies, and a tool call its MCP Proxy refuses
+    /// before sending it to the REST backend.
     #[tokio::test]
     async fn a_refused_transit_point_request_is_not_recorded_as_forwarded() {
         let tools_list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
@@ -11294,6 +11300,51 @@ mod tests {
         let (denied, events) = send_to_partner_a(state, &[("x-transit-token", &token)], tools_list).await;
         assert_eq!(denied.status(), StatusCode::FORBIDDEN);
         assert!(transit_forwarded(&events).is_empty(), "refused by its policy, got {events:?}");
+
+        let backend = crate::component_tests::helpers::MockServer::start_with_response("[]").await;
+        let directory = tempfile::tempdir().unwrap();
+        let (state, _) = partner_a_state(json!({"points": [{"alias": "partner-a", "protocol": "mcp",
+            "require_transit_token": false, "allow_unauthenticated_callers": true,
+            "target_endpoint": "proxy://drive"}]}));
+        let state = with_drive_proxy(state, directory.path(), None, &backend.url()).await;
+        let tool_call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "search_files", "arguments": {"q": "x"}}});
+        let (refused, events) = send_to_partner_a(state, &[], tool_call).await;
+        assert_eq!(refused.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(refused.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["error"]["code"], crate::mcp::errors::error_codes::INTERNAL_ERROR, "{body}");
+        assert_eq!(
+            backend
+                .request_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "Strict egress refuses the http backend"
+        );
+        assert!(transit_forwarded(&events).is_empty(), "refused by the MCP Proxy's egress, got {events:?}");
+    }
+
+    /// A Transit Point whose target is an MCP Proxy records a request its
+    /// MCP Proxy answers from its spec once.
+    #[tokio::test]
+    async fn an_mcp_proxy_transit_point_records_a_request_it_answers() {
+        let directory = tempfile::tempdir().unwrap();
+        let (state, _) = partner_a_state(json!({"points": [{"alias": "partner-a", "protocol": "mcp",
+            "require_transit_token": false, "allow_unauthenticated_callers": true,
+            "target_endpoint": "proxy://drive"}]}));
+        let state = with_drive_proxy(state, directory.path(), None, "https://drive.example").await;
+
+        let (response, events) =
+            send_to_partner_a(state, &[], json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let records = transit_forwarded(&events);
+        assert_eq!(records.len(), 1, "one transit_request_forwarded record, got {events:?}");
+        assert_eq!(records[0]["target_endpoint"], "proxy://drive");
     }
 
     /// A Transit Point whose target is `fabric://` records the request when it

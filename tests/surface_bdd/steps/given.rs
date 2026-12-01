@@ -1024,6 +1024,17 @@ fn transit_point_routes_to_mcp_server(
     add_transit_point(world, &transit_point, "mcp", &server_name, TargetActorKind::McpServer, None);
 }
 
+#[given(expr = "Transit Point {string} routes to an MCP proxy endpoint backed by REST API {string}")]
+fn transit_point_routes_to_mcp_proxy(
+    world: &mut SurfaceWorld,
+    transit_point: String,
+    rest_api_name: String,
+) {
+    add_transit_point(world, &transit_point, "mcp", &rest_api_name, TargetActorKind::RestApi, None);
+    transit_point_config_mut(world, &transit_point).mcp_proxy =
+        Some(McpProxyTargetFixture::new(&rest_api_name).with_openapi_spec(WEATHER_OPENAPI_SPEC));
+}
+
 fn add_transit_point(
     world: &mut SurfaceWorld,
     alias: &str,

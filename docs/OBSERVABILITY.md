@@ -876,8 +876,11 @@ Reasons are fixed codes; no record carries a credential, token or validator mess
   identity hash, the request body, a header value or a token. A refused request, a Transit
   Point request and a Fabric receive write none.
 - `transit_request_forwarded`: a Transit Point handed a request to its target, over HTTP, to its
-  `proxy://` MCP Proxy or over the Fabric, after every check, just before the send. One per
-  request, also when a refused grant's refresh sends it again. The record carries the request's
+  `proxy://` MCP Proxy or over the Fabric, after every check, just before the send. A tool call
+  to an MCP Proxy is recorded once it went out to the REST API, after the MCP Proxy's own checks
+  (a known tool, a grant it could prepare, a body that asks for no other HTTP method, Strict
+  egress); `initialize` and `tools/list`, which the MCP Proxy answers itself, once they are
+  answered. One per request, also when a refused grant's refresh sends it again. The record carries the request's
   `trace_id`, `parent_span_id` and `trace_source` as the Transit Point resolved them (the verified
   transit token first), `request_id` and `span_id` (the Transit Point's span),
   `event.transit_request_forwarded.transit_point` (its alias), the surface (`surface_id`,

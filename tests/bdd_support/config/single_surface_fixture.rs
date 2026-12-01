@@ -515,6 +515,9 @@ pub struct SurfaceTransitPointConfig {
     /// Serves callers it does not authenticate when it requires no transit
     /// token and has no `source_auth`.
     pub allow_unauthenticated_callers: bool,
+    /// The Transit Point's target is this MCP Proxy (`proxy://`), whose REST
+    /// API is the Transit Point's destination.
+    pub mcp_proxy: Option<McpProxyTargetFixture>,
     /// The surface's delegated credential is this Transit Point's own
     /// `transit_credentials` rather than the surface's `outbound_credentials`.
     pub delegated_credentials: bool,
@@ -572,6 +575,7 @@ impl SurfaceTransitPointConfig {
             require_transit_token: false,
             source_auth: None,
             allow_unauthenticated_callers: true,
+            mcp_proxy: None,
             delegated_credentials: false,
             target_auth_provider: false,
             target_auth_fallback: "reject".to_string(),

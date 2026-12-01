@@ -3840,6 +3840,16 @@ async fn managed_agent_invokes_mcp_tool_through_transit_point(
     send_mcp_request_through_transit_point(world, &agent_name, &transit_point, body).await;
 }
 
+#[when(expr = "managed agent {string} calls an unknown tool through Transit Point {string}")]
+async fn managed_agent_calls_an_unknown_tool_through_transit_point(
+    world: &mut SurfaceWorld,
+    agent_name: String,
+    transit_point: String,
+) {
+    let body = build_mcp_tool_call_body("make_coffee", serde_json::json!({}));
+    send_mcp_request_through_transit_point(world, &agent_name, &transit_point, body).await;
+}
+
 #[when("the caller asks the MCP surface for available tools without a token")]
 async fn caller_asks_mcp_surface_for_available_tools_without_token(world: &mut SurfaceWorld) {
     ask_mcp_surface_for_available_tools_with_headers(world, vec![]).await;

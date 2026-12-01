@@ -136,6 +136,15 @@ changes:
         It wrote none, so Agent Watch could not name the caller of such a request. A request the
         Access Point or the MCP Proxy refuses, such as one a policy denies or a call of an unknown
         tool, still writes none.
+    - timestamp: '2026-11-30T16:00:00Z'
+      title: Record an MCP Proxy Transit Point's tool call as forwarded once it is sent
+      description: >-
+        A Transit Point whose target is an MCP Proxy (proxy://) now writes transit_request_forwarded
+        for a tool call only once the call went out to the MCP Proxy's REST API. It wrote the record
+        before checks that could still refuse the call: a body asking for another HTTP method under a
+        grant, a grant that could not be prepared, or Strict egress refusing the REST API's address,
+        so the VP Audit Log said a request was forwarded that never left the gateway. initialize and
+        tools/list, which the MCP Proxy answers itself, are recorded as before.
   removed: []
   security:
     - timestamp: '2026-11-30T12:00:00Z'

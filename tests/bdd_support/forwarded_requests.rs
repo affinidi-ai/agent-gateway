@@ -104,6 +104,13 @@ pub async fn forwarded_records(admin: &AdminApiClient) -> (bool, Vec<Value>) {
     records_of(admin, REQUEST_FORWARDED).await
 }
 
+/// Whether the VP Audit Log came to hold a `transit_request_forwarded` record,
+/// read for up to five seconds, and the `transit_request_forwarded` records
+/// last read.
+pub async fn transit_forwarded_records(admin: &AdminApiClient) -> (bool, Vec<Value>) {
+    records_of(admin, TRANSIT_REQUEST_FORWARDED).await
+}
+
 /// The one `request_forwarded` record of the scenario's request.
 pub async fn the_forwarded_record(admin: &AdminApiClient) -> Value {
     the_record_of(admin, REQUEST_FORWARDED).await

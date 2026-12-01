@@ -5,7 +5,7 @@ use cucumber::{given, then, when};
 use serde_json::Value;
 
 use crate::bdd_support::forwarded_requests::{
-    forwarded_records, generated_traceparent, sent_header, the_forwarded_record,
+    forwarded_records, generated_traceparent, sent_header, the_forwarded_record, transit_forwarded_records,
 };
 use crate::steps::when::{build_valid_api_key_source_auth_header, ensure_admin_session, send_request_and_record};
 use crate::world::{SurfaceSourceAuthConfig, SurfaceWorld};
@@ -54,6 +54,19 @@ async fn vp_audit_log_records_no_forwarded_request(world: &mut SurfaceWorld) {
     )
     .await;
     assert!(!found, "expected no request_forwarded record, got {records:?}");
+}
+
+#[then("the VP Audit Log records no forwarded Transit Point request")]
+async fn vp_audit_log_records_no_forwarded_transit_point_request(world: &mut SurfaceWorld) {
+    ensure_admin_session(world).await;
+    let (found, records) = transit_forwarded_records(
+        world
+            .admin_client
+            .as_ref()
+            .expect("admin client must exist"),
+    )
+    .await;
+    assert!(!found, "expected no transit_request_forwarded record, got {records:?}");
 }
 
 /// What the record must say about the request the scenario sent: its trace
