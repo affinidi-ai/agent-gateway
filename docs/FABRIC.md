@@ -56,7 +56,7 @@ Forward responses are correlated to pending requests by message ID. Resolving th
 The listener deletes a message from the mediator only after processing it, so every in-flight
 fabric request stays queued at the mediator until it is answered. A mediator from v0.27 caps the
 messages one sender may have queued for one recipient at `[limits] queued_send_messages_per_peer`
-(default `50`, and not settable by environment variable in v0.33.1). A forward over the cap is
+(default `50`, and not settable by environment variable in v0.33.2). A forward over the cap is
 refused with `e.p.limits.queue.peer`, and the caller sees a fabric timeout (`504`; on an MCP surface the JSON-RPC
 `target_unreachable` error, see [`MCP_METADATA.md`](MCP_METADATA.md)). Size the cap
 for the concurrent requests expected between two gateways, below the recipient's
@@ -147,8 +147,7 @@ Connection Point left to derive a status from, the gateway list keeps showing it
 
 The handshake always runs on the inviter's mediator. The acceptor's permanent connection point uses
 the inviter's mediator too, unless `connect-via-oob` names one of the acceptor's own mediators in
-`acceptor_mediator_id`. The field is refused with `400` unless the experimental `mediator_federation`
-feature flag is on (it is off by default). That mediator must be within the caller's tenant and token
+`acceptor_mediator_id`. That mediator must be within the caller's tenant and token
 scope, referenceable by the new gateway's tenant (as for connection points), Active, and registered
 (`our_did` / `our_secrets`), otherwise the request fails with `400`
 before any outbound call. If the pending connection is lost before `connection-accepted` arrives, the
@@ -161,7 +160,7 @@ recovery and its listener read that record by id, never a mediator found by DID.
 `pack_and_send_message` chooses each send's route from the recipient's DID: when its
 `DIDCommMessaging` service endpoint names a mediator other than the sender's own, the send is wrapped
 in a `routing/2.0/forward` addressed to the sender's mediator, which relays it. Otherwise it is sent
-directly. The route does not depend on the feature flag. Fabric stream frames always send
+directly. Fabric stream frames always send
 directly. Delegated `agent_pay` payment requests are ordinary fabric forwards and are routed like
 any other send.
 

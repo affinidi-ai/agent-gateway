@@ -256,6 +256,21 @@ pub fn get_transit_token_issuer() -> Option<Arc<crate::proxy::transit_token::Tra
         .cloned()
 }
 
+/// Re-read the transit token signing key, giving up after
+/// [`TRANSIT_KEY_RELOAD_TIMEOUT`](crate::proxy::transit_token::TRANSIT_KEY_RELOAD_TIMEOUT) so a
+/// stalled key directory cannot hold a reload or a promotion. Best effort: the current key stays in
+/// use on failure. Returns `true` when the key could not be read or the read was given up; a key
+/// that is unchanged, or no issuer installed, is not a failure.
+pub async fn reload_transit_token_key_best_effort() -> bool {
+    let Some(issuer) = get_transit_token_issuer() else {
+        return false;
+    };
+    issuer
+        .reload_key_within(crate::proxy::transit_token::TRANSIT_KEY_RELOAD_TIMEOUT)
+        .await
+        == crate::proxy::transit_token::KeyReload::NotReloaded
+}
+
 /// Build the AP `listen_address` shown in the Tasks UI by appending the
 /// surface route to the listener host. Returns `"fabric"` for fabric-only
 /// surfaces (empty host).

@@ -27,7 +27,7 @@ const renderTab = (settings: Settings = SETTINGS) =>
   );
 
 describe('SystemTab feature flags', () => {
-  it.each(['metrics', 'agent_pay_delegation', 'policy_input_capture', 'mediator_federation'])(
+  it.each(['metrics', 'agent_pay_delegation', 'policy_input_capture'])(
     'names the %s switch after its flag',
     flag => {
       renderTab();
@@ -42,7 +42,7 @@ describe('SystemTab feature flags', () => {
     renderTab();
 
     expect(screen.getByRole('switch', { name: 'metrics' })).not.toBeChecked();
-    expect(screen.getByRole('switch', { name: 'mediator_federation' })).not.toBeChecked();
+    expect(screen.getByRole('switch', { name: 'policy_input_capture' })).not.toBeChecked();
   });
 
   it('shows agent-pay off unless the flag is explicitly true', () => {
@@ -135,11 +135,11 @@ describe('SystemTab feature flags', () => {
       />
     );
 
-    fireEvent.click(screen.getByRole('switch', { name: 'mediator_federation' }));
+    fireEvent.click(screen.getByRole('switch', { name: 'policy_input_capture' }));
 
     await waitFor(() =>
       expect(updateSettings).toHaveBeenCalledWith({
-        feature_flags: { mediator_federation: true },
+        feature_flags: { policy_input_capture: true },
       })
     );
   });

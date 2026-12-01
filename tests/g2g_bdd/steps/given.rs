@@ -174,21 +174,6 @@ pub async fn gateway_admits_only_legacy_mcp_over_fabric(
         .fabric_receive_only = Some(McpVersion::Legacy);
 }
 
-#[given(regex = r"^mediator federation is enabled on gateway (\d+)$")]
-pub async fn mediator_federation_is_enabled_on_gateway(
-    world: &mut G2gWorld,
-    gw_index: usize,
-) {
-    world.topology.gateway_count = world
-        .topology
-        .gateway_count
-        .max(gw_index);
-    world
-        .topology
-        .mediator_federation_gateways
-        .insert(gw_index);
-}
-
 #[given(regex = r#"^gateway (\d+) uses mediator "([^"]+)"$"#)]
 pub async fn gateway_uses_mediator(
     world: &mut G2gWorld,

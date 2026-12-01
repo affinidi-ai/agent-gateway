@@ -1,0 +1,47 @@
+branch: feat/remove-mediator-federation-flag
+changes:
+  added: []
+  changed:
+    - timestamp: '2026-11-27T00:00:00Z'
+      title: Test and document the gateway against mediator v0.33.2
+      description: >-
+        The gateway-to-gateway end-to-end tests, the CI job and the local mediator script now
+        start mediator v0.33.2 by default, and the
+        deployment and Fabric docs name v0.33.2 as the version this release is built and tested
+        against. v0.33.2 relays a forward to a recipient on another mediator, which v0.33.1
+        refused with "delivery blocked by the recipient's access list".
+    - timestamp: '2026-11-30T00:00:00Z'
+      title: Run the mediator-to-mediator relay tests through public https tunnels
+      description: >-
+        A mediator forwards only to https URLs that resolve to public addresses, so the
+        two relay scenarios in `mediator_federation.feature` could not run against the
+        `http://localhost` address the test mediators advertise and were tagged `@known-bug`.
+        They are now tagged `@public-mediators`. `make gw-e2e` runs them in
+        their own pass through `scripts/g2g-tunnels.sh`, which uses the `ASP_PAT` access token
+        (environment or `.env`) to create two short-lived affinidi-simple-proxy tunnels, gives each
+        test mediator a public https URL, and deletes the tunnels when that pass ends; every other
+        scenario then runs with no tunnels. CI also deletes its own run's tunnels in an
+        `if: always()` step. Without a usable token, a local run
+        warns and skips those two scenarios; CI sets `G2G_REQUIRE_PUBLIC_MEDIATORS=1`, so the
+        gateway-to-gateway job fails instead of skipping them, and reads the token from the
+        `ASP_PAT` repository secret (at most 3 months old, so it must be renewed). Pull requests
+        from forks and from Dependabot cannot read that secret, so they skip those two scenarios
+        with a warning instead of failing. `scripts/g2g-mediator.sh` takes `G2G_MEDIATOR_PUBLIC_URL`.
+  fixed: []
+  removed:
+    - timestamp: '2026-11-27T00:00:00Z'
+      title: Remove the mediator_federation flag; the mediator picker needs mediators.view
+      description: >-
+        The experimental `mediator_federation` feature flag is gone from Settings › System ›
+        Feature Flags. The Connect via OOB wizard and the Connect Payment Gateway wizard show
+        the optional mediator picker to users with `mediators.view`, and `connect-via-oob` accepts
+        `acceptor_mediator_id`; both stopped depending on the flag. Every deployment now accepts
+        the field, which was refused with 400 while the flag was off, so an operator who kept the
+        flag off to stop users homing a connection on their own mediator no longer has that
+        switch. A `mediator_federation` entry left in stored settings is no longer read, though
+        it is still returned with the other flags. Requests relay across mediators on mediator
+        v0.33.2 or later, but modern MCP requests (Fabric stream frames) are still sent directly
+        to the sender's mediator, so they do not reach a gateway homed on another mediator. The Connect via OOB wizard's
+        mediator help text says so.
+  security: []
+  breaking: []
