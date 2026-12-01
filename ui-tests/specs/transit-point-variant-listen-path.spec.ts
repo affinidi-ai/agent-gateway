@@ -177,7 +177,7 @@ test.describe('A Transit Point Listen Path save', () => {
         expect(body.transit.points[0].listen_path).toBeUndefined();
         await expect(
             page.getByText(
-                'Transit point "partner" no longer has a Listen Path, so "/agents/old" stops answering',
+                'Transit Point "partner" no longer has a Listen Path, so "/agents/old" stops answering',
                 {exact: false},
             ),
         ).toBeVisible();

@@ -1403,7 +1403,14 @@ const SurfaceDetailPage: React.FC = () => {
       // sends is read in.
       const unservedVariantPath = variantListenPathProblem({ ...payload, status }, surface);
       if (unservedVariantPath) {
-        showBlockingToast({ message: unservedVariantPath });
+        const { message, variantId, alias } = unservedVariantPath;
+        const snapshot = variantId ? getVariantSnapshot(variantId) : undefined;
+        const node = snapshot
+          ? nodesFromSurface(snapshot as AgentSurface).find(
+              n => registry.isTransitPointType(n.type) && n.config?.alias === alias
+            )
+          : undefined;
+        showBlockingToast({ message, variantId, nodeId: node?.id });
         return;
       }
       payload.surface_id = surfaceId;

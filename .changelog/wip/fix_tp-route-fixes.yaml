@@ -59,7 +59,8 @@ changes:
         a path the outbound router cannot register, such as one with a ':partner' or '{id}'
         segment (listen_path_invalid), and a variant path its base Transit Point does not hold,
         which no route serves (listen_path_variant_unserved), with the same exemptions the gateway
-        applies to a path the surface or variant already holds.
+        applies to a path the surface or variant already holds. The variant block offers Show me,
+        which opens that variant on that Transit Point.
     - timestamp: '2026-11-25T11:10:00Z'
       title: Skip the dashboard's Listen Path checks when a surface is saved disabled
       description: >-
@@ -134,9 +135,8 @@ changes:
         1.0.10 refused such a path only on an alias no base Transit Point defines, with the code
         listen_path_variant_only, and stored one that differs from its base point's path. Both
         shapes are now refused when a save introduces the path, with 400 and the code
-        listen_path_variant_unserved, which replaces listen_path_variant_only. For an alias the
-        base surface defines, this is told before any other problem with the path, since the
-        listener never registers it. A variant repeating the path its base point
+        listen_path_variant_unserved, which replaces listen_path_variant_only. It is told before
+        any other problem with the path, since the listener never registers it. A variant repeating the path its base point
         holds before and after the save adds no route and is exempt. Where the same save moves the
         base point's path, a variant path equal to the old one is refused, unless that variant
         already held it, in which case the save is answered with a Warning header. Migration: a

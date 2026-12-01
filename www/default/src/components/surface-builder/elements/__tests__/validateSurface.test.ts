@@ -376,15 +376,19 @@ describe('validateSurfacePayload', () => {
     });
 
     it('blocks a variant path the base point does not hold, which no route serves', () => {
-      expect(
-        variantListenPathProblem(
-          wire('/outbound/agents/new', '/outbound/agents/old'),
-          wire('/outbound/agents/old')
-        )
-      ).toContain('which is "/outbound/agents/new"');
-      expect(variantListenPathProblem(wire(undefined, '/outbound/agents/x'), null)).toContain(
-        'which is unset'
+      const problem = variantListenPathProblem(
+        wire('/outbound/agents/new', '/outbound/agents/old'),
+        wire('/outbound/agents/old')
       );
+      expect(problem?.message).toContain(
+        'Transit Point "partner-a" in variant "beta" has Listen Path'
+      );
+      expect(problem?.message).toContain('which is "/outbound/agents/new"');
+      // What the save toast's Show me opens: that variant, on that Transit Point.
+      expect(problem).toMatchObject({ variantId: 'v-beta', alias: 'partner-a' });
+      expect(
+        variantListenPathProblem(wire(undefined, '/outbound/agents/x'), null)?.message
+      ).toContain('which is unset');
     });
 
     it('lets a variant repeat its base point, or keep a path the variant already held', () => {
@@ -417,7 +421,7 @@ describe('validateSurfacePayload', () => {
           { alias: 'beta', overrides: { transit: { points: [point('/outbound/agents/x')] } } },
         ],
       };
-      expect(variantListenPathProblem(payload, null)).toContain(
+      expect(variantListenPathProblem(payload, null)?.message).toContain(
         'Define the Transit Point in the base surface too'
       );
     });

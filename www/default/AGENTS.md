@@ -519,7 +519,9 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
   reads the wire payload with `variantListenPathProblem`, which blocks a variant path its base
   point does not hold unless that variant already held it, as the gateway does; it runs after
   `buildVariantsWireSlice`, since the per-view checks run before the base edit reaches the
-  variants. A path that is a route another Transit Point answers on is still left to the API's
+  variants, and its Save toast's **Show me** opens that variant on that Transit Point. The
+  Listen Path messages name a point as the gateway does, `Transit Point "<alias>"`; the older
+  `Transit point #N` checks keep their wording. A path that is a route another Transit Point answers on is still left to the API's
   `listen_path_route_clash`. A Listen Path typed with no prefix blocks the Transit Point through
   its `incompleteReason` whatever it routes to, a gateway included. What the gateway
   stores and what it refuses is in

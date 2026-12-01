@@ -85,8 +85,20 @@ function variantTransitPoints(variant: unknown): StoredTransitPoint[] {
  * wire payload, after `buildVariantsWireSlice` has carried a base path edit into the
  * variants that held the old one (`propagateBaseListenPaths`), since a per-view check runs
  * before that and would read those copies as stale.
+ *
+ * The variant's id and the point's alias come with the message, so the save toast can
+ * open that variant on that Transit Point.
  */
-export function variantListenPathProblem(payload: unknown, stored: unknown): string | null {
+export interface UnservedVariantPath {
+  message: string;
+  variantId?: string;
+  alias: string;
+}
+
+export function variantListenPathProblem(
+  payload: unknown,
+  stored: unknown
+): UnservedVariantPath | null {
   if (!payload || typeof payload !== 'object') return null;
   const draft = payload as { status?: unknown; transit?: unknown; variants?: unknown };
   if (text(draft.status) === 'disabled') return null;
@@ -117,12 +129,21 @@ export function variantListenPathProblem(payload: unknown, stored: unknown): str
         p => text(p?.alias) === alias && text(p?.listen_path) === path
       );
       if (kept) continue;
-      const named = `Transit point "${alias}" in variant "${variantAlias}"`;
+      const named = `Transit Point "${alias}" in variant "${variantAlias}"`;
+      const variantId = text((variant as { id?: unknown } | null)?.id) || undefined;
       if (!basePoint) {
-        return `${named} has Listen Path "${path}", which no route serves: the gateway registers routes for the base surface's Transit Points alone. Define the Transit Point in the base surface too.`;
+        return {
+          message: `${named} has Listen Path "${path}", which no route serves: the gateway registers routes for the base surface's Transit Points alone. Define the Transit Point in the base surface too.`,
+          variantId,
+          alias,
+        };
       }
       const held = basePath ? `"${basePath}"` : 'unset';
-      return `${named} has Listen Path "${path}", which no route serves: the gateway builds a variant's routes from the base Transit Point's path, which is ${held}. Set the path on the base Transit Point, or give this variant the base point's path.`;
+      return {
+        message: `${named} has Listen Path "${path}", which no route serves: the gateway builds a variant's routes from the base Transit Point's path, which is ${held}. Set the path on the base Transit Point, or give this variant the base point's path.`,
+        variantId,
+        alias,
+      };
     }
   }
   return null;
@@ -197,18 +218,18 @@ export function clearedListenPathWarnings(
     if (basePath) {
       const where = base?.variant ? `variant "${base.variant}"` : 'this variant';
       warnings.push(
-        `Transit point "${alias}" no longer has a Listen Path in ${where}, but its route there is built from the base Transit Point's "${basePath}" and still answers. Clear the Listen Path on the base Transit Point to remove it.`
+        `Transit Point "${alias}" no longer has a Listen Path in ${where}, but its route there is built from the base Transit Point's "${basePath}" and still answers. Clear the Listen Path on the base Transit Point to remove it.`
       );
       continue;
     }
     if (!base && was === derivedOutboundPath(view, alias)) {
       warnings.push(
-        `Transit point "${alias}" no longer has a Listen Path, but "${was}" is the route the gateway derives from its alias, so it still answers there.`
+        `Transit Point "${alias}" no longer has a Listen Path, but "${was}" is the route the gateway derives from its alias, so it still answers there.`
       );
       continue;
     }
     warnings.push(
-      `Transit point "${alias}" no longer has a Listen Path, so "${was}" stops answering and callers reach it at its derived /outbound route.`
+      `Transit Point "${alias}" no longer has a Listen Path, so "${was}" stops answering and callers reach it at its derived /outbound route.`
     );
   }
   return warnings;

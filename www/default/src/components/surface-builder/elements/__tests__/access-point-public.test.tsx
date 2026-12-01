@@ -334,7 +334,7 @@ describe('showSurfaceSaveToast', () => {
   });
 
   it("shows what the save changed after the gateway's warnings, each once", () => {
-    const cleared = 'Transit point "partner-a" no longer has a Listen Path';
+    const cleared = 'Transit Point "partner-a" no longer has a Listen Path';
     showSurfaceSaveToast(
       'Saved',
       storedSurface({ public: false, caller_authentication: API_KEY_AUTH }),

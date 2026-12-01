@@ -1100,10 +1100,9 @@ fn named_transit_point(
 /// prefix the gateway serves Transit Points on ([`listen_path_prefixes`]), one
 /// a variant sets that no route serves ([`variant_path_no_route_serves`]), and
 /// one outside [`TP_OUTBOUND_PATH_PREFIX`], which the shared-hostname inbound
-/// listener never forwards. A path is reported as the first of the five it
-/// matches, in that order, except that a variant path on an alias the base
-/// surface defines that differs from the base point's path is told it is
-/// unserved before any other check, since the listener never registers it.
+/// listener never forwards. A variant path no route serves is told so before
+/// any other check, since the listener never registers it; any other path is
+/// reported as the first of the remaining four it matches, in that order.
 /// Each Transit Point appears at most once.
 pub(crate) fn listen_path_problems<'a>(
     surface: &'a crate::config::agent_surface::AgentSurface,
@@ -1147,11 +1146,9 @@ pub(crate) fn listen_path_problems<'a>(
                 code: LISTEN_PATH_VARIANT_UNSERVED,
                 message: format!("{named} has listen_path '{path}', which no route serves. {reason}"),
             };
-            // A variant's own path on an alias the base defines is never
-            // registered, so what is wrong with its form is beside the point.
-            if derived_outbound_route(surface, variant, &point.alias).is_some()
-                && let Some(reason) = variant_path_no_route_serves(surface, variant, point)
-            {
+            // A variant path no route serves is never registered, so what is
+            // wrong with its form is beside the point.
+            if let Some(reason) = variant_path_no_route_serves(surface, variant, point) {
                 return Some(unserved(reason));
             }
             if let Err(refusal) = crate::config::types::validate_outbound_listen_path_format(path) {
@@ -1162,16 +1159,10 @@ pub(crate) fn listen_path_problems<'a>(
                 });
             }
             if let Err(refusal) = crate::config::types::refuse_outbound_prefix_as_listen_path(path) {
-                // That refusal names the derived route to take instead, which an
-                // alias only a variant defines has none of.
-                let message = match derived_outbound_route(surface, variant, &point.alias) {
-                    Some(_) => format!("{named}: {refusal}"),
-                    None => format!("{named}: {refusal}. {VARIANT_ONLY_REMEDY}"),
-                };
                 return Some(ListenPathProblem {
                     claim,
                     code: LISTEN_PATH_IS_OUTBOUND_PREFIX,
-                    message,
+                    message: format!("{named}: {refusal}"),
                 });
             }
             if !claims_a_channel_prefix(path, &prefixes) {
@@ -1184,12 +1175,6 @@ pub(crate) fn listen_path_problems<'a>(
                         listen_path_remedy(surface, variant, &point.alias, &set_a_path)
                     ),
                 });
-            }
-            // An alias only a variant defines: `group_outbound_vcs_by_port`
-            // reads the base surface's Transit Points, so it has no route to
-            // add a path to.
-            if let Some(reason) = variant_path_no_route_serves(surface, variant, point) {
-                return Some(unserved(reason));
             }
             if is_under_outbound_prefix(path) {
                 return None;
@@ -4382,9 +4367,9 @@ mod tests {
         assert_eq!(problems[5].claim, (Some("candidate"), "variant-outside", "/transit/variant-hook"));
     }
 
-    /// Every refusal about an alias only a variant defines ends the same way,
-    /// the outbound-prefix one included: it names the derived route to take
-    /// instead, which such an alias has none of, and a `listen_path` of its own
+    /// A path on an alias only a variant defines is told no route serves it
+    /// before its form is judged, the outbound prefix included: such an alias
+    /// has no derived route to take instead, and a `listen_path` of its own
     /// would register no route either.
     #[test]
     fn a_variant_only_alias_is_told_to_take_no_route_and_no_path() {
@@ -4395,7 +4380,7 @@ mod tests {
 
         let problems = listen_path_problems(&surface, &channel_config());
         assert_eq!(problems.len(), 1, "{problems:?}");
-        assert_eq!(problems[0].code, LISTEN_PATH_IS_OUTBOUND_PREFIX);
+        assert_eq!(problems[0].code, LISTEN_PATH_VARIANT_UNSERVED);
         assert!(
             problems[0]
                 .message
