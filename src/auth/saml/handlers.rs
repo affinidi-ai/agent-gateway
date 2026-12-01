@@ -10,7 +10,7 @@ use tracing::{error, info, warn};
 
 use super::service::{SamlService, TooManyPendingAuthnRequests};
 use super::user_provisioning::{
-    AmbiguousAttribute, RoleRefused, UserNotApproved, UsernameTaken, provision_user_from_saml,
+    AmbiguousAttribute, RoleRefused, UserNotApproved, UsernameTaken, fetch_avatar, provision_user_from_saml,
 };
 use crate::auth::session::SessionManager;
 use crate::auth::session_finalizer::{AuthenticatedPrincipal, SessionFinalizationError, SessionManagerFinalizer};
@@ -188,16 +188,10 @@ pub async fn saml_acs(
         })?;
 
     // Provision or update user
-    let provisioned = match provision_user_from_saml(
-        &saml_state.storage,
-        &attributes,
-        saml_state
-            .saml_service
-            .config(),
-        &saml_state.avatars_storage_path,
-    )
-    .await
-    {
+    let config = saml_state
+        .saml_service
+        .config();
+    let provisioned = match provision_user_from_saml(&saml_state.storage, &attributes, config).await {
         Ok(provisioned) => provisioned,
         Err(e) => return Ok(provisioning_refusal(&e)),
     };
@@ -220,6 +214,7 @@ pub async fn saml_acs(
     .await?;
 
     info!(user_id = %user.user_id, role = %user.role, "SAML login successful");
+    fetch_avatar(&saml_state.storage, config, user, &saml_state.avatars_storage_path).await;
 
     tracing::info!("Setting SAML session cookie");
 

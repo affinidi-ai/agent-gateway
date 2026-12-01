@@ -14,6 +14,7 @@ use crate::bdd_support::sign_in_events::{
     ACCOUNT_DATA_FIELDS, APPLIANCE_ID, ENVELOPE_FIELDS, EVENT_TOPIC, NO_ACCOUNT_DATA_FIELDS, RECORD_FIELDS,
     RECORD_TOPIC, STATE_FIELDS, golden, golden_path, keys, names, normalise, updates_golden, write_golden,
 };
+use crate::steps::sign_in_browser::gateway_port;
 use crate::steps::then::gateway_log;
 use crate::steps::when::{ensure_admin_session, ensure_gateway_running};
 use crate::world::{StartedSignIn, SurfaceWorld};
@@ -29,14 +30,6 @@ const EXACTLY_ONCE_WAIT: Duration = Duration::from_secs(2);
 /// How long a sign-in that raises nothing is watched for an event. A raised event reaches the
 /// stream in milliseconds.
 const NO_EVENT_WAIT: Duration = Duration::from_secs(3);
-
-fn gateway_port(world: &SurfaceWorld) -> u16 {
-    world
-        .infra
-        .as_ref()
-        .expect("the gateway runs")
-        .gateway_port
-}
 
 pub(crate) fn passkey_for(world: &SurfaceWorld) -> SoftPasskey {
     SoftPasskey::new("localhost", &format!("http://localhost:{}", gateway_port(world)))

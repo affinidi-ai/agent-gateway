@@ -1,7 +1,7 @@
 use cucumber::{given, then, when};
 use serde_json::json;
 
-use crate::steps::oidc_sign_in::{browser, gateway_url, record_sign_in_link_answer};
+use crate::steps::sign_in_browser::{browser, gateway_url, record_sign_in_link_answer};
 use crate::steps::when::ensure_gateway_running;
 use crate::world::SurfaceWorld;
 

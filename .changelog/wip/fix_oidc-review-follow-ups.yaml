@@ -27,8 +27,10 @@ changes:
         user.created or user.updated only after it. When the session could not be
         opened, for example because the Terms status could not be read, the change was
         never reported, since the retry found nothing left to change. These events are
-        now raised as soon as the user is saved; user.login is still raised only for a
-        sign-in that completes.
+        now raised as soon as the user is saved. user.login is raised once the session is
+        open. A SAML sign-in then fetches the user's Microsoft Graph avatar, so that network
+        call never stands between the save and the events, and each Graph call now gives up
+        after 30 seconds, so a provider that hangs cannot hold back the browser's answer.
     - timestamp: '2026-11-30T12:15:00Z'
       title: Say bytes, not characters, for OIDC identifier and username length limits
       description: >-
@@ -60,10 +62,12 @@ changes:
         A token naming an unknown key started the one-minute fetch cooldown before the key
         set was fetched, so a caller that disconnected mid-fetch, every minute, could keep a
         newly published key hidden until the cached keys expired. The fetch now runs as a
-        task of its own under the strategy's fetch lock and records its outcome, the
-        cooldown and any failure itself, so a caller that disconnects neither abandons the
-        fetch nor escapes the one-fetch-a-minute limit, and concurrent tokens still share
-        one fetch.
+        task of its own and records its outcome, the cooldown and any failure itself, so a
+        caller that disconnects neither abandons the fetch nor escapes the
+        one-fetch-a-minute limit. At most one such fetch runs for each strategy: lookups
+        that arrive while it runs wait for it in their own request, so callers that
+        disconnect leave nothing queued, and each answers its own key from what the fetch
+        recorded.
     - timestamp: '2026-11-30T12:30:00Z'
       title: Cache a remote signing key set for at most 24 hours, whatever its max-age
       description: >-
@@ -80,7 +84,8 @@ changes:
         exact tenant values, a role claim of iss, aud or azp, a boolean role value, and a
         pattern that matches any one of a fixed set of claim values other tenants' accounts
         carry (an id, a number, an opaque token, an email address at an unrelated domain, a
-        plain name and a display name). Exact values and anchored patterns still load.
+        plain name, a display name, and true or false in any case, so regex:true cannot map
+        a string email_verified). Exact values and anchored patterns still load.
     - timestamp: '2026-11-30T12:40:00Z'
       title: Close the dashboard WebSocket once its session has ended
       description: >-
@@ -111,4 +116,16 @@ changes:
         up an OIDC callback. A request whose Sec-Purpose or Purpose header names prefetch
         or prerender now gets the same readable 400 page. These refusals, which only such
         requests trigger, are now logged at debug level rather than as warnings.
+    - timestamp: '2026-12-01T10:00:00Z'
+      title: Store a dashboard session's OIDC ID token encrypted under its session token
+      description: >-
+        A session from an OIDC sign-in kept the provider's ID token, which carries the
+        person's email address and name, in clear in its session file, protected only by
+        the optional storage encryption. It is now sealed with AES-256-GCM under a key
+        HKDF-SHA256 derives from the session token, which the gateway never stores, and
+        bound to the record and the provider account. A sign-out opens it with the session
+        token the request carries to send id_token_hint; one that does not open is logged
+        and the sign-out goes ahead without the hint. Sessions stored by earlier versions
+        load without their clear ID token and startup writes them back without it; a backup
+        of the session storage taken before the upgrade still holds those tokens in clear.
   breaking: []

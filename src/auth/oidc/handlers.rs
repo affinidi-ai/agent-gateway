@@ -24,7 +24,7 @@ use super::roles::{mapped_role, unmet_required_claim};
 use super::throttle::SignInThrottle;
 use super::tokens::{SeenLogoutTokens, TokenFailure, verify_id_token};
 use super::user_provisioning::{ProvisionRefusal, provision_user_from_oidc};
-use crate::auth::session::{OidcSessionBinding, SessionManager};
+use crate::auth::session::{OidcSignIn, SessionManager};
 use crate::auth::session_cookie::{
     OIDC_STATE_COOKIE_NAME, build_oidc_state_cookie, clear_oidc_state_cookie, request_cookie,
 };
@@ -428,11 +428,11 @@ async fn complete_sign_in(
         }
     };
 
-    let binding = OidcSessionBinding {
+    let sign_in = OidcSignIn {
         issuer: oidc.config.issuer.clone(),
         subject: verified.subject.clone(),
         sid: verified.sid.clone(),
-        id_token: Some(id_token.to_string()),
+        id_token: Some(id_token),
     };
     let identity = OidcIdentity {
         issuer: oidc.config.issuer.clone(),
@@ -485,7 +485,7 @@ async fn complete_sign_in(
 
     let finalized = finish_sign_in(
         &provisioned,
-        AuthenticatedPrincipal::new(user.username.clone(), user.user_id.clone()).with_oidc(binding),
+        AuthenticatedPrincipal::new(user.username.clone(), user.user_id.clone()).with_oidc(sign_in),
         &SessionManagerFinalizer::new(oidc.session_manager.clone(), oidc.terms_manager.clone()),
         LoginMethod::Oidc,
         metric_store,

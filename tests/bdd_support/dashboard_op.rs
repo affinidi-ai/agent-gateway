@@ -48,6 +48,7 @@ struct ProviderState {
     grants: Mutex<HashMap<String, Grant>>,
     next_code: Mutex<u64>,
     last_logout_token: std::sync::Mutex<Option<String>>,
+    issued_id_tokens: std::sync::Mutex<Vec<String>>,
 }
 
 /// The provider. It stops when dropped.
@@ -150,6 +151,15 @@ impl DashboardOp {
     }
 
     /// The last logout token the provider signed.
+    /// Every ID token the token endpoint has issued, in order.
+    pub fn issued_id_tokens(&self) -> Vec<String> {
+        self.state
+            .issued_id_tokens
+            .lock()
+            .expect("the issued ID tokens")
+            .clone()
+    }
+
     pub fn last_logout_token(&self) -> String {
         self.state
             .last_logout_token
@@ -339,11 +349,17 @@ async fn token(
     ] {
         claims[name] = value;
     }
+    let id_token = sign_jwt(claims);
+    state
+        .issued_id_tokens
+        .lock()
+        .expect("the issued ID tokens")
+        .push(id_token.clone());
     Json(json!({
         "access_token": "bdd-dashboard-access-token",
         "token_type": "Bearer",
         "expires_in": 300,
-        "id_token": sign_jwt(claims),
+        "id_token": id_token,
     }))
     .into_response()
 }

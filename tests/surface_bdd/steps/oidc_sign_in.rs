@@ -5,6 +5,7 @@ use crate::bdd_support::admin_client::RecordedResponse;
 use crate::bdd_support::config::sign_in::post_logout_redirect_uri;
 use crate::bdd_support::dashboard_op::{BOUND_TENANT, DASHBOARD_CLIENT_ID, DashboardOp};
 use crate::bdd_support::http::handed_off_session;
+use crate::steps::sign_in_browser::{browser, gateway_port, gateway_url, record_sign_in_link_answer};
 use crate::steps::sign_in_events::stored_users;
 use crate::steps::when::ensure_gateway_running;
 use crate::world::SurfaceWorld;
@@ -12,33 +13,11 @@ use crate::world::SurfaceWorld;
 /// The session cookie the gateway sets on a completed sign-in.
 const SESSION_COOKIE: &str = "__Host-session_token=";
 
-fn gateway_port(world: &SurfaceWorld) -> u16 {
-    world
-        .infra
-        .as_ref()
-        .expect("the gateway runs")
-        .gateway_port
-}
-
-pub(crate) fn gateway_url(
-    world: &SurfaceWorld,
-    path: &str,
-) -> String {
-    format!("http://127.0.0.1:{}{path}", gateway_port(world))
-}
-
 fn provider(world: &SurfaceWorld) -> &DashboardOp {
     world
         .dashboard_op
         .as_ref()
         .expect("the OpenID provider runs")
-}
-
-pub(crate) fn browser() -> reqwest::Client {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("a browser stand-in")
 }
 
 fn location(response: &reqwest::Response) -> String {
@@ -368,6 +347,50 @@ async fn signs_out_of_the_dashboard(
     });
 }
 
+#[then(expr = "the stored session of {string} holds no ID token in clear")]
+fn stored_session_holds_no_id_token_in_clear(
+    world: &mut SurfaceWorld,
+    person: String,
+) {
+    let issued = provider(world).issued_id_tokens();
+    assert!(!issued.is_empty(), "the provider issued {person} an ID token");
+    let sessions = world
+        .infra
+        .as_ref()
+        .expect("the gateway runs")
+        ._temp_dir
+        .path()
+        .join("_storage/sessions");
+    let stored: Vec<String> = std::fs::read_dir(&sessions)
+        .expect("the gateway's session storage")
+        .map(|entry| {
+            entry
+                .expect("a session storage entry")
+                .path()
+        })
+        .filter(|path| path.is_file())
+        .map(|path| std::fs::read_to_string(path).expect("a readable session file"))
+        .collect();
+    assert!(
+        stored
+            .iter()
+            .any(|session| session.contains("sealed_id_token")),
+        "the session of {person} keeps its ID token sealed: {stored:?}"
+    );
+    for id_token in &issued {
+        let payload = id_token
+            .split('.')
+            .nth(1)
+            .expect("an ID token payload");
+        for session in &stored {
+            assert!(
+                !session.contains(id_token.as_str()) && !session.contains(payload),
+                "a stored session holds the ID token of {person} in clear: {session}"
+            );
+        }
+    }
+}
+
 #[then(
     expr = "the sign-out sends the browser to the provider, naming the sign-in of {string} in the provider session {string}"
 )]
@@ -557,30 +580,6 @@ fn sign_in_link_query(
         .append_pair("iss", issuer)
         .extend_pairs(extra)
         .finish()
-}
-
-/// Record the gateway's answer to a sign-in link, keeping where it sends the browser.
-pub(crate) async fn record_sign_in_link_answer(
-    world: &mut SurfaceWorld,
-    response: reqwest::Response,
-) {
-    let status = response.status().as_u16();
-    let location = response
-        .headers()
-        .get(reqwest::header::LOCATION)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
-    let body = response
-        .text()
-        .await
-        .expect("the answer");
-    world.caller_response = Some(RecordedResponse {
-        status,
-        headers: location
-            .map(|value| [("location".to_string(), value)].into())
-            .unwrap_or_default(),
-        body: Value::String(body),
-    });
 }
 
 #[when(expr = "a browser follows the provider's sign-in link with the login hint {string}")]

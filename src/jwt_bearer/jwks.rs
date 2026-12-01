@@ -12,10 +12,11 @@
 //!
 //! A `kid` missing from fresh keys causes at most one re-fetch per [`REFETCH_COOLDOWN`] for
 //! each cache entry, and a failed fetch is not tried again within it, so neither tokens naming
-//! made-up `kid` values nor a key server that fails can make every request fetch from it. A fetch
-//! runs as a task of its own, apart from the lookup that started it, so a caller that goes away
-//! neither abandons the fetch nor escapes the cooldown: the fetch completes and records its
-//! outcome, and the lookups waiting for it, or arriving after it, are answered from that. After a
+//! made-up `kid` values nor a key server that fails can make every request fetch from it. At most
+//! one fetch runs for each cache entry, as a task of its own apart from the lookups waiting for
+//! it, so a caller that goes away neither abandons the fetch nor escapes the cooldown, and leaves
+//! nothing queued: the fetch completes and records its outcome, and the lookups waiting for it, or
+//! arriving after it, are answered from that. After a
 //! failed fetch the cached keys stay usable until a full cooldown past the later of the failure
 //! and their expiry, even once expired, once per cache entry.
 
@@ -23,6 +24,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures::FutureExt;
+use futures::future::{BoxFuture, Shared};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
@@ -223,6 +226,44 @@ struct FailedFetch {
     error: JwtBearerError,
 }
 
+/// The fetch of a strategy's keys under way: which fetch it is, the `kid` it was started for and
+/// its answer for that `kid`, which every lookup waiting for it shares.
+#[derive(Clone)]
+struct InFlightFetch {
+    id: u64,
+    kid: String,
+    answer: Shared<BoxFuture<'static, JwtBearerResult<Jwk>>>,
+}
+
+type InFlightFetches = Arc<std::sync::Mutex<HashMap<String, InFlightFetch>>>;
+
+/// Numbers every fetch, so a fetch's task removes its own registry entry and never a later one.
+static NEXT_FETCH_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Removes a strategy's in-flight fetch once the task running it has run and ended, panicking
+/// included. A task dropped before it ever ran, as at runtime shutdown, never builds this guard;
+/// [`JwksClient::in_flight_fetch`] replaces such an entry once its answer is known.
+struct EndsInFlight {
+    in_flight: InFlightFetches,
+    strategy_id: String,
+    id: u64,
+}
+
+impl Drop for EndsInFlight {
+    fn drop(&mut self) {
+        let mut in_flight = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if in_flight
+            .get(&self.strategy_id)
+            .is_some_and(|fetch| fetch.id == self.id)
+        {
+            in_flight.remove(&self.strategy_id);
+        }
+    }
+}
+
 // ── JwksClient ────────────────────────────────────────────────────────────────
 
 /// Thread-safe JWKS client with per-strategy caching.
@@ -232,8 +273,8 @@ pub struct JwksClient {
     cache: Arc<RwLock<HashMap<String, CacheEntry>>>,
     /// strategy_id → its last fetch, when that failed
     failed_fetches: Arc<RwLock<HashMap<String, FailedFetch>>>,
-    /// strategy_id → the lock held while its keys are fetched, so one fetch runs at a time
-    fetching: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// strategy_id → the one fetch of its keys under way
+    in_flight: InFlightFetches,
 }
 
 impl Default for JwksClient {
@@ -252,7 +293,7 @@ impl JwksClient {
         Self {
             cache: Arc::new(RwLock::new(HashMap::new())),
             failed_fetches: Arc::new(RwLock::new(HashMap::new())),
-            fetching: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -302,12 +343,15 @@ impl JwksClient {
     /// Retrieve the JWK for the given `kid` from `strategy_id`'s JWKS.
     ///
     /// 1. If the cache is present and fresh, look up `kid` there.
-    /// 2. If missing or expired, or if `kid` is not found, re-fetch once, in a task of its own
-    ///    ([`Self::refresh`]) that completes and records its outcome even when this lookup is
-    ///    dropped. One fetch runs at a time for each `strategy_id`; a request that waited for it
-    ///    looks in the cache again first. A `kid` that fresh keys lack re-fetches only when the
-    ///    entry was not itself re-fetched for an unknown `kid` within [`REFETCH_COOLDOWN`]. A
-    ///    fetch that failed within it is not tried again: its error is returned at once.
+    /// 2. If missing or expired, or if `kid` is not found, re-fetch once. At most one fetch runs
+    ///    for each `strategy_id`, in a task of its own ([`Self::in_flight_fetch`]) that completes
+    ///    and records its outcome even when every lookup waiting for it is dropped; a lookup that
+    ///    finds one under way waits for it, in its own future, then answers its `kid` from what it
+    ///    recorded ([`Self::answer_after_fetch`]), or, when the keys it fetched lack that `kid`,
+    ///    waits for one more fetch, its own unknown-`kid` re-fetch. A `kid` that fresh keys lack
+    ///    re-fetches only when the entry was not itself re-fetched for an unknown `kid` within
+    ///    [`REFETCH_COOLDOWN`]. A fetch that failed within it is not tried again: its error is
+    ///    returned at once.
     /// 3. If `kid` is still absent after a re-fetch, return [`JwtBearerError::KeyNotFound`];
     ///    when the cooldown prevents the re-fetch, return
     ///    [`JwtBearerError::KeyNotFoundDuringCooldown`].
@@ -323,30 +367,114 @@ impl JwksClient {
         {
             return answer;
         }
-        let client = self.clone();
-        let (strategy_id, jwks_uri, kid) = (strategy_id.to_string(), jwks_uri.to_string(), kid.to_string());
-        tokio::spawn(async move {
-            client
-                .refresh(&strategy_id, &jwks_uri, &kid)
+        for _ in 0..2 {
+            let fetch = self.in_flight_fetch(strategy_id, jwks_uri, kid);
+            let answer = fetch.answer.await;
+            if fetch.kid == kid {
+                return answer;
+            }
+            if let Some(answer) = self
+                .answer_after_fetch(strategy_id, kid, answer)
                 .await
-        })
-        .await
-        .unwrap_or_else(|error| Err(JwtBearerError::JwksFetchFailed(format!("the JWKS fetch task failed: {error}"))))
+            {
+                return answer;
+            }
+        }
+        Err(JwtBearerError::KeyNotFound(kid.to_string()))
     }
 
     // ── private ───────────────────────────────────────────────────────────────
 
-    /// The slow path of [`Self::get_key`]: under the strategy's fetch lock, look in the cache and
-    /// at the last failed fetch again, then fetch the keys and record the outcome, the cooldown
-    /// included. Run as a task of its own, so the lookup that started it cannot cut it short.
+    /// The fetch of `strategy_id`'s keys under way, or a new one started for `kid`. At most one
+    /// runs for each strategy, in a task of its own that records its outcome ([`Self::refresh`])
+    /// and leaves the registry when it has run and ended ([`EndsInFlight`]), so a lookup that
+    /// stops waiting neither cuts it short nor leaves anything behind. An entry whose answer is
+    /// already known, left by a task dropped before it ran, is replaced by a new fetch.
+    fn in_flight_fetch(
+        &self,
+        strategy_id: &str,
+        jwks_uri: &str,
+        kid: &str,
+    ) -> InFlightFetch {
+        let mut in_flight = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(fetch) = in_flight
+            .get(strategy_id)
+            .filter(|fetch| fetch.answer.peek().is_none())
+        {
+            return fetch.clone();
+        }
+        let id = NEXT_FETCH_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let client = self.clone();
+        let (strategy, uri, started_for) = (strategy_id.to_string(), jwks_uri.to_string(), kid.to_string());
+        let task = tokio::spawn(async move {
+            let _ends = EndsInFlight {
+                in_flight: client.in_flight.clone(),
+                strategy_id: strategy.clone(),
+                id,
+            };
+            client
+                .refresh(&strategy, &uri, &started_for)
+                .await
+        });
+        let fetch = InFlightFetch {
+            id,
+            kid: kid.to_string(),
+            answer: async move {
+                task.await
+                    .unwrap_or_else(|error| {
+                        Err(JwtBearerError::JwksFetchFailed(format!("the JWKS fetch task failed: {error}")))
+                    })
+            }
+            .boxed()
+            .shared(),
+        };
+        in_flight.insert(strategy_id.to_string(), fetch.clone());
+        fetch
+    }
+
+    /// The answer for `kid` once a fetch started for another `kid` has ended with `shared`, that
+    /// fetch's answer for its own `kid`: from the cache, the cooldown included, from the failure
+    /// the fetch recorded, or the fetch's own failure, such as a task that panicked. `None` when
+    /// the keys it fetched lack `kid` and nothing stops `kid` from being fetched for.
+    async fn answer_after_fetch(
+        &self,
+        strategy_id: &str,
+        kid: &str,
+        shared: JwtBearerResult<Jwk>,
+    ) -> Option<JwtBearerResult<Jwk>> {
+        if let Some(answer) = self
+            .cached_answer(strategy_id, kid)
+            .await
+        {
+            return Some(answer);
+        }
+        if let Some(failed) = self
+            .failed_fetches
+            .read()
+            .await
+            .get(strategy_id)
+            .filter(|failed| failed.at.elapsed() < REFETCH_COOLDOWN)
+        {
+            return Some(Err(failed.error.clone()));
+        }
+        match shared {
+            Err(JwtBearerError::KeyNotFound(_) | JwtBearerError::KeyNotFoundDuringCooldown(_)) | Ok(_) => None,
+            Err(error) => Some(Err(error)),
+        }
+    }
+
+    /// The fetch task's work: look in the cache and at the last failed fetch again, since an
+    /// earlier fetch may have ended just before this one started, then fetch the keys and record
+    /// the outcome, the cooldown included.
     async fn refresh(
         &self,
         strategy_id: &str,
         jwks_uri: &str,
         kid: &str,
     ) -> JwtBearerResult<Jwk> {
-        let fetch_lock = self.fetch_lock(strategy_id);
-        let _fetching = fetch_lock.lock().await;
         if let Some(answer) = self
             .cached_answer(strategy_id, kid)
             .await
@@ -479,19 +607,6 @@ impl JwksClient {
             return Some(Err(JwtBearerError::KeyNotFoundDuringCooldown(kid.to_string())));
         }
         None
-    }
-
-    /// The lock held while `strategy_id`'s keys are fetched.
-    fn fetch_lock(
-        &self,
-        strategy_id: &str,
-    ) -> Arc<tokio::sync::Mutex<()>> {
-        self.fetching
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(strategy_id.to_string())
-            .or_default()
-            .clone()
     }
 
     async fn fetch_and_build_entry(
@@ -815,12 +930,21 @@ mod tests {
                     .await
             })
         });
-        for lookup in futures::future::join_all(lookups).await {
-            assert!(matches!(
-                lookup.unwrap(),
-                Err(JwtBearerError::KeyNotFound(_) | JwtBearerError::KeyNotFoundDuringCooldown(_))
-            ));
-        }
+        let answers: Vec<_> = futures::future::join_all(lookups)
+            .await
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+
+        let refetched = answers
+            .iter()
+            .filter(|answer| matches!(answer, Err(JwtBearerError::KeyNotFound(_))))
+            .count();
+        let cooled = answers
+            .iter()
+            .filter(|answer| matches!(answer, Err(JwtBearerError::KeyNotFoundDuringCooldown(_))))
+            .count();
+        assert_eq!((refetched, cooled), (1, 19), "the lookup that re-fetched, then the cooldown: {answers:?}");
         assert_eq!(fetched(&fetches), 2);
     }
 
@@ -1223,6 +1347,289 @@ mod tests {
         );
         assert!(matches!(made_up, Err(JwtBearerError::KeyNotFoundDuringCooldown(_))), "{made_up:?}");
         assert_eq!(fetches.load(SeqCst), 2, "the dropped lookup's fetch is the only re-fetch");
+    }
+
+    #[tokio::test]
+    async fn lookups_dropped_during_a_slow_fetch_share_it_and_leave_no_task_behind() {
+        use std::sync::atomic::Ordering::SeqCst;
+        const LOOKUPS: usize = 50;
+
+        let (jwks_uri, _served, holding, arrived, release, fetches, _server) =
+            holding_jwks_server(&rsa_jwks_body("key-1", DUMMY_N, DUMMY_E)).await;
+        let client = JwksClient::new();
+        client
+            .get_key("provider-slow", &jwks_uri, "key-1")
+            .await
+            .unwrap();
+        holding.store(true, SeqCst);
+        let tasks = || {
+            tokio::runtime::Handle::current()
+                .metrics()
+                .num_alive_tasks()
+        };
+        let tasks_before_the_lookups = tasks();
+
+        let lookups: Vec<_> = (0..LOOKUPS)
+            .map(|index| {
+                let (client, jwks_uri) = (client.clone(), jwks_uri.clone());
+                tokio::spawn(async move {
+                    client
+                        .get_key("provider-slow", &jwks_uri, &format!("made-up-{index}"))
+                        .await
+                })
+            })
+            .collect();
+        tokio::time::timeout(Duration::from_secs(5), arrived.notified())
+            .await
+            .expect("the re-fetch reaches the key server");
+        for _ in 0..LOOKUPS {
+            tokio::task::yield_now().await;
+        }
+        let fetches_under_way = client
+            .in_flight
+            .lock()
+            .unwrap()
+            .len();
+        for lookup in lookups {
+            lookup.abort();
+            assert!(
+                lookup
+                    .await
+                    .unwrap_err()
+                    .is_cancelled()
+            );
+        }
+        let tasks_once_dropped = tasks();
+        holding.store(false, SeqCst);
+        release.notify_one();
+        let late = client
+            .get_key("provider-slow", &jwks_uri, "made-up-late")
+            .await;
+
+        assert_eq!(fetches_under_way, 1, "one fetch for every waiting lookup");
+        assert!(
+            tasks_once_dropped < tasks_before_the_lookups + LOOKUPS / 2,
+            "only the fetch and its connections are left, not a task per dropped lookup: \
+             {tasks_before_the_lookups} before the lookups, {tasks_once_dropped} once they were dropped"
+        );
+        assert!(matches!(late, Err(JwtBearerError::KeyNotFoundDuringCooldown(_))), "{late:?}");
+        assert_eq!(fetches.load(SeqCst), 2);
+        assert!(
+            client
+                .in_flight
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "the fetch leaves the registry when it ends"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_kid_that_arrives_during_the_fetch_of_expired_keys_is_answered_from_what_it_fetched() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let (jwks_uri, served, holding, arrived, release, fetches, _server) =
+            holding_jwks_server(&rsa_jwks_body("key-1", DUMMY_N, DUMMY_E)).await;
+        let client = JwksClient::new();
+        client
+            .get_key("provider-renewing", &jwks_uri, "key-1")
+            .await
+            .unwrap();
+        client
+            .cache
+            .write()
+            .await
+            .get_mut("provider-renewing")
+            .unwrap()
+            .fetched_at = Instant::now() - Duration::from_secs(90_000);
+        *served.lock().unwrap() = rsa_jwks_body("key-2", DUMMY_N, DUMMY_E);
+        holding.store(true, SeqCst);
+
+        let renewing = tokio::spawn({
+            let (client, jwks_uri) = (client.clone(), jwks_uri.clone());
+            async move {
+                client
+                    .get_key("provider-renewing", &jwks_uri, "key-1")
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), arrived.notified())
+            .await
+            .expect("the renewal reaches the key server");
+        let unknown = tokio::spawn({
+            let (client, jwks_uri) = (client.clone(), jwks_uri.clone());
+            async move {
+                client
+                    .get_key("provider-renewing", &jwks_uri, "made-up")
+                    .await
+            }
+        });
+        let rotated = tokio::spawn({
+            let (client, jwks_uri) = (client.clone(), jwks_uri.clone());
+            async move {
+                client
+                    .get_key("provider-renewing", &jwks_uri, "key-2")
+                    .await
+            }
+        });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        holding.store(false, SeqCst);
+        release.notify_one();
+
+        let renewed = renewing.await.unwrap();
+        let unknown = unknown.await.unwrap();
+        let rotated = rotated.await.unwrap();
+
+        assert!(matches!(renewed, Err(JwtBearerError::KeyNotFound(_))), "key-1 was withdrawn: {renewed:?}");
+        assert!(matches!(unknown, Err(JwtBearerError::KeyNotFound(_))), "{unknown:?}");
+        assert_eq!(
+            rotated
+                .unwrap()
+                .kid
+                .as_deref(),
+            Some("key-2")
+        );
+        assert_eq!(fetches.load(SeqCst), 3, "the renewal, then the unknown kid's own re-fetch");
+        let again = client
+            .get_key("provider-renewing", &jwks_uri, "made-up")
+            .await;
+        assert!(matches!(again, Err(JwtBearerError::KeyNotFoundDuringCooldown(_))), "{again:?}");
+        assert_eq!(fetches.load(SeqCst), 3, "the unknown kid's re-fetch started the cooldown");
+    }
+
+    #[tokio::test]
+    async fn lookups_waiting_on_a_failed_fetch_of_expired_keys_get_its_failure_or_their_stale_key() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let (jwks_uri, served, holding, arrived, release, fetches, _server) =
+            holding_jwks_server(&rsa_jwks_body("key-1", DUMMY_N, DUMMY_E)).await;
+        let client = JwksClient::new();
+        client
+            .get_key("provider-failing", &jwks_uri, "key-1")
+            .await
+            .unwrap();
+        expire_in(&client, "provider-failing", -1).await;
+        *served.lock().unwrap() = "not a key set".to_string();
+        holding.store(true, SeqCst);
+        let lookup = |kid: &'static str| {
+            let (client, jwks_uri) = (client.clone(), jwks_uri.clone());
+            tokio::spawn(async move {
+                client
+                    .get_key("provider-failing", &jwks_uri, kid)
+                    .await
+            })
+        };
+
+        let starter = lookup("key-2");
+        tokio::time::timeout(Duration::from_secs(5), arrived.notified())
+            .await
+            .expect("the renewal reaches the key server");
+        let made_up = lookup("made-up");
+        let known = lookup("key-1");
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        holding.store(false, SeqCst);
+        release.notify_one();
+        let (starter, made_up, known) = (starter.await.unwrap(), made_up.await.unwrap(), known.await.unwrap());
+
+        assert!(matches!(starter, Err(JwtBearerError::JwksFetchFailed(_))), "{starter:?}");
+        assert!(matches!(made_up, Err(JwtBearerError::JwksFetchFailed(_))), "{made_up:?}");
+        assert_eq!(known.unwrap().kid.as_deref(), Some("key-1"), "the expired key is still used after the failure");
+        assert_eq!(fetches.load(SeqCst), 2, "the failure is shared, not fetched again");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_lookups_on_several_threads_make_one_fetch_and_leave_the_registry_empty() {
+        use std::sync::atomic::Ordering::SeqCst;
+        const LOOKUPS: usize = 20;
+
+        let (jwks_uri, _served, holding, arrived, release, fetches, _server) =
+            holding_jwks_server(&rsa_jwks_body("key-1", DUMMY_N, DUMMY_E)).await;
+        let client = JwksClient::new();
+        client
+            .get_key("provider-threads", &jwks_uri, "key-1")
+            .await
+            .unwrap();
+        expire_in(&client, "provider-threads", -1).await;
+        holding.store(true, SeqCst);
+
+        let lookups: Vec<_> = (0..LOOKUPS)
+            .map(|_| {
+                let (client, jwks_uri) = (client.clone(), jwks_uri.clone());
+                tokio::spawn(async move {
+                    client
+                        .get_key("provider-threads", &jwks_uri, "key-1")
+                        .await
+                })
+            })
+            .collect();
+        tokio::time::timeout(Duration::from_secs(5), arrived.notified())
+            .await
+            .expect("the renewal reaches the key server");
+        holding.store(false, SeqCst);
+        release.notify_one();
+
+        for lookup in lookups {
+            assert_eq!(
+                lookup
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .kid
+                    .as_deref(),
+                Some("key-1")
+            );
+        }
+        assert_eq!(fetches.load(SeqCst), 2, "one renewal for every lookup");
+        assert!(
+            client
+                .in_flight
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_registry_entry_whose_answer_is_known_is_replaced_by_a_new_fetch() {
+        let (jwks_uri, _served, fetches, _server) =
+            counting_jwks_server(&rsa_jwks_body("key-1", DUMMY_N, DUMMY_E)).await;
+        let client = JwksClient::new();
+        let ended: Shared<BoxFuture<'static, JwtBearerResult<Jwk>>> =
+            async { Err(JwtBearerError::JwksFetchFailed("the task was dropped".to_string())) }
+                .boxed()
+                .shared();
+        let _ = ended.clone().await;
+        client
+            .in_flight
+            .lock()
+            .unwrap()
+            .insert(
+                "provider-left".to_string(),
+                InFlightFetch {
+                    id: u64::MAX,
+                    kid: "key-1".to_string(),
+                    answer: ended,
+                },
+            );
+
+        let found = client
+            .get_key("provider-left", &jwks_uri, "key-1")
+            .await;
+
+        assert_eq!(found.unwrap().kid.as_deref(), Some("key-1"), "a new fetch, not the left entry's answer");
+        assert_eq!(fetched(&fetches), 1);
+        assert!(
+            client
+                .in_flight
+                .lock()
+                .unwrap()
+                .get("provider-left")
+                .is_none_or(|fetch| fetch.id != u64::MAX)
+        );
     }
 
     /// Makes `strategy_id`'s keys expire `in_secs` from now: negative for keys that have expired.

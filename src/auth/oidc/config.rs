@@ -577,16 +577,33 @@ fn check_tenant_binding(
     Ok(())
 }
 
-/// Role claim values as an OpenID provider writes them for accounts of other tenants: an id, a
-/// number, an opaque token, an email address at an unrelated domain, a plain name and a display
-/// name. A role pattern that matches one of them can match accounts of any tenant.
+/// Role claim values as an OpenID provider writes them for accounts of other tenants: an id,
+/// numbers, an opaque token, email addresses at unrelated domains, plain names, a display name,
+/// and the strings a provider may send in place of a boolean, such as a string `email_verified`
+/// (`true` and `false` in lower, title and upper case, and `yes`, `no`, `on` and `off`). A role
+/// pattern that matches one of them can match accounts of any tenant.
 const FOREIGN_CLAIM_VALUES: &[&str] = &[
     "3f2b8c1e-9d4a-4b7e-a6f0-1c5d2e8b9a74",
     "104857600123",
+    "1",
+    "0",
     "eyJhbGciOi_x-Z9qR3vT0kLmN8pW",
     "j.doe+test@unrelated-tenant.example",
+    "alice@gmail.com",
     "Engineering.Admins_2024",
+    "john.smith",
+    "jdoe",
     "Zoë Ångström 東京 42",
+    "true",
+    "false",
+    "True",
+    "False",
+    "TRUE",
+    "FALSE",
+    "yes",
+    "no",
+    "on",
+    "off",
 ];
 
 /// What a role mapping must not rely on while `required_claims` lists no exact tenant value.
@@ -683,15 +700,23 @@ fn binds_anything(required: &BTreeMap<String, Vec<ValueMatcher>>) -> bool {
         .is_some()
 }
 
-/// A boolean, or the string `"true"` or `"false"` in any case that a provider may send in its
-/// place.
+/// A boolean, or a string a provider may send in its place ([`BOOLEAN_LIKE`]).
 fn is_boolean_like(value: &ValueMatcher) -> bool {
     match value {
         ValueMatcher::Bool(_) => true,
-        ValueMatcher::Exact(text) => text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("false"),
+        ValueMatcher::Exact(text) => {
+            let text = text.trim();
+            BOOLEAN_LIKE
+                .iter()
+                .any(|boolean| text.eq_ignore_ascii_case(boolean))
+        }
         ValueMatcher::Regex(_) => false,
     }
 }
+
+/// The strings a provider may send in place of a boolean, matched in any case and ignoring
+/// surrounding spaces.
+const BOOLEAN_LIKE: &[&str] = &["true", "false", "1", "0", "yes", "no", "on", "off"];
 
 /// Whether a value can name one tenant: an exact string. A boolean-like value or a `regex:`
 /// pattern can match accounts of any tenant.
@@ -1540,7 +1565,23 @@ mod tests {
 
     #[tokio::test]
     async fn without_a_tenant_binding_a_role_mapping_that_accounts_of_any_tenant_meet_is_refused() {
-        for pattern in [".+", ".*", "\\S+", "[a-z0-9-]+", ".+@.+", "[0-9]+", "[ -~]+"] {
+        for pattern in [
+            ".+",
+            ".*",
+            "\\S+",
+            "[a-z0-9-]+",
+            ".+@.+",
+            "[0-9]+",
+            "[ -~]+",
+            "true",
+            "(?i)TRUE",
+            "t.*",
+            "(?i)true|yes",
+            "[a-z.]+@[a-z.]+",
+            "[\\w.]+@[\\w.]+",
+            "[a-z]+\\.[a-z]+",
+            "[01]",
+        ] {
             let file = role_mapping_file(
                 None,
                 "roles",
@@ -1559,7 +1600,7 @@ mod tests {
                 .unwrap_err();
             assert!(refused.contains(&format!("role_mapping.claim must not be {claim}")), "{refused}");
         }
-        for boolean in ["true", "FALSE"] {
+        for boolean in ["true", "FALSE", "yes", " On ", "1"] {
             let refused = load(role_mapping_file(None, "email_verified", json!({ boolean: "user" })))
                 .await
                 .unwrap_err();
@@ -1572,6 +1613,7 @@ mod tests {
             json!({
                 "regex:[^@]+@example\\.com": "user",
                 "regex:ops-[0-9]+": "poweruser",
+                "regex:trusted-[0-9]+": "poweruser",
                 "jo.doe@example.com": "administrator",
             }),
         ))
@@ -1582,7 +1624,7 @@ mod tests {
                 .role_mapping
                 .values
                 .len(),
-            3,
+            4,
             "anchored patterns and exact values are accepted"
         );
     }
@@ -1614,10 +1656,25 @@ mod tests {
             ("regex:[0-9]+", "104857600123"),
             ("regex:.+@.+", "j.doe+test@unrelated-tenant.example"),
             ("regex:\\p{Lu}\\p{Ll}+ .+", "Zoë Ångström 東京 42"),
+            ("regex:true", "true"),
+            ("regex:(?i)TRUE", "true"),
+            ("regex:t.*", "true"),
+            ("regex:FALSE", "FALSE"),
+            ("regex:[01]", "1"),
+            ("regex:[a-z]+\\.[a-z]+", "john.smith"),
+            ("regex:[a-z.]+@[a-z.]+", "alice@gmail.com"),
+            ("regex:(?i)ON|OFF", "on"),
         ] {
             assert_eq!(foreign_value_match(&matcher(text)), Some((&text["regex:".len()..], probe)), "{text}");
         }
-        for text in ["regex:[^@]+@example\\.com", "regex:ops-[0-9]+", "regex:(?i)gw-admins", ".+", "admin"] {
+        for text in [
+            "regex:[^@]+@example\\.com",
+            "regex:ops-[0-9]+",
+            "regex:trusted-[0-9]+",
+            "regex:(?i)gw-admins",
+            ".+",
+            "admin",
+        ] {
             assert_eq!(foreign_value_match(&matcher(text)), None, "{text}");
         }
         assert_eq!(foreign_value_match(&ValueMatcher::Bool(true)), None);

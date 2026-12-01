@@ -1644,7 +1644,7 @@ async fn in_oidc_mode_only_sessions_from_a_sign_in_at_this_provider_are_accepted
             "carol".into(),
             "user-carol".into(),
             crate::auth::session::TermsSessionGate::AllowedAtLogin,
-            Some(crate::auth::session::OidcSessionBinding {
+            Some(crate::auth::session::OidcSignIn {
                 issuer: "https://idp.other.example".into(),
                 subject: "carol".into(),
                 sid: None,
