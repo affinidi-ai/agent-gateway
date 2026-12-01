@@ -16,7 +16,9 @@ changes:
         a failed read), is given up after 10 seconds, starts only for a key ID a
         key file could hold (1 to 64 letters, digits, '-' or '_'), and switches
         keys only when the file holds the key ID the token named, so a stale or
-        made-up token never replaces the key in use. A reload
+        made-up token never replaces the key in use. A token naming the key ID
+        the last read found on disk skips the wait, so tokens naming other keys
+        cannot hold an instance on its old key. A reload
         never creates, removes or rewrites the key file, and a missing or
         damaged file keeps the current key, which POST /v1/config/reload reports
         in its warning.

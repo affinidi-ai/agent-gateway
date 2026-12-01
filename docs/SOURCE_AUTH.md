@@ -1233,7 +1233,9 @@ requires a transit token that request is still refused; on one that does not
 (`require_transit_token: false`) the token is ignored and the request is served without its
 caller context, as for any token that does not verify. The read runs in the background: one at
 a time, given up after 10 seconds, and no sooner than 30 seconds after the last read that found
-a key, 5 seconds after one that did not, or 5 seconds after one was given up. A reload or a
+a key, 5 seconds after one that did not, or 5 seconds after one was given up. A token naming the
+`kid` the last read found in the file starts a read without that wait, unless a read is still
+running, so tokens naming other keys cannot keep an instance on its old key. A reload or a
 promotion waits at most 10 seconds for the read and then goes on. A read that was given up keeps
 running until the storage answers, and until then no other read starts: every reload in that
 time keeps the current key. When the key could not be read, or the read was given up or is
