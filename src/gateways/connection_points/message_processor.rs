@@ -552,23 +552,23 @@ pub async fn process_message_internal(
 
         // Gateway request forwarding protocol (Affinidi custom)
         // Box::pin moves the large future (~2700 lines) to the heap to prevent
-        // tokio worker thread stack overflow. Installs the per-request policy
-        // decision collector (a task-local otherwise only set by the HTTP
-        // `multi_channel_proxy_handler`) so surface/gateway OPA decisions on the fabric leg
-        // are gathered per request like on the direct path.
+        // tokio worker thread stack overflow. Gathers the surface/gateway OPA
+        // decisions on the fabric leg per request, like the direct path, into
+        // the policy decision collector already active, or a new one.
         MessageType::ForwardRequest => {
             // Continue the upstream gateway's trace (from the message `trace_id`),
             // seeded into `REQUEST_TRACE_ID` so audit + the injected VP `traceId`
             // share it. Trace-id termination is applied at EGRESS (the onward
             // forward), not here, so this gateway's own VP/audit stay on the
             // incoming trace (past stays traceable).
+            let collector = crate::observability::policy_audit::POLICY_DECISION_COLLECTOR
+                .try_with(std::sync::Arc::clone)
+                .unwrap_or_default();
             crate::observability::policy_audit::REQUEST_TRACE_ID
                 .scope(
                     peer_trace_id(message),
-                    crate::observability::policy_audit::POLICY_DECISION_COLLECTOR.scope(
-                        std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-                        Box::pin(process_forward_request(message)),
-                    ),
+                    crate::observability::policy_audit::POLICY_DECISION_COLLECTOR
+                        .scope(collector, Box::pin(process_forward_request(message))),
                 )
                 .await
         }
