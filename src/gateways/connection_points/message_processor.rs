@@ -2463,6 +2463,86 @@ async fn evaluate_gateway_policy_for_fabric(
     Ok(())
 }
 
+/// The caller a Fabric receive request carries, as policy sees it: a DID-shaped caller
+/// identity is its `did`, and every caller identity is its `identity_hash`.
+fn fabric_caller_extension_identity(
+    caller_identity: Option<&str>,
+    verification: crate::surface_context::IdentityVerification,
+) -> Option<crate::surface_context::ExtensionIdentityContext> {
+    caller_identity.map(|id| crate::surface_context::ExtensionIdentityContext {
+        verification,
+        did: id
+            .starts_with("did:")
+            .then(|| id.to_string()),
+        identity_hash: Some(id.to_string()),
+    })
+}
+
+/// The caller of a Fabric receive request, as the gateway caller rule sees it.
+struct FabricCaller<'a> {
+    identity: Option<&'a str>,
+    issuer_did: Option<&'a str>,
+    verification: crate::surface_context::IdentityVerification,
+}
+
+/// Evaluate the gateway caller rule, appliance-wide then the gateway's own, on a Fabric
+/// receive request once its caller is extracted. Public discovery reads skip it.
+#[allow(clippy::too_many_arguments)]
+async fn enforce_gateway_caller_rule_for_fabric(
+    surface: &crate::config::agent_surface::AgentSurface,
+    method: &str,
+    path: &str,
+    headers: Option<&serde_json::Map<String, Value>>,
+    from_did: Option<String>,
+    authenticated_identity: Option<&crate::source_auth::AuthenticatedIdentity>,
+    source_auth_context: Option<&crate::surface_context::SourceAuthContext>,
+    mcp_context: Option<&crate::surface_context::McpContext>,
+    payment: Option<&crate::surface_context::PaymentContext>,
+    caller: FabricCaller<'_>,
+) -> Result<(), ForwardRefusal> {
+    if crate::proxy::paths::is_public_request(method, path) {
+        return Ok(());
+    }
+    let mut input = crate::surface_context::PolicyInput::new(
+        method,
+        path,
+        crate::surface_context::filter_sensitive_json_headers(headers),
+        "inbound",
+        from_did,
+        None,
+        surface
+            .config_id()
+            .map(str::to_string),
+        &surface.name,
+    );
+    input.source_auth = source_auth_context.cloned();
+    input.mcp = mcp_context.cloned();
+    input.payment = payment.cloned();
+    input.extension_identity = fabric_caller_extension_identity(caller.identity, caller.verification);
+    let input = crate::proxy::handler::gateway_caller_rule_input(input, caller.issuer_did);
+    let caller_did = caller
+        .identity
+        .filter(|id| id.starts_with("did:"));
+    crate::proxy::handler::enforce_gateway_caller_rule(
+        GLOBAL_GATEWAY_POLICY_MANAGER
+            .get()
+            .map(Arc::as_ref),
+        &input,
+        crate::observability::PolicyDecisionEvent {
+            flow: crate::observability::PolicyFlow::Fabric,
+            surface_id: surface.config_id(),
+            surface_name: Some(surface.name.as_str()),
+            http_method: Some(method),
+            path: Some(path),
+            identity: authenticated_identity,
+            actor_did: caller_did,
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(ForwardRefusal::from)
+}
+
 /// The surface-plane policies a Fabric request must pass, as on the direct path.
 #[derive(Debug, PartialEq)]
 struct FabricSurfacePolicies {
@@ -2849,18 +2929,8 @@ async fn enrich_and_evaluate_surface_policies(
         let http_headers = crate::surface_context::filter_sensitive_json_headers(headers);
 
         // Build extension identity from caller_identity (DID extracted from VP/credential extension)
-        let ext_identity = caller_identity.map(|id| {
-            let did = if id.starts_with("did:") {
-                Some(id.to_string())
-            } else {
-                None
-            };
-            crate::surface_context::ExtensionIdentityContext {
-                verification: caller_identity_verification,
-                did,
-                identity_hash: Some(id.to_string()),
-            }
-        });
+        let ext_identity =
+            fabric_caller_extension_identity(caller_identity.map(String::as_str), caller_identity_verification);
 
         // Extract + verify the inbound identity binding VP (from the upstream
         // gateway) so `input.identity_binding` is available to surface OPA on
@@ -5737,6 +5807,29 @@ async fn process_charged_forward_request(
             Some(receiving_did),
         ))
         .await;
+
+    if let Err(refusal) = enforce_gateway_caller_rule_for_fabric(
+        &surface,
+        method,
+        path,
+        headers.as_ref(),
+        message.from_did.clone(),
+        authenticated_identity.as_ref(),
+        source_auth_context.as_ref(),
+        policy_mcp_context.as_ref(),
+        payment_context.as_ref(),
+        FabricCaller {
+            identity: caller_identity.as_deref(),
+            issuer_did: caller_issuer_did.as_deref(),
+            verification: caller_identity_verification,
+        },
+    )
+    .await
+    {
+        return refusal
+            .into_forward_response(&body_bytes)
+            .await;
+    }
 
     if let Some(result) = evaluate_mcp_tool_policies_for_fabric(
         &surface,
@@ -9964,6 +10057,9 @@ mod settlement_complete_tests;
 
 #[cfg(test)]
 mod fabric_response_auth_tests;
+
+#[cfg(test)]
+mod fabric_caller_input_tests;
 
 #[cfg(test)]
 mod tests {

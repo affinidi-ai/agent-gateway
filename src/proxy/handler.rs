@@ -11996,6 +11996,95 @@ async fn handle_fabric_request_inner(
             identity_hash: crate::surface_context::ExtensionIdentityContext::hash_field(&result.hash),
         });
 
+    let fabric_a2a_context: Option<crate::surface_context::A2aContext> = if matches!(
+        state
+            .surface
+            .channel_protocol(),
+        crate::config::ChannelProtocol::A2a | crate::config::ChannelProtocol::Ap2
+    ) {
+        serde_json::from_slice::<serde_json::Value>(&body_bytes)
+            .ok()
+            .map(|body| {
+                let a2a_method = body
+                    .get("method")
+                    .and_then(|m| m.as_str())
+                    .map(|s| s.to_string());
+                let message = body
+                    .get("params")
+                    .and_then(|p| p.get("message"))
+                    .or_else(|| body.get("message"))
+                    .cloned();
+                crate::surface_context::A2aContext::new(a2a_method, message)
+            })
+    } else {
+        None
+    };
+
+    // ── Gateway caller rule (fabric:// path) ─────────────────────────────────
+    // The sending gateway's `caller_deny`, on the caller resolved above, before
+    // anything crosses Fabric.
+    if !crate::proxy::paths::is_public_request(method.as_str(), uri.path()) {
+        let mut caller_input = crate::surface_context::PolicyInput::new(
+            method.as_ref(),
+            uri.path(),
+            crate::surface_context::filter_sensitive_headers(&headers),
+            "inbound",
+            None,
+            None,
+            state
+                .surface
+                .config_id()
+                .map(|s| s.to_string()),
+            &state.surface.name,
+        );
+        caller_input.source_auth = source_auth_context.clone();
+        caller_input.mcp = modern_mcp_context
+            .clone()
+            .or_else(|| {
+                (state
+                    .surface
+                    .channel_protocol()
+                    == crate::config::ChannelProtocol::Mcp)
+                    .then(|| crate::mcp::build_mcp_context(&body_bytes))
+                    .flatten()
+            });
+        caller_input.a2a = fabric_a2a_context.clone();
+        caller_input.extension_identity = extension_identity.clone();
+        caller_input.payment = payment_context.clone();
+        caller_input.identity_binding = identity_binding.clone();
+        let caller_input = gateway_caller_rule_input(
+            caller_input,
+            identity_result
+                .as_ref()
+                .and_then(|r| r.issuer_did.as_deref()),
+        );
+        if let Err(refusal) = enforce_gateway_caller_rule(
+            state
+                .gateway_policy_manager
+                .as_deref(),
+            &caller_input,
+            crate::observability::PolicyDecisionEvent {
+                surface_id: state.surface.config_id(),
+                surface_name: Some(state.surface.name.as_str()),
+                trace_id: Some(&trace_id),
+                http_method: Some(method.as_ref()),
+                path: Some(uri.path()),
+                identity: authenticated_identity.as_ref(),
+                actor_did: identity_result
+                    .as_ref()
+                    .map(|r| r.did.as_str()),
+                ..Default::default()
+            },
+        )
+        .await
+        {
+            connection_guard
+                .decrement()
+                .await;
+            return Err(create_error_response(StatusCode::FORBIDDEN, refusal.message()));
+        }
+    }
+
     // Access-Point Inbound OPA Policy check (fabric:// path).
     //
     // Mirrors the direct-HTTP inbound gate: runs BEFORE the target-side
@@ -12027,27 +12116,7 @@ async fn handle_fabric_request_inner(
             None
         };
 
-        let a2a_context: Option<crate::surface_context::A2aContext> = if matches!(
-            state
-                .surface
-                .channel_protocol(),
-            crate::config::ChannelProtocol::A2a | crate::config::ChannelProtocol::Ap2
-        ) {
-            body_ref.map(|body| {
-                let a2a_method = body
-                    .get("method")
-                    .and_then(|m| m.as_str())
-                    .map(|s| s.to_string());
-                let message = body
-                    .get("params")
-                    .and_then(|p| p.get("message"))
-                    .or_else(|| body.get("message"))
-                    .cloned();
-                crate::surface_context::A2aContext::new(a2a_method, message)
-            })
-        } else {
-            None
-        };
+        let a2a_context = fabric_a2a_context.clone();
 
         let mut agent_ctx = if !state
             .surface
