@@ -124,7 +124,8 @@ kept prune "ci-clippy/${inc}/clippy-aaa"
 removed prune "ci-clippy/${inc}/clippy-bbb"
 said prune "after, 11 incremental folder(s) removed ("
 said prune " KB) in "
-said prune "🧹 Cleaning stale build artifacts in target/: incremental folders untouched for 168h, then artifacts older than 7 days..."
+said prune "🧹 Cleaning stale build artifacts in target/: incremental folders untouched for 168h..."
+not_said prune "🧹 Sweeping"
 
 folder cargo-target "../shared/${inc}/shared-aaa"
 folder cargo-target "../shared/${inc}/shared-bbb" "${STALE}"
@@ -240,6 +241,7 @@ swept() { # case, the target folders cargo sweep must run on, in order
 sweep_case sweep-ok 0 'Cleaned 0 B'
 swept sweep-ok "${TEMP_DIR}/sweep-ok/target"
 said sweep-ok "Cleaned 0 B"
+said sweep-ok "🧹 Cleaning stale build artifacts in target/: incremental folders untouched for 168h, then artifacts older than 7 days..."
 said sweep-ok "🧹 Sweeping build artifacts older than 7 days in target/..."
 not_said sweep-ok "cargo sweep failed"
 
@@ -263,6 +265,8 @@ swept sweep-absolute "${TEMP_DIR}/sweep-absolute/shared" "${TEMP_DIR}/sweep-abso
 folder sweep-missing "${inc}/sweep-aaa"
 run_case sweep-missing 0 CLEAN_STALE_SWEEP=1 PATH=/usr/bin:/bin
 said sweep-missing "cargo-sweep is not installed"
+not_said sweep-missing "🧹 Sweeping"
+not_said sweep-missing "then artifacts older than"
 
 if [ "${failures}" -ne 0 ]; then
     echo "❌ clean-stale.sh: ${failures} check(s) failed" >&2
