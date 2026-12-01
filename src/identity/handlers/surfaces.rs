@@ -10752,10 +10752,12 @@ mod validation_tests {
 
     #[test]
     fn the_gate_refuses_a_listen_path_only_a_variant_claims() {
+        // No route serves a path on an alias only a variant defines, so that is
+        // told before the path's own form, the outbound prefix included.
         let introduced = surface_with_a_variant_only_listen_path("/outbound");
         let (code, msg) = listen_path_refusal(&introduced, None);
-        assert_eq!(code, "listen_path_is_outbound_prefix");
-        assert!(msg.starts_with("Transit Point 'pb' in variant 'candidate': "), "{msg}");
+        assert_eq!(code, crate::proxy::server::LISTEN_PATH_VARIANT_UNSERVED);
+        assert!(msg.starts_with("Transit Point 'pb' in variant 'candidate' has listen_path '/outbound'"), "{msg}");
 
         // Under the prefix every address serves, and still unreachable: the
         // listener registers routes from the base surface's Transit Points
