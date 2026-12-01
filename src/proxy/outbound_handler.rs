@@ -651,6 +651,10 @@ pub struct OutboundPipelineContext {
     /// The grant by binding the request carries, so a vendor's `401` can be
     /// answered by a refresh and one retry.
     pub released_grant: Option<Box<ReleasedGrant>>,
+    /// The Connection Point DID of a `fabric://` destination's peer, read when
+    /// the presentation of the agent was signed for it; the forward goes to
+    /// that DID.
+    pub fabric_peer_did: Option<String>,
     /// The status a `proxy://` Transit Point's MCP Proxy's backend answered the
     /// last tool call sent with, which the proxy answers the agent as a tool
     /// result; `None` when no backend answered.
@@ -953,6 +957,7 @@ impl OutboundPipelineContext {
             delegated_meta_fields: Vec::new(),
             grant_destination: None,
             released_grant: None,
+            fabric_peer_did: None,
             proxy_backend_status: None,
             request_path,
             resolved_identity: ProtectedAgentIdentity::Anonymous,
@@ -5366,6 +5371,11 @@ async fn step_inject_trusted_identity(
     let parsed_a2a = matches!(protocol, ChannelProtocol::A2a | ChannelProtocol::Ap2)
         .then(|| serde_json::from_slice::<serde_json::Value>(body).ok())
         .flatten();
+    let fabric_peer_did = ctx
+        .virtual_channel
+        .target_endpoint
+        .starts_with("fabric://")
+        .then(|| target_domain.clone());
     let injected_vp_jwt: Option<String> = match protocol {
         ChannelProtocol::A2a | ChannelProtocol::Ap2
             if parsed_a2a
@@ -5448,6 +5458,7 @@ async fn step_inject_trusted_identity(
         }
         _ => unreachable!("unsupported protocols filtered above"),
     };
+    ctx.fabric_peer_did = fabric_peer_did;
 
     // Audit the transit-point VP injection so the MA→TP identity binding is
     // recorded on this (producing) gateway, mirroring the direct/`fabric://`
@@ -7435,6 +7446,7 @@ async fn step_forward_request_fabric(
                     .clone()
                     .unwrap_or_default(),
                 trace_id: uuid::Uuid::parse_str(&ctx.trace_id).unwrap_or_else(|_| uuid::Uuid::new_v4()),
+                peer_did: ctx.fabric_peer_did.as_deref(),
             },
         )
         .await
@@ -7475,6 +7487,7 @@ async fn step_forward_request_fabric(
             trace_id: &ctx.trace_id,
             log_label: &ctx.surface.name,
             extra_body: transit_fabric_extra_body(ctx),
+            peer_did: ctx.fabric_peer_did.as_deref(),
         },
     )
     .await
@@ -8812,6 +8825,10 @@ mod tests {
             OutboundPipelineError::UpstreamConnectionFailed(_)
         ));
         assert!(matches!(
+            modern_fabric_failure(FabricForwardError::GatewayDidNotFound("gw".into()), None),
+            OutboundPipelineError::UpstreamConnectionFailed(_)
+        ));
+        assert!(matches!(
             modern_fabric_failure(FabricForwardError::NoResponse("gw".into()), None),
             OutboundPipelineError::UpstreamTimeout
         ));
@@ -9117,6 +9134,7 @@ mod tests {
             delegated_meta_fields: Vec::new(),
             grant_destination: None,
             released_grant: None,
+            fabric_peer_did: None,
             proxy_backend_status: None,
             request_path: "/outbound/surfaces/order/partner-a/message/send".to_string(),
             resolved_identity: ProtectedAgentIdentity::Anonymous,
@@ -16047,6 +16065,112 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A request of `protocol` through a Transit Point to `destination`, with
+    /// the presentation of the agent signed into it, or the error injection
+    /// fails with.
+    async fn transit_point_presenting_the_agent(
+        state: &OutboundProxyState,
+        destination: &str,
+        protocol: ChannelProtocol,
+    ) -> Result<OutboundPipelineContext, OutboundPipelineError> {
+        let mut ctx = test_pipeline_context();
+        Arc::make_mut(&mut ctx.surface)
+            .identity_slots
+            .protected = Some(crate::source_auth::ManagedIdentityConfig::PayloadExtraction(
+            crate::source_auth::models::PayloadExtractionConfig {
+                extension_uri: None,
+                meta_field: "agentIdentity".to_string(),
+                fields: Vec::new(),
+                json_schema: None,
+                extension_rules: None,
+                strip_raw_meta: false,
+            },
+        ));
+        ctx.virtual_channel
+            .target_endpoint = destination.to_string();
+        ctx.protocol = Some(protocol.clone());
+        let body = match protocol {
+            ChannelProtocol::Mcp => json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "echo", "_meta": { "agentIdentity": { "cloudProvider": "local", "model": "gpt-4" } } }
+            }),
+            _ => json!({
+                "jsonrpc": "2.0",
+                "method": "message/send",
+                "params": { "message": { "metadata": {
+                    "https://fabric.affinidi.io/extensions/agent-identity/v1": { "cloudProvider": "local", "model": "gpt-4" }
+                }}}
+            }),
+        };
+        ctx.body_bytes = Some(Bytes::from(serde_json::to_vec(&body).unwrap()));
+        step_resolve_agent_identity(state, &mut ctx)
+            .await
+            .unwrap();
+        step_inject_trusted_identity(state, &mut ctx).await?;
+        Ok(ctx)
+    }
+
+    /// A `fabric://` Transit Point sends its request to the peer DID its
+    /// presentation names, read once: the peer's record changing after the
+    /// presentation is signed does not send it elsewhere.
+    #[tokio::test]
+    async fn a_fabric_transit_point_sends_to_the_peer_its_presentation_names() {
+        let root = tempfile::tempdir().unwrap();
+        let peer_did = format!("did:example:transit-peer-{}", uuid::Uuid::new_v4());
+        let mut peer = crate::gateways::types::Gateway::new(
+            "Peer".into(),
+            String::new(),
+            peer_did.clone(),
+            crate::gateways::types::GatewayType::Remote,
+        );
+        let gateways = Arc::new(
+            crate::gateways::FileSystemGatewayStore::new(root.path().join("gateways"), None)
+                .await
+                .unwrap(),
+        );
+        crate::gateways::GatewayStore::create(gateways.as_ref(), &peer)
+            .await
+            .unwrap();
+        let (manager, _manager_issuer_dir) = crate::gateways::test_helpers::test_listener_manager(root.path()).await;
+        let manager = manager.with_gateway_store(gateways.clone());
+        let mut listener = crate::gateways::test_helpers::test_listener("transit-fabric").await;
+        listener.gateway_id = peer.id.clone();
+        manager
+            .register_test_listener(listener)
+            .await;
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = sent.clone();
+        crate::comm::didcomm::client::test_send_hook::install(&peer_did, move |request| {
+            recorded
+                .lock()
+                .unwrap()
+                .push(request.body.clone());
+        });
+        let (vc_issuer, _temp_dir) = crate::identity::test_helpers::test_vc_issuer().await;
+        let mut state = test_outbound_state();
+        state.vc_issuer = Some(Arc::new(vc_issuer));
+        state.listener_manager = Arc::new(tokio::sync::RwLock::new(Some(Arc::new(manager))));
+        let mut ctx = transit_point_presenting_the_agent(
+            &state,
+            &format!("fabric://{}/partner-surface", peer.id),
+            ChannelProtocol::A2a,
+        )
+        .await
+        .unwrap();
+        ctx.virtual_channel.networking = Some(serde_json::from_value(json!({"timeout": {"request_secs": 1}})).unwrap());
+        peer.did = format!("did:example:moved-{}", uuid::Uuid::new_v4());
+        crate::gateways::GatewayStore::update(gateways.as_ref(), &peer)
+            .await
+            .unwrap();
+
+        let _unanswered = step_forward_request(&state, &mut ctx).await;
+
+        crate::comm::didcomm::client::test_send_hook::uninstall(&peer_did);
+        let sent = sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1, "the request goes to the peer DID the presentation names");
+        assert_eq!(crate::identity::test_helpers::presentation_domains(&sent[0]["body"]), vec![Some(peer_did)]);
     }
 
     // ── step_collect_trust_context ─────────────────────────────────────────
