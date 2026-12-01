@@ -471,28 +471,40 @@ pub struct SignedAgentPresentation {
 }
 
 pub async fn signed_agent_presentation() -> SignedAgentPresentation {
-    signed_agent_presentation_about(None, None, None).await
+    signed_agent_presentation_about(None, PresentationDomain::None, None).await
 }
 
 /// A [`signed_agent_presentation`] whose credential names `subject_did`
 /// instead of the presentation's holder.
 pub async fn signed_agent_presentation_for_another_subject(subject_did: &str) -> SignedAgentPresentation {
-    signed_agent_presentation_about(Some(subject_did), None, None).await
+    signed_agent_presentation_about(Some(subject_did), PresentationDomain::None, None).await
 }
 
 /// A [`signed_agent_presentation`] whose proof names `domain` as its audience.
 pub async fn signed_agent_presentation_bound_to(domain: &str) -> SignedAgentPresentation {
-    signed_agent_presentation_about(None, Some(domain), None).await
+    signed_agent_presentation_about(None, PresentationDomain::Named(domain), None).await
+}
+
+/// A [`signed_agent_presentation`] whose proof names the DID of the gateway
+/// `issuer` that verifies it.
+pub async fn signed_agent_presentation_bound_to_its_gateway() -> SignedAgentPresentation {
+    signed_agent_presentation_about(None, PresentationDomain::Gateway, None).await
 }
 
 /// A [`signed_agent_presentation`] whose proof carries `challenge`.
 pub async fn signed_agent_presentation_with_challenge(challenge: &str) -> SignedAgentPresentation {
-    signed_agent_presentation_about(None, None, Some(challenge)).await
+    signed_agent_presentation_about(None, PresentationDomain::None, Some(challenge)).await
+}
+
+enum PresentationDomain<'a> {
+    None,
+    Named(&'a str),
+    Gateway,
 }
 
 async fn signed_agent_presentation_about(
     subject_did: Option<&str>,
-    domain: Option<&str>,
+    domain: PresentationDomain<'_>,
     challenge: Option<&str>,
 ) -> SignedAgentPresentation {
     use crate::identity::ssi::vc_issuer::{AgentIdentity, IssueVcPayload, LocalVcIssuer, LocalVcSigner, VcIssuer};
@@ -507,6 +519,16 @@ async fn signed_agent_presentation_about(
     let issuer_did = peer(&signing_key);
     let holder_key = ssi::jwk::JWK::generate_ed25519().unwrap();
     let holder_did = peer(&holder_key);
+    let (issuer, _temporary) = test_vc_issuer().await;
+    let gateway_did = issuer
+        .get_issuer_did()
+        .await
+        .unwrap();
+    let domain = match domain {
+        PresentationDomain::None => None,
+        PresentationDomain::Named(domain) => Some(domain),
+        PresentationDomain::Gateway => Some(gateway_did.as_str()),
+    };
     let config = Arc::new(RwLock::new(crate::identity::VCIssuerConfig {
         storage_path: Default::default(),
         proxy_did: issuer_did.clone(),
@@ -533,7 +555,6 @@ async fn signed_agent_presentation_about(
         }))
         .await
         .unwrap();
-    let (issuer, _temporary) = test_vc_issuer().await;
     SignedAgentPresentation {
         issuer_did,
         holder_did,

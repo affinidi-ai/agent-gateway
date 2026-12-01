@@ -339,6 +339,27 @@ async fn caller_sends_presentation_of_own_credential_asserting_did(
     send_json_request_and_record(world, message_with_presentation(&asserted_did, &presentation), vec![]).await;
 }
 
+/// The caller also sends its agent identity, from which the surface derives the
+/// identity it presents to its Target.
+#[when("the caller sends a request with its agent identity and a presentation of a credential it issued itself")]
+async fn caller_sends_agent_identity_and_presentation_of_own_credential(world: &mut SurfaceWorld) {
+    use crate::bdd_support::json_rpc::{AGENT_IDENTITY_EXTENSION_URI, build_mcp_agent_identity_payload};
+
+    let receiver = access_point_origin(world).await;
+    let signer = presentation_signer(world);
+    let presentation = signer
+        .present_own_credential_addressed_to(&receiver)
+        .await;
+    let mut body = message_with_presentation(signer.did(), &presentation);
+    let message = &mut body["params"]["message"];
+    message["extensions"]
+        .as_array_mut()
+        .expect("the message lists its extensions")
+        .push(json!(AGENT_IDENTITY_EXTENSION_URI));
+    message["metadata"][AGENT_IDENTITY_EXTENSION_URI] = build_mcp_agent_identity_payload();
+    send_json_request_and_record(world, body, vec![]).await;
+}
+
 #[given("the caller's DID document lists its key for assertions")]
 async fn caller_lists_key_for_assertions_from_the_start(world: &mut SurfaceWorld) {
     world.presentation_signer = Some(PresentationSigner::publish(&["authentication", "assertionMethod"]).await);

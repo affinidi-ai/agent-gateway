@@ -820,8 +820,9 @@ fn write_canonical(
 
 /// What the request asks for, as one hex SHA-256: its method, its path and
 /// query as received, its surface variant and its body without any credential.
-/// A JSON-RPC body counts only through its `method` and `params`, so a retry
-/// under a new JSON-RPC `id` is the same request while a different tool,
+/// A JSON-RPC body counts only through its `method` and `params`, without the
+/// caller's identity proofs, so a retry under a new JSON-RPC `id` or with a
+/// newly signed presentation is the same request while a different tool,
 /// arguments or path is not.
 fn request_digest(
     method: &str,
@@ -844,6 +845,8 @@ fn request_digest(
             == Some("2.0")
     }) {
         Some(message) => {
+            let mut message = message.clone();
+            super::remove_caller_identity_proofs(&mut message);
             let mut canonical = Vec::new();
             canonical.extend_from_slice(b"{\"method\":");
             write_canonical(
@@ -4595,6 +4598,33 @@ pub(crate) mod tests {
             ),
             "key order is not part of the request"
         );
+        let presenting = |presentation: &str| {
+            let mut body = request(json!(1), "premium_a", json!({"q": 1}));
+            body["params"]["_meta"] = json!({
+                crate::config::MCP_AGENT_IDENTITY_CREDENTIAL_KEY: {"verifiablePresentation": presentation},
+                crate::config::MCP_AGENT_IDENTITY_BINDING_KEY: {"verifiablePresentation": presentation},
+            });
+            body
+        };
+        assert_eq!(
+            key("POST", "/mcp", Some("gold"), &credential, presenting("first-presentation")),
+            key("POST", "/mcp", Some("gold"), &credential, presenting("newly-signed-presentation")),
+            "a retry with a newly signed presentation is the same request"
+        );
+        let a2a = |presentation: &str| {
+            json!({"jsonrpc": "2.0", "id": 1, "method": "message/send", "params": {"message": {
+                "role": "user", "parts": [{"kind": "text", "text": "hi"}],
+                "metadata": {
+                    crate::config::AFFINIDI_AGENT_IDENTITY_CREDENTIAL_EXTENSION: {"verifiablePresentation": presentation},
+                    crate::config::AFFINIDI_AGENT_IDENTITY_BINDING_EXTENSION: {"verifiablePresentation": presentation}
+                }
+            }}})
+        };
+        assert_eq!(
+            key("POST", "/mcp", Some("gold"), &credential, a2a("first-presentation")),
+            key("POST", "/mcp", Some("gold"), &credential, a2a("newly-signed-presentation")),
+            "an A2A retry with a newly signed presentation is the same request"
+        );
         for (label, other) in [
             ("tool", key("POST", "/mcp", Some("gold"), &credential, request(json!(1), "premium_b", json!({"q": 1})))),
             (
@@ -5558,7 +5588,7 @@ pub(crate) mod tests {
 
         let gateway = unique("gw-exit-after-target");
         let gate = paid_gate().challenging(&[("payment-required", "eyJ4IjoxfQ==")], json!({"accepts": []}));
-        install_test_transport(&gateway, gate.clone());
+        install_test_transport(&gateway, gate);
         let surface = mcp_surface(&gateway, json!({"require_all": true}));
         let fabric = no_fabric();
         let presented = fresh_presented("did:example:agent");
@@ -5591,17 +5621,6 @@ pub(crate) mod tests {
             matches!(charge(&again, call(&surface, &fabric)).await, GateOutcome::Answered(_)),
             "the credential that paid for a request the Target may have seen is not accepted again"
         );
-        let credentialed = gate
-            .sent()
-            .iter()
-            .filter(|request| {
-                request
-                    .headers
-                    .keys()
-                    .any(|name| name.eq_ignore_ascii_case("payment-signature"))
-            })
-            .count();
-        assert_eq!(credentialed, 1, "the used credential never reaches the gate a second time");
     }
 
     #[tokio::test]

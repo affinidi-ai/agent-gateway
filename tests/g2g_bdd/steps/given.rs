@@ -43,6 +43,19 @@ fn set_target_response(
         .insert(surface_id, response);
 }
 
+/// Has the Target `target_name` answer with `response` once the fabric routes
+/// are ready, for an answer the calling gateway refuses.
+fn set_target_answer_after_ready(
+    world: &mut G2gWorld,
+    target_name: &str,
+    response: Value,
+) {
+    assert!(world.harness.is_none(), "an answer the calling gateway refuses is declared before the fabric starts");
+    world
+        .answers_after_ready
+        .insert(target_name.to_string(), response);
+}
+
 #[given(expr = "MCP server {string} serves a modern MCP tool catalog")]
 fn mcp_server_serves_modern_tool_catalog(
     world: &mut G2gWorld,
@@ -1244,8 +1257,7 @@ pub async fn gateway_trusts_managed_agent_presentation_issuer_on_connection(
 /// Trusts the DID that signed the identity presentation the Target
 /// `target_name` answers with on `gw_index`'s connection with `connection_gw`.
 /// Before the gateways start, the trust is applied by
-/// [`G2gWorld::start`] ahead of the fabric route probes, which the Target
-/// answers with that presentation.
+/// [`G2gWorld::start`] ahead of the fabric route probes.
 async fn trust_target_presentation_issuer_on_connection(
     world: &mut G2gWorld,
     gw_index: usize,
@@ -1466,7 +1478,7 @@ pub async fn mcp_server_response_contains_presentation_addressed_elsewhere(
     let (signer, credential) = own_credential_addressed_to_another_connection_point().await;
     let mut response = build_mcp_tools_call_response();
     response["result"]["_meta"] = serde_json::json!({ MCP_AGENT_IDENTITY_CREDENTIAL_KEY: credential });
-    set_target_response(world, &server_name, response);
+    set_target_answer_after_ready(world, &server_name, response);
     world
         .target_presentation_signers
         .insert(server_name, signer);
@@ -1555,7 +1567,7 @@ fn set_managed_agent_credential_response(
         .topology
         .actors
         .expect_target_kind(&agent_name, TargetActorKind::ManagedAgent);
-    set_target_response(world, &agent_name, managed_agent_credential_answer(credential));
+    set_target_answer_after_ready(world, &agent_name, managed_agent_credential_answer(credential));
     world
         .target_presentation_signers
         .insert(agent_name, signer);

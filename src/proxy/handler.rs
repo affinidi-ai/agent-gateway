@@ -18273,15 +18273,11 @@ pub(crate) fn strip_caller_presentations_for_fabric(body_bytes: &bytes::Bytes) -
     let Ok(mut body) = serde_json::from_slice::<serde_json::Value>(body_bytes) else {
         return body_bytes.clone();
     };
-    let remove = |request: &mut serde_json::Value| {
-        remove_mcp_identity_proofs(request, &CALLER_IDENTITY_PROOFS)
-            | remove_a2a_identity_proofs(request, &CALLER_IDENTITY_PROOFS)
-    };
     let removed = match &mut body {
         serde_json::Value::Array(requests) => requests
             .iter_mut()
-            .fold(false, |removed, request| remove(request) | removed),
-        request => remove(request),
+            .fold(false, |removed, request| remove_caller_identity_proofs(request) | removed),
+        request => remove_caller_identity_proofs(request),
     };
     if !removed {
         return body_bytes.clone();
@@ -18289,6 +18285,14 @@ pub(crate) fn strip_caller_presentations_for_fabric(body_bytes: &bytes::Bytes) -
     serde_json::to_vec(&body)
         .map(bytes::Bytes::from)
         .unwrap_or_default()
+}
+
+/// Remove the caller identity proofs from one JSON-RPC request, from both the
+/// MCP `_meta` and the A2A and AP2 message `metadata`, whatever its protocol;
+/// whether any was there.
+pub(crate) fn remove_caller_identity_proofs(request: &mut serde_json::Value) -> bool {
+    remove_mcp_identity_proofs(request, &CALLER_IDENTITY_PROOFS)
+        | remove_a2a_identity_proofs(request, &CALLER_IDENTITY_PROOFS)
 }
 
 /// Remove the identity proofs `keys` from an MCP request's `_meta`; whether any was there.
@@ -28805,8 +28809,7 @@ mod fabric_send_tests {
         );
         let body = a2a_message_carrying(json!({
             crate::config::AFFINIDI_AGENT_IDENTITY_EXTENSION: {"cloudProvider": "local", "model": "gpt-4"},
-            binding: {"verifiablePresentation": "caller-binding-presentation"},
-            credential: {"verifiablePresentation": "caller-credential-presentation"}
+            binding: {"verifiablePresentation": "caller-binding-presentation"}
         }));
 
         let caller = crate::source_auth::AuthenticatedIdentity::JwtBearer {
@@ -28858,9 +28861,7 @@ mod fabric_send_tests {
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": "echo", "_meta": {
                 "agentIdentity": {"cloudProvider": "local", "model": "gpt-4"},
-                crate::config::MCP_AGENT_IDENTITY_BINDING_KEY: {"verifiablePresentation": "caller-binding-presentation"},
-                crate::config::MCP_AGENT_IDENTITY_CREDENTIAL_KEY:
-                    {"verifiablePresentation": "caller-credential-presentation"}
+                crate::config::MCP_AGENT_IDENTITY_BINDING_KEY: {"verifiablePresentation": "caller-binding-presentation"}
             }}
         });
         let caller = crate::source_auth::AuthenticatedIdentity::JwtBearer {
@@ -28972,15 +28973,22 @@ mod fabric_send_tests {
     async fn with_request_agent_identity(peer: &mut FabricPeer) -> tempfile::TempDir {
         let (vc_issuer, issuer_dir) = crate::identity::test_helpers::test_vc_issuer().await;
         let vc_issuer = Arc::new(vc_issuer);
+        let fields = json!({
+            "cloudProvider": {"type": "string", "x-identity": true},
+            "model": {"type": "string", "x-identity": true}
+        });
+        let schema = match peer
+            .state
+            .surface
+            .channel_protocol()
+        {
+            crate::config::ChannelProtocol::Mcp => json!({"type": "object", "properties": {
+                "agentIdentity": {"type": "object", "properties": fields}
+            }}),
+            _ => json!({"type": "object", "properties": fields}),
+        };
         peer.state.identity_selector = Some(Arc::new(
-            crate::identity::IdentitySelector::new(
-                &json!({"type": "object", "properties": {
-                    "cloudProvider": {"type": "string", "x-identity": true},
-                    "model": {"type": "string", "x-identity": true}
-                }}),
-                vc_issuer.clone(),
-            )
-            .unwrap(),
+            crate::identity::IdentitySelector::new(&schema, vc_issuer.clone()).unwrap(),
         ));
         peer.state.vc_issuer = Some(vc_issuer);
         let mut surface = (*peer.state.surface).clone();

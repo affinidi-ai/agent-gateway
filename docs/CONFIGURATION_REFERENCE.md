@@ -1376,8 +1376,10 @@ only facts about the caller that agent-pay receives:
   surface id, the payment surface id, a digest of the request and the credential, each followed by
   a newline except the credential. The digest covers the HTTP method, the path and query as
   received, the surface variant and the body without any credential. A JSON-RPC body counts only
-  through its `method` and `params`, with object keys in sorted order, so a retry under a new
-  JSON-RPC `id` is the same request while another tool, other arguments or another path is not;
+  through its `method` and `params`, with object keys in sorted order and without the caller's
+  identity binding and identity credential (in MCP `_meta` or A2A message `metadata`), so a retry
+  under a new JSON-RPC `id`, or with a newly signed agent presentation, is the same request while
+  another tool, other arguments or another path is not;
   any other body counts as its bytes. `thid` (the egress trace id) and `trace_context` (the
   `traceparent`) complete it. The audit trail, the ledger and the credentials this gateway issues
   carry its own trace id, never the egress one.

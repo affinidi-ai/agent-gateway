@@ -1413,17 +1413,28 @@ async fn fabric_consent_flow() {
         }))
         .await
         .unwrap();
-    let presentation = LocalVpIssuer::new(Arc::new(LocalVpSigner::new()))
-        .issue(VpIssuerPayload::Credentials(Credentials {
-            holder_key: Some(Cow::Owned(holder_key)),
-            holder_did: Cow::Borrowed(&holder_did),
-            verifiable_credentials: Cow::Owned(vec![credential]),
-            challenge: None,
-            domain: Some(Cow::Borrowed("did:example:receiver")),
-            proof_purpose: ssi::verification_methods::ProofPurpose::Assertion,
-        }))
-        .await
+    // Each presentation is admitted once, so every request takes a new one.
+    let mut presentations = Vec::new();
+    for _ in 0..128 {
+        presentations.push(
+            LocalVpIssuer::new(Arc::new(LocalVpSigner::new()))
+                .issue(VpIssuerPayload::Credentials(Credentials {
+                    holder_key: Some(Cow::Owned(holder_key.clone())),
+                    holder_did: Cow::Borrowed(&holder_did),
+                    verifiable_credentials: Cow::Owned(vec![credential.clone()]),
+                    challenge: None,
+                    domain: Some(Cow::Borrowed("did:example:receiver")),
+                    proof_purpose: ssi::verification_methods::ProofPurpose::Assertion,
+                }))
+                .await
+                .unwrap()
+                .to_string(),
+        );
+    }
+    let presentation = presentations
+        .pop()
         .unwrap();
+    let presentations = std::sync::Mutex::new(presentations);
     let strategies = Arc::new(
         FileSystemJwtVerificationStrategyStore::new(
             directory
@@ -1507,10 +1518,21 @@ async fn fabric_consent_flow() {
         "name": "echo", "arguments": {"value": 1}, "_meta": {
             "io.modelcontextprotocol/protocolVersion": MCP_MODERN_VERSION,
             "io.modelcontextprotocol/clientCapabilities": {"elicitation": {"url": {}}},
-            "io.affinidi.fabric/agent-identity-credential": {"did": holder_did, "verifiablePresentation": presentation.to_string()}
+            "io.affinidi.fabric/agent-identity-credential": {"did": holder_did, "verifiablePresentation": presentation}
         }
     }});
     let make_request = |body: &Value, surface: &AgentSurface, sender: &str, token: &str| {
+        let mut body = body.clone();
+        if let Some(credential) = body.pointer_mut("/params/_meta/io.affinidi.fabric~1agent-identity-credential") {
+            credential["verifiablePresentation"] = json!(
+                presentations
+                    .lock()
+                    .unwrap()
+                    .pop()
+                    .expect("a presentation for every request")
+            );
+        }
+        let body = &body;
         let headers = json!({"authorization": format!("Bearer {token}"), "content-type": "application/json",
             "accept": "application/json, text/event-stream", "mcp-protocol-version": MCP_MODERN_VERSION,
             "mcp-method": "tools/call", "mcp-name": "echo"});

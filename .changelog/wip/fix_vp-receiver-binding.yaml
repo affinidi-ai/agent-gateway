@@ -35,7 +35,15 @@ changes:
         previous attempt's answer. Each presentation sent is recorded as `vp_injected`. On a
         `fabric://` Transit Point the peer gateway is looked up once, so the presentation names the
         gateway the request is sent to.
-  fixed: []
+  fixed:
+    - timestamp: '2026-11-30T22:00:00Z'
+      title: Keep a paid request's idempotency key across newly signed presentations
+      description: >-
+        The payment idempotency key no longer covers the caller's identity binding and identity
+        credential, in MCP `_meta` or A2A message `metadata`. A caller must sign a new agent
+        presentation for every request, so a retry of a paid request now keeps its key: agent-pay
+        replays its paid answer instead of seeing a new request, and a duplicate sent with the
+        same payment credential is still answered `402` with `payment_already_used`.
   removed:
     - timestamp: '2026-11-30T16:00:00Z'
       title: Remove the unused agent presentation challenge setting and store
@@ -82,7 +90,10 @@ changes:
         receiving Connection Point DID: a missing, foreign or label domain refuses the request with
         422 before the Target is called and before the issuer is attributed, and a trusted answer
         with 502. The refusals are counted as `domain_missing`, `domain_wrong` or `domain_label`
-        on `fabric_request` and `fabric_answer`. A gateway answering over Fabric signs the
+        on `fabric_request` and `fabric_answer`. A Fabric A2A request's identity binding
+        presentation is checked and claimed whether or not the receiving surface has a policy,
+        and a verified one is recorded as `vp_injected` (`request_path_fabric_received`) on every
+        surface. A gateway answering over Fabric signs the
         answer's presentation only when the request names its sender's DID, and otherwise sends
         the answer without one. The agent card presentation is not checked. Migration: third-party
         agents must set `domain` to the Access Point's origin or the gateway DID, and keep

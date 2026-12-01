@@ -2192,6 +2192,15 @@ mod tests {
             Some(domain) => crate::identity::test_helpers::signed_agent_presentation_bound_to(domain).await,
             None => crate::identity::test_helpers::signed_agent_presentation().await,
         };
+        signed_subject_token_with_alias(&signed, alias).await
+    }
+
+    /// What the gateway's VP verifier answers `signed` as a subject token, once
+    /// `alias` is added to the `alsoKnownAs` of `signed.issuer`'s DID document.
+    async fn signed_subject_token_with_alias(
+        signed: &crate::identity::test_helpers::SignedAgentPresentation,
+        alias: &str,
+    ) -> Result<Value, StsError> {
         let storage = signed
             .issuer
             .get_storage_path()
@@ -2221,18 +2230,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_vp_subject_token_is_accepted_for_the_gateway_did_or_an_alias() {
-        let own_did = crate::identity::test_helpers::signed_agent_presentation()
+        let own_did = crate::identity::test_helpers::signed_agent_presentation_bound_to_its_gateway().await;
+        let claims = signed_subject_token_with_alias(&own_did, "did:web:alias.example")
             .await
-            .issuer
-            .gateway_dids()
+            .unwrap_or_else(|e| panic!("the gateway DID: {e:?}"));
+        assert!(claims["sub"].is_string(), "the gateway DID: {claims}");
+
+        let claims = vp_subject_token_for(Some("did:web:alias.example"), "did:web:alias.example")
             .await
-            .remove(0);
-        for domain in [own_did.as_str(), "did:web:alias.example"] {
-            let claims = vp_subject_token_for(Some(domain), "did:web:alias.example")
-                .await
-                .unwrap_or_else(|e| panic!("{domain}: {e:?}"));
-            assert!(claims["sub"].is_string(), "{domain}: {claims}");
-        }
+            .unwrap_or_else(|e| panic!("an alias: {e:?}"));
+        assert!(claims["sub"].is_string(), "an alias: {claims}");
     }
 
     #[tokio::test]

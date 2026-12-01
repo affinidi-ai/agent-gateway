@@ -129,6 +129,7 @@ pub fn check_proof_count(count: usize) -> Result<(), TooManyProofs> {
 pub fn replay_key(proof: &Value) -> Result<Option<VpReplayKey>, NoReplayKey> {
     let (signature, jws_alg) = match (proof.get("proofValue"), proof.get("jws")) {
         (Some(_), Some(_)) => return Ok(None),
+        (Some(_), None) if proof.get("type").is_some() && keyed_form(proof, None).is_none() => return Ok(None),
         (Some(proof_value), None) => (
             proof_value
                 .as_str()
@@ -166,6 +167,26 @@ fn canonical_signature(
     signature: Vec<u8>,
     jws_alg: Option<&str>,
 ) -> Option<Vec<u8>> {
+    match keyed_form(proof, jws_alg)? {
+        KeyedForm::AsIs => Some(signature),
+        KeyedForm::LowSP256 => low_s_p256(&signature),
+        KeyedForm::LowSSecp256k1 => low_s_secp256k1(&signature),
+    }
+}
+
+/// How a keyed format's signature bytes are made canonical.
+enum KeyedForm {
+    AsIs,
+    LowSP256,
+    LowSSecp256k1,
+}
+
+/// The canonical form of the signature of a proof in a format the gateway
+/// keys, `None` for any other format.
+fn keyed_form(
+    proof: &Value,
+    jws_alg: Option<&str>,
+) -> Option<KeyedForm> {
     let text = |name: &str| {
         proof
             .get(name)
@@ -173,13 +194,14 @@ fn canonical_signature(
     };
     match (text("type")?, text("cryptosuite"), jws_alg) {
         ("DataIntegrityProof", Some("eddsa-rdfc-2022" | "eddsa-jcs-2022"), None)
-        | ("Ed25519Signature2020", None, None) => Some(signature),
+        | ("Ed25519Signature2020", None, None)
+        | ("Ed25519Signature2018" | "JsonWebSignature2020", None, Some("EdDSA")) => Some(KeyedForm::AsIs),
         ("DataIntegrityProof", Some("ecdsa-rdfc-2019" | "ecdsa-jcs-2019"), None)
-        | ("EcdsaSecp256r1Signature2019", None, None | Some("ES256")) => low_s_p256(&signature),
-        ("EcdsaSecp256k1Signature2019", None, None | Some("ES256K")) => low_s_secp256k1(&signature),
-        ("Ed25519Signature2018" | "JsonWebSignature2020", None, Some("EdDSA")) => Some(signature),
-        ("Ed25519Signature2018" | "JsonWebSignature2020", None, Some("ES256")) => low_s_p256(&signature),
-        ("JsonWebSignature2020", None, Some("ES256K")) => low_s_secp256k1(&signature),
+        | ("EcdsaSecp256r1Signature2019", None, None | Some("ES256"))
+        | ("Ed25519Signature2018" | "JsonWebSignature2020", None, Some("ES256")) => Some(KeyedForm::LowSP256),
+        ("EcdsaSecp256k1Signature2019", None, None | Some("ES256K")) | ("JsonWebSignature2020", None, Some("ES256K")) => {
+            Some(KeyedForm::LowSSecp256k1)
+        }
         _ => None,
     }
 }

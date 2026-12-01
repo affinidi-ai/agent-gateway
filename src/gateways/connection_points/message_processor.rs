@@ -2938,6 +2938,103 @@ async fn enrich_and_evaluate_surface_policies(
         variant_alias,
     );
     channel_info!(config_id, "GW2: opa_enabled={} surface policies={:?}", surface.opa_enabled(), policies);
+    // Extract + verify the inbound identity binding VP (from the upstream
+    // gateway) on every request, with or without a policy, so a misaddressed
+    // one is refused and its proofs are claimed, and so `input.identity_binding`
+    // is available to surface OPA on the fabric-receive path, mirroring the
+    // direct-inbound path in `proxy::handler`. Verification uses the global VC issuer via a
+    // permissive selector (the schema is irrelevant to VP verification).
+    // The trust anchor for the binding issuer is the sending connection's
+    // issuers (its attested issuer DID plus the issuers an operator trusts
+    // for that connection). That connection is resolved from `from_did`,
+    // which comes from the authcrypt envelope, so a peer cannot claim
+    // another peer's DID. With no anchor the binding is surfaced to OPA as
+    // unverified rather than trusted.
+    // The binding VP lives in the caller's original (pre-injection) body.
+    let identity_binding = if surface.channel_protocol() == crate::config::ChannelProtocol::Mcp {
+        mcp_binding.cloned()
+    } else {
+        let binding_selector = GLOBAL_VC_ISSUER
+            .get()
+            .and_then(|vc| {
+                crate::identity::IdentitySelector::new(&serde_json::json!({}), vc.clone())
+                    .ok()
+                    .map(Arc::new)
+            });
+        let binding_result = crate::protocols::extensions::extract_identity_binding_vp(
+            original_caller_body,
+            &surface.channel_protocol(),
+            &binding_selector,
+            config_id,
+            Some(peer_issuers),
+            recipient_did,
+            &crate::identity::ExpectedReceivers::Unchecked,
+        )
+        .await;
+        let binding_trace_id = crate::observability::policy_audit::current_span_trace_id();
+        let binding_facts = crate::audit::request_events::RequestFacts {
+            surface_id: config_id,
+            channel_name: &surface.name,
+            trace_id: binding_trace_id.as_deref(),
+            via_fabric: true,
+        };
+        crate::observability::identity_binding_audit::audit_extraction(&binding_facts, None, &binding_result);
+        if let Err(crate::protocols::extensions::BindingVpError {
+            refusal: Some(crate::identity::ssi::vp_replay::PresentationRefusal::Receiver(refusal)),
+            ..
+        }) = &binding_result
+        {
+            channel_warn!(config_id, "GW2: Identity binding VP refused: {}", refusal);
+            record_receiver_refusal(&binding_facts, *refusal);
+            return Err(ForwardRefusal::PresentationRefused);
+        }
+        // When an inbound identity-binding VP verified, also record it in the
+        // delegation audit log so the *received* VP (carrying any
+        // workloadBinding) surfaces as a `vp_injected` event on the Audit
+        // page — the fabric-receive mirror of the GW1 injection sites. The
+        // `audit_extraction` call above only emits a low-level tracing log
+        // with no VP attached, so without this GW2 audits its own response
+        // VP but never the request VP it received.
+        if let Ok(Some(ref binding)) = binding_result
+            && crate::delegation_vault::audit::identity_binding_vp_audit_enabled()
+            && let Some(vp_jwt) = crate::protocols::extensions::extract_identity_binding_vp_jwt(
+                original_caller_body,
+                &surface.channel_protocol(),
+            )
+        {
+            // Same trace id as this request's policy decisions so the Audit
+            // "This request" filter + correlation work.
+            let trace_id = crate::observability::policy_audit::current_span_trace_id();
+            crate::delegation_vault::audit::submit(crate::delegation_vault::audit::vp_injected_event(
+                crate::delegation_vault::audit::VpInjection {
+                    agent_did: Some(binding.agent_did.as_str()),
+                    user_hash: None,
+                    surface_id: surface.config_id(),
+                    channel_name: &surface.name,
+                    target_endpoint: &surface.target.endpoint,
+                    protocol: &format!("{:?}", surface.channel_protocol()).to_lowercase(),
+                    mcp_tool_name: None,
+                    vp_jwt: &vp_jwt,
+                    trace_id: trace_id.as_deref(),
+                    detail: "request_path_fabric_received".to_string(),
+                    caller: crate::delegation_vault::audit::binding_caller_context(binding),
+                    via_fabric: true,
+                },
+            ));
+        }
+        match binding_result {
+            Ok(binding) => {
+                if let Some(binding) = &binding {
+                    presented.add(&binding.presented);
+                }
+                binding
+            }
+            Err(e) => {
+                channel_warn!(config_id, "GW2: Identity binding VP present but invalid: {}", e);
+                None
+            }
+        }
+    };
     if policies.any() {
         channel_info!(config_id, "GW2: Starting surface-level OPA policy evaluation");
 
@@ -2990,102 +3087,6 @@ async fn enrich_and_evaluate_surface_policies(
         let ext_identity =
             fabric_caller_extension_identity(caller_identity.map(String::as_str), caller_identity_verification);
 
-        // Extract + verify the inbound identity binding VP (from the upstream
-        // gateway) so `input.identity_binding` is available to surface OPA on
-        // the fabric-receive path, mirroring the direct-inbound path in
-        // `proxy::handler`. Verification uses the global VC issuer via a
-        // permissive selector (the schema is irrelevant to VP verification).
-        // The trust anchor for the binding issuer is the sending connection's
-        // issuers (its attested issuer DID plus the issuers an operator trusts
-        // for that connection). That connection is resolved from `from_did`,
-        // which comes from the authcrypt envelope, so a peer cannot claim
-        // another peer's DID. With no anchor the binding is surfaced to OPA as
-        // unverified rather than trusted.
-        // The binding VP lives in the caller's original (pre-injection) body.
-        let identity_binding = if surface.channel_protocol() == crate::config::ChannelProtocol::Mcp {
-            mcp_binding.cloned()
-        } else {
-            let binding_selector = GLOBAL_VC_ISSUER
-                .get()
-                .and_then(|vc| {
-                    crate::identity::IdentitySelector::new(&serde_json::json!({}), vc.clone())
-                        .ok()
-                        .map(Arc::new)
-                });
-            let binding_result = crate::protocols::extensions::extract_identity_binding_vp(
-                original_caller_body,
-                &surface.channel_protocol(),
-                &binding_selector,
-                config_id,
-                Some(peer_issuers),
-                recipient_did,
-                &crate::identity::ExpectedReceivers::Unchecked,
-            )
-            .await;
-            let binding_trace_id = crate::observability::policy_audit::current_span_trace_id();
-            let binding_facts = crate::audit::request_events::RequestFacts {
-                surface_id: config_id,
-                channel_name: &surface.name,
-                trace_id: binding_trace_id.as_deref(),
-                via_fabric: true,
-            };
-            crate::observability::identity_binding_audit::audit_extraction(&binding_facts, None, &binding_result);
-            if let Err(crate::protocols::extensions::BindingVpError {
-                refusal: Some(crate::identity::ssi::vp_replay::PresentationRefusal::Receiver(refusal)),
-                ..
-            }) = &binding_result
-            {
-                channel_warn!(config_id, "GW2: Identity binding VP refused: {}", refusal);
-                record_receiver_refusal(&binding_facts, *refusal);
-                return Err(ForwardRefusal::PresentationRefused);
-            }
-            // When an inbound identity-binding VP verified, also record it in the
-            // delegation audit log so the *received* VP (carrying any
-            // workloadBinding) surfaces as a `vp_injected` event on the Audit
-            // page — the fabric-receive mirror of the GW1 injection sites. The
-            // `audit_extraction` call above only emits a low-level tracing log
-            // with no VP attached, so without this GW2 audits its own response
-            // VP but never the request VP it received.
-            if let Ok(Some(ref binding)) = binding_result
-                && crate::delegation_vault::audit::identity_binding_vp_audit_enabled()
-                && let Some(vp_jwt) = crate::protocols::extensions::extract_identity_binding_vp_jwt(
-                    original_caller_body,
-                    &surface.channel_protocol(),
-                )
-            {
-                // Same trace id as this request's policy decisions so the Audit
-                // "This request" filter + correlation work.
-                let trace_id = crate::observability::policy_audit::current_span_trace_id();
-                crate::delegation_vault::audit::submit(crate::delegation_vault::audit::vp_injected_event(
-                    crate::delegation_vault::audit::VpInjection {
-                        agent_did: Some(binding.agent_did.as_str()),
-                        user_hash: None,
-                        surface_id: surface.config_id(),
-                        channel_name: &surface.name,
-                        target_endpoint: &surface.target.endpoint,
-                        protocol: &format!("{:?}", surface.channel_protocol()).to_lowercase(),
-                        mcp_tool_name: None,
-                        vp_jwt: &vp_jwt,
-                        trace_id: trace_id.as_deref(),
-                        detail: "request_path_fabric_received".to_string(),
-                        caller: crate::delegation_vault::audit::binding_caller_context(binding),
-                        via_fabric: true,
-                    },
-                ));
-            }
-            match binding_result {
-                Ok(binding) => {
-                    if let Some(binding) = &binding {
-                        presented.add(&binding.presented);
-                    }
-                    binding
-                }
-                Err(e) => {
-                    channel_warn!(config_id, "GW2: Identity binding VP present but invalid: {}", e);
-                    None
-                }
-            }
-        };
 
         let mut policy_input = crate::surface_context::PolicyInput::new(
             method,

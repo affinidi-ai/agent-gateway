@@ -125,7 +125,6 @@ Feature: Security Token Service token exchange
     Then the response status is 200
     And the issued token expires no later than the identity assertion of agent "alpha"
 
-
   Scenario: A presentation that names another receiver cannot be exchanged for a token
     Given the operator has a managed connection for agent "alpha" allowing audience "/reports"
     And the caller's DID document lists its key for assertions
