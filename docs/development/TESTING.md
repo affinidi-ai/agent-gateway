@@ -118,6 +118,52 @@ cancelled or killed run can leave tunnels behind: CI deletes its own run's tunne
 leftovers of the same kind (CI-created ones in CI, local ones locally; see
 `G2G_TUNNEL_STALE_HOURS`). Anything else can be deleted in the dashboard.
 
+### Against a deployed mediator
+
+`G2G_REMOTE_MEDIATOR_URLS` runs the same scenarios against mediators that are already
+deployed, instead of starting one per scenario. This is how a release is checked against
+a hosted mediator — its real limits, WAF and store — rather than one running beside the
+tests.
+
+```bash
+G2G_REMOTE_MEDIATOR_URLS=https://mediator.example G2G_BDD_PARALLELISM=1 \
+  cargo test --test g2g_bdd
+```
+
+The gateways still run locally; only the mediator is remote. Each URL is read for the
+mediator's own DID, so nothing has to be told it separately: `did.jsonl` is tried first
+and the DID is taken from the last entry's `state`, with `did.json` as the fallback on a
+404. That order matters for a `did:webvh` mediator, which publishes both — `did.json`
+carries the `did:web` rendering of the same keys, and addressing the mediator by that id
+would reach a DID the gateway cannot match to the mediator it registered. A mediator
+served from a path rather than the host root publishes at `{base}/did.jsonl` instead of
+`{base}/.well-known/did.jsonl`, and both forms are handled.
+
+Give a comma-separated list when a scenario homes gateways on different mediators
+(`tests/features/g2g/mediator_federation.feature`). Setting the variable to something
+that names no mediator at all — empty, or only commas — stops the run rather than
+quietly falling back to a mediator started beside the tests: that fallback would pass
+and be read as evidence about the deployed mediator you meant to name. Unset the
+variable for a local run.
+
+Three things to know before reading a result:
+
+- Scenarios that drive the mediator itself — flushing its store — are tagged
+  `@managed-mediator` and are left out of a remote run. They cannot pass against a
+  mediator nobody controls, and leaving them out keeps the run from claiming coverage it
+  does not have.
+- Scenarios that need a second mediator are tagged `@multi-mediator` and are left out
+  when fewer than two URLs are given. The tag sits on the scenarios that home gateways on
+  different mediators, not on the whole feature, so the rest of
+  `mediator_federation.feature` still runs on a single-URL remote run.
+- Every scenario registers fresh Connection Point DIDs. A mediator in the default
+  `explicit_deny` ACL mode registers them itself; one in `explicit_allow` mode refuses at
+  the challenge step, and the scenario fails with that refusal.
+
+Lower `G2G_BDD_PARALLELISM` for a remote run: a shared mediator applies its per-DID,
+per-socket and per-address rate limits across every scenario at once, and the default of
+8 will trip them on a small deployment.
+
 Feature files use the vocabulary in [`CONTEXT.md`](../../CONTEXT.md). Use the glossary's
 terms rather than code identifiers, so a scenario reads as behaviour rather than
 implementation. Each scenario describes one behaviour, exercises the real gateway through

@@ -15,7 +15,6 @@ use serde_json::Value;
 use crate::bdd_support::actors::ActorRegistry;
 use crate::bdd_support::admin_client::{AdminApiClient, GatewayRecord};
 use crate::bdd_support::config::fabric_surface_fixture::{SourceAuthSpec, SurfaceSpec};
-use crate::bdd_support::config::toml::FABRIC_GATEWAY_TIMEOUT_MS;
 use crate::bdd_support::dashboard_socket::DashboardSocket;
 use crate::bdd_support::gateway_process::G2G_TEST_AUTH_TOKEN;
 use crate::bdd_support::json_rpc::{
@@ -313,7 +312,7 @@ fn route_refuses_by_design(
             plan.mock_response_delays
                 .get(&link.to_surface)
         })
-        .is_some_and(|(min_delay_ms, _)| *min_delay_ms >= FABRIC_GATEWAY_TIMEOUT_MS);
+        .is_some_and(|(min_delay_ms, _)| *min_delay_ms >= crate::bdd_support::mediator::fabric_timeout_settings().0);
     let source = surface_spec(topology, link.from_gw, &link.from_surface);
     let credential_refused = match (&source.target_auth, &target.source_auth) {
         (Some(target_auth), Some(SourceAuthSpec::ApiKey { header_name, valid_key, .. })) => {

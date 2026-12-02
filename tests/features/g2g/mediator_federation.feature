@@ -10,6 +10,7 @@ Feature: Per-gateway mediators
   # Gateways sharing one mediator are covered by
   # tests/features/g2g/federation.feature.
 
+  @multi-mediator
   Scenario: Each side of a connection is homed on its own gateway's mediator
     Given a fabric with 2 gateways
     And gateway 1 uses mediator "M1"
@@ -20,6 +21,7 @@ Feature: Per-gateway mediators
     And gateway 1 reaches gateway 2 through mediator "M2"
 
   @public-mediators
+  @multi-mediator
   Scenario: An A2A request relays from gateway 1 to gateway 2 when each gateway uses its own mediator
     Given a fabric with 2 gateways
     And gateway 1 uses mediator "M1"
@@ -32,6 +34,7 @@ Feature: Per-gateway mediators
     And the A2A response result matches managed agent "bravo" response result
 
   @public-mediators
+  @multi-mediator
   Scenario: An A2A request relays from gateway 2 to gateway 1 when each gateway uses its own mediator
     Given a fabric with 2 gateways
     And gateway 1 uses mediator "M1"

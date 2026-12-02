@@ -46,6 +46,28 @@ pub fn public_mediator_scenarios_from_env() -> std::result::Result<PublicMediato
     }
 }
 
+/// Scenarios that drive the mediator itself, such as flushing its store,
+/// rather than merely using it. They need a mediator this harness started, so
+/// a run against a deployed mediator leaves them out instead of reporting a
+/// pass nobody earned.
+pub const MANAGED_MEDIATOR_TAG: &str = "managed-mediator";
+
+pub fn requires_managed_mediator<'a>(tags: impl IntoIterator<Item = &'a String>) -> bool {
+    tags.into_iter()
+        .any(|tag| tag == MANAGED_MEDIATOR_TAG)
+}
+
+/// Scenarios that home gateways on different mediators. A run against
+/// deployed mediators can only hold them when the environment names at least
+/// two, so with one they are left out rather than failing on a mediator that
+/// was never provided.
+pub const MULTI_MEDIATOR_TAG: &str = "multi-mediator";
+
+pub fn requires_several_mediators<'a>(tags: impl IntoIterator<Item = &'a String>) -> bool {
+    tags.into_iter()
+        .any(|tag| tag == MULTI_MEDIATOR_TAG)
+}
+
 pub fn should_run_for_tags<'a>(
     tags: impl IntoIterator<Item = &'a String>,
     include_known_bugs: bool,
@@ -150,6 +172,18 @@ mod tests {
 
         assert!(!super::should_run_for_tags_with(&tags, true, true, Only, false));
         assert!(!super::should_run_for_tags_with(&tags, true, true, Skip, false));
+    }
+
+    #[test]
+    fn managed_mediator_scenarios_are_recognised() {
+        assert!(super::requires_managed_mediator(&tags(&["managed-mediator"])));
+        assert!(!super::requires_managed_mediator(&tags(&["mcp"])));
+    }
+
+    #[test]
+    fn multi_mediator_scenarios_are_recognised() {
+        assert!(super::requires_several_mediators(&tags(&["multi-mediator"])));
+        assert!(!super::requires_several_mediators(&tags(&["managed-mediator"])));
     }
 
     #[test]

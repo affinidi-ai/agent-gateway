@@ -16,7 +16,6 @@ use crate::bdd_support::json_rpc::{
     build_modern_mcp_list_tools_body, modern_mcp_request_headers,
 };
 use crate::bdd_support::mcp_consent::build_consent_capable_tool_call_body;
-use crate::bdd_support::mediator::Mediator as _;
 use crate::world::{ConcurrentResponse, ConformanceRun, G2gWorld};
 
 const CONCURRENT_MCP_TIMEOUT: Duration = Duration::from_secs(90);

@@ -20,7 +20,6 @@ use crate::bdd_support::json_rpc::{
     build_target_ok_response,
 };
 use crate::bdd_support::mcp_consent::{ConsentRequest, complete_consent, open_consent_callback_with_tampered_state};
-use crate::bdd_support::mediator::Mediator as _;
 use crate::bdd_support::oidc::{OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_ISSUER, OidcProvider};
 use crate::bdd_support::policies::{
     build_gateway_connection_presentation_caller_rule_policy, build_gateway_deny_all_policy,
@@ -300,6 +299,33 @@ pub async fn gateway_has_delayed_mcp_echo_server(
         .topology
         .actors
         .bind_target_to_surface(&target_name, gw_index, &surface_id);
+}
+
+/// A Target that answers later than the gateway is willing to wait, whatever
+/// that wait is configured to be. A literal delay cannot express this: the
+/// fabric timeout is 5s against a mediator on loopback and 60s against a
+/// deployed one, so a number chosen for one is wrong for the other.
+#[given(
+    regex = r#"^gateway (\d+) has an MCP surface "([^"]+)" targeting MCP server "([^"]+)" that answers after the fabric timeout$"#
+)]
+pub async fn gateway_has_mcp_server_slower_than_the_fabric_timeout(
+    world: &mut G2gWorld,
+    gw_index: usize,
+    surface_name: String,
+    target_name: String,
+) {
+    let beyond_timeout_ms = crate::bdd_support::mediator::fabric_timeout_settings()
+        .0
+        .saturating_add(3_000);
+    gateway_has_delayed_mcp_echo_server(
+        world,
+        gw_index,
+        surface_name,
+        target_name,
+        beyond_timeout_ms,
+        beyond_timeout_ms,
+    )
+    .await;
 }
 
 #[given(expr = "gateway {int} exposes MCP surface {string} backed by REST API {string} through an MCP proxy endpoint")]
@@ -2088,9 +2114,14 @@ pub async fn gateway_has_been_refused_on_the_invitation_again(
 #[given(expr = "the mediator has lost every account it held")]
 pub async fn mediator_lost_every_account(world: &mut G2gWorld) {
     world.start().await;
-    world
-        .harness()
-        .mediator()
+    let harness = world.harness();
+    let Some(mediator) = harness.managed_mediator() else {
+        panic!(
+            "this scenario flushes the mediator's store, which only a mediator the harness started can do; \
+             it is tagged @managed-mediator and should not have been selected for a remote run"
+        );
+    };
+    mediator
         .flush_store()
         .await
         .unwrap_or_else(|error| panic!("{error:#}"));
