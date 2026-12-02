@@ -673,11 +673,12 @@ pub(crate) fn request_trace_for(trace_id: &str) -> RequestTrace {
 }
 
 /// Whether `name` is a trace header this gateway writes itself, so a caller's
-/// copy of it is never passed on.
+/// copy of it is never passed on, in any case and whether it spells `-` as `_`,
+/// since some servers read both spellings as one.
 pub fn is_trace_header(name: &str) -> bool {
     ["traceparent", "tracestate", "x-gateway-trace-id"]
         .iter()
-        .any(|header| name.eq_ignore_ascii_case(header))
+        .any(|header| crate::config::target_auth_rules::same_header_name(name, header))
 }
 
 /// `resolved`'s trace, with a warning naming both validated trace ids when the
