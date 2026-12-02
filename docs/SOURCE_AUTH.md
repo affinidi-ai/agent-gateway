@@ -1044,6 +1044,9 @@ Point reads the transit token's fields by the entry exactly, for its policy inpu
 workload-binding VP alike. A save refuses a blank or duplicate entry, one longer than 128
 characters (the refusal quotes its first 128), whitespace around the entry or one of its path
 segments (`realm_access. roles`), and a path with an empty segment (`a..b`, `.a`, `a.`).
+Earlier releases stored an over-long or space-padded entry as sent: a surface that holds one
+keeps serving as before, but an API save of it, even of an unrelated setting, is refused until
+the entry is corrected. A dashboard save trims whitespace around the entry itself.
 A release before claim paths reads each entry only as a whole top-level claim name: it leaves a
 path into nested claims out of the transit token and Transit Point policy input, binds no caller
 context at all into the workload-binding VP of a binding whose list holds a dotted entry, and

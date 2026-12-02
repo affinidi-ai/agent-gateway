@@ -17775,8 +17775,8 @@ pub(crate) fn source_auth_user_hash(
 /// allowlists (only those with `caller_source = transit_token` and `enabled = true`),
 /// then populates from the authenticated identity's JWT claims (only `JwtBearer`
 /// carries claims today), each entry read as a claim name or dot path and keyed
-/// by the entry as written. The TP side re-filters per its own allowlist via
-/// `select_allowlisted`, so a superset in the token is safe. The Fabric receive
+/// by the entry as written. The TP side reads only its own allowlist's entries
+/// from the token by exact key, so a superset in the token is safe. The Fabric receive
 /// path calls it with the caller its own surface verified.
 pub(crate) fn compute_transit_token_caller_context(
     surface: &crate::config::agent_surface::AgentSurface,
