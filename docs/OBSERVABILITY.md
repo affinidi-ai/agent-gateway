@@ -1516,7 +1516,9 @@ default), `AUDIT_PROTOCOL`, `AUDIT_AGENT_DID`, `AUDIT_VIA_FABRIC`, `AUDIT_PRINCI
 `AUDIT_VP_JWT` and `AUDIT_VP_FINGERPRINT`. `AUDIT_VIA_FABRIC` is `true` on a record of a
 request received over Fabric, every `policy_decision` record among them, including the
 `tools/list` filtering record, which then says flow `fabric`. `AUDIT_RECORD` is the full record in the
-`/v1/audit` row shape. A `payment` record never carries its signed credential out of the appliance:
+`/v1/audit` row shape. No variable carries a `policy_decision` record's `stage`; an integration
+tells a [gateway caller rule](POLICY.md#gateway-caller-rule) decision (`stage: "caller"`) from the
+same policy's `allow` decision by reading `stage` in `AUDIT_RECORD`. A `payment` record never carries its signed credential out of the appliance:
 `AUDIT_VP_JWT` is empty and `AUDIT_RECORD` has no `vp_jwt` for it, so integrations get only
 `AUDIT_VP_FINGERPRINT`; the full credential stays in the local VP Audit Log as dispute evidence
 (see [Payment credentials](#payment-credentials-in-the-audit-trail)). The principal variables come from the record's `caller` context:

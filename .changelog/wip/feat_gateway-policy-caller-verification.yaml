@@ -1,0 +1,30 @@
+branch: feat/gateway-policy-caller-verification
+changes:
+  added: []
+  changed:
+    - timestamp: '2026-12-02T08:51:05Z'
+      title: Document the paths the gateway caller rule skips and the reserved caller_deny
+      description: >-
+        docs/POLICY.md now lists the requests the gateway answers itself without the caller rule
+        (the MCP client's answer to a gateway prompt, the agent-pay case poll and a protocol
+        handler's direct answer) as an accepted risk, names the legacy proxy:// SSE routes it
+        skips, and states that on Fabric send and receive the rule's input.agent carries only
+        did, did_verified, did_verification and identity_issuer_did. It also says caller_deny is
+        a reserved rule name: a gateway policy that already defined a caller_deny set for its own
+        use refuses the requests that set gives a reason for. The audit field list now includes
+        policy_stage, and integrations read a decision's stage from AUDIT_RECORD.
+  fixed:
+    - timestamp: '2026-12-02T08:51:05Z'
+      title: Keep the gateway caller rule's input, failures and audit records exact
+      description: >-
+        The gateway caller rule could see the issuer of a caller's presentation beside a different
+        DID the request body asserted; input.agent.identity_issuer_did is now set only beside the
+        DID the gateway resolved. A caller-rule input that cannot be serialized, or a policy that
+        defines caller_deny but then reads as not defining it, now refuses the request as an
+        evaluation error instead of being skipped. When the gateway's own caller rule fails to
+        evaluate, its audit record names the policy that failed rather than the first of its set;
+        appliance-wide caller-rule records on Fabric receive carry the gateway's id; and a
+        monitor-only appliance-wide caller rule logs the reason it would deny with.
+  removed: []
+  security: []
+  breaking: []

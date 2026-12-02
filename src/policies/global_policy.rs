@@ -576,7 +576,13 @@ impl GlobalPolicyManager {
                 }
                 return Some(errored("Appliance-wide caller rule input error", Some(p)));
             }
-            match super::caller_rule::evaluate(&mut engine, package) {
+            let outcome = match super::caller_rule::evaluate(&mut engine, package) {
+                Ok(super::caller_rule::CallerRuleOutcome::NotDefined) => {
+                    Err("the gateway caller rule was not found".to_string())
+                }
+                outcome => outcome,
+            };
+            match outcome {
                 Ok(super::caller_rule::CallerRuleOutcome::NotDefined) => {}
                 Ok(super::caller_rule::CallerRuleOutcome::Allow) => {
                     first_defining.get_or_insert(p);
@@ -584,7 +590,7 @@ impl GlobalPolicyManager {
                 Ok(super::caller_rule::CallerRuleOutcome::Deny(reason)) => {
                     first_defining.get_or_insert(p);
                     if p.monitor_only {
-                        warn!(policy_id = %p.policy_id, plane = %plane, "monitor-only appliance-wide caller rule would deny");
+                        warn!(policy_id = %p.policy_id, plane = %plane, reason = %reason, "monitor-only appliance-wide caller rule would deny");
                         continue;
                     }
                     return Some(denied(&reason, Some(p)));
@@ -1251,6 +1257,38 @@ caller_deny contains "caller identity not proven" if {
             .refresh(&assignments)
             .await;
         manager
+    }
+
+    #[test]
+    fn an_appliance_member_that_defines_the_caller_rule_but_reads_as_not_defining_it_denies() {
+        let mut engine = regorus::Engine::new();
+        engine
+            .add_policy("plain".to_string(), "package gateway.policy\ndefault allow := true".to_string())
+            .unwrap();
+        let set = GlobalSet {
+            policies: vec![GlobalCompiledPolicy {
+                engine,
+                defines_caller_rule: true,
+                monitor_only: false,
+                policy_id: "plain".to_string(),
+                policy_name: "plain".to_string(),
+                version: None,
+                content_hash: "hash".to_string(),
+            }],
+            broken: false,
+        };
+
+        let decision = GlobalPolicyManager::evaluate_caller_set(
+            &set,
+            PLANE_GATEWAY,
+            crate::policies::GATEWAY_POLICY_PACKAGE,
+            &serde_json::json!({}),
+        )
+        .expect("a member counted as defining the rule must not be skipped");
+
+        assert!(!decision.allow);
+        assert!(decision.error);
+        assert_eq!(decision.policy_id.as_deref(), Some("plain"));
     }
 
     #[tokio::test]

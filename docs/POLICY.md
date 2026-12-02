@@ -827,12 +827,21 @@ rule**: `caller_deny`, a set of reasons to refuse the caller. It lets one gatewa
 unverified callers of every surface, on direct inbound requests, on the sending gateway of a
 `fabric://` Target and on Fabric receive, instead of each surface policy repeating the rule. It
 does not run on every path: direct requests of an MCP session revision to a `proxy://` MCP
-Target, MCP Streamable HTTP `GET` and `DELETE` streams, the Legacy SSE `GET /sse` session open
-on a `fabric://` MCP Target and Transit Points are not judged by it (see [the table
+Target (its Legacy SSE `GET /sse` and `POST /mcp/messages`, and Streamable HTTP requests), MCP
+Streamable HTTP `GET` and `DELETE` streams, the Legacy SSE `GET /sse` session open on a
+`fabric://` MCP Target and Transit Points are not judged by it (see [the table
 below](#caller-identity-each-gateway-check-sees)), so a surface on one of those paths still needs
 its own rule. A `2026-07-28` request to a `proxy://` MCP Target, and any request to one over
 Fabric, is judged by it. STS token issuance is outside its scope: it checks only the gateway's
 `allow`.
+
+Accepted risk: three requests the gateway answers itself, never forwarding them, are not judged
+by it either: the MCP client's answer to a gateway prompt (a JSON-RPC response with no `method`,
+see [MCP_METADATA.md](MCP_METADATA.md)), the agent-pay case poll, which answers only for the
+caller's own case, and a protocol handler's direct answer on the forward path.
+
+`caller_deny` is a reserved rule name in a gateway policy: a policy that already defines a
+`caller_deny` set for its own use refuses every request that set gives a reason for.
 
 ```rego
 package gateway.policy
@@ -855,6 +864,9 @@ input is the gateway input on that path plus the caller the gateway resolved:
 `input.extension_identity` and `input.agent` with `did`, `did_verified`, `did_verification` and
 `identity_issuer_did` (see [Caller identity verification in policy
 input](#caller-identity-verification-in-policy-input)). It has no `input.trust_check_results`.
+`identity_issuer_did` is set only when `input.agent.did` is the caller the gateway resolved, so
+a rule never sees one presentation's issuer beside a DID the request body asserts; a rule that
+admits callers by `input.agent.did` should still require `input.agent.did_verified`.
 
 | `caller_deny` | Result |
 | --- | --- |
@@ -865,7 +877,8 @@ input](#caller-identity-verification-in-policy-input)). It has no `input.trust_c
 
 A policy that defines `caller_deny` still defines `allow`. Across the gateway's own set and the
 appliance-wide set, one member's reason denies the request; an appliance-wide member that is
-monitor-only logs the deny it would make, or its evaluation error, and does not block. A caller-rule deny is final: no
+monitor-only logs the deny it would make, with its reason, or its evaluation error, and does not
+block. A caller-rule deny is final: no
 surface policy runs. The caller gets the same answer as for a gateway deny: `403` with the
 detail `Request blocked by gateway policy`, or `Request blocked by appliance-wide policy` when an
 appliance-wide caller rule refused it, never the reasons. On Fabric receive the sending gateway
@@ -884,11 +897,12 @@ caller-rule result as `caller_rule` (`allow` and `reason`), beside its `allow`.
 | --- | --- | --- | --- |
 | Direct inbound, including `a2a-proxy://` Targets and `2026-07-28` requests to `proxy://` MCP Targets | `input.source_auth` and `input.agent` built from the request body, with no `input.extension_identity` | The resolved caller, after MCP tool policies | The resolved caller, and the caller-leg `input.trust_check_results` |
 | MCP Streamable HTTP `GET` and `DELETE` | As direct inbound | Not evaluated | Not evaluated |
-| MCP session-revision requests to `proxy://` MCP Targets | As direct inbound | Not evaluated: these requests leave before the caller's identity is resolved | `input.source_auth` and `input.agent` from the request's `_meta`, with no `input.extension_identity` |
+| MCP session-revision requests to `proxy://` MCP Targets, including Legacy SSE `GET /sse` and `POST /mcp/messages` | As direct inbound | Not evaluated: these requests leave before the caller's identity is resolved | `input.source_auth` and `input.agent` from the request's `_meta`, with no `input.extension_identity` |
 | Legacy SSE `GET /sse` on a `fabric://` MCP Target | As direct inbound | Not evaluated: it only opens the session; each message posted to it is judged as a Fabric send | Not evaluated |
-| Fabric send (a `fabric://` Target) | As direct inbound | The resolved caller, after MCP tool policies, before the Access Point policy and before anything crosses Fabric | The Access Point policy sees the resolved caller in `input.extension_identity`; the Target's request policy keeps the target agent's card and the request body |
-| Fabric receive, including `proxy://` MCP Targets | `input.source_auth`, no `input.agent` or `input.extension_identity` | The caller this gateway extracted, before MCP tool policies and surface policy: `vp` with the connection issuer in `input.agent.identity_issuer_did` when a connection issuer presented it. It has `input.a2a` but no `input.identity_binding`, which is verified later, for surface policy | The caller resolved on this gateway, the only path that produces `vp` |
+| Fabric send (a `fabric://` Target) | As direct inbound | The resolved caller, after MCP tool policies, before the Access Point policy and before anything crosses Fabric. Its `input.agent` has only `did`, `did_verified`, `did_verification` and `identity_issuer_did` | The Access Point policy sees the resolved caller in `input.extension_identity`; the Target's request policy keeps the target agent's card and the request body |
+| Fabric receive, including `proxy://` MCP Targets | `input.source_auth`, no `input.agent` or `input.extension_identity` | The caller this gateway extracted, before MCP tool policies and surface policy: `vp` with the connection issuer in `input.agent.identity_issuer_did` when a connection issuer presented it. Its `input.agent` has only `did`, `did_verified`, `did_verification` and `identity_issuer_did`. It has `input.a2a` but no `input.identity_binding`, which is verified later, for surface policy | The caller resolved on this gateway, the only path that produces `vp` |
 | Outbound (Transit Point) | The managed agent in `input.extension_identity`, the end user in `input.transit` (see [Caller in Transit Point policy input](#caller-in-transit-point-policy-input)) | Not evaluated; `allow` already sees the resolved identity | As the gateway's `allow` |
+| Requests the gateway answers itself (an MCP prompt answer, an agent-pay case poll, a protocol handler's direct answer) | Not evaluated for the prompt answer and the case poll; evaluated for the protocol handler's answer | Not evaluated (accepted risk; nothing is forwarded) | Not evaluated |
 
 ## Caller in Transit Point policy input
 
@@ -1653,7 +1667,9 @@ Every OPA evaluation emits a structured `tracing` event via
 `DEBUG`. Fields: `policy_scope`, `policy_flow`, `policy_decision`, `policy_id`,
 `policy_definition_id`, `deny_reason`, `surface_id`, `gateway_did`, `actor_did`,
 `caller_*`, `http_method`, `http_path`, `trace_id`, `policy_version`,
-`policy_content_hash`. See `src/observability/policy_audit.rs`.
+`policy_content_hash`, and `policy_stage` (`caller` for a [gateway caller
+rule](#gateway-caller-rule) decision, absent otherwise). See
+`src/observability/policy_audit.rs`.
 
 `policy_decision` is `allow`, `deny`, or `error`. `error` means the policy could not decide
 and the request was denied (fail closed), except a response policy's `no_policy_manager` on a
@@ -1661,8 +1677,8 @@ buffered answer, which was delivered unchecked (see the response policy paragrap
 [Caller in Transit Point policy input](#caller-in-transit-point-policy-input)); `deny_reason` is then `evaluation_error` (the Rego
 raised an error), `no_policy_manager` (no policy engine is available) or
 `policy_not_compiled` (OPA is enabled for the surface but no compiled policy is loaded). These
-are recorded on the gateway, access-point inbound, surface and MCP tool policies on the direct,
-Fabric and MCP-proxy paths, on the transit-point gateway, surface and per-transit-point policies,
+are recorded on the gateway, gateway caller rule, access-point inbound, surface and MCP tool
+policies on the direct, Fabric and MCP-proxy paths, on the transit-point gateway, surface and per-transit-point policies,
 and on response policies, and logged at `WARN`. The engine's error text stays in that log line;
 it is not put in the audit record or the response to the caller.
 

@@ -2544,6 +2544,7 @@ async fn enforce_gateway_caller_rule_for_fabric(
     let caller_did = caller
         .identity
         .filter(|id| id.starts_with("did:"));
+    let self_gateway_id = gateway_policy_manager.and_then(|pm| pm.get_self_gateway_id());
     crate::proxy::handler::enforce_gateway_caller_rule(
         gateway_policy_manager,
         &input,
@@ -2555,6 +2556,7 @@ async fn enforce_gateway_caller_rule_for_fabric(
             path: Some(path),
             identity: authenticated_identity,
             actor_did: caller_did,
+            gateway_did: self_gateway_id.as_deref(),
             ..Default::default()
         },
     )

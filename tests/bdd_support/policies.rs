@@ -76,6 +76,22 @@ caller_deny contains "caller identity not proven" if {
     .to_string()
 }
 
+/// A gateway policy that allows every request and whose caller rule refuses a request
+/// whose path contains `fragment`.
+pub fn build_gateway_path_caller_rule_policy(fragment: &str) -> String {
+    let fragment_literal = serde_json::to_string(fragment).expect("a path fragment should serialize");
+    format!(
+        r#"package gateway.policy
+
+default allow := true
+
+caller_deny contains "path refused by the caller rule" if {{
+    contains(input.http.path, {fragment_literal})
+}}
+"#
+    )
+}
+
 /// A gateway policy that allows every request and whose caller rule compiles but fails to
 /// evaluate for every input: `concat` of a value that is not an array.
 pub fn build_gateway_failing_caller_rule_policy() -> String {
