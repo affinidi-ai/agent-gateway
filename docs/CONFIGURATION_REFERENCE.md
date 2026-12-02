@@ -656,6 +656,19 @@ Read when `auth_mode = "saml"`. Ignored otherwise.
 | Roles | `role_mapping` from identity-provider role to gateway role (`administrator`, `poweruser` or `user`), and an optional `default_role` for a role with no mapping |
 | Directory | `graph_api` for Microsoft Entra ID group and profile lookup. With `fetch_avatar`, a sign-in fetches the user's profile photo after it has saved the user, raised its user events and opened the session, and before it answers the browser; each Microsoft Graph call gives up after 30 seconds, and a failure is logged and never refuses the sign-in. |
 
+`idp_cert_path` names a PEM file holding the identity provider's signing certificate. A
+response is accepted only when it is signed with the key of the first certificate in that file.
+A file holding more than one certificate is named in a startup warning, so during a signing
+certificate rotation put the certificate the identity provider signs with first. A key or
+certificate the response carries in `KeyInfo` is never used, and a response without one is
+accepted.
+
+That signature must be the first in the response, sit directly in the `Response` or in its one
+`Assertion`, and have one `Reference` naming that element's `ID`, with only enveloped-signature
+and canonicalization transforms. A response carrying another `Response`, an `Assertion` below
+the top level, or the same `ID` twice is refused, so an element the identity provider signed
+for another purpose, such as an error response, can't be wrapped around a forged assertion.
+
 `role_mapping` decides what an authenticated user may do. A mapping that sends an
 unexpected identity-provider role to `administrator` grants full management access, so
 treat it as a security-relevant setting rather than a convenience.

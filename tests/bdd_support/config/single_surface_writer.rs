@@ -775,7 +775,12 @@ fn write_single_surface_config_inner(
         );
     }
     if surface_config.signs_in_with_saml {
-        crate::bdd_support::config::sign_in::sign_in_with_saml(base_dir, gateway_port, &surface_config.saml_settings);
+        crate::bdd_support::config::sign_in::sign_in_with_saml(
+            base_dir,
+            gateway_port,
+            &surface_config.saml_settings,
+            surface_config.saml_idp_cert_file_holds_another,
+        );
     }
     if let Some(limit) = surface_config.human_user_limit {
         crate::bdd_support::config::sign_in::limit_human_users(base_dir, limit);

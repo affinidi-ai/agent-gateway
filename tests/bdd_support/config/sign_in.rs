@@ -80,18 +80,28 @@ fn set_appliance_id(storage_dir: &Path) {
 
 /// Switches the gateway written under `base_dir` to SAML sign-in, trusting an identity provider
 /// certificate generated for the scenario, with `settings` written over the fixture's `saml.json`.
+/// With `cert_file_holds_another`, the certificate file also holds a certificate of another key
+/// after it.
 pub fn sign_in_with_saml(
     base_dir: &Path,
     gateway_port: u16,
     settings: &serde_json::Map<String, serde_json::Value>,
+    cert_file_holds_another: bool,
 ) {
+    let self_signed = |key: &rcgen::KeyPair| {
+        rcgen::CertificateParams::new(vec!["idp.example.test".to_string()])
+            .expect("identity provider certificate parameters")
+            .self_signed(key)
+            .expect("an identity provider certificate")
+            .pem()
+    };
     let key = rcgen::KeyPair::generate().expect("an identity provider key");
-    let cert = rcgen::CertificateParams::new(vec!["idp.example.test".to_string()])
-        .expect("identity provider certificate parameters")
-        .self_signed(&key)
-        .expect("an identity provider certificate");
+    let mut cert_file = self_signed(&key);
+    if cert_file_holds_another {
+        cert_file.push_str(&self_signed(&rcgen::KeyPair::generate().expect("another key")));
+    }
     let cert_path = base_dir.join("idp.crt");
-    std::fs::write(&cert_path, cert.pem()).expect("write the identity provider certificate");
+    std::fs::write(&cert_path, cert_file).expect("write the identity provider certificate");
     std::fs::write(base_dir.join("idp.key"), key.serialize_pem()).expect("write the identity provider key");
     let saml_path = base_dir.join("saml.json");
     let mut saml = json!({

@@ -9,7 +9,7 @@ use crate::bdd_support::admin_client::{AdminApiClient, recorded_response};
 use crate::bdd_support::gateway_process::SURFACE_TEST_AUTH_TOKEN;
 use crate::bdd_support::passkey::SoftPasskey;
 use crate::bdd_support::redis_stream::RedisStreamStandIn;
-use crate::bdd_support::saml_idp::AssertionLayout;
+use crate::bdd_support::saml_idp::{AssertionLayout, Signer};
 use crate::bdd_support::sign_in_events::{
     ACCOUNT_DATA_FIELDS, APPLIANCE_ID, ENVELOPE_FIELDS, EVENT_TOPIC, NO_ACCOUNT_DATA_FIELDS, RECORD_FIELDS,
     RECORD_TOPIC, STATE_FIELDS, golden, golden_path, keys, names, normalise, updates_golden, write_golden,
@@ -130,6 +130,16 @@ fn saml_json_sets(
         .surface_config
         .saml_settings
         .insert(key, value);
+    world
+        .surface_config
+        .keeps_gateway_log = true;
+}
+
+#[given("the identity provider certificate file also holds a certificate of another key")]
+fn saml_idp_cert_file_holds_another(world: &mut SurfaceWorld) {
+    world
+        .surface_config
+        .saml_idp_cert_file_holds_another = true;
     world
         .surface_config
         .keeps_gateway_log = true;
@@ -451,11 +461,69 @@ async fn sign_in_with_saml_user_id_only_in_a_second_statement(
     sign_in_with_saml_layout(world, subject, "gw-all".to_string(), AssertionLayout::UserIdOnlyInSecondStatement).await;
 }
 
+#[when(expr = "{string} signs in with SAML through a response that carries no signing certificate")]
+async fn sign_in_with_saml_without_key_info(
+    world: &mut SurfaceWorld,
+    subject: String,
+) {
+    sign_in_with_saml_signer(
+        world,
+        subject,
+        "gw-all".to_string(),
+        AssertionLayout::SameStatement,
+        Signer::IdentityProviderWithoutKeyInfo,
+    )
+    .await;
+}
+
+#[when(
+    expr = "{string} signs in with SAML carrying the identity provider roles {string} through a response signed with a key it carries itself"
+)]
+async fn sign_in_with_saml_signed_by_an_embedded_key(
+    world: &mut SurfaceWorld,
+    subject: String,
+    roles: String,
+) {
+    sign_in_with_saml_signer(world, subject, roles, AssertionLayout::SameStatement, Signer::EmbeddedKey).await;
+}
+
+#[when(
+    expr = "{string} signs in with SAML carrying the identity provider roles {string} through a response signed with a certificate it carries itself"
+)]
+async fn sign_in_with_saml_signed_by_an_embedded_certificate(
+    world: &mut SurfaceWorld,
+    subject: String,
+    roles: String,
+) {
+    sign_in_with_saml_signer(world, subject, roles, AssertionLayout::SameStatement, Signer::EmbeddedCertificate).await;
+}
+
+#[when(
+    expr = "{string} signs in with SAML carrying the identity provider roles {string} through a response that wraps a signed error response around an unsigned assertion"
+)]
+async fn sign_in_with_saml_wrapping_a_signed_error_response(
+    world: &mut SurfaceWorld,
+    subject: String,
+    roles: String,
+) {
+    sign_in_with_saml_signer(world, subject, roles, AssertionLayout::SameStatement, Signer::WrappedErrorResponse).await;
+}
+
 async fn sign_in_with_saml_layout(
     world: &mut SurfaceWorld,
     subject: String,
     roles: String,
     layout: AssertionLayout,
+) {
+    sign_in_with_saml_signer(world, subject, roles, layout, Signer::IdentityProvider).await;
+}
+
+async fn sign_in_with_saml_signer(
+    world: &mut SurfaceWorld,
+    subject: String,
+    roles: String,
+    layout: AssertionLayout,
+    signer: Signer,
 ) {
     ensure_gateway_running(world).await;
     let roles: Vec<String> = roles
@@ -468,9 +536,15 @@ async fn sign_in_with_saml_layout(
         .infra
         .as_ref()
         .expect("the gateway runs");
-    let answer =
-        crate::bdd_support::saml_idp::sign_in(infra._temp_dir.path(), infra.gateway_port, &subject, &roles, layout)
-            .await;
+    let answer = crate::bdd_support::saml_idp::sign_in(
+        infra._temp_dir.path(),
+        infra.gateway_port,
+        &subject,
+        &roles,
+        layout,
+        signer,
+    )
+    .await;
     if let Some(session) = crate::bdd_support::http::handed_off_session(&answer.body) {
         world
             .dashboard_sessions
