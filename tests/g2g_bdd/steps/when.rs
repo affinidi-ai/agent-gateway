@@ -37,7 +37,7 @@ pub(crate) async fn send_a2a_request_through_transit_point(
         .expect_target_kind(agent_name, crate::bdd_support::actors::TargetActorKind::ManagedAgent);
     world.start().await;
     world
-        .remember_fabric_forward_baseline()
+        .remember_fabric_baselines()
         .await;
 
     let link = world
@@ -922,7 +922,7 @@ async fn send_over_one_legacy_sse_session(
 ) {
     world.start().await;
     world
-        .remember_fabric_forward_baseline()
+        .remember_fabric_baselines()
         .await;
     let (_, surface_id) = world.surface(surface_name);
     let route = world
@@ -1123,7 +1123,7 @@ pub async fn concurrent_mcp_echo_calls_sent_to_surface(
         .concurrent_responses
         .clear();
     world
-        .remember_fabric_forward_baseline()
+        .remember_fabric_baselines()
         .await;
 
     let calls = bodies
@@ -1174,7 +1174,7 @@ pub(crate) async fn send_rpc(
     let (_gw, surface_id) = world.surface(surface_name);
     let retry_transient_timeout = world.expects_allow_only_denial(gw_index, &surface_id);
     world
-        .remember_fabric_forward_baseline()
+        .remember_fabric_baselines()
         .await;
     let port = world
         .harness()
@@ -1237,7 +1237,7 @@ async fn send_raw_string(
 ) {
     let (_gw, surface_id) = world.surface(surface_name);
     world
-        .remember_fabric_forward_baseline()
+        .remember_fabric_baselines()
         .await;
     let port = world
         .harness()

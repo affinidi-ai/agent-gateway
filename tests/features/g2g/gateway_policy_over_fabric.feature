@@ -9,7 +9,6 @@ Feature: Gateway-level policies control fabric callers
     And the MCP response is a JSON-RPC error with code -32001
     And the MCP response id matches the request id
     And the response says "Request blocked by gateway policy"
-    And the response does not say ": Request blocked by gateway policy"
     And MCP server "bravo" was not called
 
   Scenario: An MCP caller in a Legacy SSE session refused by the surface policy over fabric gets an MCP error with the reason

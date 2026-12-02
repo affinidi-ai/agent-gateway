@@ -909,7 +909,7 @@ impl G2gWorld {
         }
     }
 
-    pub async fn remember_fabric_forward_baseline(&mut self) {
+    pub async fn remember_fabric_baselines(&mut self) {
         let Some(harness) = self.harness.as_ref() else {
             self.fabric_forward_baseline
                 .clear();

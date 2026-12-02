@@ -289,12 +289,13 @@ async fn modern_fabric_response_passes_a_refusal_of_a_json_result() {
     let refusal = json!({"jsonrpc": "2.0", "id": "stream", "error": {
         "code": -32001, "message": "Response blocked", "data": {"code": "response_policy_denied"},
     }});
-    for (case, sse, refusal_status, refusal_body) in [
-        ("a JSON answer refused", false, 403, refusal.clone()),
-        ("an event stream refused", true, 403, refusal.clone()),
-        ("a JSON answer given a server error", false, 502, refusal.clone()),
-        ("a JSON answer given another client error", false, 400, refusal.clone()),
-        ("a JSON answer refused with a result", false, 403, message.clone()),
+    for (case, sse, refusal_status, refusal_body, sse_result_expected) in [
+        ("a JSON answer refused", false, 403, refusal.clone(), false),
+        ("an event stream refused", true, 403, refusal.clone(), false),
+        ("an event stream kept", true, 200, message.clone(), true),
+        ("a JSON answer given a server error", false, 502, refusal.clone(), false),
+        ("a JSON answer given another client error", false, 400, refusal.clone(), false),
+        ("a JSON answer refused with a result", false, 403, message.clone(), false),
     ] {
         let (content_type, wire_body) = if sse {
             ("text/event-stream", format!("data: {message}\n\n"))
@@ -342,17 +343,32 @@ async fn modern_fabric_response_passes_a_refusal_of_a_json_result() {
                 .unwrap();
             assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), refusal, "{case}");
         } else if sse {
-            assert!(
-                axum::body::to_bytes(
-                    response
-                        .expect(case)
-                        .into_body(),
-                    8192
-                )
-                .await
-                .is_err(),
-                "{case}"
-            );
+            use http_body_util::BodyExt;
+            let mut body = response
+                .expect(case)
+                .into_body();
+            let mut result_frames = 0;
+            let mut ended_in_error = false;
+            while let Some(frame) = body.frame().await {
+                match frame {
+                    Ok(frame) => {
+                        if let Some(data) = frame.data_ref() {
+                            result_frames += usize::from(String::from_utf8_lossy(data).contains("\"result\""));
+                        }
+                    }
+                    Err(_) => {
+                        ended_in_error = true;
+                        break;
+                    }
+                }
+            }
+            if sse_result_expected {
+                assert!(!ended_in_error, "{case}");
+                assert_eq!(result_frames, 1, "{case}");
+            } else {
+                assert!(ended_in_error, "{case}");
+                assert_eq!(result_frames, 0, "{case}");
+            }
         } else {
             assert!(response.is_err(), "{case}");
         }
