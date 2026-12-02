@@ -411,7 +411,8 @@ sending gateway exports, which the message carries beside it. That holds for an 
 sends its Managed Agent a fresh 32 hex trace id while its own records keep the one it continued.
 The Managed Agent receives exactly one `X-Gateway-Trace-Id`, the receive's own, and none of the
 `traceparent`, `tracestate` or `X-Gateway-Trace-Id` headers the Fabric message carries, in any
-spelling, so neither the caller nor the sending gateway chooses a trace id it receives.
+spelling, so neither the caller nor the sending gateway chooses a trace id it receives in a
+header. An MCP body's `params._meta` reaches it as the message carries it, `traceparent` included.
 
 A Transit Point continues the trace of the transit token it verified, whether or not it requires
 one, with `trace_source` `transit_token`. The managed agent's `traceparent` gives the parent span
