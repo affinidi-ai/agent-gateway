@@ -46,9 +46,10 @@ without an id is not a notification and gets `null`. A surface policy's message 
 `: <deny_reason>` when the policy itself sets one; a surface policy that sets none, defines no
 `allow` or has no engine loaded adds nothing, though the gateway still records its own reason for
 the decision. A gateway-level refusal (appliance-wide or per-gateway, the [gateway caller
-rule](#gateway-caller-rule) included) and the appliance-wide Agent Surface plane add no reason,
-as on direct requests; the gateway records its own text and a gateway policy's `deny_reason` in
-the audit only. A policy that could not be evaluated adds nothing. Any other request refused by
+rule](#gateway-caller-rule) included) adds no reason, as on direct requests. The appliance-wide
+Agent Surface plane adds no reason over Fabric, while a direct `tools/call` it refuses carries
+the plane's text after the tool error. The gateway records its own text and a gateway policy's
+`deny_reason` in the audit only. A policy that could not be evaluated adds nothing. Any other request refused by
 policy on Fabric receive (any request on an A2A or AP2 surface, a `tools/call` included, or an MCP
 object that is neither a JSON-RPC request nor a `tools/call`) gets a `403` with the message
 alone, except that a surface policy's `403` also carries its deny reason. An MCP batch or a body
