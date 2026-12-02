@@ -2749,6 +2749,7 @@ async fn enrich_and_evaluate_surface_policies(
                     caller_body_json.as_ref(),
                     None,
                     None,
+                    surface.tenant_id.as_deref(),
                     // Caller leg: skip the TR-extension / identity-credential
                     // cross-check so a payload carrying a TR extension without a
                     // matching identity credential still surfaces `provider_did`
@@ -2809,6 +2810,7 @@ async fn enrich_and_evaluate_surface_policies(
                     body_json.as_ref(),
                     Some(&card_json),
                     Some(manager.as_ref()),
+                    surface.tenant_id.as_deref(),
                     true,
                 )
                 .await;
@@ -2940,8 +2942,14 @@ async fn enrich_and_evaluate_surface_policies(
             policy_agent_card(surface, config_id).await
         };
         channel_info!(config_id, "GW2: Agent card obtained: {}", card_json.is_some());
-        let agent_ctx =
-            crate::policies::build_agent_context(body_ref, card_json.as_ref(), tr_manager.as_deref(), true).await;
+        let agent_ctx = crate::policies::build_agent_context(
+            body_ref,
+            card_json.as_ref(),
+            tr_manager.as_deref(),
+            surface.tenant_id.as_deref(),
+            true,
+        )
+        .await;
         channel_info!(config_id, "GW2: Agent context built: trust_verification={:?}", agent_ctx.trust_verification);
 
         // Build HTTP headers map (filter sensitive headers)

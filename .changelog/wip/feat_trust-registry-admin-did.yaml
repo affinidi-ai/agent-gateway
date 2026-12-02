@@ -39,7 +39,15 @@ changes:
       title: Send each trust registry request over that registry's own connection
       description: >-
         Check access, record listing, the Trust Recorder and Trust Check now address a stored
-        trust registry by its id, and an Issuer's records go only to a registry of its own tenant
-        or an appliance-wide one. Before, a registry DID that several tenants had added could be
-        reached over whichever tenant's connection was found first, signed as that tenant's DID.
+        trust registry by its id. An Issuer's records, a policy's recognition queries and the
+        names published as reference fields go only to a registry of the Issuer's or surface's
+        tenant, else an appliance-wide one, else over a temporary connection. Before, a registry
+        DID that several tenants had added could be reached over whichever tenant's connection was
+        found first, signed as that tenant's DID, and a temporary connection gave way to it.
+    - timestamp: '2026-12-02T18:30:00Z'
+      title: Refuse management routes that are mounted without a permission check
+      description: >-
+        The mediator, Issuer, Authority and MCP proxy routes now refuse every request with 403
+        when the gateway has no user store to check permissions against, as the other management
+        routes already did. Before, they were served without a permission check in that case.
   breaking: []

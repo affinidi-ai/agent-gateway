@@ -3503,6 +3503,10 @@ async fn proxy_charged_request(
                 state
                     .trust_registry_listener_manager
                     .as_deref(),
+                state
+                    .surface
+                    .tenant_id
+                    .as_deref(),
                 // Caller leg: skip the TR-extension / identity-credential cross-check
                 // so a payload that carries a TR extension without a matching identity
                 // credential still surfaces its TR fields to OPA / Trust Check.
@@ -5943,6 +5947,10 @@ async fn proxy_charged_request(
                         Some(&card_json),
                         state
                             .trust_registry_listener_manager
+                            .as_deref(),
+                        state
+                            .surface
+                            .tenant_id
                             .as_deref(),
                         true,
                     )
@@ -12162,6 +12170,10 @@ async fn handle_fabric_request_inner(
                     state
                         .trust_registry_listener_manager
                         .as_deref(),
+                    state
+                        .surface
+                        .tenant_id
+                        .as_deref(),
                     // Caller leg (GW2 fabric receive): skip the cross-check.
                     false,
                 )
@@ -12382,6 +12394,10 @@ async fn handle_fabric_request_inner(
                 fabric_card_json.as_ref(),
                 state
                     .trust_registry_listener_manager
+                    .as_deref(),
+                state
+                    .surface
+                    .tenant_id
                     .as_deref(),
                 true,
             )
@@ -16009,6 +16025,10 @@ async fn evaluate_mcp_proxy_opa_policies(
                 None,
                 state
                     .trust_registry_listener_manager
+                    .as_deref(),
+                state
+                    .surface
+                    .tenant_id
                     .as_deref(),
                 // Caller leg: skip the TR-extension / identity-credential
                 // cross-check so a payload carrying a TR extension without a
@@ -25226,12 +25246,14 @@ allow if {
                 super::super::claims_of_the_body(false, Some(&body)),
                 Some(&card),
                 None,
+                None,
                 true,
             )
             .await;
             let identified = crate::policies::build_agent_context(
                 super::super::claims_of_the_body(true, Some(&body)),
                 Some(&card),
+                None,
                 None,
                 true,
             )

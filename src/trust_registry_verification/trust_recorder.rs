@@ -291,7 +291,7 @@ pub async fn apply_trust_recorder(
     let publisher = ReferenceFieldPublisher::global();
     for (tr_did, value) in &fields {
         publisher
-            .publish(tr_manager.as_ref(), tr_did, value)
+            .publish(tr_manager.as_ref(), tr_did, tenant_id, value)
             .await;
     }
     statuses

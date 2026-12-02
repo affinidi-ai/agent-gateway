@@ -760,7 +760,10 @@ absent on both legs; match such a DID by `did`. Both carry how the DID was estab
 | `input.extension_identity.verified`, `input.agent.did_verified` | `true` / `false` | Boolean projection: everything but `unverified` is verified. |
 
 `input.agent.trust_verification` is `true` when every Trust Registry recognition query for
-`input.agent.did` passed, `false` when one did not, and absent without Trust Registry data. On
+`input.agent.did` passed, `false` when one did not, and absent without Trust Registry data. The
+queries go to the registry the trust-registry extension names, among the surface's tenant's
+registries, else an appliance-wide one, else over a temporary connection; never over another
+tenant's registry connection. On
 the caller leg, `input.agent.did` and the Trust Registry fields beside it come from the request
 body's trust-registry extension, so a policy that requires the caller to be recognised also
 requires `input.agent.did_verified == true`: the recognised DID is then the caller identity the
@@ -1222,7 +1225,13 @@ be a `did:web` (its document fetched through the Strict guard) or a `did:peer`, 
 list a DIDComm endpoint, and every endpoint must be `http`, `https`, `ws` or `wss` with a host the
 Strict policy allows at every address it resolves to (`egress::vet_strict`). A refused add answers
 `400` with a fixed message that never names the address; the reason is logged. A DNS answer that
-changes after the check is not covered, as the SDK resolves the host again. `AG_ALLOW_LOCAL_OOB`
+changes between the check and the connection is not covered: the SDK opens its HTTP and
+WebSocket connections to the mediator itself, with its own DNS lookup and no way to take the
+vetted addresses, as it does for every mediator it reaches (Fabric and connection-point
+registries too). Closing that needs the SDK to connect through a resolver such as
+`affinidi-net-guard`'s `GuardedResolver`. Until then the check refuses a mediator that lists an
+internal address, and a rebinding attack needs a DNS name the attacker controls and a user
+allowed to add trust registries. `AG_ALLOW_LOCAL_OOB`
 lifts the address check for local development, as it does for OOB invitation URLs; never set it in
 production.
 

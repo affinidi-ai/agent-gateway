@@ -334,18 +334,6 @@ impl TrustRegistryConnection {
     ) -> bool {
         self.main_did.as_deref() == Some(did) || self.registry_did == did
     }
-
-    /// Whether `other` is addressed to the same trust registry.
-    fn serves_same_registry(
-        &self,
-        other: &TrustRegistryConnection,
-    ) -> bool {
-        self.serves(&other.registry_did)
-            || other
-                .main_did
-                .as_deref()
-                .is_some_and(|did| self.serves(did))
-    }
 }
 
 /// Which trust registry a request goes to.
@@ -353,11 +341,12 @@ impl TrustRegistryConnection {
 pub enum RegistryAddress<'a> {
     /// The stored registry with this id, over its own connection only.
     Stored(&'a str),
-    /// The registry with this DID: a stored registry's connection when one
-    /// serves it, else a temporary one. Only TRQP queries reach a registry
-    /// reached by admin DID this way, since everything else it is sent is
-    /// signed as the DID of the tenant that added it.
-    Did(&'a str),
+    /// The registry with this DID, for a resource of `tenant_id`: the tenant's
+    /// own stored registry with that DID, else an appliance-wide one, else a
+    /// temporary connection. Never another tenant's registry, whose connection
+    /// signs as that tenant's DID. Only TRQP queries reach a registry reached
+    /// by admin DID this way.
+    Did { did: &'a str, tenant_id: Option<&'a str> },
 }
 
 impl std::fmt::Display for RegistryAddress<'_> {
@@ -367,7 +356,7 @@ impl std::fmt::Display for RegistryAddress<'_> {
     ) -> std::fmt::Result {
         match self {
             Self::Stored(id) => write!(f, "trust registry '{id}'"),
-            Self::Did(did) => write!(f, "trust registry {did}"),
+            Self::Did { did, .. } => write!(f, "trust registry {did}"),
         }
     }
 }
@@ -1786,29 +1775,17 @@ impl TrustRegistryListenerManager {
 
     /// Store `connection` under its registry id, closing any connection it
     /// replaces and stopping that connection's reader, and return the
-    /// connection that now serves its registry. A stored registry's connection
-    /// also replaces the temporary connections to the same registry DID, and a
-    /// temporary connection is closed instead when a stored registry's
-    /// connection already serves that DID. Refused, and the connection closed,
-    /// while the node is Standby or the registry is deleted.
+    /// connection that now serves its registry. A temporary connection and a
+    /// stored registry's connection to the same registry DID live side by
+    /// side: the stored registries decide which one a request uses, and a
+    /// stored registry's connection signs as the DID of its own tenant.
+    /// Refused, and the connection closed, while the node is Standby or the
+    /// registry is deleted.
     async fn install_connection(
         &self,
         connection: TrustRegistryConnection,
     ) -> Result<TrustRegistryConnection, TrustRegistryError> {
         let ownership = self.ownership.lock().await;
-        if connection.is_temporary
-            && let Some(stored) = self
-                .connections
-                .read()
-                .await
-                .values()
-                .find(|other| !other.is_temporary && other.serves_same_registry(&connection))
-                .cloned()
-        {
-            drop(ownership);
-            connection.close().await;
-            return Ok(stored);
-        }
         let refusal = if !self.is_active() {
             Some(TrustRegistryError::NoConnection(STANDBY_REFUSAL.to_string()))
         } else if !connection.is_temporary
@@ -1826,33 +1803,19 @@ impl TrustRegistryListenerManager {
             return Err(refusal);
         }
 
-        let displaced = {
-            let mut connections = self.connections.write().await;
-            let mut displaced: Vec<TrustRegistryConnection> = connections
-                .values()
-                .filter(|other| {
-                    other.is_temporary
-                        && other.trust_registry_id != connection.trust_registry_id
-                        && other.serves_same_registry(&connection)
-                })
-                .cloned()
-                .collect();
-            for other in &displaced {
-                connections.remove(&other.trust_registry_id);
-            }
-            displaced.extend(
-                connections.insert(
-                    connection
-                        .trust_registry_id
-                        .clone(),
-                    connection.clone(),
-                ),
+        let displaced = self
+            .connections
+            .write()
+            .await
+            .insert(
+                connection
+                    .trust_registry_id
+                    .clone(),
+                connection.clone(),
             );
-            displaced
-        };
         drop(ownership);
 
-        for replaced in displaced {
+        if let Some(replaced) = displaced {
             self.stop_reader(&replaced.trust_registry_id)
                 .await;
             replaced.close().await;
@@ -1861,12 +1824,14 @@ impl TrustRegistryListenerManager {
         Ok(connection)
     }
 
-    /// Look up a stored trust registry by DID (checks main_did, registry_did, did).
-    /// Without a store no registry is stored; a store that cannot be read is an
-    /// error, so a stored registry is never taken for a public one.
+    /// The stored registry `did` names for a resource of `tenant_id`, as
+    /// [`registry_for_tenant`] picks it. Without a store no registry is stored;
+    /// a store that cannot be read is an error, so a stored registry is never
+    /// taken for a public one.
     async fn find_stored_trust_registry(
         &self,
         did: &str,
+        tenant_id: Option<&str>,
     ) -> Result<Option<super::types::TrustRegistry>, TrustRegistryError> {
         let store = self.store.read().await;
         let Some(store) = store.as_ref() else {
@@ -1879,13 +1844,7 @@ impl TrustRegistryListenerManager {
                 warn!("Failed to query trust registry store for DID '{}': {}", did, e);
                 TrustRegistryError::ConnectionError(format!("the trust registry store could not be read: {}", e))
             })?;
-        Ok(registries
-            .into_iter()
-            .find(|tr| {
-                tr.main_did.as_deref() == Some(did)
-                    || tr.registry_did.as_deref() == Some(did)
-                    || tr.did.as_deref() == Some(did)
-            }))
+        Ok(registry_for_tenant(registries, did, tenant_id))
     }
 
     /// The id of the stored registry `did` names for a resource of `tenant_id`:
@@ -1906,23 +1865,7 @@ impl TrustRegistryListenerManager {
             .map_err(|e| {
                 TrustRegistryError::ConnectionError(format!("the trust registry store could not be read: {e}"))
             })?;
-        let named: Vec<_> = registries
-            .into_iter()
-            .filter(|tr| {
-                tr.main_did.as_deref() == Some(did)
-                    || tr.registry_did.as_deref() == Some(did)
-                    || tr.did.as_deref() == Some(did)
-            })
-            .collect();
-        let owned = |owner: Option<&str>| {
-            named
-                .iter()
-                .find(|tr| tr.tenant_id.as_deref() == owner)
-                .map(|tr| tr.id.clone())
-        };
-        Ok(tenant_id
-            .and_then(|tenant| owned(Some(tenant)))
-            .or_else(|| owned(None)))
+        Ok(registry_for_tenant(registries, did, tenant_id).map(|tr| tr.id))
     }
 
     /// The stored record of `trust_registry_id`.
@@ -2559,68 +2502,41 @@ impl TrustRegistryListenerManager {
         Self::await_build(pending, Some(deadline)).await
     }
 
-    /// The live client addressed to `trust_registry_did`, or the one the owner
-    /// builds for it by `deadline`: from the stored registry with that DID, or a
-    /// temporary connection when no stored registry has it. Only a TRQP query
-    /// is sent to a registry reached by admin DID this way.
+    /// The live client of the registry `trust_registry_did` names for a
+    /// resource of `tenant_id`, or the one the owner builds for it by
+    /// `deadline`: from the stored registry [`registry_for_tenant`] picks, or a
+    /// temporary connection when it picks none. Only a TRQP query is sent to a
+    /// registry reached by admin DID this way.
     async fn connection_for_did(
         &self,
         trust_registry_did: &str,
+        tenant_id: Option<&str>,
         operation: &RegistryOperation<'_>,
         deadline: Instant,
     ) -> BuildOutcome {
-        let refuse_admin_did = |transport_kind: RegistryTransportKind| {
-            (transport_kind == RegistryTransportKind::AdminDid && !operation.is_trqp_query()).then(|| {
-                TrustRegistryError::Unsupported(format!(
-                    "trust registry {trust_registry_did} is reached by admin DID, so only its id addresses it"
-                ))
-            })
-        };
-        let live = self
-            .connections
-            .read()
-            .await
-            .values()
-            .find(|c| !c.is_temporary && c.serves(trust_registry_did))
-            .cloned();
-        if let Some(connection) = live {
-            if let Some(refusal) = refuse_admin_did(connection.transport.kind()) {
-                return Err(refusal);
-            }
-            if self
-                .is_marked_failed(&connection.trust_registry_id)
-                .await?
-            {
-                return Err(marked_failed(&connection.trust_registry_id));
-            }
-            return Ok(connection);
-        }
-        let pending = match self
-            .find_stored_trust_registry(trust_registry_did)
+        if let Some(registry) = self
+            .find_stored_trust_registry(trust_registry_did, tenant_id)
             .await?
         {
-            Some(registry) if registry.connection_status == TrustRegistryConnectionStatus::Failed => {
-                return Err(marked_failed(&registry.id));
+            if registry.transport == RegistryTransportKind::AdminDid && !operation.is_trqp_query() {
+                return Err(TrustRegistryError::Unsupported(format!(
+                    "trust registry {trust_registry_did} is reached by admin DID, so only its id addresses it"
+                )));
             }
-            Some(registry) => {
-                if let Some(refusal) = refuse_admin_did(registry.transport) {
-                    return Err(refusal);
-                }
-                self.request_build(BuildKey::Stored(registry.id), BuildPlan::Stored { allow_failed: false }, None)
-                    .await?
-            }
-            None => {
-                let key = BuildKey::Temporary(trust_registry_did.to_string());
-                if let Some(temporary) = self
-                    .current_connection(&key)
-                    .await
-                {
-                    return Ok(temporary);
-                }
-                self.request_build(key, BuildPlan::Temporary, None)
-                    .await?
-            }
-        };
+            return self
+                .connection_for_stored(&registry.id, deadline)
+                .await;
+        }
+        let key = BuildKey::Temporary(trust_registry_did.to_string());
+        if let Some(temporary) = self
+            .current_connection(&key)
+            .await
+        {
+            return Ok(temporary);
+        }
+        let pending = self
+            .request_build(key, BuildPlan::Temporary, None)
+            .await?;
         Self::await_build(pending, Some(deadline)).await
     }
 
@@ -2756,8 +2672,8 @@ impl TrustRegistryListenerManager {
                 self.connection_for_stored(trust_registry_id, deadline)
                     .await?
             }
-            RegistryAddress::Did(trust_registry_did) => {
-                self.connection_for_did(trust_registry_did, operation, deadline)
+            RegistryAddress::Did { did, tenant_id } => {
+                self.connection_for_did(did, tenant_id, operation, deadline)
                     .await?
             }
         };
@@ -3247,6 +3163,37 @@ async fn vet_mediator_did_inner(
 ///   extracts the `dm` service endpoint.
 ///
 /// The mediator DID is resolved from the discovered service endpoint.
+/// The registry among `registries` that `did` names for a resource of
+/// `tenant_id`: the tenant's own registry with that DID, else an
+/// appliance-wide one. Never another tenant's, whose connection signs as that
+/// tenant's DID.
+fn registry_for_tenant(
+    registries: Vec<super::types::TrustRegistry>,
+    did: &str,
+    tenant_id: Option<&str>,
+) -> Option<super::types::TrustRegistry> {
+    let mut named: Vec<_> = registries
+        .into_iter()
+        .filter(|tr| {
+            tr.main_did.as_deref() == Some(did)
+                || tr.registry_did.as_deref() == Some(did)
+                || tr.did.as_deref() == Some(did)
+        })
+        .collect();
+    let position = tenant_id
+        .and_then(|tenant| {
+            named
+                .iter()
+                .position(|tr| tr.tenant_id.as_deref() == Some(tenant))
+        })
+        .or_else(|| {
+            named
+                .iter()
+                .position(|tr| tr.tenant_id.is_none())
+        })?;
+    Some(named.swap_remove(position))
+}
+
 async fn resolve_mediator_from_did(did: &str) -> Result<(String, String), TrustRegistryError> {
     let did_doc: serde_json::Value = if did.starts_with("did:web:") {
         resolve_did_web_document(did).await?
@@ -3779,7 +3726,10 @@ mod tests {
         let query = any_query();
         let result = mgr
             .send_with_reconnect(
-                RegistryAddress::Did("did:example:registry"),
+                RegistryAddress::Did {
+                    did: "did:example:registry",
+                    tenant_id: None,
+                },
                 &RegistryOperation::QueryAuthorization(&query),
                 Duration::from_secs(1),
             )
@@ -3989,7 +3939,10 @@ mod tests {
         let started = Instant::now();
         let result = mgr
             .send_with_reconnect(
-                RegistryAddress::Did(&registry_did_of(&registry)),
+                RegistryAddress::Did {
+                    did: &registry_did_of(&registry),
+                    tenant_id: None,
+                },
                 &RegistryOperation::QueryAuthorization(&query),
                 Duration::from_millis(300),
             )
@@ -4067,7 +4020,7 @@ mod tests {
         super::super::test_builds::install(&did, vec![super::super::test_builds::Outcome::Connect]);
 
         let result = mgr
-            .connection_for_did(&did, &any_trqp(), soon())
+            .connection_for_did(&did, None, &any_trqp(), soon())
             .await;
 
         assert!(matches!(result, Err(TrustRegistryError::ConnectionError(_))), "got {:?}", result.err());
@@ -4081,7 +4034,7 @@ mod tests {
         super::super::test_builds::install(&did, vec![super::super::test_builds::Outcome::Connect]);
 
         let connection = mgr
-            .connection_for_did(&did, &any_trqp(), soon())
+            .connection_for_did(&did, None, &any_trqp(), soon())
             .await
             .expect("a temporary connection is built");
 
@@ -4100,7 +4053,7 @@ mod tests {
             .map(|_| {
                 let (mgr, did) = (mgr.clone(), did.clone());
                 tokio::spawn(async move {
-                    mgr.connection_for_did(&did, &any_trqp(), soon())
+                    mgr.connection_for_did(&did, None, &any_trqp(), soon())
                         .await
                 })
             })
@@ -4130,34 +4083,98 @@ mod tests {
         );
     }
 
+    /// A stored registry with `did`, owned by `tenant_id`, whose connection is live.
+    async fn live_registry_of(
+        mgr: &TrustRegistryListenerManager,
+        store: &super::super::FileSystemTrustRegistryStore,
+        did: &str,
+        tenant_id: Option<&str>,
+    ) -> TrustRegistryConnection {
+        let mut registry = stored_registry(Some("did:example:gateway"), Some("did:example:mediator"));
+        registry.registry_did = Some(did.to_string());
+        registry.tenant_id = tenant_id.map(str::to_string);
+        registry.connection_status = TrustRegistryConnectionStatus::Connected;
+        store
+            .create(&registry)
+            .await
+            .expect("create");
+        mgr.install_connection(connection_to(&registry.id, did).await)
+            .await
+            .expect("an Active node installs")
+    }
+
     #[tokio::test]
-    async fn a_stored_registry_replaces_the_temporary_connection_to_its_did() {
+    async fn a_did_reaches_the_tenants_own_registry_else_an_appliance_wide_one_never_another_tenants() {
+        let (mgr, store, _dir) = owned_manager(60).await;
+        let did = format!("did:example:shared-{}", uuid::Uuid::new_v4());
+        let tenant_b = live_registry_of(&mgr, &store, &did, Some("tenant-b")).await;
+        super::super::test_builds::install(&did, vec![super::super::test_builds::Outcome::Connect]);
+        let reached = |tenant: Option<&'static str>| {
+            let (mgr, did) = (mgr.clone(), did.clone());
+            async move {
+                mgr.connection_for_did(&did, tenant, &any_trqp(), soon())
+                    .await
+                    .expect("the DID is served")
+            }
+        };
+
+        assert_eq!(
+            reached(Some("tenant-b"))
+                .await
+                .trust_registry_id,
+            tenant_b.trust_registry_id
+        );
+        let for_tenant_a = reached(Some("tenant-a")).await;
+        assert!(for_tenant_a.is_temporary, "another tenant's connection is never used");
+        assert!(
+            reached(None)
+                .await
+                .is_temporary,
+            "nor for an appliance-wide resource"
+        );
+        assert_eq!(super::super::test_builds::calls(&did), 1, "one temporary connection serves both");
+
+        let appliance_wide = live_registry_of(&mgr, &store, &did, None).await;
+        assert_eq!(
+            reached(Some("tenant-a"))
+                .await
+                .trust_registry_id,
+            appliance_wide.trust_registry_id,
+            "an appliance-wide registry serves a tenant without its own"
+        );
+        assert_eq!(
+            reached(None)
+                .await
+                .trust_registry_id,
+            appliance_wide.trust_registry_id
+        );
+        assert_eq!(
+            reached(Some("tenant-b"))
+                .await
+                .trust_registry_id,
+            tenant_b.trust_registry_id
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stored_registrys_connection_leaves_the_temporary_connection_to_its_did_open() {
         let mgr = test_manager();
         let did = format!("did:example:public-{}", uuid::Uuid::new_v4());
-        let temporary = temporary_connection_to(&did).await;
-        let pending = temporary
-            .register_waiter("thread-1".to_string())
-            .await;
-        mgr.install_connection(temporary.clone())
+        let temporary = mgr
+            .install_connection(temporary_connection_to(&did).await)
             .await
             .expect("an Active node installs");
 
-        let stored = connection_to("tr-1", &did).await;
-        mgr.install_connection(stored.clone())
+        mgr.install_connection(connection_to("tr-1", &did).await)
             .await
             .expect("an Active node installs");
 
-        assert!(pending.await.is_err(), "the temporary connection is closed");
         assert!(
             connection_of(&mgr, &temporary.trust_registry_id)
                 .await
-                .is_none()
+                .is_some_and(|current| current.is_same_client(&temporary)),
+            "tenants without a registry of their own keep using the temporary connection"
         );
-        let found = mgr
-            .connection_for_did(&did, &any_trqp(), soon())
-            .await
-            .expect("the DID is served");
-        assert!(found.is_same_client(&stored), "queries for the DID use the stored registry's client");
     }
 
     #[tokio::test]
@@ -4169,7 +4186,7 @@ mod tests {
         super::super::test_builds::install(&did, vec![super::super::test_builds::Outcome::Connect]);
 
         let connection = mgr
-            .connection_for_did(&did, &any_trqp(), soon())
+            .connection_for_did(&did, None, &any_trqp(), soon())
             .await
             .expect("rebuilt");
 
@@ -4188,7 +4205,7 @@ mod tests {
         super::super::test_builds::install(&did, vec![super::super::test_builds::Outcome::Connect]);
 
         let result = mgr
-            .connection_for_did(&did, &any_trqp(), soon())
+            .connection_for_did(&did, None, &any_trqp(), soon())
             .await;
 
         assert!(matches!(result, Err(TrustRegistryError::NoConnection(_))), "got {:?}", result.err());
@@ -4205,7 +4222,7 @@ mod tests {
             .await
             .expect("installed");
         assert!(
-            mgr.connection_for_did(&did, &any_trqp(), soon())
+            mgr.connection_for_did(&did, None, &any_trqp(), soon())
                 .await
                 .is_ok()
         );
@@ -4217,7 +4234,7 @@ mod tests {
                 .unwrap()
         );
         let result = mgr
-            .connection_for_did(&did, &any_trqp(), soon())
+            .connection_for_did(&did, None, &any_trqp(), soon())
             .await;
 
         assert!(matches!(result, Err(TrustRegistryError::NoConnection(_))), "got {:?}", result.err());
@@ -4449,7 +4466,7 @@ mod tests {
         mgr.deactivate();
 
         let query = mgr
-            .connection_for_did(&did, &any_trqp(), soon())
+            .connection_for_did(&did, None, &any_trqp(), soon())
             .await;
         let reconnect = mgr
             .reconnect(&registry.id)
@@ -4730,8 +4747,15 @@ mod tests {
     #[tokio::test]
     async fn only_a_trqp_query_reaches_a_registry_reached_by_admin_did_through_its_did() {
         let (mgr, store, _dir) = owned_manager(60).await;
-        let registry = stored_with_identity(&store, TrustRegistryConnectionStatus::Connected).await;
-        let mut admin = connection_to(&registry.id, "did:example:admin-registry").await;
+        let mut registry = stored_with_identity(&store, TrustRegistryConnectionStatus::Connected).await;
+        registry.transport = RegistryTransportKind::AdminDid;
+        assert!(
+            crate::trust_registries::store::overwrite(store.as_ref(), &registry)
+                .await
+                .unwrap()
+        );
+        let did = registry_did_of(&registry);
+        let mut admin = connection_to(&registry.id, &did).await;
         admin.transport =
             RegistryTransport::AdminDid(super::super::test_builds::admin_did_signer("did:example:gateway"));
         mgr.install_connection(admin)
@@ -4740,7 +4764,7 @@ mod tests {
 
         let listing = RegistryOperation::ListRecords(RecordPage::default());
         match mgr
-            .connection_for_did("did:example:admin-registry", &listing, soon())
+            .connection_for_did(&did, None, &listing, soon())
             .await
         {
             Err(TrustRegistryError::Unsupported(_)) => {}
@@ -4750,7 +4774,7 @@ mod tests {
 
         let query = any_query();
         let reached = mgr
-            .connection_for_did("did:example:admin-registry", &RegistryOperation::QueryRecognition(&query), soon())
+            .connection_for_did(&did, None, &RegistryOperation::QueryRecognition(&query), soon())
             .await
             .expect("a TRQP query is served");
         assert_eq!(reached.trust_registry_id, registry.id);
@@ -4899,7 +4923,7 @@ mod tests {
             .expect("an Active node installs");
 
         let result = mgr
-            .connection_for_did(&did, &any_trqp(), soon())
+            .connection_for_did(&did, None, &any_trqp(), soon())
             .await;
 
         assert!(
@@ -4912,29 +4936,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_temporary_connection_is_closed_when_a_stored_registry_already_serves_its_did() {
+    async fn a_temporary_connection_is_installed_beside_a_stored_registrys_connection_to_its_did() {
         let mgr = test_manager();
         let did = format!("did:example:public-{}", uuid::Uuid::new_v4());
-        let stored = connection_to("tr-1", &did).await;
-        mgr.install_connection(stored.clone())
+        let stored = mgr
+            .install_connection(connection_to("tr-1", &did).await)
             .await
             .expect("an Active node installs");
         let temporary = temporary_connection_to(&did).await;
-        let pending = temporary
-            .register_waiter("thread-1".to_string())
-            .await;
 
         let serving = mgr
             .install_connection(temporary.clone())
             .await
-            .expect("the stored connection serves the DID");
+            .expect("an Active node installs");
 
-        assert!(serving.is_same_client(&stored));
-        assert!(pending.await.is_err(), "the temporary connection is closed");
+        assert!(serving.is_same_client(&temporary), "a stored registry's connection is never handed out instead");
         assert!(
-            connection_of(&mgr, &temporary.trust_registry_id)
+            connection_of(&mgr, "tr-1")
                 .await
-                .is_none()
+                .is_some_and(|current| current.is_same_client(&stored))
         );
     }
 

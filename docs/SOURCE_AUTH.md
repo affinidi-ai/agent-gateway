@@ -2757,6 +2757,9 @@ A reference field is shared by every writer for its type and id, so gateways tha
 publish different names for the same Authority overwrite each other, and the last write
 wins. Fields are not create-only, so renaming an Authority or Issuer updates the name
 in every registry that already holds it.
+Each field goes to the registry its DID names for the tenant of the Issuer (for an Authority's
+field, of each Issuer using it) or of the surface: that tenant's registry, else an
+appliance-wide one, else a temporary connection, never another tenant's registry.
 A registry reached by admin DID has no reference fields: the publish is skipped there
 without sending anything, and the skip is not cached, so a registry added again under the
 same DID through its connection point gets its fields.

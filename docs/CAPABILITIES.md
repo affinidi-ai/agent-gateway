@@ -346,10 +346,14 @@ one listing reads. A listing that fails answers `502` with a generic message.
 A stored registry is addressed by its id. Check access, record listing, the Trust Recorder and
 Trust Check go to the registry they name by id, over its own connection. An Issuer's records go
 to the registry its `trust_registry_did` names among the Issuer's tenant's registries, else an
-appliance-wide one, never another tenant's. Anything else addressed by a registry DID is never
-sent over an admin DID connection, except a TRQP query, since every other request on it is
-signed as the DID of the tenant that added it. A registry reached by admin DID has no reference
-fields, so no names are published to it.
+appliance-wide one, never another tenant's. Everything else addressed by a registry DID, a
+policy's recognition queries and the names published as reference fields, follows the same
+rule for the tenant of the surface, Issuer or Authority it is for, and goes over a temporary
+connection under a throwaway DID when no registry qualifies. A stored registry's connection and
+a temporary one to the same registry DID live side by side, so one tenant's registry never
+answers for another. Over an admin DID connection only a TRQP query is sent this way, since every
+other request on it is signed as the DID of the tenant that added it. A registry reached by
+admin DID has no reference fields, so no names are published to it.
 
 See [`POLICY.md`](POLICY.md#trust-check) and
 [`SOURCE_AUTH.md`](SOURCE_AUTH.md#trust-recorder).

@@ -1962,15 +1962,13 @@ pub async fn create_identity_api_router(
             Router::new()
         };
 
-    let management_gate = |route: axum::routing::MethodRouter,
-                           feature: crate::rbac::Feature|
-     -> axum::routing::MethodRouter {
-        if let Some(storage) = passkey_storage_for_manager.as_ref() {
-            route.layer(crate::auth_manager::middleware::require_feature(storage.clone(), rbac_config.clone(), feature))
-        } else {
-            route
-        }
-    };
+    let management_guard = passkey_storage_for_manager
+        .as_ref()
+        .map(|storage| crate::auth_manager::middleware::RbacGuard::new(storage.clone(), rbac_config.clone()));
+    let management_gate =
+        |route: axum::routing::MethodRouter, feature: crate::rbac::Feature| -> axum::routing::MethodRouter {
+            crate::auth_manager::middleware::maybe_gate(management_guard.as_ref(), route, feature)
+        };
 
     // Create mediator routes if store is provided
     let mediator_router = if let Some(store) = mediator_store {

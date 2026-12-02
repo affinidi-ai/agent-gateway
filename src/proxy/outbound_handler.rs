@@ -3668,6 +3668,9 @@ async fn step_collect_trust_context(
         state
             .trust_registry_listener_manager
             .as_deref(),
+        ctx.surface
+            .tenant_id
+            .as_deref(),
         true,
     )
     .await;
@@ -4497,6 +4500,9 @@ async fn step_transit_point_opa_policy(
             card_json.as_ref(),
             state
                 .trust_registry_listener_manager
+                .as_deref(),
+            ctx.surface
+                .tenant_id
                 .as_deref(),
             true,
         )
