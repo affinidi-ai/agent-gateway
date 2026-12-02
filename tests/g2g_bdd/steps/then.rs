@@ -2314,7 +2314,11 @@ pub async fn surface_metrics_count_failures(
         let sum = |field: &str| {
             points
                 .iter()
-                .map(|point| point[field].as_u64().unwrap_or(0))
+                .map(|point| {
+                    point[field]
+                        .as_u64()
+                        .unwrap_or(0)
+                })
                 .sum::<u64>()
         };
         let (total, failed) = (sum("count"), sum("failed"));
