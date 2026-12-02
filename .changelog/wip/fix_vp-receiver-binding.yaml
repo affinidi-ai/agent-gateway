@@ -86,6 +86,15 @@ changes:
         user information or query parameters. It logs how many domains the proof named and, on
         Fabric, the receiving Connection Point DID.
   breaking:
+    - timestamp: '2026-12-02T13:00:00Z'
+      title: Remove require_addressed_presentations from Remote gateway records
+      description: >-
+        Every presentation received over Fabric must now name the receiving Connection Point,
+        whatever its issuer, so the `require_addressed_presentations` setting of a Remote gateway
+        record has no effect and is removed. `PUT /v1/gateways/{id}` still accepts the field and
+        ignores it, `GET` no longer returns it, and a stored record drops it when it is next
+        saved. Migration: remove the field from automation that sets it; relayed presentations
+        with no `domain`, or naming another receiver, are refused on every connection.
     - timestamp: '2026-12-01T12:00:00Z'
       title: Ignore is_vp_challenge_required and remove the presentation challenge store
       description: >-

@@ -1042,14 +1042,18 @@ impl LocalVerifier {
         // at least one, every proof's signature was verified above (one suite
         // per document), and the first is the holder proof in every shape the
         // gateway produces or accepts. The caller checks the domains against
-        // the receivers it expects and refuses any challenge, since this
-        // gateway issues none.
+        // the receivers it expects and refuses a challenge on any proof, since
+        // this gateway issues none.
         let proof = &proofs[0];
         let domains = proof_domains(proof)?;
-        let challenge = proof
-            .get("challenge")
-            .and_then(|c| c.as_str())
-            .map(String::from);
+        let challenge = proofs
+            .iter()
+            .find_map(|proof| proof.get("challenge"))
+            .map(|challenge| {
+                challenge
+                    .as_str()
+                    .map_or_else(|| challenge.to_string(), String::from)
+            });
 
         Ok(VpVerificationResult {
             holder_did,
