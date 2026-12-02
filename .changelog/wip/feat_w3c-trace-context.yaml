@@ -172,7 +172,7 @@ changes:
         Point also write a trace id they continue from X-Gateway-Trace-Id in this form, and no
         longer continue a braced or urn: one.
     - timestamp: '2026-11-23T14:00:00Z'
-      title: Send the Managed Agent one set of trace headers, sampled when the gateway starts the trace
+      title: Send the Managed Agent one traceparent, sampled when the gateway starts it
       description: >-
         An Access Point now sends its Managed Agent exactly one traceparent, naming the trace and
         the Access Point's own span, and exactly one X-Gateway-Trace-Id. It no longer passes on
