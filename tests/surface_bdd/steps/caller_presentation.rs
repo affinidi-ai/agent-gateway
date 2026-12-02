@@ -69,6 +69,28 @@ deny_reason := "the request carries no verified caller identity" if not allow
     ));
 }
 
+#[given("the Access Point has a policy that admits only credentials the caller issued itself")]
+fn access_point_admits_only_caller_issued_credentials(world: &mut SurfaceWorld) {
+    let issuer = serde_json::to_string(presentation_signer(world).did()).expect("a DID serializes");
+    let rego = format!(
+        r#"package surface.policy
+
+default allow := false
+
+allow if input.agent.identity_issuer_did == {issuer}
+
+deny_reason := "credential issuer not trusted" if not allow
+"#
+    );
+    world
+        .surface_config
+        .inbound_policy = Some(RequestPolicyFixture::new(
+        format!("bdd-inbound-issuer-policy-{}", uuid::Uuid::new_v4()),
+        "BDD inbound issuer policy",
+        rego,
+    ));
+}
+
 #[given("the caller's DID document lists its key for authentication only")]
 async fn caller_lists_key_for_authentication_only(world: &mut SurfaceWorld) {
     world.presentation_signer = Some(PresentationSigner::publish(&["authentication"]).await);

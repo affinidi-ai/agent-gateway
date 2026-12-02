@@ -42,7 +42,9 @@ changes:
         presentation, was kept beside a different DID the request body asserted in input.agent.did,
         so a gateway caller rule, surface policy, Access Point policy or caller-leg Trust Check that
         admits by DID and issuer could admit a DID the presentation did not prove. It is now set
-        only beside the DID the gateway resolved, on the direct path and Fabric receive. Upgrade
+        only beside the DID the gateway resolved, on the direct path and Fabric receive. The
+        Access Point policy now also gets the caller the gateway resolved in input.agent, with
+        did_verified and did_verification, as the surface policy already did. Upgrade
         note: a rule that admits callers by input.agent.did together with identity_issuer_did,
         without requiring input.agent.did_verified, now refuses a request whose body asserts a DID
         other than the presenter's.

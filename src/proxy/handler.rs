@@ -6087,6 +6087,7 @@ async fn proxy_charged_request(
         policy_input.payment = payment_context.clone();
         policy_input.identity_binding = identity_binding.clone();
         policy_input.trust_check_results = trust_check_results.clone();
+        policy_input.normalize_caller_did();
         let input_value = serde_json::to_value(&policy_input).unwrap_or_default();
 
         let inbound_policy_def_id = state
