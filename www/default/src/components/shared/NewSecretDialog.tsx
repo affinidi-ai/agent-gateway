@@ -1,0 +1,221 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { Alert, Button, Form, Modal, Spinner } from 'react-bootstrap';
+import { apiClient } from '../../api';
+import { getErrorMessage } from '../../utils/apiError';
+import { generateSecretValue, loadSecretTypes, DEFAULT_SECRET_TYPES } from '../../utils/secretForm';
+import { toSecretId } from '../../utils/stringUtils';
+import { showToast } from '../../utils/toaster';
+import { announceSecretsChanged, type SecretListEntry } from './useSecretList';
+
+interface NewSecretDialogProps {
+  testId: string;
+  /** The type the form starts with, when the gateway offers it. */
+  secretType?: string;
+  /** The tenant the new secret belongs to: a string for a tenant, otherwise none is sent. */
+  tenantId?: string | null;
+  onCreated: (secret: SecretListEntry) => void;
+  onClose: () => void;
+}
+
+function initialType(types: string[], preferred?: string): string {
+  if (preferred && types.includes(preferred)) return preferred;
+  return types.includes('General') ? 'General' : types[0];
+}
+
+/**
+ * Creates a secret without leaving the page: name, secret ID (from the name until edited),
+ * type and value. Keys pressed in it never reach the page's own shortcuts; Cmd/Ctrl+S creates.
+ */
+export const NewSecretDialog: React.FC<NewSecretDialogProps> = ({
+  testId,
+  secretType,
+  tenantId,
+  onCreated,
+  onClose,
+}) => {
+  const [types, setTypes] = useState<string[]>(DEFAULT_SECRET_TYPES);
+  const [type, setType] = useState(() => initialType(DEFAULT_SECRET_TYPES, secretType));
+  const typeTouchedRef = useRef(false);
+  const [name, setName] = useState('');
+  const [secretId, setSecretId] = useState('');
+  const [secretIdEdited, setSecretIdEdited] = useState(false);
+  const [value, setValue] = useState('');
+  const [reveal, setReveal] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const formRef = useRef<HTMLFormElement>(null);
+
+  useEffect(() => {
+    let current = true;
+    loadSecretTypes().then(loaded => {
+      if (!current) return;
+      setTypes(loaded);
+      if (!typeTouchedRef.current) setType(initialType(loaded, secretType));
+    });
+    return () => {
+      current = false;
+    };
+  }, [secretType]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      e.stopPropagation();
+      if ((e.metaKey || e.ctrlKey) && e.key === 's') {
+        e.preventDefault();
+        formRef.current?.requestSubmit();
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, []);
+
+  const effectiveId = secretIdEdited ? secretId : toSecretId(name);
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (saving) return;
+    if (!name.trim()) return setError('Enter a name for the secret.');
+    if (!effectiveId.trim()) return setError('Enter a secret ID.');
+    if (!value.trim()) return setError('Enter the secret value.');
+    setSaving(true);
+    setError('');
+    try {
+      const response = await apiClient.post<SecretListEntry>('/secrets/new', {
+        name: name.trim(),
+        secret_id: effectiveId.trim(),
+        value,
+        secret_type: type,
+        tags: [],
+        ...(typeof tenantId === 'string' ? { tenant_id: tenantId } : {}),
+      });
+      setValue('');
+      announceSecretsChanged();
+      showToast('success', `Secret "${response.data.name}" created`);
+      onCreated(response.data);
+      onClose();
+    } catch (err) {
+      setError(getErrorMessage(err, 'Couldn’t create the secret.'));
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Modal
+      show
+      onHide={() => !saving && onClose()}
+      centered
+      data-testid={testId}
+      aria-labelledby={`${testId}-title`}
+    >
+      <Form ref={formRef} onSubmit={submit} noValidate>
+        <Modal.Header closeButton={!saving}>
+          <Modal.Title id={`${testId}-title`} as="h5">
+            New secret
+          </Modal.Title>
+        </Modal.Header>
+        <Modal.Body>
+          {error && (
+            <Alert variant="danger" className="py-2 small" data-testid={`${testId}-error`}>
+              {error}
+            </Alert>
+          )}
+          <Form.Group className="mb-3" controlId={`${testId}-name`}>
+            <Form.Label className="fw-bold">
+              Name <span className="text-danger">*</span>
+            </Form.Label>
+            <Form.Control
+              autoFocus
+              value={name}
+              onChange={e => setName(e.target.value)}
+              placeholder="e.g. Billing API token"
+              data-testid={`${testId}-name`}
+            />
+          </Form.Group>
+          <Form.Group className="mb-3" controlId={`${testId}-id`}>
+            <Form.Label className="fw-bold">
+              Secret ID <span className="text-danger">*</span>
+            </Form.Label>
+            <Form.Control
+              value={effectiveId}
+              onChange={e => {
+                setSecretIdEdited(true);
+                setSecretId(e.target.value);
+              }}
+              data-testid={`${testId}-id`}
+            />
+            <Form.Text className="text-muted">
+              Surfaces refer to the secret by this ID. It can&apos;t be changed later.
+            </Form.Text>
+          </Form.Group>
+          <Form.Group className="mb-3" controlId={`${testId}-type`}>
+            <Form.Label className="fw-bold">Type</Form.Label>
+            <Form.Select
+              value={type}
+              onChange={e => {
+                typeTouchedRef.current = true;
+                setType(e.target.value);
+              }}
+              data-testid={`${testId}-type`}
+            >
+              {types.map(t => (
+                <option key={t} value={t}>
+                  {t}
+                </option>
+              ))}
+            </Form.Select>
+          </Form.Group>
+          <Form.Group controlId={`${testId}-value`}>
+            <Form.Label className="fw-bold">
+              Value <span className="text-danger">*</span>
+            </Form.Label>
+            <div className="d-flex gap-2">
+              <Form.Control
+                type={reveal ? 'text' : 'password'}
+                autoComplete="new-password"
+                spellCheck={false}
+                value={value}
+                onChange={e => setValue(e.target.value)}
+                placeholder="API key, password, token, etc."
+                data-testid={`${testId}-value`}
+              />
+              <Button
+                variant="outline-secondary"
+                onClick={() => setValue(generateSecretValue())}
+                data-testid={`${testId}-generate-button`}
+              >
+                Generate
+              </Button>
+            </div>
+            <Form.Check
+              className="mt-2 small"
+              id={`${testId}-reveal`}
+              label="Show the value you entered"
+              checked={reveal}
+              onChange={e => setReveal(e.target.checked)}
+              data-testid={`${testId}-reveal-checkbox`}
+            />
+          </Form.Group>
+        </Modal.Body>
+        <Modal.Footer>
+          <Button
+            variant="secondary"
+            onClick={onClose}
+            disabled={saving}
+            data-testid={`${testId}-cancel-button`}
+          >
+            Cancel
+          </Button>
+          <Button
+            type="submit"
+            variant="primary"
+            disabled={saving}
+            data-testid={`${testId}-create-button`}
+          >
+            {saving && <Spinner size="sm" className="me-2" aria-hidden="true" />}
+            Create secret
+          </Button>
+        </Modal.Footer>
+      </Form>
+    </Modal>
+  );
+};

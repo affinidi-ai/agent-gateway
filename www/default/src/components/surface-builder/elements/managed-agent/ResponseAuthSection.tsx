@@ -4,6 +4,7 @@ import FieldHelp from '../../../shared/FieldHelp';
 import { AppButton } from '../../../shared/AppButton';
 import InfoBanner from '../../../shared/InfoBanner';
 import AddResourceLink from '../../../shared/AddResourceLink';
+import AddSecretAction from '../_shared/AddSecretAction';
 import { deepLinks } from '../../../../utils/deepLinks';
 import type { CertificateKind, MtlsTrust } from '../../../../types';
 import { useOptionalSurfaceMeta } from '../../SurfaceMetaContext';
@@ -192,9 +193,11 @@ const ResponseAuthSection: React.FC<Props> = ({ endpoint, value, onChange }) => 
               ))}
             </Form.Select>
             <Form.Text className="text-muted d-block" style={{ fontSize: '10px' }}>
-              <AddResourceLink to={deepLinks.secret} testid={`${T}-add-secret-link`}>
-                Add secret
-              </AddResourceLink>
+              <AddSecretAction
+                testId={`${T}-add-secret-button`}
+                secretType="ApiKey"
+                onCreated={secretId => onChange({ api_key: { ...apiKey, secret_id: secretId } })}
+              />
             </Form.Text>
           </Form.Group>
           {isResponseAuthTarget(endpoint) && !https && (

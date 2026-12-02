@@ -410,7 +410,7 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
   Save sends it in each one's `overrides.target`; it never saves by itself, and the warning
   disappears once no variant is left without it. Test ids, with prefix
   `managed-agent-response-auth`: `-section`,
-  `-method`, `-header`, `-secret`, `-add-secret-link`, `-http-warning`, `-trust-mode`,
+  `-method`, `-header`, `-secret`, `-add-secret-button`, `-http-warning`, `-trust-mode`,
   `-trust-certificates`, `-trust-cert-<id>`, `-add-certificate-link`, `-client-cert`,
   `-certificates-error`, `-unsupported`, `-variants-warning`, `-copy-to-variants`, `-problem`,
   `-save-warning`, `-save-error`, and
@@ -935,9 +935,10 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
   labelled **Secret Reference**) and saves its `secret_id` as `method.static_secret.secret_id`. Options come
   from the shared `components/shared/SecretOptions.tsx` (`Name (secret_id)`, tenant-aware, all
   secret types). A refresh icon button beside the select reloads only the list
-  (`useTargetAuthSecrets`); it uses the Managed Agent panel's sync icon and spin but sits beside
-  the field, not on the label line, so it isn't missed. **Add secret** below opens `/secrets/new`
-  in a new tab, and the help text never changes. A stored secret that no longer exists stays
+  (`useSecretList`); it uses the Managed Agent panel's sync icon and spin but sits beside
+  the field, not on the label line, so it isn't missed. **Add secret** below creates a secret in
+  place (see _Secrets created in place_), with the type preset from the header type, and the help
+  text never changes. A stored secret that no longer exists stays
   selected as `<secret_id> (not found)` with a warning; an out-of-tenant one keeps its
   `outOfTenantLabel` and is explained in full below the field. A list that can't load says
   "Couldn't load secrets." with **Try again**, or, when the request is refused (403), "You don't
@@ -945,7 +946,33 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
   button. The element's `validate` blocks Save while no secret is picked
   (`targetAuthSecretProblem`, field `auth_secret`), since an empty secret would otherwise drop
   target authentication. Test ids: `transit-point-target-auth-secret`, with `-refresh`,
-  `-add-link`, `-error`, `-missing`, `-outside-tenant`, `-load-error`, `-retry` and `-denied`.
+  `-add-button`, `-error`, `-missing`, `-outside-tenant`, `-load-error`, `-retry` and `-denied`.
+- **Secrets created in place.** Every secret picker in the Surface Builder offers **Add secret**
+  (`_shared/AddSecretAction.tsx`), which opens `components/shared/NewSecretDialog.tsx` over the
+  editor instead of a new tab, so unsaved work stays on the canvas: the Transit Point's target
+  authentication secret and its caller API key secret, the Caller Context API key (secret store)
+  method, the Managed Agent's target authentication secret and its response authentication key,
+  and the Metadata Injection secret menu. The dialog asks for Name, Secret ID (derived from the
+  name with `toSecretId` until edited), Type (the gateway's `secrets.secret_types`, preset per
+  picker: `ApiKey` for API key secrets, `Token` for a Bearer header, otherwise `General`) and
+  Value (hidden unless **Show the value you entered** is checked, with **Generate**), and sends
+  `POST /secrets/new` with the surface's `tenant_id` when the surface belongs to a tenant, so a
+  tenant picker offers the new secret. On success it selects the new `secret_id` in that picker
+  (the Metadata Injection menu writes `$SECRET:<secret_id>`); a refused create keeps the dialog
+  open with the gateway's message (`<testId>-dialog-error`). While it is open, no key reaches a
+  `window` listener, so the page's shortcuts (Cmd/Ctrl+S, undo, the canvas keys) never act
+  behind it, and Cmd/Ctrl+S creates the secret. Without `secrets.edit` the picker says "Ask an
+  administrator to add one." (`<testId>-denied`) in place of **Add secret**. Test ids:
+  `transit-point-target-auth-secret-add-button`, `transit-point-caller-auth-add-secret-button`,
+  `caller-auth-add-secret-button`, `managed-agent-auth-add-secret-button`,
+  `managed-agent-response-auth-add-secret-button` and `custom-metadata-add-secret-button`; the
+  dialog is `<testId>-dialog`, with `-name`, `-id`, `-type`, `-value`, `-generate-button`,
+  `-reveal-checkbox`, `-error`, `-cancel-button` and `-create-button`.
+- **Secret lists.** The pickers above read the secrets store through one hook,
+  `components/shared/useSecretList.ts`. Each list is read again when the window regains focus, so
+  a secret created in another tab appears without a reload, and after any secret is created in
+  place (`announceSecretsChanged`), so every open picker lists it. A read on focus or after a
+  create that fails keeps the list on screen; Refresh and **Try again** report a failure as before.
 - **Tenant-aware pickers.** A surface's tenant (`tenantId` in `SurfaceMetaContext`, from the stored
   surface's `tenant_id`; `null` is appliance-wide, absent while creating) decides what the credential
   provider pickers (`TargetAuthProviderSelect`, `TransitCredentialBindingSection`,

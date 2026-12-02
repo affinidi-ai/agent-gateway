@@ -18,6 +18,7 @@ import { storedTransitPointAuthForm, transitPointTargetAuthProblems } from './ta
 import { PROVIDER_TARGET_AUTH_DEFAULTS } from '../_shared/providerTargetAuth';
 import TransitCallerSection from './TransitCallerSection';
 import TargetAuthSecretField from './TargetAuthSecretField';
+import { secretTypeForAuthType } from '../_shared/AddSecretAction';
 import { newTransitPointId, deriveTransitPointAlias } from './factory';
 import GatewaySurfacePicker from '../_shared/GatewaySurfacePicker';
 import {
@@ -427,6 +428,7 @@ const TransitPointPanel: React.FC<ConfigPanelProps> = ({
               value={auth.auth_secret || ''}
               onChange={secretId => updateAuth('auth_secret', secretId)}
               error={errorByField?.auth_secret}
+              secretType={secretTypeForAuthType(auth.auth_type)}
             />
           )}
         {(auth.auth_type === 'api_key' || auth.auth_type === 'custom_header') && (

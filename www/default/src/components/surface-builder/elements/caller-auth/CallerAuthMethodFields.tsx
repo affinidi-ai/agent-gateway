@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { flushSync } from 'react-dom';
 import { useParams } from 'react-router-dom';
 import AddResourceLink from '../../../shared/AddResourceLink';
+import AddSecretAction from '../_shared/AddSecretAction';
 import { deepLinks } from '../../../../utils/deepLinks';
 import type { ConfigPanelProps } from '../types';
 import type { JwtAudienceClaim } from '../../../../types';
@@ -438,6 +439,18 @@ const CallerAuthMethodFields: React.FC<CallerAuthMethodFieldsProps> = ({
               <small className="form-text text-muted">
                 Secret containing comma-separated valid API keys.
               </small>
+              {!loadingApiKeySecrets && (
+                <div className="form-text">
+                  {apiKeySecrets.length === 0
+                    ? 'No secrets configured yet. '
+                    : "Don't see the one you need? "}
+                  <AddSecretAction
+                    testId={`${idPrefix}-add-secret-button`}
+                    secretType="ApiKey"
+                    onCreated={secretId => updateField('api_key_secret_id', secretId)}
+                  />
+                </div>
+              )}
             </div>
           )}
 

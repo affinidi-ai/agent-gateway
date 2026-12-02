@@ -1,18 +1,11 @@
 import React, { useEffect, useState } from 'react';
-import { apiClient } from '../../../../api';
-import AddResourceLink from '../../../shared/AddResourceLink';
-import { deepLinks } from '../../../../utils/deepLinks';
+import { useSecretList } from '../../../shared/useSecretList';
 import type { ConfigPanelProps } from '../types';
+import AddSecretAction, { secretTypeForAuthType } from '../_shared/AddSecretAction';
 import TargetAuthProviderSelect from '../_shared/TargetAuthProviderSelect';
 import TargetAuthProblemNotice from '../_shared/TargetAuthProblemNotice';
 import { managedAgentTargetAuthProblems } from './targetAuth';
 import { useOptionalSurfaceMeta } from '../../SurfaceMetaContext';
-
-interface SecretOption {
-  id: string;
-  secret_id: string;
-  name: string;
-}
 
 type AuthType = 'bearer' | 'basic' | 'api_key' | 'custom';
 
@@ -39,8 +32,8 @@ const ManagedAgentAuthFullscreen: React.FC<ConfigPanelProps> = ({
 }) => {
   const authType: AuthType = (config.target_auth_type as AuthType) || 'bearer';
   const source = config.target_auth_source === 'provider' ? 'provider' : 'secret';
-  const [secrets, setSecrets] = useState<SecretOption[]>([]);
-  const [loadingSecrets, setLoadingSecrets] = useState(false);
+  const { secrets, status: secretsStatus } = useSecretList();
+  const loadingSecrets = secretsStatus === 'loading';
   const accessPointChecksCallers = useOptionalSurfaceMeta()?.accessPointChecksCallers;
   const { errors, advisories, notes } = managedAgentTargetAuthProblems(config, {
     accessPointChecksCallers,
@@ -51,15 +44,6 @@ const ManagedAgentAuthFullscreen: React.FC<ConfigPanelProps> = ({
     if (formatError) setFormatErrorSeen(true);
   }, [formatError]);
   const showFormat = authType === 'custom' || !!formatError || formatErrorSeen;
-
-  useEffect(() => {
-    setLoadingSecrets(true);
-    apiClient
-      .get('/secrets/')
-      .then(res => setSecrets(Array.isArray(res.data) ? res.data : []))
-      .catch(() => setSecrets([]))
-      .finally(() => setLoadingSecrets(false));
-  }, []);
 
   // Opening the fullscreen editor implies the user wants target auth on.
   // Seed defaults once if not already enabled so the form is usable immediately.
@@ -219,9 +203,11 @@ const ManagedAgentAuthFullscreen: React.FC<ConfigPanelProps> = ({
                 {secrets.length === 0
                   ? 'No secrets configured yet. '
                   : "Don't see the one you need? "}
-                <AddResourceLink to={deepLinks.secret} testid="managed-agent-auth-add-secret-link">
-                  Add secret
-                </AddResourceLink>
+                <AddSecretAction
+                  testId="managed-agent-auth-add-secret-button"
+                  secretType={secretTypeForAuthType(authType)}
+                  onCreated={secretId => updateField('target_auth_secret_id', secretId)}
+                />
               </div>
             )}
           </div>

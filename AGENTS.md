@@ -395,6 +395,13 @@ A Transit Point's static-secret target authentication picks its secret from a te
 with a refresh button beside it, and Save is blocked while no secret is picked; see _Surface
 Builder_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#surface-builder).
 
+Every secret picker in the Surface Builder creates a secret in place: **Add secret** opens a
+dialog over the editor, never a new tab, creates the secret in the surface's tenant with a type
+preset for that picker, and selects it. Secret lists are read again when the window regains focus
+and after a secret is created, so a secret made in another tab or another picker appears without
+a reload. Without `secrets.edit` the picker says to ask an administrator. See _Secrets created in
+place_ under _Surface Builder_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#surface-builder).
+
 The Managed Agent and Transit Point editors open a stored Target header as the same type, read
 by one rule (`storedHeaderKind`) as the gateway reads it; see _One reading of a stored header_
 under _Surface Builder_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#surface-builder).

@@ -13,10 +13,18 @@ jest.mock('../../../../../api', () => {
       this.status = status;
     }
   }
-  return { apiClient: { get: jest.fn() }, ApiError: MockApiError };
+  return { apiClient: { get: jest.fn(), post: jest.fn() }, ApiError: MockApiError };
 });
 
+let mockCanEditSecrets = true;
+jest.mock('../../../../../context/PermissionsContext', () => ({
+  useOptionalPermissions: () => ({
+    hasPermission: (feature: string) => feature === 'secrets.edit' && mockCanEditSecrets,
+  }),
+}));
+
 const get = apiClient.get as jest.Mock;
+const post = apiClient.post as jest.Mock;
 
 const secrets = [
   {
@@ -31,13 +39,18 @@ const secrets = [
 ];
 
 function setupField(
-  props: { value?: string; error?: string } = {},
+  props: { value?: string; error?: string; secretType?: string } = {},
   tenantId: string | null = 'acme'
 ) {
   const onChange = jest.fn();
   render(
     <SurfaceMetaProvider value={{ tenantId } as unknown as SurfaceMetaValue}>
-      <TargetAuthSecretField value={props.value ?? ''} onChange={onChange} error={props.error} />
+      <TargetAuthSecretField
+        value={props.value ?? ''}
+        onChange={onChange}
+        error={props.error}
+        secretType={props.secretType}
+      />
     </SurfaceMetaProvider>
   );
   return onChange;
@@ -50,6 +63,8 @@ const optionTexts = () =>
 
 beforeEach(() => {
   get.mockReset();
+  post.mockReset();
+  mockCanEditSecrets = true;
 });
 
 describe('TargetAuthSecretField', () => {
@@ -68,9 +83,8 @@ describe('TargetAuthSecretField', () => {
     });
     expect(onChange).toHaveBeenCalledWith('partner_billing_token');
     expect(screen.getByText(/Don’t see the one you need\?/)).toBeInTheDocument();
-    expect(screen.getByTestId('transit-point-target-auth-secret-add-link')).toHaveAttribute(
-      'target',
-      '_blank'
+    expect(screen.getByTestId('transit-point-target-auth-secret-add-button')).toHaveTextContent(
+      'Add secret'
     );
   });
 
@@ -86,11 +100,11 @@ describe('TargetAuthSecretField', () => {
     await waitFor(() => expect(select).not.toBeDisabled());
   });
 
-  it('offers the add link when no secrets exist yet', async () => {
+  it('offers Add secret when no secrets exist yet', async () => {
     get.mockResolvedValue({ data: [] });
     setupField();
     expect(await screen.findByText(/No secrets configured yet\./)).toBeInTheDocument();
-    expect(screen.getByTestId('transit-point-target-auth-secret-add-link')).toHaveTextContent(
+    expect(screen.getByTestId('transit-point-target-auth-secret-add-button')).toHaveTextContent(
       'Add secret'
     );
     expect(screen.getByTestId('transit-point-target-auth-secret-refresh')).toBeInTheDocument();
@@ -181,5 +195,123 @@ describe('TargetAuthSecretField', () => {
       'Pick the secret whose value authenticates this Transit Point.'
     );
     expect(screen.getByTestId('transit-point-target-auth-secret')).toHaveClass('is-invalid');
+  });
+
+  describe('Add secret', () => {
+    const dialog = 'transit-point-target-auth-secret-add-button-dialog';
+
+    async function openDialog(props: { secretType?: string } = {}) {
+      get.mockResolvedValue({ data: secrets });
+      const onChange = setupField(props);
+      fireEvent.click(await screen.findByTestId('transit-point-target-auth-secret-add-button'));
+      await screen.findByTestId(dialog);
+      return onChange;
+    }
+
+    it('creates the secret in place, in the surface tenant with the preset type, and selects it', async () => {
+      const onChange = await openDialog({ secretType: 'Token' });
+      await waitFor(() => expect(screen.getByTestId(`${dialog}-type`)).toHaveValue('Token'));
+      fireEvent.change(screen.getByTestId(`${dialog}-name`), {
+        target: { value: 'Billing token' },
+      });
+      expect(screen.getByTestId(`${dialog}-id`)).toHaveValue('billing_token');
+      fireEvent.change(screen.getByTestId(`${dialog}-value`), { target: { value: 's3cret' } });
+      expect(screen.getByTestId(`${dialog}-value`)).toHaveAttribute('type', 'password');
+      const created = {
+        id: '5',
+        name: 'Billing token',
+        secret_id: 'billing_token',
+        tenant_id: 'acme',
+      };
+      post.mockResolvedValue({ data: created });
+      get.mockResolvedValue({ data: [...secrets, created] });
+      fireEvent.click(screen.getByTestId(`${dialog}-create-button`));
+
+      await waitFor(() => expect(onChange).toHaveBeenCalledWith('billing_token'));
+      expect(post).toHaveBeenCalledWith('/secrets/new', {
+        name: 'Billing token',
+        secret_id: 'billing_token',
+        value: 's3cret',
+        secret_type: 'Token',
+        tags: [],
+        tenant_id: 'acme',
+      });
+      await waitFor(() => expect(screen.queryByTestId(dialog)).toBeNull());
+      expect(await screen.findByText('Billing token (billing_token)')).toBeInTheDocument();
+    });
+
+    it('keeps the dialog open with the gateway message when creation is refused', async () => {
+      const onChange = await openDialog();
+      fireEvent.change(screen.getByTestId(`${dialog}-name`), { target: { value: 'Wide key' } });
+      fireEvent.change(screen.getByTestId(`${dialog}-value`), { target: { value: 'v' } });
+      post.mockRejectedValue(new Error("A secret with secret_id 'wide_key' already exists"));
+      fireEvent.click(screen.getByTestId(`${dialog}-create-button`));
+
+      expect(await screen.findByTestId(`${dialog}-error`)).toHaveTextContent(
+        "A secret with secret_id 'wide_key' already exists"
+      );
+      expect(screen.getByTestId(dialog)).toBeInTheDocument();
+      expect(onChange).not.toHaveBeenCalled();
+    });
+
+    it('sends nothing until a name and a value are entered', async () => {
+      await openDialog();
+      fireEvent.click(screen.getByTestId(`${dialog}-create-button`));
+      expect(await screen.findByTestId(`${dialog}-error`)).toHaveTextContent(
+        'Enter a name for the secret.'
+      );
+      fireEvent.change(screen.getByTestId(`${dialog}-name`), { target: { value: 'Key' } });
+      fireEvent.click(screen.getByTestId(`${dialog}-create-button`));
+      expect(await screen.findByTestId(`${dialog}-error`)).toHaveTextContent(
+        'Enter the secret value.'
+      );
+      expect(post).not.toHaveBeenCalled();
+    });
+
+    it('keeps the page shortcuts from acting while the dialog is open', async () => {
+      await openDialog();
+      const pageKeys = jest.fn();
+      window.addEventListener('keydown', pageKeys);
+      fireEvent.keyDown(screen.getByTestId(`${dialog}-name`), { key: 's', metaKey: true });
+      fireEvent.keyDown(screen.getByTestId(`${dialog}-name`), { key: 'z', metaKey: true });
+      window.removeEventListener('keydown', pageKeys);
+      expect(pageKeys).not.toHaveBeenCalled();
+    });
+
+    it('says who can add a secret when the user may not create one', async () => {
+      mockCanEditSecrets = false;
+      get.mockResolvedValue({ data: secrets });
+      setupField();
+      expect(
+        await screen.findByTestId('transit-point-target-auth-secret-add-button-denied')
+      ).toHaveTextContent('Ask an administrator to add one.');
+      expect(screen.queryByTestId('transit-point-target-auth-secret-add-button')).toBeNull();
+    });
+  });
+
+  it('lists a secret created in another tab when the window regains focus', async () => {
+    get.mockResolvedValueOnce({ data: secrets.slice(1) });
+    setupField();
+    await screen.findByText('Partner billing token (partner_billing_token)');
+    expect(optionTexts()).not.toContain('Choose mission MCP key (choose_mission_mcp_key)');
+    get.mockResolvedValueOnce({ data: secrets });
+    fireEvent.focus(window);
+    expect(
+      await screen.findByText('Choose mission MCP key (choose_mission_mcp_key)')
+    ).toBeInTheDocument();
+  });
+
+  it('keeps the list when a read on focus fails', async () => {
+    get.mockResolvedValueOnce({ data: secrets });
+    setupField();
+    await screen.findByText('Partner billing token (partner_billing_token)');
+    get.mockRejectedValueOnce(new ApiError('Server error', 500));
+    fireEvent.focus(window);
+    await waitFor(() => expect(get).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(screen.getByTestId('transit-point-target-auth-secret-refresh')).not.toBeDisabled()
+    );
+    expect(screen.queryByTestId('transit-point-target-auth-secret-load-error')).toBeNull();
+    expect(optionTexts()).toContain('Partner billing token (partner_billing_token)');
   });
 });

@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, Button, Form, Modal } from 'react-bootstrap';
 import AddResourceLink from '../../../shared/AddResourceLink';
+import AddSecretAction from '../_shared/AddSecretAction';
 import { deepLinks } from '../../../../utils/deepLinks';
 import { useOptionalSurfaceMeta } from '../../SurfaceMetaContext';
 import {
@@ -278,9 +279,11 @@ const TransitCallerSection: React.FC<Props> = ({ config, alias, updateField, upd
                 </Form.Select>
                 <Form.Text className="text-muted d-block" style={{ fontSize: '10px' }}>
                   Every key in this secret is accepted as one caller.{' '}
-                  <AddResourceLink to={deepLinks.apiKey} testid="transit-point-add-api-key-link">
-                    Add API key
-                  </AddResourceLink>
+                  <AddSecretAction
+                    testId="transit-point-caller-auth-add-secret-button"
+                    secretType="ApiKey"
+                    onCreated={secretId => patchSourceAuth({ secret_id: secretId })}
+                  />
                 </Form.Text>
               </Form.Group>
             )}
