@@ -18677,8 +18677,28 @@ pub(crate) mod target_auth_tests {
         (router, directory)
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_mcp_proxy_tool_call_drops_a_token_its_backend_refuses_as_invalid() {
+    /// Drives the whole MCP proxy handler, whose debug-build frames come close to
+    /// the default 2 MiB test stack, so it runs on an 8 MiB one like the other
+    /// full-handler tests.
+    #[test]
+    fn an_mcp_proxy_tool_call_drops_a_token_its_backend_refuses_as_invalid() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .thread_stack_size(8 * 1024 * 1024)
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(Box::pin(an_mcp_proxy_tool_call_drops_a_refused_token()));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn an_mcp_proxy_tool_call_drops_a_refused_token() {
         for modern in [false, true] {
             let fixture = Fixture::new(200).await;
             let answer = BackendAnswer::new(std::sync::Mutex::new((200, None)));
