@@ -195,12 +195,10 @@ pub fn build_tools_call_policy_denied_envelope(
         .and_then(|n| n.as_str())
         .unwrap_or("<unknown>")
         .to_string();
-    let message = match deny_reason {
-        Some(reason) if !reason.is_empty() => {
-            format!("Tool '{}' is not allowed by policy: {}", tool_name, reason)
-        }
-        _ => format!("Tool '{}' is not allowed by policy", tool_name),
-    };
+    let message = policy_refusal_message(
+        &format!("Tool '{tool_name}' is not allowed by policy"),
+        deny_reason,
+    );
     serde_json::json!({
         "jsonrpc": "2.0",
         "id": id,
