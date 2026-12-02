@@ -21,12 +21,12 @@ gateway deny is final. Using the wrong package name fails closed.
 There are exactly two policy planes — **Gateway** (appliance-to-appliance) and
 **Agent Surface**. Legacy `package channel.policy` is auto-migrated to
 `surface.policy` at boot. Deny reason: `data.surface.policy.deny_reason` /
-`data.gateway.policy.deny_reason`. A Transit Point's own policy and a Fabric receive refusal
-(a surface policy refusing any request reached over Fabric, or a per-gateway policy refusing an
-MCP request reached over Fabric) send their deny reason to the caller, so it must not include
-`input` data the caller should not see. A gateway
-policy may also define `data.gateway.policy.caller_deny`, evaluated once the caller's identity
-is resolved; see [Gateway caller rule](#gateway-caller-rule).
+`data.gateway.policy.deny_reason`. A Transit Point's own policy and a surface policy refusing a
+request reached over Fabric send their deny reason to the caller, so it must not include `input`
+data the caller should not see. A gateway policy's `deny_reason` never reaches a caller, on the
+direct path or over Fabric; it is recorded in the audit only. A gateway policy may also define
+`data.gateway.policy.caller_deny`, evaluated once the caller's identity is resolved; see
+[Gateway caller rule](#gateway-caller-rule).
 
 On Fabric receive, a gateway-level (appliance-wide or per-gateway) or surface policy that refuses
 a single JSON-RPC request on an MCP surface answers it with an MCP error under the request's id,
@@ -38,19 +38,18 @@ trust policy denied the request`. An id that is not a string or an integer is an
 `null` (a `2026-07-28` request with such an id is refused at admission, before policy). A JSON-RPC
 notification, a `tools/call` included, gets `403` and an error with no id, as an HTTP transport
 answers a notification it does not accept; a `tools/call` without `"jsonrpc": "2.0"` and
-without an id is not a notification and gets `null`. A per-gateway or surface policy's message is followed by
-`: <deny_reason>` when the policy itself sets one; a policy that sets none, defines no `allow`,
-failed to compile or has no engine loaded adds nothing, though the gateway still records its own
-reason for the decision. The appliance-wide Gateway plane and the [gateway caller
-rule](#gateway-caller-rule) add no reason; the appliance-wide Agent Surface plane adds the
-gateway's own fixed text for its decision (`Blocked by appliance-wide policy`, or why the policy
-could not run, such as `Appliance-wide policy evaluation error`). Any other policy that could not
-be evaluated adds nothing. Any other request
-refused by policy on Fabric receive (any request on an A2A or AP2 surface, a `tools/call`
-included, or an MCP object that is neither a JSON-RPC request nor a `tools/call`) gets a `403`
-with the message alone, except that a surface policy's `403` also carries its deny reason. An MCP
-batch or a body that is not JSON never reaches policy: admission refuses it first (`422`
-`batch_not_supported` for a legacy batch).
+without an id is not a notification and gets `null`. A surface policy's message is followed by
+`: <deny_reason>` when the policy itself sets one; a surface policy that sets none, defines no
+`allow` or has no engine loaded adds nothing, though the gateway still records its own reason for
+the decision. A gateway-level refusal (appliance-wide or per-gateway, the [gateway caller
+rule](#gateway-caller-rule) included) and the appliance-wide Agent Surface plane add no reason,
+as on direct requests; the gateway records its own text and a gateway policy's `deny_reason` in
+the audit only. A policy that could not be evaluated adds nothing. Any other request refused by
+policy on Fabric receive (any request on an A2A or AP2 surface, a `tools/call` included, or an MCP
+object that is neither a JSON-RPC request nor a `tools/call`) gets a `403` with the message
+alone, except that a surface policy's `403` also carries its deny reason. An MCP batch or a body
+that is not JSON never reaches policy: admission refuses it first (`422` `batch_not_supported`
+for a legacy batch).
 
 A surface's own policy is skipped only for a public discovery read: a `GET` or `HEAD` of a path
 ending in `/agent-card.json`, `/agent.json`, `/.well-known/agent-card`, `/.well-known/ucp` or
@@ -916,9 +915,9 @@ block. A caller-rule deny is final: no
 surface policy runs. The caller gets the same answer as for a gateway deny: `403` with the
 detail `Request blocked by gateway policy`, or `Request blocked by appliance-wide policy` when an
 appliance-wide caller rule refused it, never the reasons. On Fabric receive the sending gateway
-gets the same refusal as for a gateway deny on that path (an MCP error on an MCP surface), but
-never a reason, even where a per-gateway policy's deny would carry its `deny_reason`. A public discovery read skips the
-caller rule, as it skips surface policy; an appliance-wide gateway `allow` still judges it.
+gets the same refusal as for a gateway deny on that path (an MCP error on an MCP surface), with
+no reason. A public discovery read skips the caller rule, as it skips surface policy; an
+appliance-wide gateway `allow` still judges it.
 
 Caller-rule decisions are recorded like gateway decisions, with scope `gateway`, plus
 `stage: "caller"` on the `policy_decision` record and `policy_stage` on the `policy_audit`
@@ -1013,9 +1012,9 @@ the answer to a single JSON-RPC request on an MCP surface reached over Fabric, t
 blocked` and `data.code` `response_policy_denied`, which the sending gateway relays on the legacy
 and modern paths alike. A modern result the Target answered as an event stream has already sent
 its status, so its refusal ends the stream instead, and an MCP Proxy Target keeps its own refusal
-(below). Any other refused answer gets the `403` `response_policy_denied` body.
-On an `a2a-proxy://` Target it checks a successful
-answer only; the proxy's own JSON-RPC errors pass unchecked. On a modern MCP response it checks
+(below). Any other refused answer gets the `403` `response_policy_denied` body. On an
+`a2a-proxy://` Target it checks a successful answer only; the proxy's own JSON-RPC errors pass
+unchecked. On a modern MCP response it checks
 the complete result only; notifications sent before it, JSON-RPC errors, `input_required` and
 other result types are not checked. A direct legacy MCP answer the Target streams as an event
 stream, other than a `tools/list` answer, is passed through to the caller unchecked; over Fabric
@@ -1066,8 +1065,7 @@ captured for the answer. A denied answer is refused with `403 response_policy_de
 or, on an MCP Proxy Target, with a JSON-RPC `-32000` error that carries the deny reason. A
 denied modern MCP result ends its stream when the Target answered with an event stream, and is
 refused with `502` when it answered with a single JSON response, except on Fabric receive, where
-that JSON answer gets the `403` MCP error above. Without a policy manager to
-evaluate it with, a buffered answer goes back unchecked, logged at error level and recorded as an
+that JSON answer gets the `403` MCP error above. Without a policy manager to evaluate it with, a buffered answer goes back unchecked, logged at error level and recorded as an
 `error` decision (`no_policy_manager`); unlike every other `error` decision, this one means the
 answer was delivered. On a request received over Fabric `input.caller.did` is
 set only when a presentation from one of the peer's connection issuers carried it, and

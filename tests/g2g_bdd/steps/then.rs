@@ -2286,9 +2286,9 @@ pub async fn each_mcp_response_matches_request(world: &mut G2gWorld) {
     assert_eq!(actual_ids, expected_ids, "response ids should exactly match request ids");
 }
 
-/// Waits for gateway `gw_index` to record exchanges on `surface_name`, then checks whether
-/// its metrics count a failed one. An exchange before the scenario's action, such as the
-/// Fabric route probe, can succeed on the same surface, so "a" means at least one, not all.
+/// Waits for gateway `gw_index` to record the exchange of the caller's action on
+/// `surface_name`, counted from the totals taken just before that action, then checks
+/// whether its metrics count it as failed.
 #[then(regex = r#"^the metrics of gateway (\d+) count (a|no) failed exchange on surface "([^"]+)"$"#)]
 pub async fn surface_metrics_count_failures(
     world: &mut G2gWorld,
@@ -2297,50 +2297,42 @@ pub async fn surface_metrics_count_failures(
     surface_name: String,
 ) {
     let (_, surface_id) = world.surface(&surface_name);
+    let before = world
+        .surface_metrics_baseline
+        .get(&(gw_index, surface_id.clone()))
+        .copied()
+        .unwrap_or_default();
     let admin = world
         .harness()
         .gw(gw_index)
         .admin
         .clone();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    let (total, failed) = loop {
-        let metrics = admin
-            .surface_metrics(&surface_id)
+    let after = loop {
+        let totals = admin
+            .surface_metric_totals(&surface_id)
             .await
             .unwrap_or_else(|error| panic!("gateway {gw_index} metrics of surface '{surface_name}': {error:#}"));
-        let points = metrics["time_series"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let sum = |field: &str| {
-            points
-                .iter()
-                .map(|point| {
-                    point[field]
-                        .as_u64()
-                        .unwrap_or(0)
-                })
-                .sum::<u64>()
-        };
-        let (total, failed) = (sum("count"), sum("failed"));
-        let settled = match quantity.as_str() {
-            "a" => failed > 0,
-            _ => total > 0,
-        };
-        if settled || tokio::time::Instant::now() >= deadline {
-            break (total, failed);
+        if totals.count > before.count || tokio::time::Instant::now() >= deadline {
+            break totals;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     };
-    assert!(total > 0, "gateway {gw_index} recorded no exchange on surface '{surface_name}'");
+    assert!(
+        after.count > before.count,
+        "gateway {gw_index} recorded no exchange on surface '{surface_name}' after the action ({before:?})"
+    );
+    let failed = after
+        .failed
+        .saturating_sub(before.failed);
     match quantity.as_str() {
         "a" => assert!(
             failed > 0,
-            "gateway {gw_index} should count a failed exchange on surface '{surface_name}', got 0 failed of {total}"
+            "gateway {gw_index} should count the exchange on surface '{surface_name}' as failed: {before:?} then {after:?}"
         ),
         _ => assert_eq!(
             failed, 0,
-            "gateway {gw_index} should count no failed exchange on surface '{surface_name}', got {failed} of {total}"
+            "gateway {gw_index} should count no failed exchange on surface '{surface_name}': {before:?} then {after:?}"
         ),
     }
 }

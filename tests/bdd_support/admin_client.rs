@@ -706,6 +706,13 @@ pub struct ExternalMediatorBlob {
     pub did_document: Option<Value>,
 }
 
+/// A surface's recorded connections and how many of them failed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SurfaceMetricTotals {
+    pub count: u64,
+    pub failed: u64,
+}
+
 #[derive(Clone)]
 pub struct GatewayAdminClient {
     client: AdminApiClient,
@@ -1438,13 +1445,33 @@ impl GatewayAdminClient {
             .await
     }
 
-    /// The surface's connection metrics, as the dashboard reads them.
-    pub async fn surface_metrics(
+    /// The surface's recorded connections and how many of them failed, summed over the
+    /// time series the dashboard reads.
+    pub async fn surface_metric_totals(
         &self,
         surface_id: &str,
-    ) -> Result<Value> {
-        self.send_json::<(), _>(Method::GET, &format!("/v1/dashboard/surface/{surface_id}/metrics"), None)
-            .await
+    ) -> Result<SurfaceMetricTotals> {
+        let metrics: Value = self
+            .send_json::<(), _>(Method::GET, &format!("/v1/dashboard/surface/{surface_id}/metrics"), None)
+            .await?;
+        let points = metrics["time_series"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let sum = |field: &str| {
+            points
+                .iter()
+                .map(|point| {
+                    point[field]
+                        .as_u64()
+                        .unwrap_or(0)
+                })
+                .sum::<u64>()
+        };
+        Ok(SurfaceMetricTotals {
+            count: sum("count"),
+            failed: sum("failed"),
+        })
     }
 
     /// Replace a surface's config. The handler refreshes the resolved-surface

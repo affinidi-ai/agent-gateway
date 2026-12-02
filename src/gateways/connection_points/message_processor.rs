@@ -2427,9 +2427,7 @@ async fn evaluate_gateway_policy_for_fabric(
                     policy_content_hash: gw_policy_hash.as_deref(),
                     ..Default::default()
                 });
-                return Err(ForwardRefusal::GatewayPolicyDenied {
-                    reason: decision.authored_reason,
-                });
+                return Err(ForwardRefusal::GatewayPolicyDenied);
             }
             Err(e) => {
                 info!(channel = config_id, "[GW-POLICY] GW2: gateway-level policy evaluation error (denying): {}", e);
@@ -3116,7 +3114,7 @@ async fn enrich_and_evaluate_surface_policies(
             });
             if !gd.allow {
                 channel_info!(config_id, "GW2: blocked by appliance-wide surface policy");
-                return Err(ForwardRefusal::SurfacePolicyDenied { reason: gd.reason });
+                return Err(ForwardRefusal::SurfacePolicyDenied { reason: None });
             }
         }
 
@@ -3481,23 +3479,6 @@ fn fabric_legacy_session_evidence(
     } else {
         crate::mcp::request_validation::LegacySessionEvidence::Absent
     }
-}
-
-/// The `403` a surface policy refusal answers outside an MCP JSON-RPC request,
-/// with the policy's `deny_reason` after the message.
-fn build_surface_policy_denied_forward_body(deny_reason: Option<&str>) -> serde_json::Value {
-    let message = crate::mcp::policy_refusal_message(forward_refusal::SURFACE_POLICY_DENIED, deny_reason);
-    let body = serde_json::json!({
-        "error": "Forbidden",
-        "message": message,
-    });
-    let body_str = serde_json::to_string(&body).unwrap_or_else(|_| body.to_string());
-    serde_json::json!({
-        "status": 403,
-        "body": body_str,
-        "headers": { "content-type": "application/json" },
-        "error": message,
-    })
 }
 
 /// A forward-request is honoured only when its authenticated sender is a
@@ -10507,6 +10488,13 @@ mod tests {
             gate_fabric_request(&gated_surface(false), Some(&appliance_policy), Some(&surface_policy)).await;
 
         assert_eq!(denied_status(&result), 403);
+        let Err(ProcessingResult::RequiresResponse { response_body, .. }) = &result else {
+            panic!("expected a deny, got {result:?}");
+        };
+        assert_eq!(
+            response_body["error"], "Agent trust policy denied the request",
+            "the caller gets no appliance-wide policy text"
+        );
         assert_eq!(decisions.len(), 1, "{decisions:?}");
         match &decisions[0] {
             crate::delegation_vault::audit::DelegationAuditAction::PolicyDecision {
@@ -11707,31 +11695,6 @@ mod tests {
             panic!("expected RequiresResponse");
         };
         assert_eq!(response_type, "https://affinidi.com/atm/client-actions/forward-response");
-    }
-
-    #[test]
-    fn surface_policy_denied_body_is_403_with_the_reason() {
-        let result = build_surface_policy_denied_forward_body(Some("missing scope"));
-
-        assert_eq!(result["status"], 403);
-        assert_eq!(result["headers"]["content-type"], "application/json");
-        assert_eq!(result["error"], "Agent trust policy denied the request: missing scope");
-        let inner: serde_json::Value = serde_json::from_str(
-            result["body"]
-                .as_str()
-                .expect("body string"),
-        )
-        .expect("valid JSON body");
-        assert_eq!(inner["error"], "Forbidden");
-        assert_eq!(inner["message"], "Agent trust policy denied the request: missing scope");
-    }
-
-    #[test]
-    fn surface_policy_denied_body_omits_empty_reason_suffix() {
-        let result = build_surface_policy_denied_forward_body(None);
-
-        assert_eq!(result["status"], 403);
-        assert_eq!(result["error"], "Agent trust policy denied the request");
     }
 
     const ACCEPTOR_TMP_DID: &str = "did:web:acceptor.example:tmp";
