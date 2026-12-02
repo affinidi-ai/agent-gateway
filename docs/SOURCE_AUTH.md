@@ -1926,7 +1926,8 @@ presentation to send it again. A proxy Target
 (`proxy://`, the owned modern MCP proxy, `a2a-proxy://`) keeps the claim when its backend refuses
 the connection; only an open circuit breaker releases it on the `proxy://` and owned MCP paths, and
 `a2a-proxy://` never does. A Fabric message admitted but never
-answered releases it too, and is accepted again on redelivery; a framed Fabric stream is not
+answered releases it too, even if the Target was already called (a dispatch aborted on a
+reconnect), and is accepted again on redelivery; a framed Fabric stream is not
 redelivered, so this does not apply to it. Refusals at an Access Point and on a Fabric request
 or answer are `request_rejected` audit records (reason `extension_rejected`), except a Fabric
 answer's refusals other than a repeat, which are `identity_binding_failed` records; the token
