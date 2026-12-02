@@ -8,11 +8,13 @@ mod steps;
 mod world;
 
 use bdd_support::mediator::{
-    MediatorEnvCheck, ScenarioDockerMediator, configured_mediator_tunnels, configured_parallelism,
+    MediatorEnvCheck, ScenarioDockerMediator, check_remote_mediator_env, configured_mediator_tunnels,
+    configured_parallelism, remote_mediator_urls,
 };
 use bdd_support::tags::{
     PublicMediatorScenarios, include_known_bugs_from_env, public_mediator_scenarios_from_env,
-    public_mediators_from_env, public_mediators_required_from_env, should_run_for_tags,
+    public_mediators_from_env, public_mediators_required_from_env, requires_managed_mediator,
+    requires_several_mediators, should_run_for_tags,
 };
 use cucumber::World;
 
@@ -20,6 +22,11 @@ use world::G2gWorld;
 
 #[tokio::main]
 async fn main() {
+    if let Err(message) = check_remote_mediator_env() {
+        eprintln!("{message}");
+        std::process::exit(2);
+    }
+
     let parallelism = match configured_parallelism() {
         Ok(parallelism) => parallelism,
         Err(message) => {
@@ -71,9 +78,20 @@ async fn main() {
     }
 
     let include_known_bugs = include_known_bugs_from_env();
+    let remote_mediators = remote_mediator_urls();
     let feature_path = std::env::var("BDD_FEATURE_PATH").unwrap_or_else(|_| "tests/features/g2g".to_string());
 
     eprintln!("Running g2g_bdd with scenario parallelism: {parallelism}");
+    if let Some(urls) = &remote_mediators {
+        eprintln!(
+            "Mediator: {} deployed mediator(s) from the environment; @managed-mediator scenarios are left out",
+            urls.len()
+        );
+    }
+    let skip_managed_mediator = remote_mediators.is_some();
+    let skip_multi_mediator = remote_mediators
+        .as_ref()
+        .is_some_and(|urls| urls.len() < 2);
     if feature_path != "tests/features/g2g" {
         eprintln!("Feature path: {feature_path}");
     }
@@ -81,7 +99,7 @@ async fn main() {
     G2gWorld::cucumber()
         .max_concurrent_scenarios(Some(parallelism))
         .filter_run_and_exit(feature_path, move |feature, rule, scenario| {
-            should_run_for_tags(
+            let tags = || {
                 feature
                     .tags
                     .iter()
@@ -89,10 +107,15 @@ async fn main() {
                         rule.iter()
                             .flat_map(|rule| rule.tags.iter()),
                     )
-                    .chain(scenario.tags.iter()),
-                include_known_bugs,
-                false,
-            )
+                    .chain(scenario.tags.iter())
+            };
+            if skip_managed_mediator && requires_managed_mediator(tags()) {
+                return false;
+            }
+            if skip_multi_mediator && requires_several_mediators(tags()) {
+                return false;
+            }
+            should_run_for_tags(tags(), include_known_bugs, false)
         })
         .await;
 }

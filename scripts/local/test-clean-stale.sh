@@ -124,6 +124,9 @@ kept prune "ci-clippy/${inc}/clippy-aaa"
 removed prune "ci-clippy/${inc}/clippy-bbb"
 said prune "after, 11 incremental folder(s) removed ("
 said prune " KB) in "
+said prune "🧹 Cleaning stale build artifacts in target/: incremental folders untouched for 168h..."
+not_said prune "🧹 Sweeping"
+not_said prune "🧹 Cleaning incremental folders"
 
 folder cargo-target "../shared/${inc}/shared-aaa"
 folder cargo-target "../shared/${inc}/shared-bbb" "${STALE}"
@@ -134,7 +137,7 @@ kept cargo-target "../shared/${inc}/shared-aaa"
 removed cargo-target "../shared/${inc}/shared-bbb"
 kept cargo-target "${inc}/repo-aaa"
 removed cargo-target "${inc}/repo-bbb"
-said cargo-target "🧹 shared/, target/:"
+said cargo-target "✅ Cleaned shared/, target/:"
 said cargo-target "after, 2 incremental folder(s) removed ("
 
 folder cargo-target-same "${inc}/same-aaa"
@@ -149,13 +152,14 @@ folder cargo-target-missing "${inc}/missing-bbb" "${STALE}"
 run_case cargo-target-missing 0 CARGO_TARGET_DIR=nowhere
 removed cargo-target-missing "${inc}/missing-bbb"
 said cargo-target-missing "CARGO_TARGET_DIR nowhere does not exist, so it is not pruned."
-said cargo-target-missing "🧹 target/:"
+said cargo-target-missing "✅ Cleaned target/:"
 
 folder clippy-dir "../clippy-out/${inc}/clip-aaa"
 folder clippy-dir "../clippy-out/${inc}/clip-bbb" "${STALE}"
 run_case clippy-dir 0 CI_CLIPPY_TARGET_DIR=clippy-out
 kept clippy-dir "../clippy-out/${inc}/clip-aaa"
 removed clippy-dir "../clippy-out/${inc}/clip-bbb"
+said clippy-dir "🧹 Cleaning incremental folders untouched for 168h in clippy-out/${inc}/..."
 
 folder keep-hours "${inc}/recent-aaa"
 folder keep-hours "${inc}/recent-bbb" "${STALE}"
@@ -239,6 +243,8 @@ swept() { # case, the target folders cargo sweep must run on, in order
 sweep_case sweep-ok 0 'Cleaned 0 B'
 swept sweep-ok "${TEMP_DIR}/sweep-ok/target"
 said sweep-ok "Cleaned 0 B"
+said sweep-ok "🧹 Cleaning stale build artifacts in target/: incremental folders untouched for 168h, then artifacts older than 7 days..."
+said sweep-ok "🧹 Sweeping build artifacts older than 7 days in target/..."
 not_said sweep-ok "cargo sweep failed"
 
 sweep_case sweep-fails 1 ''
@@ -261,6 +267,8 @@ swept sweep-absolute "${TEMP_DIR}/sweep-absolute/shared" "${TEMP_DIR}/sweep-abso
 folder sweep-missing "${inc}/sweep-aaa"
 run_case sweep-missing 0 CLEAN_STALE_SWEEP=1 PATH=/usr/bin:/bin
 said sweep-missing "cargo-sweep is not installed"
+not_said sweep-missing "🧹 Sweeping"
+not_said sweep-missing "then artifacts older than"
 
 if [ "${failures}" -ne 0 ]; then
     echo "❌ clean-stale.sh: ${failures} check(s) failed" >&2

@@ -163,7 +163,11 @@ whose route is under none of the offered prefixes keeps **Surface Prefix** and *
 unresolved and marked after a save attempt, rather than being relabelled under a prefix its path
 does not start with, and a Transit Point whose Listen Path the gateway would refuse blocks Save. A
 Transit Point with no Listen Path at all is neither marked nor blocked, since it answers at its
-derived `/outbound` route. See _Surface Builder_ in
+derived `/outbound` route. A base Transit Point's Listen Path edit is carried into every variant
+copy that held the old path, a variant path its base point does not hold blocks Save, judged on
+the base point's listener, clearing a stored Listen Path saves with a toast that says which URL
+stops answering (or still answers), and a variant view's Custom Path says its route is built from
+the base path. See _Surface Builder_ in
 [`www/default/AGENTS.md`](www/default/AGENTS.md#surface-builder) and _Transit Point listen paths_
 in [`docs/CONFIGURATION_REFERENCE.md`](docs/CONFIGURATION_REFERENCE.md#transit-point-listen-paths).
 
