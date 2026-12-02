@@ -374,7 +374,11 @@ impl GlobalPolicyManager {
                         set.policies
                             .push(GlobalCompiledPolicy {
                                 defines_caller_rule: plane == PLANE_GATEWAY
-                                    && super::caller_rule::defines(&engine, super::GATEWAY_POLICY_PACKAGE),
+                                    && super::caller_rule::defines_on_load(
+                                        &engine,
+                                        super::GATEWAY_POLICY_PACKAGE,
+                                        &a.policy_id,
+                                    ),
                                 engine,
                                 monitor_only: a.monitor_only,
                                 policy_id: a.policy_id.clone(),
@@ -577,23 +581,27 @@ impl GlobalPolicyManager {
                 return Some(errored("Appliance-wide caller rule input error", Some(p)));
             }
             match super::caller_rule::evaluate(&mut engine, package) {
-                Ok(super::caller_rule::CallerRuleOutcome::NotDefined) => {}
                 Ok(super::caller_rule::CallerRuleOutcome::Allow) => {
                     first_defining.get_or_insert(p);
                 }
                 Ok(super::caller_rule::CallerRuleOutcome::Deny(reason)) => {
                     first_defining.get_or_insert(p);
                     if p.monitor_only {
-                        warn!(policy_id = %p.policy_id, plane = %plane, "monitor-only appliance-wide caller rule would deny");
+                        warn!(policy_id = %p.policy_id, plane = %plane, reason = %reason, "monitor-only appliance-wide caller rule would deny");
                         continue;
                     }
                     return Some(denied(&reason, Some(p)));
                 }
-                Err(e) if p.monitor_only => {
+                failed => {
+                    if !p.monitor_only {
+                        return Some(errored("Appliance-wide caller rule evaluation error", Some(p)));
+                    }
+                    let error = failed
+                        .err()
+                        .unwrap_or_else(|| "the gateway caller rule was not found".to_string());
                     first_defining.get_or_insert(p);
-                    warn!(policy_id = %p.policy_id, plane = %plane, error = %e, "monitor-only appliance-wide caller rule failed to evaluate");
+                    warn!(policy_id = %p.policy_id, plane = %plane, error = %error, "monitor-only appliance-wide caller rule failed to evaluate");
                 }
-                Err(_) => return Some(errored("Appliance-wide caller rule evaluation error", Some(p))),
             }
         }
         first_defining.map(|p| {
@@ -1251,6 +1259,38 @@ caller_deny contains "caller identity not proven" if {
             .refresh(&assignments)
             .await;
         manager
+    }
+
+    #[test]
+    fn an_appliance_member_that_defines_the_caller_rule_but_reads_as_not_defining_it_denies() {
+        let mut engine = regorus::Engine::new();
+        engine
+            .add_policy("plain".to_string(), "package gateway.policy\ndefault allow := true".to_string())
+            .unwrap();
+        let set = GlobalSet {
+            policies: vec![GlobalCompiledPolicy {
+                engine,
+                defines_caller_rule: true,
+                monitor_only: false,
+                policy_id: "plain".to_string(),
+                policy_name: "plain".to_string(),
+                version: None,
+                content_hash: "hash".to_string(),
+            }],
+            broken: false,
+        };
+
+        let decision = GlobalPolicyManager::evaluate_caller_set(
+            &set,
+            PLANE_GATEWAY,
+            crate::policies::GATEWAY_POLICY_PACKAGE,
+            &serde_json::json!({}),
+        )
+        .expect("a member counted as defining the rule must not be skipped");
+
+        assert!(!decision.allow);
+        assert!(decision.error);
+        assert_eq!(decision.policy_id.as_deref(), Some("plain"));
     }
 
     #[tokio::test]

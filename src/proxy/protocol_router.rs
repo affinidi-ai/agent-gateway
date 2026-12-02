@@ -4,6 +4,9 @@ use tracing::{debug, info, warn};
 
 use crate::observability::loggable;
 
+/// The body a `did://` Target answers with until DID routing exists.
+const DID_ROUTING_PLACEHOLDER: &str = "DID routing is not available";
+
 pub(crate) fn join_endpoint_path(
     endpoint: &str,
     path_and_query: &str,
@@ -141,14 +144,12 @@ pub fn route_protocol_request(
             info!("🔗 DID protocol handler processing request for: {}", loggable::url(target_endpoint));
             info!("📍 Request path: {}", uri.path());
 
-            // For now, just return a placeholder response
-            // TODO: Implement actual DID resolution and routing
-            let response_body = format!("Routing to DID: {} (path: {})", target_endpoint, uri.path());
-
+            // DID routing is not implemented: answer with a fixed placeholder that never
+            // reveals the configured Target endpoint to the caller.
             let response = Response::builder()
                 .status(axum::http::StatusCode::OK)
                 .header("content-type", "text/plain")
-                .body(Body::from(response_body))
+                .body(Body::from(DID_ROUTING_PLACEHOLDER))
                 .unwrap_or_else(|_| {
                     Response::builder()
                         .status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
@@ -216,6 +217,31 @@ mod tests {
             ProtocolResult::HttpForward(url) => url,
             _ => panic!("expected HTTP forward"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_did_target_answer_does_not_reveal_the_target_endpoint() {
+        let result = route_protocol_request(
+            "did://did:web:private-agent.example",
+            &"/message/send"
+                .parse::<Uri>()
+                .unwrap(),
+            &hyper::Method::POST,
+            &hyper::HeaderMap::new(),
+            &[],
+            false,
+            None,
+        );
+
+        let ProtocolResult::DirectResponse(response) = result else {
+            panic!("expected a direct answer for a did:// Target");
+        };
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), DID_ROUTING_PLACEHOLDER.as_bytes());
+        assert!(!String::from_utf8_lossy(&body).contains("private-agent"));
     }
 
     #[test]

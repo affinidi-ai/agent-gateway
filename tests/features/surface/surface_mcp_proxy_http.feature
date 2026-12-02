@@ -147,6 +147,12 @@ Feature: Routing through a proxy:// MCP target
     Then the response status is 403
     And REST API "bravo" was not called
 
+  Scenario: A gateway caller rule does not judge a tool call of an MCP session revision on a proxy:// MCP target
+    Given an appliance-wide gateway policy "BDD appliance-wide caller rule" has a caller rule that refuses a caller without a verified identity
+    When the caller invokes the MCP tool "get_weather" for city "Paris"
+    Then the response status is 200
+    And REST API "bravo" received "GET /weather/Paris"
+
   Scenario: Surface OPA policy allows an MCP proxy request when the policy passes
     Given the MCP surface has a request policy that allows all requests
     When the caller invokes the MCP tool "get_weather" for city "Paris"
