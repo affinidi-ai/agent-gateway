@@ -88,14 +88,23 @@ fn build_request(
     }
 }
 
-/// Adapter that fronts a `TrustRegistryListenerManager` as a [`TrqpClient`].
+/// Adapter that fronts a `TrustRegistryListenerManager` as a [`TrqpClient`]
+/// for a resource of `tenant_id`, which queries only that tenant's own and
+/// appliance-wide registries.
 pub struct TrqpListenerClient {
     manager: Arc<TrustRegistryListenerManager>,
+    tenant_id: Option<String>,
 }
 
 impl TrqpListenerClient {
-    pub fn new(manager: Arc<TrustRegistryListenerManager>) -> Self {
-        Self { manager }
+    pub fn new(
+        manager: Arc<TrustRegistryListenerManager>,
+        tenant_id: Option<&str>,
+    ) -> Self {
+        Self {
+            manager,
+            tenant_id: tenant_id.map(str::to_string),
+        }
     }
 }
 
@@ -107,7 +116,10 @@ impl TrqpClient for TrqpListenerClient {
         query_type: TrqpQueryType,
         params: &TrqpQueryParams,
     ) -> Result<TrqpOutcome, TrqpClientError> {
-        let registry = RegistryAddress::Stored(registry_id);
+        let registry = RegistryAddress::StoredFor {
+            id: registry_id,
+            tenant_id: self.tenant_id.as_deref(),
+        };
 
         let request = build_request(query_type, params);
 

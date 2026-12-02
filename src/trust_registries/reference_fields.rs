@@ -617,9 +617,12 @@ pub fn spawn_surface_rename_publish(surface: AgentSurface) {
         if values.is_empty() {
             return;
         }
-        let tr_dids =
-            crate::trust_registry_verification::trust_recorder::recorder_registry_dids(&recorder, tr_store.as_ref())
-                .await;
+        let tr_dids = crate::trust_registry_verification::trust_recorder::recorder_registry_dids(
+            &recorder,
+            surface.tenant_id.as_deref(),
+            tr_store.as_ref(),
+        )
+        .await;
         ReferenceFieldPublisher::global()
             .publish_all(manager.as_ref(), &tr_dids, surface.tenant_id.as_deref(), &values)
             .await;

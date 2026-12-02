@@ -102,6 +102,15 @@ pub struct TrustRegistry {
 }
 
 impl TrustRegistry {
+    /// Whether a resource of `tenant_id` may use this registry: it is that
+    /// tenant's own, or appliance-wide.
+    pub fn serves_tenant(
+        &self,
+        tenant_id: Option<&str>,
+    ) -> bool {
+        self.tenant_id.is_none() || self.tenant_id.as_deref() == tenant_id
+    }
+
     pub fn new(
         name: String,
         description: String,

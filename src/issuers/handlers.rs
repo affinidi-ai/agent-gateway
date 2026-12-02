@@ -1049,6 +1049,78 @@ mod tests {
         assert!(!issuer_allowed(&issuer, &Some(Extension(context)), &Some(Extension(scope))));
     }
 
+    #[tokio::test]
+    async fn an_issuers_records_never_go_to_another_tenants_registry() {
+        use crate::trust_registries::TrustRegistryStore;
+        use crate::trust_registries::test_builds;
+        use crate::trust_registries::types::{TrustRegistry, TrustRegistryConnectionStatus};
+
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(
+            crate::trust_registries::FileSystemTrustRegistryStore::new(dir.path().join("records"))
+                .await
+                .unwrap(),
+        );
+        let mut registry = TrustRegistry::from_setup(
+            "Registry".into(),
+            String::new(),
+            crate::trust_registries::transport::RegistrySetup::AdminDid {
+                registry_did: "did:example:issuer-tenant-registry".into(),
+                mediator_did: "did:example:mediator".into(),
+            },
+            crate::trust_registries::did_manager::DidMethod::Peer,
+        );
+        registry.tenant_id = Some("tenant-b".into());
+        registry.our_did = Some(format!("did:example:gateway-{}", registry.id));
+        registry.connection_status = TrustRegistryConnectionStatus::Connected;
+        store
+            .create(&registry)
+            .await
+            .unwrap();
+        let manager = TrustRegistryListenerManager::with_retry_policy(
+            "example.com".into(),
+            dir.path().join("keys"),
+            None,
+            crate::comm::connection_health::ReconnectPolicy::default(),
+        );
+        manager
+            .set_store(store.clone())
+            .await;
+        test_builds::install(&registry.id, vec![test_builds::Outcome::Connect]);
+        test_builds::script_replies(
+            &registry.id,
+            vec![(
+                crate::trust_registries::transport::TRUST_TASK_ENVELOPE,
+                serde_json::json!({
+                    "type": "https://trusttasks.org/spec/registry/record/put/0.3#response",
+                    "payload": { "ok": true },
+                }),
+            )],
+        );
+        let records = vec![TrAdminRecordRequest {
+            authority_id: "did:example:authority".into(),
+            entity_id: "did:example:issuer".into(),
+            action: "is".into(),
+            resource: "issuer".into(),
+            record_type: "recognition".into(),
+            authorized: true,
+            recognized: true,
+            context: None,
+        }];
+
+        let refused =
+            create_issuer_records(&manager, "did:example:issuer-tenant-registry", Some("tenant-a"), &records).await;
+        assert!(matches!(refused, Err(TrustRegistryError::NotFound(_))), "{refused:?}");
+        assert!(test_builds::sent(&registry.id).is_empty(), "nothing is sent to another tenant's registry");
+
+        create_issuer_records(&manager, "did:example:issuer-tenant-registry", Some("tenant-b"), &records)
+            .await
+            .expect("the issuer's own tenant's registry takes the record");
+        let sent = test_builds::sent(&registry.id);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].body["type"], "https://trusttasks.org/spec/registry/record/put/0.3");
+    }
+
     async fn test_store() -> (FileSystemIssuerStore, TempDir) {
         let dir = TempDir::new().unwrap();
         let store = FileSystemIssuerStore::new(dir.path().to_path_buf())

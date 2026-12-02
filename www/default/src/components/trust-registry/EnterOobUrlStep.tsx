@@ -14,6 +14,10 @@ interface EnterOobUrlStepProps {
   onCancel: () => void;
 }
 
+/** Whether `did` is a DID of a method the gateway resolves for an admin DID registry. */
+const isResolvableDid = (did: string): boolean =>
+  isDid(did) && (did.startsWith('did:web:') || did.startsWith('did:peer:'));
+
 /** The first problem with `details`, or `null` when they can be sent. */
 export const detailsError = (details: TrustRegistryDetails): string | null => {
   if (!details.name) return 'Name is required';
@@ -23,9 +27,11 @@ export const detailsError = (details: TrustRegistryDetails): string | null => {
     return result.valid ? null : result.error;
   }
   if (!details.registryDid) return 'Registry DID is required';
-  if (!isDid(details.registryDid)) return 'Registry DID must be a DID, such as did:web:…';
+  if (!isResolvableDid(details.registryDid))
+    return 'Registry DID must be a did:web or did:peer, such as did:web:…';
   if (!details.mediatorDid) return 'Mediator DID is required';
-  if (!isDid(details.mediatorDid)) return 'Mediator DID must be a DID, such as did:web:…';
+  if (!isResolvableDid(details.mediatorDid))
+    return 'Mediator DID must be a did:web or did:peer, such as did:web:…';
   return null;
 };
 

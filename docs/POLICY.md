@@ -325,7 +325,9 @@ every plane's global assignments (`global_policies/global.json`). `GET
 `src/trust_registry_verification/` runs TRQP queries per-leg, with results at
 `input.trust_check_results.{caller|target|managed_agent}`. The stage never denies — OPA decides.
 Discovery paths bypass the caller-leg check. See the source for error codes and
-template syntax.
+template syntax. A query goes over the connection of the trust registry it names by id, and
+only when that registry is the surface's tenant's own or an appliance-wide one; a query naming
+another tenant's registry answers as `TRUST_REGISTRY_UNREACHABLE`.
 
 ![Trust Check flow: inbound request, extract metadata, TRQP query, trust registry, then OPA policy decides](assets/diagrams/trust-check-flow.png)
 
@@ -1216,23 +1218,31 @@ is not compared. `GET /v1/vta/status` lists the reserved origins under `reserved
 
 ### Trust registry mediators
 
-A trust registry added by admin DID names its mediator by DID (`mediator_did`), and the DIDComm
-messaging SDK resolves that DID and connects to the endpoints it lists itself, so the gateway
-cannot pin those connections. It vets them instead, when the registry is added and each time its
-connection is built (`vet_mediator_did` in
-[`src/trust_registries/communication.rs`](../src/trust_registries/communication.rs)): the DID must
-be a `did:web` (its document fetched through the Strict guard) or a `did:peer`, its document must
-list a DIDComm endpoint, and every endpoint must be `http`, `https`, `ws` or `wss` with a host the
-Strict policy allows at every address it resolves to (`egress::vet_strict`). A refused add answers
-`400` with a fixed message that never names the address; the reason is logged. A DNS answer that
-changes between the check and the connection is not covered: the SDK opens its HTTP and
-WebSocket connections to the mediator itself, with its own DNS lookup and no way to take the
-vetted addresses, as it does for every mediator it reaches (Fabric and connection-point
-registries too). Closing that needs the SDK to connect through a resolver such as
-`affinidi-net-guard`'s `GuardedResolver`. Until then the check refuses a mediator that lists an
-internal address, and a rebinding attack needs a DNS name the attacker controls and a user
-allowed to add trust registries. `AG_ALLOW_LOCAL_OOB`
-lifts the address check for local development, as it does for OOB invitation URLs; never set it in
+A trust registry added by admin DID names its mediator by DID (`mediator_did`) and itself by DID
+(`registry_did`), and the DIDComm messaging SDK resolves both DIDs and connects to the mediator's
+endpoints itself, so the gateway cannot pin those connections. It vets them instead, when the
+registry is added and each time its connection is built (`vet_admin_did_route` in
+[`src/trust_registries/communication.rs`](../src/trust_registries/communication.rs)):
+
+- Both DIDs must be a `did:web` (its document fetched through the Strict guard) or a `did:peer`.
+- The mediator's document must list a DIDComm endpoint, and every endpoint must be `http`,
+  `https`, `ws` or `wss` with a host the Strict policy allows at every address it resolves to
+  (`egress::vet_strict`).
+- Each DIDComm endpoint the registry's document lists must be the mediator DID, or an address the
+  same check allows, so routing a message to the registry never makes the SDK resolve another DID.
+
+A refused add answers `400` with a fixed message for the field (`mediator_did` or
+`registry_did`) that never names the address; the reason is logged. The connection is built with
+both vetted documents cached, so the SDK does not fetch either document itself; once its cache
+expires it resolves them again under the `[did_cache]` host policy, which reaches public hosts
+only unless `allow_private_hosts` is set. A DNS answer that changes between the check and the
+connection is not covered: the SDK opens its HTTP and WebSocket connections to the mediator
+itself, with its own DNS lookup and no way to take the vetted addresses, as it does for every
+mediator it reaches (Fabric and connection-point registries too). Closing that needs the SDK to
+connect through a resolver such as `affinidi-net-guard`'s `GuardedResolver`. Until then the check
+refuses a mediator that lists an internal address, and a rebinding attack needs a DNS name the
+attacker controls and a user allowed to add trust registries. `AG_ALLOW_LOCAL_OOB` lifts the
+address checks for local development, as it does for OOB invitation URLs; never set it in
 production.
 
 ### Other pinned egress sinks

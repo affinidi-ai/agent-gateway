@@ -2695,7 +2695,8 @@ async fn enrich_and_evaluate_surface_policies(
             && !is_agent_card_request
             && let Some(manager) = get_trust_registry_listener_manager()
         {
-            let client = crate::trust_registry_verification::TrqpListenerClient::new(manager);
+            let client =
+                crate::trust_registry_verification::TrqpListenerClient::new(manager, surface.tenant_id.as_deref());
             let http_headers = crate::surface_context::filter_sensitive_json_headers(headers);
             let mut probe_input = crate::surface_context::PolicyInput::new(
                 method,
@@ -2868,7 +2869,7 @@ async fn enrich_and_evaluate_surface_policies(
                     crate::trust_registry_verification::TrustCheckLeg::Target,
                     target_elements,
                     &probe_value,
-                    &crate::trust_registry_verification::TrqpListenerClient::new(manager),
+                    &crate::trust_registry_verification::TrqpListenerClient::new(manager, surface.tenant_id.as_deref()),
                 )
                 .await
                 {

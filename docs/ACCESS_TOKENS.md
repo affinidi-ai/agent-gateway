@@ -466,7 +466,8 @@ trust-ping, Issuer Trust Registry retry, and Trust Registry record-list/reconnec
 enforce owning-record tenancy plus canonical scope, and record-list and check-access then talk
 over that registry's own connection, never another one serving the same registry DID; an
 Issuer's records go only to a registry of its own tenant, else an appliance-wide one, and so do a
-surface's recognition queries and published names, by the surface's tenant; Trust Registry
+surface's recognition queries, Trust Checks, Trust Recorder writes and published names, by the
+surface's tenant, and an STS client's Trust Checks, by the client's; Trust Registry
 list/get/action routes also carry explicit feature guards. Tenant-ownership
 impact reads filter the root and every graph edge by tenant/scope, and
 resource-scoped PATs cannot reassign ownership. A surface that signs through the appliance's own

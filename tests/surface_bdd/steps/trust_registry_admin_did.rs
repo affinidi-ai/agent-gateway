@@ -54,6 +54,15 @@ async fn adds_registry_without_mediator(
     add_registry(world, admin_did_registry(json!({"registry_did": registry_did}))).await;
 }
 
+#[when(expr = "the operator adds an admin DID trust registry for registry {string} through mediator {string}")]
+async fn adds_registry_through_mediator(
+    world: &mut SurfaceWorld,
+    registry_did: String,
+    mediator_did: String,
+) {
+    add_registry(world, admin_did_registry(json!({"registry_did": registry_did, "mediator_did": mediator_did}))).await;
+}
+
 #[when("the operator adds an admin DID trust registry that also gives an OOB invitation URL")]
 async fn adds_registry_with_oob_url(world: &mut SurfaceWorld) {
     let body = admin_did_registry(json!({

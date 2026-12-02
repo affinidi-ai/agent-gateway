@@ -29,10 +29,12 @@ pub trait StsTrustChecker: Send + Sync {
     /// input, e.g. `{ "sts": {...} }`). Returns the serialized
     /// `trust_check_results` context to place at `input.trust_check_results`, or
     /// `None` when the list is empty (so the input carries no results block).
-    /// `subject_id` labels the audit trail (the STS client id).
+    /// `subject_id` labels the audit trail (the STS client id). Only registries
+    /// of the client's `tenant_id`, or appliance-wide ones, are queried.
     async fn evaluate(
         &self,
         subject_id: &str,
+        tenant_id: Option<&str>,
         input: &Value,
         trust_check_list: &[TrustCheckElement],
     ) -> Option<Value>;
@@ -56,13 +58,14 @@ impl StsTrustChecker for ListenerTrustChecker {
     async fn evaluate(
         &self,
         subject_id: &str,
+        tenant_id: Option<&str>,
         input: &Value,
         trust_check_list: &[TrustCheckElement],
     ) -> Option<Value> {
         if trust_check_list.is_empty() {
             return None;
         }
-        let client = TrqpListenerClient::new(self.manager.clone());
+        let client = TrqpListenerClient::new(self.manager.clone(), tenant_id);
         let ctx = run_trust_check_stage(subject_id, TrustCheckLeg::Caller, trust_check_list, input, &client).await?;
         serde_json::to_value(&ctx).ok()
     }
@@ -78,6 +81,7 @@ impl StsTrustChecker for DisabledTrustChecker {
     async fn evaluate(
         &self,
         _subject_id: &str,
+        _tenant_id: Option<&str>,
         _input: &Value,
         _trust_check_list: &[TrustCheckElement],
     ) -> Option<Value> {
@@ -110,7 +114,7 @@ mod tests {
         let checker = DisabledTrustChecker;
         assert!(
             checker
-                .evaluate("client", &json!({ "sts": {} }), &[element()])
+                .evaluate("client", None, &json!({ "sts": {} }), &[element()])
                 .await
                 .is_none(),
             "the disabled checker must contribute no results"

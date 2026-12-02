@@ -120,6 +120,7 @@ enum Resolution<'a> {
 async fn resolve_entries<'a>(
     cfg: &'a TrustRecorderConfig,
     resolved_issuer_did: Option<&str>,
+    tenant_id: Option<&str>,
     tr_store: &dyn TrustRegistryStore,
     authorities: Option<&dyn AuthorityStore>,
 ) -> Vec<Resolution<'a>> {
@@ -151,7 +152,7 @@ async fn resolve_entries<'a>(
             )));
             continue;
         }
-        match lookup_entry_tr_did(tr_store, &entry.trust_registry_id).await {
+        match lookup_entry_tr_did(tr_store, &entry.trust_registry_id, tenant_id).await {
             Ok(tr_did) => resolutions.push(Resolution::Ready(ReadyEntry { entry, authority_did, tr_did })),
             Err(reason) => {
                 resolutions.push(Resolution::Skipped(EntryStatus::skipped(&entry.trust_registry_id, reason)))
@@ -267,7 +268,8 @@ pub async fn apply_trust_recorder(
     );
 
     let authorities = crate::gateways::connection_points::get_authority_store();
-    let resolutions = resolve_entries(cfg, resolved_issuer_did, tr_store.as_ref(), authorities.as_deref()).await;
+    let resolutions =
+        resolve_entries(cfg, resolved_issuer_did, tenant_id, tr_store.as_ref(), authorities.as_deref()).await;
     let context = display_name.map(record_context);
     let statuses = write_entries(tr_manager.as_ref(), &resolutions, agent_did, context.as_ref()).await;
 
@@ -339,10 +341,13 @@ async fn recorder_reference_fields(
 
 /// Resolve a Trust Recorder entry's `trust_registry_id` to the TR DID that
 /// `TrustRegistryListenerManager` addresses. Fails (with a WARN) with the
-/// reason the entry is skipped when the TR is unknown or not connected yet.
+/// reason the entry is skipped when the TR is unknown, not connected yet, or
+/// another tenant's than the surface's `tenant_id`: its connection writes as
+/// that tenant's DID, so it is not found.
 async fn lookup_entry_tr_did(
     tr_store: &dyn TrustRegistryStore,
     trust_registry_id: &str,
+    tenant_id: Option<&str>,
 ) -> Result<String, RecorderReason> {
     let tr = match tr_store
         .get(trust_registry_id)
@@ -366,6 +371,14 @@ async fn lookup_entry_tr_did(
         }
     };
 
+    if !tr.serves_tenant(tenant_id) {
+        warn!(
+            trust_registry_id = %trust_registry_id,
+            "Trust Recorder: TR belongs to another tenant than the surface, skipping entry"
+        );
+        return Err(RecorderReason::RegistryNotFound);
+    }
+
     let tr_did = tr
         .query_did()
         .map(str::to_string);
@@ -378,14 +391,16 @@ async fn lookup_entry_tr_did(
     })
 }
 
-/// Distinct TR DIDs a Trust Recorder configuration writes to.
+/// Distinct TR DIDs a Trust Recorder configuration of a surface of
+/// `tenant_id` writes to.
 pub async fn recorder_registry_dids(
     cfg: &TrustRecorderConfig,
+    tenant_id: Option<&str>,
     tr_store: &dyn TrustRegistryStore,
 ) -> BTreeSet<String> {
     let mut dids = BTreeSet::new();
     for entry in &cfg.entries {
-        if let Ok(did) = lookup_entry_tr_did(tr_store, &entry.trust_registry_id).await {
+        if let Ok(did) = lookup_entry_tr_did(tr_store, &entry.trust_registry_id, tenant_id).await {
             dids.insert(did);
         }
     }
@@ -1199,7 +1214,7 @@ mod tests {
             templated,
         ];
 
-        let resolutions = resolve_entries(&cfg, None, &store, None).await;
+        let resolutions = resolve_entries(&cfg, None, None, &store, None).await;
 
         let summary: Vec<String> = resolutions
             .iter()
@@ -1216,6 +1231,56 @@ mod tests {
                 "skipped tr-missing Some(RegistryNotFound)".to_string(),
                 "skipped tr-connected Some(NoSurfaceIssuer)".to_string(),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_entry_naming_another_tenants_registry_is_skipped() {
+        let (store, _dir) = store_with(&[("tr-shared", Some("did:example:shared"))]).await;
+        for (id, tenant) in [("tr-own", "tenant-a"), ("tr-other", "tenant-b")] {
+            let mut registry = crate::trust_registries::types::TrustRegistry::new(
+                format!("registry {id}"),
+                String::new(),
+                "https://example.com/oob".into(),
+                crate::trust_registries::did_manager::DidMethod::default(),
+            );
+            registry.id = id.into();
+            registry.main_did = Some(format!("did:example:{id}"));
+            registry.tenant_id = Some(tenant.into());
+            store
+                .create(&registry)
+                .await
+                .unwrap();
+        }
+        let cfg = TrustRecorderConfig {
+            entries: vec![
+                entry_writing("tr-own", &["a"]),
+                entry_writing("tr-shared", &["a"]),
+                entry_writing("tr-other", &["a"]),
+            ],
+        };
+
+        let resolutions = resolve_entries(&cfg, None, Some("tenant-a"), &store, None).await;
+
+        let summary: Vec<String> = resolutions
+            .iter()
+            .map(|r| match r {
+                Resolution::Ready(ready) => format!("ready {}", ready.entry.trust_registry_id),
+                Resolution::Skipped(status) => format!("skipped {} {:?}", status.trust_registry_id, status.reason),
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                "ready tr-own".to_string(),
+                "ready tr-shared".to_string(),
+                "skipped tr-other Some(RegistryNotFound)".to_string(),
+            ]
+        );
+        assert_eq!(
+            recorder_registry_dids(&cfg, Some("tenant-a"), &store).await,
+            BTreeSet::from(["did:example:tr-own".to_string(), "did:example:shared".to_string()]),
+            "names are published to the same registries"
         );
     }
 
@@ -1257,7 +1322,7 @@ mod tests {
             ],
         };
 
-        let resolutions = resolve_entries(&cfg, None, &store, Some(&authorities)).await;
+        let resolutions = resolve_entries(&cfg, None, None, &store, Some(&authorities)).await;
 
         let summary: Vec<String> = resolutions
             .iter()
@@ -1286,7 +1351,7 @@ mod tests {
         entry.authority_did = SURFACE_ISSUER_DID_TEMPLATE.into();
         let cfg = TrustRecorderConfig { entries: vec![entry] };
 
-        let resolutions = resolve_entries(&cfg, Some("did:example:issuer-runtime"), &store, None).await;
+        let resolutions = resolve_entries(&cfg, Some("did:example:issuer-runtime"), None, &store, None).await;
 
         match &resolutions[0] {
             Resolution::Ready(ready) => assert_eq!(ready.authority_did, "did:example:issuer-runtime"),

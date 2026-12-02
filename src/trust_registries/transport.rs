@@ -131,6 +131,9 @@ fn required_did(
         return Err(format!("{field} must not contain whitespace or control characters"));
     }
     crate::identity::credential_identity::validate_did(&did).map_err(|e| format!("{field}: {e}"))?;
+    if !(did.starts_with("did:web:") || did.starts_with("did:peer:")) {
+        return Err(format!("{field} must be a did:web or did:peer"));
+    }
     Ok(did)
 }
 
@@ -671,6 +674,25 @@ mod tests {
             Some("did:web:mediator.example".to_string()),
         );
         assert_eq!(setup, Err(format!("registry_did is longer than {MAX_DID_CHARS} characters")));
+    }
+
+    #[test]
+    fn test_setup_admin_did_refuses_a_did_method_it_cannot_vet() {
+        let key = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+        let registry = RegistrySetup::from_request(
+            RegistryTransportKind::AdminDid,
+            None,
+            Some(key.to_string()),
+            Some("did:web:mediator.example".to_string()),
+        );
+        assert_eq!(registry, Err("registry_did must be a did:web or did:peer".to_string()));
+        let mediator = RegistrySetup::from_request(
+            RegistryTransportKind::AdminDid,
+            None,
+            Some("did:peer:2.Ez6LSregistry".to_string()),
+            Some(key.to_string()),
+        );
+        assert_eq!(mediator, Err("mediator_did must be a did:web or did:peer".to_string()));
     }
 
     #[test]

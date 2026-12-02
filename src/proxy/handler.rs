@@ -5878,7 +5878,13 @@ async fn proxy_charged_request(
                 .trust_registry_listener_manager
                 .clone()
         {
-            let client = crate::trust_registry_verification::TrqpListenerClient::new(manager);
+            let client = crate::trust_registry_verification::TrqpListenerClient::new(
+                manager,
+                state
+                    .surface
+                    .tenant_id
+                    .as_deref(),
+            );
             let mut probe_input = crate::surface_context::PolicyInput::new(
                 method.as_ref(),
                 uri.path(),
@@ -5988,7 +5994,13 @@ async fn proxy_charged_request(
                             crate::trust_registry_verification::TrustCheckLeg::Target,
                             target_elements,
                             &probe_value,
-                            &crate::trust_registry_verification::TrqpListenerClient::new(manager),
+                            &crate::trust_registry_verification::TrqpListenerClient::new(
+                                manager,
+                                state
+                                    .surface
+                                    .tenant_id
+                                    .as_deref(),
+                            ),
                         ),
                     )
                     .await
@@ -12452,7 +12464,13 @@ async fn handle_fabric_request_inner(
                     .trust_registry_listener_manager
                     .clone()
             {
-                let client = crate::trust_registry_verification::TrqpListenerClient::new(manager);
+                let client = crate::trust_registry_verification::TrqpListenerClient::new(
+                    manager,
+                    state
+                        .surface
+                        .tenant_id
+                        .as_deref(),
+                );
                 let probe_input = serde_json::to_value(&policy_input).unwrap_or_default();
                 policy_input.trust_check_results = crate::audit::context::with_caller(
                     authenticated_identity
@@ -16065,7 +16083,13 @@ async fn evaluate_mcp_proxy_opa_policies(
                 .trust_registry_listener_manager
                 .clone()
         {
-            let client = crate::trust_registry_verification::TrqpListenerClient::new(manager);
+            let client = crate::trust_registry_verification::TrqpListenerClient::new(
+                manager,
+                state
+                    .surface
+                    .tenant_id
+                    .as_deref(),
+            );
             policy_input.trust_check_results = crate::audit::context::with_caller(
                 authenticated_identity.map(crate::delegation_vault::audit::build_caller_context),
                 crate::trust_registry_verification::run_caller_trust_check(

@@ -3942,7 +3942,12 @@ async fn step_trust_check(
         return Ok(());
     };
 
-    let client = crate::trust_registry_verification::TrqpListenerClient::new(manager);
+    let client = crate::trust_registry_verification::TrqpListenerClient::new(
+        manager,
+        ctx.surface
+            .tenant_id
+            .as_deref(),
+    );
     let target_ctx = crate::trust_registry_verification::run_trust_check_stage(
         origin,
         crate::trust_registry_verification::TrustCheckLeg::Target,
@@ -4052,7 +4057,12 @@ async fn step_managed_agent_trust_check(
         store_managed_agent_results(ctx, results);
         return;
     };
-    let client = crate::trust_registry_verification::TrqpListenerClient::new(manager);
+    let client = crate::trust_registry_verification::TrqpListenerClient::new(
+        manager,
+        ctx.surface
+            .tenant_id
+            .as_deref(),
+    );
     run_managed_agent_trust_checks(ctx, &elements, &client).await;
 }
 

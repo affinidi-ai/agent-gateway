@@ -50,12 +50,21 @@ export const createTrustRegistryBody = (
     : { ...common, transport: 'connection_point', oob_url: details.oobUrl };
 };
 
+/** The statuses of a create that failed after storing the registry. */
+const STORED_REGISTRY_STATUSES = [500, 502];
+
 /**
  * The id of the registry a refused create still stored, from the `trust_registry_id` of its
- * `502` body, or `null` when the create stored nothing.
+ * `502` (the connection failed) or `500` (it could not be saved connected) body, or `null` when
+ * the create stored nothing.
  */
 export const failedTrustRegistryId = (error: unknown): string | null => {
-  if (!(error instanceof ApiError) || error.status !== 502 || !error.body) return null;
+  if (
+    !(error instanceof ApiError) ||
+    !STORED_REGISTRY_STATUSES.includes(error.status) ||
+    !error.body
+  )
+    return null;
   try {
     const body: unknown = JSON.parse(error.body);
     if (body && typeof body === 'object' && 'trust_registry_id' in body) {
@@ -71,6 +80,18 @@ export const failedTrustRegistryId = (error: unknown): string | null => {
 /** The DID an issuer names a registry by: its main DID, else its registry DID. */
 export const registryDidOf = (registry: TrustRegistry): string =>
   registry.main_did ?? registry.registry_did ?? '';
+
+/**
+ * The registry an issuer naming `did` writes its records to, of `registries`: a Connected one
+ * first, as the gateway picks among the registries it may use under one DID.
+ */
+export const registryForDid = (
+  registries: TrustRegistry[],
+  did: string
+): TrustRegistry | undefined => {
+  const named = registries.filter(registry => registryDidOf(registry) === did);
+  return named.find(registry => registry.connection_status === 'connected') ?? named[0];
+};
 
 /** What a `list-records` answer says: the round trip and how many records the registry holds. */
 export const listRecordsMessage = (name: string, listing: TrustRegistryRecordsListing): string => {

@@ -3227,7 +3227,8 @@ and Description, then the **Connection Method** (`trust-registry-transport-selec
 **Connection point invitation (OOB URL)**, the default, shows the required **OOB Invitation URL**;
 **Admin DID** shows **Registry DID** (`trust-registry-registry-did-input`) and **Mediator DID**
 (`trust-registry-mediator-did-input`) instead, each a two-row field that shows a long DID whole and
-takes no line breaks, and each required to be a DID (`isDid` in `utils/did.ts`). A problem shows in
+takes no line breaks, and each required to be a `did:web` or `did:peer` (`isDid` in `utils/did.ts`,
+then the method), as the gateway requires. A problem shows in
 `trust-registry-details-error`. The create request (`apiClient.createTrustRegistry`) sends only the
 fields of the chosen transport (`createTrustRegistryBody` in
 `components/trust-registry/registryDetails.ts`).
@@ -3237,8 +3238,8 @@ admin DID**, and labels it **Gateway admin DID** wherever a label is needed; a c
 registry's DID stays **Our DID**. No other name is used.
 
 When the create fails, the Connecting step shows its failure view (`wizard-step-connect-failed`)
-with the error (`trust-registry-connect-error`). A `502` that names the registry it stored
-(`trust_registry_id`, read by `failedTrustRegistryId`) offers **Retry**
+with the error (`trust-registry-connect-error`). A `502` or `500` that names the registry it
+stored (`trust_registry_id`, read by `failedTrustRegistryId`) offers **Retry**
 (`trust-registry-connect-retry-button`: `POST /trust-registries/{id}/reconnect`, then the
 registry is read again and the wizard goes on to Complete; it never creates a second registry),
 **Open registry** (`trust-registry-connect-open-button`) and **Back to details** (`wizard-back`),
@@ -3286,7 +3287,8 @@ than one listing reads (`truncated`; `listRecordsMessage`). All of it sits on th
 The issuer editor (`pages/EditIssuerPage.tsx`), for a new issuer with a trust registry selected,
 fills **Authority DID** (`issuer-authority-did-input`) with this gateway's DID, or, for a registry
 reached by admin DID, with that registry's `our_did`, and follows a registry change until the user
-types a value of their own. For an admin DID registry it says the registry accepts records only
+types a value of their own. Of several registries the selected DID names, it reads the Connected one
+first (`registryForDid`), as the gateway picks the registry an issuer's records go to. For an admin DID registry it says the registry accepts records only
 under this gateway's admin DID unless its operator lists other authorities for it in
 `ADMIN_AUTHORITIES` (`issuer-authority-did-admin-hint`), and warns, without blocking Save, when
 another authority is entered (`issuer-authority-did-admin-warning`).

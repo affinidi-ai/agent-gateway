@@ -13,7 +13,8 @@ const RECONNECT_READINESS_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 
 use super::TrustRegistryStore;
 use super::communication::{
-    KeptIdentity, MEDIATOR_REFUSED, RegistryAddress, SetupError, TrustRegistryError, TrustRegistryListenerManager,
+    KeptIdentity, MEDIATOR_REFUSED, REGISTRY_DID_REFUSED, RegistryAddress, SetupError, TrustRegistryError,
+    TrustRegistryListenerManager,
 };
 use super::did_manager::DidMethod;
 use super::store::RegistryChange;
@@ -369,13 +370,14 @@ impl IntoResponse for CreateRefusal {
     }
 }
 
-/// The refusal of a create whose connection failed: a 502 names the registry
-/// it stored; a Standby refusal, which leaves it to the Active node, does not.
+/// The refusal of a create that failed after storing the registry: it names
+/// that registry, unless a Standby node refused, which leaves it to the Active
+/// node.
 fn failed_setup_response(
     (status, error): (StatusCode, String),
     trust_registry_id: &str,
 ) -> CreateRefusal {
-    if status != StatusCode::BAD_GATEWAY {
+    if status == StatusCode::SERVICE_UNAVAILABLE {
         return CreateRefusal::Plain(status, error);
     }
     CreateRefusal::SetupFailed {
@@ -463,13 +465,21 @@ pub async fn create_trust_registry<S: TrustRegistryStore + 'static>(
         return Err(refuse(status, message));
     }
     if trust_registry.transport == RegistryTransportKind::AdminDid
-        && let Some(mediator_did) = trust_registry
-            .mediator_did
-            .as_deref()
+        && let (Some(registry_did), Some(mediator_did)) = (
+            trust_registry
+                .registry_did
+                .as_deref(),
+            trust_registry
+                .mediator_did
+                .as_deref(),
+        )
     {
         super::communication::vet_mediator_did(mediator_did)
             .await
             .map_err(|_| refuse(StatusCode::BAD_REQUEST, format!("mediator_did: {MEDIATOR_REFUSED}")))?;
+        super::communication::vet_registry_did(registry_did, mediator_did)
+            .await
+            .map_err(|_| refuse(StatusCode::BAD_REQUEST, format!("registry_did: {REGISTRY_DID_REFUSED}")))?;
     }
 
     // Store the trust registry first
@@ -495,7 +505,10 @@ pub async fn create_trust_registry<S: TrustRegistryStore + 'static>(
             }
             Err(SetupFailure::Save(e)) => {
                 tracing::error!("Saving the connection of trust registry '{}' failed: {}", trust_registry.id, e);
-                return Err(refuse(StatusCode::INTERNAL_SERVER_ERROR, "Failed to update trust registry".to_string()));
+                return Err(failed_setup_response(
+                    (StatusCode::INTERNAL_SERVER_ERROR, "Failed to update trust registry".to_string()),
+                    &trust_registry.id,
+                ));
             }
         }
     } else {
@@ -1866,9 +1879,21 @@ mod tests {
             serde_json::json!({ "error": "Trust registry connection failed", "trust_registry_id": "tr-1" })
         );
 
+        let unsaved = failed_setup_response(
+            (StatusCode::INTERNAL_SERVER_ERROR, "Failed to update trust registry".to_string()),
+            "tr-1",
+        )
+        .into_response();
+        assert_eq!(unsaved.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(unsaved.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("the body is JSON");
+        assert_eq!(body["trust_registry_id"], "tr-1", "a registry stored but not saved connected is named too");
+
         let standby = failed_setup_response(standby_refusal(), "tr-1");
         let (status, message) = refusal_parts(standby.into_response()).await;
-        assert_eq!((status, message), standby_refusal(), "only a failed connection names the registry");
+        assert_eq!((status, message), standby_refusal(), "a Standby refusal leaves the registry to the Active node");
     }
 
     async fn check_access(
@@ -1969,6 +1994,229 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(stored.connection_status, TrustRegistryConnectionStatus::Connected);
+    }
+
+    const RECORD_QUERY: &str = "https://trusttasks.org/spec/registry/record/query/0.3";
+    const PROBLEM_REPORT: &str = "https://didcomm.org/report-problem/2.0/problem-report";
+
+    fn query_reply(
+        entities: &[&str],
+        next_cursor: Option<&str>,
+    ) -> (&'static str, serde_json::Value) {
+        let records: Vec<_> = entities
+            .iter()
+            .map(|entity| {
+                serde_json::json!({
+                    "authorityId": "did:example:authority",
+                    "entityId": entity,
+                    "action": "is",
+                    "resource": "agent",
+                    "recognized": true,
+                })
+            })
+            .collect();
+        (
+            super::super::transport::TRUST_TASK_ENVELOPE,
+            serde_json::json!({
+                "type": format!("{RECORD_QUERY}#response"),
+                "payload": { "records": records, "nextCursor": next_cursor },
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn an_admin_did_create_is_stored_awaiting_approval_under_its_admin_did() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            super::super::FileSystemTrustRegistryStore::new(dir.path().join("records"))
+                .await
+                .unwrap(),
+        );
+        let manager = TrustRegistryListenerManager::with_retry_policy(
+            "example.com".into(),
+            dir.path().join("keys"),
+            None,
+            crate::comm::connection_health::ReconnectPolicy::default(),
+        );
+        manager
+            .set_store(store.clone())
+            .await;
+        let mediator = crate::trust_registries::test_builds::peer_did_with_endpoint("https://1.2.3.4/");
+        let registry_did = crate::trust_registries::test_builds::peer_did_with_endpoint(&mediator);
+        crate::trust_registries::test_builds::install(
+            &registry_did,
+            vec![crate::trust_registries::test_builds::Outcome::Connect],
+        );
+
+        let Json(created) = create_trust_registry(
+            Extension(store.clone()),
+            Some(Extension(manager)),
+            None,
+            Extension(None),
+            Extension(None),
+            None,
+            None,
+            None,
+            admin_did_request(Some(&registry_did), Some(&mediator), None),
+        )
+        .await
+        .unwrap_or_else(|refusal| {
+            panic!(
+                "the registry is added: {:?}",
+                refusal
+                    .into_response()
+                    .status()
+            )
+        });
+
+        let stored = store
+            .get(&created.id)
+            .await
+            .unwrap()
+            .expect("the registry is stored");
+        for record in [&created, &stored] {
+            assert_eq!(record.connection_status, TrustRegistryConnectionStatus::AwaitingApproval);
+            assert_eq!(record.transport, RegistryTransportKind::AdminDid);
+            assert_eq!(record.our_did, Some(format!("did:example:gateway-{}", created.id)));
+            assert_eq!(record.registry_did.as_deref(), Some(registry_did.as_str()));
+            assert_eq!(record.mediator_did.as_deref(), Some(mediator.as_str()));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_admin_did_create_whose_registry_is_reached_through_another_did_stores_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            crate::trust_registries::FileSystemTrustRegistryStore::new(dir.path().join("records"))
+                .await
+                .unwrap(),
+        );
+        let mediator = crate::trust_registries::test_builds::peer_did_with_endpoint("https://1.2.3.4/");
+        let registry_did = crate::trust_registries::test_builds::peer_did_with_endpoint("did:web:elsewhere.example");
+        let refusal = create_trust_registry(
+            Extension(store.clone()),
+            None,
+            None,
+            Extension(None),
+            Extension(None),
+            None,
+            None,
+            None,
+            admin_did_request(Some(&registry_did), Some(&mediator), None),
+        )
+        .await
+        .expect_err("the registry DID is refused");
+
+        let (status, message) = refusal_parts(refusal.into_response()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(message, format!("registry_did: {REGISTRY_DID_REFUSED}"));
+        assert!(
+            store
+                .list_all()
+                .await
+                .unwrap()
+                .is_empty(),
+            "nothing is stored"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_access_check_the_registry_answers_moves_the_registry_to_connected() {
+        let (store, registry, manager, _dir) =
+            stored_admin_did_registry(TrustRegistryConnectionStatus::AwaitingApproval, true).await;
+        crate::trust_registries::test_builds::install(
+            &registry.id,
+            vec![crate::trust_registries::test_builds::Outcome::Connect],
+        );
+        crate::trust_registries::test_builds::script_replies(&registry.id, vec![query_reply(&[], None)]);
+
+        let Json(checked) = check_access(&store, Some(manager), &registry.id, None)
+            .await
+            .expect("the registry answers");
+
+        assert_eq!(checked.connection_status, TrustRegistryConnectionStatus::Connected);
+        let stored = store
+            .get(&registry.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.connection_status, TrustRegistryConnectionStatus::Connected);
+        let sent = crate::trust_registries::test_builds::sent(&registry.id);
+        assert_eq!(sent.len(), 1, "one query is sent");
+        let our_did = registry
+            .our_did
+            .clone()
+            .unwrap();
+        assert_eq!(sent[0].typ, super::super::transport::TRUST_TASK_ENVELOPE);
+        assert_eq!(sent[0].body["type"], RECORD_QUERY);
+        assert_eq!(sent[0].body["issuer"], our_did.as_str());
+        assert_eq!(sent[0].body["payload"]["limit"], 1, "the check asks for one record");
+        assert_eq!(
+            sent[0].body["proof"]["verificationMethod"],
+            format!("{our_did}#key-1"),
+            "the query is signed as the gateway's admin DID"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_access_check_refused_with_permission_denied_stays_awaiting_approval() {
+        let (store, registry, manager, _dir) =
+            stored_admin_did_registry(TrustRegistryConnectionStatus::AwaitingApproval, true).await;
+        crate::trust_registries::test_builds::install(
+            &registry.id,
+            vec![crate::trust_registries::test_builds::Outcome::Connect],
+        );
+        crate::trust_registries::test_builds::script_replies(
+            &registry.id,
+            vec![(PROBLEM_REPORT, serde_json::json!({ "code": "permissionDenied", "comment": "not an admin DID" }))],
+        );
+
+        let Json(checked) = check_access(&store, Some(manager), &registry.id, None)
+            .await
+            .expect("a refusal is a verdict");
+
+        assert_eq!(checked.connection_status, TrustRegistryConnectionStatus::AwaitingApproval);
+        let stored = store
+            .get(&registry.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.connection_status, TrustRegistryConnectionStatus::AwaitingApproval);
+    }
+
+    #[tokio::test]
+    async fn a_listing_longer_than_one_read_is_reported_truncated() {
+        let (store, registry, manager, _dir) =
+            stored_admin_did_registry(TrustRegistryConnectionStatus::Connected, true).await;
+        crate::trust_registries::test_builds::install(
+            &registry.id,
+            vec![crate::trust_registries::test_builds::Outcome::Connect],
+        );
+        let cursors: Vec<String> = (1..=21)
+            .map(|page| format!("page-{page}"))
+            .collect();
+        let pages: Vec<_> = cursors
+            .iter()
+            .map(|cursor| query_reply(&[cursor.as_str()], Some(cursor.as_str())))
+            .collect();
+        crate::trust_registries::test_builds::script_replies(&registry.id, pages);
+
+        let Json(listed) = list_trust_registry_records(
+            Extension(store.clone()),
+            Some(Extension(manager)),
+            Path(registry.id.clone()),
+            None,
+            None,
+        )
+        .await
+        .expect("the pages read");
+
+        assert_eq!(listed["count"], 20);
+        assert_eq!(listed["truncated"], true);
+        assert_eq!(listed["records"][19]["entity_id"], "page-20");
+        let sent = crate::trust_registries::test_builds::sent(&registry.id);
+        assert_eq!(sent.len(), 20, "a listing reads at most 20 pages");
+        assert_eq!(sent[19].body["payload"]["cursor"], "page-19", "each page follows the last one's cursor");
     }
 
     #[tokio::test]

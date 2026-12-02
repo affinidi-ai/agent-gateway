@@ -1,6 +1,8 @@
 //! Test-only stand-in for building a trust registry client: a registry ID or
 //! registry DID with installed outcomes gets them in order, the last one
 //! repeating, and connects an offline client instead of a mediator session.
+//! A registry ID with scripted replies answers each request sent over its
+//! connection with them in the same way, and keeps the messages it was sent.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -119,6 +121,75 @@ pub(super) async fn run(
             held.notify_one();
             std::future::pending().await
         }
+    }
+}
+
+struct Scripted {
+    replies: std::sync::Mutex<VecDeque<crate::comm::didcomm::trust_registry::PollResult>>,
+    sent: std::sync::Mutex<Vec<affinidi_messaging_didcomm::Message>>,
+}
+
+fn scripted() -> &'static dashmap::DashMap<String, Arc<Scripted>> {
+    static SCRIPTED: std::sync::OnceLock<dashmap::DashMap<String, Arc<Scripted>>> = std::sync::OnceLock::new();
+    SCRIPTED.get_or_init(dashmap::DashMap::new)
+}
+
+/// Answer each request sent to the registry `key` with the next of `replies`,
+/// each a DIDComm message type and body, the last one repeating.
+pub(crate) fn script_replies(
+    key: &str,
+    replies: Vec<(&str, serde_json::Value)>,
+) {
+    let replies = replies
+        .into_iter()
+        .map(|(msg_type, body)| crate::comm::didcomm::trust_registry::PollResult {
+            msg_type: msg_type.to_string(),
+            body,
+        })
+        .collect();
+    scripted().insert(
+        key.to_string(),
+        Arc::new(Scripted {
+            replies: std::sync::Mutex::new(replies),
+            sent: std::sync::Mutex::new(Vec::new()),
+        }),
+    );
+}
+
+/// The messages sent to the registry `key` while it had scripted replies.
+pub(crate) fn sent(key: &str) -> Vec<affinidi_messaging_didcomm::Message> {
+    scripted()
+        .get(key)
+        .map(|scripted| {
+            scripted
+                .sent
+                .lock()
+                .expect("sent lock")
+                .clone()
+        })
+        .unwrap_or_default()
+}
+
+pub(super) fn reply_to(
+    key: &str,
+    message: &affinidi_messaging_didcomm::Message,
+) -> Option<crate::comm::didcomm::trust_registry::PollResult> {
+    let scripted = scripted()
+        .get(key)
+        .map(|scripted| Arc::clone(&scripted))?;
+    scripted
+        .sent
+        .lock()
+        .expect("sent lock")
+        .push(message.clone());
+    let mut replies = scripted
+        .replies
+        .lock()
+        .expect("replies lock");
+    if replies.len() > 1 {
+        replies.pop_front()
+    } else {
+        replies.front().cloned()
     }
 }
 

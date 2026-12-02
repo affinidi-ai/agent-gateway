@@ -626,8 +626,6 @@ pub(crate) async fn guarded_send_inner(
     Err(EgressError::TooManyRedirects)
 }
 
-/// Runs the blocking validate + DNS resolve off the async runtime.
-///
 /// Vet `raw` as [`guarded_send_inner`] does before it sends: the strict policy,
 /// or the BDD exact allow-list, and every address its host resolves to. For an
 /// endpoint another client connects to, which this gateway cannot pin.
@@ -640,6 +638,8 @@ pub(crate) async fn vet_strict(
         .map(|_| ())
 }
 
+/// Runs the blocking validate + DNS resolve off the async runtime.
+///
 /// `validate_and_pin_inner` resolves DNS with the blocking OS resolver; on the
 /// shared async egress path this is moved to a blocking pool so it cannot stall
 /// runtime worker threads.

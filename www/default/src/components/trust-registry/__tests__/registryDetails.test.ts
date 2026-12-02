@@ -5,6 +5,7 @@ import {
   failedTrustRegistryId,
   listRecordsMessage,
   registryDidOf,
+  registryForDid,
 } from '../registryDetails';
 import type { TrustRegistry } from '../../../types';
 
@@ -18,6 +19,14 @@ describe('failedTrustRegistryId', () => {
         refused(
           502,
           JSON.stringify({ error: 'Trust registry connection failed', trust_registry_id: 'tr-9' })
+        )
+      )
+    ).toBe('tr-9');
+    expect(
+      failedTrustRegistryId(
+        refused(
+          500,
+          JSON.stringify({ error: 'Failed to update trust registry', trust_registry_id: 'tr-9' })
         )
       )
     ).toBe('tr-9');
@@ -35,6 +44,9 @@ describe('failedTrustRegistryId', () => {
     expect(failedTrustRegistryId(refused(502, null))).toBeNull();
     expect(
       failedTrustRegistryId(refused(400, JSON.stringify({ trust_registry_id: 'tr-9' })))
+    ).toBeNull();
+    expect(
+      failedTrustRegistryId(refused(503, JSON.stringify({ trust_registry_id: 'tr-9' })))
     ).toBeNull();
     expect(failedTrustRegistryId(new Error('Session expired'))).toBeNull();
   });
@@ -93,5 +105,24 @@ describe('registryDidOf', () => {
     );
     expect(registryDidOf(registry({ registry_did: 'did:web:r' }))).toBe('did:web:r');
     expect(registryDidOf(registry({}))).toBe('');
+  });
+});
+
+describe('registryForDid', () => {
+  const registry = (over: Partial<TrustRegistry>) =>
+    ({ registry_did: 'did:web:r', transport: 'admin_did', ...over }) as TrustRegistry;
+
+  it('picks a Connected registry of those the DID names, else the first', () => {
+    const failed = registry({ id: 'failed', connection_status: 'failed' });
+    const connected = registry({ id: 'connected', connection_status: 'connected' });
+    const other = registry({
+      id: 'other',
+      registry_did: 'did:web:o',
+      connection_status: 'connected',
+    });
+
+    expect(registryForDid([other, failed, connected], 'did:web:r')?.id).toBe('connected');
+    expect(registryForDid([other, failed], 'did:web:r')?.id).toBe('failed');
+    expect(registryForDid([other], 'did:web:r')).toBeUndefined();
   });
 });

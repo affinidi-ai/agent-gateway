@@ -34,7 +34,13 @@ describe('EnterOobUrlStep', () => {
     fill('Registry DID *', 'https://registry.example');
     fireEvent.click(screen.getByTestId('wizard-next'));
     expect(screen.getByTestId('trust-registry-details-error')).toHaveTextContent(
-      'Registry DID must be a DID'
+      'Registry DID must be a did:web or did:peer'
+    );
+
+    fill('Registry DID *', 'did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK');
+    fireEvent.click(screen.getByTestId('wizard-next'));
+    expect(screen.getByTestId('trust-registry-details-error')).toHaveTextContent(
+      'Registry DID must be a did:web or did:peer'
     );
 
     fill('Registry DID *', ' did:web:registry.example ');
@@ -43,6 +49,12 @@ describe('EnterOobUrlStep', () => {
       'Mediator DID is required'
     );
     expect(onNext).not.toHaveBeenCalled();
+
+    fill('Mediator DID *', 'did:example:mediator');
+    fireEvent.click(screen.getByTestId('wizard-next'));
+    expect(screen.getByTestId('trust-registry-details-error')).toHaveTextContent(
+      'Mediator DID must be a did:web or did:peer'
+    );
 
     fill('Mediator DID *', 'did:web:mediator.example');
     fireEvent.click(screen.getByTestId('wizard-next'));

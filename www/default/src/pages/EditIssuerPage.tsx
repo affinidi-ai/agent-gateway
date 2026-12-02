@@ -5,7 +5,7 @@ import { showToast } from '../utils/toaster';
 import { formatDateTime } from '../utils/stringUtils';
 import { TrustRegistry } from '../types';
 import { getErrorMessage } from '../utils/apiError';
-import { registryDidOf } from '../components/trust-registry/registryDetails';
+import { registryDidOf, registryForDid } from '../components/trust-registry/registryDetails';
 import { DeleteButton } from '../components/shared/DeleteButton';
 import { useSafeNavigate } from '../hooks/useSafeNavigate';
 import FieldHelp from '../components/shared/FieldHelp';
@@ -121,10 +121,7 @@ const EditIssuerPage: React.FC<EditIssuerPageProps> = ({ embeddedId, onDone }) =
   }, [isEditMode]);
 
   const selectedRegistry = useMemo(
-    () =>
-      trustRegistryDid
-        ? trustRegistries.find(registry => registryDidOf(registry) === trustRegistryDid)
-        : undefined,
+    () => (trustRegistryDid ? registryForDid(trustRegistries, trustRegistryDid) : undefined),
     [trustRegistries, trustRegistryDid]
   );
   // A registry reached by admin DID accepts records only under this gateway's admin DID for it,

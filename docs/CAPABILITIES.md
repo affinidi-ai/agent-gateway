@@ -303,13 +303,16 @@ both transports.
 A `connection_point` connection moves from Connecting to Awaiting approval to Connected only on
 setup messages sent by that registry's own DID, and never moves back. A rejection from the
 registry or its mediator marks the connection Failed, and it stays Failed until an operator
-reconnects it. Messages about the connection from any other sender are ignored.
+reconnects it. Messages about the connection from any other sender are ignored. An `admin_did`
+connection ignores setup messages: only an access check moves it to Connected.
 
-An `admin_did` registry's `mediator_did` must be a `did:web` or `did:peer` whose document lists
-a DIDComm endpoint, and every endpoint it lists must be an address the strict egress policy
-allows (see [`POLICY.md`](POLICY.md#trust-registry-mediators)); otherwise the request is refused
-with `400` (`mediator_did: …`) and nothing is stored. The check runs again whenever the
-connection is built.
+An `admin_did` registry's `registry_did` and `mediator_did` must each be a `did:web` or
+`did:peer`. The mediator's document must list a DIDComm endpoint, and every endpoint it lists
+must be an address the strict egress policy allows; each DIDComm endpoint the registry's
+document lists must be the mediator DID or such an address (see
+[`POLICY.md`](POLICY.md#trust-registry-mediators)). Otherwise the request is refused with `400`
+(`mediator_did: …` or `registry_did: …`) and nothing is stored. The checks run again whenever
+the connection is built.
 
 An `admin_did` connection is Awaiting approval once its DID exists. That DID, the registry's
 `our_did`, is **the gateway's admin DID** for the registry. The registry accepts it only after
@@ -325,8 +328,10 @@ When the mediator refuses the new admin DID, or cannot be reached, the create an
 stored Failed with its `our_did` kept, so the DID can be given to the mediator's administrator.
 **Reconnect** (`POST /v1/trust-registries/{id}/reconnect`) then builds the connection from the
 stored keys under the same DID and leaves the registry Awaiting approval; it makes a new DID only
-for a registry that never got one. Every failed create answers with the stored registry's id in
-the same body, so a client retries by reconnecting it rather than adding another.
+for a registry that never got one. Every create that fails after storing the registry answers
+with its id in the same body (a `500` when the connected registry could not be saved), so a
+client retries by reconnecting it rather than adding another; only a Standby node's `503`, which
+leaves the registry to the Active node, does not.
 
 `POST /v1/trust-registries/{id}/check-access` (`trust_registries.edit`) asks the registry, over
 that registry's own connection, for one record under the admin DID, signed by it, and stores the
@@ -344,16 +349,26 @@ DID, read 200 to a page up to 20 pages. `truncated` is `true` when the registry 
 one listing reads. A listing that fails answers `502` with a generic message.
 
 A stored registry is addressed by its id. Check access, record listing, the Trust Recorder and
-Trust Check go to the registry they name by id, over its own connection. An Issuer's records go
-to the registry its `trust_registry_did` names among the Issuer's tenant's registries, else an
-appliance-wide one, never another tenant's. Everything else addressed by a registry DID, a
-policy's recognition queries and the names published as reference fields, follows the same
-rule for the tenant of the surface, Issuer or Authority it is for, and goes over a temporary
-connection under a throwaway DID when no registry qualifies. A stored registry's connection and
-a temporary one to the same registry DID live side by side, so one tenant's registry never
-answers for another. Over an admin DID connection only a TRQP query is sent this way, since every
-other request on it is signed as the DID of the tenant that added it. A registry reached by
-admin DID has no reference fields, so no names are published to it.
+Trust Check go to the registry they name by id, over its own connection. The Trust Recorder and
+Trust Check (on a surface or an STS client) use only a registry of the surface's or client's
+tenant, or an appliance-wide one: a Trust Recorder entry naming another tenant's registry is
+skipped as `registry_not_found`, and a Trust Check query to one answers as unreachable. An
+Issuer's records go to the registry its `trust_registry_did` names among the Issuer's tenant's
+registries, else an appliance-wide one, never another tenant's. Everything else addressed by a
+registry DID, a policy's recognition queries and the names published as reference fields,
+follows the same rule for the tenant of the surface, Issuer or Authority it is for, and goes
+over a temporary connection under a throwaway DID when no registry qualifies. Of several
+registries a tenant holds under one DID, a Connected one is used first. A stored registry's
+connection and a temporary one to the same registry DID live side by side, so one tenant's
+registry never answers for another. Over an admin DID connection only a TRQP query is sent this
+way, since every other request on it is signed as the DID of the tenant that added it, so a
+tenant that holds the same registry through both transports has every other request sent over
+its connection point. A registry reached by admin DID has no reference fields, so no names are
+published to it.
+
+An Issuer whose records were written through another tenant's registry before this rule keeps
+them there: deleting the Issuer finds no registry of its own tenant to remove them from, logs a
+warning and still deletes it, so the registry's operator removes those records.
 
 See [`POLICY.md`](POLICY.md#trust-check) and
 [`SOURCE_AUTH.md`](SOURCE_AUTH.md#trust-recorder).

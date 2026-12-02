@@ -341,6 +341,10 @@ impl TrustRegistryConnection {
 pub enum RegistryAddress<'a> {
     /// The stored registry with this id, over its own connection only.
     Stored(&'a str),
+    /// The stored registry with this id, over its own connection only, when it
+    /// is `tenant_id`'s own or an appliance-wide one. Another tenant's registry,
+    /// whose connection speaks as that tenant's DID, is not found.
+    StoredFor { id: &'a str, tenant_id: Option<&'a str> },
     /// The registry with this DID, for a resource of `tenant_id`: the tenant's
     /// own stored registry with that DID, else an appliance-wide one, else a
     /// temporary connection. Never another tenant's registry, whose connection
@@ -355,7 +359,7 @@ impl std::fmt::Display for RegistryAddress<'_> {
         f: &mut std::fmt::Formatter<'_>,
     ) -> std::fmt::Result {
         match self {
-            Self::Stored(id) => write!(f, "trust registry '{id}'"),
+            Self::Stored(id) | Self::StoredFor { id, .. } => write!(f, "trust registry '{id}'"),
             Self::Did { did, .. } => write!(f, "trust registry {did}"),
         }
     }
@@ -378,18 +382,34 @@ fn admin_access_from<T>(answer: Result<T, TrustRegistryError>) -> Result<bool, T
     }
 }
 
+/// How long one listing may take, across all its pages.
+const LIST_DEADLINE: Duration = Duration::from_secs(30);
+
 /// Read a listing page by page with `fetch`, which is given the cursor of the
-/// page to read, until a page has no next cursor or [`MAX_LIST_PAGES`] were read.
-/// The result keeps the cursor of the first page left unread.
-async fn read_pages<F, Fut>(mut fetch: F) -> Result<TrAdminListRecordsResponse, TrustRegistryError>
+/// page to read and the time left until `deadline`, until a page has no next
+/// cursor or [`MAX_LIST_PAGES`] were read. A listing that runs out of time
+/// after its first page stops there. The result keeps the cursor of the first
+/// page left unread.
+async fn read_pages<F, Fut>(
+    deadline: Instant,
+    mut fetch: F,
+) -> Result<TrAdminListRecordsResponse, TrustRegistryError>
 where
-    F: FnMut(Option<String>) -> Fut,
+    F: FnMut(Option<String>, Duration) -> Fut,
     Fut: std::future::Future<Output = Result<TrAdminListRecordsResponse, TrustRegistryError>>,
 {
     let mut records = Vec::new();
     let mut cursor: Option<String> = None;
-    for _ in 0..MAX_LIST_PAGES {
-        let listed = fetch(cursor.clone()).await?;
+    for page in 0..MAX_LIST_PAGES {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let listed = match fetch(cursor.clone(), remaining).await {
+            Ok(listed) => listed,
+            Err(TrustRegistryError::Timeout(reason)) if page > 0 => {
+                debug!(pages = page, reason = %reason, "A trust registry listing ran out of time");
+                break;
+            }
+            Err(e) => return Err(e),
+        };
         records.extend(listed.records);
         match listed.next_cursor {
             None => {
@@ -1282,7 +1302,8 @@ impl TrustRegistryListenerManager {
             &our_did,
             &mediator_did,
             &secrets,
-            Some((&our_did, &did_doc)),
+            None,
+            &[(&our_did, &did_doc)],
             first_call_retry,
             clients,
         )
@@ -1371,7 +1392,12 @@ impl TrustRegistryListenerManager {
         clients: &BuildClients,
     ) -> Result<(TrustRegistryConnection, SetupExtras), TrustRegistryError> {
         #[cfg(test)]
-        if let Some(built) = super::test_builds::run(trust_registry_id, clients).await {
+        let built = match super::test_builds::run(trust_registry_id, clients).await {
+            Some(built) => Some(built),
+            None => super::test_builds::run(registry_did, clients).await,
+        };
+        #[cfg(test)]
+        if let Some(built) = built {
             let our_did = format!("did:example:gateway-{}", trust_registry_id);
             let announcement = crate::event_hook::CreationGuard::start(
                 self.event_hook.get().cloned(),
@@ -1409,7 +1435,7 @@ impl TrustRegistryListenerManager {
             mediator_did = %mediator_did,
             "Connecting to trust registry by admin DID"
         );
-        vet_mediator_did(mediator_did).await?;
+        let route = vet_admin_did_route(registry_did, mediator_did).await?;
 
         let (our_did, secrets, did_doc) = generate_trust_registry_identity(
             trust_registry_id,
@@ -1450,7 +1476,8 @@ impl TrustRegistryListenerManager {
             &our_did,
             mediator_did,
             &secrets,
-            Some((&our_did, &did_doc)),
+            Some(route.mediator),
+            &[(&our_did, &did_doc), (registry_did, &route.registry)],
             first_call_retry,
             clients,
         )
@@ -1569,11 +1596,15 @@ impl TrustRegistryListenerManager {
                 .map_err(|e| BuildFailure::retry(TrustRegistryError::ConnectionError(e)));
         }
 
-        if registry.transport == RegistryTransportKind::AdminDid {
-            vet_mediator_did(mediator_did)
-                .await
-                .map_err(BuildFailure::retry)?;
-        }
+        let route = if registry.transport == RegistryTransportKind::AdminDid {
+            Some(
+                vet_admin_did_route(registry_did, mediator_did)
+                    .await
+                    .map_err(BuildFailure::retry)?,
+            )
+        } else {
+            None
+        };
         let (secrets, did_doc_to_cache) = self
             .load_stored_secrets(&registry.id, our_did, mediator_did)
             .await
@@ -1584,14 +1615,22 @@ impl TrustRegistryListenerManager {
         self.remove_connection(&registry.id)
             .await;
 
+        let mut documents: Vec<(&str, &serde_json::Value)> = Vec::new();
+        if let Some(doc) = did_doc_to_cache.as_ref() {
+            documents.push((our_did, doc));
+        }
+        if let Some(route) = route.as_ref() {
+            documents.push((registry_did, &route.registry));
+        }
         let client = create_tr_client(
             &registry.id,
             our_did,
             mediator_did,
             &secrets,
-            did_doc_to_cache
+            route
                 .as_ref()
-                .map(|doc| (our_did, doc)),
+                .map(|route| route.mediator.clone()),
+            &documents,
             FirstCallRetry::never(),
             clients,
         )
@@ -1832,6 +1871,7 @@ impl TrustRegistryListenerManager {
         &self,
         did: &str,
         tenant_id: Option<&str>,
+        usable: impl Fn(&super::types::TrustRegistry) -> bool,
     ) -> Result<Option<super::types::TrustRegistry>, TrustRegistryError> {
         let store = self.store.read().await;
         let Some(store) = store.as_ref() else {
@@ -1844,7 +1884,7 @@ impl TrustRegistryListenerManager {
                 warn!("Failed to query trust registry store for DID '{}': {}", did, e);
                 TrustRegistryError::ConnectionError(format!("the trust registry store could not be read: {}", e))
             })?;
-        Ok(registry_for_tenant(registries, did, tenant_id))
+        Ok(registry_for_tenant(registries, did, tenant_id, usable))
     }
 
     /// The id of the stored registry `did` names for a resource of `tenant_id`:
@@ -1865,7 +1905,7 @@ impl TrustRegistryListenerManager {
             .map_err(|e| {
                 TrustRegistryError::ConnectionError(format!("the trust registry store could not be read: {e}"))
             })?;
-        Ok(registry_for_tenant(registries, did, tenant_id).map(|tr| tr.id))
+        Ok(registry_for_tenant(registries, did, tenant_id, |_| true).map(|tr| tr.id))
     }
 
     /// The stored record of `trust_registry_id`.
@@ -2038,19 +2078,25 @@ impl TrustRegistryListenerManager {
 
     /// List the records the gateway may read from a trust registry: all of
     /// them over a connection point, those under the gateway's own DID over an
-    /// admin DID, page by page. A listing stops after [`MAX_LIST_PAGES`] pages
-    /// and keeps the cursor of the next one, so the rest is reported unread.
+    /// admin DID, page by page. A listing stops after [`MAX_LIST_PAGES`] pages,
+    /// or once [`LIST_DEADLINE`] has passed, and keeps the cursor of the next
+    /// page, so the rest is reported unread.
     pub async fn list_records(
         &self,
         registry: RegistryAddress<'_>,
     ) -> Result<TrAdminListRecordsResponse, TrustRegistryError> {
-        read_pages(|cursor| async move {
+        read_pages(Instant::now() + LIST_DEADLINE, |cursor, remaining| async move {
             let page = RecordPage {
                 cursor: cursor.as_deref(),
                 limit: Some(LIST_PAGE_LIMIT),
             };
-            self.list_records_page(registry, page)
-                .await
+            self.list_records_page(
+                registry,
+                page,
+                self.default_timeout
+                    .min(remaining),
+            )
+            .await
         })
         .await
     }
@@ -2059,9 +2105,13 @@ impl TrustRegistryListenerManager {
         &self,
         registry: RegistryAddress<'_>,
         page: RecordPage<'_>,
+        timeout: Duration,
     ) -> Result<TrAdminListRecordsResponse, TrustRegistryError> {
+        if timeout.is_zero() {
+            return Err(TrustRegistryError::Timeout("no time left to list the trust registry's records".to_string()));
+        }
         let response = self
-            .send_with_reconnect(registry, &RegistryOperation::ListRecords(page), self.default_timeout)
+            .send_with_reconnect(registry, &RegistryOperation::ListRecords(page), timeout)
             .await?;
         parse_registry_response(response)
     }
@@ -2092,7 +2142,7 @@ impl TrustRegistryListenerManager {
         }
         let page = RecordPage { cursor: None, limit: Some(1) };
         admin_access_from(
-            self.list_records_page(RegistryAddress::Stored(trust_registry_id), page)
+            self.list_records_page(RegistryAddress::Stored(trust_registry_id), page, self.default_timeout)
                 .await,
         )
     }
@@ -2502,11 +2552,31 @@ impl TrustRegistryListenerManager {
         Self::await_build(pending, Some(deadline)).await
     }
 
+    /// [`Self::connection_for_stored`] for a resource of `tenant_id`: another
+    /// tenant's registry is not found.
+    async fn connection_for_tenant(
+        &self,
+        trust_registry_id: &str,
+        tenant_id: Option<&str>,
+        deadline: Instant,
+    ) -> BuildOutcome {
+        if !self
+            .stored_registry(trust_registry_id)
+            .await?
+            .serves_tenant(tenant_id)
+        {
+            return Err(TrustRegistryError::NotFound(format!("trust registry '{trust_registry_id}'")));
+        }
+        self.connection_for_stored(trust_registry_id, deadline)
+            .await
+    }
+
     /// The live client of the registry `trust_registry_did` names for a
     /// resource of `tenant_id`, or the one the owner builds for it by
     /// `deadline`: from the stored registry [`registry_for_tenant`] picks, or a
     /// temporary connection when it picks none. Only a TRQP query is sent to a
-    /// registry reached by admin DID this way.
+    /// registry reached by admin DID this way, so another transport's registry
+    /// with the same DID is picked for the rest.
     async fn connection_for_did(
         &self,
         trust_registry_did: &str,
@@ -2514,8 +2584,11 @@ impl TrustRegistryListenerManager {
         operation: &RegistryOperation<'_>,
         deadline: Instant,
     ) -> BuildOutcome {
+        let usable = |tr: &super::types::TrustRegistry| {
+            operation.is_trqp_query() || tr.transport != RegistryTransportKind::AdminDid
+        };
         if let Some(registry) = self
-            .find_stored_trust_registry(trust_registry_did, tenant_id)
+            .find_stored_trust_registry(trust_registry_did, tenant_id, usable)
             .await?
         {
             if registry.transport == RegistryTransportKind::AdminDid && !operation.is_trqp_query() {
@@ -2627,7 +2700,8 @@ impl TrustRegistryListenerManager {
             &our_did,
             &mediator_did,
             &secrets,
-            Some((&our_did, &did_doc)),
+            None,
+            &[(&our_did, &did_doc)],
             FirstCallRetry::never(),
             clients,
         )
@@ -2670,6 +2744,10 @@ impl TrustRegistryListenerManager {
         let connection = match registry {
             RegistryAddress::Stored(trust_registry_id) => {
                 self.connection_for_stored(trust_registry_id, deadline)
+                    .await?
+            }
+            RegistryAddress::StoredFor { id, tenant_id } => {
+                self.connection_for_tenant(id, tenant_id, deadline)
                     .await?
             }
             RegistryAddress::Did { did, tenant_id } => {
@@ -2729,6 +2807,11 @@ impl TrustRegistryListenerManager {
 
         debug!("Sending {} to trust registry {} (thid: {})", message.typ, connection.registry_did, thread_id);
 
+        #[cfg(test)]
+        if let Some(answer) = super::test_builds::reply_to(&connection.trust_registry_id, &message) {
+            return read_answer(connection, operation, answer);
+        }
+
         // Stale-connection detection so `send_with_reconnect` can recover. The
         // status response is matched via the SDK `wanted_list`, which has
         // priority over the reader's `next` waiter, so this never steals a
@@ -2772,16 +2855,7 @@ impl TrustRegistryListenerManager {
         match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(result)) => {
                 pending.answered = true;
-                if result.msg_type == MSG_TYPE_PROBLEM_REPORT {
-                    return Err(problem_report_error(result.body));
-                }
-                if let Some(refusal) = TrustTaskRefusal::from_document(&result.body) {
-                    return Err(refusal_error(&refusal));
-                }
-                info!("Received response: {}", result.msg_type);
-                connection
-                    .transport
-                    .read_reply(operation, result.body)
+                read_answer(connection, operation, result)
             }
             Ok(Err(_recv_err)) => {
                 // Sender dropped: the reader exited (disconnect) and failed all
@@ -2795,6 +2869,25 @@ impl TrustRegistryListenerManager {
             ))),
         }
     }
+}
+
+/// What the registry's answer to `operation` says: a refusal as its error,
+/// anything else read in the connection's wire form.
+fn read_answer(
+    connection: &TrustRegistryConnection,
+    operation: &RegistryOperation<'_>,
+    result: PollResult,
+) -> Result<serde_json::Value, TrustRegistryError> {
+    if result.msg_type == MSG_TYPE_PROBLEM_REPORT {
+        return Err(problem_report_error(result.body));
+    }
+    if let Some(refusal) = TrustTaskRefusal::from_document(&result.body) {
+        return Err(refusal_error(&refusal));
+    }
+    info!("Received response: {}", result.msg_type);
+    connection
+        .transport
+        .read_reply(operation, result.body)
 }
 
 // =============================================================================
@@ -3103,56 +3196,179 @@ fn extract_didcomm_service_endpoint(
 /// answer cannot be used to probe which internal addresses exist.
 pub(crate) const MEDIATOR_REFUSED: &str = "the mediator DID must resolve to DIDComm endpoints at allowed addresses";
 
-/// Refuse `mediator_did` unless it is a did:web or did:peer whose document lists
-/// a DIDComm endpoint, and every endpoint it lists is an address the strict
-/// egress policy allows. The messaging SDK resolves the mediator's DID and
+/// What a refused registry DID is told. The reason is logged instead.
+pub(crate) const REGISTRY_DID_REFUSED: &str = "the registry DID must resolve, and be reached through the mediator DID";
+
+/// The DID documents of a registry reached by admin DID and of its mediator,
+/// as vetted. Its client is built with both cached, so the messaging SDK does
+/// not fetch either document itself.
+pub(crate) struct VettedRoute {
+    pub(crate) mediator: serde_json::Value,
+    pub(crate) registry: serde_json::Value,
+}
+
+/// Vet the mediator and the registry of a registry reached by admin DID, as
+/// [`vet_mediator_did`] and [`vet_registry_did`] do.
+pub(crate) async fn vet_admin_did_route(
+    registry_did: &str,
+    mediator_did: &str,
+) -> Result<VettedRoute, TrustRegistryError> {
+    Ok(VettedRoute {
+        mediator: vet_mediator_did(mediator_did).await?,
+        registry: vet_registry_did(registry_did, mediator_did).await?,
+    })
+}
+
+/// The DID document of `mediator_did`, refused unless it is a did:web or
+/// did:peer whose document lists a DIDComm endpoint, and every endpoint it
+/// lists is an address the strict egress policy allows. The messaging SDK
 /// connects to those endpoints itself, so they are vetted before it is handed
 /// the DID. `AG_ALLOW_LOCAL_OOB` lifts the address check for local development,
 /// as it does for OOB invitations.
-pub(crate) async fn vet_mediator_did(mediator_did: &str) -> Result<(), TrustRegistryError> {
+pub(crate) async fn vet_mediator_did(mediator_did: &str) -> Result<serde_json::Value, TrustRegistryError> {
     vet_mediator_did_inner(mediator_did, skip_outbound_url_validation(), bdd_egress_allowlist().as_deref()).await
+}
+
+/// The DID document of `registry_did`, refused unless it is a did:web or
+/// did:peer, and each DIDComm endpoint it lists is `mediator_did` or an address
+/// the strict egress policy allows. A message to the registry is routed by its
+/// document, so an endpoint naming another DID would have the messaging SDK
+/// resolve that DID outside the egress guard.
+pub(crate) async fn vet_registry_did(
+    registry_did: &str,
+    mediator_did: &str,
+) -> Result<serde_json::Value, TrustRegistryError> {
+    vet_registry_did_inner(
+        registry_did,
+        mediator_did,
+        skip_outbound_url_validation(),
+        bdd_egress_allowlist().as_deref(),
+    )
+    .await
 }
 
 async fn vet_mediator_did_inner(
     mediator_did: &str,
     skip_guard: bool,
     exact_allowlist: Option<&str>,
-) -> Result<(), TrustRegistryError> {
+) -> Result<serde_json::Value, TrustRegistryError> {
     let refused = |reason: String| {
         warn!(mediator_did = %mediator_did, reason = ?reason, "Mediator DID refused");
         TrustRegistryError::ConnectionError(MEDIATOR_REFUSED.to_string())
     };
-    let document = if mediator_did.starts_with("did:web:") {
-        resolve_did_web_document_inner(mediator_did, skip_guard, exact_allowlist)
-            .await
-            .map_err(|e| refused(e.to_string()))?
-    } else if mediator_did.starts_with("did:peer:") {
-        resolve_did_peer_document(mediator_did).map_err(|e| refused(e.to_string()))?
-    } else {
-        return Err(refused("only did:web and did:peer mediators are resolved".to_string()));
-    };
+    let document = resolve_for_vetting(mediator_did, skip_guard, exact_allowlist)
+        .await
+        .map_err(refused)?;
     let endpoints = didcomm_service_endpoints(&document);
     if endpoints.is_empty() {
         return Err(refused("its DID document lists no DIDComm endpoint".to_string()));
     }
-    if skip_guard {
-        return Ok(());
+    if !skip_guard {
+        for endpoint in &endpoints {
+            vet_endpoint_url(endpoint, exact_allowlist)
+                .await
+                .map_err(refused)?;
+        }
     }
-    for endpoint in &endpoints {
-        let mut url =
-            url::Url::parse(endpoint).map_err(|e| refused(format!("endpoint '{endpoint}' is not a URL: {e}")))?;
-        let scheme = match url.scheme() {
-            "https" | "wss" => "https",
-            "http" | "ws" => "http",
-            other => return Err(refused(format!("endpoint scheme '{other}' is not allowed"))),
-        };
-        url.set_scheme(scheme)
-            .map_err(|()| refused(format!("endpoint '{endpoint}' has no {scheme} form")))?;
-        crate::egress::vet_strict(url.as_str(), exact_allowlist)
+    Ok(document)
+}
+
+async fn vet_registry_did_inner(
+    registry_did: &str,
+    mediator_did: &str,
+    skip_guard: bool,
+    exact_allowlist: Option<&str>,
+) -> Result<serde_json::Value, TrustRegistryError> {
+    let refused = |reason: String| {
+        warn!(registry_did = %registry_did, reason = ?reason, "Registry DID refused");
+        TrustRegistryError::ConnectionError(REGISTRY_DID_REFUSED.to_string())
+    };
+    let document = resolve_for_vetting(registry_did, skip_guard, exact_allowlist)
+        .await
+        .map_err(refused)?;
+    for endpoint in didcomm_service_endpoints(&document) {
+        if endpoint.starts_with("did:") {
+            let routed_through = endpoint
+                .split('#')
+                .next()
+                .unwrap_or_default();
+            if routed_through != mediator_did {
+                return Err(refused(format!("it is reached through '{routed_through}', not the mediator DID")));
+            }
+        } else if !skip_guard {
+            vet_endpoint_url(&endpoint, exact_allowlist)
+                .await
+                .map_err(refused)?;
+        }
+    }
+    Ok(document)
+}
+
+/// The document of a did:web, fetched through the strict egress guard, or of a
+/// did:peer, read from the DID itself. No other method is resolved.
+async fn resolve_for_vetting(
+    did: &str,
+    skip_guard: bool,
+    exact_allowlist: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    if did.starts_with("did:web:") {
+        resolve_did_web_document_inner(did, skip_guard, exact_allowlist)
             .await
-            .map_err(|e| refused(format!("endpoint '{endpoint}': {e}")))?;
+            .map_err(|e| e.to_string())
+    } else if did.starts_with("did:peer:") {
+        resolve_did_peer_document(did).map_err(|e| e.to_string())
+    } else {
+        Err("only did:web and did:peer DIDs are resolved".to_string())
     }
-    Ok(())
+}
+
+/// Refuse a DIDComm endpoint unless it is an `http`, `https`, `ws` or `wss`
+/// URL the strict egress policy allows at every address its host resolves to.
+async fn vet_endpoint_url(
+    endpoint: &str,
+    exact_allowlist: Option<&str>,
+) -> Result<(), String> {
+    let mut url = url::Url::parse(endpoint).map_err(|e| format!("endpoint '{endpoint}' is not a URL: {e}"))?;
+    let scheme = match url.scheme() {
+        "https" | "wss" => "https",
+        "http" | "ws" => "http",
+        other => return Err(format!("endpoint scheme '{other}' is not allowed")),
+    };
+    url.set_scheme(scheme)
+        .map_err(|()| format!("endpoint '{endpoint}' has no {scheme} form"))?;
+    crate::egress::vet_strict(url.as_str(), exact_allowlist)
+        .await
+        .map_err(|e| format!("endpoint '{endpoint}': {e}"))
+}
+
+/// The registry among `registries` that `did` names for a resource of
+/// `tenant_id`: the tenant's own registry with that DID, else an
+/// appliance-wide one. Never another tenant's, whose connection signs as that
+/// tenant's DID. Of several, one `usable` accepts comes first, then a
+/// Connected one, then the first stored.
+fn registry_for_tenant(
+    registries: Vec<super::types::TrustRegistry>,
+    did: &str,
+    tenant_id: Option<&str>,
+    usable: impl Fn(&super::types::TrustRegistry) -> bool,
+) -> Option<super::types::TrustRegistry> {
+    let owner_rank = |tr: &super::types::TrustRegistry| match tr.tenant_id.as_deref() {
+        None => Some(1),
+        owner if owner == tenant_id => Some(0),
+        Some(_) => None,
+    };
+    registries
+        .into_iter()
+        .filter(|tr| {
+            tr.main_did.as_deref() == Some(did)
+                || tr.registry_did.as_deref() == Some(did)
+                || tr.did.as_deref() == Some(did)
+        })
+        .filter_map(|tr| owner_rank(&tr).map(|rank| (rank, tr)))
+        .min_by_key(|(rank, tr)| {
+            (*rank, !usable(tr), tr.connection_status != super::types::TrustRegistryConnectionStatus::Connected)
+        })
+        .map(|(_, tr)| tr)
 }
 
 /// Resolve a trust registry DID to discover its mediator endpoint and DID.
@@ -3163,37 +3379,6 @@ async fn vet_mediator_did_inner(
 ///   extracts the `dm` service endpoint.
 ///
 /// The mediator DID is resolved from the discovered service endpoint.
-/// The registry among `registries` that `did` names for a resource of
-/// `tenant_id`: the tenant's own registry with that DID, else an
-/// appliance-wide one. Never another tenant's, whose connection signs as that
-/// tenant's DID.
-fn registry_for_tenant(
-    registries: Vec<super::types::TrustRegistry>,
-    did: &str,
-    tenant_id: Option<&str>,
-) -> Option<super::types::TrustRegistry> {
-    let mut named: Vec<_> = registries
-        .into_iter()
-        .filter(|tr| {
-            tr.main_did.as_deref() == Some(did)
-                || tr.registry_did.as_deref() == Some(did)
-                || tr.did.as_deref() == Some(did)
-        })
-        .collect();
-    let position = tenant_id
-        .and_then(|tenant| {
-            named
-                .iter()
-                .position(|tr| tr.tenant_id.as_deref() == Some(tenant))
-        })
-        .or_else(|| {
-            named
-                .iter()
-                .position(|tr| tr.tenant_id.is_none())
-        })?;
-    Some(named.swap_remove(position))
-}
-
 async fn resolve_mediator_from_did(did: &str) -> Result<(String, String), TrustRegistryError> {
     let did_doc: serde_json::Value = if did.starts_with("did:web:") {
         resolve_did_web_document(did).await?
@@ -3361,37 +3546,38 @@ pub(crate) fn trust_registry_payload(
 
 /// Create a DIDComm client for trust registry communication.
 ///
-/// Wraps `DIDCommClient::new` + optional DID doc pre-caching + `enable_websocket`.
-/// The DID document must be cached **before** enabling the WebSocket —
-/// `enable_websocket` triggers mediator authentication which resolves our
-/// `did:web` over HTTPS. At startup the gateway's own HTTP server may not
-/// be ready yet, so the resolver must find the document in cache.
+/// Wraps `DIDCommClient::new_with_mediator_document` + DID document
+/// pre-caching + `enable_websocket`. `mediator_document` is cached before the
+/// client's profile is built, which resolves the mediator. `documents` are
+/// cached **before** enabling the WebSocket: `enable_websocket` triggers
+/// mediator authentication, which resolves our `did:web` over HTTPS, and at
+/// startup the gateway's own HTTP server may not be ready yet.
 async fn create_tr_client(
     registry_name: &str,
     our_did: &str,
     mediator_did: &str,
     secrets: &[Secret],
-    did_doc_to_cache: Option<(&str, &serde_json::Value)>,
+    mediator_document: Option<serde_json::Value>,
+    documents: &[(&str, &serde_json::Value)],
     first_call_retry: FirstCallRetry,
     clients: &BuildClients,
 ) -> Result<crate::comm::didcomm::client::DIDCommClient, String> {
-    let mut client = crate::comm::didcomm::client::DIDCommClient::new(
+    let mut client = crate::comm::didcomm::client::DIDCommClient::new_with_mediator_document(
         our_did.to_string(),
         secrets.to_vec(),
         Some(mediator_did.to_string()),
+        mediator_document,
         Some(format!("trust-registry-{}", registry_name)),
     )
     .await?;
     clients.hold(&client);
 
-    // Cache the DID document BEFORE enabling the WebSocket so the
-    // mediator authentication flow finds it without a network fetch.
     let prepared = async {
-        if let Some((did, doc)) = did_doc_to_cache {
+        for (did, doc) in documents {
             client
-                .cache_did_document(did, doc.clone())
+                .cache_did_document(did, (*doc).clone())
                 .await?;
-            info!("✓ Pre-cached DID document for {} in ATM resolver", did);
+            debug!(did = %did, "Pre-cached DID document in ATM resolver");
         }
         client
             .enable_websocket_with(first_call_retry)
@@ -4601,10 +4787,49 @@ mod tests {
     #[tokio::test]
     async fn a_mediator_at_a_public_address_is_accepted() {
         for endpoint in ["https://1.2.3.4/", "wss://1.2.3.4/ws"] {
-            vet_mediator_did_inner(&peer_mediator(endpoint), false, None)
+            let document = vet_mediator_did_inner(&peer_mediator(endpoint), false, None)
                 .await
                 .unwrap_or_else(|e| panic!("{endpoint} is public: {e:?}"));
+            assert_eq!(didcomm_service_endpoints(&document), vec![endpoint.to_string()], "the vetted document");
         }
+    }
+
+    #[tokio::test]
+    async fn a_registry_reached_through_its_mediator_or_a_public_address_is_accepted() {
+        let mediator = peer_mediator("https://1.2.3.4/");
+        for endpoint in [mediator.clone(), format!("{mediator}#didcomm"), "https://1.2.3.4/registry".to_string()] {
+            let registry = peer_mediator(&endpoint);
+            let document = vet_registry_did_inner(&registry, &mediator, false, None)
+                .await
+                .unwrap_or_else(|e| panic!("{endpoint} is allowed: {e:?}"));
+            assert_eq!(didcomm_service_endpoints(&document), vec![endpoint], "the vetted document");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_registry_reached_through_another_did_or_an_internal_address_is_refused() {
+        let mediator = peer_mediator("https://1.2.3.4/");
+        for (endpoint, skip_guard) in [
+            ("did:web:elsewhere.example", false),
+            ("did:web:elsewhere.example", true),
+            ("http://169.254.169.254/latest", false),
+            ("ftp://registry.example", false),
+        ] {
+            match vet_registry_did_inner(&peer_mediator(endpoint), &mediator, skip_guard, None).await {
+                Err(TrustRegistryError::ConnectionError(reason)) => {
+                    assert_eq!(reason, REGISTRY_DID_REFUSED, "for {endpoint}")
+                }
+                other => panic!("expected {endpoint} to be refused, got {other:?}"),
+            }
+        }
+        let key = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+        assert!(
+            matches!(
+                vet_registry_did_inner(key, &mediator, true, None).await,
+                Err(TrustRegistryError::ConnectionError(_))
+            ),
+            "a did:key is never resolved"
+        );
     }
 
     #[tokio::test]
@@ -4709,6 +4934,62 @@ mod tests {
         }
     }
 
+    fn registry_named(
+        tenant_id: Option<&str>,
+        transport: RegistryTransportKind,
+        status: TrustRegistryConnectionStatus,
+    ) -> super::super::types::TrustRegistry {
+        let mut registry = stored_registry(Some("did:example:gateway"), Some("did:example:mediator"));
+        registry.registry_did = Some("did:example:shared-registry".to_string());
+        registry.tenant_id = tenant_id.map(str::to_string);
+        registry.transport = transport;
+        registry.connection_status = status;
+        registry
+    }
+
+    #[test]
+    fn of_a_tenants_registries_for_one_did_the_connected_one_is_picked() {
+        let failed =
+            registry_named(Some("tenant-a"), RegistryTransportKind::AdminDid, TrustRegistryConnectionStatus::Failed);
+        let connected =
+            registry_named(Some("tenant-a"), RegistryTransportKind::AdminDid, TrustRegistryConnectionStatus::Connected);
+        let shared = registry_named(None, RegistryTransportKind::AdminDid, TrustRegistryConnectionStatus::Connected);
+
+        let picked = registry_for_tenant(
+            vec![shared.clone(), failed.clone(), connected.clone()],
+            "did:example:shared-registry",
+            Some("tenant-a"),
+            |_| true,
+        );
+        assert_eq!(picked.map(|tr| tr.id), Some(connected.id), "the tenant's Connected registry");
+
+        let only_failed =
+            registry_for_tenant(vec![shared, failed.clone()], "did:example:shared-registry", Some("tenant-a"), |_| {
+                true
+            });
+        assert_eq!(only_failed.map(|tr| tr.id), Some(failed.id), "the tenant's own registry comes before a shared one");
+    }
+
+    #[test]
+    fn a_request_only_a_connection_point_serves_picks_the_connection_point_registry() {
+        let admin =
+            registry_named(Some("tenant-a"), RegistryTransportKind::AdminDid, TrustRegistryConnectionStatus::Connected);
+        let point = registry_named(
+            Some("tenant-a"),
+            RegistryTransportKind::ConnectionPoint,
+            TrustRegistryConnectionStatus::AwaitingApproval,
+        );
+        let registries = vec![admin.clone(), point.clone()];
+        let did = "did:example:shared-registry";
+
+        let signed = registry_for_tenant(registries.clone(), did, Some("tenant-a"), |tr| {
+            tr.transport != RegistryTransportKind::AdminDid
+        });
+        assert_eq!(signed.map(|tr| tr.id), Some(point.id), "a signed request goes over the connection point");
+        let query = registry_for_tenant(registries, did, Some("tenant-a"), |_| true);
+        assert_eq!(query.map(|tr| tr.id), Some(admin.id), "a query takes the Connected registry");
+    }
+
     #[tokio::test]
     async fn each_stored_registry_is_reached_over_its_own_connection_when_they_share_a_did() {
         let (mgr, store, _dir) = owned_manager(60).await;
@@ -4726,6 +5007,37 @@ mod tests {
                 .await
                 .expect("the registry's own connection");
             assert_eq!(reached.trust_registry_id, registry.id);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stored_registry_is_reached_for_its_own_tenant_and_not_for_another() {
+        let (mgr, store, _dir) = owned_manager(60).await;
+        let mut registry = stored_with_identity(&store, TrustRegistryConnectionStatus::Connected).await;
+        registry.tenant_id = Some("tenant-b".to_string());
+        assert!(
+            crate::trust_registries::store::overwrite(store.as_ref(), &registry)
+                .await
+                .unwrap()
+        );
+        mgr.install_connection(connection_to(&registry.id, &registry_did_of(&registry)).await)
+            .await
+            .expect("an Active node installs");
+
+        let own = mgr
+            .connection_for_tenant(&registry.id, Some("tenant-b"), soon())
+            .await
+            .expect("the tenant's own registry");
+        assert_eq!(own.trust_registry_id, registry.id);
+        for tenant in [Some("tenant-a"), None] {
+            match mgr
+                .connection_for_tenant(&registry.id, tenant, soon())
+                .await
+            {
+                Err(TrustRegistryError::NotFound(_)) => {}
+                Err(other) => panic!("expected not found for {tenant:?}, got {other:?}"),
+                Ok(_) => panic!("another tenant's registry must not be reached for {tenant:?}"),
+            }
         }
     }
 
@@ -4853,7 +5165,7 @@ mod tests {
     #[tokio::test]
     async fn a_listing_follows_each_next_cursor_to_the_last_page() {
         let asked = std::sync::Mutex::new(Vec::new());
-        let listed = read_pages(|cursor| {
+        let listed = read_pages(soon(), |cursor, _| {
             asked
                 .lock()
                 .unwrap()
@@ -4883,7 +5195,7 @@ mod tests {
     #[tokio::test]
     async fn a_listing_stops_after_its_page_limit_and_keeps_the_next_cursor() {
         let pages = std::sync::atomic::AtomicUsize::new(0);
-        let listed = read_pages(|_| {
+        let listed = read_pages(soon(), |_, _| {
             let page = pages.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             async move { Ok(listed_page(&["x"], Some(&page.to_string()))) }
         })
@@ -4897,20 +5209,61 @@ mod tests {
 
     #[tokio::test]
     async fn a_listing_that_repeats_its_cursor_is_refused() {
-        let result = read_pages(|_| async { Ok(listed_page(&["x"], Some("same"))) }).await;
+        let result = read_pages(soon(), |_, _| async { Ok(listed_page(&["x"], Some("same"))) }).await;
         assert!(matches!(result, Err(TrustRegistryError::ParseError(_))), "{result:?}");
     }
 
     #[tokio::test]
     async fn a_listing_fails_on_the_first_page_that_fails() {
-        let result = read_pages(|cursor| async move {
+        let result = read_pages(soon(), |cursor, _| async move {
             match cursor {
                 None => Ok(listed_page(&["a"], Some("2"))),
-                Some(_) => Err(TrustRegistryError::Timeout("no answer".into())),
+                Some(_) => Err(TrustRegistryError::ProblemReport("e.p.me.res.storage".into(), String::new())),
             }
         })
         .await;
-        assert!(matches!(result, Err(TrustRegistryError::Timeout(_))), "{result:?}");
+        assert!(matches!(result, Err(TrustRegistryError::ProblemReport(..))), "{result:?}");
+
+        let first = read_pages(soon(), |_, _| async { Err(TrustRegistryError::Timeout("no answer".into())) }).await;
+        assert!(matches!(first, Err(TrustRegistryError::Timeout(_))), "{first:?}");
+    }
+
+    #[tokio::test]
+    async fn a_listing_shares_one_deadline_and_reports_the_rest_unread_when_it_runs_out() {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let given = std::sync::Mutex::new(Vec::new());
+        let listed = read_pages(deadline, |cursor, remaining| {
+            given
+                .lock()
+                .unwrap()
+                .push(remaining);
+            async move {
+                match cursor.as_deref() {
+                    None => Ok(listed_page(&["a"], Some("2"))),
+                    Some("2") => Ok(listed_page(&["b"], Some("3"))),
+                    _ => Err(TrustRegistryError::Timeout("no time left".into())),
+                }
+            }
+        })
+        .await
+        .expect("the pages read before the deadline are kept");
+
+        assert_eq!(listed.count, 2);
+        assert_eq!(listed.next_cursor.as_deref(), Some("3"), "the rest is reported unread");
+        let given = given.lock().unwrap();
+        assert_eq!(given.len(), 3);
+        assert!(
+            given
+                .iter()
+                .all(|remaining| *remaining <= Duration::from_secs(30)),
+            "{given:?}"
+        );
+        assert!(
+            given
+                .windows(2)
+                .all(|pair| pair[1] <= pair[0]),
+            "each page gets what is left: {given:?}"
+        );
     }
 
     #[tokio::test]
