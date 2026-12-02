@@ -12464,7 +12464,7 @@ mod tests {
                 .method("POST")
                 .uri(path)
                 .header("content-type", "application/json")
-                .body(axum::body::Body::from(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string()))
+                .body(axum::body::Body::from(vec![b' '; 2 * 1024 * 1024]))
                 .unwrap();
             let (_, events) = crate::audit::producer::capture(Box::pin(outbound_proxy_handler_with_mcp_versions(
                 "127.0.0.1:12345"
