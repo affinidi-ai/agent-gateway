@@ -24,7 +24,12 @@ changes:
         target, with its trace, span and parent span, the surface, the target without
         credentials and, for an authenticated caller, the same caller fields a policy decision
         records. It lets Agent Watch name the original caller of a request whether or not a
-        policy ran. No body, header value, token or identity hash is recorded.
+        policy ran. A request to an MCP Proxy Target (proxy://) is recorded too, on every MCP
+        revision and transport: a tool call once it went out to the MCP Proxy's REST API, and
+        initialize, tools/list and server/discover, which the MCP Proxy answers itself, when it
+        answers them. A request the Access Point or the MCP Proxy refuses first, such as one a
+        policy denies, a call of an unknown tool or one with invalid arguments, writes none. No
+        body, header value, token or identity hash is recorded.
     - timestamp: '2026-11-21T06:30:00Z'
       title: Offer span, parent span and trace source to audit integrations
       description: >-
@@ -40,7 +45,10 @@ changes:
         its trace, span, parent span and trace source, the Transit Point, the target without
         credentials and whether it crossed the Fabric. It names no caller: Agent Watch reaches the
         original caller through the Access Point's request_forwarded of the same trace. A refused
-        request writes none.
+        request writes none. A tool call to an MCP Proxy is recorded only once it went out to the
+        MCP Proxy's REST API, so one refused by a check before it, such as a body asking for
+        another HTTP method under a grant or Strict egress refusing the REST API's address, writes
+        none; initialize and tools/list, which the MCP Proxy answers itself, are recorded.
     - timestamp: '2026-11-24T10:00:00Z'
       title: Show forwarded requests in the Audit Log
       description: >-
@@ -94,19 +102,6 @@ changes:
         integration whose template uses ${TIMESTAMP} or writes a top-level timestamp key, naming
         the integration and what to change. The startup warning for a stored definition that
         fails its checks no longer says its deliveries will fail.
-    - timestamp: '2026-11-23T14:00:00Z'
-      title: Send the Managed Agent one set of trace headers
-      description: >-
-        An Access Point now sends its Managed Agent exactly one traceparent, naming the trace and
-        the Access Point's own span, and exactly one X-Gateway-Trace-Id. It no longer passes on
-        the caller's own traceparent or appends its X-Gateway-Trace-Id beside the caller's. The
-        traceparent keeps the sampled flag of a caller's traceparent it continues, and is sampled
-        (flags 01) when the gateway started the trace: no trace header, one that is not valid or
-        arrived twice, a trace continued from X-Gateway-Trace-Id alone, or the fresh trace of a
-        surface with terminate_trace_id. An OpenTelemetry agent with a ParentBased sampler
-        therefore samples every request that arrived without a caller traceparent. The caller's
-        tracestate goes on only when the caller's traceparent is continued. A Target bound by
-        external consent still receives X-Gateway-Trace-Id alone.
     - timestamp: '2026-11-23T16:00:00Z'
       title: Pay under the request's own traceparent
       description: >-
@@ -133,24 +128,6 @@ changes:
         span. A body without one gains none, and every other _meta key stays. A Target bound by
         external consent, and a fabric:// Target, receive the body as the caller sent it.
   fixed:
-    - timestamp: '2026-11-30T15:00:00Z'
-      title: Record a request to an MCP Proxy Target as request_forwarded
-      description: >-
-        An Access Point whose Target is an MCP Proxy (proxy://) now writes one request_forwarded
-        record for each request on a session MCP revision it hands to the MCP Proxy, once every
-        check that could refuse it passed, over plain HTTP, Streamable HTTP and Legacy SSE alike.
-        It wrote none, so Agent Watch could not name the caller of such a request. A request the
-        Access Point or the MCP Proxy refuses, such as one a policy denies or a call of an unknown
-        tool, still writes none.
-    - timestamp: '2026-11-30T16:00:00Z'
-      title: Record an MCP Proxy Transit Point's tool call as forwarded once it is sent
-      description: >-
-        A Transit Point whose target is an MCP Proxy (proxy://) now writes transit_request_forwarded
-        for a tool call only once the call went out to the MCP Proxy's REST API. It wrote the record
-        before checks that could still refuse the call: a body asking for another HTTP method under a
-        grant, a grant that could not be prepared, or Strict egress refusing the REST API's address,
-        so the VP Audit Log said a request was forwarded that never left the gateway. initialize and
-        tools/list, which the MCP Proxy answers itself, are recorded as before.
     - timestamp: '2026-11-30T18:00:00Z'
       title: Send a Fabric receive's Managed Agent only the receive's own trace id
       description: >-
@@ -194,6 +171,21 @@ changes:
         without hyphens, as earlier gateways do, needs no change. An Access Point and a Transit
         Point also write a trace id they continue from X-Gateway-Trace-Id in this form, and no
         longer continue a braced or urn: one.
+    - timestamp: '2026-11-23T14:00:00Z'
+      title: Send the Managed Agent one set of trace headers, sampled when the gateway starts the trace
+      description: >-
+        An Access Point now sends its Managed Agent exactly one traceparent, naming the trace and
+        the Access Point's own span, and exactly one X-Gateway-Trace-Id. It no longer passes on
+        the caller's own traceparent or appends its X-Gateway-Trace-Id beside the caller's. The
+        traceparent keeps the sampled flag of a caller's traceparent it continues, and is sampled
+        (flags 01) when the gateway started the trace: no trace header, one that is not valid or
+        arrived twice, a trace continued from X-Gateway-Trace-Id alone, or the fresh trace of a
+        surface with terminate_trace_id. An OpenTelemetry agent with a ParentBased sampler
+        therefore samples every request that arrived without a caller traceparent, which its root
+        sampler decided before; an agent that should sample fewer of them needs a sampler that
+        does not follow a sampled parent. The caller's tracestate goes on only
+        when the caller's traceparent is continued. A Target bound by external consent still
+        receives X-Gateway-Trace-Id alone.
     - timestamp: '2026-11-23T18:00:00Z'
       title: Resolve a Transit Point's trace from its transit token, then its headers
       description: >-
