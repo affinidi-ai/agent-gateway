@@ -114,6 +114,19 @@ async fn caller_sends_presentation_of_own_credential(world: &mut SurfaceWorld) {
     send_presentation(world, presentation, vec![]).await;
 }
 
+#[when(
+    expr = "the caller sends a request with a presentation of a credential it issued itself, asserting DID {string}"
+)]
+async fn caller_sends_presentation_of_own_credential_asserting_did(
+    world: &mut SurfaceWorld,
+    asserted_did: String,
+) {
+    let presentation = presentation_signer(world)
+        .present_own_credential()
+        .await;
+    send_json_request_and_record(world, message_with_presentation(&asserted_did, &presentation), vec![]).await;
+}
+
 #[given("the caller's DID document lists its key for assertions")]
 async fn caller_lists_key_for_assertions_from_the_start(world: &mut SurfaceWorld) {
     world.presentation_signer = Some(PresentationSigner::publish(&["authentication", "assertionMethod"]).await);

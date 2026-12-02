@@ -804,6 +804,9 @@ pub enum DelegationAuditAction {
         /// absent for the scope's own `allow`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stage: Option<String>,
+        /// Identifier (or DID) of the gateway that made the decision, when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gateway_did: Option<String>,
     },
     /// TRQP trust-check outcome. `authority_id` / `entity_id` are
     /// `Option<String>` and omitted from the JSONL on the target-leg
@@ -2719,6 +2722,7 @@ pub fn audit_policy_decision(
     caller: Option<AuditCallerContext>,
     removed_tools: Option<&[String]>,
     stage: Option<&str>,
+    gateway_did: Option<&str>,
 ) {
     emit("policy_decision", || DelegationAuditEvent {
         event_id: new_event_id(),
@@ -2743,6 +2747,9 @@ pub fn audit_policy_decision(
             policy_content_hash: policy_content_hash.map(str::to_string),
             removed_tools: removed_tools.map(<[String]>::to_vec),
             stage: stage.map(str::to_string),
+            gateway_did: gateway_did
+                .filter(|g| !g.is_empty())
+                .map(str::to_string),
         },
         agent_did: None,
         agent_identity_did: None,
@@ -2926,6 +2933,7 @@ mod tests {
                 policy_content_hash: None,
                 removed_tools: None,
                 stage: None,
+                gateway_did: None,
             },
             None,
             None,
@@ -4187,6 +4195,7 @@ mod tests {
                 policy_content_hash: None,
                 removed_tools: None,
                 stage: None,
+                gateway_did: None,
             }
             .is_vp_audit()
         );
@@ -4557,6 +4566,7 @@ mod tests {
                     policy_content_hash: None,
                     removed_tools: None,
                     stage: None,
+                    gateway_did: None,
                 },
                 agent_did: None,
                 agent_identity_did: None,
@@ -4634,6 +4644,7 @@ mod tests {
                     caller,
                     None,
                     None,
+                    None,
                 )
             };
             decide(Some(build_caller_context(&identity)));
@@ -4677,6 +4688,7 @@ mod tests {
                     Some("/"),
                     Some("trace-1"),
                     flow,
+                    None,
                     None,
                     None,
                     None,

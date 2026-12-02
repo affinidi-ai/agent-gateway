@@ -809,7 +809,9 @@ by `input.source_auth.method`; see
 A DID copied from the request body or an agent card into `input.agent.did` that
 differs from `extension_identity.did`, or when there is none, carries
 `did_verified: false` and no `did_verification`; one equal to it takes the
-extension's verification. A presentation that fails verification, or a bare
+extension's verification. A DID that differs from `extension_identity.did` also carries no
+`identity_issuer_did`, in every policy input and Trust Check, so no input pairs one
+presentation's issuer with a DID the presentation did not prove. A presentation that fails verification, or a bare
 `did` claim, never becomes `extension_identity`. The request carries at most a
 payload-derived identity from a raw `agent-identity/v1` extension, and only when
 no presentation was rejected (a bare `did` claim, or on the fabric path a
@@ -838,12 +840,16 @@ Fabric, is judged by it. STS token issuance is outside its scope: it checks only
 Accepted risk: three requests the gateway answers itself, never forwarding them, are not judged
 by it either: the MCP client's answer to a gateway prompt (a JSON-RPC response with no `method`,
 see [MCP_METADATA.md](MCP_METADATA.md)), the agent-pay case poll, which answers only for the
-caller's own case, and a protocol handler's direct answer on the forward path.
+caller's own case, and a protocol handler's direct answer on the forward path, which for a
+`did://` Target is a fixed placeholder that does not name the Target.
 
 `caller_deny` is a reserved rule name in a gateway policy: a policy that already defines a
 `caller_deny` set for its own use refuses every request that set gives a reason for. The gateway
 logs, at `INFO`, each gateway or appliance-wide gateway policy that defines `caller_deny` when it
-loads, naming the policy, so such a policy shows up before it refuses anything.
+loads, naming the policy, so such a policy shows up before it can refuse anything. The line
+names the reserved rule only; whether the policy enforces it depends on where it applies (the
+policy of this gateway itself, not of a remote gateway, or an appliance-wide assignment that is
+not monitor-only).
 
 ```rego
 package gateway.policy
@@ -1710,3 +1716,5 @@ Every decision record names its surface and its policy:
 - `request_id` identifies the gateway request the decision belongs to; one request yields a
   decision per policy layer, all with the same `request_id` (see
   [`OBSERVABILITY.md`](OBSERVABILITY.md)).
+- `gateway_did` names the gateway that decided, when the decision knows it, such as a gateway or
+  appliance-wide caller rule decision on Fabric receive; it is absent otherwise.

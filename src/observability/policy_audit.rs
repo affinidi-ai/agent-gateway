@@ -746,6 +746,7 @@ pub fn record_policy_decision(event: PolicyDecisionEvent<'_>) {
             recorded.caller,
             event.removed_tools,
             stage,
+            event.gateway_did,
         );
     }
 
@@ -1415,6 +1416,38 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_decision_record_names_the_gateway_that_decided() {
+        let ((), events) = crate::audit::producer::capture(async {
+            record_policy_decision(PolicyDecisionEvent {
+                scope: PolicyScope::Gateway,
+                stage: Some(PolicyStage::Caller),
+                reason: Some("caller identity not proven"),
+                gateway_did: Some("gateway-b"),
+                flow: PolicyFlow::Fabric,
+                ..Default::default()
+            });
+            record_policy_decision(PolicyDecisionEvent {
+                scope: PolicyScope::Gateway,
+                allow: true,
+                ..Default::default()
+            });
+        })
+        .await;
+
+        let gateways: Vec<serde_json::Value> = events
+            .iter()
+            .map(|event| serde_json::to_value(&event.event).unwrap()["policy_decision"].clone())
+            .map(|decision| {
+                decision
+                    .get("gateway_did")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null)
+            })
+            .collect();
+        assert_eq!(gateways, [serde_json::json!("gateway-b"), serde_json::Value::Null]);
+    }
+
     fn names(names: &[&str]) -> Vec<String> {
         names
             .iter()
@@ -1585,6 +1618,7 @@ mod tests {
             policy_content_hash: None,
             removed_tools: None,
             stage: None,
+            gateway_did: None,
         };
         let stored = serde_json::to_value(event).unwrap();
         assert!(

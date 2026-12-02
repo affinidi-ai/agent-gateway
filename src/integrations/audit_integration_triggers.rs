@@ -241,6 +241,7 @@ mod tests {
                 policy_content_hash: Some("sha256:abc".to_string()),
                 removed_tools: None,
                 stage: None,
+                gateway_did: None,
             },
             None,
             None,

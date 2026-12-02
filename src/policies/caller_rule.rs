@@ -66,9 +66,9 @@ pub fn defines(
 }
 
 /// [`defines`] for a gateway policy being loaded, logging when it defines `caller_deny`.
-/// `caller_deny` is a reserved rule name, enforced as the gateway caller rule, so a policy
-/// that already used the name for its own purpose shows up when it loads, not only when it
-/// starts refusing requests.
+/// `caller_deny` is the reserved name of the gateway caller rule, so a policy that already
+/// used the name for its own purpose shows up when it loads, not only when it starts
+/// refusing requests. Whether it is enforced depends on where the policy applies.
 pub fn defines_on_load(
     engine: &regorus::Engine,
     package: &str,
@@ -76,7 +76,7 @@ pub fn defines_on_load(
 ) -> bool {
     let defined = defines(engine, package);
     if defined {
-        tracing::info!(policy = %policy, "Gateway policy defines caller_deny; it is enforced as the gateway caller rule");
+        tracing::info!(policy = %policy, "Gateway policy defines caller_deny, the reserved name of the gateway caller rule");
     }
     defined
 }
@@ -178,7 +178,7 @@ caller_deny contains "caller identity not proven" if {
         let (defined, logged) = load_logs(UNVERIFIED_ONLY);
 
         assert!(defined);
-        assert!(logged.contains("enforced as the gateway caller rule"), "{logged}");
+        assert!(logged.contains("the reserved name of the gateway caller rule"), "{logged}");
         assert!(logged.contains("bdd-policy"), "{logged}");
     }
 

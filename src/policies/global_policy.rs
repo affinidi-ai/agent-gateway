@@ -580,14 +580,7 @@ impl GlobalPolicyManager {
                 }
                 return Some(errored("Appliance-wide caller rule input error", Some(p)));
             }
-            let outcome = match super::caller_rule::evaluate(&mut engine, package) {
-                Ok(super::caller_rule::CallerRuleOutcome::NotDefined) => {
-                    Err("the gateway caller rule was not found".to_string())
-                }
-                outcome => outcome,
-            };
-            match outcome {
-                Ok(super::caller_rule::CallerRuleOutcome::NotDefined) => {}
+            match super::caller_rule::evaluate(&mut engine, package) {
                 Ok(super::caller_rule::CallerRuleOutcome::Allow) => {
                     first_defining.get_or_insert(p);
                 }
@@ -599,11 +592,16 @@ impl GlobalPolicyManager {
                     }
                     return Some(denied(&reason, Some(p)));
                 }
-                Err(e) if p.monitor_only => {
+                failed => {
+                    if !p.monitor_only {
+                        return Some(errored("Appliance-wide caller rule evaluation error", Some(p)));
+                    }
+                    let error = failed
+                        .err()
+                        .unwrap_or_else(|| "the gateway caller rule was not found".to_string());
                     first_defining.get_or_insert(p);
-                    warn!(policy_id = %p.policy_id, plane = %plane, error = %e, "monitor-only appliance-wide caller rule failed to evaluate");
+                    warn!(policy_id = %p.policy_id, plane = %plane, error = %error, "monitor-only appliance-wide caller rule failed to evaluate");
                 }
-                Err(_) => return Some(errored("Appliance-wide caller rule evaluation error", Some(p))),
             }
         }
         first_defining.map(|p| {

@@ -61,6 +61,7 @@ pub(crate) async fn audit_log_of_two_tenants(directory: &std::path::Path) -> std
             None,
             None,
             None,
+            None,
         )
     })
     .await;
