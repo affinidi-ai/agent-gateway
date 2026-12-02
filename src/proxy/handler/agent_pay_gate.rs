@@ -2199,8 +2199,8 @@ pub(crate) struct GateCall<'a> {
     /// This gateway's own trace id, which its audit trail, ledger and
     /// credentials record.
     pub trace_id: &'a str,
-    /// The trace id of the outbound leg: all the payment gateway sees.
-    pub egress_trace_id: &'a str,
+    /// The trace of the outbound leg: all the payment gateway sees.
+    pub onward: crate::proxy::trace::PaymentTrace<'a>,
     /// The caller's deadline, epoch milliseconds.
     pub deadline_ms: Option<u64>,
     pub evidence: Option<&'a ContinuationPayment>,
@@ -3254,7 +3254,14 @@ async fn exchange(
             shortened = true;
         }
     }
-    let traceparent = traceparent(hop.call.egress_trace_id);
+    let egress_trace_id = hop.call.onward.trace_id();
+    // An Access Point request pays under the `traceparent` it is forwarded
+    // with; a Fabric receive, which has no span of its own, continues the
+    // trace id it was sent under a fresh span.
+    let traceparent = match hop.call.onward {
+        crate::proxy::trace::PaymentTrace::Onward(trace) => trace.traceparent(crate::proxy::trace::SpanExport::Off),
+        crate::proxy::trace::PaymentTrace::Received(trace_id) => traceparent(trace_id),
+    };
     let intake = hop.intake;
     let wire = GateWireRequest {
         fabric_target,
@@ -3273,14 +3280,11 @@ async fn exchange(
             &intake.resource,
             &hop.call.caller,
             key,
-            hop.call.egress_trace_id,
+            egress_trace_id,
             &traceparent,
         ),
         timeout,
-        trace_id: hop
-            .call
-            .egress_trace_id
-            .to_string(),
+        trace_id: egress_trace_id.to_string(),
     };
     let sent = hop.transport.send(wire).await;
     record_transport_result(
@@ -3889,7 +3893,7 @@ pub(crate) mod tests {
             surface,
             caller: Caller::default(),
             trace_id: "ingress-trace",
-            egress_trace_id: "0af76519-16cd-43dd-8448-eb211c80319c",
+            onward: crate::proxy::trace::PaymentTrace::Received("0af7651916cd43dd8448eb211c80319c"),
             deadline_ms: None,
             evidence: None,
             fabric,
@@ -5916,7 +5920,7 @@ pub(crate) mod tests {
                 .headers
                 .contains_key("cookie")
         );
-        assert_eq!(sent.trace_id, "0af76519-16cd-43dd-8448-eb211c80319c");
+        assert_eq!(sent.trace_id, "0af7651916cd43dd8448eb211c80319c");
         assert_eq!(sent.payment_context["correlation"]["idempotency_key"], Value::String(paid.key.clone().unwrap()));
         assert_eq!(sent.payment_context["correlation"]["trace_context"], sent.headers["traceparent"]);
         assert_eq!(sent.payment_context["intent"]["resource_id"], "paid_tool");
@@ -5929,6 +5933,62 @@ pub(crate) mod tests {
                 .is_none(),
             "a challenge-only call has no idempotency key"
         );
+    }
+
+    /// A Fabric receive pays under the trace id the Fabric message named,
+    /// whatever its form: the payment call's `traceparent` names that id, or a
+    /// hash of it, under a fresh span, sampled.
+    #[tokio::test]
+    async fn a_payment_call_for_a_received_trace_keeps_its_traceparent() {
+        use sha2::{Digest, Sha256};
+
+        let gate = paid_gate();
+        install_test_transport("gw-received", gate.clone());
+        let surface = mcp_surface("gw-received", json!({"require_all": true}));
+        let fabric = no_fabric();
+        let intake = read(&surface, &x402_headers(&unique("proof")), &tool_call("t", json!({})));
+        let received = GateCall {
+            onward: crate::proxy::trace::PaymentTrace::Received("trace-from-the-peer"),
+            ..call(&surface, &fabric)
+        };
+        assert!(matches!(charge(&intake, received).await, GateOutcome::Paid(_)));
+        let sent = gate.last();
+        let traceparent = sent.headers["traceparent"].clone();
+        let parts: Vec<&str> = traceparent
+            .split('-')
+            .collect();
+        let hashed = hex::encode(&Sha256::digest(b"trace-from-the-peer")[..16]);
+        assert_eq!((parts[0], parts[1], parts[3]), ("00", hashed.as_str(), "01"), "{traceparent}");
+        assert_eq!(parts[2].len(), 16, "{traceparent}");
+        assert_eq!(sent.trace_id, "trace-from-the-peer");
+        assert_eq!(sent.payment_context["correlation"]["trace_context"], sent.headers["traceparent"]);
+    }
+
+    /// An Access Point pays under the request's onward trace: the payment call
+    /// carries the `traceparent` the request is forwarded with, naming the
+    /// Access Point's span and the flags the caller's trace had.
+    #[tokio::test]
+    async fn an_access_point_payment_call_carries_the_requests_onward_traceparent() {
+        let gate = paid_gate();
+        install_test_transport("gw-onward", gate.clone());
+        let surface = mcp_surface("gw-onward", json!({"require_all": true}));
+        let fabric = no_fabric();
+        let intake = read(&surface, &x402_headers(&unique("proof")), &tool_call("t", json!({})));
+        let request = crate::proxy::trace::RequestTrace::from_headers(
+            &["00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00"],
+            &[],
+            crate::proxy::trace::SpanId::parse("1111111111111111").unwrap(),
+        )
+        .0;
+        let onward = request.outgoing();
+        let access_point = GateCall {
+            onward: crate::proxy::trace::PaymentTrace::Onward(&onward),
+            ..call(&surface, &fabric)
+        };
+        assert!(matches!(charge(&intake, access_point).await, GateOutcome::Paid(_)));
+        let sent = gate.last();
+        assert_eq!(sent.headers["traceparent"], "00-0af7651916cd43dd8448eb211c80319c-1111111111111111-00");
+        assert_eq!(sent.payment_context["correlation"]["trace_context"], sent.headers["traceparent"]);
     }
 
     #[tokio::test]
@@ -5944,8 +6004,8 @@ pub(crate) mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].1.as_deref(), Some("ingress-trace"), "the audit trail follows this request's own trace");
         let sent = gate.last();
-        assert_eq!(sent.trace_id, "0af76519-16cd-43dd-8448-eb211c80319c");
-        assert_eq!(sent.payment_context["correlation"]["thid"], "0af76519-16cd-43dd-8448-eb211c80319c");
+        assert_eq!(sent.trace_id, "0af7651916cd43dd8448eb211c80319c");
+        assert_eq!(sent.payment_context["correlation"]["thid"], "0af7651916cd43dd8448eb211c80319c");
         assert!(sent.headers["traceparent"].contains("0af7651916cd43dd8448eb211c80319c"));
         assert!(
             !sent

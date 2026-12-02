@@ -62,6 +62,20 @@ export interface RequestRejectedData {
   } | null;
 }
 
+/** An Access Point request handed to its target. */
+export interface RequestForwardedData {
+  /** `access_point`. */
+  flow: string;
+  /** The caller's DID, only when source authentication verified the caller. */
+  caller_did?: string | null;
+}
+
+/** A Transit Point request handed to its target. It names no caller. */
+export interface TransitRequestForwardedData {
+  /** The Transit Point's alias. */
+  transit_point: string;
+}
+
 export interface TraceTerminatedData {
   /** This gateway's own trace for the request (its audit + caller-facing leg). */
   own_trace_id: string;
@@ -173,6 +187,8 @@ export type AuditEventField =
   | { trust_check: TrustCheckData }
   | { trace_terminated: TraceTerminatedData }
   | { request_rejected: RequestRejectedData }
+  | { request_forwarded: RequestForwardedData }
+  | { transit_request_forwarded: TransitRequestForwardedData }
   | { target_auth_changed: TargetAuthChangeData }
   | { secret_force_deleted: SecretForceDeleteData }
   | Partial<Record<PolicyChangeEvent, PolicyChangeData>>
@@ -192,7 +208,8 @@ export interface AuditCaller {
 
 export interface AuditEntry {
   id?: string;
-  timestamp: string;
+  /** When the event happened, RFC 3339. */
+  occurred_at: string;
   /** Raw event field — a string for unit variants, object for struct variants */
   event: AuditEventField;
   caller?: AuditCaller;
@@ -222,6 +239,11 @@ export interface AuditEntry {
   trace_id?: string | null;
   /** SHA-256 fingerprint of the VP JWT — populated on vp_injected */
   vp_fingerprint?: string | null;
+  /**
+   * On consent_expired only: when the consent ended, RFC 3339. `occurred_at` is when the gateway
+   * removed it. Absent when the end is not known and on records stored before it existed.
+   */
+  expired_at?: string | null;
   [key: string]: unknown;
 }
 

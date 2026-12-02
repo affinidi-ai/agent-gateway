@@ -7,6 +7,7 @@ use crate::bdd_support::config;
 use crate::bdd_support::config::single_surface_fixture::IdentityProviderEndpoints;
 use crate::bdd_support::config::single_surface_writer::JwksFiles;
 use crate::bdd_support::debug::log_to_file;
+use crate::bdd_support::forwarded_requests::{the_last_access_point_request, trace_headers_of, transit_token_of};
 use crate::bdd_support::gateway_process::{GatewayProcess, SURFACE_TEST_AUTH_TOKEN as TEST_AUTH_TOKEN};
 use crate::bdd_support::http::collect_headers;
 use crate::bdd_support::json_rpc::{
@@ -16,7 +17,7 @@ use crate::bdd_support::json_rpc::{
     build_mcp_tool_call_without_meta, build_modern_mcp_list_tools_body, modern_mcp_request_headers,
 };
 use crate::bdd_support::jwt::{self, JwksServer};
-use crate::bdd_support::mock_server::MockServer;
+use crate::bdd_support::mock_server::{MockServer, ReceivedRequest};
 use crate::bdd_support::oidc::OidcProvider;
 use crate::bdd_support::temp::{TempDirGuard, create_project_temp_dir};
 use crate::world::{
@@ -495,6 +496,25 @@ async fn start_gateway_if_needed(world: &mut SurfaceWorld) {
         .is_some()
     {
         egress_allowlist.push(mock.url());
+    }
+    // A Transit Point's MCP proxy sends every tool call through Strict egress,
+    // which refuses its loopback REST API fixture unless the allow-list names it.
+    for transit_point in &world
+        .surface_config
+        .transit_points
+    {
+        if transit_point
+            .mcp_proxy
+            .is_some()
+            && let Some(target_url) = transit_target_urls.get(&transit_point.alias)
+        {
+            egress_allowlist.push(
+                url::Url::parse(target_url)
+                    .expect("a Transit Point target URL is a URL")
+                    .origin()
+                    .ascii_serialization(),
+            );
+        }
     }
     if let Some(files) = &jwks_files {
         egress_allowlist.push(files.issuer.clone());
@@ -3358,26 +3378,27 @@ async fn send_mcp_request_through_transit_point_path(
     send_mcp_request_through_transit_point_path_with_headers(world, agent_name, path, body, Vec::new()).await;
 }
 
-/// The transit token the Access Point hands the managed agent: the caller
-/// sends a request to the surface, and the copy the managed agent receives
-/// carries it.
+/// Every request the managed agent received so far; none before the gateway
+/// starts.
+async fn managed_agent_requests(world: &SurfaceWorld) -> Vec<ReceivedRequest> {
+    match world.infra.as_ref() {
+        Some(infra) => infra.mock.requests().await,
+        None => Vec::new(),
+    }
+}
+
+/// The transit token the Access Point gave the managed agent with the last
+/// request it forwarded to it in this scenario. When it forwarded none yet,
+/// the caller first sends a request to the surface.
 pub(crate) async fn transit_token_from_the_access_point(world: &mut SurfaceWorld) -> String {
-    send_request_and_record(world, Vec::new()).await;
-    let forwarded = world
-        .infra
-        .as_ref()
-        .expect("scenario infra must exist")
-        .mock
-        .last_request()
-        .await
-        .expect("the managed agent must receive the caller's request");
-    forwarded
-        .headers
-        .get("x-transit-token")
-        .cloned()
-        .unwrap_or_else(|| {
-            panic!("the Access Point must hand the managed agent a transit token: {:?}", forwarded.headers)
-        })
+    if the_last_access_point_request(&managed_agent_requests(world).await).is_none() {
+        send_request_and_record(world, Vec::new()).await;
+    }
+    let requests = managed_agent_requests(world).await;
+    let forwarded = the_last_access_point_request(&requests).unwrap_or_else(|| {
+        panic!("the Access Point must hand the managed agent a transit token, the managed agent received {requests:?}")
+    });
+    transit_token_of(forwarded)
 }
 
 /// The claims a transit token carries.
@@ -3499,8 +3520,48 @@ pub(crate) async fn ask_for_tools_through_transit_point_with_its_token(
     agent_name: &str,
     transit_point: &str,
 ) {
+    ask_for_tools_through_transit_point_with_its_token_and_headers(world, agent_name, transit_point, Vec::new()).await;
+}
+
+#[when(
+    expr = "managed agent {string} asks for available tools through Transit Point {string} with its transit token and the trace headers it received"
+)]
+async fn managed_agent_asks_for_tools_through_transit_point_with_its_token_and_the_trace_headers_it_received(
+    world: &mut SurfaceWorld,
+    agent_name: String,
+    transit_point: String,
+) {
+    let requests = managed_agent_requests(world).await;
+    let received = the_last_access_point_request(&requests)
+        .map(trace_headers_of)
+        .unwrap_or_else(|| {
+            panic!("managed agent '{agent_name}' must have received a request from the Access Point: {requests:?}")
+        });
+    ask_for_tools_through_transit_point_with_its_token_and_headers(world, &agent_name, &transit_point, received).await;
+}
+
+#[when(
+    expr = "managed agent {string} asks for available tools through Transit Point {string} with its transit token and no trace header"
+)]
+async fn managed_agent_asks_for_tools_through_transit_point_with_its_token_and_no_trace_header(
+    world: &mut SurfaceWorld,
+    agent_name: String,
+    transit_point: String,
+) {
+    ask_for_tools_through_transit_point_with_its_token_and_headers(world, &agent_name, &transit_point, Vec::new())
+        .await;
+}
+
+/// Managed agent `agent_name` asks for available tools through
+/// `transit_point` with the transit token it holds and `headers`.
+async fn ask_for_tools_through_transit_point_with_its_token_and_headers(
+    world: &mut SurfaceWorld,
+    agent_name: &str,
+    transit_point: &str,
+    headers: Vec<(String, String)>,
+) {
     let body = build_mcp_list_tools_body_with_id(serde_json::json!("mcp-tools-list-alpha"));
-    let headers = with_transit_token(world, Vec::new());
+    let headers = with_transit_token(world, headers);
     let path = transit_point_path(world, transit_point);
     send_mcp_request_through_transit_point_path_with_headers(world, agent_name, &path, body, headers).await;
 }
@@ -3965,6 +4026,29 @@ async fn managed_agent_invokes_mcp_tool_through_transit_point(
     send_mcp_request_through_transit_point(world, &agent_name, &transit_point, body).await;
 }
 
+#[when(expr = "managed agent {string} calls an unknown tool through Transit Point {string}")]
+async fn managed_agent_calls_an_unknown_tool_through_transit_point(
+    world: &mut SurfaceWorld,
+    agent_name: String,
+    transit_point: String,
+) {
+    let body = build_mcp_tool_call_body("make_coffee", serde_json::json!({}));
+    send_mcp_request_through_transit_point(world, &agent_name, &transit_point, body).await;
+}
+
+/// The managed agent calls `tool_name` with the arguments the scenario's
+/// weather tools take, for city "Paris".
+#[when(expr = "managed agent {string} calls MCP tool {string} through Transit Point {string}")]
+async fn managed_agent_calls_mcp_tool_through_transit_point(
+    world: &mut SurfaceWorld,
+    agent_name: String,
+    tool_name: String,
+    transit_point: String,
+) {
+    let body = build_mcp_tool_call_body(&tool_name, serde_json::json!({ "city": "Paris" }));
+    send_mcp_request_through_transit_point(world, &agent_name, &transit_point, body).await;
+}
+
 #[when("the caller asks the MCP surface for available tools without a token")]
 async fn caller_asks_mcp_surface_for_available_tools_without_token(world: &mut SurfaceWorld) {
     ask_mcp_surface_for_available_tools_with_headers(world, vec![]).await;
@@ -4118,6 +4202,18 @@ async fn caller_asks_mcp_surface_at_path_for_available_tools_with_alternate_api_
 
 #[when(expr = "the caller invokes MCP tool {string}")]
 async fn mcp_tool_call_sent(
+    world: &mut SurfaceWorld,
+    tool_name: String,
+) {
+    let body = build_mcp_tool_call_body(&tool_name, serde_json::json!({}));
+    send_json_request_and_record(world, body, vec![]).await;
+}
+
+/// The caller invokes `tool_name` without its arguments, which the MCP proxy
+/// refuses before it sends anything to its REST API: the scenario's tools
+/// all take a required argument.
+#[when(expr = "the caller's invocation of MCP tool {string} is rejected")]
+async fn mcp_tool_call_rejected(
     world: &mut SurfaceWorld,
     tool_name: String,
 ) {

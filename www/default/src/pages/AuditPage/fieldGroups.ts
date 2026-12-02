@@ -1,12 +1,15 @@
 import {
   callerDidOf,
   changedPartsLabel,
+  eventTypeName,
   fieldStr,
   flowLabel,
+  formatTimestamp,
   modeLabel,
   planeLabel,
   policyChange,
   policyChangeTitle,
+  requestForwarded,
   requestRejected,
   scopeLabel,
   secretForceDelete,
@@ -17,6 +20,7 @@ import {
   targetHref,
   targetLabel,
   traceTerminated,
+  transitRequestForwarded,
 } from './auditHelpers';
 import { actorLabel, trustErrorClause, type UserNameResolver } from './eventNarrative';
 import { surfaceVariantLabel } from '../../utils/surfaceVariant';
@@ -46,8 +50,8 @@ export interface FieldGroup {
 
 /**
  * Flattens an audit entry into ordered, grouped key/value rows for the "Details"
- * list. Deliberately omits fields the panel already shows elsewhere (timestamp,
- * event type, trace id, VP fingerprint) to avoid duplication. Pure and
+ * list. Deliberately omits fields the panel already shows elsewhere (occurrence
+ * time, event type, trace id, VP fingerprint) to avoid duplication. Pure and
  * order-stable so the list reads the same every render.
  */
 export function fieldGroups(
@@ -106,6 +110,11 @@ export function fieldGroups(
     });
   }
   add(routing, 'Variant', surfaceVariantLabel(fieldStr(entry.surface_variant)));
+  const forwarded = requestForwarded(entry);
+  if (forwarded) add(routing, 'Flow', flowLabel(forwarded.flow));
+  add(routing, 'Transit Point', fieldStr(transitRequestForwarded(entry)?.transit_point), {
+    mono: true,
+  });
   add(routing, 'Target', fieldStr(entry.target_endpoint), { mono: true });
   add(routing, 'Protocol', fieldStr(entry.protocol));
   add(routing, 'MCP tool', fieldStr(entry.mcp_tool_name), { mono: true });
@@ -122,6 +131,9 @@ export function fieldGroups(
   }
   add(credentials, 'Token ID', fieldStr(entry.token_id), { mono: true });
   if (scopes.length) add(credentials, 'Scopes', scopes.join(', '));
+  const consentEnd =
+    eventTypeName(entry) === 'consent_expired' ? fieldStr(entry.expired_at) : undefined;
+  if (consentEnd) add(credentials, 'Consent ended', formatTimestamp(consentEnd));
 
   const policy: FieldItem[] = [];
   if (pd) {

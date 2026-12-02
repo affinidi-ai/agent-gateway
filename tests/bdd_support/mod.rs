@@ -11,6 +11,7 @@ pub mod custom_trust_agent;
 pub mod dashboard_op;
 pub mod dashboard_socket;
 pub mod debug;
+pub mod forwarded_requests;
 pub mod gateway_process;
 pub mod http;
 pub mod json_rpc;

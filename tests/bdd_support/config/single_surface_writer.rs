@@ -431,16 +431,26 @@ fn write_single_surface_config_inner(
         let outbound_port = outbound_port.expect("outbound_port is required when a Transit Point is configured");
         let transit_target_urls =
             transit_target_urls.expect("transit_target_urls are required when a Transit Point is configured");
-        let points = surface_config
-            .transit_points
-            .iter()
-            .map(|transit_point| {
-                let target_endpoint = transit_target_urls
-                    .get(&transit_point.alias)
-                    .unwrap_or_else(|| panic!("no target URL for Transit Point '{}'", transit_point.alias));
-                transit_point_json(transit_point, target_endpoint, delegation_binding.as_ref())
-            })
-            .collect::<Vec<_>>();
+        let mut points = Vec::new();
+        for transit_point in &surface_config.transit_points {
+            let target_url = transit_target_urls
+                .get(&transit_point.alias)
+                .unwrap_or_else(|| panic!("no target URL for Transit Point '{}'", transit_point.alias));
+            let target_endpoint = match &transit_point.mcp_proxy {
+                Some(proxy) => {
+                    let mut fixture = McpProxyFixture::new(&proxy.proxy_id, target_url);
+                    if let Some(spec) = &proxy.openapi_spec {
+                        fixture = fixture.with_openapi_spec(spec.clone());
+                    }
+                    config_tree
+                        .mcp_proxies
+                        .insert(fixture.proxy_id.clone(), fixture);
+                    format!("proxy://{}", proxy.proxy_id)
+                }
+                None => target_url.clone(),
+            };
+            points.push(transit_point_json(transit_point, &target_endpoint, delegation_binding.as_ref()));
+        }
         let outbound_scheme = if surface_config
             .outbound_client_certificates
             .is_some()

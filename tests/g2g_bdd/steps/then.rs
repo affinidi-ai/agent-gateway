@@ -1464,6 +1464,105 @@ pub async fn managed_agent_received_the_same_trace_id(
     assert_eq!(received, trace_id(forwarded_messages_for(world, &other_agent).await));
 }
 
+/// The last request managed agent `agent_name` received.
+async fn last_forwarded_message(
+    world: &G2gWorld,
+    agent_name: &str,
+) -> crate::bdd_support::mock_server::ReceivedRequest {
+    forwarded_messages_for(world, agent_name)
+        .await
+        .pop()
+        .unwrap_or_else(|| panic!("managed agent '{agent_name}' received no request"))
+}
+
+/// Every value of `name` the request carried.
+fn received_values<'a>(
+    request: &'a crate::bdd_support::mock_server::ReceivedRequest,
+    name: &str,
+) -> Vec<&'a str> {
+    request
+        .header_values
+        .get(name)
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+        .collect()
+}
+
+#[then(expr = "managed agent {string} received exactly one X-Gateway-Trace-Id")]
+pub async fn managed_agent_received_exactly_one_gateway_trace_id(
+    world: &mut G2gWorld,
+    agent_name: String,
+) {
+    let request = last_forwarded_message(world, &agent_name).await;
+    let values = received_values(&request, "x-gateway-trace-id");
+    assert_eq!(values.len(), 1, "managed agent '{agent_name}' received X-Gateway-Trace-Id {values:?}");
+}
+
+#[then(expr = "managed agent {string} received the trace id in its 32 hex form")]
+pub async fn managed_agent_received_the_trace_id_in_its_32_hex_form(
+    world: &mut G2gWorld,
+    agent_name: String,
+) {
+    let request = last_forwarded_message(world, &agent_name).await;
+    assert_eq!(
+        received_values(&request, "x-gateway-trace-id"),
+        [crate::steps::when::CALLER_TRACE_ID],
+        "managed agent '{agent_name}' received another X-Gateway-Trace-Id"
+    );
+}
+
+#[then(expr = "managed agent {string} did not receive the caller's traceparent or tracestate")]
+pub async fn managed_agent_did_not_receive_the_callers_traceparent_or_tracestate(
+    world: &mut G2gWorld,
+    agent_name: String,
+) {
+    let request = last_forwarded_message(world, &agent_name).await;
+    let traceparents = received_values(&request, "traceparent");
+    assert!(
+        !traceparents.contains(&crate::steps::when::CALLER_TRACEPARENT),
+        "managed agent '{agent_name}' received the caller's traceparent: {traceparents:?}"
+    );
+    let tracestates = received_values(&request, "tracestate");
+    assert!(
+        tracestates
+            .iter()
+            .all(|tracestate| !tracestate.contains(crate::steps::when::CALLER_TRACESTATE)),
+        "managed agent '{agent_name}' received the caller's tracestate: {tracestates:?}"
+    );
+}
+
+#[then(expr = "managed agent {string} did not receive the caller's trace id")]
+pub async fn managed_agent_did_not_receive_the_callers_trace_id(
+    world: &mut G2gWorld,
+    agent_name: String,
+) {
+    let request = last_forwarded_message(world, &agent_name).await;
+    let caller_trace = &crate::steps::when::CALLER_TRACE_ID[..12];
+    let hyphenated = "0af76519-16cd";
+    let carried: Vec<(&String, &String)> = request
+        .header_values
+        .iter()
+        .flat_map(|(name, values)| {
+            values
+                .iter()
+                .map(move |value| (name, value))
+        })
+        .filter(|(_, value)| value.contains(caller_trace) || value.contains(hyphenated))
+        .collect();
+    assert!(carried.is_empty(), "managed agent '{agent_name}' received the caller's trace id in {carried:?}");
+    assert!(
+        !request
+            .raw_body
+            .contains(caller_trace)
+            && !request
+                .raw_body
+                .contains(hyphenated),
+        "managed agent '{agent_name}' received the caller's trace id in its body: {}",
+        request.raw_body
+    );
+}
+
 #[then(expr = "the relay was refused with status {int} after {int} Transit Point calls crossed Fabric")]
 pub async fn the_relay_was_refused_after_calls(
     world: &mut G2gWorld,

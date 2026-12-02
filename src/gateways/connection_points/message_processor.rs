@@ -552,23 +552,23 @@ pub async fn process_message_internal(
 
         // Gateway request forwarding protocol (Affinidi custom)
         // Box::pin moves the large future (~2700 lines) to the heap to prevent
-        // tokio worker thread stack overflow. Installs the per-request policy
-        // decision collector (a task-local otherwise only set by the HTTP
-        // `multi_channel_proxy_handler`) so surface/gateway OPA decisions on the fabric leg
-        // are gathered per request like on the direct path.
+        // tokio worker thread stack overflow. Gathers the surface/gateway OPA
+        // decisions on the fabric leg per request, like the direct path, into
+        // the policy decision collector already active, or a new one.
         MessageType::ForwardRequest => {
             // Continue the upstream gateway's trace (from the message `trace_id`),
             // seeded into `REQUEST_TRACE_ID` so audit + the injected VP `traceId`
             // share it. Trace-id termination is applied at EGRESS (the onward
             // forward), not here, so this gateway's own VP/audit stay on the
             // incoming trace (past stays traceable).
+            let collector = crate::observability::policy_audit::POLICY_DECISION_COLLECTOR
+                .try_with(std::sync::Arc::clone)
+                .unwrap_or_default();
             crate::observability::policy_audit::REQUEST_TRACE_ID
                 .scope(
                     peer_trace_id(message),
-                    crate::observability::policy_audit::POLICY_DECISION_COLLECTOR.scope(
-                        std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-                        Box::pin(process_forward_request(message)),
-                    ),
+                    crate::observability::policy_audit::POLICY_DECISION_COLLECTOR
+                        .scope(collector, Box::pin(process_forward_request(message))),
                 )
                 .await
         }
@@ -4454,7 +4454,7 @@ pub(crate) async fn resolve_stream_surface(
                 &crate::audit::request_events::RequestFacts {
                     surface_id: &surface.surface_id,
                     channel_name: &surface.name,
-                    trace_id: Some(&request.trace_id.to_string()),
+                    trace_id: Some(&fabric_receive_trace_id(Some(&request.trace_id.to_string()))),
                     via_fabric: true,
                 },
                 &error,
@@ -4486,15 +4486,29 @@ pub(crate) async fn process_stream_forward_request(
         .await
 }
 
-/// The trace the peer named in its forward-request or framed stream Open,
-/// empty when it named none.
+/// The trace a Fabric receive runs in, from the trace id the peer named in its
+/// forward-request or framed stream Open.
 fn peer_trace_id(message: &ReceivedMessage) -> String {
-    message
-        .message_body
-        .get("trace_id")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string()
+    fabric_receive_trace_id(
+        message
+            .message_body
+            .get("trace_id")
+            .and_then(Value::as_str),
+    )
+}
+
+/// The trace id `named` in its written form, or a new trace id when the peer
+/// named none or one that is not valid.
+fn fabric_receive_trace_id(named: Option<&str>) -> String {
+    let trace_id = match named.map(crate::proxy::trace::TraceId::parse) {
+        Some(Ok(trace_id)) => trace_id,
+        Some(Err(error)) => {
+            debug!("The peer named a trace id on a Fabric receive that is not used ({error}); starting a new trace");
+            crate::proxy::trace::TraceId::mint()
+        }
+        None => crate::proxy::trace::TraceId::mint(),
+    };
+    trace_id.as_str().to_string()
 }
 
 async fn process_forward_request_inner(
@@ -4746,7 +4760,7 @@ impl FabricPayment<'_> {
                         .map(|binding| binding.agent_did.as_str()),
                 },
                 trace_id: &trace_id,
-                egress_trace_id: &egress_trace_id,
+                onward: crate::proxy::trace::PaymentTrace::Received(&egress_trace_id),
                 deadline_ms: self
                     .message
                     .message_body
@@ -4825,10 +4839,9 @@ async fn process_charged_forward_request(
     // authoritative observation point for "this gateway received a fabric forward request".
     crate::metrics::backends::prometheus::track_fabric_forward_received(channel_id);
 
-    let trace_id_field = message
-        .message_body
-        .get("trace_id")
-        .and_then(|v| v.as_str())
+    let request_trace_id = crate::observability::policy_audit::current_span_trace_id();
+    let trace_id_field = request_trace_id
+        .as_deref()
         .unwrap_or("");
 
     // Extract and parse OpenTelemetry parent context from GW1 BEFORE creating the span
@@ -4969,12 +4982,7 @@ async fn process_charged_forward_request(
         .get("headers")
         .and_then(|v| v.as_object())
         .cloned();
-    let audit_trace_id = message
-        .message_body
-        .get("otel_context")
-        .and_then(|ctx| ctx.get("trace_id"))
-        .and_then(|value| value.as_str())
-        .or_else(|| (!trace_id_field.is_empty()).then_some(trace_id_field));
+    let audit_trace_id = (!trace_id_field.is_empty()).then_some(trace_id_field);
 
     // The hop count and any transit token the peer sent never reach the agent;
     // this gateway issues the agent's token itself.
@@ -6260,6 +6268,7 @@ async fn process_charged_forward_request(
             body_bytes.clone(),
             caller_identity,
             source_auth_failed,
+            audit_trace_id,
             fabric_payment,
             gate_receipt,
             response_policy.as_ref(),
@@ -6790,7 +6799,11 @@ async fn process_charged_forward_request(
     let onward_trace_id = if credentialed_card_fetch {
         None
     } else if surface.access_point.terminate_trace_id {
-        Some(uuid::Uuid::new_v4().to_string())
+        Some(
+            crate::proxy::trace::TraceId::mint()
+                .as_str()
+                .to_string(),
+        )
     } else {
         crate::observability::policy_audit::current_span_trace_id()
     };
@@ -7021,6 +7034,7 @@ async fn process_charged_forward_request(
                 crate::mcp::request_validation::McpPathKind::FabricReceive,
             ),
             sent_token.as_ref(),
+            None,
         );
         let result = match tokio::time::timeout(header_timeout, Box::pin(execute)).await {
             Ok(Ok(result)) => result,
@@ -8974,9 +8988,10 @@ fn a2a_proxy_receive_caller(
 }
 
 /// Why a Fabric-received header is not forwarded to the Target: the gateway consumed it for
-/// source authentication, sets it itself (caller information, or a Target or delegated
-/// credential header in [`crate::proxy::handler::target_credential_header_names`]), or it is
-/// a mapped header the Access Point strips.
+/// source authentication, sets it itself (caller information, a trace header
+/// ([`crate::proxy::trace::is_trace_header`]), or a Target or delegated credential header in
+/// [`crate::proxy::handler::target_credential_header_names`]), or it is a mapped header the
+/// Access Point strips.
 fn gateway_owned_receive_header(
     key: &str,
     source_cred_headers: &[&str],
@@ -8992,6 +9007,8 @@ fn gateway_owned_receive_header(
         Some("source auth credential")
     } else if crate::proxy::caller_identity::CallerHeaders::is_caller_info_header(key) {
         Some("caller-info")
+    } else if crate::proxy::trace::is_trace_header(key) {
+        Some("trace")
     } else if crate::proxy::handler::is_credential_header(key, credential_headers) {
         Some("credential")
     } else if header_metadata_mapping.is_some_and(|mapping| {
@@ -9323,7 +9340,8 @@ async fn spawn_mcp_proxy_trust_recorder(
     }
 }
 
-/// Handle MCP proxy forwarding for fabric gateway requests
+/// Handle MCP proxy forwarding for fabric gateway requests. Its records carry
+/// `trace_id`, the receive's trace.
 #[instrument(name = "fabric.mcp_proxy_forward", skip(message, surface, body_bytes, payment, gate_receipt, response_policy, tools_list_gate), fields(channel_id, proxy_id, msg.id = %message.didcomm_message_id))]
 async fn handle_mcp_proxy_forward(
     message: &ReceivedMessage,
@@ -9336,6 +9354,7 @@ async fn handle_mcp_proxy_forward(
     body_bytes: bytes::Bytes,
     caller_identity: Option<String>,
     source_auth_failed: bool,
+    trace_id: Option<&str>,
     payment: FabricPayment<'_>,
     gate_receipt: &mut Option<(crate::proxy::handler::agent_pay_gate::Receipt, crate::config::ChannelProtocol)>,
     response_policy: Option<&FabricResponsePolicy>,
@@ -9469,11 +9488,7 @@ async fn handle_mcp_proxy_forward(
     let audit_facts = crate::audit::request_events::RequestFacts {
         surface_id: &surface.surface_id,
         channel_name: &surface.name,
-        trace_id: message
-            .message_body
-            .get("otel_context")
-            .and_then(|context| context.get("trace_id"))
-            .and_then(serde_json::Value::as_str),
+        trace_id,
         via_fabric: true,
     };
     let destination = crate::proxy::credential_destination::verdict(
@@ -9599,6 +9614,7 @@ async fn handle_mcp_proxy_forward(
                     &surface.name,
                     sent_token.as_ref(),
                     &crate::proxy::credential_delegation::sender_delegated_meta_fields(&message.message_body),
+                    None,
                 )
                 .await;
                 if let Err(error) = &executed
@@ -13594,6 +13610,16 @@ mod tests {
         assert_eq!(owned("X_Caller_Key"), Some("source auth credential"));
         assert_eq!(owned("x-caller-did"), Some("caller-info"));
         assert_eq!(owned("x-tenant"), Some("mapped"));
+        for key in [
+            "TRACEPARENT",
+            "tracestate",
+            "X-GATEWAY-TRACE-ID",
+            "X-Gateway-Trace-Id",
+            "X_Gateway_Trace_Id",
+            "x-gateway_trace-id",
+        ] {
+            assert_eq!(owned(key), Some("trace"), "{key}");
+        }
         for key in ["X-Vendor-Tokens", "X-Partner-Context"] {
             assert_eq!(owned(key), None, "{key}");
         }

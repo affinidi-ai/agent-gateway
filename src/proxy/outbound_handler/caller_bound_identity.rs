@@ -73,7 +73,7 @@ pub(super) async fn resolve_caller_bound_agent_identity(
         Ok(derived) => derived,
         Err(error) => {
             warn!(
-                request_id = %ctx.request_id,
+                request_id = %ctx.trace_id,
                 transit_point = %ctx.virtual_channel.alias,
                 mode,
                 error = %error,
@@ -96,7 +96,7 @@ pub(super) async fn resolve_caller_bound_agent_identity(
     let refuses_without_did = credential == CallerCredential::JwtBearer;
     let Some(vc_issuer) = state.vc_issuer.as_ref() else {
         warn!(
-            request_id = %ctx.request_id,
+            request_id = %ctx.trace_id,
             transit_point = %ctx.virtual_channel.alias,
             mode,
             "No VC issuer for the credential the Transit Point's caller presented — no managed agent identity"
@@ -130,7 +130,7 @@ pub(super) async fn resolve_caller_bound_agent_identity(
         Ok(response) => response,
         Err(error) => {
             warn!(
-                request_id = %ctx.request_id,
+                request_id = %ctx.trace_id,
                 transit_point = %ctx.virtual_channel.alias,
                 error = %error,
                 mode,
@@ -153,7 +153,7 @@ pub(super) async fn resolve_caller_bound_agent_identity(
         "ok_cached"
     });
     debug!(
-        request_id = %ctx.request_id,
+        request_id = %ctx.trace_id,
         transit_point = %ctx.virtual_channel.alias,
         did = %response.did,
         mode,

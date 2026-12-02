@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use super::messages::ReceivedMessage;
 use super::types::GatewayConnectionPoint;
-use crate::integrations::delivery::dispatch::dispatch;
+use crate::integrations::delivery::dispatch::dispatch_at;
 
 const CONNECTED: &str = "connection_point.connected";
 
@@ -18,13 +18,14 @@ impl WebhookClient {
     }
 
     /// Delivers the connection, described by its connection-setup `message`, to every
-    /// integration whose event set holds `connection_point.connected`, in the background.
+    /// integration whose event set holds `connection_point.connected`, in the background. The
+    /// connection happened when the message arrived.
     pub async fn trigger_integration(
         &self,
         connection_point: &GatewayConnectionPoint,
         message: &ReceivedMessage,
     ) -> Result<(), String> {
-        dispatch(CONNECTED, message_values(connection_point, message));
+        dispatch_at(CONNECTED, message.received_at, message_values(connection_point, message));
         Ok(())
     }
 }
@@ -40,7 +41,7 @@ fn message_values(
     connection_point: &GatewayConnectionPoint,
     message: &ReceivedMessage,
 ) -> HashMap<String, String> {
-    let now = chrono::Utc::now();
+    let received_at = message.received_at;
     HashMap::from([
         ("CP_ID".to_string(), connection_point.id.clone()),
         ("CP_NAME".to_string(), connection_point.name.clone()),
@@ -83,26 +84,23 @@ fn message_values(
                 .message_body
                 .to_string(),
         ),
-        (
-            "RECEIVED_AT".to_string(),
-            message
-                .received_at
-                .to_rfc3339(),
-        ),
-        ("TIMESTAMP".to_string(), now.to_rfc3339()),
+        ("RECEIVED_AT".to_string(), received_at.to_rfc3339()),
         (
             "DATE".to_string(),
-            now.format("%Y-%m-%d")
+            received_at
+                .format("%Y-%m-%d")
                 .to_string(),
         ),
         (
             "TIME".to_string(),
-            now.format("%H:%M:%S")
+            received_at
+                .format("%H:%M:%S")
                 .to_string(),
         ),
         (
             "DATETIME".to_string(),
-            now.format("%Y-%m-%d %H:%M:%S")
+            received_at
+                .format("%Y-%m-%d %H:%M:%S")
                 .to_string(),
         ),
     ])
@@ -178,9 +176,56 @@ mod tests {
                 .received_at
                 .to_rfc3339()
         );
-        for name in ["TIMESTAMP", "DATE", "TIME", "DATETIME"] {
-            assert!(!values[name].is_empty(), "{name}");
-        }
+    }
+
+    #[test]
+    fn a_connections_date_and_time_are_when_its_message_arrived() {
+        let mut message = message();
+        message.received_at = chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z")
+            .expect("time")
+            .with_timezone(&chrono::Utc);
+
+        let values = message_values(&connection_point(), &message);
+
+        let value = |name: &str| {
+            values
+                .get(name)
+                .map(String::as_str)
+        };
+        assert_eq!(
+            [value("DATE"), value("TIME"), value("DATETIME"), value("TIMESTAMP")],
+            [Some("2026-01-02"), Some("03:04:05"), Some("2026-01-02 03:04:05"), None]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_connection_happened_when_its_message_arrived() {
+        let mut message = message();
+        message.received_at = chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z")
+            .expect("time")
+            .with_timezone(&chrono::Utc);
+
+        WebhookClient::new()
+            .trigger_integration(&connection_point(), &message)
+            .await
+            .expect("dispatched");
+
+        let dispatched =
+            crate::integrations::delivery::dispatch::dispatched::values_of(CONNECTED, "MESSAGE_ID", &message.id);
+        let times: Vec<(Option<&str>, Option<&str>)> = dispatched
+            .iter()
+            .map(|values| {
+                (
+                    values
+                        .get("OCCURRED_AT")
+                        .map(String::as_str),
+                    values
+                        .get("TIMESTAMP")
+                        .map(String::as_str),
+                )
+            })
+            .collect();
+        assert_eq!(times, [(Some("2026-01-02T03:04:05+00:00"), Some("2026-01-02T03:04:05+00:00"))]);
     }
 
     #[test]

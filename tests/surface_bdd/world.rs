@@ -195,6 +195,10 @@ pub struct SurfaceWorld {
     pub transit_token: Option<String>,
     /// The ids of the credential providers the operator created, by `provider_id` slug.
     pub credential_provider_ids: HashMap<String, String>,
+    /// The id of the credential provider each tenant owns, by tenant.
+    pub tenant_credential_provider_ids: HashMap<String, String>,
+    /// The policy version each tenant's recorded policy decision ran, by tenant.
+    pub tenant_policy_versions: HashMap<String, u32>,
     /// A surface the operator is about to save through the admin API.
     pub surface_draft: Option<serde_json::Value>,
     /// A client presenting the personal access token an operator minted in the scenario.
@@ -327,6 +331,8 @@ impl SurfaceWorld {
             consent_confirmation_callback: None,
             transit_token: None,
             credential_provider_ids: HashMap::new(),
+            tenant_credential_provider_ids: HashMap::new(),
+            tenant_policy_versions: HashMap::new(),
             surface_draft: None,
             personal_access_token_client: None,
             surface_agent_id: None,

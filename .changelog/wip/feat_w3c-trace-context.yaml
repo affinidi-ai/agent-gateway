@@ -1,0 +1,236 @@
+branch: feat/w3c-trace-context
+changes:
+  added:
+    - timestamp: '2026-11-20T16:20:00Z'
+      title: Record span, parent span and trace source on audit records
+      description: >-
+        Every audit record of a request now carries span_id, the request's span in W3C Trace
+        Context with the same value as request_id. A record of an Access Point request also
+        carries trace_source (header or minted) and parent_span_id, the span the caller's
+        traceparent named, so Agent Watch can follow a request across appliances.
+    - timestamp: '2026-11-20T16:45:00Z'
+      title: Continue the caller's traceparent at an Access Point
+      description: >-
+        An Access Point now reads the caller's traceparent as well as X-Gateway-Trace-Id and
+        continues the trace they name, with the caller's span as the parent. When both arrive
+        and name different traces, X-Gateway-Trace-Id is continued and a warning names both
+        trace ids. A header that is not valid, or that arrived more than once, is ignored and a
+        new trace is started.
+    - timestamp: '2026-11-21T00:20:00Z'
+      title: Record each request an Access Point forwards as request_forwarded
+      description: >-
+        A new audit event, request_forwarded in the Requests group (audit.request_forwarded for
+        integrations), records each Access Point request at the moment it is handed to its
+        target, with its trace, span and parent span, the surface, the target without
+        credentials and, for an authenticated caller, the same caller fields a policy decision
+        records. It lets Agent Watch name the original caller of a request whether or not a
+        policy ran. A request to an MCP Proxy Target (proxy://) is recorded too, on every MCP
+        revision and transport: a tool call once it went out to the MCP Proxy's REST API, and
+        initialize, tools/list and server/discover, which the MCP Proxy answers itself, when it
+        answers them. A request the Access Point or the MCP Proxy refuses first, such as one a
+        policy denies, a call of an unknown tool or one with invalid arguments, writes none. No
+        body, header value, token or identity hash is recorded.
+    - timestamp: '2026-11-21T06:30:00Z'
+      title: Offer span, parent span and trace source to audit integrations
+      description: >-
+        Audit integration templates can now use AUDIT_SPAN_ID, AUDIT_PARENT_SPAN_ID and
+        AUDIT_TRACE_SOURCE for every audit record, so a receiver such as Agent Watch can follow a
+        request across appliances without parsing the whole record.
+    - timestamp: '2026-11-23T19:00:00Z'
+      title: Record each request a Transit Point forwards as transit_request_forwarded
+      description: >-
+        A new audit event, transit_request_forwarded in the Requests group
+        (audit.transit_request_forwarded for integrations), records each Transit Point request at
+        the moment it is handed to its target, over HTTP, to its MCP Proxy or over the Fabric, with
+        its trace, span, parent span and trace source, the Transit Point, the target without
+        credentials and whether it crossed the Fabric. It names no caller: Agent Watch reaches the
+        original caller through the Access Point's request_forwarded of the same trace. A refused
+        request writes none. A tool call to an MCP Proxy is recorded only once it went out to the
+        MCP Proxy's REST API, so one refused by a check before it, such as a body asking for
+        another HTTP method under a grant or Strict egress refusing the REST API's address, writes
+        none; initialize and tools/list, which the MCP Proxy answers itself, are recorded.
+    - timestamp: '2026-11-24T10:00:00Z'
+      title: Show forwarded requests in the Audit Log
+      description: >-
+        The Audit Log now describes request_forwarded records as Request forwarded, naming the
+        surface, the target and the verified caller, with the caller grouped as on a policy
+        decision, and transit_request_forwarded records as Transit request forwarded, naming the
+        Transit Point and no caller. They were shown as generic events.
+    - timestamp: '2026-11-24T14:00:00Z'
+      title: Add EVENT_ID and OCCURRED_AT to every integration event
+      description: >-
+        Every integration event now has an event id, given when the gateway creates the event and
+        the same on every delivery and retry of it, and an occurrence time, when it happened.
+        Templates can use them as ${EVENT_ID} and ${OCCURRED_AT}. Gateway, user, connection point
+        and payment events had no id before; an audit record's id is its own event_id, and an
+        audit record stored before records had one has none. A non-audit event's id is kept in
+        memory only, while the gateway delivers it.
+    - timestamp: '2026-11-24T14:00:00Z'
+      title: Add occurred_at to the event hook body beside timestamp
+      description: >-
+        The event hook's body now carries occurred_at, when the Connection Point event happened.
+        timestamp stays, with the same value, for receivers that read it; occurred_at is the field
+        to use. Both are the same on every retry, as event_id is.
+    - timestamp: '2026-11-24T16:00:00Z'
+      title: Record when an expired consent ended on its consent_expired record
+      description: >-
+        A consent_expired audit record now carries expired_at, the time the consent ended, beside
+        occurred_at, the time the gateway removed it, which can be much later: the hourly pass, a
+        restart or a standby node notices an ended consent late. It is in the VP Audit Log, in the
+        audit APIs and in the record delivered to integrations, and is omitted when the end is not
+        known. No other record carries it, and a consent_expired record stored earlier has none.
+    - timestamp: '2026-11-24T17:00:00Z'
+      title: Show when an expired consent ended in the Audit Log
+      description: >-
+        The Audit Log's details of a consent_expired record now list Consent ended, the time the
+        consent ended, under Credentials. The record's own time is when the gateway removed the
+        consent, which can be later. A record stored before expired_at existed shows no end.
+  changed:
+    - timestamp: '2026-11-24T14:00:00Z'
+      title: Place connection_point.connected at the time its message arrived
+      description: >-
+        A connection_point.connected event now happened when its connection-setup message was
+        received: its occurrence time, and its DATE, TIME and DATETIME, are that time, the same as
+        RECEIVED_AT. They were the time the gateway raised the event, and DATE, TIME and DATETIME
+        were described as delivery times.
+    - timestamp: '2026-11-24T14:00:00Z'
+      title: Deprecate the TIMESTAMP template variable for OCCURRED_AT
+      description: >-
+        ${TIMESTAMP} now renders the event's occurrence time, the same value as ${OCCURRED_AT},
+        for every event and on every retry, and is marked deprecated in the variable catalogue.
+        Saved templates that use it keep working. At startup the gateway warns once for each
+        integration whose template uses ${TIMESTAMP} or writes a top-level timestamp key, naming
+        the integration and what to change. The startup warning for a stored definition that
+        fails its checks no longer says its deliveries will fail.
+    - timestamp: '2026-11-23T16:00:00Z'
+      title: Pay under the request's own traceparent
+      description: >-
+        The agent-pay payment call of an Access Point request now carries the traceparent the
+        request is forwarded with: the Access Point's span, with the sampled flag of the caller's
+        continued traceparent, or sampled when the gateway started the trace. It carried a fresh
+        span, always sampled. A payment made by a gateway that received the request over the
+        Fabric is unchanged.
+    - timestamp: '2026-11-23T20:00:00Z'
+      title: Send a Transit Point's target its trace by the target's class
+      description: >-
+        A Transit Point no longer passes the managed agent's traceparent, tracestate and
+        X-Gateway-Trace-Id on. A fabric:// target's gateway receives the Transit Point's own
+        traceparent of the request's trace, with tracestate only when the agent's traceparent was
+        continued, and the trace id in the Fabric message, from which it writes X-Gateway-Trace-Id
+        for its Managed Agent; an MCP body's params._meta traceparent is replaced by the one sent.
+        Any other target, a third party, receives no trace header, and traceparent and tracestate
+        are removed from an MCP body's params._meta, so a vendor never learns the trace.
+    - timestamp: '2026-11-24T09:00:00Z'
+      title: Write the Access Point's traceparent into MCP metadata
+      description: >-
+        An Access Point now replaces a traceparent an MCP request carries in params._meta with
+        the traceparent it sends its Managed Agent in the header, so both name the Access Point's
+        span. A body without one gains none, and every other _meta key stays. A Target bound by
+        external consent, and a fabric:// Target, receive the body as the caller sent it.
+  fixed:
+    - timestamp: '2026-11-30T18:00:00Z'
+      title: Send a Fabric receive's Managed Agent only the receive's own trace id
+      description: >-
+        A gateway that receives a request over the Fabric no longer passes the traceparent,
+        tracestate or X-Gateway-Trace-Id headers the Fabric message carries to its Managed Agent,
+        in any spelling. The agent received them beside the receive's own X-Gateway-Trace-Id, so it
+        got two trace ids, one of them chosen by the caller, also on a surface with
+        terminate_trace_id. It now receives exactly one X-Gateway-Trace-Id, the receive's own. An
+        Access Point no longer puts the caller's trace headers in the Fabric message it sends to a
+        fabric:// Target; the message names the trace id itself.
+  removed: []
+  security:
+    - timestamp: '2026-11-30T17:00:00Z'
+      title: Fill in an Audit Log row only from evidence its reader may read
+      description: >-
+        A policy decision row stored without its policy version and content hash takes them from
+        the signed VP of its trace. That VP is now taken only from a record the reader may read, by
+        the same tenant rule the Audit Log page is read under, and only from a record whose trace_id
+        is the row's. It was taken from any record naming the trace id, so a tenant's token could be
+        shown the policy version and content hash of another tenant's decision, and a caller who
+        names a trace id in traceparent or over the Fabric could steer which one.
+    - timestamp: '2026-12-01T12:00:00Z'
+      title: Update react-router to 7.18.7 and patch the dashboard's build tooling
+      description: >-
+        The dashboard's react-router and react-router-dom are updated from 7.18.4 to 7.18.7,
+        which fix a prototype pollution in the vendored turbo-stream deserializer
+        (GHSA-qhgm-jj2j-75wj) and a route-manifest denial of service (GHSA-2rq8-3rm6-2w8f). The
+        build and test tooling also takes patched cross-spawn, follow-redirects,
+        serialize-javascript, body-parser and node-forge. The dashboard's shipped packages now
+        report no known vulnerability; webpack-dev-middleware, used only by the local development
+        server, still needs a react-scripts replacement.
+  breaking:
+    - timestamp: '2026-11-20T14:02:20Z'
+      title: Start trace ids as 32 lowercase hexadecimal digits
+      description: >-
+        A trace id an Access Point starts, and the fresh one a surface with terminate_trace_id
+        sends downstream, is now 32 lowercase hexadecimal digits with no hyphens, the W3C Trace
+        Context form. It was a hyphenated UUID. The new form appears in X-Gateway-Trace-Id, in the
+        transit token, in audit records and in logs. A Managed Agent or a log pipeline that reads
+        the value as a hyphenated UUID must accept the new form; a parser that accepts a UUID
+        without hyphens, as earlier gateways do, needs no change. An Access Point and a Transit
+        Point also write a trace id they continue from X-Gateway-Trace-Id in this form, and no
+        longer continue a braced or urn: one.
+    - timestamp: '2026-11-23T14:00:00Z'
+      title: Send the Managed Agent one traceparent, sampled when the gateway starts it
+      description: >-
+        An Access Point now sends its Managed Agent exactly one traceparent, naming the trace and
+        the Access Point's own span, and exactly one X-Gateway-Trace-Id. It no longer passes on
+        the caller's own traceparent or appends its X-Gateway-Trace-Id beside the caller's. The
+        traceparent keeps the sampled flag of a caller's traceparent it continues, and is sampled
+        (flags 01) when the gateway started the trace: no trace header, one that is not valid or
+        arrived twice, a trace continued from X-Gateway-Trace-Id alone, or the fresh trace of a
+        surface with terminate_trace_id. An OpenTelemetry agent with a ParentBased sampler
+        therefore samples every request that arrived without a caller traceparent, which its root
+        sampler decided before; an agent that should sample fewer of them needs a sampler that
+        does not follow a sampled parent. The caller's tracestate goes on only
+        when the caller's traceparent is continued. A Target bound by external consent still
+        receives X-Gateway-Trace-Id alone.
+    - timestamp: '2026-11-23T18:00:00Z'
+      title: Resolve a Transit Point's trace from its transit token, then its headers
+      description: >-
+        A Transit Point now continues the trace of the transit token it verified, also where it
+        does not require one, and records it with trace_source transit_token and, when the
+        managed agent's traceparent names that trace, its span as parent_span_id. Without a
+        verified token it reads traceparent and X-Gateway-Trace-Id as an Access Point does, and
+        otherwise starts a 32 hex trace. The records it writes before its transit token is checked
+        for the last time (a refused caller, a rate limit, a refused body) no longer carry a
+        trace id, only their span, so a token refused later never names their trace.
+    - timestamp: '2026-11-24T14:00:00Z'
+      title: ⭐ Deliver webhook and stream events with event_id and occurred_at
+      description: >-
+        Every webhook and stream delivery now carries the event's event_id and occurred_at at its
+        top level, set by the gateway whatever the integration's template wrote there, and no
+        top-level timestamp: a template's top-level timestamp key is removed. The default envelope
+        sends event_id and occurred_at in place of timestamp. A receiver that read timestamp must
+        read occurred_at. A key named timestamp that an operator nests inside the message is
+        unchanged. Slack and email messages are sent as before, and no Kafka record carries a
+        header.
+    - timestamp: '2026-11-24T18:00:00Z'
+      title: Name the audit record's time occurred_at in place of timestamp
+      description: >-
+        An audit record now carries its time as occurred_at, not timestamp: in the VP Audit Log,
+        in the records /api/v1/audit, /api/v1/delegation-audit and /api/admin/payments/audit
+        answer, and in the record embedded in a webhook or stream delivery (record, audit_record or
+        data), which now carries the same event_id and occurred_at as the delivery. Readers of these
+        APIs and of an embedded record's timestamp must read occurred_at. Known limits: a row
+        written before this version keeps timestamp on disk and is read as occurred_at; a line
+        naming both is not read and is counted in dropped_records. A gateway rolled back to an
+        earlier build cannot read a record written with occurred_at: its audit APIs leave such rows
+        out and count them in dropped_records, and every audit sink moves past the records this
+        version journalled but had not delivered when it stopped, so the earlier build delivers them
+        neither to the VP Audit Log nor to an integration, and they are not sent after upgrading
+        again.
+    - timestamp: '2026-11-25T12:00:00Z'
+      title: Write a Fabric receive's trace id as 32 lowercase hex, or start a new one
+      description: >-
+        A gateway that receives a request over the Fabric now reads the trace id the Fabric message
+        names as an Access Point reads X-Gateway-Trace-Id and continues it as 32 lowercase
+        hexadecimal digits on its records, in the Managed Agent's transit token and in its
+        X-Gateway-Trace-Id. A request over a Fabric stream, whose trace id arrives hyphenated, was
+        recorded and sent on hyphenated. A message naming no trace id, or one that is not valid,
+        starts a new trace shared by its records, token and header; any text was passed on as sent
+        before. The records carry the message's trace id, no longer the trace of the span the
+        sending gateway exports, and a surface with terminate_trace_id sends a 32 hex onward id. An
+        MCP Proxy Target's audit records carry it too; they carried the exported span's trace id,
+        or none.

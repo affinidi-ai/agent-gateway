@@ -30,6 +30,8 @@ pub(super) const PEER_CONNECTION_POINT_DID: &str = "did:web:peer.example";
 pub(super) const PEER_ISSUER_DID: &str = "did:web:partner.example";
 pub(super) const SURFACE_ID: &str = "fabric-transit";
 pub(super) const CALLER_KEY: &str = "peer-target-auth-key";
+/// The trace id the peer names in [`forward_request`], in its written form.
+pub(super) const PEER_TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
 
 /// Runs the calling test again in a child process, where the process-wide
 /// stores this path reads are unset until the test sets them. Returns `true`
@@ -208,7 +210,7 @@ pub(super) fn forward_request(
         None,
         Some(crate::gateways::connection_points::envelope_replay::now_secs() + 60),
         json!({ "channel_id": SURFACE_ID, "method": "POST", "path": "/rpc", "headers": headers, "body": body,
-            "trace_id": "trace-from-the-peer" }),
+            "trace_id": PEER_TRACE_ID }),
         MessageMetadata {
             encrypted: true,
             authenticated: true,
@@ -219,17 +221,12 @@ pub(super) fn forward_request(
     .with_context("agent_surface_storage_path", json!(root.join("agent_surfaces")))
 }
 
-/// The forward-response for `message`, served as the listener serves a
-/// forward-request: in the trace the peer named.
+/// The forward-response for `message`, dispatched as the listener dispatches a
+/// forward-request.
 pub(super) async fn forward_response(message: &ReceivedMessage) -> Value {
-    let trace_id = message.message_body["trace_id"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
     let result = tokio::time::timeout(
         Duration::from_secs(10),
-        crate::observability::policy_audit::REQUEST_TRACE_ID
-            .scope(trace_id, Box::pin(super::process_forward_request(message))),
+        Box::pin(super::process_message_internal(message, &MessageType::ForwardRequest)),
     )
     .await
     .expect("Fabric receive timed out");
@@ -256,6 +253,41 @@ pub(super) fn header_values<'headers>(
 fn a2a_body() -> Value {
     json!({ "jsonrpc": "2.0", "id": 1, "method": "message/send",
         "params": { "message": { "role": "user", "messageId": "m-1", "parts": [{ "kind": "text", "text": "hi" }] } } })
+}
+
+/// A request a peer sends over Fabric writes no `request_forwarded` record,
+/// which belongs to the Access Point that took the caller's request, and no
+/// `transit_request_forwarded` record, which belongs to a Transit Point.
+#[tokio::test]
+async fn a_fabric_receive_is_not_recorded_as_forwarded() {
+    if ran_in_child("ATG_FABRIC_RECEIVE_NOT_FORWARDED_CHILD").await {
+        return;
+    }
+    let target = RecordingTarget::start(axum::http::StatusCode::OK, &[]).await;
+    let root = tempfile::tempdir().unwrap();
+    let (_peer, _issuer_dir) = receiver(root.path(), &surface("a2a", &target.url, &[])).await;
+
+    let (response, events) = crate::audit::producer::capture(forward_response(&forward_request(
+        root.path(),
+        json!({ "content-type": "application/json", "x-api-key": CALLER_KEY }),
+        a2a_body(),
+    )))
+    .await;
+
+    assert_eq!(response["status"], 200, "{response}");
+    assert_eq!(target.received().len(), 1, "the request reached the agent");
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event.event, DelegationAuditAction::RequestForwarded { .. })),
+        "no request_forwarded record for a Fabric receive, got {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event.event, DelegationAuditAction::TransitRequestForwarded { .. })),
+        "no transit_request_forwarded record for a Fabric receive, got {events:?}"
+    );
 }
 
 /// The agent behind a surface with Transit Points gets one transit token per
@@ -345,8 +377,8 @@ async fn a_fabric_request_reaches_the_agent_with_one_transit_token_issued_for_it
             Some("fabric-asserted"),
             "{case}"
         );
-        assert_eq!(claims.trace_id.as_deref(), Some("trace-from-the-peer"), "{case}");
-        assert_eq!(header_values(&received, "x-gateway-trace-id"), ["trace-from-the-peer"], "{case}");
+        assert_eq!(claims.trace_id.as_deref(), Some(PEER_TRACE_ID), "{case}");
+        assert_eq!(header_values(&received, "x-gateway-trace-id"), [PEER_TRACE_ID], "{case}");
         assert_eq!(claims.exp - claims.iat, 300, "{case}: the surface's lifetime");
     }
 
@@ -384,6 +416,38 @@ async fn a_fabric_request_reaches_the_agent_with_one_transit_token_issued_for_it
         None,
         "a key the surface verified names no user, and the identity the payload names is never the principal"
     );
+}
+
+/// A Fabric receive continues the trace id the peer sent: the agent receives
+/// it, and every record of the request carries it, for a request the surface
+/// serves and for one it refuses.
+#[tokio::test]
+async fn a_fabric_receive_continues_the_trace_id_it_is_sent() {
+    if ran_in_child("ATG_FABRIC_RECEIVE_TRACE_CHILD").await {
+        return;
+    }
+    let target = RecordingTarget::start(axum::http::StatusCode::OK, &[]).await;
+    let root = tempfile::tempdir().unwrap();
+    let _receiver = receiver(root.path(), &surface("a2a", &target.url, &["crm"])).await;
+
+    let mut recorded = 0;
+    for (key, status) in [(CALLER_KEY, 200), ("a-key-the-surface-refuses", 401)] {
+        let (response, events) = crate::audit::producer::capture(forward_response(&forward_request(
+            root.path(),
+            json!({ "content-type": "application/json", "x-api-key": key }),
+            a2a_body(),
+        )))
+        .await;
+        assert_eq!(response["status"], status, "{response}");
+        for event in &events {
+            assert_eq!(event.trace_id.as_deref(), Some(PEER_TRACE_ID), "{event:?}");
+        }
+        recorded += events.len();
+    }
+    assert!(recorded > 0, "the receive wrote no record");
+    let received = target.received();
+    assert_eq!(received.len(), 1, "only the served request reaches the agent");
+    assert_eq!(header_values(&received[0], "x-gateway-trace-id"), [PEER_TRACE_ID]);
 }
 
 /// A request past the hop limit is refused with `508`, and one whose hop
@@ -432,7 +496,7 @@ async fn a_fabric_request_past_the_hop_limit_or_with_a_malformed_count_is_refuse
         assert!(
             events
                 .iter()
-                .all(|event| event.via_fabric && event.trace_id.as_deref() == Some("trace-from-the-peer")),
+                .all(|event| event.via_fabric && event.trace_id.as_deref() == Some(PEER_TRACE_ID)),
             "{hops}"
         );
         assert!(
@@ -574,7 +638,7 @@ async fn a_framed_stream_past_the_hop_limit_or_with_a_malformed_count_is_refused
         let (result, events) = crate::audit::producer::capture(tokio::time::timeout(
             Duration::from_secs(10),
             crate::observability::policy_audit::REQUEST_TRACE_ID.scope(
-                "trace-from-the-peer".to_string(),
+                PEER_TRACE_ID.to_string(),
                 Box::pin(super::process_forward_request_with_mcp_runtime(
                     &message,
                     Some(super::FabricStreamRequest {
@@ -619,7 +683,7 @@ async fn a_framed_stream_past_the_hop_limit_or_with_a_malformed_count_is_refused
             .collect();
         assert_eq!(
             rejected,
-            [(RejectionStage::Routing, reason, None, Some("trace-from-the-peer".to_string()), None)],
+            [(RejectionStage::Routing, reason, None, Some(PEER_TRACE_ID.to_string()), None)],
             "{hops}: no HTTP status on Fabric, and no variant before one is resolved"
         );
     }
@@ -740,8 +804,492 @@ async fn a_modern_mcp_stream_continues_the_trace_the_peer_named() {
     let claims = test_issuer()
         .validate_for_transit_point(tokens[0], SURFACE_ID, "crm", 300)
         .unwrap();
-    assert_eq!(claims.trace_id.as_deref(), Some("trace-from-the-peer"));
-    assert_eq!(header_values(&received[0], "x-gateway-trace-id"), ["trace-from-the-peer"]);
+    assert_eq!(claims.trace_id.as_deref(), Some(PEER_TRACE_ID));
+    assert_eq!(header_values(&received[0], "x-gateway-trace-id"), [PEER_TRACE_ID]);
+}
+
+const REFUSED_KEY: &str = "a-key-the-surface-refuses";
+
+/// A public surface on `target` with a Transit Point: a request whose key it
+/// refuses is recorded and still reaches the agent with a transit token.
+fn recording_surface(
+    protocol: &str,
+    target: &str,
+) -> AgentSurface {
+    let mut public = surface(protocol, target, &["crm"]);
+    public.access_point.public = Some(true);
+    public
+}
+
+/// A forward-request with a key the surface refuses, naming `trace_id`, or no
+/// trace id at all.
+fn naming_trace(
+    root: &std::path::Path,
+    trace_id: Option<&str>,
+) -> ReceivedMessage {
+    named_trace(
+        forward_request(root, json!({ "content-type": "application/json", "x-api-key": REFUSED_KEY }), a2a_body()),
+        trace_id,
+    )
+}
+
+/// `message` naming `trace_id` in place of the trace id it named, or no trace
+/// id at all.
+pub(super) fn named_trace(
+    mut message: ReceivedMessage,
+    trace_id: Option<&str>,
+) -> ReceivedMessage {
+    match trace_id {
+        Some(trace_id) => message.message_body["trace_id"] = json!(trace_id),
+        None => {
+            message
+                .message_body
+                .as_object_mut()
+                .unwrap()
+                .remove("trace_id");
+        }
+    }
+    message
+}
+
+/// The trace ids on the records one receive wrote, and the text of those
+/// records.
+pub(super) struct RecordedTrace {
+    pub(super) records: Vec<Option<String>>,
+    pub(super) written: String,
+}
+
+impl RecordedTrace {
+    pub(super) fn of(events: &[crate::delegation_vault::audit::DelegationAuditEvent]) -> Self {
+        Self {
+            records: events
+                .iter()
+                .map(|event| event.trace_id.clone())
+                .collect(),
+            written: format!("{events:?}"),
+        }
+    }
+
+    /// Asserts that the receive wrote a record and that every record carries
+    /// `expected`.
+    pub(super) fn assert_carried(
+        &self,
+        expected: &str,
+        case: &str,
+    ) {
+        assert!(!self.records.is_empty(), "{case}: the receive wrote no record");
+        for record in &self.records {
+            assert_eq!(record.as_deref(), Some(expected), "{case}: a record");
+        }
+    }
+
+    /// Asserts that the receive started its own trace: one new trace id in the
+    /// written form on every record, and no text of `sent` in any. Returns
+    /// that trace id.
+    pub(super) fn assert_fresh(
+        &self,
+        sent: Option<&str>,
+        case: &str,
+    ) -> String {
+        let fresh = self
+            .records
+            .first()
+            .cloned()
+            .flatten()
+            .unwrap_or_else(|| panic!("{case}: a record without a trace id: {:?}", self.records));
+        assert!(
+            crate::proxy::trace::TraceId::from_written(&fresh).is_ok(),
+            "{case}: {fresh} is not a trace id in the written form"
+        );
+        self.assert_carried(&fresh, case);
+        if let Some(sent) = sent {
+            assert!(!self.written.contains(sent), "{case}: {}", self.written);
+        }
+        fresh
+    }
+}
+
+/// The trace ids one receive carried: on each record it wrote, in the agent's
+/// transit token and in the agent's `X-Gateway-Trace-Id`, and the text of the
+/// request the agent received.
+struct ReceivedTrace {
+    recorded: RecordedTrace,
+    token: Option<String>,
+    header: Vec<String>,
+    received: String,
+}
+
+impl ReceivedTrace {
+    fn of(
+        events: &[crate::delegation_vault::audit::DelegationAuditEvent],
+        received: &axum::http::HeaderMap,
+    ) -> Self {
+        let claims = test_issuer()
+            .validate(header_values(received, "x-transit-token")[0], 300)
+            .unwrap();
+        Self {
+            recorded: RecordedTrace::of(events),
+            token: claims.trace_id,
+            header: header_values(received, "x-gateway-trace-id")
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            received: format!("{received:?}"),
+        }
+    }
+
+    /// Asserts that every record, the transit token and the header carry
+    /// `expected`.
+    fn assert_carried(
+        &self,
+        expected: &str,
+        case: &str,
+    ) {
+        self.recorded
+            .assert_carried(expected, case);
+        assert_eq!(self.token.as_deref(), Some(expected), "{case}: the transit token");
+        assert_eq!(self.header, [expected], "{case}: X-Gateway-Trace-Id");
+    }
+
+    /// Asserts that the receive started its own trace: one new trace id in the
+    /// written form on every record, in the transit token and in the header,
+    /// and no text of `sent` anywhere.
+    fn assert_fresh(
+        &self,
+        sent: Option<&str>,
+        case: &str,
+    ) {
+        let fresh = self
+            .recorded
+            .assert_fresh(sent, case);
+        self.assert_carried(&fresh, case);
+        if let Some(sent) = sent {
+            assert!(!self.received.contains(sent), "{case}: {}", self.received);
+        }
+    }
+}
+
+/// The trace one buffered receive of `message` carried.
+async fn buffered_trace(
+    target: &RecordingTarget,
+    message: &ReceivedMessage,
+) -> ReceivedTrace {
+    let (response, events) = crate::audit::producer::capture(forward_response(message)).await;
+    assert_eq!(response["status"], 200, "{response}");
+    let received = target
+        .received()
+        .pop()
+        .expect("the request reached the agent");
+    ReceivedTrace::of(&events, &received)
+}
+
+/// A Fabric receive continues a trace id the peer names in the hyphenated
+/// form in its written form: 32 lowercase hexadecimal digits.
+#[tokio::test]
+async fn a_fabric_receive_continues_a_hyphenated_trace_id_in_its_written_form() {
+    if ran_in_child("ATG_FABRIC_HYPHENATED_TRACE_CHILD").await {
+        return;
+    }
+    let target = RecordingTarget::start(axum::http::StatusCode::OK, &[]).await;
+    let root = tempfile::tempdir().unwrap();
+    let _receiver = receiver(root.path(), &recording_surface("a2a", &target.url)).await;
+
+    let sent = "4bf92f35-77b3-4da6-a3ce-929d0e0e4736";
+    buffered_trace(&target, &naming_trace(root.path(), Some(sent)))
+        .await
+        .assert_carried(PEER_TRACE_ID, sent);
+}
+
+/// A Fabric receive continues a trace id the peer names in upper case, in
+/// either accepted form, lower-cased.
+#[tokio::test]
+async fn a_fabric_receive_continues_an_upper_case_trace_id_lower_cased() {
+    if ran_in_child("ATG_FABRIC_UPPER_CASE_TRACE_CHILD").await {
+        return;
+    }
+    let target = RecordingTarget::start(axum::http::StatusCode::OK, &[]).await;
+    let root = tempfile::tempdir().unwrap();
+    let _receiver = receiver(root.path(), &recording_surface("a2a", &target.url)).await;
+
+    for sent in ["4BF92F3577B34DA6A3CE929D0E0E4736", "4BF92F35-77B3-4DA6-A3CE-929D0E0E4736"] {
+        buffered_trace(&target, &naming_trace(root.path(), Some(sent)))
+            .await
+            .assert_carried(PEER_TRACE_ID, sent);
+    }
+}
+
+/// A trace id the peer names that is not valid, including one of all zeros,
+/// is treated as absent: the receive starts its own trace, and the text the
+/// peer sent reaches no record and not the agent.
+#[tokio::test]
+async fn a_fabric_receive_starts_its_own_trace_for_a_trace_id_that_is_not_valid() {
+    if ran_in_child("ATG_FABRIC_INVALID_TRACE_CHILD").await {
+        return;
+    }
+    let target = RecordingTarget::start(axum::http::StatusCode::OK, &[]).await;
+    let root = tempfile::tempdir().unwrap();
+    let _receiver = receiver(root.path(), &recording_surface("a2a", &target.url)).await;
+
+    for sent in ["trace-from-the-peer", "00000000000000000000000000000000", "00000000-0000-0000-0000-000000000000"] {
+        buffered_trace(&target, &naming_trace(root.path(), Some(sent)))
+            .await
+            .assert_fresh(Some(sent), sent);
+    }
+}
+
+/// A Fabric message that names no trace id starts a trace of the receive's
+/// own.
+#[tokio::test]
+async fn a_fabric_receive_starts_its_own_trace_when_the_peer_names_none() {
+    if ran_in_child("ATG_FABRIC_MISSING_TRACE_CHILD").await {
+        return;
+    }
+    let target = RecordingTarget::start(axum::http::StatusCode::OK, &[]).await;
+    let root = tempfile::tempdir().unwrap();
+    let _receiver = receiver(root.path(), &recording_surface("a2a", &target.url)).await;
+
+    buffered_trace(&target, &naming_trace(root.path(), None))
+        .await
+        .assert_fresh(None, "no trace id named");
+}
+
+/// A Fabric receive's records carry the trace id the message names, never the
+/// trace of the span the sending gateway exports, which the message carries
+/// beside it.
+#[tokio::test]
+async fn a_fabric_receive_records_the_trace_the_message_names_not_the_senders_exported_span() {
+    if ran_in_child("ATG_FABRIC_EXPORTED_SPAN_TRACE_CHILD").await {
+        return;
+    }
+    let target = RecordingTarget::start(axum::http::StatusCode::OK, &[]).await;
+    let root = tempfile::tempdir().unwrap();
+    let _receiver = receiver(root.path(), &recording_surface("a2a", &target.url)).await;
+
+    let mut message = naming_trace(root.path(), Some(PEER_TRACE_ID));
+    message.message_body["otel_context"] =
+        json!({ "trace_id": "0af7651916cd43dd8448eb211c80319c", "span_id": "b7ad6b7169203331", "trace_flags": 1 });
+    buffered_trace(&target, &message)
+        .await
+        .assert_carried(PEER_TRACE_ID, "an exported span named beside the trace id");
+}
+
+/// A receive on a surface that terminates traces keeps the peer's trace on its
+/// own records and sends its agent a fresh trace id in the written form.
+#[tokio::test]
+async fn a_terminating_fabric_receive_sends_a_fresh_written_form_trace_onward() {
+    if ran_in_child("ATG_FABRIC_TERMINATED_TRACE_CHILD").await {
+        return;
+    }
+    let target = RecordingTarget::start(axum::http::StatusCode::OK, &[]).await;
+    let root = tempfile::tempdir().unwrap();
+    let mut terminating = recording_surface("a2a", &target.url);
+    terminating
+        .access_point
+        .terminate_trace_id = true;
+    let _receiver = receiver(root.path(), &terminating).await;
+
+    let trace = buffered_trace(&target, &naming_trace(root.path(), Some(PEER_TRACE_ID))).await;
+    assert!(
+        !trace
+            .recorded
+            .records
+            .is_empty(),
+        "the receive wrote no record"
+    );
+    for record in &trace.recorded.records {
+        assert_eq!(record.as_deref(), Some(PEER_TRACE_ID), "its own records keep the trace it continued");
+    }
+    let onward = trace
+        .token
+        .clone()
+        .expect("the transit token carries the onward trace");
+    assert!(
+        crate::proxy::trace::TraceId::from_written(&onward).is_ok(),
+        "{onward} is not a trace id in the written form"
+    );
+    assert_ne!(onward, PEER_TRACE_ID);
+    assert_eq!(trace.header, [onward]);
+}
+
+/// The trace id the trace headers of [`planting_trace_headers`] name.
+const PLANTED_TRACE_ID: &str = "0af7651916cd43dd8448eb211c80319c";
+
+/// A forward-request with a key the surface refuses, so the receive records
+/// it, whose headers carry trace headers of their own, upper cased as a
+/// Fabric message carries them: `X-Gateway-Trace-Id` as `gateway_trace_id`,
+/// and a `traceparent` and `tracestate` of [`PLANTED_TRACE_ID`].
+fn planting_trace_headers(
+    root: &std::path::Path,
+    gateway_trace_id: &str,
+) -> ReceivedMessage {
+    forward_request(
+        root,
+        json!({ "content-type": "application/json", "x-api-key": REFUSED_KEY,
+            "X-GATEWAY-TRACE-ID": gateway_trace_id,
+            "TRACEPARENT": format!("00-{PLANTED_TRACE_ID}-b7ad6b7169203331-01"),
+            "TRACESTATE": "rojo=00f067aa0ba902b7" }),
+        a2a_body(),
+    )
+}
+
+/// The `X-Gateway-Trace-Id` values the trace headers of a message plant: the
+/// written form, the hyphenated form and one that is not valid.
+const PLANTED_GATEWAY_TRACE_IDS: [&str; 3] =
+    [PLANTED_TRACE_ID, "0af76519-16cd-43dd-8448-eb211c80319c", "planted-trace-id"];
+
+/// Asserts that the agent received none of the planted trace headers: no
+/// `traceparent`, no `tracestate`, and no text of the planted trace ids.
+fn assert_no_planted_trace(
+    trace: &ReceivedTrace,
+    case: &str,
+) {
+    for planted in ["traceparent", "tracestate", "rojo=", "0af7651916cd", "0af76519-", "planted-trace-id"] {
+        assert!(
+            !trace
+                .received
+                .contains(planted),
+            "{case}: the agent received {planted}: {}",
+            trace.received
+        );
+    }
+}
+
+/// A receive passes its agent none of the trace headers the Fabric message
+/// carries: the agent gets the receive's own `X-Gateway-Trace-Id` once, the
+/// trace the message names, and no `traceparent` or `tracestate`.
+#[tokio::test]
+async fn a_fabric_receive_passes_its_agent_none_of_the_messages_trace_headers() {
+    if ran_in_child("ATG_FABRIC_RECEIVE_TRACE_HEADERS_CHILD").await {
+        return;
+    }
+    let target = RecordingTarget::start(axum::http::StatusCode::OK, &[]).await;
+    let root = tempfile::tempdir().unwrap();
+    let _receiver = receiver(root.path(), &recording_surface("a2a", &target.url)).await;
+
+    for planted in PLANTED_GATEWAY_TRACE_IDS {
+        let trace = buffered_trace(&target, &planting_trace_headers(root.path(), planted)).await;
+        trace.assert_carried(PEER_TRACE_ID, planted);
+        assert_no_planted_trace(&trace, planted);
+    }
+}
+
+/// A receive on a surface that terminates traces passes its agent none of the
+/// trace headers the Fabric message carries: only its own fresh
+/// `X-Gateway-Trace-Id`, once.
+#[tokio::test]
+async fn a_terminating_fabric_receive_passes_its_agent_none_of_the_messages_trace_headers() {
+    if ran_in_child("ATG_FABRIC_TERMINATED_TRACE_HEADERS_CHILD").await {
+        return;
+    }
+    let target = RecordingTarget::start(axum::http::StatusCode::OK, &[]).await;
+    let root = tempfile::tempdir().unwrap();
+    let mut terminating = recording_surface("a2a", &target.url);
+    terminating
+        .access_point
+        .terminate_trace_id = true;
+    let _receiver = receiver(root.path(), &terminating).await;
+
+    for planted in PLANTED_GATEWAY_TRACE_IDS {
+        let trace = buffered_trace(&target, &planting_trace_headers(root.path(), planted)).await;
+        let onward = trace
+            .token
+            .clone()
+            .expect("the transit token carries the onward trace");
+        assert!(crate::proxy::trace::TraceId::from_written(&onward).is_ok(), "{planted}: {onward}");
+        assert_ne!(onward, PEER_TRACE_ID, "{planted}");
+        assert_eq!(trace.header, [onward], "{planted}: X-Gateway-Trace-Id");
+        assert_no_planted_trace(&trace, planted);
+    }
+}
+
+/// A framed stream's Open names its trace as a hyphenated UUID, and the
+/// receive continues it in the written form on its records, in the agent's
+/// transit token and in `X-Gateway-Trace-Id`.
+#[tokio::test]
+async fn a_modern_mcp_stream_continues_its_hyphenated_trace_in_the_written_form() {
+    if ran_in_child("ATG_FABRIC_STREAM_WRITTEN_TRACE_CHILD").await {
+        return;
+    }
+    let target = RecordingTarget::start(axum::http::StatusCode::OK, &[]).await;
+    let root = tempfile::tempdir().unwrap();
+    let surface = recording_surface("mcp", &target.url);
+    let _receiver = receiver(root.path(), &surface).await;
+
+    let headers = json!({ "content-type": "application/json", "accept": "application/json, text/event-stream",
+        "mcp-protocol-version": crate::mcp::MCP_MODERN_VERSION, "mcp-method": "tools/list", "x-api-key": REFUSED_KEY });
+    let body = json!({ "jsonrpc": "2.0", "id": "stream", "method": "tools/list", "params": { "_meta": {
+        "io.modelcontextprotocol/protocolVersion": crate::mcp::MCP_MODERN_VERSION,
+        "io.modelcontextprotocol/clientCapabilities": {}
+    } } });
+    let mut message = forward_request(root.path(), headers.clone(), Value::Null);
+    message.message_body["trace_id"] = json!(uuid::Uuid::parse_str(PEER_TRACE_ID).unwrap());
+    assert_eq!(
+        message.message_body["trace_id"], "4bf92f35-77b3-4da6-a3ce-929d0e0e4736",
+        "as the stream's Open names it"
+    );
+    let (result, events) = crate::audit::producer::capture(tokio::time::timeout(
+        Duration::from_secs(10),
+        Box::pin(super::process_stream_forward_request(
+            &message,
+            super::FabricStreamRequest {
+                headers: crate::proxy::fabric_stream::wire::headers_from_json(Some(&headers)).unwrap(),
+                body: serde_json::to_vec(&body)
+                    .unwrap()
+                    .into(),
+                surface,
+                variant: crate::config::agent_surface_variants::ForwardedVariant {
+                    id: None,
+                    recorded: "_base_".into(),
+                },
+                capabilities: crate::proxy::fabric_stream::peer::StreamCapabilities::local(true, true),
+                scope: crate::observability::policy_audit::RequestScope::fresh(),
+            },
+            crate::mcp::request_validation::MODERN_CAPABLE_POLICY,
+            None,
+        )),
+    ))
+    .await;
+    let result = result.expect("Fabric stream receive timed out");
+    let received = target.received();
+    assert_eq!(received.len(), 1, "the request reaches the agent: {result:?}");
+    ReceivedTrace::of(&events, &received[0]).assert_carried(PEER_TRACE_ID, "a framed stream");
+}
+
+/// A framed stream refused because the variant its Open names can't be
+/// served records its trace in the written form, not as the hyphenated UUID
+/// the Open carries.
+#[tokio::test]
+async fn a_framed_stream_refused_for_its_variant_records_its_trace_in_the_written_form() {
+    if ran_in_child("ATG_FABRIC_STREAM_VARIANT_TRACE_CHILD").await {
+        return;
+    }
+    let target = RecordingTarget::start(axum::http::StatusCode::OK, &[]).await;
+    let root = tempfile::tempdir().unwrap();
+    let _receiver = receiver(root.path(), &surface("mcp", &target.url, &[])).await;
+    let open = crate::proxy::fabric_stream::wire::OpenRequest {
+        capability_nonce: uuid::Uuid::new_v4(),
+        channel_id: SURFACE_ID.to_string(),
+        variant_alias: Some("missing".to_string()),
+        path: "/mcp".to_string(),
+        headers: Default::default(),
+        body_bytes: 0,
+        response_window_bytes: 65_536,
+        deadline_ms: 1,
+        trace_id: uuid::Uuid::parse_str(PEER_TRACE_ID).unwrap(),
+    };
+
+    let (result, events) = crate::audit::producer::capture(super::resolve_stream_surface(
+        &forward_request(root.path(), json!({}), Value::Null),
+        &open,
+        None,
+    ))
+    .await;
+    assert_eq!(result.err().as_deref(), Some("Fabric stream variant is unavailable"));
+    let recorded: Vec<_> = events
+        .iter()
+        .map(|event| event.trace_id.clone())
+        .collect();
+    assert_eq!(recorded, [Some(PEER_TRACE_ID.to_string())]);
 }
 
 fn caller(
@@ -1466,7 +2014,7 @@ async fn a_refused_partner_delegation_is_recorded_and_answers_mcp_with_a_json_rp
     let facts = crate::audit::request_events::RequestFacts {
         surface_id: &surface.surface_id,
         channel_name: &surface.name,
-        trace_id: Some("trace-from-the-peer"),
+        trace_id: Some(PEER_TRACE_ID),
         via_fabric: true,
     };
     let request = serde_json::to_vec(
@@ -1523,7 +2071,7 @@ async fn a_refused_partner_delegation_is_recorded_and_answers_mcp_with_a_json_rp
                 .collect();
             assert_eq!(
                 rejected,
-                [(RejectionStage::Admission, recorded, true, Some("trace-from-the-peer".to_string()))],
+                [(RejectionStage::Admission, recorded, true, Some(PEER_TRACE_ID.to_string()))],
                 "{reason} mcp={mcp}"
             );
         }
@@ -1811,10 +2359,9 @@ fn a_fabric_token_names_every_transit_point_of_the_surface() {
 #[tokio::test]
 async fn a_fabric_request_is_refused_when_its_transit_token_cannot_be_issued() {
     let surface = surface("a2a", "https://agent.example", &["crm"]);
-    let (result, events) = crate::audit::producer::capture(async {
-        transit_token_unavailable_refusal(&surface, Some("trace-from-the-peer"))
-    })
-    .await;
+    let (result, events) =
+        crate::audit::producer::capture(async { transit_token_unavailable_refusal(&surface, Some(PEER_TRACE_ID)) })
+            .await;
     let ProcessingResult::RequiresResponse { response_body, .. } = result else {
         panic!("expected a refusal, got {result:?}");
     };
@@ -1830,11 +2377,6 @@ async fn a_fabric_request_is_refused_when_its_transit_token_cannot_be_issued() {
         .collect();
     assert_eq!(
         rejected,
-        [(
-            RejectionStage::Forward,
-            RejectionReason::TransitTokenUnavailable,
-            true,
-            Some("trace-from-the-peer".to_string())
-        )]
+        [(RejectionStage::Forward, RejectionReason::TransitTokenUnavailable, true, Some(PEER_TRACE_ID.to_string()))]
     );
 }

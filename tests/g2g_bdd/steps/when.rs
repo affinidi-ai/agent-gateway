@@ -259,6 +259,48 @@ pub async fn a2a_request_sent_to_surface(
     send_rpc(world, gw_index, &surface_name, build_a2a_request_body(), &[]).await;
 }
 
+/// The trace the caller names in [`a2a_request_with_trace_headers`], in its
+/// written form.
+pub(crate) const CALLER_TRACE_ID: &str = "0af7651916cd43dd8448eb211c80319c";
+/// The `traceparent` the caller sends, naming [`CALLER_TRACE_ID`].
+pub(crate) const CALLER_TRACEPARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+/// The `tracestate` the caller sends.
+pub(crate) const CALLER_TRACESTATE: &str = "rojo=00f067aa0ba902b7";
+
+/// The name of the one surface `gw_index` serves.
+pub(crate) fn only_surface_of(
+    world: &G2gWorld,
+    gw_index: usize,
+) -> String {
+    let names: Vec<&String> = world
+        .topology
+        .surface_names
+        .iter()
+        .filter(|(_, (gateway, _))| *gateway == gw_index)
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(names.len(), 1, "gateway {gw_index} must serve exactly one surface, it serves {names:?}");
+    names[0].clone()
+}
+
+/// An A2A message to the surface of gateway `gw_index`, naming the caller's
+/// trace in a hyphenated `X-Gateway-Trace-Id` and a `traceparent` of the same
+/// trace, with the caller's `tracestate`.
+#[when(expr = "the caller sends a request to gateway {int} with X-Gateway-Trace-Id, traceparent and tracestate set")]
+pub async fn a2a_request_with_trace_headers(
+    world: &mut G2gWorld,
+    gw_index: usize,
+) {
+    world.start().await;
+    let surface_name = only_surface_of(world, gw_index);
+    let headers = [
+        ("x-gateway-trace-id".to_string(), "0af76519-16cd-43dd-8448-eb211c80319c".to_string()),
+        ("traceparent".to_string(), CALLER_TRACEPARENT.to_string()),
+        ("tracestate".to_string(), CALLER_TRACESTATE.to_string()),
+    ];
+    send_rpc(world, gw_index, &surface_name, build_a2a_request_body(), &headers).await;
+}
+
 /// An A2A message with an invalid API key, carrying an identity binding VP and
 /// an identity credential of the caller's own making.
 #[when(

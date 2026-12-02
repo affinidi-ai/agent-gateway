@@ -1024,6 +1024,17 @@ fn transit_point_routes_to_mcp_server(
     add_transit_point(world, &transit_point, "mcp", &server_name, TargetActorKind::McpServer, None);
 }
 
+#[given(expr = "Transit Point {string} routes to an MCP proxy endpoint backed by REST API {string}")]
+fn transit_point_routes_to_mcp_proxy(
+    world: &mut SurfaceWorld,
+    transit_point: String,
+    rest_api_name: String,
+) {
+    add_transit_point(world, &transit_point, "mcp", &rest_api_name, TargetActorKind::RestApi, None);
+    transit_point_config_mut(world, &transit_point).mcp_proxy =
+        Some(McpProxyTargetFixture::new(&rest_api_name).with_openapi_spec(WEATHER_OPENAPI_SPEC));
+}
+
 fn add_transit_point(
     world: &mut SurfaceWorld,
     alias: &str,
@@ -3714,19 +3725,24 @@ async fn vp_audit_log_keeps_every_audit_event(world: &mut SurfaceWorld) {
     }
 }
 
-#[given(expr = "the VP Audit Log keeps only audit event {string}")]
-async fn vp_audit_log_keeps_only_audit_event(
+/// `events` is a comma-separated list of audit event names.
+#[given(expr = "the VP Audit Log keeps only audit events {string}")]
+async fn vp_audit_log_keeps_only_audit_events(
     world: &mut SurfaceWorld,
-    event: String,
+    events: String,
 ) {
+    let names: Vec<&str> = events
+        .split(',')
+        .map(str::trim)
+        .collect();
     crate::steps::when::ensure_admin_session(world).await;
     world
         .admin_client
         .as_ref()
         .expect("admin client must exist")
-        .keep_only_audit_events(&[event.as_str()])
+        .keep_only_audit_events(&names)
         .await
-        .unwrap_or_else(|error| panic!("the VP Audit Log must keep only {event}: {error:#}"));
+        .unwrap_or_else(|error| panic!("the VP Audit Log must keep only {names:?}: {error:#}"));
 }
 
 /// The live VP Audit Log of the running gateway: beside its logs when the

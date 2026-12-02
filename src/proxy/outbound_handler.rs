@@ -698,8 +698,16 @@ pub struct OutboundPipelineContext {
     /// Point's `trust_check_list` is empty; otherwise the routed Transit
     /// Point's results under `target` and `managed_agent`.
     pub trust_check_results: Option<crate::trust_registry_verification::TrustCheckResultsContext>,
-    /// Unique request ID for tracing.
-    pub request_id: String,
+    /// The request's trace id once [`step_resolve_trace`] resolved it; until
+    /// then the request's span id, which only log lines carry.
+    pub trace_id: String,
+    /// The trace the request continues or starts, set by
+    /// [`step_resolve_trace`] once the transit token was checked for the last
+    /// time.
+    pub trace: Option<crate::proxy::trace::RequestTrace>,
+    /// Whether the request's `transit_request_forwarded` record was written,
+    /// so a request sent again (a refused grant's retry) is recorded once.
+    pub forwarding_recorded: bool,
     /// Timestamp recorded at context creation (used for latency metrics).
     pub start_time: Instant,
     /// Pre-compiled rules engine for outbound request extension validation (from live channel state).
@@ -710,9 +718,9 @@ pub struct OutboundPipelineContext {
     /// Carries the original caller context from the inbound request.
     pub transit_token_claims: Option<crate::proxy::transit_token::TransitTokenClaims>,
     /// Claims of a valid transit token sent to a Transit Point that does not
-    /// require one. Only `input.transit.caller`, the per-caller rate limit and
-    /// the Fabric hop count read them: delegation, Workload Binding, stream
-    /// expiry and the trace id keep treating the call as carrying no token.
+    /// require one. Only `input.transit.caller`, the per-caller rate limit,
+    /// the Fabric hop count and the trace id read them: delegation, Workload
+    /// Binding and stream expiry keep treating the call as carrying no token.
     pub optional_transit_token_claims: Option<crate::proxy::transit_token::TransitTokenClaims>,
     /// Size in bytes of the upstream response body, captured by
     /// `step_process_response` before the body is consumed. Used by
@@ -921,20 +929,10 @@ impl OutboundPipelineContext {
         let outbound_rules_engine = None;
         let outbound_response_rules_engine = None;
 
-        // Fallback trace continuation: reuse a valid inbound `X-Gateway-Trace-Id`
-        // if the managed agent forwarded it. The authoritative carrier is the
-        // transit token (see `step_validate_transit_token`, which overrides this
-        // from `claims.trace_id`); this only helps when no transit token is used
-        // but the agent still echoes the header. UUID-checked to block injection.
-        let request_id = original_headers
-            .get("X-Gateway-Trace-Id")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| {
-                uuid::Uuid::parse_str(s)
-                    .ok()
-                    .map(|_| s.to_string())
-            })
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let trace_id = crate::observability::policy_audit::current_request_span()
+            .unwrap_or_else(crate::proxy::trace::SpanId::mint)
+            .as_str()
+            .to_string();
 
         Ok(Self {
             request: Some(req),
@@ -966,7 +964,9 @@ impl OutboundPipelineContext {
             target_agent_card_unavailable: false,
             target_identity_failure: None,
             trust_check_results: None,
-            request_id,
+            trace_id,
+            trace: None,
+            forwarding_recorded: false,
             start_time: Instant::now(),
             _outbound_rules_engine: outbound_rules_engine,
             outbound_response_rules_engine,
@@ -1201,6 +1201,8 @@ async fn outbound_proxy_handler_in_request_scope(
         step_validate_transit_token(&state, &mut ctx).await?;
     }
 
+    step_resolve_trace(&mut ctx);
+
     // A call that would take the request past the Fabric hop limit is refused
     // before anything is resolved or forwarded for it.
     step_check_fabric_hops(&ctx)?;
@@ -1386,7 +1388,7 @@ fn step_refuse_variant_changing_enforced_policy(ctx: &OutboundPipelineContext) -
         return Ok(());
     }
     warn!(
-        request_id = %ctx.request_id,
+        request_id = %ctx.trace_id,
         transit_point = %ctx.virtual_channel.alias,
         variant = ?ctx.active_variant_alias,
         "Transit Point request refused: its surface variant changes the Transit Point's policy, response \
@@ -1414,7 +1416,7 @@ async fn step_validate_transit_token(
     let validated = validate_transit_token(state, ctx).await;
     if let Err(OutboundPipelineError::TransitTokenInvalid(reason)) = &validated {
         warn!(
-            request_id = %ctx.request_id,
+            request_id = %ctx.trace_id,
             transit_point = %ctx.virtual_channel.alias,
             reason = %reason,
             "Transit token refused"
@@ -1440,9 +1442,9 @@ async fn validate_transit_token(
         // Per-TP opt-out: this transit point is configured to accept
         // calls without a transit token (e.g. dev/testing or a TP whose
         // callers cannot carry one). A token the agent sends anyway is still
-        // checked so policy and the per-caller rate limit see the caller it
-        // names, and only those: it does not drive delegation, Workload
-        // Binding, stream expiry or the trace id. One that does not verify is ignored and the caller stays
+        // checked so policy, the per-caller rate limit and the trace id see
+        // it, and only those: it does not drive delegation, Workload
+        // Binding or stream expiry. One that does not verify is ignored and the caller stays
         // anonymous. Each pass replaces the last, so a token the first pass
         // accepted within the clock leeway and the strict modern MCP pass
         // refuses no longer names the caller.
@@ -1463,7 +1465,7 @@ async fn validate_transit_token(
             Some((issuer, token)) => match verify_transit_token(ctx, issuer, token, modern) {
                 Ok(claims) => ctx.optional_transit_token_claims = Some(claims),
                 Err(OutboundPipelineError::TransitTokenInvalid(reason)) => debug!(
-                    request_id = %ctx.request_id,
+                    request_id = %ctx.trace_id,
                     alias = %ctx.virtual_channel.alias,
                     reason = %reason,
                     "Optional transit token did not verify, caller treated as anonymous"
@@ -1471,7 +1473,7 @@ async fn validate_transit_token(
                 Err(_) => {}
             },
             None => debug!(
-                request_id = %ctx.request_id,
+                request_id = %ctx.trace_id,
                 alias = %ctx.virtual_channel.alias,
                 "Transit token enforcement disabled for this transit point, skipping validation"
             ),
@@ -1550,7 +1552,7 @@ fn verify_transit_token(
     }
 
     debug!(
-        request_id = %ctx.request_id,
+        request_id = %ctx.trace_id,
         caller_did = ?claims.sub,
         surface_id = %claims.surface_id,
         transit_point = %transit_point_name,
@@ -1564,17 +1566,35 @@ fn adopt_transit_token(
     ctx: &mut OutboundPipelineContext,
     claims: crate::proxy::transit_token::TransitTokenClaims,
 ) {
-    // Continue the originating inbound request's trace across the transit hop.
-    // The inbound pipeline stamped its `trace_id` into this token; reusing it
-    // (over the fresh id minted in `OutboundContext::new`) keeps one end-to-end
-    // trace through the TP leg — so the injected VPs and audit on the GW1→TP→GW2
-    // chain all share one id. The managed agent echoes the token reliably, so
-    // this is the robust carrier (vs. hoping it forwards `X-Gateway-Trace-Id`).
-    if let Some(tid) = claims.trace_id.clone() {
-        ctx.request_id = tid;
-    }
-
     ctx.transit_token_claims = Some(claims);
+}
+
+/// Resolves the trace the request continues or starts, once its transit token
+/// was checked for the last time, so a token a later check refuses never gives
+/// it: the verified token's trace id first, required or not, then the trace
+/// headers. Every record written from here carries it; those written before
+/// carry the request's span alone.
+fn step_resolve_trace(ctx: &mut OutboundPipelineContext) {
+    use crate::observability::policy_audit::{current_request_span, set_request_trace};
+
+    let token_trace_id = ctx
+        .transit_token_claims
+        .as_ref()
+        .or(ctx
+            .optional_transit_token_claims
+            .as_ref())
+        .and_then(|claims| claims.trace_id.as_deref());
+    let trace = crate::proxy::trace::RequestTrace::from_transit_point_request(
+        token_trace_id,
+        &ctx.original_headers,
+        current_request_span().unwrap_or_else(crate::proxy::trace::SpanId::mint),
+    );
+    set_request_trace(trace.clone());
+    ctx.trace_id = trace
+        .trace_id
+        .as_str()
+        .to_string();
+    ctx.trace = Some(trace);
 }
 
 /// The Fabric crossings a call to a `fabric://` target makes: one more than
@@ -1611,7 +1631,7 @@ fn step_check_fabric_hops(ctx: &OutboundPipelineContext) -> Result<(), OutboundP
         .map(|_| ())
         .inspect_err(|refusal| {
             warn!(
-                request_id = %ctx.request_id,
+                request_id = %ctx.trace_id,
                 transit_point = %ctx.virtual_channel.alias,
                 "Refusing a Transit Point call that would pass the Fabric hop limit"
             );
@@ -1648,7 +1668,7 @@ async fn step_source_auth(
     };
     if let Some(reason) = unenforceable {
         warn!(
-            request_id = %ctx.request_id,
+            request_id = %ctx.trace_id,
             surface_id = %ctx.surface.surface_id,
             transit_point = %ctx.virtual_channel.alias,
             reason = %reason,
@@ -1834,7 +1854,7 @@ async fn authenticate_transit_caller(
         }
         Err(error) if error.is_caller_attributable() => {
             warn!(
-                request_id = %ctx.request_id,
+                request_id = %ctx.trace_id,
                 surface_id = %ctx.surface.surface_id,
                 transit_point = %ctx.virtual_channel.alias,
                 method = config.method_tag(),
@@ -1842,7 +1862,7 @@ async fn authenticate_transit_caller(
                 "Transit Point caller authentication failed"
             );
             crate::audit::request_events::auth_failed(
-                &transit_audit_facts(ctx),
+                &untraced_audit_facts(ctx),
                 crate::audit::request_events::source_auth_scheme(&config),
                 crate::audit::request_events::source_auth_reason(&error),
                 true,
@@ -1861,7 +1881,7 @@ fn caller_authentication_unavailable(
     error: &crate::source_auth::errors::SourceAuthError,
 ) -> OutboundPipelineError {
     warn!(
-        request_id = %ctx.request_id,
+        request_id = %ctx.trace_id,
         surface_id = %ctx.surface.surface_id,
         transit_point = %ctx.virtual_channel.alias,
         error = ?error,
@@ -1881,7 +1901,7 @@ async fn step_provider_key_gate(ctx: &mut OutboundPipelineContext) -> Result<(),
         return Ok(());
     };
     warn!(
-        request_id = %ctx.request_id,
+        request_id = %ctx.trace_id,
         surface_id = %ctx.surface.surface_id,
         transit_point = %ctx.virtual_channel.alias,
         rule = crate::identity::provider_key_gate::PROVIDER_KEY_TENANT_RULE,
@@ -1981,7 +2001,7 @@ async fn step_resolve_agent_identity(
             .inject_vp
     {
         debug!(
-            request_id = %ctx.request_id,
+            request_id = %ctx.trace_id,
             alias = %ctx.virtual_channel.alias,
             "Outbound: transit point inherits surface identity but inject_vp=false — skipping egress identity management"
         );
@@ -1994,7 +2014,7 @@ async fn step_resolve_agent_identity(
     // still runs.
     if is_transit_discovery_read(ctx) {
         debug!(
-            request_id = %ctx.request_id,
+            request_id = %ctx.trace_id,
             "Outbound: public discovery path — skipping identity resolution"
         );
         return Ok(());
@@ -2009,7 +2029,7 @@ async fn step_resolve_agent_identity(
     // Access Point caller's JWT, which this path does not have, so it is skipped.
     if matches!(managed_identity, crate::source_auth::ManagedIdentityConfig::FromJwtClaim { .. }) {
         debug!(
-            request_id = %ctx.request_id,
+            request_id = %ctx.trace_id,
             "Outbound: inherited from_jwt_claim managed identity is inbound-only — skipping"
         );
         return Ok(());
@@ -2041,7 +2061,7 @@ async fn step_resolve_agent_identity(
     {
         Ok(Some(crate::identity::credential_identity::CredentialIdentity::Bound { did, identity_fields })) => {
             debug!(
-                request_id = %ctx.request_id,
+                request_id = %ctx.trace_id,
                 did = %did,
                 mode = mode_label,
                 "Outbound credential identity is pre-bound — skipping VCIssuer"
@@ -2098,7 +2118,7 @@ async fn step_resolve_agent_identity(
                             .as_secs_f64(),
                     );
                     warn!(
-                        request_id = %ctx.request_id,
+                        request_id = %ctx.trace_id,
                         mode = mode_label,
                         error = %e,
                         "Failed to issue the DID of the outbound credential-based identity"
@@ -2109,7 +2129,7 @@ async fn step_resolve_agent_identity(
                 })?;
             if response.is_new {
                 info!(
-                    request_id = %ctx.request_id,
+                    request_id = %ctx.trace_id,
                     did = %response.did,
                     hash = %identity_hash,
                     mode = mode_label,
@@ -2117,7 +2137,7 @@ async fn step_resolve_agent_identity(
                 );
             } else {
                 debug!(
-                    request_id = %ctx.request_id,
+                    request_id = %ctx.trace_id,
                     did = %response.did,
                     hash = %identity_hash,
                     mode = mode_label,
@@ -2158,7 +2178,7 @@ async fn step_resolve_agent_identity(
                     .as_secs_f64(),
             );
             warn!(
-                request_id = %ctx.request_id,
+                request_id = %ctx.trace_id,
                 mode = mode_label,
                 error = %e,
                 "Failed to derive the outbound credential-based identity"
@@ -2255,7 +2275,7 @@ async fn step_resolve_agent_identity(
             .validate(&raw_payload, &ctx.surface.name)
             .map_err(|e| {
                 warn!(
-                    request_id = %ctx.request_id,
+                    request_id = %ctx.trace_id,
                     error = %e,
                     "Outbound identity validation failed"
                 );
@@ -2264,7 +2284,7 @@ async fn step_resolve_agent_identity(
                     e
                 )))
             })?;
-        debug!(request_id = %ctx.request_id, "Outbound identity validation passed");
+        debug!(request_id = %ctx.trace_id, "Outbound identity validation passed");
     }
 
     // Step 3: Schema validation, field extraction, hash computation, and DID resolution.
@@ -2285,7 +2305,7 @@ async fn step_resolve_agent_identity(
             .validate(&raw_payload)
             .map_err(|e| {
                 warn!(
-                    request_id = %ctx.request_id,
+                    request_id = %ctx.trace_id,
                     error = %e,
                     "Outbound identity schema validation failed"
                 );
@@ -2303,7 +2323,7 @@ async fn step_resolve_agent_identity(
             .compute_identity_hash(&raw_payload, &ctx.surface.name)
             .map_err(|e| {
                 warn!(
-                    request_id = %ctx.request_id,
+                    request_id = %ctx.trace_id,
                     error = %e,
                     "Outbound identity schema validation failed"
                 );
@@ -2336,14 +2356,14 @@ async fn step_resolve_agent_identity(
 
         if response.is_new {
             info!(
-                request_id = %ctx.request_id,
+                request_id = %ctx.trace_id,
                 did = %response.did,
                 hash = %hash,
                 "Created new DID for outbound protected agent (schema-validated)"
             );
         } else {
             debug!(
-                request_id = %ctx.request_id,
+                request_id = %ctx.trace_id,
                 did = %response.did,
                 hash = %hash,
                 "Resolved existing DID for outbound protected agent (schema-validated)"
@@ -2396,14 +2416,14 @@ async fn step_resolve_agent_identity(
 
     if response.is_new {
         info!(
-            request_id = %ctx.request_id,
+            request_id = %ctx.trace_id,
             did = %response.did,
             hash = %hash,
             "Created new DID for outbound protected agent"
         );
     } else {
         debug!(
-            request_id = %ctx.request_id,
+            request_id = %ctx.trace_id,
             did = %response.did,
             hash = %hash,
             "Resolved existing DID for outbound protected agent"
@@ -2442,7 +2462,7 @@ async fn step_rate_limit(
         {
             // Rate limit configured but no policy manager — log and allow.
             warn!(
-                request_id = %ctx.request_id,
+                request_id = %ctx.trace_id,
                 "Outbound rate limit configured but SurfacePolicyManager not available"
             );
         }
@@ -2461,7 +2481,7 @@ async fn step_rate_limit(
         None => {}
         Some(crate::policies::CallerLimit::Unenforceable) => {
             warn!(
-                request_id = %ctx.request_id,
+                request_id = %ctx.trace_id,
                 surface_id = %ctx.surface.surface_id,
                 transit_point = %ctx.virtual_channel.alias,
                 "Transit Point request refused: its per-caller rate limit cannot be enforced"
@@ -2475,16 +2495,14 @@ async fn step_rate_limit(
         Some(crate::policies::CallerLimit::Enforced(limiter)) => {
             let caller = rate_limit_caller_hash(ctx);
             if let Err(refusal) = limiter.check(caller.as_deref()) {
-                debug!(request_id = %ctx.request_id, overflow = refusal.overflow, "Outbound rate limit exceeded (per caller)");
+                debug!(request_id = %ctx.trace_id, overflow = refusal.overflow, "Outbound rate limit exceeded (per caller)");
                 crate::audit::request_events::transit_point_caller_rate_limited(
                     &crate::audit::request_events::RequestFacts {
-                        surface_id: &ctx.surface.surface_id,
-                        channel_name: &ctx.surface.name,
-                        trace_id: Some(&ctx.request_id),
                         via_fabric: ctx
                             .transit_token_claims
                             .as_ref()
                             .is_some_and(|claims| claims.fabric.is_some()),
+                        ..untraced_audit_facts(ctx)
                     },
                     &ctx.virtual_channel.alias,
                     caller.as_deref(),
@@ -2502,7 +2520,7 @@ async fn step_rate_limit(
         pm.check_rate_limit(config_id)
             .await
             .map_err(|_| {
-                debug!(request_id = %ctx.request_id, "Outbound rate limit exceeded (channel)");
+                debug!(request_id = %ctx.trace_id, "Outbound rate limit exceeded (channel)");
                 OutboundPipelineError::RateLimitExceeded
             })?;
     }
@@ -2513,7 +2531,7 @@ async fn step_rate_limit(
             .await
             .map_err(|_| {
                 debug!(
-                    request_id = %ctx.request_id,
+                    request_id = %ctx.trace_id,
                     vc_alias = %ctx.virtual_channel.alias,
                     "Outbound rate limit exceeded (per-VC)"
                 );
@@ -2563,19 +2581,25 @@ async fn step_extract_protocol_context_with_versions(
         &ctx.virtual_channel
             .target_endpoint,
     );
-    let mcp_http =
-        if ctx.virtual_channel.protocol == crate::config::agent_surface::TransitProtocol::Mcp {
-            Some(crate::mcp::modern_http::EndpointHttpPolicy::with_versions(
-            ctx.virtual_channel.mcp_http.as_ref(),
-            &state.network_config.get_outbound_external_urls(),
-            versions,
-        ).map_err(|error| {
-            error!(request_id = %ctx.request_id, error = %error, "Invalid MCP Transit Point HTTP configuration");
-            metadata_injection_failed(ctx)
-        })?)
-        } else {
-            None
-        };
+    let mcp_http = if ctx.virtual_channel.protocol == crate::config::agent_surface::TransitProtocol::Mcp {
+        Some(
+            crate::mcp::modern_http::EndpointHttpPolicy::with_versions(
+                ctx.virtual_channel
+                    .mcp_http
+                    .as_ref(),
+                &state
+                    .network_config
+                    .get_outbound_external_urls(),
+                versions,
+            )
+            .map_err(|error| {
+                error!(request_id = %ctx.trace_id, error = %error, "Invalid MCP Transit Point HTTP configuration");
+                metadata_injection_failed(ctx)
+            })?,
+        )
+    } else {
+        None
+    };
     if let Some(policy) = &mcp_http {
         policy
             .validate_headers(&ctx.original_headers)
@@ -2598,15 +2622,7 @@ async fn step_extract_protocol_context_with_versions(
             if let Some(policy) = &mcp_http {
                 let error = policy.body_read_error(error);
                 if error.status == StatusCode::PAYLOAD_TOO_LARGE {
-                    crate::audit::request_events::mcp_request_rejected(
-                        &crate::audit::request_events::RequestFacts {
-                            surface_id: &ctx.surface.surface_id,
-                            channel_name: &ctx.surface.name,
-                            trace_id: Some(&ctx.request_id),
-                            via_fabric: false,
-                        },
-                        &error,
-                    );
+                    crate::audit::request_events::mcp_request_rejected(&untraced_audit_facts(ctx), &error);
                 }
                 return OutboundPipelineError::McpValidation(error);
             }
@@ -2626,7 +2642,7 @@ async fn step_extract_protocol_context_with_versions(
                 .unwrap_or_default(),
         )
     {
-        warn!(request_id = %ctx.request_id, method = %ctx.original_method, "Rejecting MCP request with a body at admission");
+        warn!(request_id = %ctx.trace_id, method = %ctx.original_method, "Rejecting MCP request with a body at admission");
         return Ok(Some(response));
     }
 
@@ -2657,7 +2673,7 @@ async fn step_extract_protocol_context_with_versions(
                 ))
             })?;
         if let Some(refusal) = crate::mcp::tool_analyzer::single_object_refusal(&body) {
-            warn!(request_id = %ctx.request_id, reason = refusal.reason(), "Rejecting MCP request body at admission");
+            warn!(request_id = %ctx.trace_id, reason = refusal.reason(), "Rejecting MCP request body at admission");
             if matches!(classification, crate::mcp::request_validation::McpRequestClassification::Modern(_)) {
                 return Err(OutboundPipelineError::McpValidation(refusal.into_modern_error(&body)));
             }
@@ -2666,7 +2682,7 @@ async fn step_extract_protocol_context_with_versions(
         ctx.surface
             .validate_mcp_metadata_base()
             .map_err(|error| {
-                error!(request_id = %ctx.request_id, error = %error, "Invalid MCP metadata configuration");
+                error!(request_id = %ctx.trace_id, error = %error, "Invalid MCP metadata configuration");
                 metadata_injection_failed(ctx)
             })?;
         ctx.mcp_metadata_context = crate::mcp::meta::McpMetadataContext::from_classification(
@@ -2685,18 +2701,18 @@ async fn step_extract_protocol_context_with_versions(
             normalized,
             &classification,
             &ctx.surface.surface_id,
-            Some(&ctx.request_id),
+            Some(&ctx.trace_id),
         ));
         crate::protocols::extensions::verify_mcp_metadata_identity(
             &body,
             state.vc_issuer.as_ref(),
-            &transit_audit_facts(ctx),
+            &untraced_audit_facts(ctx),
             None,
             None,
         )
         .await
         .map_err(|error| {
-            warn!(request_id = %ctx.request_id, error = %error, "Invalid MCP identity presentation");
+            warn!(request_id = %ctx.trace_id, error = %error, "Invalid MCP identity presentation");
             OutboundPipelineError::McpIdentityInvalid
         })?;
         if matches!(classification, crate::mcp::request_validation::McpRequestClassification::Modern(_)) {
@@ -2730,7 +2746,7 @@ async fn step_extract_protocol_context_with_versions(
     if transit_protocol_family(&ctx.virtual_channel.protocol) == Some("a2a")
         && crate::a2a::is_extended_agent_card_batch(body)
     {
-        warn!(request_id = %ctx.request_id, "Rejected JSON-RPC batch containing an extended agent card request");
+        warn!(request_id = %ctx.trace_id, "Rejected JSON-RPC batch containing an extended agent card request");
         return Err(OutboundPipelineError::ExtendedAgentCardBatch);
     }
 
@@ -2751,7 +2767,7 @@ async fn step_extract_protocol_context_with_versions(
         )
     {
         warn!(
-            request_id = %ctx.request_id,
+            request_id = %ctx.trace_id,
             transit_point = %ctx.virtual_channel.alias,
             expected_protocol = %ctx.virtual_channel.protocol,
             detected_protocol = detected,
@@ -2767,7 +2783,7 @@ async fn step_extract_protocol_context_with_versions(
     }
 
     debug!(
-        request_id = %ctx.request_id,
+        request_id = %ctx.trace_id,
         protocol = ?ctx.protocol,
         operation = ?ctx.operation,
         "Outbound: protocol context extracted"
@@ -2970,12 +2986,14 @@ fn is_proxy_forwarding_header(name: &str) -> bool {
 }
 
 /// The headers a Transit Point sends to its target, over HTTP or Fabric: the
-/// managed agent's forwardable headers, then the target authentication header,
-/// then the delegated credential headers, each replacing any earlier header of
-/// the same name, so the target receives one value of each credential header. An
-/// agent header named like the `target_auth` header or like the header of any
-/// delegated credential binding of the Transit Point is never forwarded, whether
-/// or not the gateway adds its own value.
+/// managed agent's forwardable headers but its trace headers, then the trace
+/// headers the target's class gets ([`transit_trace_headers`]), then the
+/// target authentication header, then the delegated credential headers, each
+/// replacing any earlier header of the same name, so the target receives one
+/// value of each credential header. An agent header named like the
+/// `target_auth` header or like the header of any delegated credential binding
+/// of the Transit Point is never forwarded, whether or not the gateway adds its
+/// own value.
 async fn transit_request_headers(
     state: &OutboundProxyState,
     ctx: &mut OutboundPipelineContext,
@@ -2989,8 +3007,14 @@ async fn transit_request_headers(
     for (name, value) in &ctx.original_headers {
         if should_forward_outbound_request_header(name.as_str(), mapping)
             && !crate::proxy::handler::is_credential_header(name.as_str(), &credential_headers)
+            && !crate::proxy::trace::is_trace_header(name.as_str())
         {
             headers.append(name.clone(), value.clone());
+        }
+    }
+    for (name, value) in transit_trace_headers(ctx) {
+        if let Ok(value) = axum::http::HeaderValue::from_str(&value) {
+            headers.insert(name, value);
         }
     }
     if let Some((name, value)) = target_auth {
@@ -3000,6 +3024,56 @@ async fn transit_request_headers(
         headers.insert(name.clone(), value.clone());
     }
     Ok(headers)
+}
+
+/// The trace headers the Transit Point sends its target
+/// ([`crate::proxy::trace::OutgoingTrace::transit_headers`]): the request's
+/// trace in a Fabric message toward a `fabric://` target, none toward any
+/// other.
+fn transit_trace_headers(ctx: &OutboundPipelineContext) -> Vec<(&'static str, String)> {
+    ctx.trace
+        .as_ref()
+        .map(|trace| {
+            trace
+                .outgoing()
+                .transit_headers(
+                    &ctx.virtual_channel
+                        .target_endpoint,
+                    crate::proxy::trace::SpanExport::Off,
+                    &ctx.original_headers,
+                )
+        })
+        .unwrap_or_default()
+}
+
+/// The MCP request body the Transit Point sends its target: `params._meta`
+/// carries the trace the target's class gets
+/// ([`crate::proxy::trace::mcp_body_toward`]).
+fn send_mcp_metadata_by_target_class(ctx: &mut OutboundPipelineContext) {
+    if ctx.virtual_channel.protocol != crate::config::agent_surface::TransitProtocol::Mcp {
+        return;
+    }
+    let sent = transit_trace_headers(ctx);
+    let sent_traceparent = sent
+        .iter()
+        .find(|(name, _)| *name == "traceparent")
+        .map(|(_, traceparent)| traceparent.as_str());
+    if let Some(body) = ctx
+        .body_bytes
+        .as_deref()
+        .and_then(|body| {
+            crate::proxy::trace::mcp_body_toward(
+                crate::proxy::trace::TargetClass::of_transit_target(
+                    &ctx.virtual_channel
+                        .target_endpoint,
+                ),
+                body,
+                sent_traceparent,
+            )
+        })
+    {
+        ctx.body_bytes = Some(Bytes::from(body));
+    }
 }
 
 /// The names of the headers that carry the Transit Point's credentials: its
@@ -3072,7 +3146,7 @@ async fn transit_target_auth_header(
         }
         Ok(None) => Ok(None),
         Err(error) => {
-            warn!(request_id = %ctx.request_id, error = %error, "Failed to resolve target auth credentials");
+            warn!(request_id = %ctx.trace_id, error = %error, "Failed to resolve target auth credentials");
             crate::proxy::handler::record_target_auth_failure(
                 &transit_audit_facts(ctx),
                 Some(&ctx.virtual_channel.alias),
@@ -3091,8 +3165,36 @@ fn transit_audit_facts(ctx: &OutboundPipelineContext) -> crate::audit::request_e
     crate::audit::request_events::RequestFacts {
         surface_id: &ctx.surface.surface_id,
         channel_name: &ctx.surface.name,
-        trace_id: Some(&ctx.request_id),
+        trace_id: Some(&ctx.trace_id),
         via_fabric: false,
+    }
+}
+
+/// Records, once per request, that the Transit Point is handing it to its
+/// target. Each send calls it after every check that could refuse the
+/// request: just before it sends, or once an MCP Proxy's tool call went out to
+/// its REST backend.
+fn record_transit_forwarding(ctx: &mut OutboundPipelineContext) {
+    if std::mem::replace(&mut ctx.forwarding_recorded, true) {
+        return;
+    }
+    crate::audit::request_events::transit_request_forwarded(crate::audit::request_events::TransitForwarding {
+        surface: &ctx.surface,
+        transit_point: &ctx.virtual_channel,
+        trace_id: &ctx.trace_id,
+        agent_identity_did: match &ctx.resolved_identity {
+            ProtectedAgentIdentity::Managed { did, .. } => Some(did),
+            ProtectedAgentIdentity::Anonymous => None,
+        },
+    });
+}
+
+/// [`transit_audit_facts`] of a record written before [`step_resolve_trace`]:
+/// it carries the request's span and no trace id.
+fn untraced_audit_facts(ctx: &OutboundPipelineContext) -> crate::audit::request_events::RequestFacts<'_> {
+    crate::audit::request_events::RequestFacts {
+        trace_id: None,
+        ..transit_audit_facts(ctx)
     }
 }
 
@@ -3198,7 +3300,7 @@ async fn step_inspect_outbound_extensions(
                     ctx.virtual_channel.alias, watched
                 );
                 error!(
-                    request_id = %ctx.request_id,
+                    request_id = %ctx.trace_id,
                     transit_point = %ctx.virtual_channel.alias,
                     missing_extension = %watched,
                     "✗ {}", error_msg
@@ -3223,7 +3325,7 @@ async fn step_inspect_outbound_extensions(
                     ctx.virtual_channel.alias, watched
                 );
                 error!(
-                    request_id = %ctx.request_id,
+                    request_id = %ctx.trace_id,
                     transit_point = %ctx.virtual_channel.alias,
                     missing_extension = %watched,
                     "✗ {}", error_msg
@@ -3264,7 +3366,7 @@ async fn step_inspect_outbound_extensions(
                     ctx.virtual_channel.alias, watched
                 );
                 error!(
-                    request_id = %ctx.request_id,
+                    request_id = %ctx.trace_id,
                     transit_point = %ctx.virtual_channel.alias,
                     missing_extension = %watched,
                     "✗ {}", error_msg
@@ -3272,7 +3374,7 @@ async fn step_inspect_outbound_extensions(
                 return Err(OutboundPipelineError::ExtensionValidationFailed(error_msg));
             } else {
                 debug!(
-                    request_id = %ctx.request_id,
+                    request_id = %ctx.trace_id,
                     transit_point = %ctx.virtual_channel.alias,
                     missing_extension = %watched,
                     "Outbound extension absent (inspection disabled — passing through)"
@@ -3280,7 +3382,7 @@ async fn step_inspect_outbound_extensions(
             }
         } else {
             debug!(
-                request_id = %ctx.request_id,
+                request_id = %ctx.trace_id,
                 transit_point = %ctx.virtual_channel.alias,
                 extension = %watched,
                 "✓ Outbound extension present"
@@ -3331,12 +3433,12 @@ async fn step_inject_custom_metadata(
                 metadata_config,
                 channel_name,
                 &state.secrets_store,
-                crate::protocols::MetadataRuntimeContext::for_surface(&ctx.surface, Some(ctx.request_id.as_str())),
+                crate::protocols::MetadataRuntimeContext::for_surface(&ctx.surface, Some(ctx.trace_id.as_str())),
             )
             .await
             .map_err(|e| {
                 error!(
-                    request_id = %ctx.request_id,
+                    request_id = %ctx.trace_id,
                     error = %e,
                     "Metadata injection failed"
                 );
@@ -3350,13 +3452,13 @@ async fn step_inject_custom_metadata(
                 metadata_config,
                 channel_name,
                 &state.secrets_store,
-                crate::protocols::MetadataRuntimeContext::for_surface(&ctx.surface, Some(ctx.request_id.as_str())),
+                crate::protocols::MetadataRuntimeContext::for_surface(&ctx.surface, Some(ctx.trace_id.as_str())),
                 ctx.mcp_metadata_context,
                 crate::mcp::meta::McpMetaTarget::TopLevel,
             )
             .await
             .map_err(|e| {
-                error!(request_id = %ctx.request_id, error = %e, "MCP metadata injection failed");
+                error!(request_id = %ctx.trace_id, error = %e, "MCP metadata injection failed");
                 metadata_injection_failed(ctx)
             })?;
 
@@ -3366,7 +3468,7 @@ async fn step_inject_custom_metadata(
                 let header_name = name.to_string();
                 ctx.original_headers
                     .insert(name, value);
-                debug!(request_id = %ctx.request_id, header = %header_name, "Outbound: injected custom metadata as HTTP header");
+                debug!(request_id = %ctx.trace_id, header = %header_name, "Outbound: injected custom metadata as HTTP header");
             }
         }
         _ => {
@@ -3374,7 +3476,7 @@ async fn step_inject_custom_metadata(
         }
     }
 
-    debug!(request_id = %ctx.request_id, "Outbound: custom metadata injected");
+    debug!(request_id = %ctx.trace_id, "Outbound: custom metadata injected");
     Ok(())
 }
 
@@ -3412,7 +3514,7 @@ impl TargetCardRead {
         Self {
             target,
             agent_card_path,
-            request_id: ctx.request_id.clone(),
+            request_id: ctx.trace_id.clone(),
             log_label: ctx.surface.name.clone(),
             timeout: resolve_outbound_timeout(ctx),
             limits: agent_card_limits(state, ctx),
@@ -3673,7 +3775,7 @@ async fn step_collect_trust_context(
     .await;
 
     info!(
-        request_id = %ctx.request_id,
+        request_id = %ctx.trace_id,
         trust_verification = ?agent_ctx.trust_verification,
         "Outbound: target agent context built"
     );
@@ -3707,7 +3809,7 @@ async fn step_collect_trust_context(
                         }
                         Err(e) => {
                             warn!(
-                                request_id = %ctx.request_id,
+                                request_id = %ctx.trace_id,
                                 error = %format!("{e:#}"),
                                 "Outbound: target identity VP verification failed"
                             );
@@ -3721,7 +3823,7 @@ async fn step_collect_trust_context(
                     }
                 } else {
                     warn!(
-                        request_id = %ctx.request_id,
+                        request_id = %ctx.trace_id,
                         "Outbound: target identity VP present but no VCIssuer configured to verify it"
                     );
                     agent_ctx.did = None;
@@ -3734,7 +3836,7 @@ async fn step_collect_trust_context(
             }
             None => {
                 warn!(
-                    request_id = %ctx.request_id,
+                    request_id = %ctx.trace_id,
                     "Outbound: target card carries no agent-identity-credential; cannot establish target identity for Trust Check"
                 );
                 agent_ctx.did = None;
@@ -4247,7 +4349,7 @@ async fn step_gateway_opa_policy(
     ctx: &mut OutboundPipelineContext,
 ) -> Result<(), OutboundPipelineError> {
     let Some(ref gw_pm) = state.gateway_policy_manager else {
-        info!(request_id = %ctx.request_id, "[OPA] Outbound gateway OPA skipped: no gateway_policy_manager");
+        info!(request_id = %ctx.trace_id, "[OPA] Outbound gateway OPA skipped: no gateway_policy_manager");
         return Ok(());
     };
 
@@ -4261,18 +4363,18 @@ async fn step_gateway_opa_policy(
     // policy is actually found and enforced on egress too. The policy can branch
     // on `input.gateway.direction == "outbound"` to gate egress specifically.
     let Some(gateway_id) = gw_pm.get_self_gateway_id() else {
-        info!(request_id = %ctx.request_id, "[OPA] Outbound gateway OPA skipped: no self gateway id");
+        info!(request_id = %ctx.trace_id, "[OPA] Outbound gateway OPA skipped: no self gateway id");
         return Ok(());
     };
     if !gw_pm.is_enforced(&gateway_id) {
         info!(
-            request_id = %ctx.request_id,
+            request_id = %ctx.trace_id,
             gateway_id = %gateway_id,
             "[OPA] Outbound gateway OPA skipped: no gateway policy configured, allowing"
         );
         return Ok(());
     }
-    info!(request_id = %ctx.request_id, "[OPA] Outbound gateway OPA using gateway_id={}", gateway_id);
+    info!(request_id = %ctx.trace_id, "[OPA] Outbound gateway OPA using gateway_id={}", gateway_id);
 
     let policy_input = build_outbound_policy_input(ctx);
     let input_value = serde_json::to_value(&policy_input).unwrap_or_default();
@@ -4298,7 +4400,7 @@ async fn step_gateway_opa_policy(
         path: ctx.request_path.as_str(),
         actor_did: outbound_actor_did(ctx),
         gateway_did: Some(&gateway_id),
-        trace_id: &ctx.request_id,
+        trace_id: &ctx.trace_id,
         policy_version,
         policy_content_hash: policy_hash.as_deref(),
         caller: caller.as_ref(),
@@ -4306,17 +4408,17 @@ async fn step_gateway_opa_policy(
     match gw_pm.evaluate_policy_decision(&gateway_id, input_value) {
         Ok(decision) if decision.allow => {
             audit.record(true, None);
-            debug!(request_id = %ctx.request_id, "Outbound gateway OPA policy allowed");
+            debug!(request_id = %ctx.trace_id, "Outbound gateway OPA policy allowed");
         }
         Ok(decision) => {
             audit.record(false, decision.reason.as_deref());
-            warn!(request_id = %ctx.request_id, "Outbound gateway OPA policy denied");
+            warn!(request_id = %ctx.trace_id, "Outbound gateway OPA policy denied");
             return Err(OutboundPipelineError::GatewayPolicyDenied);
         }
         Err(e) => {
             let error = crate::observability::PolicyEvaluationError::EvaluationError;
             audit.record_error(error);
-            warn!(request_id = %ctx.request_id, error = %e, "Gateway OPA evaluation error (denying)");
+            warn!(request_id = %ctx.trace_id, error = %e, "Gateway OPA evaluation error (denying)");
             return Err(OutboundPipelineError::GatewayPolicyError(error));
         }
     }
@@ -4343,7 +4445,7 @@ fn record_surface_policy_unavailable(
         path: ctx.request_path.as_str(),
         actor_did: outbound_actor_did(ctx),
         gateway_did: None,
-        trace_id: &ctx.request_id,
+        trace_id: &ctx.trace_id,
         policy_version: None,
         policy_content_hash: None,
         caller: caller.as_ref(),
@@ -4362,13 +4464,13 @@ async fn step_surface_opa_policy(
         .outbound_shared
         .opa_policy_definition_id
     else {
-        info!(request_id = %ctx.request_id, "[OPA] Outbound channel OPA skipped: no opa_policy_definition_id on outbound config");
+        info!(request_id = %ctx.trace_id, "[OPA] Outbound channel OPA skipped: no opa_policy_definition_id on outbound config");
         return Ok(());
     };
 
     let Some(pm) = &state.policy_manager else {
         warn!(
-            request_id = %ctx.request_id,
+            request_id = %ctx.trace_id,
             "[OPA] Outbound channel OPA skipped: SurfacePolicyManager not available; denying"
         );
         return Err(record_surface_policy_unavailable(
@@ -4390,7 +4492,7 @@ async fn step_surface_opa_policy(
     // The compiled engine MUST exist when opa_policy_definition_id is set.
     if !pm.has_policy(&outbound_key) {
         warn!(
-            request_id = %ctx.request_id,
+            request_id = %ctx.trace_id,
             config_id = %config_id,
             "Outbound OPA policy is configured but engine not found (compilation may have failed); denying"
         );
@@ -4425,7 +4527,7 @@ async fn step_surface_opa_policy(
         path: ctx.request_path.as_str(),
         actor_did: outbound_actor_did(ctx),
         gateway_did: None,
-        trace_id: &ctx.request_id,
+        trace_id: &ctx.trace_id,
         policy_version,
         policy_content_hash: policy_hash.as_deref(),
         caller: caller.as_ref(),
@@ -4433,17 +4535,17 @@ async fn step_surface_opa_policy(
     match pm.evaluate_policy_decision(&outbound_key, input_value) {
         Ok(decision) if decision.allow => {
             audit.record(true, None);
-            debug!(request_id = %ctx.request_id, "Outbound channel OPA policy allowed");
+            debug!(request_id = %ctx.trace_id, "Outbound channel OPA policy allowed");
         }
         Ok(decision) => {
             audit.record(false, decision.reason.as_deref());
-            warn!(request_id = %ctx.request_id, "Outbound channel OPA policy denied");
+            warn!(request_id = %ctx.trace_id, "Outbound channel OPA policy denied");
             return Err(OutboundPipelineError::SurfacePolicyDenied);
         }
         Err(e) => {
             let error = crate::observability::PolicyEvaluationError::EvaluationError;
             audit.record_error(error);
-            warn!(request_id = %ctx.request_id, error = %e, "Channel OPA evaluation error (denying)");
+            warn!(request_id = %ctx.trace_id, error = %e, "Channel OPA evaluation error (denying)");
             return Err(OutboundPipelineError::SurfacePolicyError(error));
         }
     }
@@ -4503,7 +4605,7 @@ async fn step_transit_point_opa_policy(
         .await;
 
         debug!(
-            request_id = %ctx.request_id,
+            request_id = %ctx.trace_id,
             alias = %ctx.virtual_channel.alias,
             trust_verification = ?agent_ctx.trust_verification,
             "Per-TP policy: agent context built on demand"
@@ -4514,7 +4616,7 @@ async fn step_transit_point_opa_policy(
 
     let Some(pm) = &state.policy_manager else {
         warn!(
-            request_id = %ctx.request_id,
+            request_id = %ctx.trace_id,
             alias = %ctx.virtual_channel.alias,
             "Per-transit-point OPA policy configured but SurfacePolicyManager not available; denying"
         );
@@ -4533,7 +4635,7 @@ async fn step_transit_point_opa_policy(
 
     if !pm.has_policy(&tp_key) {
         warn!(
-            request_id = %ctx.request_id,
+            request_id = %ctx.trace_id,
             alias = %ctx.virtual_channel.alias,
             "Per-transit-point OPA policy configured but engine not found; denying"
         );
@@ -4562,7 +4664,7 @@ async fn step_transit_point_opa_policy(
         path: ctx.request_path.as_str(),
         actor_did: outbound_actor_did(ctx),
         gateway_did: None,
-        trace_id: &ctx.request_id,
+        trace_id: &ctx.trace_id,
         policy_version,
         policy_content_hash: policy_hash.as_deref(),
         caller: caller.as_ref(),
@@ -4571,7 +4673,7 @@ async fn step_transit_point_opa_policy(
         Ok(decision) if decision.allow => {
             audit.record(true, None);
             debug!(
-                request_id = %ctx.request_id,
+                request_id = %ctx.trace_id,
                 alias = %ctx.virtual_channel.alias,
                 "Per-transit-point OPA policy allowed"
             );
@@ -4579,7 +4681,7 @@ async fn step_transit_point_opa_policy(
         Ok(decision) => {
             audit.record(false, decision.reason.as_deref());
             warn!(
-                request_id = %ctx.request_id,
+                request_id = %ctx.trace_id,
                 alias = %ctx.virtual_channel.alias,
                 "Per-transit-point OPA policy denied"
             );
@@ -4593,7 +4695,7 @@ async fn step_transit_point_opa_policy(
             let error = crate::observability::PolicyEvaluationError::EvaluationError;
             audit.record_error(error);
             warn!(
-                request_id = %ctx.request_id,
+                request_id = %ctx.trace_id,
                 alias = %ctx.virtual_channel.alias,
                 error = %e,
                 "Per-transit-point OPA evaluation error (denying)"
@@ -4665,7 +4767,7 @@ async fn step_transit_mcp_tool_gating(
     let Some(gating) = compiled_transit_mcp_tool_gating(state, ctx) else {
         if transit_mcp_tool_gating_configured(ctx) {
             warn!(
-                request_id = %ctx.request_id,
+                request_id = %ctx.trace_id,
                 alias = %alias,
                 "Per-transit-point MCP tool gating is configured but not in force; blocking tools/call"
             );
@@ -4689,14 +4791,14 @@ async fn step_transit_mcp_tool_gating(
             policy_id: Some("mcp_tool_gating"),
             surface_id: Some(config_id),
             surface_name: Some(ctx.surface.name.as_str()),
-            trace_id: Some(ctx.request_id.as_str()),
+            trace_id: Some(ctx.trace_id.as_str()),
             http_method: Some(ctx.original_method.as_str()),
             path: Some(ctx.request_path.as_str()),
             caller: outbound_caller(ctx).as_ref(),
             ..Default::default()
         });
         warn!(
-            request_id = %ctx.request_id,
+            request_id = %ctx.trace_id,
             alias = %alias,
             "Per-transit-point MCP tool gating blocked tools/call without a readable tool name"
         );
@@ -4739,7 +4841,7 @@ async fn step_transit_mcp_tool_gating(
         policy_id: Some("mcp_tool_gating"),
         surface_id: Some(config_id),
         surface_name: Some(ctx.surface.name.as_str()),
-        trace_id: Some(ctx.request_id.as_str()),
+        trace_id: Some(ctx.trace_id.as_str()),
         http_method: Some(ctx.original_method.as_str()),
         path: Some(ctx.request_path.as_str()),
         caller: outbound_caller(ctx).as_ref(),
@@ -4748,7 +4850,7 @@ async fn step_transit_mcp_tool_gating(
 
     if !allowed {
         warn!(
-            request_id = %ctx.request_id,
+            request_id = %ctx.trace_id,
             alias = %alias,
             tool = %tool_name,
             "Per-transit-point MCP tool gating blocked tools/call"
@@ -4809,7 +4911,7 @@ fn step_transit_point_response_policy(
 
     let Some(pm) = state.policy_manager.as_ref() else {
         warn!(
-            request_id = %ctx.request_id,
+            request_id = %ctx.trace_id,
             alias = %ctx.virtual_channel.alias,
             "Per-transit-point response OPA policy configured but SurfacePolicyManager not available; denying"
         );
@@ -4824,7 +4926,7 @@ fn step_transit_point_response_policy(
 
     if !pm.has_policy(&policy_key) {
         warn!(
-            request_id = %ctx.request_id,
+            request_id = %ctx.trace_id,
             alias = %ctx.virtual_channel.alias,
             "Per-transit-point response OPA policy configured but engine not found; denying"
         );
@@ -4891,7 +4993,7 @@ fn step_transit_point_response_policy(
         path: ctx.request_path.as_str(),
         actor_did: outbound_actor_did(ctx),
         gateway_did: None,
-        trace_id: &ctx.request_id,
+        trace_id: &ctx.trace_id,
         policy_version: response_policy.version,
         policy_content_hash: response_policy
             .content_hash
@@ -4904,7 +5006,7 @@ fn step_transit_point_response_policy(
             None => audit.record(false, decision.reason.as_deref()),
         }
         warn!(
-            request_id = %ctx.request_id,
+            request_id = %ctx.trace_id,
             alias = %ctx.virtual_channel.alias,
             reason = ?decision.reason,
             "Per-transit-point response OPA policy denied — blocking response"
@@ -4913,7 +5015,7 @@ fn step_transit_point_response_policy(
     }
     audit.record(true, None);
     debug!(
-        request_id = %ctx.request_id,
+        request_id = %ctx.trace_id,
         alias = %ctx.virtual_channel.alias,
         "Per-transit-point response OPA policy allowed"
     );
@@ -5137,7 +5239,7 @@ async fn step_inject_trusted_identity(
     // Plain-HTTP targets (no extension carrier) → error if we have an identity to inject.
     let protocol = identity_carrier(ctx).inspect_err(|error| {
         error!(
-            request_id = %ctx.request_id,
+            request_id = %ctx.trace_id,
             error = %error,
             "Identity injection not implemented for this protocol"
         );
@@ -5145,7 +5247,7 @@ async fn step_inject_trusted_identity(
 
     let Some(ref vc_issuer) = state.vc_issuer else {
         error!(
-            request_id = %ctx.request_id,
+            request_id = %ctx.trace_id,
             "Resolved identity present but VCIssuer not configured"
         );
         return Err(OutboundPipelineError::IdentityInjectionFailed("VCIssuer is not configured".to_string()));
@@ -5176,7 +5278,7 @@ async fn step_inject_trusted_identity(
             crate::proxy::workload_binding::WorkloadBindingInputs {
                 agent_identity_fields: Some(identity_fields),
                 caller: captured.as_ref(),
-                trace_id: Some(&ctx.request_id),
+                trace_id: Some(&ctx.trace_id),
                 target: Some(
                     ctx.virtual_channel
                         .target_endpoint
@@ -5229,7 +5331,7 @@ async fn step_inject_trusted_identity(
                 .as_ref()
                 .is_some_and(|json| !json.is_object()) =>
         {
-            warn!(request_id = %ctx.request_id, "A2A request body is not one JSON object; refused");
+            warn!(request_id = %ctx.trace_id, "A2A request body is not one JSON object; refused");
             return Err(OutboundPipelineError::AssertedIdentityUnremovable);
         }
         ChannelProtocol::A2a | ChannelProtocol::Ap2
@@ -5237,7 +5339,7 @@ async fn step_inject_trusted_identity(
                 .as_ref()
                 .is_some_and(|json| !crate::a2a::extensions::has_message(json)) =>
         {
-            debug!(request_id = %ctx.request_id, "A2A request carries no message; no identity credential injected");
+            debug!(request_id = %ctx.trace_id, "A2A request carries no message; no identity credential injected");
             None
         }
         ChannelProtocol::A2a | ChannelProtocol::Ap2 => {
@@ -5254,14 +5356,14 @@ async fn step_inject_trusted_identity(
             .await
             .map_err(|e| {
                 error!(
-                    request_id = %ctx.request_id,
+                    request_id = %ctx.trace_id,
                     error = %e,
                     "Failed to inject A2A identity credential"
                 );
                 OutboundPipelineError::IdentityInjectionFailed(e.to_string())
             })?;
             ctx.body_bytes = Some(signed);
-            debug!(request_id = %ctx.request_id, did = %did, "Outbound A2A identity credential injected");
+            debug!(request_id = %ctx.trace_id, did = %did, "Outbound A2A identity credential injected");
             Some(vp_jwt)
         }
         ChannelProtocol::Mcp => {
@@ -5293,14 +5395,14 @@ async fn step_inject_trusted_identity(
             .await
             .map_err(|e| {
                 error!(
-                    request_id = %ctx.request_id,
+                    request_id = %ctx.trace_id,
                     error = %e,
                     "Failed to inject MCP identity credential"
                 );
                 OutboundPipelineError::IdentityInjectionFailed(e.to_string())
             })?;
             ctx.body_bytes = Some(signed);
-            debug!(request_id = %ctx.request_id, did = %did, "Outbound MCP identity credential injected");
+            debug!(request_id = %ctx.trace_id, did = %did, "Outbound MCP identity credential injected");
             vp_jwt
         }
         _ => unreachable!("unsupported protocols filtered above"),
@@ -5327,7 +5429,7 @@ async fn step_inject_trusted_identity(
                 protocol: &format!("{:?}", protocol).to_lowercase(),
                 mcp_tool_name: None,
                 vp_jwt: &vp_jwt,
-                trace_id: Some(&ctx.request_id),
+                trace_id: Some(&ctx.trace_id),
                 detail: "transit_point".to_string(),
                 caller: outbound_caller(ctx),
                 via_fabric: true,
@@ -5369,7 +5471,7 @@ async fn step_prepare_modern_credentials(
     if let Some(reason) = modern_fabric_caller_refusal(ctx) {
         warn!(
             target: "credential_delegation",
-            request_id = %ctx.request_id,
+            request_id = %ctx.trace_id,
             surface_variant = crate::observability::policy_audit::current_request_variant().as_deref(),
             reason,
             "Delegated credentials are not released for this request that arrived over Fabric - refusing the request"
@@ -5451,7 +5553,7 @@ fn modern_fabric_caller_refusal(ctx: &OutboundPipelineContext) -> Option<&'stati
 fn log_fabric_delegation_withheld(ctx: &OutboundPipelineContext) {
     debug!(
         target: "credential_delegation",
-        request_id = %ctx.request_id,
+        request_id = %ctx.trace_id,
         surface_id = %ctx.surface.surface_id,
         surface_variant = crate::observability::policy_audit::current_request_variant().as_deref(),
         route = %ctx.virtual_channel.alias,
@@ -5791,7 +5893,7 @@ fn refuse_if_peer_refused_target_credential(
     if !response.refused_credential_in(injected) {
         return Ok(());
     }
-    warn!(request_id = %ctx.request_id, header = injected, "The peer gateway refused the Transit Point's Target credential");
+    warn!(request_id = %ctx.trace_id, header = injected, "The peer gateway refused the Transit Point's Target credential");
     crate::proxy::handler::record_target_credential_refused_by_target(
         &transit_audit_facts(ctx),
         Some(&ctx.virtual_channel.alias),
@@ -5827,7 +5929,7 @@ fn record_partner_consent_refusal(ctx: &OutboundPipelineContext) {
     let refusal = DelegationRefusal::ConsentNotAvailableForPartners;
     warn!(
         target: "credential_delegation",
-        request_id = %ctx.request_id,
+        request_id = %ctx.trace_id,
         surface_variant = crate::observability::policy_audit::current_request_variant().as_deref(),
         reason = crate::proxy::credential_delegation::PARTNER_CONSENT_UNAVAILABLE_REASON,
         "The caller of a request that arrived over Fabric has no grant, and consent is not started through a \
@@ -5849,18 +5951,13 @@ fn record_body_too_large(
     max_bytes: usize,
 ) {
     warn!(
-        request_id = %ctx.request_id,
+        request_id = %ctx.trace_id,
         transit_point = %ctx.virtual_channel.alias,
         max = max_bytes,
         "Request body too large"
     );
     crate::audit::request_events::request_rejected(
-        &crate::audit::request_events::RequestFacts {
-            surface_id: &ctx.surface.surface_id,
-            channel_name: &ctx.surface.name,
-            trace_id: Some(&ctx.request_id),
-            via_fabric: false,
-        },
+        &untraced_audit_facts(ctx),
         crate::audit::request_events::RejectionStage::Admission,
         crate::audit::request_events::RejectionReason::BodyTooLarge,
         StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
@@ -5943,7 +6040,7 @@ async fn step_inject_credentials(
         _ => {
             warn!(
                 target: "credential_delegation",
-                request_id = %ctx.request_id,
+                request_id = %ctx.trace_id,
                 surface_variant = surface_variant.as_deref(),
                 "Credential delegation configured but stores not available - refusing the request"
             );
@@ -5963,7 +6060,7 @@ async fn step_inject_credentials(
             {
                 warn!(
                     target: "credential_delegation",
-                    request_id = %ctx.request_id,
+                    request_id = %ctx.trace_id,
                     surface_variant = surface_variant.as_deref(),
                     reason = "no_fabric_caller_verified",
                     "The receiving surface verified no caller of the request that arrived over Fabric - refusing \
@@ -5972,7 +6069,7 @@ async fn step_inject_credentials(
             } else {
                 warn!(
                     target: "credential_delegation",
-                    request_id = %ctx.request_id,
+                    request_id = %ctx.trace_id,
                     surface_variant = surface_variant.as_deref(),
                     reason = "delegated_credentials_for_fabric_callers=false",
                     "Delegated credentials are not released for requests that arrived over Fabric - refusing the \
@@ -5982,7 +6079,7 @@ async fn step_inject_credentials(
         } else {
             warn!(
                 target: "credential_delegation",
-                request_id = %ctx.request_id,
+                request_id = %ctx.trace_id,
                 surface_variant = surface_variant.as_deref(),
                 "Neither the transit token nor the Transit Point's source_auth identifies the caller - refusing the request"
             );
@@ -5993,7 +6090,7 @@ async fn step_inject_credentials(
     let Some(agent_did) = delegation_agent_did(ctx).map(str::to_string) else {
         warn!(
             target: "credential_delegation",
-            request_id = %ctx.request_id,
+            request_id = %ctx.trace_id,
             surface_variant = surface_variant.as_deref(),
             "No managed agent identity for delegated credentials - refusing the request"
         );
@@ -6096,7 +6193,7 @@ async fn step_inject_credentials(
     if !consent_entries.is_empty() {
         info!(
             target: "credential_delegation",
-            request_id = %ctx.request_id,
+            request_id = %ctx.trace_id,
             surface_variant = surface_variant.as_deref(),
             providers = %consent_entries.len(),
             user_hash = %user_hash,
@@ -6139,7 +6236,7 @@ fn apply_credential_injections(
                 let Some(body_bytes) = ctx.body_bytes.as_ref() else {
                     warn!(
                         target: "credential_delegation",
-                        request_id = %ctx.request_id,
+                        request_id = %ctx.trace_id,
                         surface_variant = surface_variant.as_deref(),
                         meta_field = %field,
                         "Failed to inject delegated credential into outbound MCP metadata because body is unavailable"
@@ -6155,7 +6252,7 @@ fn apply_credential_injections(
                             .push(field.clone());
                         debug!(
                             target: "credential_delegation",
-                            request_id = %ctx.request_id,
+                            request_id = %ctx.trace_id,
                             surface_variant = surface_variant.as_deref(),
                             meta_field = %field,
                             "Injecting delegated credential into outbound MCP metadata"
@@ -6164,7 +6261,7 @@ fn apply_credential_injections(
                     Err(error) => {
                         warn!(
                             target: "credential_delegation",
-                            request_id = %ctx.request_id,
+                            request_id = %ctx.trace_id,
                             surface_variant = surface_variant.as_deref(),
                             meta_field = %field,
                             error = %error,
@@ -6177,7 +6274,7 @@ fn apply_credential_injections(
             crate::proxy::credential_delegation::ResolvedCredentialInjection::Header { name, value } => {
                 debug!(
                     target: "credential_delegation",
-                    request_id = %ctx.request_id,
+                    request_id = %ctx.trace_id,
                     surface_variant = surface_variant.as_deref(),
                     header = %name,
                     "Injecting delegated credential header into outbound request"
@@ -6187,7 +6284,7 @@ fn apply_credential_injections(
                 else {
                     warn!(
                         target: "credential_delegation",
-                        request_id = %ctx.request_id,
+                        request_id = %ctx.trace_id,
                         surface_variant = surface_variant.as_deref(),
                         header = %name,
                         "Delegated credential is not a valid header - refusing the request"
@@ -6216,7 +6313,7 @@ fn refuse_grant(
 ) -> OutboundPipelineError {
     warn!(
         target: "credential_delegation",
-        request_id = %ctx.request_id,
+        request_id = %ctx.trace_id,
         surface_variant = crate::observability::policy_audit::current_request_variant().as_deref(),
         reason,
         refusal = refusal.reason(),
@@ -6267,7 +6364,7 @@ fn refuse_external_grant(
 fn refuse_a_changed_mcp_proxy(ctx: &OutboundPipelineContext) -> OutboundPipelineError {
     warn!(
         target: "credential_delegation",
-        request_id = %ctx.request_id,
+        request_id = %ctx.trace_id,
         surface_variant = crate::observability::policy_audit::current_request_variant().as_deref(),
         alias = %ctx.virtual_channel.alias,
         transit_point_id = ?ctx.virtual_channel.id,
@@ -6375,7 +6472,7 @@ async fn step_inject_external_grant(
     {
         warn!(
             target: "credential_delegation",
-            request_id = %ctx.request_id,
+            request_id = %ctx.trace_id,
             surface_variant = crate::observability::policy_audit::current_request_variant().as_deref(),
             "A 2026-07-28 MCP request was sent to a Transit Point with external consent - refusing the request"
         );
@@ -6385,7 +6482,7 @@ async fn step_inject_external_grant(
     if through_proxy && !calls_an_mcp_proxy_tool(ctx) {
         debug!(
             target: "credential_delegation",
-            request_id = %ctx.request_id,
+            request_id = %ctx.trace_id,
             alias = %ctx.virtual_channel.alias,
             "The request to the Transit Point's MCP Proxy calls no tool - its grant is not released"
         );
@@ -6416,7 +6513,7 @@ async fn step_inject_external_grant(
     let Some(caller) = delegation_caller_hash(ctx) else {
         warn!(
             target: "credential_delegation",
-            request_id = %ctx.request_id,
+            request_id = %ctx.trace_id,
             reason = "caller_not_identified",
             "The Transit Point's grant by binding cannot be released - refusing the request"
         );
@@ -6543,7 +6640,7 @@ async fn step_inject_external_grant(
     // Through an MCP Proxy, the grant's use is recorded when the tool call
     // that carries it is sent ([`record_mcp_proxy_grant_sent`]).
     if !through_proxy {
-        crate::delegation_vault::release::record_use_in_background(vault, &grant, Some(ctx.request_id.clone()));
+        crate::delegation_vault::release::record_use_in_background(vault, &grant, Some(ctx.trace_id.clone()));
         log_grant_injected(ctx, &caller, &provider, &grant, subject);
     }
     ctx.released_grant = Some(Box::new(ReleasedGrant {
@@ -6575,11 +6672,7 @@ fn record_mcp_proxy_grant_sent(
         .delegation_vault_store
         .as_ref()
     {
-        crate::delegation_vault::release::record_use_in_background(
-            vault,
-            &released.grant,
-            Some(ctx.request_id.clone()),
-        );
+        crate::delegation_vault::release::record_use_in_background(vault, &released.grant, Some(ctx.trace_id.clone()));
     }
     let caller = delegation_caller_hash(ctx).unwrap_or_default();
     log_grant_injected(ctx, &caller, &released.provider, &released.grant, released.subject);
@@ -6644,7 +6737,7 @@ fn audit_connector_call(
     else {
         warn!(
             target: "credential_delegation",
-            request_id = %ctx.request_id,
+            request_id = %ctx.trace_id,
             transit_point = %ctx.virtual_channel.id,
             surface_variant = crate::observability::policy_audit::current_request_variant().as_deref(),
             "A connector call's Transit Point has no connector binding - its connector_call was not recorded"
@@ -6760,6 +6853,7 @@ async fn step_forward_request(
     state: &OutboundProxyState,
     ctx: &mut OutboundPipelineContext,
 ) -> Result<UpstreamResponse, OutboundPipelineError> {
+    send_mcp_metadata_by_target_class(ctx);
     if ctx
         .virtual_channel
         .target_endpoint
@@ -6815,7 +6909,7 @@ fn refuse_mcp_proxy_transit(
     reason: &'static str,
 ) -> OutboundPipelineError {
     warn!(
-        request_id = %ctx.request_id,
+        request_id = %ctx.trace_id,
         alias = %ctx.virtual_channel.alias,
         surface_variant = crate::observability::policy_audit::current_request_variant().as_deref(),
         reason,
@@ -6978,7 +7072,7 @@ async fn step_forward_request_mcp_proxy(
         .unwrap_or("unknown")
         .to_string();
     debug!(
-        request_id = %ctx.request_id,
+        request_id = %ctx.trace_id,
         alias = %ctx.virtual_channel.alias,
         proxy_id = %proxy.id,
         "Outbound: answering through the Transit Point's MCP Proxy"
@@ -6992,7 +7086,8 @@ async fn step_forward_request_mcp_proxy(
             if grant.is_some() && prepared.sends_a_method_override() {
                 return Err(refuse_external_grant(ctx, "mcp_proxy_spec_overrides_the_method"));
             }
-            let records_the_grant = grant.is_some() && prepared.calls_a_tool();
+            let calls_a_tool = prepared.calls_a_tool();
+            let records_the_grant = grant.is_some() && calls_a_tool;
             let answer = tokio::time::timeout(
                 resolve_outbound_timeout(ctx),
                 crate::mcp_proxies::handlers::serve_through_transit_point(
@@ -7008,8 +7103,12 @@ async fn step_forward_request_mcp_proxy(
                 ),
             )
             .await;
-            // The grant's use is recorded only for a tool call that passed
-            // every check, its URL and egress among them, and went out.
+            // A tool call is recorded as forwarded, and the grant's use with
+            // it, only once it passed every check, its URL and egress among
+            // them, and went out; the MCP Proxy answers any other method itself.
+            if !calls_a_tool || progress.sent() {
+                record_transit_forwarding(ctx);
+            }
             if records_the_grant && progress.sent() {
                 record_mcp_proxy_grant_sent(state, ctx);
             }
@@ -7048,7 +7147,7 @@ async fn step_forward_request_mcp_proxy(
         Err(McpProxyCallError::OutsideTargetBase) => Err(refuse_path_outside_target_base(ctx)),
         Err(McpProxyCallError::Failed(message)) => {
             warn!(
-                request_id = %ctx.request_id,
+                request_id = %ctx.trace_id,
                 alias = %ctx.virtual_channel.alias,
                 proxy_id = %proxy.id,
                 error = ?message,
@@ -7094,7 +7193,7 @@ async fn grant_forward_client(
     .map_err(|error| {
         warn!(
             target: "credential_delegation",
-            request_id = %ctx.request_id,
+            request_id = %ctx.trace_id,
             surface_variant = crate::observability::policy_audit::current_request_variant().as_deref(),
             error = ?error.to_string(),
             "The target of a request carrying a grant by binding was refused by Strict egress"
@@ -7126,7 +7225,7 @@ async fn fabric_forward_headers(
                 .delegated_credential_headers
                 .contains_key(key)
             {
-                warn!(request_id = %ctx.request_id, header = %key, "Delegated credential header is not a string Fabric can carry - refusing the request");
+                warn!(request_id = %ctx.trace_id, header = %key, "Delegated credential header is not a string Fabric can carry - refusing the request");
                 return Err(refuse_delegation(ctx, DelegationRefusal::Unavailable));
             }
             if credential_headers
@@ -7136,7 +7235,7 @@ async fn fabric_forward_headers(
                         .eq_ignore_ascii_case(credential)
                 })
             {
-                warn!(request_id = %ctx.request_id, header = %key, "Target authentication header is not a string Fabric can carry - refusing the request");
+                warn!(request_id = %ctx.trace_id, header = %key, "Target authentication header is not a string Fabric can carry - refusing the request");
                 if let Some(target_auth) = ctx
                     .virtual_channel
                     .target_auth
@@ -7267,7 +7366,7 @@ async fn step_forward_request_fabric(
     let timeout = resolve_outbound_timeout(ctx);
 
     debug!(
-        request_id = %ctx.request_id,
+        request_id = %ctx.trace_id,
         target = %fabric_target,
         path = %path,
         method = %ctx.original_method,
@@ -7279,6 +7378,7 @@ async fn step_forward_request_fabric(
         .clone()
         .unwrap_or_default();
 
+    record_transit_forwarding(ctx);
     if is_modern {
         let response = crate::proxy::fabric_forward::forward_stream_via_fabric(
             &state.listener_manager,
@@ -7293,12 +7393,12 @@ async fn step_forward_request_fabric(
                     .mcp_http
                     .clone()
                     .unwrap_or_default(),
-                trace_id: uuid::Uuid::parse_str(&ctx.request_id).unwrap_or_else(|_| uuid::Uuid::new_v4()),
+                trace_id: uuid::Uuid::parse_str(&ctx.trace_id).unwrap_or_else(|_| uuid::Uuid::new_v4()),
             },
         )
         .await
         .map_err(|error| {
-            warn!(request_id = %ctx.request_id, %error, "Modern outbound Fabric forward failed");
+            warn!(request_id = %ctx.trace_id, %error, "Modern outbound Fabric forward failed");
             let request_id = match ctx
                 .mcp_classification
                 .as_ref()
@@ -7331,14 +7431,14 @@ async fn step_forward_request_fabric(
             headers: headers_map,
             body,
             timeout,
-            trace_id: &ctx.request_id,
+            trace_id: &ctx.trace_id,
             log_label: &ctx.surface.name,
             extra_body: transit_fabric_extra_body(ctx),
         },
     )
     .await
     .map_err(|e| {
-        error!(request_id = %ctx.request_id, error = %e, "Outbound fabric forward failed");
+        error!(request_id = %ctx.trace_id, error = %e, "Outbound fabric forward failed");
         match e {
             FabricForwardError::NoResponse(_) | FabricForwardError::ReplyNotReceived(_) => {
                 OutboundPipelineError::UpstreamTimeout
@@ -7429,7 +7529,7 @@ async fn step_forward_request_http(
             Ok(Ok((client, _target))) => client,
             Ok(Err(e)) => {
                 warn!(
-                    request_id = %ctx.request_id,
+                    request_id = %ctx.trace_id,
                     target = %loggable::url(&target_url),
                     "SSRF blocked at forwarding layer: {}",
                     e
@@ -7438,7 +7538,7 @@ async fn step_forward_request_http(
             }
             Err(e) => {
                 warn!(
-                    request_id = %ctx.request_id,
+                    request_id = %ctx.trace_id,
                     target = %loggable::url(&target_url),
                     "SSRF egress validation task failed: {}",
                     e
@@ -7449,7 +7549,7 @@ async fn step_forward_request_http(
     };
 
     debug!(
-        request_id = %ctx.request_id,
+        request_id = %ctx.trace_id,
         target = %loggable::url(&target_url),
         method = %ctx.original_method,
         "Outbound: forwarding request"
@@ -7482,6 +7582,7 @@ async fn step_forward_request_http(
                 .map_err(|_| refuse_delegation(ctx, DelegationRefusal::Unavailable))?,
         );
     }
+    record_transit_forwarding(ctx);
     if matches!(
         ctx.mcp_classification
             .as_ref(),
@@ -7527,10 +7628,10 @@ async fn step_forward_request_http(
         .map_err(|e| {
             let e = e.without_url();
             if e.is_timeout() {
-                warn!(request_id = %ctx.request_id, error = %e, "Outbound request timed out");
+                warn!(request_id = %ctx.trace_id, error = %e, "Outbound request timed out");
                 OutboundPipelineError::UpstreamTimeout
             } else {
-                error!(request_id = %ctx.request_id, error = %e, "Outbound request failed");
+                error!(request_id = %ctx.trace_id, error = %e, "Outbound request failed");
                 OutboundPipelineError::UpstreamConnectionFailed(e.to_string())
             }
         })
@@ -7744,7 +7845,7 @@ fn refuse_a_compressed_answer(
     }
     if crate::proxy::upstream_body::is_compressed(response.headers()) {
         warn!(
-            request_id = %ctx.request_id,
+            request_id = %ctx.trace_id,
             alias = %ctx.virtual_channel.alias,
             surface_variant = crate::observability::policy_audit::current_request_variant().as_deref(),
             "A Transit Point's target compressed its answer although none was accepted - refusing it, since \
@@ -7914,7 +8015,7 @@ fn filter_transit_mcp_tools_list(
     let Some(gating) = compiled_transit_mcp_tool_gating(state, ctx) else {
         if transit_mcp_tool_gating_configured(ctx) {
             warn!(
-                request_id = %ctx.request_id,
+                request_id = %ctx.trace_id,
                 alias = %alias,
                 "Per-transit-point MCP tool gating is configured but not in force; failing closed (empty tool list)"
             );
@@ -7945,7 +8046,7 @@ fn filter_transit_mcp_tools_list(
             // parseable response; it only handles a response we cannot inspect.
             None => {
                 warn!(
-                    request_id = %ctx.request_id,
+                    request_id = %ctx.trace_id,
                     alias = %alias,
                     "Per-transit-point MCP tools/list response unparsable under gating; failing closed (empty tool list)"
                 );
@@ -8009,7 +8110,7 @@ fn filter_transit_mcp_tools_list(
     let after = tools.len();
     if after < before {
         info!(
-            request_id = %ctx.request_id,
+            request_id = %ctx.trace_id,
             alias = %alias,
             before,
             after,
@@ -8049,7 +8150,7 @@ async fn step_process_response(
             let body = crate::proxy::upstream_body::read_bounded(resp, limits).await;
             let body_bytes = body.map_err(|e| {
                 error!(
-                    request_id = %ctx.request_id,
+                    request_id = %ctx.trace_id,
                     error = %e,
                     "Failed to read upstream response body"
                 );
@@ -8164,7 +8265,7 @@ async fn process_modern_outbound_response(
                     let (state, ctx) = &mut *snapshot;
                     process_outbound_response_body(state, ctx, status, headers, bytes, &response_policy).map_err(
                         |error| {
-                            warn!(request_id = %ctx.request_id, error = %error, "Modern MCP response rejected");
+                            warn!(request_id = %ctx.trace_id, error = %error, "Modern MCP response rejected");
                             SseReadError::ResponseRejected
                         },
                     )?
@@ -8195,7 +8296,7 @@ async fn process_modern_outbound_response(
     .map_err(|error| {
         if let Ok(snapshot) = shared.lock() {
             let (state, ctx) = &*snapshot;
-            warn!(request_id = %ctx.request_id, error = %error, "Invalid modern MCP upstream response");
+            warn!(request_id = %ctx.trace_id, error = %error, "Invalid modern MCP upstream response");
             step_record_metrics(state, ctx, false);
         }
         OutboundPipelineError::UpstreamResponseReadFailed
@@ -8207,7 +8308,7 @@ async fn process_modern_outbound_response(
             if outcome.completed || outcome.failed {
                 step_record_metrics(state, ctx, outcome.completed && status.is_success());
             } else {
-                warn!(request_id = %ctx.request_id, response_bytes = outcome.bytes, "Modern MCP response ended before completion");
+                warn!(request_id = %ctx.trace_id, response_bytes = outcome.bytes, "Modern MCP response ended before completion");
             }
         }
     }))
@@ -8245,13 +8346,13 @@ fn process_outbound_response_body(
     {
         if let Err(e) = rules_engine.validate(&json, &ctx.surface.name) {
             warn!(
-                request_id = %ctx.request_id,
+                request_id = %ctx.trace_id,
                 error = %e,
                 "Outbound response extension validation failed"
             );
             return Err(OutboundPipelineError::ResponseValidationFailed(e.to_string()));
         }
-        debug!(request_id = %ctx.request_id, "Outbound: response extension validation passed");
+        debug!(request_id = %ctx.trace_id, "Outbound: response extension validation passed");
     }
 
     // Per-Transit-Point Response OPA Policy.
@@ -8319,14 +8420,14 @@ fn process_outbound_response_body(
         match rewritten {
             Ok(Some(rewritten)) => {
                 info!(
-                    request_id = %ctx.request_id,
+                    request_id = %ctx.trace_id,
                     "Rewrote outbound agent card URLs to outbound virtual channel endpoint"
                 );
                 rewritten
             }
             Ok(None) => body_bytes,
             Err(e) if is_extended_card_response => {
-                warn!(request_id = %ctx.request_id, error = %e, "Failed to rewrite outbound extended agent card URLs");
+                warn!(request_id = %ctx.trace_id, error = %e, "Failed to rewrite outbound extended agent card URLs");
                 return Err(OutboundPipelineError::UnrewritableExtendedAgentCardResponse {
                     rpc_request_id: is_rpc_extended_card_response.then(|| {
                         ctx.body_bytes
@@ -8338,7 +8439,7 @@ fn process_outbound_response_body(
             }
             Err(e) => {
                 warn!(
-                    request_id = %ctx.request_id,
+                    request_id = %ctx.trace_id,
                     error = %e,
                     "Failed to rewrite outbound agent card URLs, returning original"
                 );
@@ -8368,7 +8469,7 @@ fn process_outbound_response_body(
         .body(axum::body::Body::from(body_bytes))
         .map_err(|e| {
             error!(
-                request_id = %ctx.request_id,
+                request_id = %ctx.trace_id,
                 error = %e,
                 "Failed to build outbound response"
             );
@@ -8390,7 +8491,7 @@ fn step_record_metrics(
         .as_millis() as u64;
 
     debug!(
-        request_id = %ctx.request_id,
+        request_id = %ctx.trace_id,
         latency_ms = latency_ms,
         resolved_identity = ?ctx.resolved_identity,
         virtual_channel = %ctx.virtual_channel.alias,
@@ -8826,7 +8927,9 @@ mod tests {
             target_agent_card_unavailable: false,
             target_identity_failure: None,
             trust_check_results: None,
-            request_id: "test-request-id".to_string(),
+            trace_id: "test-request-id".to_string(),
+            trace: None,
+            forwarding_recorded: false,
             start_time: Instant::now(),
             _outbound_rules_engine: None,
             outbound_response_rules_engine: None,
@@ -10923,6 +11026,65 @@ mod tests {
         }
     }
 
+    /// A request a Transit Point forwards writes no `request_forwarded`
+    /// record: that record names the Access Point request alone.
+    #[tokio::test]
+    async fn a_transit_point_request_is_not_recorded_as_forwarded() {
+        let target = crate::component_tests::helpers::MockServer::start_with_response(
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": []}}).to_string(),
+        )
+        .await;
+        let surface: crate::config::agent_surface::AgentSurface = serde_json::from_value(json!({
+            "surface_id": "forwarding-surface", "name": "Forwarding surface",
+            "access_point": {"listen_address": "https://gateway.example", "route": "/mcp", "protocol": "a2a"},
+            "target": {"endpoint": "http://127.0.0.1:1"},
+            "transit": {"points": [{"alias": "partner-a", "protocol": "mcp",
+                "require_transit_token": false, "allow_unauthenticated_callers": true,
+                "target_endpoint": format!("http://{}", target.addr)}]}
+        }))
+        .unwrap();
+        let state = test_outbound_state();
+        state
+            .channel_state
+            .write()
+            .unwrap()
+            .surface = Arc::new(surface);
+        let request = Request::builder()
+            .method("POST")
+            .uri("/outbound/mcp/partner-a")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(axum::body::Body::from(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string()))
+            .unwrap();
+
+        let (_, events) = crate::audit::producer::capture(Box::pin(outbound_proxy_handler_with_mcp_versions(
+            "127.0.0.1:12345"
+                .parse()
+                .unwrap(),
+            state,
+            request,
+            crate::mcp::request_validation::MODERN_CAPABLE_POLICY,
+        )))
+        .await;
+
+        assert_eq!(
+            target
+                .request_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the Transit Point forwarded the request"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(
+                    event.event,
+                    crate::delegation_vault::audit::DelegationAuditAction::RequestForwarded { .. }
+                )),
+            "no request_forwarded record for a Transit Point request, got {events:?}"
+        );
+    }
+
     #[tokio::test]
     async fn transit_requests_each_carry_their_own_request_id() {
         let surface: crate::config::agent_surface::AgentSurface = serde_json::from_value(json!({
@@ -10992,6 +11154,516 @@ mod tests {
                     .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
         }));
         assert_ne!(seen[0], seen[1], "each request has its own id");
+    }
+
+    /// The trace id a transit token carries in tests.
+    const TOKEN_TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+
+    /// The state of a gateway serving surface `traced-surface`, whose Transit
+    /// Point `partner-a` runs a policy and requires a transit token when
+    /// `requires_token` is set, and the issuer of its transit tokens.
+    fn traced_transit_state(
+        requires_token: bool
+    ) -> (OutboundProxyState, crate::proxy::transit_token::TransitTokenIssuer) {
+        partner_a_state(json!({"opa_policy_definition_id": "def-1", "points": [{"alias": "partner-a",
+            "protocol": "mcp", "require_transit_token": requires_token, "allow_unauthenticated_callers": true,
+            "target_endpoint": "http://127.0.0.1:9"}]}))
+    }
+
+    /// The state of a gateway serving surface `traced-surface` with `transit`,
+    /// and the issuer of its transit tokens.
+    fn partner_a_state(
+        transit: serde_json::Value
+    ) -> (OutboundProxyState, crate::proxy::transit_token::TransitTokenIssuer) {
+        let surface: crate::config::agent_surface::AgentSurface = serde_json::from_value(json!({
+            "surface_id": "traced-surface", "name": "Traced surface",
+            "access_point": {"listen_address": "https://gateway.example", "route": "/mcp", "protocol": "a2a"},
+            "target": {"endpoint": "http://127.0.0.1:1"},
+            "transit": transit
+        }))
+        .unwrap();
+        let (state, issuer) = transit_token_test_state();
+        state
+            .channel_state
+            .write()
+            .unwrap()
+            .surface = Arc::new(surface);
+        (state, issuer)
+    }
+
+    /// A transit token `issuer` issued for `traced-surface` and its Transit
+    /// Point `partner-a`, carrying `trace_id`.
+    fn traced_transit_token(
+        issuer: &crate::proxy::transit_token::TransitTokenIssuer,
+        trace_id: &str,
+    ) -> String {
+        issuer
+            .issue("traced-surface", None, None, None, None, Some(trace_id), vec!["partner-a".to_string()])
+            .unwrap()
+    }
+
+    /// The answer to, and the audit records of, one MCP request with `body`
+    /// the managed agent sends Transit Point `partner-a` of `state` with
+    /// `headers`.
+    async fn send_to_partner_a(
+        state: OutboundProxyState,
+        headers: &[(&str, &str)],
+        body: serde_json::Value,
+    ) -> (Response, Vec<crate::delegation_vault::audit::DelegationAuditEvent>) {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/outbound/mcp/partner-a")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let request = request
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let (response, events) = crate::audit::producer::capture(Box::pin(outbound_proxy_handler_with_mcp_versions(
+            "127.0.0.1:12345"
+                .parse()
+                .unwrap(),
+            state,
+            request,
+            crate::mcp::request_validation::MODERN_CAPABLE_POLICY,
+        )))
+        .await;
+        (response.unwrap_or_else(|error| error.into_response()), events)
+    }
+
+    /// The policy decision record of one `tools/list` the managed agent sends
+    /// Transit Point `partner-a` of `state` with `headers`.
+    async fn transit_policy_decision(
+        state: OutboundProxyState,
+        headers: &[(&str, &str)],
+    ) -> crate::delegation_vault::audit::DelegationAuditEvent {
+        let (_, events) =
+            send_to_partner_a(state, headers, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await;
+        let mut decisions: Vec<_> = events
+            .into_iter()
+            .filter(|event| {
+                matches!(event.event, crate::delegation_vault::audit::DelegationAuditAction::PolicyDecision { .. })
+            })
+            .collect();
+        assert_eq!(decisions.len(), 1, "{decisions:?}");
+        decisions.remove(0)
+    }
+
+    /// A Transit Point's records carry the trace of a verified transit token,
+    /// else of a valid `X-Gateway-Trace-Id`, and the request's span.
+    #[tokio::test]
+    async fn a_transit_points_records_carry_its_trace_and_span() {
+        let (state, issuer) = traced_transit_state(true);
+        let token = traced_transit_token(&issuer, TOKEN_TRACE_ID);
+        let decision = transit_policy_decision(
+            state,
+            &[("x-transit-token", &token), ("x-gateway-trace-id", "0af7651916cd43dd8448eb211c80319c")],
+        )
+        .await;
+        assert_eq!(decision.trace_id.as_deref(), Some(TOKEN_TRACE_ID));
+        assert_eq!(decision.span_id, decision.request_id);
+        assert!(
+            decision
+                .span_id
+                .as_deref()
+                .is_some_and(|span| crate::proxy::trace::SpanId::parse(span).is_ok()),
+            "{decision:?}"
+        );
+
+        let (state, _) = traced_transit_state(false);
+        let decision =
+            transit_policy_decision(state, &[("x-gateway-trace-id", "0af7651916cd43dd8448eb211c80319c")]).await;
+        assert_eq!(decision.trace_id.as_deref(), Some("0af7651916cd43dd8448eb211c80319c"));
+        assert_eq!(decision.span_id, decision.request_id);
+    }
+
+    /// The `transit_request_forwarded` records among `events`, as stored.
+    fn transit_forwarded(events: &[crate::delegation_vault::audit::DelegationAuditEvent]) -> Vec<serde_json::Value> {
+        events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event.event,
+                    crate::delegation_vault::audit::DelegationAuditAction::TransitRequestForwarded { .. }
+                )
+            })
+            .map(|event| serde_json::to_value(event).unwrap())
+            .collect()
+    }
+
+    /// A Transit Point records each request it hands to its target, once,
+    /// under the trace it resolved, with no caller and nothing of the request's
+    /// credentials, header values or body.
+    #[tokio::test]
+    async fn a_transit_point_records_the_request_it_forwards() {
+        let target = crate::component_tests::helpers::MockServer::start_with_response(
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": []}}).to_string(),
+        )
+        .await;
+        let (state, issuer) = partner_a_state(json!({"points": [{"alias": "partner-a", "protocol": "mcp",
+            "allow_unauthenticated_callers": true, "target_endpoint": format!("http://{}", target.addr)}]}));
+        let token = traced_transit_token(&issuer, TOKEN_TRACE_ID);
+        let traceparent = format!("00-{TOKEN_TRACE_ID}-53995c3f42cd8ad8-01");
+
+        let (response, events) = send_to_partner_a(
+            state,
+            &[
+                ("x-transit-token", &token),
+                ("traceparent", &traceparent),
+                ("authorization", "Bearer planted-token"),
+                ("x-planted", "planted-header-value"),
+            ],
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"cursor": "planted-body"}}),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            target
+                .request_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        let records = transit_forwarded(&events);
+        assert_eq!(records.len(), 1, "one transit_request_forwarded record, got {events:?}");
+        let record = &records[0];
+        assert_eq!(record["event"]["transit_request_forwarded"]["transit_point"], "partner-a");
+        assert_eq!(
+            (&record["trace_id"], &record["parent_span_id"], &record["trace_source"]),
+            (&json!(TOKEN_TRACE_ID), &json!("53995c3f42cd8ad8"), &json!("transit_token"))
+        );
+        assert_eq!(record["span_id"], record["request_id"]);
+        assert_eq!(record["via_fabric"], false);
+        assert!(record.get("caller").is_none(), "{record}");
+        let stored = record.to_string();
+        for planted in ["planted-token", "planted-header-value", "planted-body", &token] {
+            assert!(!stored.contains(planted), "the record holds {planted}: {stored}");
+        }
+    }
+
+    /// A Transit Point request over the Fabric continues the trace of its
+    /// verified transit token: the Fabric message names it, and so does the
+    /// `traceparent` it carries, with the managed agent's `tracestate`. It
+    /// carries no `X-Gateway-Trace-Id`: the receiving gateway writes that one
+    /// from the message's trace id.
+    #[tokio::test]
+    async fn a_transit_point_request_over_the_fabric_continues_its_trace() {
+        let (state, issuer) = traced_transit_state(true);
+        let mut ctx = test_pipeline_context();
+        ctx.virtual_channel
+            .target_endpoint = "fabric://peer-gateway/peer-surface".into();
+        ctx.transit_token_claims = Some(
+            issuer
+                .validate(&traced_transit_token(&issuer, TOKEN_TRACE_ID), 900)
+                .unwrap(),
+        );
+        for (name, value) in [
+            ("traceparent", format!("00-{TOKEN_TRACE_ID}-53995c3f42cd8ad8-01")),
+            ("x-gateway-trace-id", TOKEN_TRACE_ID.to_string()),
+            ("tracestate", "rojo=00f067aa0ba902b7".to_string()),
+        ] {
+            ctx.original_headers
+                .insert(name, value.parse().unwrap());
+        }
+        step_resolve_trace(&mut ctx);
+
+        let (sent, _) = fabric_forward_headers(&state, &mut ctx)
+            .await
+            .unwrap();
+
+        assert_eq!(ctx.trace_id, TOKEN_TRACE_ID, "the Fabric message names the token's trace");
+        assert_eq!(
+            sent.get("TRACEPARENT")
+                .and_then(|traceparent| traceparent.get(3..35)),
+            Some(TOKEN_TRACE_ID),
+            "{sent:?}"
+        );
+        assert_eq!(
+            sent.get("X-GATEWAY-TRACE-ID"),
+            None,
+            "the receiving gateway writes X-Gateway-Trace-Id from the message's trace id"
+        );
+        assert_eq!(
+            sent.get("TRACESTATE")
+                .map(String::as_str),
+            Some("rojo=00f067aa0ba902b7"),
+            "{sent:?}"
+        );
+    }
+
+    /// A Transit Point's target reached at an address of its own is a third
+    /// party: it is sent no `traceparent`, `tracestate` or
+    /// `X-Gateway-Trace-Id`, and an MCP request's `params._meta` loses its
+    /// `traceparent` and `tracestate` and keeps the rest.
+    #[tokio::test]
+    async fn a_third_party_target_is_sent_no_trace() {
+        let target = crate::component_tests::helpers::MockServer::start_with_response(
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"content": []}}).to_string(),
+        )
+        .await;
+        let (state, issuer) = partner_a_state(json!({"points": [{"alias": "partner-a", "protocol": "mcp",
+            "allow_unauthenticated_callers": true, "target_endpoint": format!("http://{}", target.addr)}]}));
+        let token = traced_transit_token(&issuer, TOKEN_TRACE_ID);
+        let traceparent = format!("00-{TOKEN_TRACE_ID}-53995c3f42cd8ad8-01");
+
+        let (response, _) = send_to_partner_a(
+            state,
+            &[
+                ("x-transit-token", &token),
+                ("traceparent", &traceparent),
+                ("tracestate", "rojo=00f067aa0ba902b7"),
+                ("x-gateway-trace-id", TOKEN_TRACE_ID),
+            ],
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "echo", "arguments": {},
+                "_meta": {"traceparent": traceparent, "tracestate": "rojo=00f067aa0ba902b7", "progressToken": "t-1"}}}),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let received = target
+            .last_request_rx
+            .borrow()
+            .clone()
+            .expect("the target was called");
+        let trace_headers: Vec<&String> = received
+            .headers
+            .keys()
+            .filter(|name| crate::proxy::trace::is_trace_header(name))
+            .collect();
+        assert!(trace_headers.is_empty(), "the target received {trace_headers:?}");
+        let body: serde_json::Value = serde_json::from_str(&received.body).unwrap();
+        assert_eq!(body["params"]["_meta"], json!({"progressToken": "t-1"}), "{body}");
+    }
+
+    /// A Transit Point request refused before it is forwarded writes no
+    /// `transit_request_forwarded` record: one without its required transit
+    /// token, one its policy denies, and a tool call its MCP Proxy refuses
+    /// before sending it to the REST backend.
+    #[tokio::test]
+    async fn a_refused_transit_point_request_is_not_recorded_as_forwarded() {
+        let tools_list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+        let (state, _) = traced_transit_state(true);
+        let (without_token, events) = send_to_partner_a(state, &[], tools_list.clone()).await;
+        assert_eq!(without_token.status(), StatusCode::UNAUTHORIZED);
+        assert!(transit_forwarded(&events).is_empty(), "refused without a token, got {events:?}");
+
+        let (state, issuer) = traced_transit_state(true);
+        let token = traced_transit_token(&issuer, TOKEN_TRACE_ID);
+        let (denied, events) = send_to_partner_a(state, &[("x-transit-token", &token)], tools_list).await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        assert!(transit_forwarded(&events).is_empty(), "refused by its policy, got {events:?}");
+
+        let backend = crate::component_tests::helpers::MockServer::start_with_response("[]").await;
+        let directory = tempfile::tempdir().unwrap();
+        let (state, _) = partner_a_state(json!({"points": [{"alias": "partner-a", "protocol": "mcp",
+            "require_transit_token": false, "allow_unauthenticated_callers": true,
+            "target_endpoint": "proxy://drive"}]}));
+        let state = with_drive_proxy(state, directory.path(), None, &backend.url()).await;
+        let tool_call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "search_files", "arguments": {"q": "x"}}});
+        let (refused, events) = send_to_partner_a(state, &[], tool_call).await;
+        assert_eq!(refused.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(refused.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["error"]["code"], crate::mcp::errors::error_codes::INTERNAL_ERROR, "{body}");
+        assert_eq!(
+            backend
+                .request_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "Strict egress refuses the http backend"
+        );
+        assert!(transit_forwarded(&events).is_empty(), "refused by the MCP Proxy's egress, got {events:?}");
+    }
+
+    /// A Transit Point whose target is an MCP Proxy records a request its
+    /// MCP Proxy answers from its spec once.
+    #[tokio::test]
+    async fn an_mcp_proxy_transit_point_records_a_request_it_answers() {
+        let directory = tempfile::tempdir().unwrap();
+        let (state, _) = partner_a_state(json!({"points": [{"alias": "partner-a", "protocol": "mcp",
+            "require_transit_token": false, "allow_unauthenticated_callers": true,
+            "target_endpoint": "proxy://drive"}]}));
+        let state = with_drive_proxy(state, directory.path(), None, "https://drive.example").await;
+
+        let (response, events) =
+            send_to_partner_a(state, &[], json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let records = transit_forwarded(&events);
+        assert_eq!(records.len(), 1, "one transit_request_forwarded record, got {events:?}");
+        assert_eq!(records[0]["target_endpoint"], "proxy://drive");
+    }
+
+    /// A Transit Point whose target is `fabric://` records the request when it
+    /// hands it to the Fabric, whether or not the peer then answers.
+    #[tokio::test]
+    async fn a_fabric_transit_point_records_the_request_it_forwards() {
+        let (state, _) = partner_a_state(json!({"points": [{"alias": "partner-a", "protocol": "mcp",
+            "require_transit_token": false, "allow_unauthenticated_callers": true,
+            "target_endpoint": "fabric://peer-gateway/peer-surface"}]}));
+
+        let (_, events) = send_to_partner_a(
+            state,
+            &[("x-gateway-trace-id", TOKEN_TRACE_ID)],
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+        )
+        .await;
+
+        let records = transit_forwarded(&events);
+        assert_eq!(records.len(), 1, "one transit_request_forwarded record, got {events:?}");
+        assert_eq!(
+            (&records[0]["via_fabric"], &records[0]["trace_id"], &records[0]["trace_source"]),
+            (&json!(true), &json!(TOKEN_TRACE_ID), &json!("header"))
+        );
+    }
+
+    /// A Transit Point's records name the parent span and the source of the
+    /// trace it continues or starts: a verified transit token's, with the
+    /// managed agent's span as the parent when its `traceparent` names that
+    /// trace, also on a Transit Point that does not require a token; else a
+    /// new trace in the written form.
+    #[tokio::test]
+    async fn a_transit_points_records_name_the_trace_it_resolved() {
+        let traced = |decision: &crate::delegation_vault::audit::DelegationAuditEvent| {
+            (
+                decision.trace_id.clone(),
+                decision
+                    .parent_span_id
+                    .clone(),
+                decision.trace_source.clone(),
+            )
+        };
+        let (state, issuer) = traced_transit_state(true);
+        let token = traced_transit_token(&issuer, TOKEN_TRACE_ID);
+        let traceparent = format!("00-{TOKEN_TRACE_ID}-53995c3f42cd8ad8-01");
+        let decision =
+            transit_policy_decision(state, &[("x-transit-token", &token), ("traceparent", &traceparent)]).await;
+        assert_eq!(
+            traced(&decision),
+            (Some(TOKEN_TRACE_ID.to_string()), Some("53995c3f42cd8ad8".to_string()), Some("transit_token".to_string()))
+        );
+
+        let (state, issuer) = traced_transit_state(false);
+        let token = traced_transit_token(&issuer, "4BF92F35-77B3-4DA6-A3CE-929D0E0E4736");
+        let decision = transit_policy_decision(state, &[("x-transit-token", &token)]).await;
+        assert_eq!(traced(&decision), (Some(TOKEN_TRACE_ID.to_string()), None, Some("transit_token".to_string())));
+
+        let (state, _) = traced_transit_state(false);
+        let decision = transit_policy_decision(state, &[]).await;
+        let (trace_id, parent_span_id, trace_source) = traced(&decision);
+        assert_eq!((parent_span_id, trace_source), (None, Some("minted".to_string())));
+        assert!(
+            trace_id
+                .as_deref()
+                .is_some_and(|trace_id| crate::proxy::trace::TraceId::from_written(trace_id).is_ok()),
+            "a new trace id is 32 lowercase hexadecimal digits: {trace_id:?}"
+        );
+    }
+
+    /// The trace id of a transit token the Transit Point refuses reaches no
+    /// record, no response header and no log line: a token for another
+    /// surface or another Transit Point, one signed with another key, and one
+    /// that expired. Where the Transit Point does not require a token, the
+    /// request follows its trace headers instead.
+    #[tokio::test]
+    async fn a_refused_transit_tokens_trace_id_reaches_no_record_header_or_log() {
+        use crate::proxy::transit_token::{TransitTokenClaims, TransitTokenIssuer, TransitTokenKey};
+
+        const REFUSED_TRACE_ID: &str = "0af7651916cd43dd8448eb211c80319c";
+        let (_, issuer) = traced_transit_state(true);
+        let now = crate::proxy::credential_delegation::modern::now_secs().unwrap();
+        let expired: TransitTokenClaims = serde_json::from_value(json!({
+            "iss": "gw-test", "surface_id": "traced-surface", "iat": now - 600, "exp": now - 300,
+            "jti": uuid::Uuid::new_v4().to_string(), "allowed_transit_points": ["partner-a"],
+            "trace_id": REFUSED_TRACE_ID
+        }))
+        .unwrap();
+        let refused_tokens = [
+            (
+                "another surface",
+                issuer
+                    .issue("another-surface", None, None, None, None, Some(REFUSED_TRACE_ID), vec!["partner-a".into()])
+                    .unwrap(),
+            ),
+            (
+                "another Transit Point",
+                issuer
+                    .issue("traced-surface", None, None, None, None, Some(REFUSED_TRACE_ID), vec!["partner-b".into()])
+                    .unwrap(),
+            ),
+            (
+                "another key",
+                traced_transit_token(
+                    &TransitTokenIssuer::new(TransitTokenKey::generate().unwrap(), "gw-test".into()),
+                    REFUSED_TRACE_ID,
+                ),
+            ),
+            ("expired", issuer.sign(&expired).unwrap()),
+        ];
+        let mut leaks = Vec::new();
+        for requires_token in [true, false] {
+            for (why, token) in &refused_tokens {
+                let (mut state, _) = traced_transit_state(requires_token);
+                state.transit_token_issuer = Some(Arc::new(issuer.clone()));
+                let request = Request::builder()
+                    .method("POST")
+                    .uri("/outbound/mcp/partner-a")
+                    .header("content-type", "application/json")
+                    .header("accept", "application/json, text/event-stream")
+                    .header("x-transit-token", token)
+                    .header("x-gateway-trace-id", TOKEN_TRACE_ID)
+                    .body(axum::body::Body::from(
+                        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string(),
+                    ))
+                    .unwrap();
+                let logs = crate::observability::log_redact::CapturedLogs::default();
+                let logging = tracing::subscriber::set_default(
+                    tracing_subscriber::fmt()
+                        .with_writer(logs.clone())
+                        .with_max_level(tracing::Level::TRACE)
+                        .finish(),
+                );
+                let (response, events) =
+                    crate::audit::producer::capture(Box::pin(outbound_proxy_handler_with_mcp_versions(
+                        "127.0.0.1:12345"
+                            .parse()
+                            .unwrap(),
+                        state,
+                        request,
+                        crate::mcp::request_validation::MODERN_CAPABLE_POLICY,
+                    )))
+                    .await;
+                drop(logging);
+                let response = response.unwrap_or_else(|error| error.into_response());
+                for (place, text) in [
+                    ("a record", serde_json::to_string(&events).unwrap()),
+                    ("a response header", format!("{:?}", response.headers())),
+                    ("the log", logs.text()),
+                ] {
+                    if text.contains(REFUSED_TRACE_ID) {
+                        leaks.push(format!("{why}, required {requires_token}: {place}"));
+                    }
+                }
+                let traced: Vec<_> = events
+                    .iter()
+                    .map(|event| event.trace_id.as_deref())
+                    .collect();
+                if requires_token && response.status() != StatusCode::UNAUTHORIZED {
+                    leaks.push(format!("{why}, required: answered {}", response.status()));
+                }
+                if !requires_token && !traced.contains(&Some(TOKEN_TRACE_ID)) {
+                    leaks.push(format!("{why}, not required: not under its X-Gateway-Trace-Id, {traced:?}"));
+                }
+            }
+        }
+        assert!(leaks.is_empty(), "a refused token's trace id was used: {leaks:#?}");
     }
 
     // ── detect_protocol_and_operation ───────────────────────────────────────
@@ -12284,7 +12956,10 @@ mod tests {
                         .as_str()
                 )
             );
-            assert_eq!(events[0].trace_id.as_deref(), Some("test-request-id"));
+            assert_eq!(
+                events[0].trace_id, None,
+                "a caller refused before its transit token is checked is recorded under its span alone"
+            );
         }
 
         let mut admitted = context(Some("right-key"));
@@ -17011,7 +17686,7 @@ mod tests {
 
     /// A valid token sent to a Transit Point that does not require one names
     /// the caller to policy only. The claims that drive delegation, Workload
-    /// Binding, stream expiry and the trace id stay empty, as without a token.
+    /// Binding and stream expiry stay empty, as without a token.
     #[tokio::test]
     async fn an_optional_transit_token_reaches_policy_only() {
         let issuer = crate::proxy::transit_token::TransitTokenIssuer::new(
@@ -17046,7 +17721,7 @@ mod tests {
             ctx.transit_token_claims
                 .is_none()
         );
-        assert_eq!(ctx.request_id, "test-request-id");
+        assert_eq!(ctx.trace_id, "test-request-id");
         let caller = transit_caller_json(&ctx);
         assert_eq!(caller["verification"], "unverified", "{caller}");
         assert_eq!(caller["did"], "did:example:caller", "{caller}");
@@ -24256,7 +24931,7 @@ mod tests {
                         reason,
                         http_status,
                         rpc_error_code,
-                        event.trace_id == Some(ctx.request_id.clone()),
+                        event.trace_id == Some(ctx.trace_id.clone()),
                         event.surface_id == Some(ctx.surface.surface_id.clone()),
                         event.surface_variant == Some("beta".to_string()),
                     )),
@@ -24585,7 +25260,7 @@ mod tests {
                 }))
                 .unwrap(),
             );
-            let request_id = ctx.request_id.clone();
+            let request_id = ctx.trace_id.clone();
             let (sent, events) = crate::audit::producer::capture(transit_request_headers(&state, &mut ctx)).await;
             assert_eq!(sent.is_err(), refused, "{fallback}");
             let records: Vec<_> = events

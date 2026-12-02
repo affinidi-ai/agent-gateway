@@ -10,7 +10,6 @@ pub async fn trigger_cleanup_completed(
     let mut runtime_values = HashMap::new();
 
     runtime_values.insert("EVENT_TYPE".to_string(), "x402.cleanup.completed".to_string());
-    runtime_values.insert("TIMESTAMP".to_string(), chrono::Utc::now().to_rfc3339());
     runtime_values.insert("TRANSACTIONS_DELETED".to_string(), transactions_deleted.to_string());
     runtime_values.insert("RETENTION_DAYS".to_string(), retention_days.to_string());
     runtime_values.insert("SEVERITY".to_string(), "info".to_string());
