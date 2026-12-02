@@ -617,11 +617,28 @@ run_legacy_suite() {
         suite_pytest "${log}" "${out}/junit-capabilities.xml" tests/optional/capabilities/ "${common[@]}"
 }
 
+# The probes run first. The suite sends JSON-RPC to the URL the agent card
+# gives, so probes.py exits 3 when the card fetched from the target gives no
+# JSON-RPC URL, or one that does not lead to the target, and the suite is then
+# not run: its results would be those of whatever that URL reaches.
 run_suite() {
     local name="$1" url="$2" log="${LOGS}/suite-${1}.log" out="${RESULTS}/${1}" ran=true
+    local probes_log="${LOGS}/probes-${1}.log" probes_status=0
     shift 2
     mkdir -p "${out}"
     : > "${log}"
+    "${SUITE_PYTHON}" "${HERE}/probes.py" --a2a-version "${A2A_VERSION}" --url "${url}" --out "${out}/probes.json" \
+        > "${probes_log}" 2>&1 || probes_status=$?
+    if [[ ${probes_status} -ne 0 ]]; then
+        tail -20 "${probes_log}"
+        if [[ ${probes_status} -eq 3 ]]; then
+            record FAIL "suite ${name}: not run, the agent card does not lead to ${url} (log: $(relative "${probes_log}"))"
+        else
+            record FAIL "suite ${name}: probes did not run (log: $(relative "${probes_log}"))"
+        fi
+        FAILED=true
+        return
+    fi
     if [[ "${A2A_VERSION}" == "1.0" ]]; then
         run_modern_suite "${url}" "${log}" "${out}" "$@" || ran=false
     else
@@ -630,13 +647,6 @@ run_suite() {
     if [[ "${ran}" != true ]]; then
         tail -40 "${log}"
         record FAIL "suite ${name}: the suite did not run to the end (log: $(relative "${log}"))"
-        FAILED=true
-        return
-    fi
-    if ! "${SUITE_PYTHON}" "${HERE}/probes.py" --a2a-version "${A2A_VERSION}" --url "${url}" --out "${out}/probes.json" \
-        > "${LOGS}/probes-${name}.log" 2>&1; then
-        tail -20 "${LOGS}/probes-${name}.log"
-        record FAIL "suite ${name}: probes did not run (log: $(relative "${LOGS}/probes-${name}.log"))"
         FAILED=true
         return
     fi
@@ -669,9 +679,10 @@ rm -rf "${RUN}"
 mkdir -p "${LOGS}" "${RESULTS}"
 RUN_CREATED=true
 
-# 2. Harness self-tests: the scoring, the Direct Line stand-in and the checks on
-# the folder a gateway env replaces and the URLs it forwards to have to be right
-# before a run relies on them.
+# 2. Harness self-tests: the scoring, the Direct Line stand-in, the checks on
+# the folder a gateway env replaces and the URLs it forwards to, and the check
+# that an agent card leads to its target have to be right before a run relies
+# on them.
 if "${PYTHON}" -m unittest discover -s "${HERE}" -p 'test_*.py' > "${LOGS}/self-test.log" 2>&1; then
     record PASS "self-test: $(grep -E '^Ran ' "${LOGS}/self-test.log")"
 else

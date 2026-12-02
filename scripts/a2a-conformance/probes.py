@@ -11,6 +11,13 @@
 check_results.py scores these with the suite's own results. Run with the
 TCK's interpreter: it needs httpx and grpcio. --a2a-version picks the method
 name, the version header and the agent card shape of that A2A version.
+
+The 1.0 suite sends JSON-RPC to the URL the agent card gives, not to --url, and
+so do more than half of the tests of the 0.3 suite. So before any probe, every
+URL the card fetched from --url gives for JSON-RPC must be --url or a path
+under it. If one is not, or the card gives none, nothing is probed or written
+and the exit status is 3: those calls would not go through the entry point
+under test.
 """
 
 import argparse
@@ -18,12 +25,15 @@ import json
 import uuid
 
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import grpc
 import httpx
 
 TIMEOUT = httpx.Timeout(5.0)
 GRPC_READY_SECONDS = 3
+OFF_ENTRY_POINT = 3
+NO_JSONRPC_INTERFACE = 'the agent card lists no JSONRPC interface'
 # A2A 0.3 callers send no A2A-Version header and spell the method tasks/get.
 DIALECTS = {
     '1.0': {'headers': {'A2A-Version': '1.0'}, 'get_task': 'GetTask'},
@@ -89,10 +99,37 @@ def interfaces(card: dict) -> list[tuple[str, str]]:
     return list(dict.fromkeys(listed))
 
 
+def leads_to(url: object, entry_point: str) -> bool:
+    """Whether a call to the URL arrives at the entry point: its scheme, host and port, and its path or one under it."""
+    try:
+        there, here = urlsplit(url), urlsplit(entry_point)
+        same_address = (there.scheme, there.hostname, there.port) == (here.scheme, here.hostname, here.port)
+        return same_address and f'{there.path.rstrip("/")}/'.startswith(f'{here.path.rstrip("/")}/')
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def entry_point_fault(card: object, entry_point: str) -> str:
+    """Why JSON-RPC calls that follow the card would not reach the entry point it was fetched from; empty when they would."""
+    try:
+        urls = [url for binding, url in interfaces(card) if binding == 'JSONRPC']
+    except (AttributeError, TypeError):
+        return 'the agent card does not have the shape of an agent card'
+    if not urls:
+        return NO_JSONRPC_INTERFACE
+    elsewhere = list(dict.fromkeys(repr(url) for url in urls if not leads_to(url, entry_point)))
+    if not elsewhere:
+        return ''
+    return (
+        f'the agent card gives {", ".join(elsewhere)} for JSON-RPC, which is not {entry_point} or a path under it: '
+        'calls that follow the card would not go through that entry point'
+    )
+
+
 def trailing_slash(card: dict) -> tuple[bool, str]:
     urls = [url for binding, url in interfaces(card) if binding == 'JSONRPC']
     if not urls:
-        return False, 'the agent card lists no JSONRPC interface'
+        return False, NO_JSONRPC_INTERFACE
     bare = urls[0].rstrip('/')
     plain, with_slash = get_task(bare), get_task(f'{bare}/')
     return plain[0] and with_slash[0], f'without slash: {plain[1]}; with slash: {with_slash[1]}'
@@ -124,6 +161,10 @@ def main() -> None:
     dialect = DIALECTS[args.a2a_version]
 
     card = httpx.get(f'{args.url.rstrip("/")}/.well-known/agent-card.json', timeout=TIMEOUT).raise_for_status().json()
+    fault = entry_point_fault(card, args.url)
+    if fault:
+        print(f'FAIL  {fault}')
+        raise SystemExit(OFF_ENTRY_POINT)
     results = []
     for test, probe in PROBES.items():
         passed, message = probe(card)

@@ -98,10 +98,11 @@ Both run on the JSON-RPC binding only, the one binding the gateway serves.
    by a killed run is replaced once its PID no longer runs the harness. The
    harness never stops a process it did not start. The previous run's outputs
    are removed only after every check passes.
-2. **Self-tests.** `test_check_results.py`, `test_directline.py` and
-   `test_env.py` run first: the scoring, the Direct Line stand-in and the
-   checks on the folder a gateway env replaces and the URLs it forwards to
-   have to be right before a run relies on them.
+2. **Self-tests.** `test_check_results.py`, `test_directline.py`,
+   `test_env.py` and `test_probes.py` run first: the scoring, the Direct Line
+   stand-in, the checks on the folder a gateway env replaces and the URLs it
+   forwards to, and the check that an agent card leads to its target have to
+   be right before a run relies on them.
 3. **Pinned dependencies.** Fetches the suite, restores its checkout to the
    pinned commit with nothing else in it, and installs the suite's packages and
    the test agent's packages into their own virtual environments.
@@ -207,6 +208,18 @@ says so in its `reason`:
   JSON-RPC with and without a trailing slash.
 - `harness.agent_card::interfaces_are_served`: every interface the agent card
   lists answers in the binding it names.
+
+`probes.py` runs before the suite on each target and first checks where the
+agent card leads. The 1.0 suite sends JSON-RPC to the URL the card gives, not
+to the URL it was started with, and so do more than half of the tests of the
+0.3 suite. So every URL the card fetched from a target gives for JSON-RPC must
+have the target's scheme, host and port, and the target's path or one under it
+(the A2A proxy's card gives `<target>/rpc`), and the card must give one. If
+not, the suite is not run on that target and the run fails with
+`the agent card does not lead to <url>`. Without this check a card rewrite
+that left the test agent's own URL in place would send the suite past the
+gateway, and the target would score like the direct run. The other bindings
+are not held to this, since the suite never calls them.
 
 ## Baselines
 
