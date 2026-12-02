@@ -9,8 +9,9 @@
 //!   header presented on the Transit Point call itself.
 //!
 //! In both cases the operator-configured `caller_context_fields` allowlist is
-//! the disclosure boundary: only configured top-level claim names are copied,
-//! and their values are copied verbatim (any JSON value). A configured claim
+//! the disclosure boundary: only the configured claims, named by top-level
+//! name or dot path, are copied, each under the entry as written, and their
+//! values are copied verbatim (any JSON value). A configured claim
 //! that is missing from the source is simply omitted — never emitted as a null
 //! or empty placeholder. GW2 policy decides whether a route strictly requires a
 //! particular field.
@@ -41,12 +42,6 @@ pub struct CapturedCallerContext {
 /// Failure capturing caller context.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CallerContextCaptureError {
-    /// An allowlist entry used nested-path (`a.b`) syntax, which is out of
-    /// scope in v1 (top-level claim names only).
-    #[error(
-        "caller_context_fields entry '{name}' uses nested path syntax; only top-level claim names are supported in v1"
-    )]
-    NestedClaim { name: String },
     /// The `Authorization` header was not a usable `Bearer <jwt>` value.
     #[error("bearer JWT is malformed: {reason}")]
     MalformedBearerJwt { reason: String },
@@ -58,22 +53,36 @@ pub enum CallerContextCaptureError {
     NotDidAuthenticated { actual: &'static str },
 }
 
-/// Copy the allowlisted entries out of a source claim object. Missing entries
-/// are omitted; values are copied as-is. Rejects nested-path allowlist entries.
+/// The value an allowlist entry names in `claims`: the top-level claim whose
+/// name is the whole entry, or else the value at the entry's dot path through
+/// nested objects. Arrays are not indexed, so a path stops at one.
+pub(crate) fn claim_at_path<'a>(
+    claims: &'a Map<String, Value>,
+    entry: &str,
+) -> Option<&'a Value> {
+    if let Some(value) = claims.get(entry) {
+        return Some(value);
+    }
+    let mut segments = entry.split('.');
+    let mut current = claims.get(segments.next()?)?;
+    for segment in segments {
+        current = current
+            .as_object()?
+            .get(segment)?;
+    }
+    Some(current)
+}
+
+/// Copy the allowlisted entries out of a source claim object, each under the
+/// entry as written. Missing entries are omitted; values are copied as-is.
 fn select_allowlisted(
     source: &Map<String, Value>,
     allowlist: &[String],
-) -> Result<Map<String, Value>, CallerContextCaptureError> {
-    let mut out = Map::new();
-    for name in allowlist {
-        if name.contains('.') {
-            return Err(CallerContextCaptureError::NestedClaim { name: name.clone() });
-        }
-        if let Some(value) = source.get(name) {
-            out.insert(name.clone(), value.clone());
-        }
-    }
-    Ok(out)
+) -> Map<String, Value> {
+    allowlist
+        .iter()
+        .filter_map(|entry| claim_at_path(source, entry).map(|value| (entry.clone(), value.clone())))
+        .collect()
 }
 
 /// Capture caller context from an already-validated transit token.
@@ -81,7 +90,7 @@ pub fn capture_from_transit_token(
     claims: &TransitTokenClaims,
     allowlist: &[String],
 ) -> Result<CapturedCallerContext, CallerContextCaptureError> {
-    let fields = select_allowlisted(&claims.caller_context_fields, allowlist)?;
+    let fields = select_allowlisted(&claims.caller_context_fields, allowlist);
     Ok(CapturedCallerContext {
         fields,
         user_hash: claims
@@ -102,7 +111,7 @@ pub fn capture_from_bearer_jwt(
     allowlist: &[String],
 ) -> Result<CapturedCallerContext, CallerContextCaptureError> {
     let claims = decode_bearer_jwt_claims(authorization)?;
-    let fields = select_allowlisted(&claims, allowlist)?;
+    let fields = select_allowlisted(&claims, allowlist);
     Ok(CapturedCallerContext {
         fields,
         user_hash: None,
@@ -124,7 +133,7 @@ pub fn capture_from_verified_claims(
             .as_object()
             .unwrap_or(&empty),
         allowlist,
-    )?;
+    );
     Ok(CapturedCallerContext {
         fields,
         user_hash: None,
@@ -143,8 +152,7 @@ pub fn capture_from_verified_claims(
 /// so it lines up with the delegation-vault key. When `"did"` appears on the
 /// operator-configured allowlist the DID is copied into `fields.did`; every
 /// other allowlist entry is silently dropped (DID Auth carries no additional
-/// claims). Rejects nested-path allowlist entries; fails closed when the
-/// request is not DID-authenticated.
+/// claims). Fails closed when the request is not DID-authenticated.
 pub fn capture_from_did(
     identity: &crate::source_auth::AuthenticatedIdentity,
     allowlist: &[String],
@@ -159,7 +167,7 @@ pub fn capture_from_did(
     };
     let mut source_claims = Map::new();
     source_claims.insert("did".to_string(), Value::String(did.clone()));
-    let fields = select_allowlisted(&source_claims, allowlist)?;
+    let fields = select_allowlisted(&source_claims, allowlist);
     let user_hash = identity.principal_hash(tenant_id);
     Ok(CapturedCallerContext {
         fields,
@@ -434,11 +442,91 @@ mod tests {
         assert_eq!(captured.fields["org"], serde_json::json!({ "id": "acme", "tier": 3 }));
     }
 
+    fn verified_claims_fields(
+        claims: Value,
+        allowlist: &[&str],
+    ) -> Map<String, Value> {
+        let allowlist: Vec<String> = allowlist
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        capture_from_verified_claims(&claims, &allowlist)
+            .unwrap()
+            .fields
+    }
+
     #[test]
-    fn transit_token_rejects_nested_path_allowlist() {
-        let claims = token_with_context(Map::new(), None);
-        let err = capture_from_transit_token(&claims, &["profile.email".to_string()]).unwrap_err();
-        assert_eq!(err, CallerContextCaptureError::NestedClaim { name: "profile.email".into() });
+    fn a_claim_path_selects_only_the_nested_value_under_the_path_as_written() {
+        let fields = verified_claims_fields(
+            serde_json::json!({ "realm_access": { "roles": ["editor"], "internal": 1 } }),
+            &["realm_access.roles"],
+        );
+
+        assert_eq!(Value::Object(fields), serde_json::json!({ "realm_access.roles": ["editor"] }));
+    }
+
+    #[test]
+    fn a_top_level_claim_named_by_the_whole_entry_is_taken_before_the_path() {
+        let fields = verified_claims_fields(
+            serde_json::json!({
+                "https://example.com/roles": ["admin"],
+                "a.b": "literal",
+                "a": { "b": "nested" }
+            }),
+            &["https://example.com/roles", "a.b"],
+        );
+
+        assert_eq!(fields["https://example.com/roles"], serde_json::json!(["admin"]));
+        assert_eq!(fields["a.b"], serde_json::json!("literal"));
+    }
+
+    #[test]
+    fn a_claim_path_that_finds_nothing_is_left_out() {
+        let fields = verified_claims_fields(
+            serde_json::json!({
+                "realm_access": { "roles": ["editor"] },
+                "groups": [{ "name": "eng" }],
+                "plain": "text"
+            }),
+            &["realm_access.missing", "nope.a", "groups.0.name", "plain.x", "realm_access.roles.x"],
+        );
+
+        assert!(fields.is_empty(), "nothing found means nothing sent, got: {fields:?}");
+    }
+
+    #[test]
+    fn a_claim_path_ending_at_an_array_or_object_copies_it_whole() {
+        let fields = verified_claims_fields(
+            serde_json::json!({ "org": { "groups": [{ "name": "eng" }], "meta": { "tier": 3 } } }),
+            &["org.groups", "org.meta"],
+        );
+
+        assert_eq!(fields["org.groups"], serde_json::json!([{ "name": "eng" }]));
+        assert_eq!(fields["org.meta"], serde_json::json!({ "tier": 3 }));
+    }
+
+    #[test]
+    fn overlapping_claim_entries_are_each_carried() {
+        let fields = verified_claims_fields(
+            serde_json::json!({ "realm_access": { "roles": ["editor"] } }),
+            &["realm_access", "realm_access.roles"],
+        );
+
+        assert_eq!(fields["realm_access"], serde_json::json!({ "roles": ["editor"] }));
+        assert_eq!(fields["realm_access.roles"], serde_json::json!(["editor"]));
+    }
+
+    #[test]
+    fn transit_token_carries_a_claim_path_value() {
+        let mut src = Map::new();
+        src.insert("realm_access.roles".to_string(), serde_json::json!(["editor"]));
+        src.insert("email".to_string(), serde_json::json!("alice@example.test"));
+        let claims = token_with_context(src, Some("hash-1"));
+
+        let captured = capture_from_transit_token(&claims, &["realm_access.roles".to_string()]).unwrap();
+
+        assert_eq!(captured.fields.len(), 1);
+        assert_eq!(captured.fields["realm_access.roles"], serde_json::json!(["editor"]));
     }
 
     // ── Bearer JWT source ────────────────────────────────────────────────────
@@ -489,11 +577,11 @@ mod tests {
     }
 
     #[test]
-    fn bearer_jwt_rejects_nested_path_allowlist() {
-        let jwt = make_jwt(serde_json::json!({ "sub": "alice" }));
+    fn bearer_jwt_reads_a_claim_path() {
+        let jwt = make_jwt(serde_json::json!({ "profile": { "email": "alice@example.test" } }));
         let auth = format!("Bearer {jwt}");
-        let err = capture_from_bearer_jwt(&auth, &["a.b".to_string()]).unwrap_err();
-        assert_eq!(err, CallerContextCaptureError::NestedClaim { name: "a.b".into() });
+        let captured = capture_from_bearer_jwt(&auth, &["profile.email".to_string()]).unwrap();
+        assert_eq!(captured.fields["profile.email"], serde_json::json!("alice@example.test"));
     }
 
     #[test]
@@ -553,12 +641,12 @@ mod tests {
     }
 
     #[test]
-    fn did_source_rejects_nested_path_allowlist() {
+    fn did_source_finds_nothing_under_a_claim_path() {
         let identity = crate::source_auth::AuthenticatedIdentity::DidAuth {
             did: "did:example:carol".to_string(),
         };
-        let err = capture_from_did(&identity, &["a.b".to_string()], None).unwrap_err();
-        assert_eq!(err, CallerContextCaptureError::NestedClaim { name: "a.b".into() });
+        let captured = capture_from_did(&identity, &["did.x".to_string()], None).unwrap();
+        assert!(captured.fields.is_empty());
     }
 
     #[test]

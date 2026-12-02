@@ -24,7 +24,7 @@ export type WorkloadBindingCallerSource = 'transit_token' | 'authorization_beare
 export interface WorkloadBindingFormConfig {
   enabled: boolean;
   caller_source: WorkloadBindingCallerSource;
-  /** Operator-configured allowlist of top-level caller claim names. */
+  /** Operator-configured allowlist of caller claim names and dot paths. */
   caller_context_fields: string[];
   /** Chain a caller-supplied VC/VP into the binding VP. */
   chain_caller_credentials: boolean;
@@ -107,10 +107,13 @@ export interface WorkloadBindingValidationError {
   message: string;
 }
 
+/** The longest caller field the gateway accepts, in characters. */
+const MAX_CALLER_FIELD_LENGTH = 128;
+
 /**
  * Validate the caller allowlist, mirroring the backend
- * `WorkloadBindingConfig::validate`: reject blank, duplicate, and nested-path
- * (`a.b`) claim names. Aliasing and masking are out of scope in v1.
+ * `WorkloadBindingConfig::validate`: reject blank, duplicate and over-long
+ * entries, and claim paths with an empty segment (`a..b`, `.a`, `a.`).
  */
 export function validateWorkloadBinding(
   config: WorkloadBindingFormConfig | null | undefined
@@ -127,10 +130,17 @@ export function validateWorkloadBinding(
       });
       continue;
     }
-    if (name.includes('.')) {
+    if ([...name].length > MAX_CALLER_FIELD_LENGTH) {
       errors.push({
         field: 'caller_context_fields',
-        message: `Caller field '${name}' uses nested path syntax; only top-level claim names are supported`,
+        message: `Caller field '${name}' is longer than ${MAX_CALLER_FIELD_LENGTH} characters`,
+      });
+      continue;
+    }
+    if (name.split('.').some(segment => segment.length === 0)) {
+      errors.push({
+        field: 'caller_context_fields',
+        message: `Caller field '${name}' has an empty path segment`,
       });
       continue;
     }

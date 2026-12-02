@@ -17774,7 +17774,8 @@ pub(crate) fn source_auth_user_hash(
 /// Builds the union of all Transit Points' `workload_binding.caller_context_fields`
 /// allowlists (only those with `caller_source = transit_token` and `enabled = true`),
 /// then populates from the authenticated identity's JWT claims (only `JwtBearer`
-/// carries claims today). The TP side re-filters per its own allowlist via
+/// carries claims today), each entry read as a claim name or dot path and keyed
+/// by the entry as written. The TP side re-filters per its own allowlist via
 /// `select_allowlisted`, so a superset in the token is safe. The Fabric receive
 /// path calls it with the caller its own surface verified.
 pub(crate) fn compute_transit_token_caller_context(
@@ -17805,7 +17806,7 @@ pub(crate) fn compute_transit_token_caller_context(
         .map(|claims| {
             let mut map = serde_json::Map::new();
             for name in &union_allowlist {
-                if let Some(value) = claims.get(*name) {
+                if let Some(value) = crate::proxy::workload_binding::claim_at_path(claims, name) {
                     map.insert((*name).to_string(), value.clone());
                 }
             }
@@ -24469,6 +24470,43 @@ allow if {
             "target": target
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn the_transit_token_carries_a_claim_path_under_the_path_as_written() {
+        let surface: crate::config::agent_surface::AgentSurface = serde_json::from_value(serde_json::json!({
+            "surface_id": "bound", "name": "Bound",
+            "access_point": {"listen_address": "https://gateway.example", "route": "/a2a", "protocol": "a2a"},
+            "target": {"endpoint": "https://agent.example/a2a"},
+            "transit": {"points": [{
+                "alias": "alpha",
+                "target_endpoint": "https://partner.example/mcp",
+                "protocol": "mcp",
+                "workload_binding": {
+                    "enabled": true,
+                    "caller_source": "transit_token",
+                    "caller_context_fields": ["realm_access.roles", "sub", "missing.path"]
+                }
+            }]}
+        }))
+        .unwrap();
+        let caller = crate::source_auth::AuthenticatedIdentity::JwtBearer {
+            strategy_id: None,
+            principal_claim: "sub".to_string(),
+            subject: "alice".to_string(),
+            claims: serde_json::json!({
+                "sub": "alice",
+                "realm_access": {"roles": ["editor"], "internal": "not-disclosed"}
+            }),
+            verification: Default::default(),
+        };
+
+        let fields = super::compute_transit_token_caller_context(&surface, Some(&caller));
+
+        assert_eq!(
+            serde_json::Value::Object(fields),
+            serde_json::json!({"realm_access.roles": ["editor"], "sub": "alice"})
+        );
     }
 
     mod target_workload_binding {

@@ -578,6 +578,10 @@ pub struct SurfaceTransitPointConfig {
     /// The managed agent's identity is the DID of the client certificate the
     /// Transit Point's caller presented (`from_mtls` with no `certificate_id`).
     pub identity_from_caller_certificate: bool,
+    /// The caller claims the Transit Point's Workload Binding carries from the
+    /// transit token (`workload_binding.caller_context_fields`); none means no
+    /// Workload Binding.
+    pub bound_caller_claims: Vec<String>,
 }
 
 /// The outbound listener serves https with `server_certificate_pem` and asks each caller for a
@@ -618,6 +622,7 @@ impl SurfaceTransitPointConfig {
             identity_from_caller_api_key: false,
             identity_from_jwt_claim: None,
             identity_from_caller_certificate: false,
+            bound_caller_claims: Vec::new(),
         }
     }
 }

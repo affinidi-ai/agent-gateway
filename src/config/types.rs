@@ -1120,7 +1120,7 @@ pub fn find_unresolved_outbound_transit_points(
 ///
 /// The v1 Transit Point-scoped shape sources caller context from a single
 /// [`CallerContextSource`] and copies an operator-configured allowlist of
-/// top-level caller claim names (`caller_context_fields`) verbatim into the
+/// caller claim names and paths (`caller_context_fields`) verbatim into the
 /// transit token / workload-binding VP. `agent_fields` optionally filters the
 /// agent extension fields included in the binding.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1140,11 +1140,12 @@ pub struct WorkloadBindingConfig {
     #[serde(default)]
     pub caller_source: CallerContextSource,
 
-    /// Operator-configured allowlist of top-level caller claim names copied
-    /// verbatim (output name == source name) from the selected caller-context
-    /// source into the transit token and the workload-binding VP. Nested path
-    /// extraction and aliasing are intentionally out of scope in v1; the
-    /// selected claim value may be any JSON value.
+    /// Operator-configured allowlist of caller claims copied verbatim from the
+    /// selected caller-context source into the transit token and the
+    /// workload-binding VP, each under the entry as written. An entry names a
+    /// top-level claim, or a dot path (`realm_access.roles`) into nested
+    /// objects when no top-level claim has the whole entry as its name. The
+    /// selected claim value may be any JSON value; aliasing is not supported.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub caller_context_fields: Vec<String>,
 
@@ -1192,20 +1193,25 @@ pub enum WorkloadBindingValidationError {
     /// A `caller_context_fields` entry appeared more than once.
     #[error("caller_context_fields contains duplicate claim name '{name}'")]
     Duplicate { name: String },
-    /// A `caller_context_fields` entry used nested-path (`a.b`) syntax, which
-    /// is out of scope in v1 (top-level claim names only).
-    #[error(
-        "caller_context_fields entry '{name}' uses nested path syntax; only top-level claim names are supported in v1"
-    )]
-    Nested { name: String },
+    /// A `caller_context_fields` claim path has an empty segment (`a..b`,
+    /// `.a`, `a.`).
+    #[error("caller_context_fields entry '{name}' has an empty path segment")]
+    EmptySegment { name: String },
+    /// A `caller_context_fields` entry is longer than
+    /// [`MAX_CALLER_CONTEXT_FIELD_LEN`] characters.
+    #[error("caller_context_fields entry '{name}' is longer than {MAX_CALLER_CONTEXT_FIELD_LEN} characters")]
+    TooLong { name: String },
 }
 
+/// The longest `caller_context_fields` entry a save accepts, in characters.
+pub const MAX_CALLER_CONTEXT_FIELD_LEN: usize = 128;
+
 impl WorkloadBindingConfig {
-    /// Validate the Transit Point-scoped caller allowlist: reject blank claim
-    /// names, duplicate claim names, and nested-path syntax. The output field
-    /// name always equals the source claim name in v1, so there is nothing to
-    /// validate for aliasing (aliasing objects are rejected at deserialization
-    /// because `caller_context_fields` is a plain string list).
+    /// Validate the Transit Point-scoped caller allowlist: reject blank,
+    /// duplicate and over-long entries, and claim paths with an empty segment.
+    /// The output field name always equals the configured entry, so there is
+    /// nothing to validate for aliasing (aliasing objects are rejected at
+    /// deserialization because `caller_context_fields` is a plain string list).
     pub fn validate(&self) -> Result<(), WorkloadBindingValidationError> {
         let mut seen = std::collections::HashSet::with_capacity(
             self.caller_context_fields
@@ -1216,8 +1222,14 @@ impl WorkloadBindingConfig {
             if trimmed.is_empty() {
                 return Err(WorkloadBindingValidationError::Blank);
             }
-            if trimmed.contains('.') {
-                return Err(WorkloadBindingValidationError::Nested { name: name.clone() });
+            if trimmed.chars().count() > MAX_CALLER_CONTEXT_FIELD_LEN {
+                return Err(WorkloadBindingValidationError::TooLong { name: name.clone() });
+            }
+            if trimmed
+                .split('.')
+                .any(str::is_empty)
+            {
+                return Err(WorkloadBindingValidationError::EmptySegment { name: name.clone() });
             }
             if !seen.insert(trimmed.to_string()) {
                 return Err(WorkloadBindingValidationError::Duplicate { name: trimmed.to_string() });
@@ -4661,12 +4673,50 @@ mod workload_binding_config_tests {
     }
 
     #[test]
-    fn workload_binding_rejects_nested_path_syntax() {
-        let wb: WorkloadBindingConfig = serde_json::from_value(json!({
-            "caller_context_fields": ["profile.email"]
-        }))
-        .unwrap();
-        assert_eq!(wb.validate().unwrap_err(), WorkloadBindingValidationError::Nested { name: "profile.email".into() });
+    fn workload_binding_accepts_claim_paths_and_dotted_claim_names() {
+        let long_dotted_name = format!("https://tenant.eu.auth.example.com/{}", "a.".repeat(40) + "roles");
+        assert!(
+            long_dotted_name
+                .chars()
+                .count()
+                <= 128
+        );
+        let wb = WorkloadBindingConfig {
+            caller_context_fields: vec!["realm_access.roles".into(), "profile.email".into(), long_dotted_name],
+            ..Default::default()
+        };
+        assert_eq!(wb.validate(), Ok(()));
+    }
+
+    #[test]
+    fn workload_binding_rejects_a_claim_path_with_an_empty_segment() {
+        for entry in ["realm_access..roles", ".roles", "realm_access.", "."] {
+            let wb = WorkloadBindingConfig {
+                caller_context_fields: vec![entry.into()],
+                ..Default::default()
+            };
+            assert_eq!(
+                wb.validate(),
+                Err(WorkloadBindingValidationError::EmptySegment { name: entry.into() }),
+                "{entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn workload_binding_rejects_a_claim_entry_over_128_characters() {
+        let at_limit = "a".repeat(128);
+        let over_limit = "a".repeat(129);
+        let ok = WorkloadBindingConfig {
+            caller_context_fields: vec![at_limit],
+            ..Default::default()
+        };
+        assert_eq!(ok.validate(), Ok(()));
+        let refused = WorkloadBindingConfig {
+            caller_context_fields: vec![over_limit.clone()],
+            ..Default::default()
+        };
+        assert_eq!(refused.validate(), Err(WorkloadBindingValidationError::TooLong { name: over_limit }));
     }
 
     #[test]

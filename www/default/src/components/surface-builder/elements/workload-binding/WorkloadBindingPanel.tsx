@@ -139,10 +139,26 @@ const WorkloadBindingPanel: React.FC<ConfigPanelProps> = ({
           </div>
 
           <div className="config-section">
-            <label>Caller field allowlist</label>
+            <label className="d-flex align-items-center gap-1">
+              Caller field allowlist
+              <FieldHelp
+                testId="field-help-workload-binding-caller-field-allowlist"
+                ariaLabel="About Caller field allowlist"
+              >
+                <p>
+                  Only these caller claims are copied into the binding and passed on; every other
+                  claim stays behind.
+                </p>
+                <p>
+                  A dot path such as <code>realm_access.roles</code> reads a claim nested inside
+                  another. A top-level claim whose name is the whole entry is taken first, arrays
+                  are copied whole rather than indexed, and an entry that finds nothing is left out.
+                </p>
+              </FieldHelp>
+            </label>
             <Form.Text className="text-muted d-block mb-2" style={{ fontSize: '10px' }}>
-              Only these top-level caller claims are copied into the binding. Leave empty to bind no
-              caller claims (agent identity only). Nested paths (<code>a.b</code>) are not allowed.
+              Claim names or dot paths (<code>realm_access.roles</code>); empty binds no caller
+              claims.
             </Form.Text>
 
             {callerFields.length > 0 && (
@@ -175,7 +191,7 @@ const WorkloadBindingPanel: React.FC<ConfigPanelProps> = ({
               <Form.Control
                 size="sm"
                 type="text"
-                placeholder="Claim name (e.g. sub)"
+                placeholder="Claim name or path (e.g. sub, realm_access.roles)"
                 value={draft}
                 data-testid="workload-binding-add-field-input"
                 isInvalid={!!errorByField?.caller_context_fields}

@@ -485,7 +485,7 @@ fn surface_spec_mut<'a>(
         .unwrap_or_else(|| panic!("surface '{surface_name}' not found in gateway {gw_index} plan"))
 }
 
-fn transit_point_spec_mut<'a>(
+pub(crate) fn transit_point_spec_mut<'a>(
     world: &'a mut G2gWorld,
     transit_point: &str,
 ) -> &'a mut TransitPointSpec {
@@ -842,6 +842,15 @@ pub async fn surface_requires_api_key(
         secret_id,
         valid_key,
     });
+}
+
+#[given(regex = r#"^surface "([^"]+)" requires "JWT Bearer" source authentication$"#)]
+pub async fn surface_requires_jwt_bearer(
+    world: &mut G2gWorld,
+    surface_name: String,
+) {
+    let (_, surface_id) = world.surface(&surface_name);
+    surface_spec_mut(world, &surface_name).caller_jwt_audience = Some(format!("https://{surface_id}.g2g-bdd.example"));
 }
 
 #[given(expr = "surface {string} is stored as a legacy surface")]

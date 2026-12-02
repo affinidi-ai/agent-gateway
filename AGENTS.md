@@ -171,6 +171,12 @@ the base path. See _Surface Builder_ in
 [`www/default/AGENTS.md`](www/default/AGENTS.md#surface-builder) and _Transit Point listen paths_
 in [`docs/CONFIGURATION_REFERENCE.md`](docs/CONFIGURATION_REFERENCE.md#transit-point-listen-paths).
 
+The Surface Builder's Workload Binding caller field allowlist takes claim names or dot paths into
+nested claims (`realm_access.roles`) and refuses blank, duplicate and over-long fields and paths
+with an empty segment, as the gateway's save does; see _Surface Builder_ in
+[`www/default/AGENTS.md`](www/default/AGENTS.md#surface-builder) and
+[`docs/SOURCE_AUTH.md`](docs/SOURCE_AUTH.md#workload-binding-caller-claims).
+
 The Surface Builder palette offers the A2A Transit Point only on A2A and AP2 surfaces and the MCP
 Transit Point only on MCP surfaces; existing Transit Points stay editable; see _Surface Builder_ in
 [`www/default/AGENTS.md`](www/default/AGENTS.md#surface-builder).

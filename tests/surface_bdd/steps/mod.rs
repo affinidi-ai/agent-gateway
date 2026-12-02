@@ -48,3 +48,4 @@ pub mod trust_agent_security_records;
 pub mod trust_agent_signing;
 pub mod trust_agent_signing_results;
 pub mod when;
+pub mod workload_binding;

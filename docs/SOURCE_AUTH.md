@@ -1030,6 +1030,19 @@ a Transit Point that trusts the Access Point's issuer for the same subjects reac
 those users consented to, while a JWT from another issuer, or an API key secret named like a
 JWT subject, is another caller with grants of its own.
 
+#### Workload Binding caller claims
+
+Each `caller_context_fields` entry names one claim to bind. A claim whose name is the whole
+entry is taken first, so a namespaced claim such as `https://example.com/roles` is selected by its
+name. Otherwise a dot path such as `realm_access.roles` walks into nested objects; arrays are not
+indexed, so a path may end at an array, copied whole, but not pass through one. The value, of any
+JSON type, is carried under the entry exactly as written (`fields["realm_access.roles"]`), and an
+entry that finds nothing is left out rather than sent empty. A save refuses a blank or duplicate
+entry, one longer than 128 characters, and a path with an empty segment (`a..b`, `.a`, `a.`).
+A release before claim paths reads each entry only as a whole top-level claim name: it leaves a
+path into nested claims out of the transit token and Transit Point policy input, and binds no
+caller context at all into the workload-binding VP of a binding whose list holds a dotted entry.
+
 ### Reachable from other hosts
 
 A Transit Point is reachable from other hosts when its outbound listener binds an address
