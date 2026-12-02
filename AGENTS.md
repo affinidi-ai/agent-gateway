@@ -172,8 +172,9 @@ the base path. See _Surface Builder_ in
 in [`docs/CONFIGURATION_REFERENCE.md`](docs/CONFIGURATION_REFERENCE.md#transit-point-listen-paths).
 
 The Surface Builder's Workload Binding caller field allowlist takes claim names or dot paths into
-nested claims (`realm_access.roles`) and refuses blank, duplicate and over-long fields and paths
-with an empty segment, as the gateway's save does; see _Surface Builder_ in
+nested claims (`realm_access.roles`) and refuses blank, duplicate and over-long fields, whitespace
+around a path segment and paths with an empty segment, as the gateway's save does; see _Surface
+Builder_ in
 [`www/default/AGENTS.md`](www/default/AGENTS.md#surface-builder) and
 [`docs/SOURCE_AUTH.md`](docs/SOURCE_AUTH.md#workload-binding-caller-claims).
 

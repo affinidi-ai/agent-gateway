@@ -166,11 +166,26 @@ describe('workload-binding config converters', () => {
 
     it('rejects a caller field over 128 characters', () => {
       expect(validateWorkloadBinding(base(['a'.repeat(128)]))).toEqual([]);
-      const errs = validateWorkloadBinding(base(['a'.repeat(129)]));
+      const errs = validateWorkloadBinding(base(['a'.repeat(128) + 'b'.repeat(5000)]));
       expect(errs).toHaveLength(1);
       expect(errs[0].message).toBe(
-        `Caller field '${'a'.repeat(129)}' is longer than 128 characters`
+        `Caller field '${'a'.repeat(128)}…' is longer than 128 characters`
       );
+    });
+
+    it.each(['realm_access. roles', 'realm_access .roles'])(
+      'rejects the claim path %s with whitespace around a segment',
+      entry => {
+        const errs = validateWorkloadBinding(base([entry]));
+        expect(errs).toHaveLength(1);
+        expect(errs[0].message).toBe(
+          `Caller field '${entry}' has whitespace around a path segment`
+        );
+      }
+    );
+
+    it('accepts whitespace inside a claim name and around the whole entry, which Save trims', () => {
+      expect(validateWorkloadBinding(base(['display name', ' sub ']))).toEqual([]);
     });
 
     it('rejects duplicate caller fields', () => {

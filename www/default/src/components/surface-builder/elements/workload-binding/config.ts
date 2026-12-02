@@ -113,7 +113,8 @@ const MAX_CALLER_FIELD_LENGTH = 128;
 /**
  * Validate the caller allowlist, mirroring the backend
  * `WorkloadBindingConfig::validate`: reject blank, duplicate and over-long
- * entries, and claim paths with an empty segment (`a..b`, `.a`, `a.`).
+ * entries, whitespace around a path segment, and claim paths with an empty
+ * segment (`a..b`, `.a`, `a.`). Entries are checked trimmed, as Save sends them.
  */
 export function validateWorkloadBinding(
   config: WorkloadBindingFormConfig | null | undefined
@@ -130,10 +131,19 @@ export function validateWorkloadBinding(
       });
       continue;
     }
-    if ([...name].length > MAX_CALLER_FIELD_LENGTH) {
+    const characters = [...name];
+    if (characters.length > MAX_CALLER_FIELD_LENGTH) {
+      const shown = characters.slice(0, MAX_CALLER_FIELD_LENGTH).join('');
       errors.push({
         field: 'caller_context_fields',
-        message: `Caller field '${name}' is longer than ${MAX_CALLER_FIELD_LENGTH} characters`,
+        message: `Caller field '${shown}…' is longer than ${MAX_CALLER_FIELD_LENGTH} characters`,
+      });
+      continue;
+    }
+    if (name.split('.').some(segment => segment.trim() !== segment)) {
+      errors.push({
+        field: 'caller_context_fields',
+        message: `Caller field '${name}' has whitespace around a path segment`,
       });
       continue;
     }

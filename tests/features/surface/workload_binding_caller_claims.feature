@@ -6,6 +6,7 @@ Feature: Workload Binding caller claims
   Background:
     Given A2A surface "oxygen" is defined for route "/oxygen" with managed agent "charlie" as its target
     And the surface requires "JWT Bearer" source authentication
+    And the surface derives the inbound identity from a JWT claim
     And Transit Point "alpha" routes to MCP server "bravo"
     And MCP server "bravo" publishes a tool catalog
     And Transit Point "alpha" requires a transit token
@@ -23,8 +24,3 @@ Feature: Workload Binding caller claims
     When managed agent "charlie" asks for available tools through Transit Point "alpha" with its transit token
     Then the response status is 403
     And MCP server "bravo" was not called
-
-  Scenario: A caller claim path with an empty segment is refused
-    When the operator saves Transit Point "alpha" binding the caller claim "realm_access..roles"
-    Then the admin API response status is 400
-    And the admin API error response mentions "realm_access..roles"

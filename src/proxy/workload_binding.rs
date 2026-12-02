@@ -85,12 +85,22 @@ fn select_allowlisted(
         .collect()
 }
 
-/// Capture caller context from an already-validated transit token.
+/// Capture caller context from an already-validated transit token. The token
+/// holds each value under the entry as written, so entries are read by exact
+/// key, as Transit Point policy input reads them.
 pub fn capture_from_transit_token(
     claims: &TransitTokenClaims,
     allowlist: &[String],
 ) -> Result<CapturedCallerContext, CallerContextCaptureError> {
-    let fields = select_allowlisted(&claims.caller_context_fields, allowlist);
+    let fields = allowlist
+        .iter()
+        .filter_map(|entry| {
+            claims
+                .caller_context_fields
+                .get(entry)
+                .map(|value| (entry.clone(), value.clone()))
+        })
+        .collect();
     Ok(CapturedCallerContext {
         fields,
         user_hash: claims
@@ -527,6 +537,17 @@ mod tests {
 
         assert_eq!(captured.fields.len(), 1);
         assert_eq!(captured.fields["realm_access.roles"], serde_json::json!(["editor"]));
+    }
+
+    #[test]
+    fn transit_token_binds_only_the_entries_it_carries_as_written() {
+        let mut src = Map::new();
+        src.insert("realm_access".to_string(), serde_json::json!({ "roles": ["editor"] }));
+        let claims = token_with_context(src, Some("hash-1"));
+
+        let captured = capture_from_transit_token(&claims, &["realm_access.roles".to_string()]).unwrap();
+
+        assert!(captured.fields.is_empty(), "got {:?}", captured.fields);
     }
 
     // ── Bearer JWT source ────────────────────────────────────────────────────

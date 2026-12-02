@@ -1198,9 +1198,14 @@ pub enum WorkloadBindingValidationError {
     #[error("caller_context_fields entry '{name}' has an empty path segment")]
     EmptySegment { name: String },
     /// A `caller_context_fields` entry is longer than
-    /// [`MAX_CALLER_CONTEXT_FIELD_LEN`] characters.
-    #[error("caller_context_fields entry '{name}' is longer than {MAX_CALLER_CONTEXT_FIELD_LEN} characters")]
+    /// [`MAX_CALLER_CONTEXT_FIELD_LEN`] characters; `name` holds its first
+    /// [`MAX_CALLER_CONTEXT_FIELD_LEN`] characters only.
+    #[error("caller_context_fields entry '{name}…' is longer than {MAX_CALLER_CONTEXT_FIELD_LEN} characters")]
     TooLong { name: String },
+    /// A `caller_context_fields` entry has whitespace at the start or end of
+    /// the entry or of one of its path segments, which no claim name matches.
+    #[error("caller_context_fields entry '{name}' has whitespace around a path segment")]
+    Whitespace { name: String },
 }
 
 /// The longest `caller_context_fields` entry a save accepts, in characters.
@@ -1208,7 +1213,8 @@ pub const MAX_CALLER_CONTEXT_FIELD_LEN: usize = 128;
 
 impl WorkloadBindingConfig {
     /// Validate the Transit Point-scoped caller allowlist: reject blank,
-    /// duplicate and over-long entries, and claim paths with an empty segment.
+    /// duplicate and over-long entries, whitespace around a path segment, and
+    /// claim paths with an empty segment.
     /// The output field name always equals the configured entry, so there is
     /// nothing to validate for aliasing (aliasing objects are rejected at
     /// deserialization because `caller_context_fields` is a plain string list).
@@ -1218,21 +1224,31 @@ impl WorkloadBindingConfig {
                 .len(),
         );
         for name in &self.caller_context_fields {
-            let trimmed = name.trim();
-            if trimmed.is_empty() {
+            if name.trim().is_empty() {
                 return Err(WorkloadBindingValidationError::Blank);
             }
-            if trimmed.chars().count() > MAX_CALLER_CONTEXT_FIELD_LEN {
-                return Err(WorkloadBindingValidationError::TooLong { name: name.clone() });
+            if name.chars().count() > MAX_CALLER_CONTEXT_FIELD_LEN {
+                return Err(WorkloadBindingValidationError::TooLong {
+                    name: name
+                        .chars()
+                        .take(MAX_CALLER_CONTEXT_FIELD_LEN)
+                        .collect(),
+                });
             }
-            if trimmed
+            if name
+                .split('.')
+                .any(|segment| segment.trim() != segment)
+            {
+                return Err(WorkloadBindingValidationError::Whitespace { name: name.clone() });
+            }
+            if name
                 .split('.')
                 .any(str::is_empty)
             {
                 return Err(WorkloadBindingValidationError::EmptySegment { name: name.clone() });
             }
-            if !seen.insert(trimmed.to_string()) {
-                return Err(WorkloadBindingValidationError::Duplicate { name: trimmed.to_string() });
+            if !seen.insert(name.as_str()) {
+                return Err(WorkloadBindingValidationError::Duplicate { name: name.clone() });
             }
         }
         Ok(())
@@ -4713,10 +4729,50 @@ mod workload_binding_config_tests {
         };
         assert_eq!(ok.validate(), Ok(()));
         let refused = WorkloadBindingConfig {
-            caller_context_fields: vec![over_limit.clone()],
+            caller_context_fields: vec![over_limit],
             ..Default::default()
         };
-        assert_eq!(refused.validate(), Err(WorkloadBindingValidationError::TooLong { name: over_limit }));
+        assert_eq!(refused.validate(), Err(WorkloadBindingValidationError::TooLong { name: "a".repeat(128) }));
+    }
+
+    #[test]
+    fn workload_binding_names_an_over_long_entry_by_its_first_128_characters_only() {
+        let wb = WorkloadBindingConfig {
+            caller_context_fields: vec![format!("{}{}", "a".repeat(128), "b".repeat(10_000))],
+            ..Default::default()
+        };
+        let message = wb
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            message,
+            format!("caller_context_fields entry '{}…' is longer than 128 characters", "a".repeat(128))
+        );
+    }
+
+    #[test]
+    fn workload_binding_rejects_whitespace_around_a_claim_path_segment() {
+        for entry in ["realm_access. roles", "realm_access .roles", " sub", "sub ", "realm_access.roles\t"] {
+            let wb = WorkloadBindingConfig {
+                caller_context_fields: vec![entry.into()],
+                ..Default::default()
+            };
+            assert_eq!(
+                wb.validate(),
+                Err(WorkloadBindingValidationError::Whitespace { name: entry.into() }),
+                "{entry:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn workload_binding_accepts_whitespace_inside_a_claim_name() {
+        let wb = WorkloadBindingConfig {
+            caller_context_fields: vec!["display name".into(), "realm_access.custom role".into()],
+            ..Default::default()
+        };
+        assert_eq!(wb.validate(), Ok(()));
     }
 
     #[test]

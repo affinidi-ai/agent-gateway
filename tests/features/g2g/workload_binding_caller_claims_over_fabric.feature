@@ -16,5 +16,5 @@ Feature: Workload Binding caller claims over Fabric
     And caller "alice" whose token lists "editor" in "realm_access.roles" has sent an A2A request through gateway 1 surface "alpha"
     When managed agent "bravo" calls Transit Point "to-echo" with the transit token it received
     Then the response status is 200
-    And managed agent "foxtrot" received a presentation binding the caller claim "realm_access.roles" as "editor"
+    And managed agent "foxtrot" received a presentation binding the caller claim "realm_access.roles" listing "editor"
     And managed agent "foxtrot" received a presentation binding no other caller claim

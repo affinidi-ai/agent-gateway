@@ -98,7 +98,7 @@ async fn bound_caller_claims_received_by(
         })
 }
 
-#[then(expr = "managed agent {string} received a presentation binding the caller claim {string} as {string}")]
+#[then(expr = "managed agent {string} received a presentation binding the caller claim {string} listing {string}")]
 async fn managed_agent_received_a_presentation_binding_the_caller_claim(
     world: &mut G2gWorld,
     agent_name: String,
@@ -109,7 +109,7 @@ async fn managed_agent_received_a_presentation_binding_the_caller_claim(
     assert_eq!(
         fields.get(&claim),
         Some(&json!([value])),
-        "managed agent '{agent_name}' should receive caller claim '{claim}' as [\"{value}\"], got caller claims {fields:?}"
+        "managed agent '{agent_name}' should receive caller claim '{claim}' listing only \"{value}\", got caller claims {fields:?}"
     );
 }
 
