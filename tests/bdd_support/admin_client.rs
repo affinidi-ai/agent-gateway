@@ -1456,21 +1456,20 @@ impl GatewayAdminClient {
             .await?;
         let points = metrics["time_series"]
             .as_array()
-            .cloned()
-            .unwrap_or_default();
+            .with_context(|| format!("surface {surface_id} metrics have no time_series array: {metrics}"))?;
         let sum = |field: &str| {
             points
                 .iter()
                 .map(|point| {
                     point[field]
                         .as_u64()
-                        .unwrap_or(0)
+                        .with_context(|| format!("surface {surface_id} metrics point has no numeric {field}: {point}"))
                 })
-                .sum::<u64>()
+                .sum::<Result<u64>>()
         };
         Ok(SurfaceMetricTotals {
-            count: sum("count"),
-            failed: sum("failed"),
+            count: sum("count")?,
+            failed: sum("failed")?,
         })
     }
 
