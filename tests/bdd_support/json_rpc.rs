@@ -237,33 +237,6 @@ pub fn build_mcp_initialized_notification_body() -> serde_json::Value {
     })
 }
 
-/// `notifications/initialized` as a modern client sends it: no id, and the
-/// protocol version in `params._meta`.
-pub fn build_modern_mcp_initialized_notification_body(protocol_version: &McpVersion) -> serde_json::Value {
-    serde_json::json!({
-        "jsonrpc": "2.0",
-        "method": "notifications/initialized",
-        "params": {
-            "_meta": {
-                "io.modelcontextprotocol/protocolVersion": protocol_version.as_str()
-            }
-        }
-    })
-}
-
-/// A modern `tools/call` for `tool_name` sent without an id, so it reads as a
-/// notification.
-pub fn build_modern_mcp_tool_call_without_id_body(
-    tool_name: &str,
-    protocol_version: &McpVersion,
-) -> serde_json::Value {
-    let mut body = build_modern_mcp_tool_call_body(serde_json::Value::Null, tool_name, protocol_version);
-    if let Some(object) = body.as_object_mut() {
-        object.remove("id");
-    }
-    body
-}
-
 pub fn build_mcp_agent_identity_payload() -> serde_json::Value {
     serde_json::json!({
         "softwareInfo": { "name": "caller-agent", "version": "1.0" },

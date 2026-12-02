@@ -356,6 +356,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_surface_policy_refusal_of_a_tool_call_on_an_a2a_surface_is_a_plain_refusal() {
+        let tools_call = br#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"read"}}"#;
+        let refusal = ForwardRefusal::SurfacePolicyDenied {
+            reason: Some("tool calls are not allowed".into()),
+        };
+        let response = surface_forward_response(refusal, "a2a", tools_call).await;
+        assert_eq!(response, build_surface_policy_denied_forward_body(Some("tool calls are not allowed")));
+        assert_eq!(response["status"], 403);
+    }
+
+    #[tokio::test]
     async fn target_body_refusals_answer_the_bounded_read_status() {
         for (error, status, message) in [
             (UpstreamBodyError::TooLarge(10), 502, "Upstream response too large"),

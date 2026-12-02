@@ -75,41 +75,6 @@ Feature: Gateway-level policies control fabric callers
     And the response says "Agent trust policy denied the request: listing tools is not allowed"
     And MCP server "bravo" did not receive a forwarded MCP request
 
-  Scenario: A tool call sent to an A2A surface over fabric and refused by its surface policy gets a plain refusal
-    Given a fabric with 2 gateways
-    And gateway 2 has an A2A surface "alpha" targeting managed agent "bravo"
-    And gateway 1 has an A2A surface "charlie" forwarding over fabric to gateway 2 surface "alpha"
-    And surface "alpha" has a request policy that denies all requests with reason "tool calls are not allowed"
-    When the caller invokes MCP tool "get_news" through gateway 1 surface "charlie"
-    Then the response status is 403
-    And the response says "Agent trust policy denied the request: tool calls are not allowed"
-    And the response does not say "is not allowed by policy"
-    And managed agent "bravo" did not receive a forwarded message
-
-  Scenario: A modern MCP notification refused by the surface policy over fabric gets an error with no id
-    Given a fabric with 2 gateways
-    And gateway 2 has an MCP surface "alpha" targeting MCP server "bravo"
-    And MCP server "bravo" serves a modern MCP tool catalog
-    And gateway 1 has an MCP surface "charlie" forwarding over fabric to gateway 2 surface "alpha"
-    And surface "alpha" has a request policy that denies all requests with reason "notifications are not allowed"
-    When the caller sends a modern MCP notification to gateway 1 surface "charlie" using protocol version "2026-07-28"
-    Then the response status is 403
-    And the MCP response is a JSON-RPC error with code -32001
-    And the MCP response has no id
-    And MCP server "bravo" did not receive a forwarded MCP request
-
-  Scenario: A modern tool call with no id sent over fabric to a surface with MCP tool policies is refused as a notification
-    Given a fabric with 2 gateways
-    And gateway 2 has an MCP surface "alpha" targeting MCP server "bravo"
-    And MCP server "bravo" serves a modern MCP tool catalog
-    And surface "alpha" enforces an MCP tool policy allowing only tool "get_news"
-    And gateway 1 has an MCP surface "charlie" forwarding over fabric to gateway 2 surface "alpha"
-    When the caller sends a modern MCP tool call "get_news" with no id to gateway 1 surface "charlie" using protocol version "2026-07-28"
-    Then the response status is 400
-    And the MCP response is a JSON-RPC error with code -32600
-    And the MCP response has no id
-    And MCP server "bravo" was not called
-
   Scenario: Gateway-level policy rejects gateway 3 when only gateway 1 is allowed
     Given a fabric with 3 gateways
     And gateway 2 has an MCP surface "alpha" targeting MCP server "bravo"

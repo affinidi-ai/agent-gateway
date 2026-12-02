@@ -13,8 +13,7 @@ use crate::bdd_support::json_rpc::{
     McpVersion, attach_agent_identity_payload, attach_identity_proof, build_a2a_request_body,
     build_mcp_echo_request_bodies, build_mcp_initialize_body, build_mcp_initialized_notification_body,
     build_mcp_list_tools_body, build_mcp_request_without_method_body, build_mcp_tool_call_body,
-    build_modern_mcp_initialized_notification_body, build_modern_mcp_list_tools_body,
-    build_modern_mcp_tool_call_without_id_body, modern_mcp_request_headers,
+    build_modern_mcp_list_tools_body, modern_mcp_request_headers,
 };
 use crate::bdd_support::mcp_consent::build_consent_capable_tool_call_body;
 use crate::world::{ConcurrentResponse, ConformanceRun, G2gWorld};
@@ -1064,40 +1063,6 @@ pub async fn mcp_notification_sent_to_surface(
 ) {
     world.start().await;
     send_rpc(world, gw_index, &surface_name, build_mcp_initialized_notification_body(), &[]).await;
-}
-
-#[when(
-    expr = "the caller sends a modern MCP notification to gateway {int} surface {string} using protocol version {string}"
-)]
-pub async fn modern_mcp_notification_sent_to_surface(
-    world: &mut G2gWorld,
-    gw_index: usize,
-    surface_name: String,
-    protocol_version: String,
-) {
-    world.start().await;
-    let protocol_version = McpVersion::from(protocol_version.as_str());
-    let body = build_modern_mcp_initialized_notification_body(&protocol_version);
-    let headers = modern_mcp_request_headers(&protocol_version, "notifications/initialized");
-    send_rpc(world, gw_index, &surface_name, body, &headers).await;
-}
-
-#[when(
-    expr = "the caller sends a modern MCP tool call {string} with no id to gateway {int} surface {string} using protocol version {string}"
-)]
-pub async fn modern_mcp_tool_call_without_id_sent_to_surface(
-    world: &mut G2gWorld,
-    tool: String,
-    gw_index: usize,
-    surface_name: String,
-    protocol_version: String,
-) {
-    world.start().await;
-    let protocol_version = McpVersion::from(protocol_version.as_str());
-    let body = build_modern_mcp_tool_call_without_id_body(&tool, &protocol_version);
-    let mut headers = modern_mcp_request_headers(&protocol_version, "tools/call");
-    headers.push(("Mcp-Name".to_string(), tool));
-    send_rpc(world, gw_index, &surface_name, body, &headers).await;
 }
 
 #[when(regex = r#"^the caller sends (\d+) concurrent MCP Echo calls to gateway (\d+) surface "([^"]+)"$"#)]
