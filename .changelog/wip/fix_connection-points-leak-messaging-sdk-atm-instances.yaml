@@ -1,0 +1,17 @@
+branch: fix/connection-points-leak-messaging-sdk-atm-instances
+changes:
+  added: []
+  changed: []
+  fixed:
+    - timestamp: '2026-12-02T00:00:00Z'
+      title: Stop leaking memory on every failed mediator connect
+      description: >-
+        A Connection Point whose mediator was gone, unreachable or refusing it
+        leaked one messaging client, with its tasks and buffers, on every
+        reconnect attempt, so memory grew until the host stalled. A failed
+        connect, a failed client setup and an inviter's gateway approval now
+        shut their messaging client down. Reconnects and status reporting are
+        unchanged.
+  removed: []
+  security: []
+  breaking: []

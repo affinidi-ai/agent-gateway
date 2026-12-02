@@ -143,9 +143,13 @@ impl DIDCommClient {
             .await
             .map_err(|e| format!("Failed to initialize ATM: {}", e))?;
 
-        let profile = ATMProfile::new(&atm, alias, did, mediator_did)
-            .await
-            .map_err(|e| format!("Failed to create ATM profile: {:?}", e))?;
+        let profile = match ATMProfile::new(&atm, alias, did.clone(), mediator_did).await {
+            Ok(profile) => profile,
+            Err(e) => {
+                shut_down_atm(&atm, &did).await;
+                return Err(format!("Failed to create ATM profile: {:?}", e));
+            }
+        };
 
         Ok(Self {
             atm: Arc::new(atm),
@@ -346,6 +350,26 @@ impl DIDCommClient {
         &self.atm
     }
 
+    /// Shut this client's messaging SDK instance down. The SDK keeps an
+    /// instance alive after its last handle is dropped, so a client that is
+    /// not kept must be shut down.
+    pub async fn shut_down(&self) {
+        shut_down_atm(&self.atm, &self.profile.inner.did).await;
+    }
+
+    /// A guard that shuts this client down when it is dropped, on every path
+    /// out of a one-shot exchange.
+    pub fn shut_down_on_drop(&self) -> ShutDownOnDrop {
+        ShutDownOnDrop {
+            atm: Arc::clone(&self.atm),
+            did: self
+                .profile
+                .inner
+                .did
+                .clone(),
+        }
+    }
+
     pub fn profile(&self) -> &Arc<ATMProfile> {
         &self.profile
     }
@@ -519,6 +543,51 @@ fn endpoint_uri(endpoint: &serde_json::Value) -> Option<String> {
 /// Test-only stand-in for a peer gateway: a send to a DID with an installed
 /// hook is handed to the hook instead of being packed and sent, so a test can
 /// answer it, for example by completing the Fabric response waiter.
+async fn shut_down_atm(
+    atm: &ATM,
+    did: &str,
+) {
+    atm.graceful_shutdown().await;
+    debug!("Shut down the messaging client of {}", did);
+    #[cfg(test)]
+    test_shutdowns::record(did);
+}
+
+/// Shuts a client's messaging SDK instance down when dropped; see
+/// [`DIDCommClient::shut_down_on_drop`].
+pub struct ShutDownOnDrop {
+    atm: Arc<ATM>,
+    did: String,
+}
+
+impl Drop for ShutDownOnDrop {
+    fn drop(&mut self) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let atm = Arc::clone(&self.atm);
+        let did = std::mem::take(&mut self.did);
+        runtime.spawn(async move { shut_down_atm(&atm, &did).await });
+    }
+}
+
+/// Test-only record of the DIDs whose messaging client was shut down.
+#[cfg(test)]
+pub(crate) mod test_shutdowns {
+    fn shut_down_dids() -> &'static dashmap::DashSet<String> {
+        static SHUT_DOWN: std::sync::OnceLock<dashmap::DashSet<String>> = std::sync::OnceLock::new();
+        SHUT_DOWN.get_or_init(dashmap::DashSet::new)
+    }
+
+    pub(super) fn record(did: &str) {
+        shut_down_dids().insert(did.to_string());
+    }
+
+    pub(crate) fn was_shut_down(did: &str) -> bool {
+        shut_down_dids().contains(did)
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod test_send_hook {
     use super::DIDCommMessage;
@@ -687,6 +756,41 @@ mod tests {
                 .get_mediator_rest_endpoint(),
             None
         );
+    }
+
+    async fn wait_for_shut_down(did: &str) -> bool {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !test_shutdowns::was_shut_down(did) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    #[tokio::test]
+    async fn a_dropped_shut_down_guard_shuts_the_client_down() {
+        let did = "did:example:dropped-shut-down-guard";
+        let client = DIDCommClient::new(did.to_string(), Vec::new(), None, None)
+            .await
+            .unwrap();
+
+        drop(client.shut_down_on_drop());
+
+        assert!(wait_for_shut_down(did).await);
+    }
+
+    #[tokio::test]
+    async fn a_held_shut_down_guard_leaves_the_client_running() {
+        let did = "did:example:held-shut-down-guard";
+        let client = DIDCommClient::new(did.to_string(), Vec::new(), None, None)
+            .await
+            .unwrap();
+
+        let _guard = client.shut_down_on_drop();
+        tokio::task::yield_now().await;
+
+        assert!(!test_shutdowns::was_shut_down(did));
     }
 
     const OWN_MEDIATOR: &str = "did:web:m1.example.com";

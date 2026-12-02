@@ -2293,9 +2293,16 @@ async fn create_atm_instance(
         return Ok(client);
     }
 
-    client
+    // A failed enable may already have started the websocket transport.
+    if let Err(e) = client
         .enable_websocket()
-        .await?;
+        .await
+    {
+        client
+            .shut_down()
+            .await;
+        return Err(e);
+    }
 
     Ok(client)
 }
@@ -5545,9 +5552,20 @@ mod tests {
         .created_time(1_760_000_000)
         .pthid(uuid::Uuid::new_v4().to_string())
         .finalize();
-        let connection_point = super::GatewayConnectionPoint::new(
+        let connection_point = connection_point_on(MEDIATOR_DID);
+
+        super::received_message(
+            &connection_point,
+            CONNECTION_POINT_DID,
+            &envelope,
+            &affinidi_messaging_sdk::messages::compat::UnpackMetadata::default(),
+        )
+    }
+
+    fn connection_point_on(mediator_did: &str) -> super::GatewayConnectionPoint {
+        super::GatewayConnectionPoint::new(
             "gw-1".to_string(),
-            MEDIATOR_DID.to_string(),
+            mediator_did.to_string(),
             CONNECTION_POINT_DID.to_string(),
             "cp".to_string(),
             String::new(),
@@ -5557,14 +5575,60 @@ mod tests {
             None,
             ConnectionPointType::OobAcceptor,
             String::new(),
-        );
-
-        super::received_message(
-            &connection_point,
-            CONNECTION_POINT_DID,
-            &envelope,
-            &affinidi_messaging_sdk::messages::compat::UnpackMetadata::default(),
         )
+    }
+
+    #[tokio::test]
+    async fn a_failed_mediator_connect_shuts_the_client_down() {
+        let mediator_did = "did:web:localhost%3A1:failed-connect";
+        let connection_point_did = "did:example:failed-connect-cp";
+        let mediator_document = serde_json::json!({
+            "id": mediator_did,
+            "service": [{
+                "id": format!("{mediator_did}#didcomm"),
+                "type": "DIDCommMessaging",
+                "serviceEndpoint": [{ "uri": "https://localhost:1/mediator/v1", "accept": ["didcomm/v2"] }]
+            }]
+        });
+
+        let created = tokio::time::timeout(
+            Duration::from_secs(30),
+            super::create_atm_instance(
+                &connection_point_on(mediator_did),
+                connection_point_did,
+                mediator_did,
+                "https://localhost:1/mediator/v1",
+                Some(mediator_document),
+                &[],
+                None,
+            ),
+        )
+        .await
+        .expect("the connect gives up");
+
+        assert!(created.is_err());
+        assert!(crate::comm::didcomm::client::test_shutdowns::was_shut_down(connection_point_did));
+    }
+
+    #[tokio::test]
+    async fn a_connected_client_is_kept_running() {
+        let mediator_did = "did:example:connected-client-mediator";
+        let connection_point_did = "did:example:connected-client-cp";
+        super::super::test_mediator::install(mediator_did, Err("unused".to_string()));
+
+        let created = super::create_atm_instance(
+            &connection_point_on(mediator_did),
+            connection_point_did,
+            mediator_did,
+            "https://mediator.example.com",
+            None,
+            &[],
+            None,
+        )
+        .await;
+
+        assert!(created.is_ok());
+        assert!(!crate::comm::didcomm::client::test_shutdowns::was_shut_down(connection_point_did));
     }
 
     #[test]
