@@ -426,22 +426,20 @@ impl GatewayPolicyManager {
             };
 
             if !allow {
-                let authored_reason = engine
+                let reason = engine
                     .eval_rule(format!("data.{}.deny_reason", super::GATEWAY_POLICY_PACKAGE))
                     .ok()
                     .and_then(|v| {
                         v.as_string()
                             .ok()
                             .map(|s| s.to_string())
-                    });
-                let reason = authored_reason
-                    .clone()
-                    .or_else(|| Some(UNSET_DENY_REASON.to_string()));
+                    })
+                    .unwrap_or_else(|| UNSET_DENY_REASON.to_string());
                 return Ok((
                     crate::policies::PolicyDecision {
                         allow: false,
-                        reason,
-                        authored_reason,
+                        reason: Some(reason),
+                        authored_reason: None,
                     },
                     Some((policy_definition_id.clone(), *version, hash.clone())),
                 ));
@@ -796,31 +794,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_a_deny_reason_the_policy_sets_is_authored() {
-        for (case, policy, authored) in [
+    async fn a_gateway_denial_carries_its_reason_and_no_authored_reason() {
+        for (case, policy, reason) in [
             (
                 "a deny_reason",
                 "package gateway.policy\ndefault allow = false\ndeny_reason := \"partner not admitted\"",
-                Some("partner not admitted"),
+                "partner not admitted",
             ),
             (
                 "a deny_reason equal to the default text",
                 "package gateway.policy\ndefault allow = false\ndeny_reason := \"Request blocked by gateway policy\"",
-                Some(UNSET_DENY_REASON),
+                UNSET_DENY_REASON,
             ),
-            ("no deny_reason", "package gateway.policy\ndefault allow = false", None),
-            ("no allow", "package gateway.policy\nother := 1", None),
-            ("a policy that does not compile", "package gateway.policy\nallow if {", None),
+            ("no deny_reason", "package gateway.policy\ndefault allow = false", UNSET_DENY_REASON),
+            (
+                "no allow",
+                "package gateway.policy\nother := 1",
+                "Gateway policy produced no `allow` decision; it must declare `package gateway.policy` and define `allow` (e.g. `default allow = false`)",
+            ),
+            (
+                "a policy that does not compile",
+                "package gateway.policy\nallow if {",
+                "Gateway policy is enabled but failed to compile",
+            ),
         ] {
             let decision = denial_of(policy).await;
-            assert!(decision.reason.is_some(), "{case}: the decision keeps a reason for the audit");
-            assert_eq!(
-                decision
-                    .authored_reason
-                    .as_deref(),
-                authored,
-                "{case}"
-            );
+            assert_eq!(decision.reason.as_deref(), Some(reason), "{case}");
+            assert_eq!(decision.authored_reason, None, "{case}");
         }
     }
 
