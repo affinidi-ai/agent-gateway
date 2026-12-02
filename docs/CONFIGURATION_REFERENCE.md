@@ -639,6 +639,12 @@ certificate rotation put the certificate the identity provider signs with first.
 certificate the response carries in `KeyInfo` is never used, and a response without one is
 accepted.
 
+That signature must be the first in the response, sit directly in the `Response` or in its one
+`Assertion`, and have one `Reference` naming that element's `ID`, with only enveloped-signature
+and canonicalization transforms. A response carrying another `Response`, an `Assertion` below
+the top level, or the same `ID` twice is refused, so an element the identity provider signed
+for another purpose, such as an error response, can't be wrapped around a forged assertion.
+
 `role_mapping` decides what an authenticated user may do. A mapping that sends an
 unexpected identity-provider role to `administrator` grants full management access, so
 treat it as a security-relevant setting rather than a convenience.

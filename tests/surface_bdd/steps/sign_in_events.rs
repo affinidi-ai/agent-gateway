@@ -505,6 +505,17 @@ async fn sign_in_with_saml_signed_by_an_embedded_certificate(
     sign_in_with_saml_signer(world, subject, roles, AssertionLayout::SameStatement, Signer::EmbeddedCertificate).await;
 }
 
+#[when(
+    expr = "{string} signs in with SAML carrying the identity provider roles {string} through a response that wraps a signed error response around an unsigned assertion"
+)]
+async fn sign_in_with_saml_wrapping_a_signed_error_response(
+    world: &mut SurfaceWorld,
+    subject: String,
+    roles: String,
+) {
+    sign_in_with_saml_signer(world, subject, roles, AssertionLayout::SameStatement, Signer::WrappedErrorResponse).await;
+}
+
 async fn sign_in_with_saml_layout(
     world: &mut SurfaceWorld,
     subject: String,

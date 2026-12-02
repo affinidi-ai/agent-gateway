@@ -84,6 +84,16 @@ Feature: Sign-in integration events
     And the integration receives a "user.login_failed" event with login method "saml" and failure reason "saml_rejected"
     And the integration receives no other sign-in event besides the first user's
 
+  Scenario: A SAML response wrapping a signed error response around an unsigned assertion is refused
+    Given human users sign in with SAML
+    And "alpha" has signed in with SAML as the first user and that event was received
+    When "mallory" signs in with SAML carrying the identity provider roles "gw-admins" through a response that wraps a signed error response around an unsigned assertion
+    Then the response status is 401
+    And the gateway issues no session cookie
+    And only the first human user is stored
+    And the integration receives a "user.login_failed" event with login method "saml" and failure reason "saml_rejected"
+    And the integration receives no other sign-in event besides the first user's
+
   Scenario: A SAML response that carries no signing certificate signs in
     Given human users sign in with SAML
     And "alpha" has signed in with SAML as the first user and that event was received
