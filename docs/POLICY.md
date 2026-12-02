@@ -38,8 +38,10 @@ trust policy denied the request`. An id that is not a string or an integer is an
 `null` (a `2026-07-28` request with such an id is refused at admission, before policy). A JSON-RPC
 notification, a `tools/call` included, gets `403` and an error with no id, as an HTTP transport
 answers a notification it does not accept. On a surface with MCP tool policies, a `tools/call`
-notification is refused before any policy runs, with `400` and a `-32600` error with no id, since a
-tool call needs an id to be checked and answered. These notification answers reach only a peer
+notification that gateway policy and the caller rule allow is refused before the surface policy
+runs, with `400` and a `-32600` error with no id, since a tool call needs an id to be checked and
+answered; any other notification passes the tool policies, as on direct requests, and reaches the
+surface policy and, once allowed, the Target. These notification answers reach only a peer
 that sends a notification over Fabric. This gateway's own callers never see them: a notification
 sent over HTTP to an MCP surface with a `fabric://` Target, at any protocol revision, is answered
 `204` by the sending gateway and never crosses Fabric, and one sent on a Legacy SSE session is

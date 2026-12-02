@@ -8416,9 +8416,15 @@ async fn evaluate_mcp_tool_policies_for_fabric(
         return None;
     }
 
-    // A tool call sent as a notification cannot be checked against its tool policy
-    // or answered under an id; refuse it the way a transport refuses a notification.
-    if crate::mcp::json_rpc_request_id(body_bytes) == Some(None) && crate::mcp::is_tools_call_request(body_bytes) {
+    // A notification other than a tool call is not the tool policy's to judge, as on
+    // direct requests. A tool call sent as a notification cannot be checked against
+    // its tool policy or answered under an id; refuse it the way a transport refuses
+    // a notification.
+    let is_notification = crate::mcp::json_rpc_request_id(body_bytes) == Some(None);
+    if is_notification && !crate::mcp::is_tools_call_request(body_bytes) {
+        return None;
+    }
+    if is_notification {
         return Some(ProcessingResult::RequiresResponse {
             response_type: MessageType::ForwardResponse.to_string(),
             response_body: forward_refusal::mcp_error_forward_body(
@@ -10584,6 +10590,28 @@ mod tests {
         .unwrap();
         assert!(body.get("id").is_none(), "a notification's answer carries no id: {body}");
         assert_eq!(body["error"]["code"], crate::mcp::error_codes::INVALID_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn the_fabric_tool_policy_gate_passes_a_notification_that_is_not_a_tool_call() {
+        let body = bytes::Bytes::from(
+            serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string(),
+        );
+        let result = evaluate_mcp_tool_policies_for_fabric(
+            &surface_with_tool_policy(),
+            "tooled",
+            &body,
+            None,
+            "POST",
+            "/tooled",
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+
+        assert!(result.is_none(), "the surface policy and the Target decide a notification: {result:?}");
     }
 
     #[tokio::test]

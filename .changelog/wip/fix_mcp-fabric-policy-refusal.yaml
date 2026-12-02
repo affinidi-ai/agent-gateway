@@ -37,7 +37,9 @@ changes:
         On a surface with MCP tool policies, a tools/call with no id that a peer gateway sends over
         Fabric was answered with a 200 JSON-RPC error, which is not a valid answer to a
         notification. It is now refused with 400 and a -32600 error with no id; it still never
-        reaches the tool policy or the Target. This gateway answers a notification its callers
+        reaches the tool policy or the Target. Any other notification, which the tool policies
+        refused with -32600 and a null id, now passes them, as on direct requests, and reaches the
+        surface policy and the Target. This gateway answers a notification its callers
         send over HTTP itself, without sending it over Fabric, and a Legacy SSE session forwards one
         but answers its caller 202, so only another sender sees this answer.
   removed: []
