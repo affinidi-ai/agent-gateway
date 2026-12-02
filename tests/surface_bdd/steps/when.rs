@@ -503,7 +503,9 @@ async fn start_gateway_if_needed(world: &mut SurfaceWorld) {
         .surface_config
         .transit_points
     {
-        if transit_point.mcp_proxy.is_some()
+        if transit_point
+            .mcp_proxy
+            .is_some()
             && let Some(target_url) = transit_target_urls.get(&transit_point.alias)
         {
             egress_allowlist.push(

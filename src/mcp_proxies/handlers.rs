@@ -2895,9 +2895,9 @@ async fn owned_modern_http_response(
     )
     .await
     {
-            Ok(message) => Json(message).into_response(),
-            Err(error) => (*error).into_response(),
-        };
+        Ok(message) => Json(message).into_response(),
+        Err(error) => (*error).into_response(),
+    };
     response
         .headers_mut()
         .insert("cache-control", axum::http::HeaderValue::from_static("no-store"));
