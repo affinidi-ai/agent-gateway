@@ -374,7 +374,11 @@ impl GlobalPolicyManager {
                         set.policies
                             .push(GlobalCompiledPolicy {
                                 defines_caller_rule: plane == PLANE_GATEWAY
-                                    && super::caller_rule::defines(&engine, super::GATEWAY_POLICY_PACKAGE),
+                                    && super::caller_rule::defines_on_load(
+                                        &engine,
+                                        super::GATEWAY_POLICY_PACKAGE,
+                                        &a.policy_id,
+                                    ),
                                 engine,
                                 monitor_only: a.monitor_only,
                                 policy_id: a.policy_id.clone(),

@@ -841,7 +841,9 @@ see [MCP_METADATA.md](MCP_METADATA.md)), the agent-pay case poll, which answers 
 caller's own case, and a protocol handler's direct answer on the forward path.
 
 `caller_deny` is a reserved rule name in a gateway policy: a policy that already defines a
-`caller_deny` set for its own use refuses every request that set gives a reason for.
+`caller_deny` set for its own use refuses every request that set gives a reason for. The gateway
+logs, at `INFO`, each gateway or appliance-wide gateway policy that defines `caller_deny` when it
+loads, naming the policy, so such a policy shows up before it refuses anything.
 
 ```rego
 package gateway.policy

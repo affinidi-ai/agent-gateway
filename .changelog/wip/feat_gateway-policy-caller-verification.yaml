@@ -11,7 +11,9 @@ changes:
         skips, and states that on Fabric send and receive the rule's input.agent carries only
         did, did_verified, did_verification and identity_issuer_did. It also says caller_deny is
         a reserved rule name: a gateway policy that already defined a caller_deny set for its own
-        use refuses the requests that set gives a reason for. The audit field list now includes
+        use refuses the requests that set gives a reason for, and the gateway now logs each
+        gateway policy that defines caller_deny when it loads, so such a policy shows up before it
+        refuses anything. The audit field list now includes
         policy_stage, and integrations read a decision's stage from AUDIT_RECORD.
   fixed:
     - timestamp: '2026-12-02T08:51:05Z'

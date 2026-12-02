@@ -235,7 +235,11 @@ impl GatewayPolicyManager {
                 .add_policy(format!("gateway_{}", gateway_id), rego)
                 .map_err(|e| format!("Failed to compile gateway policy: {}", e))?;
             return Ok(vec![CompiledGatewayPolicy {
-                defines_caller_rule: super::caller_rule::defines(&engine, super::GATEWAY_POLICY_PACKAGE),
+                defines_caller_rule: super::caller_rule::defines_on_load(
+                    &engine,
+                    super::GATEWAY_POLICY_PACKAGE,
+                    &format!("inline policy of gateway {gateway_id}"),
+                ),
                 engine,
                 policy_definition_id: None,
                 policy_name: None,
@@ -265,7 +269,11 @@ impl GatewayPolicyManager {
                 .add_policy(format!("gateway_{}_{}", gateway_id, def_id), def.policy)
                 .map_err(|e| format!("Failed to compile gateway policy {}: {}", def_id, e))?;
             compiled.push(CompiledGatewayPolicy {
-                defines_caller_rule: super::caller_rule::defines(&engine, super::GATEWAY_POLICY_PACKAGE),
+                defines_caller_rule: super::caller_rule::defines_on_load(
+                    &engine,
+                    super::GATEWAY_POLICY_PACKAGE,
+                    def_id,
+                ),
                 engine,
                 policy_definition_id: Some(def_id.clone()),
                 policy_name: Some(def.name.clone()),

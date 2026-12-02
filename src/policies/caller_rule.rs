@@ -65,6 +65,22 @@ pub fn defines(
     !matches!(evaluate(&mut engine, package), Ok(CallerRuleOutcome::NotDefined))
 }
 
+/// [`defines`] for a gateway policy being loaded, logging when it defines `caller_deny`.
+/// `caller_deny` is a reserved rule name, enforced as the gateway caller rule, so a policy
+/// that already used the name for its own purpose shows up when it loads, not only when it
+/// starts refusing requests.
+pub fn defines_on_load(
+    engine: &regorus::Engine,
+    package: &str,
+    policy: &str,
+) -> bool {
+    let defined = defines(engine, package);
+    if defined {
+        tracing::info!(policy = %policy, "Gateway policy defines caller_deny; it is enforced as the gateway caller rule");
+    }
+    defined
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,6 +129,65 @@ caller_deny contains "caller identity not proven" if {
 
         assert!(!defines(&compiled("package gateway.policy\n\ndefault allow := true\n"), package));
         assert!(defines(&compiled(UNVERIFIED_ONLY), package));
+    }
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(
+            &mut self,
+            buf: &[u8],
+        ) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap()
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+        type Writer = LogBuffer;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// What `defines_on_load` logs for `rego`, and whether it reports the rule defined.
+    fn load_logs(rego: &str) -> (bool, String) {
+        let logs = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish();
+        let defined = tracing::subscriber::with_default(subscriber, || {
+            defines_on_load(&compiled(rego), crate::policies::GATEWAY_POLICY_PACKAGE, "bdd-policy")
+        });
+        let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        (defined, logged)
+    }
+
+    #[test]
+    fn a_policy_that_defines_the_caller_rule_says_so_when_it_loads() {
+        let (defined, logged) = load_logs(UNVERIFIED_ONLY);
+
+        assert!(defined);
+        assert!(logged.contains("enforced as the gateway caller rule"), "{logged}");
+        assert!(logged.contains("bdd-policy"), "{logged}");
+    }
+
+    #[test]
+    fn a_policy_without_a_caller_rule_logs_nothing_when_it_loads() {
+        let (defined, logged) = load_logs("package gateway.policy\n\ndefault allow := true\n");
+
+        assert!(!defined);
+        assert!(!logged.contains("caller_deny"), "{logged}");
     }
 
     #[test]
