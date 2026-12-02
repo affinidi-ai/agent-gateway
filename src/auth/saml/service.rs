@@ -1359,6 +1359,21 @@ mod tests {
     }
 
     #[test]
+    fn a_comment_inside_a_name_id_or_attribute_value_does_not_cut_its_text_short() {
+        let name_id: samael::schema::NameID = quick_xml::de::from_str(
+            r#"<saml:NameID xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">victim@example.test<!---->.evil.test</saml:NameID>"#,
+        )
+        .unwrap();
+        let value: samael::attribute::AttributeValue = quick_xml::de::from_str(
+            r#"<saml:AttributeValue xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">victim@example.test<!---->.evil.test</saml:AttributeValue>"#,
+        )
+        .unwrap();
+
+        assert_eq!(name_id.value, "victim@example.test.evil.test");
+        assert_eq!(value.value.as_deref(), Some("victim@example.test.evil.test"));
+    }
+
+    #[test]
     fn accepts_response_with_exactly_one_assertion() {
         let xml = r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">
             <saml:Assertion ID="a1"></saml:Assertion>
