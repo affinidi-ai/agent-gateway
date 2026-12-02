@@ -528,9 +528,6 @@ fn endpoint_uri(endpoint: &serde_json::Value) -> Option<String> {
     }
 }
 
-/// Test-only stand-in for a peer gateway: a send to a DID with an installed
-/// hook is handed to the hook instead of being packed and sent, so a test can
-/// answer it, for example by completing the Fabric response waiter.
 async fn shut_down_atm(
     atm: &ATM,
     did: &str,
@@ -610,6 +607,9 @@ pub(crate) mod test_shutdowns {
     }
 }
 
+/// Test-only stand-in for a peer gateway: a send to a DID with an installed
+/// hook is handed to the hook instead of being packed and sent, so a test can
+/// answer it, for example by completing the Fabric response waiter.
 #[cfg(test)]
 pub(crate) mod test_send_hook {
     use super::DIDCommMessage;
