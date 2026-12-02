@@ -8085,14 +8085,20 @@ async fn proxy_charged_request(
         None
     };
 
-    // Every check has passed: the request is handed to the target now.
-    crate::audit::request_events::request_forwarded(crate::audit::request_events::Forwarding {
-        surface: &state.surface,
-        trace_id: &trace_id,
-        agent_identity_did: request_agent_did.as_deref(),
-        identity: authenticated_identity.as_ref(),
-        actor_did: request_agent_did.as_deref(),
-    });
+    let record_forwarding = || {
+        crate::audit::request_events::request_forwarded(crate::audit::request_events::Forwarding {
+            surface: &state.surface,
+            trace_id: &trace_id,
+            agent_identity_did: request_agent_did.as_deref(),
+            identity: authenticated_identity.as_ref(),
+            actor_did: request_agent_did.as_deref(),
+        })
+    };
+    // Every check has passed: the request is handed to the target now. An MCP
+    // proxy Target serves it below, and is recorded there.
+    if modern_proxy.is_none() {
+        record_forwarding();
+    }
 
     // Send request and measure request latency (time to get response from upstream)
     let request_latency_start = std::time::Instant::now();
@@ -8124,6 +8130,7 @@ async fn proxy_charged_request(
             target_token.as_ref(),
             &state.surface.surface_id,
         );
+        let progress = crate::mcp_proxies::handlers::TransitCallProgress::default();
         let execute = crate::mcp_proxies::handlers::handle_modern_surface_http_request(
             proxy,
             &state.surface,
@@ -8132,6 +8139,7 @@ async fn proxy_charged_request(
             &state.client,
             mcp_versions,
             sent_token.as_ref(),
+            Some(&progress),
         );
         let execute = async {
             let deadline = std::time::Duration::from_secs(
@@ -8169,11 +8177,16 @@ async fn proxy_charged_request(
                         )
                     }
                     crate::policies::CircuitBreakerError::Inner(response) => response,
-                })?
+                })
         } else {
-            execute.await?
+            execute.await
         };
-        let (parts, body) = response.into_parts();
+        // A tool call is recorded as forwarded only once it passed every check
+        // and went out; the MCP proxy answers any other method itself.
+        if request.method != "tools/call" || progress.sent() {
+            record_forwarding();
+        }
+        let (parts, body) = response?.into_parts();
         let response = axum::http::Response::from_parts(parts, reqwest::Body::wrap_stream(body.into_data_stream()));
         Some(reqwest::Response::from(response))
     } else {
@@ -16732,13 +16745,8 @@ async fn handle_mcp_proxy_request_inner(
             if let Some(receipt) = receipt_out.as_ref() {
                 receipt.commit().await;
             }
-            crate::audit::request_events::request_forwarded(crate::audit::request_events::Forwarding {
-                surface: &state.surface,
-                trace_id: &trace_id,
-                agent_identity_did: None,
-                identity: authenticated_identity,
-                actor_did: None,
-            });
+            let calls_a_tool = prepared.calls_a_tool();
+            let progress = crate::mcp_proxies::handlers::TransitCallProgress::default();
             // Use the MCP proxy request handler with full policy support (timeout, retry, circuit breaker, mirroring)
             let executed = crate::mcp_proxies::handlers::execute_mcp_request(
                 &proxy,
@@ -16748,8 +16756,20 @@ async fn handle_mcp_proxy_request_inner(
                 channel_name,
                 sent_token.as_ref(),
                 &crate::proxy::credential_delegation::SenderDelegatedMeta::NONE,
+                Some(&progress),
             )
             .await;
+            // A tool call is recorded as forwarded only once it passed every
+            // check and went out; the MCP proxy answers any other method itself.
+            if !calls_a_tool || progress.sent() {
+                crate::audit::request_events::request_forwarded(crate::audit::request_events::Forwarding {
+                    surface: &state.surface,
+                    trace_id: &trace_id,
+                    agent_identity_did: None,
+                    identity: authenticated_identity,
+                    actor_did: None,
+                });
+            }
             if let Err(error) = &executed
                 && crate::mcp_proxies::handlers::is_circuit_open_error(error)
             {

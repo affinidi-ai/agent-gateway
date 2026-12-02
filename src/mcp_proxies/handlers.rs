@@ -2093,9 +2093,12 @@ async fn process_modern_mcp_request(
     request: &crate::mcp::request_validation::ValidatedModernMessage,
     versions: crate::mcp::request_validation::McpVersionPolicy<'_>,
 ) -> Result<serde_json::Value, Box<crate::mcp::request_validation::McpRequestValidationError>> {
-    process_modern_mcp_request_with_headers(proxy, manager, request, versions, &HeaderMap::new(), None, None).await
+    process_modern_mcp_request_with_headers(proxy, manager, request, versions, &HeaderMap::new(), None, None, None)
+        .await
 }
 
+/// Serve a `2026-07-28` request of `proxy`. `progress`, when given, records a
+/// tool call as sent once it passed every check and went out to the REST API.
 async fn process_modern_mcp_request_with_headers(
     proxy: &McpProxy,
     manager: &McpServerManager,
@@ -2104,6 +2107,7 @@ async fn process_modern_mcp_request_with_headers(
     request_headers: &HeaderMap,
     target_headers: Option<&HeaderMap>,
     sent_token: Option<&crate::proxy::handler::SentServiceToken<'_>>,
+    progress: Option<&TransitCallProgress>,
 ) -> Result<serde_json::Value, Box<crate::mcp::request_validation::McpRequestValidationError>> {
     use crate::mcp::error_codes;
     use crate::mcp::modern::{complete_response, owned_discovery_response, require_active_version};
@@ -2281,6 +2285,7 @@ async fn process_modern_mcp_request_with_headers(
                 &content_type,
                 rest_egress_allowlist(proxy).as_deref(),
                 sent_token,
+                progress,
             ),
         )
         .await
@@ -2395,6 +2400,7 @@ pub(crate) async fn handle_modern_surface_http_request(
     client: &reqwest::Client,
     versions: crate::mcp::request_validation::McpVersionPolicy<'_>,
     sent_token: Option<&crate::proxy::handler::SentServiceToken<'_>>,
+    progress: Option<&TransitCallProgress>,
 ) -> Result<axum::response::Response, Box<crate::mcp::request_validation::McpRequestValidationError>> {
     use axum::response::IntoResponse;
     if request.method == "subscriptions/listen" {
@@ -2403,7 +2409,8 @@ pub(crate) async fn handle_modern_surface_http_request(
         return owned_modern_subscription(&proxy, request, versions);
     }
     let message =
-        handle_modern_surface_request(proxy, surface, request, prepared, client, versions, sent_token).await?;
+        handle_modern_surface_request(proxy, surface, request, prepared, client, versions, sent_token, progress)
+            .await?;
     let mut response = Json(message).into_response();
     response
         .headers_mut()
@@ -2517,6 +2524,7 @@ pub(crate) async fn handle_modern_surface_request(
     _client: &reqwest::Client,
     versions: crate::mcp::request_validation::McpVersionPolicy<'_>,
     sent_token: Option<&crate::proxy::handler::SentServiceToken<'_>>,
+    progress: Option<&TransitCallProgress>,
 ) -> Result<serde_json::Value, Box<crate::mcp::request_validation::McpRequestValidationError>> {
     crate::mcp::modern::require_active_version(request, versions)?;
     let mut proxy = proxy.clone();
@@ -2537,6 +2545,7 @@ pub(crate) async fn handle_modern_surface_request(
         prepared.headers(),
         Some(prepared.headers()),
         sent_token,
+        progress,
     )
     .await
 }
@@ -2874,10 +2883,18 @@ async fn owned_modern_http_response(
             Err(error) => (*error).into_response(),
         };
     }
-    let mut response =
-        match process_modern_mcp_request_with_headers(proxy, manager, request, versions, request_headers, None, None)
-            .await
-        {
+    let mut response = match process_modern_mcp_request_with_headers(
+        proxy,
+        manager,
+        request,
+        versions,
+        request_headers,
+        None,
+        None,
+        None,
+    )
+    .await
+    {
             Ok(message) => Json(message).into_response(),
             Err(error) => (*error).into_response(),
         };
@@ -3034,22 +3051,30 @@ impl StoredToolCall {
 /// redirect target. That client resolves the tool against the [`legacy_base_directory`]
 /// of the base URL, vets and pins each call as a 2026-07-28 tool call is, and builds the
 /// same `CallToolResult`. It drops `sent_token`, the issued service token behind that
-/// credential, when the backend refuses it as invalid.
+/// credential, when the backend refuses it as invalid. `progress`, when given, records the
+/// call as sent once it passed every check and went out: `rmcp_openapi` refuses arguments
+/// it cannot send as a validation error, before it sends anything.
 async fn call_legacy_tool(
     tool: &rmcp_openapi::Tool,
     arguments: &serde_json::Value,
     credentialed: Option<(&StoredToolCall, &ReqwestHeaderMap)>,
     limits: &crate::config::McpHttpConfig,
     sent_token: Option<&crate::proxy::handler::SentServiceToken<'_>>,
+    progress: Option<&TransitCallProgress>,
 ) -> Result<rmcp::model::CallToolResult, String> {
     if sets_a_caller_key_header(tool, arguments) {
         return Err(super::modern_rest::RestError::Arguments.to_string());
     }
     let Some((stored, credential_headers)) = credentialed else {
-        return tool
+        let result = tool
             .call(arguments, rmcp_openapi::Authorization::None, None)
-            .await
-            .map_err(|error| tool_call_failure(&error));
+            .await;
+        if let Some(progress) = progress
+            && !matches!(result, Err(rmcp_openapi::ToolCallError::Validation(_)))
+        {
+            progress.mark_sent();
+        }
+        return result.map_err(|error| tool_call_failure(&error));
     };
     super::modern_rest::call(
         stored.directory.as_str(),
@@ -3063,6 +3088,7 @@ async fn call_legacy_tool(
             .egress_allowlist
             .as_deref(),
         sent_token,
+        progress,
     )
     .await
     .map_err(|error| error.to_string())
@@ -3355,7 +3381,8 @@ pub async fn surface_circuit_breaker(
 /// retry, circuit breaker, mirroring). This applies all network policies for
 /// feature parity with A2A channels. A tool call that carries the Target
 /// credential drops `sent_token`, the issued service token behind it, when the
-/// backend refuses it as invalid.
+/// backend refuses it as invalid. `progress`, when given, records a tool call as
+/// sent once an attempt passed every check and went out to the REST API.
 pub async fn execute_mcp_request(
     proxy: &super::types::McpProxy,
     prepared: PreparedMcpRequest,
@@ -3364,6 +3391,7 @@ pub async fn execute_mcp_request(
     channel_name: &str,
     sent_token: Option<&crate::proxy::handler::SentServiceToken<'_>>,
     sender_meta_fields: &crate::proxy::credential_delegation::SenderDelegatedMeta,
+    progress: Option<&TransitCallProgress>,
 ) -> Result<serde_json::Value, McpProxyCallError> {
     let PreparedMcpRequest { server, request, call } = prepared;
     let request_id = request.get("id").cloned();
@@ -3412,7 +3440,7 @@ pub async fn execute_mcp_request(
             let credentialed = credentialed
                 .as_deref()
                 .map(|(stored, headers)| (stored, headers));
-            let call_tool = || call_legacy_tool(tool, &arguments, credentialed, limits, sent_token);
+            let call_tool = || call_legacy_tool(tool, &arguments, credentialed, limits, sent_token, progress);
             // Apply timeout if configured
             let timeout_duration = surface
                 .timeout()
@@ -3627,10 +3655,11 @@ pub struct ProxyGrant {
     pub destination: url::Origin,
 }
 
-/// How far a tool call through a Transit Point's MCP Proxy got: whether it
-/// went out to the backend, and the status the backend answered with, kept
-/// even when the gateway then refuses the answer (a redirect, an answer over
-/// the limits, a body that cannot be read, or the call's timeout).
+/// How far a tool call through a Transit Point's MCP Proxy, or an Access
+/// Point's MCP proxy Target, got: whether it went out to the backend, and the
+/// status the backend answered with, kept even when the gateway then refuses
+/// the answer (a redirect, an answer over the limits, a body that cannot be
+/// read, or the call's timeout).
 #[derive(Debug, Default)]
 pub struct TransitCallProgress {
     sent: std::sync::atomic::AtomicBool,
@@ -4020,6 +4049,7 @@ mod tests {
             channel_name,
             sent_token,
             &crate::proxy::credential_delegation::SenderDelegatedMeta::NONE,
+            None,
         )
         .await
     }
@@ -5252,7 +5282,7 @@ mod tests {
                 headers.insert("mcp-param-query", value.parse().unwrap());
             }
             let error = super::process_modern_mcp_request_with_headers(
-                &proxy, &manager, &request, versions, &headers, None, None,
+                &proxy, &manager, &request, versions, &headers, None, None, None,
             )
             .await
             .unwrap_err();
@@ -5270,6 +5300,7 @@ mod tests {
             &request,
             versions,
             &axum::http::HeaderMap::new(),
+            None,
             None,
             None,
         )
@@ -5395,10 +5426,11 @@ mod tests {
             .as_mut()
             .unwrap()["arguments"] = json!({"message": " padded "});
         let mut headers = axum::http::HeaderMap::new();
-        let error =
-            super::process_modern_mcp_request_with_headers(&proxy, &manager, &request, versions, &headers, None, None)
-                .await
-                .unwrap_err();
+        let error = super::process_modern_mcp_request_with_headers(
+            &proxy, &manager, &request, versions, &headers, None, None, None,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.code, crate::mcp::error_codes::HEADER_MISMATCH);
         assert_eq!(
             target
@@ -5412,10 +5444,11 @@ mod tests {
                 .parse()
                 .unwrap(),
         );
-        let response =
-            super::process_modern_mcp_request_with_headers(&proxy, &manager, &request, versions, &headers, None, None)
-                .await
-                .unwrap();
+        let response = super::process_modern_mcp_request_with_headers(
+            &proxy, &manager, &request, versions, &headers, None, None, None,
+        )
+        .await
+        .unwrap();
         assert_eq!(response["result"]["resultType"], "complete");
         let received = target
             .last_request_rx
@@ -5499,10 +5532,19 @@ mod tests {
         assert!(super::sets_a_caller_key_header(tool, &forged));
         assert!(!super::sets_a_caller_key_header(tool, &traced));
         assert!(!super::sets_a_caller_key_header(tool, &serde_json::json!({})));
-        let refused =
-            super::call_legacy_tool(tool, &forged, None, &crate::config::McpHttpConfig::default(), None).await;
+        let progress = super::TransitCallProgress::default();
+        let refused = super::call_legacy_tool(
+            tool,
+            &forged,
+            None,
+            &crate::config::McpHttpConfig::default(),
+            None,
+            Some(&progress),
+        )
+        .await;
         let expected = super::super::modern_rest::RestError::Arguments.to_string();
         assert!(matches!(&refused, Err(error) if *error == expected), "{refused:?}");
+        assert!(!progress.sent(), "a refused call is never taken as sent");
     }
 
     /// A legacy tool call without a Target credential is sent by
@@ -5623,7 +5665,7 @@ mod tests {
         };
         let versions = crate::mcp::request_validation::MODERN_ONLY_POLICY;
         let response =
-            super::handle_modern_surface_request(&proxy, &surface, &request, prepared(), &client, versions, None)
+            super::handle_modern_surface_request(&proxy, &surface, &request, prepared(), &client, versions, None, None)
                 .await
                 .unwrap();
         assert_eq!(response["id"], "owned");
@@ -5650,7 +5692,7 @@ mod tests {
         }
         surface.mcp_http = Some(serde_json::from_value(json!({"max_response_bytes": 1})).unwrap());
         let error =
-            super::handle_modern_surface_request(&proxy, &surface, &request, prepared(), &client, versions, None)
+            super::handle_modern_surface_request(&proxy, &surface, &request, prepared(), &client, versions, None, None)
                 .await
                 .unwrap_err();
         assert_eq!(error.status, StatusCode::BAD_GATEWAY);
@@ -5720,7 +5762,8 @@ mod tests {
                 .unwrap();
             let (proxy, surface, client) = (&proxy, &surface, &client);
             async move {
-                super::handle_modern_surface_request(proxy, surface, &request, prepared, client, versions, None).await
+                super::handle_modern_surface_request(proxy, surface, &request, prepared, client, versions, None, None)
+                    .await
             }
         };
         let fits = call(1500).await.unwrap();
@@ -5839,7 +5882,8 @@ mod tests {
                 .unwrap();
             let (proxy, surface, client) = (&proxy, &surface, &client);
             async move {
-                super::handle_modern_surface_request(proxy, surface, &request, prepared, client, versions, None).await
+                super::handle_modern_surface_request(proxy, surface, &request, prepared, client, versions, None, None)
+                    .await
             }
         };
         let listed = send("tools/list", None)
@@ -5984,6 +6028,7 @@ mod tests {
             &client,
             crate::mcp::request_validation::MODERN_ONLY_POLICY,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -6037,6 +6082,7 @@ mod tests {
                 .unwrap(),
             &client,
             crate::mcp::request_validation::MODERN_ONLY_POLICY,
+            None,
             None,
         )
         .await

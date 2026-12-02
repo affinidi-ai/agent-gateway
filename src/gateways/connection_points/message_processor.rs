@@ -7034,6 +7034,7 @@ async fn process_charged_forward_request(
                 crate::mcp::request_validation::McpPathKind::FabricReceive,
             ),
             sent_token.as_ref(),
+            None,
         );
         let result = match tokio::time::timeout(header_timeout, Box::pin(execute)).await {
             Ok(Ok(result)) => result,
@@ -9613,6 +9614,7 @@ async fn handle_mcp_proxy_forward(
                     &surface.name,
                     sent_token.as_ref(),
                     &crate::proxy::credential_delegation::sender_delegated_meta_fields(&message.message_body),
+                    None,
                 )
                 .await;
                 if let Err(error) = &executed

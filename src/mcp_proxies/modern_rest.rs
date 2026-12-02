@@ -971,6 +971,10 @@ async fn add_body(
     Ok(request)
 }
 
+/// A tool call of an Access Point's MCP proxy Target, sent through Configured
+/// egress. `progress`, when given, records the call as sent just before the
+/// request goes out, once it passed every check, as
+/// [`call_through_transit_point`] does.
 pub(super) async fn call(
     base_url: &str,
     metadata: &ToolMetadata,
@@ -981,6 +985,7 @@ pub(super) async fn call(
     content_type: &str,
     egress_allowlist: Option<&str>,
     sent_token: Option<&SentServiceToken<'_>>,
+    progress: Option<&super::handlers::TransitCallProgress>,
 ) -> Result<CallToolResult, RestError> {
     send(
         base_url,
@@ -994,7 +999,7 @@ pub(super) async fn call(
             exact_allowlist: egress_allowlist,
         },
         sent_token,
-        None,
+        progress,
     )
     .await
 }
@@ -1367,6 +1372,33 @@ fn binary_content(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`super::call`] without call progress, as these tests send it.
+    async fn call(
+        base_url: &str,
+        metadata: &ToolMetadata,
+        files: Option<&FileAnswers>,
+        arguments: &Value,
+        target_headers: &HeaderMap,
+        limits: &McpHttpConfig,
+        content_type: &str,
+        egress_allowlist: Option<&str>,
+        sent_token: Option<&SentServiceToken<'_>>,
+    ) -> Result<CallToolResult, RestError> {
+        super::call(
+            base_url,
+            metadata,
+            files,
+            arguments,
+            target_headers,
+            limits,
+            content_type,
+            egress_allowlist,
+            sent_token,
+            None,
+        )
+        .await
+    }
 
     fn metadata(path: &str) -> ToolMetadata {
         ToolMetadata {
