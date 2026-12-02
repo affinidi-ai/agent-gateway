@@ -348,6 +348,9 @@ pub struct TrAdminListRecordsResponse {
     /// Where the listing continues; absent when it holds every record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
+    /// Whether the gateway kept only the first records of a longer answer.
+    #[serde(skip)]
+    pub capped: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -368,7 +371,7 @@ impl TrustRegistryListRecordsResponse {
             count: response.count,
             records: response.records,
             round_trip_ms,
-            truncated: response.next_cursor.is_some(),
+            truncated: response.capped || response.next_cursor.is_some(),
         }
     }
 }

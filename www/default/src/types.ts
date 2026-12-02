@@ -920,6 +920,8 @@ export type TrustRegistryTransport = 'connection_point' | 'admin_did';
 
 export interface TrustRegistry {
   id: string;
+  /** The tenant that owns the registry; absent on an appliance-wide one. */
+  tenant_id?: string;
   name: string;
   description?: string;
   transport: TrustRegistryTransport;

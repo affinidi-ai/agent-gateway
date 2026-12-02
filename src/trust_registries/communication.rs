@@ -370,6 +370,8 @@ impl std::fmt::Display for RegistryAddress<'_> {
 const LIST_PAGE_LIMIT: u32 = 200;
 /// How many pages one listing reads before it stops and reports the rest unread.
 const MAX_LIST_PAGES: usize = 20;
+/// How many records one listing keeps, however many a registry answers with.
+const MAX_LIST_RECORDS: usize = LIST_PAGE_LIMIT as usize * MAX_LIST_PAGES;
 
 /// Whether an answer to a one-record query under the gateway's own DID says
 /// the registry lists that DID as an admin: any answer does, a refusal with
@@ -388,8 +390,9 @@ const LIST_DEADLINE: Duration = Duration::from_secs(30);
 /// Read a listing page by page with `fetch`, which is given the cursor of the
 /// page to read and the time left until `deadline`, until a page has no next
 /// cursor or [`MAX_LIST_PAGES`] were read. A listing that runs out of time
-/// after its first page stops there. The result keeps the cursor of the first
-/// page left unread.
+/// after its first page stops there, and one whose pages hold more than
+/// [`MAX_LIST_RECORDS`] keeps only that many and is marked capped. The result
+/// keeps the cursor of the first page left unread.
 async fn read_pages<F, Fut>(
     deadline: Instant,
     mut fetch: F,
@@ -410,6 +413,26 @@ where
             }
             Err(e) => return Err(e),
         };
+        let room = MAX_LIST_RECORDS - records.len();
+        if listed.records.len() > room {
+            debug!(
+                pages = page + 1,
+                kept = MAX_LIST_RECORDS,
+                "A trust registry listing holds more records than one listing keeps"
+            );
+            records.extend(
+                listed
+                    .records
+                    .into_iter()
+                    .take(room),
+            );
+            return Ok(TrAdminListRecordsResponse {
+                count: records.len(),
+                records,
+                next_cursor: cursor,
+                capped: true,
+            });
+        }
         records.extend(listed.records);
         match listed.next_cursor {
             None => {
@@ -428,6 +451,7 @@ where
         count: records.len(),
         records,
         next_cursor: cursor,
+        capped: false,
     })
 }
 
@@ -2029,23 +2053,6 @@ impl TrustRegistryListenerManager {
         parse_registry_response(response)
     }
 
-    /// Create multiple records in a trust registry sequentially.
-    /// Fails fast on the first error — no partial state is silently ignored.
-    pub async fn create_records(
-        &self,
-        registry: RegistryAddress<'_>,
-        records: &[TrAdminRecordRequest],
-    ) -> Result<Vec<TrAdminRecordResponse>, TrustRegistryError> {
-        let mut responses = Vec::with_capacity(records.len());
-        for record in records {
-            responses.push(
-                self.create_record(registry, record)
-                    .await?,
-            );
-        }
-        Ok(responses)
-    }
-
     /// Delete multiple records from a trust registry sequentially.
     /// Fails fast on the first error.
     pub async fn delete_records(
@@ -2079,8 +2086,8 @@ impl TrustRegistryListenerManager {
     /// List the records the gateway may read from a trust registry: all of
     /// them over a connection point, those under the gateway's own DID over an
     /// admin DID, page by page. A listing stops after [`MAX_LIST_PAGES`] pages,
-    /// or once [`LIST_DEADLINE`] has passed, and keeps the cursor of the next
-    /// page, so the rest is reported unread.
+    /// [`MAX_LIST_RECORDS`] records, or once [`LIST_DEADLINE`] has passed, and
+    /// the rest is reported unread.
     pub async fn list_records(
         &self,
         registry: RegistryAddress<'_>,
@@ -2800,10 +2807,14 @@ impl TrustRegistryListenerManager {
         if remaining.is_zero() {
             return Err(TrustRegistryError::Timeout("no time left to send to the trust registry".to_string()));
         }
-        let (message, thread_id) = connection
-            .transport
-            .request(operation, &connection.our_did, &connection.registry_did)
-            .await?;
+        let (message, thread_id) = within(
+            deadline,
+            "built",
+            connection
+                .transport
+                .request(operation, &connection.our_did, &connection.registry_did),
+        )
+        .await??;
 
         debug!("Sending {} to trust registry {} (thid: {})", message.typ, connection.registry_did, thread_id);
 
@@ -2835,17 +2846,19 @@ impl TrustRegistryListenerManager {
             answered: false,
         };
 
-        if let Err(e) = crate::comm::didcomm::trust_registry::pack_and_forward(
-            &connection.client,
-            &message,
-            &connection.our_did,
-            &connection.registry_did,
-            &connection.mediator_did,
+        within(
+            deadline,
+            "forwarded",
+            crate::comm::didcomm::trust_registry::pack_and_forward(
+                &connection.client,
+                &message,
+                &connection.our_did,
+                &connection.registry_did,
+                &connection.mediator_did,
+            ),
         )
-        .await
-        {
-            return Err(TrustRegistryError::SendError(e));
-        }
+        .await?
+        .map_err(TrustRegistryError::SendError)?;
 
         info!(
             "Message forwarded via mediator, waiting for response (timeout: {})",
@@ -2869,6 +2882,18 @@ impl TrustRegistryListenerManager {
             ))),
         }
     }
+}
+
+/// The output of `step`, or a timeout saying the request was not `what` in
+/// time once `deadline` passes first.
+async fn within<T>(
+    deadline: Instant,
+    what: &str,
+    step: impl std::future::Future<Output = T>,
+) -> Result<T, TrustRegistryError> {
+    tokio::time::timeout_at(deadline, step)
+        .await
+        .map_err(|_| TrustRegistryError::Timeout(format!("the trust registry request was not {what} in time")))
 }
 
 /// What the registry's answer to `operation` says: a refusal as its error,
@@ -3471,6 +3496,26 @@ async fn guarded_oob_get_inner(
     }
 }
 
+/// The URL of a did:web's document: its `:`-separated segments become the host
+/// and path, and only then is a `%3A` in the host read as the port's colon.
+fn did_web_document_url(did: &str) -> String {
+    let mut segments = did
+        .strip_prefix("did:web:")
+        .unwrap_or(did)
+        .split(':');
+    let host = segments
+        .next()
+        .unwrap_or_default()
+        .replace("%3A", ":")
+        .replace("%3a", ":");
+    let path: Vec<&str> = segments.collect();
+    if path.is_empty() {
+        format!("https://{host}/.well-known/did.json")
+    } else {
+        format!("https://{host}/{}/did.json", path.join("/"))
+    }
+}
+
 /// Resolve a did:web to its DID document via HTTPS.
 async fn resolve_did_web_document(did: &str) -> Result<serde_json::Value, TrustRegistryError> {
     resolve_did_web_document_inner(did, skip_outbound_url_validation(), bdd_egress_allowlist().as_deref()).await
@@ -3481,16 +3526,7 @@ async fn resolve_did_web_document_inner(
     skip_guard: bool,
     exact_allowlist: Option<&str>,
 ) -> Result<serde_json::Value, TrustRegistryError> {
-    let method_specific = &did["did:web:".len()..];
-    let decoded = method_specific.replace("%3A", ":");
-    let parts: Vec<&str> = decoded.split(':').collect();
-    let did_doc_url = if parts.len() == 1 {
-        format!("https://{}/.well-known/did.json", parts[0])
-    } else {
-        let host = parts[0];
-        let path = parts[1..].join("/");
-        format!("https://{}/{}/did.json", host, path)
-    };
+    let did_doc_url = did_web_document_url(did);
 
     debug!("Resolving DID document for '{}' from: {}", did, did_doc_url);
 
@@ -5159,6 +5195,7 @@ mod tests {
                 })
                 .collect(),
             next_cursor: next_cursor.map(str::to_string),
+            capped: false,
         }
     }
 
@@ -5264,6 +5301,98 @@ mod tests {
                 .all(|pair| pair[1] <= pair[0]),
             "each page gets what is left: {given:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_registry_answering_every_record_at_once_is_capped_and_reported_unread() {
+        let entities: Vec<String> = (0..MAX_LIST_RECORDS + 5)
+            .map(|n| format!("did:example:agent-{n}"))
+            .collect();
+        let entities: Vec<&str> = entities
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let pages = std::sync::atomic::AtomicUsize::new(0);
+
+        let listed = read_pages(soon(), |_, _| {
+            pages.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let page = listed_page(&entities, None);
+            async move { Ok(page) }
+        })
+        .await
+        .expect("a capped listing is still a listing");
+
+        assert_eq!(pages.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(listed.count, MAX_LIST_RECORDS);
+        assert_eq!(listed.records.len(), MAX_LIST_RECORDS);
+        assert_eq!(
+            listed.records[MAX_LIST_RECORDS - 1].entity_id,
+            format!("did:example:agent-{}", MAX_LIST_RECORDS - 1)
+        );
+        assert!(listed.capped, "the records left out are reported");
+    }
+
+    #[tokio::test]
+    async fn a_listing_of_exactly_the_records_one_listing_keeps_is_not_capped() {
+        let entities: Vec<String> = (0..LIST_PAGE_LIMIT as usize)
+            .map(|n| format!("did:example:agent-{n}"))
+            .collect();
+        let entities: Vec<&str> = entities
+            .iter()
+            .map(String::as_str)
+            .collect();
+
+        let listed = read_pages(soon(), |cursor, _| {
+            let next = cursor
+                .as_deref()
+                .map_or(1, |c| c.parse::<usize>().unwrap() + 1);
+            let page = listed_page(
+                &entities,
+                (next < MAX_LIST_PAGES)
+                    .then(|| next.to_string())
+                    .as_deref(),
+            );
+            async move { Ok(page) }
+        })
+        .await
+        .expect("every page is read");
+
+        assert_eq!(listed.count, MAX_LIST_RECORDS);
+        assert!(!listed.capped);
+        assert_eq!(listed.next_cursor, None);
+    }
+
+    #[tokio::test]
+    async fn a_step_still_pending_at_the_deadline_is_a_timeout() {
+        let stalled =
+            within(Instant::now() + Duration::from_millis(20), "forwarded", std::future::pending::<()>()).await;
+
+        match stalled {
+            Err(TrustRegistryError::Timeout(reason)) => {
+                assert_eq!(reason, "the trust registry request was not forwarded in time");
+            }
+            other => panic!("Expected Timeout, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_step_that_finishes_before_the_deadline_gives_its_output() {
+        let finished = within(soon(), "forwarded", async { 7 }).await;
+
+        assert!(matches!(finished, Ok(7)), "{finished:?}");
+    }
+
+    #[test]
+    fn a_did_web_document_url_keeps_the_port_on_the_host() {
+        for (did, url) in [
+            ("did:web:registry.example", "https://registry.example/.well-known/did.json"),
+            ("did:web:registry.example%3A8443", "https://registry.example:8443/.well-known/did.json"),
+            ("did:web:registry.example%3a8443", "https://registry.example:8443/.well-known/did.json"),
+            ("did:web:registry.example%3A8443:tr:main", "https://registry.example:8443/tr/main/did.json"),
+            ("did:web:example.com:user:alice", "https://example.com/user/alice/did.json"),
+        ] {
+            assert_eq!(did_web_document_url(did), url, "{did}");
+        }
     }
 
     #[tokio::test]

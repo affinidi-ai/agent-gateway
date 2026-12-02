@@ -81,16 +81,38 @@ export const failedTrustRegistryId = (error: unknown): string | null => {
 export const registryDidOf = (registry: TrustRegistry): string =>
   registry.main_did ?? registry.registry_did ?? '';
 
+/** How the gateway ranks `registry` for a resource of `tenantId`: 0 its own, 1 appliance-wide, none another tenant's. */
+const ownerRank = (registry: TrustRegistry, tenantId?: string): number | undefined => {
+  if (!registry.tenant_id) return 1;
+  return registry.tenant_id === tenantId ? 0 : undefined;
+};
+
+/** Whether a resource of `tenantId` may use `registry`: its own tenant's or an appliance-wide one. */
+export const registryServesTenant = (registry: TrustRegistry, tenantId?: string): boolean =>
+  ownerRank(registry, tenantId) !== undefined;
+
 /**
- * The registry an issuer naming `did` writes its records to, of `registries`: a Connected one
- * first, as the gateway picks among the registries it may use under one DID.
+ * The registry an issuer of `tenantId` naming `did` writes its records to, of `registries`,
+ * picked as the gateway picks: the tenant's own before an appliance-wide one, never another
+ * tenant's, and of those a Connected one first.
  */
 export const registryForDid = (
   registries: TrustRegistry[],
-  did: string
+  did: string,
+  tenantId?: string
 ): TrustRegistry | undefined => {
-  const named = registries.filter(registry => registryDidOf(registry) === did);
-  return named.find(registry => registry.connection_status === 'connected') ?? named[0];
+  let picked: TrustRegistry | undefined;
+  let pickedRank = Number.POSITIVE_INFINITY;
+  for (const registry of registries) {
+    const owner = ownerRank(registry, tenantId);
+    if (registryDidOf(registry) !== did || owner === undefined) continue;
+    const rank = owner * 2 + (registry.connection_status === 'connected' ? 0 : 1);
+    if (rank < pickedRank) {
+      picked = registry;
+      pickedRank = rank;
+    }
+  }
+  return picked;
 };
 
 /** What a `list-records` answer says: the round trip and how many records the registry holds. */

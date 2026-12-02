@@ -6,6 +6,7 @@ import {
   listRecordsMessage,
   registryDidOf,
   registryForDid,
+  registryServesTenant,
 } from '../registryDetails';
 import type { TrustRegistry } from '../../../types';
 
@@ -124,5 +125,28 @@ describe('registryForDid', () => {
     expect(registryForDid([other, failed, connected], 'did:web:r')?.id).toBe('connected');
     expect(registryForDid([other, failed], 'did:web:r')?.id).toBe('failed');
     expect(registryForDid([other], 'did:web:r')).toBeUndefined();
+  });
+
+  it("picks the issuer's own tenant's registry, else an appliance-wide one, never another tenant's", () => {
+    const own = registry({ id: 'own', tenant_id: 't1', connection_status: 'failed' });
+    const shared = registry({ id: 'shared', connection_status: 'connected' });
+    const others = registry({ id: 'others', tenant_id: 't2', connection_status: 'connected' });
+
+    expect(registryForDid([others, shared, own], 'did:web:r', 't1')?.id).toBe('own');
+    expect(registryForDid([others, shared], 'did:web:r', 't1')?.id).toBe('shared');
+    expect(registryForDid([others, own, shared], 'did:web:r')?.id).toBe('shared');
+    expect(registryForDid([others], 'did:web:r')).toBeUndefined();
+  });
+});
+
+describe('registryServesTenant', () => {
+  const registry = (tenant_id?: string) => ({ id: 'r', tenant_id }) as TrustRegistry;
+
+  it("lets a resource use its own tenant's registry or an appliance-wide one", () => {
+    expect(registryServesTenant(registry(), undefined)).toBe(true);
+    expect(registryServesTenant(registry(), 't1')).toBe(true);
+    expect(registryServesTenant(registry('t1'), 't1')).toBe(true);
+    expect(registryServesTenant(registry('t1'), undefined)).toBe(false);
+    expect(registryServesTenant(registry('t1'), 't2')).toBe(false);
   });
 });

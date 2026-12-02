@@ -17,8 +17,9 @@ changes:
         cached. When the mediator refuses the new DID, the registry is stored Failed with the DID
         kept, and Reconnect reuses it. Only an access check moves the registry to Connected.
         Limitations: the registry reads its admin lists only at startup, no display names
-        (reference fields) are published to it, and one listing reads at most 4,000 records within
-        30 seconds, reporting `truncated` when there are more.
+        (reference fields) are published to it, and one listing, through either connection
+        method, keeps at most 4,000 records and takes at most 30 seconds including sending each
+        request, reporting `truncated` when there are more.
     - timestamp: '2026-12-02T12:00:00Z'
       title: Add a trust registry by admin DID from the dashboard
       description: >-
@@ -27,8 +28,9 @@ changes:
         admin DID once, with what the operator appends to `ADMIN_DIDS` and `ADMIN_AUTHORITIES`, and
         the registry page has Check access and List records with their results, including the
         record count, beside the buttons. A new issuer prefills its Authority DID with an admin DID
-        registry's admin DID, since the registry refuses other authorities it does not list, and
-        reads the Connected one of several registries under the same DID.
+        registry's admin DID, since the registry refuses other authorities it does not list, from
+        the registry the gateway writes the issuer's records to: an appliance-wide one, a
+        Connected one first. Another tenant's registry is not offered.
   changed: []
   fixed:
     - timestamp: '2026-12-02T12:00:00Z'
@@ -38,6 +40,19 @@ changes:
         connected registry could not be saved, now answers with the id of the registry it stored,
         and the wizard's Retry reconnects that registry instead of adding another; Back to details
         deletes it first.
+    - timestamp: '2026-12-02T21:30:00Z'
+      title: Complete an issuer's trust registry registration that stopped part way
+      description: >-
+        Registering an issuer writes two records. A record the registry already holds now counts
+        as written, so retrying a registration that stopped after the first record writes the
+        second instead of being refused on the first every time.
+    - timestamp: '2026-12-02T21:30:00Z'
+      title: Read a did:web trust registry or mediator DID that names a port
+      description: >-
+        A did:web with a port, such as `did:web:registry.example%3A8443`, was fetched from
+        `https://registry.example/8443/did.json`. Its document is now read from
+        `https://registry.example:8443/.well-known/did.json`, so such a registry or mediator DID
+        can be added and reached.
   removed: []
   security:
     - timestamp: '2026-12-02T12:00:00Z'

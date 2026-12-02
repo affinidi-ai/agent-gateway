@@ -28,6 +28,7 @@ mod tests {
                 count: 0,
                 records: Vec::new(),
                 next_cursor: None,
+                capped: false,
             },
             17,
         );
@@ -47,6 +48,22 @@ mod tests {
                 count: 0,
                 records: Vec::new(),
                 next_cursor: Some("4000".to_string()),
+                capped: false,
+            },
+            17,
+        );
+
+        assert!(response.truncated);
+    }
+
+    #[test]
+    fn a_listing_the_gateway_capped_is_truncated() {
+        let response = TrustRegistryListRecordsResponse::from_list_records(
+            TrAdminListRecordsResponse {
+                count: 0,
+                records: Vec::new(),
+                next_cursor: None,
+                capped: true,
             },
             17,
         );

@@ -5,7 +5,11 @@ import { showToast } from '../utils/toaster';
 import { formatDateTime } from '../utils/stringUtils';
 import { TrustRegistry } from '../types';
 import { getErrorMessage } from '../utils/apiError';
-import { registryDidOf, registryForDid } from '../components/trust-registry/registryDetails';
+import {
+  registryDidOf,
+  registryForDid,
+  registryServesTenant,
+} from '../components/trust-registry/registryDetails';
 import { DeleteButton } from '../components/shared/DeleteButton';
 import { useSafeNavigate } from '../hooks/useSafeNavigate';
 import FieldHelp from '../components/shared/FieldHelp';
@@ -107,7 +111,10 @@ const EditIssuerPage: React.FC<EditIssuerPageProps> = ({ embeddedId, onDone }) =
       apiClient
         .listTrustRegistries()
         .then(registries => {
-          setTrustRegistries(registries.filter(r => r.status === 'active'));
+          // An issuer created here has no tenant, so it may use appliance-wide registries only.
+          setTrustRegistries(
+            registries.filter(r => r.status === 'active' && registryServesTenant(r))
+          );
         })
         .catch(() => {});
 

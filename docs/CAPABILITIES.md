@@ -307,7 +307,8 @@ reconnects it. Messages about the connection from any other sender are ignored. 
 connection ignores setup messages: only an access check moves it to Connected.
 
 An `admin_did` registry's `registry_did` and `mediator_did` must each be a `did:web` or
-`did:peer`. The mediator's document must list a DIDComm endpoint, and every endpoint it lists
+`did:peer`; a `did:web` with a port (`did:web:registry.example%3A8443`) is read from that
+port. The mediator's document must list a DIDComm endpoint, and every endpoint it lists
 must be an address the strict egress policy allows; each DIDComm endpoint the registry's
 document lists must be the mediator DID or such an address (see
 [`POLICY.md`](POLICY.md#trust-registry-mediators)). Otherwise the request is refused with `400`
@@ -345,8 +346,10 @@ so does one with no DID yet, which **Reconnect** sets up.
 
 `POST /v1/trust-registries/{id}/list-records` lists the records over that registry's own
 connection: every record through a connection point, and those under the admin DID by admin
-DID, read 200 to a page up to 20 pages. `truncated` is `true` when the registry holds more than
-one listing reads. A listing that fails answers `502` with a generic message.
+DID, read 200 to a page up to 20 pages. One listing keeps at most 4,000 records, also from a
+connection point that answers with every record at once, and takes at most 30 seconds, including
+sending each request. `truncated` is `true` when the registry holds more than one listing reads.
+A listing that fails answers `502` with a generic message.
 
 A stored registry is addressed by its id. Check access, record listing, the Trust Recorder and
 Trust Check go to the registry they name by id, over its own connection. The Trust Recorder and
@@ -354,7 +357,9 @@ Trust Check (on a surface or an STS client) use only a registry of the surface's
 tenant, or an appliance-wide one: a Trust Recorder entry naming another tenant's registry is
 skipped as `registry_not_found`, and a Trust Check query to one answers as unreachable. An
 Issuer's records go to the registry its `trust_registry_did` names among the Issuer's tenant's
-registries, else an appliance-wide one, never another tenant's. Everything else addressed by a
+registries, else an appliance-wide one, never another tenant's. A record the registry already
+holds counts as written, so retrying a registration that stopped after its first record writes
+the rest. Everything else addressed by a
 registry DID, a policy's recognition queries and the names published as reference fields,
 follows the same rule for the tenant of the surface, Issuer or Authority it is for, and goes
 over a temporary connection under a throwaway DID when no registry qualifies. Of several

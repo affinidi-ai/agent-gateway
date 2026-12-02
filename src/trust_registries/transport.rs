@@ -553,6 +553,7 @@ fn read_trust_task_reply(
                 count: records.len(),
                 records,
                 next_cursor: reply.next_cursor,
+                capped: false,
             })
         }
         _ => Err(TrustRegistryError::ParseError("no Trust Task reply is read for this request".to_string())),

@@ -59,10 +59,18 @@ const ADMIN = {
   connection_status: 'connected',
 };
 
-const open = async () => {
+const TENANT_ADMIN = {
+  ...ADMIN,
+  id: 'tr-tenant-admin',
+  name: "A tenant's OSS registry",
+  tenant_id: 'tenant-a',
+  our_did: 'did:peer:2.Ez6LStenantsadmindid',
+};
+
+const open = async (registries: unknown[] = [CONNECTION_POINT, ADMIN]) => {
   api.get.mockResolvedValue({ data: undefined });
   api.post.mockResolvedValue({ data: {} });
-  api.listTrustRegistries.mockResolvedValue([CONNECTION_POINT, ADMIN]);
+  api.listTrustRegistries.mockResolvedValue(registries);
   api.getGatewayDidDocument.mockResolvedValue({ id: GATEWAY_DID });
   api.fetch.mockImplementation((url: string) =>
     Promise.resolve({
@@ -109,6 +117,19 @@ describe('EditIssuerPage authority for a trust registry', () => {
       'ADMIN_AUTHORITIES'
     );
     expect(screen.queryByTestId('issuer-authority-did-admin-warning')).not.toBeInTheDocument();
+  });
+
+  it("uses the appliance-wide registry's admin DID and never offers another tenant's registry", async () => {
+    await open([
+      { ...TENANT_ADMIN, connection_status: 'connected' },
+      { ...ADMIN, connection_status: 'failed' },
+    ]);
+    pickRegistry('did:web:oss-registry.example');
+
+    expect(authority()).toHaveValue(ADMIN_DID);
+    expect(
+      screen.queryByRole('option', { name: "A tenant's OSS registry" })
+    ).not.toBeInTheDocument();
   });
 
   it('follows a registry change while the authority was not typed', async () => {
