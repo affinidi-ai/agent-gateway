@@ -2470,6 +2470,17 @@ pub async fn create_identity_api_router(
                     Feature::TrustRegistriesEdit,
                 ),
             )
+            .route(
+                "/v1/trust-registries/{id}/check-access",
+                gate(
+                    post(
+                        crate::trust_registries::handlers::check_trust_registry_access::<
+                            crate::trust_registries::FileSystemTrustRegistryStore,
+                        >,
+                    ),
+                    Feature::TrustRegistriesEdit,
+                ),
+            )
             .route("/v1/trust-check/predefined-queries", get(handlers::list_predefined_trust_check_queries))
             .layer(Extension(notification_store.clone()))
             .layer(Extension(store))

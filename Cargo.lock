@@ -853,6 +853,7 @@ dependencies = [
  "tracing-appender",
  "tracing-opentelemetry",
  "tracing-subscriber",
+ "trust-tasks-proof",
  "ts-rs",
  "unicode-general-category",
  "url",

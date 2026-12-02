@@ -135,6 +135,7 @@ flowchart LR
 | **Trust registry verification**           | A trust-context lookup and recognition check that enriches policy input or validates a fetched target agent card.                                                                                                                                                   |
 | **Trust registry injection**              | Rules that attach trust-registry metadata to supported requests or responses.                                                                                                                                                                                       |
 | **Recorder status**                       | The last known outcome of a surface's Trust Recorder for one managed agent identity: Recorded, Partly recorded, Failed, Skipped or Not attempted yet. It is not a live check of the trust registry. See [`docs/SOURCE_AUTH.md`](docs/SOURCE_AUTH.md#recorder-status). |
+| **Registry transport**                    | How the gateway reaches a trust registry, fixed when the registry is added: through its **connection point**, by accepting its OOB invitation, or as one of its **admin DIDs**, a per-registry DID the registry's operator lists in `ADMIN_DIDS`, which sends signed Trust Tasks through the registry's mediator. See [`docs/CAPABILITIES.md`](docs/CAPABILITIES.md#trust-registries). _Avoid: channel, connector, cxp._ |
 
 ## Trust agent
 

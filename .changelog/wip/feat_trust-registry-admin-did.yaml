@@ -1,0 +1,29 @@
+branch: feat/trust-registry-admin-did
+changes:
+  added:
+    - timestamp: '2026-12-02T12:00:00Z'
+      title: ⭐ Connect to a trust registry as one of its admin DIDs
+      description: >-
+        A trust registry can now be added with the registry's DID and its mediator's DID instead
+        of an OOB invitation (`transport: admin_did`). The gateway creates its own DID for the
+        registry, which the registry's operator lists in `ADMIN_DIDS`, and sends record writes,
+        deletes and listings as signed Trust Tasks, so it works with registries that accept only
+        Trust Tasks for writes. Requests that mix the two transports or leave out a DID are
+        refused with 400.
+    - timestamp: '2026-12-02T12:00:00Z'
+      title: Check whether a trust registry lists the gateway's admin DID
+      description: >-
+        `POST /v1/trust-registries/{id}/check-access` asks a registry reached by admin DID whether
+        it accepts the gateway's DID and stores the answer as Connected or Awaiting approval, so
+        an operator can confirm the registry was restarted with the DID listed.
+    - timestamp: '2026-12-02T12:00:00Z'
+      title: Choose the connection method in the Add Trust Registry wizard
+      description: >-
+        The wizard offers Connection point invitation (OOB URL) or Admin DID. For an admin DID
+        registry, the Complete step and the registry page show the `ADMIN_DIDS` line for the
+        registry's operator, and the registry page has a Check access button.
+  changed: []
+  fixed: []
+  removed: []
+  security: []
+  breaking: []

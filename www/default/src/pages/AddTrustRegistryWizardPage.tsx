@@ -7,17 +7,19 @@ import WizardProgress from '../components/shared/WizardProgress';
 import EnterOobUrlStep from '../components/trust-registry/EnterOobUrlStep';
 import ConnectingStep from '../components/trust-registry/ConnectingStep';
 import CompleteStep from '../components/trust-registry/CompleteStep';
+import {
+  emptyTrustRegistryDetails,
+  TrustRegistryDetails,
+} from '../components/trust-registry/registryDetails';
+import type { TrustRegistry } from '../types';
 
 // Define wizard steps
 type WizardStep = 'enter-oob-url' | 'connecting' | 'complete';
 
 interface WizardState {
   currentStep: WizardStep;
-  name: string;
-  description: string;
-  oobUrl: string;
-  didMethod: string;
-  trustRegistry: any;
+  details: TrustRegistryDetails;
+  trustRegistry: TrustRegistry | null;
 }
 
 const AddTrustRegistryWizardPage: React.FC = () => {
@@ -25,10 +27,7 @@ const AddTrustRegistryWizardPage: React.FC = () => {
 
   const [wizardState, setWizardState] = useState<WizardState>({
     currentStep: 'enter-oob-url',
-    name: '',
-    description: '',
-    oobUrl: '',
-    didMethod: 'web',
+    details: emptyTrustRegistryDetails,
     trustRegistry: null,
   });
 
@@ -42,24 +41,16 @@ const AddTrustRegistryWizardPage: React.FC = () => {
 
   const currentStepIndex = steps.findIndex(s => s.key === wizardState.currentStep);
 
-  const handleOobUrlEntered = (
-    name: string,
-    description: string,
-    oobUrl: string,
-    didMethod: string
-  ) => {
+  const handleDetailsEntered = (details: TrustRegistryDetails) => {
     setError('');
     setWizardState(prev => ({
       ...prev,
-      name,
-      description,
-      oobUrl,
-      didMethod,
+      details,
       currentStep: 'connecting',
     }));
   };
 
-  const handleConnectionComplete = useCallback((trustRegistry: any) => {
+  const handleConnectionComplete = useCallback((trustRegistry: TrustRegistry) => {
     setWizardState(prev => ({
       ...prev,
       trustRegistry,
@@ -93,14 +84,17 @@ const AddTrustRegistryWizardPage: React.FC = () => {
   const renderStep = () => {
     switch (wizardState.currentStep) {
       case 'enter-oob-url':
-        return <EnterOobUrlStep onNext={handleOobUrlEntered} onCancel={handleCancel} />;
+        return (
+          <EnterOobUrlStep
+            initial={wizardState.details}
+            onNext={handleDetailsEntered}
+            onCancel={handleCancel}
+          />
+        );
       case 'connecting':
         return (
           <ConnectingStep
-            name={wizardState.name}
-            description={wizardState.description}
-            oobUrl={wizardState.oobUrl}
-            didMethod={wizardState.didMethod}
+            details={wizardState.details}
             onComplete={handleConnectionComplete}
             onError={handleConnectionError}
             onBack={() => setWizardState(prev => ({ ...prev, currentStep: 'enter-oob-url' }))}
@@ -108,13 +102,13 @@ const AddTrustRegistryWizardPage: React.FC = () => {
           />
         );
       case 'complete':
-        return (
+        return wizardState.trustRegistry ? (
           <CompleteStep
             trustRegistry={wizardState.trustRegistry}
             onFinish={handleFinish}
             onViewTrustRegistry={handleViewTrustRegistry}
           />
-        );
+        ) : null;
       default:
         return null;
     }
@@ -130,9 +124,9 @@ const AddTrustRegistryWizardPage: React.FC = () => {
         </h1>
       </div>
       <p className="text-muted mb-4">
-        Paste the trust registry's out-of-band (OOB) connection URL, provided by the registry
-        operator. This establishes a DIDComm connection the gateway will use for Trust Check
-        queries.
+        Connect with the trust registry's out-of-band (OOB) connection URL, or as one of its admin
+        DIDs. This establishes the DIDComm connection the gateway uses for Trust Check queries and
+        Trust Recorder records.
       </p>
 
       {error && (

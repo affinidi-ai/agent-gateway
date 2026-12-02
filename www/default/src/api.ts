@@ -949,6 +949,12 @@ class APIClient {
     });
   }
 
+  async checkTrustRegistryAccess(id: string): Promise<TrustRegistry> {
+    return this.request<TrustRegistry>(`/trust-registries/${id}/check-access`, {
+      method: 'POST',
+    });
+  }
+
   async listTrustRegistryRecords(id: string): Promise<{ round_trip_ms: number }> {
     return this.request<{ round_trip_ms: number }>(`/trust-registries/${id}/list-records`, {
       method: 'POST',

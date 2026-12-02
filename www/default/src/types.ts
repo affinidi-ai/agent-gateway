@@ -916,14 +916,18 @@ export type TrustRegistryConnectionStatus =
   | 'disconnected'
   | 'failed';
 
+export type TrustRegistryTransport = 'connection_point' | 'admin_did';
+
 export interface TrustRegistry {
   id: string;
   name: string;
   description?: string;
+  transport: TrustRegistryTransport;
   oob_url: string;
   our_did?: string;
   registry_did?: string;
   main_did?: string;
+  mediator_did?: string;
   connection_status: TrustRegistryConnectionStatus;
   status: TrustRegistryStatus;
   created_at: string;

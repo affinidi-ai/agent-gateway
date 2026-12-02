@@ -121,3 +121,9 @@ pub(super) async fn run(
         }
     }
 }
+
+pub(crate) fn admin_did_signer(did: &str) -> super::transport::AdminDidSigner {
+    let mut key = affinidi_tdk_common::secrets_resolver::secrets::Secret::generate_ed25519(None, None);
+    key.id = format!("{did}#key-1");
+    super::transport::AdminDidSigner::from_secrets(did, std::slice::from_ref(&key)).expect("an Ed25519 key-1 signs")
+}

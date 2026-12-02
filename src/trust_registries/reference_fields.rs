@@ -119,13 +119,16 @@ pub enum PublishOutcome {
     Updated,
     UpdatedAfterRetry,
     Unchanged,
+    /// The registry is reached in a way that has no reference fields.
+    Unsupported,
     Failed,
 }
 
 type PublishedKey = (String, ReferenceFieldType, String);
 
 /// Remembers the content last published per `(TR DID, field type, id)` so repeat
-/// triggers with an unchanged name skip the wire. Only successes are remembered.
+/// triggers with an unchanged name skip the wire. Successes are remembered, and
+/// so is a registry that has no reference fields, so it is not asked again.
 #[derive(Default)]
 pub struct ReferenceFieldPublisher {
     published: DashMap<PublishedKey, u64>,
@@ -162,6 +165,10 @@ impl ReferenceFieldPublisher {
         {
             Ok(_) => PublishOutcome::Created,
             Err(e) if e.is_conflict() => Self::update_with_retry(client, tr_did, value).await,
+            Err(TrustRegistryError::Unsupported(reason)) => {
+                debug!(trust_registry_did = %tr_did, reason = %reason, "Reference field not published");
+                PublishOutcome::Unsupported
+            }
             Err(e) => {
                 warn!(
                     trust_registry_did = %tr_did,
@@ -180,6 +187,8 @@ impl ReferenceFieldPublisher {
             }
             self.published
                 .insert(key, hash);
+        }
+        if !matches!(outcome, PublishOutcome::Failed | PublishOutcome::Unsupported) {
             info!(
                 trust_registry_did = %tr_did,
                 field_type = ?value.field_type,
@@ -1024,6 +1033,29 @@ mod tests {
             PublishOutcome::Failed
         );
         assert_eq!(client.calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn publish_to_a_registry_without_reference_fields_is_not_retried() {
+        let client = FakeClient::with_replies(
+            vec![Err(TrustRegistryError::Unsupported("no reference fields".to_string()))],
+            vec![],
+        );
+        let publisher = ReferenceFieldPublisher::default();
+
+        assert_eq!(
+            publisher
+                .publish(&client, "did:tr", &value("OXYGEN"))
+                .await,
+            PublishOutcome::Unsupported
+        );
+        assert_eq!(
+            publisher
+                .publish(&client, "did:tr", &value("OXYGEN"))
+                .await,
+            PublishOutcome::Unchanged
+        );
+        assert_eq!(client.calls().len(), 1, "the registry is asked once");
     }
 
     #[tokio::test]

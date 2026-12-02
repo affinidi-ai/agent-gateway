@@ -288,10 +288,35 @@ queries over HTTPS and DIDComm.
 | Trust Check | Runs registry queries for the caller or the target on each request and hands the results to policy. It never denies on its own; the policy decides. |
 | Trust Recorder | Writes an agent's record into a registry when it is seen, so recognition builds up without manual enrolment |
 
-A registry connection moves from Connecting to Awaiting approval to Connected only on setup
-messages sent by that registry's own DID, and never moves back. A rejection from the registry
-or its mediator marks the connection Failed, and it stays Failed until an operator reconnects it.
-Messages about the connection from any other sender are ignored.
+The gateway reaches a registry in one of two ways, its `transport`, chosen when the registry is
+added (`POST /v1/trust-registries`) and kept for its lifetime:
+
+| Transport | What the operator gives | How it connects | How writes are sent |
+| --- | --- | --- | --- |
+| `connection_point` (default) | `oob_url`, the registry's out-of-band invitation | Accepts the invitation under a new per-registry DID and sends the registry a setup message | The registry's admin DIDComm messages |
+| `admin_did` | `registry_did` and `mediator_did` | Creates a new per-registry DID and connects to the registry's mediator with it, with no setup message | Trust Tasks (`registry/record/put/0.3`, `registry/record/delete/0.2`, `registry/record/query/0.3`) in the Trust Tasks DIDComm envelope, signed by the per-registry DID's `#key-1` with an `eddsa-jcs-2022` Data Integrity proof |
+
+A request carries only the fields of its transport; any other field, a missing one, or a value
+that is not a DID is refused with `400` before anything is stored. TRQP queries are the same on
+both transports.
+
+A `connection_point` connection moves from Connecting to Awaiting approval to Connected only on
+setup messages sent by that registry's own DID, and never moves back. A rejection from the
+registry or its mediator marks the connection Failed, and it stays Failed until an operator
+reconnects it. Messages about the connection from any other sender are ignored.
+
+An `admin_did` connection is Awaiting approval once its DID exists. The registry accepts it only
+after its operator adds the gateway's DID (`our_did`) to the registry's `ADMIN_DIDS`, adds the
+authorities the gateway records under other than that DID to `ADMIN_AUTHORITIES`, and restarts
+the registry, which reads both only at startup. If the registry's mediator admits only the DIDs
+it allows, its administrator adds the gateway's DID there too before the registry is added.
+`POST /v1/trust-registries/{id}/check-access` (`trust_registries.edit`) sends a signed record
+query under the gateway's own DID and stores the answer: Connected when the registry answers,
+Awaiting approval when it refuses with `permissionDenied`. A registry that does not answer gets
+`502` and keeps its status; a `connection_point` registry gets `409`, and so does one with no
+DID yet, which **Reconnect** sets up. Reconnecting a Failed `admin_did` registry leaves it
+Awaiting approval. A registry reached by admin DID has no reference fields, so no names are
+published to it.
 
 See [`POLICY.md`](POLICY.md#trust-check) and
 [`SOURCE_AUTH.md`](SOURCE_AUTH.md#trust-recorder).

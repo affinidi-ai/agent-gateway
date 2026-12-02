@@ -10,6 +10,7 @@ use super::TrustRegistryStore;
 use super::communication::TrustRegistryListenerManager;
 use super::did_manager::DidMethod;
 use super::store::RegistryChange;
+use super::transport::{RegistrySetup, RegistryTransportKind};
 use super::types::{
     TrustRegistry, TrustRegistryConnectionStatus, TrustRegistryListRecordsResponse, TrustRegistryStatus,
 };
@@ -25,8 +26,18 @@ pub struct CreateTrustRegistryRequest {
     pub tenant_id: Option<String>,
     pub name: String,
     pub description: String,
+    /// How the gateway reaches the registry (defaults to `connection_point`)
+    #[serde(default)]
+    pub transport: RegistryTransportKind,
     /// OOB invitation URL from the trust registry's connection point
-    pub oob_url: String,
+    #[serde(default)]
+    pub oob_url: Option<String>,
+    /// The registry's DID, for the `admin_did` transport
+    #[serde(default)]
+    pub registry_did: Option<String>,
+    /// The DID of the mediator the registry listens on, for the `admin_did` transport
+    #[serde(default)]
+    pub mediator_did: Option<String>,
     /// DID method for the per-registry identity (defaults to "web")
     pub did_method: Option<DidMethod>,
 }
@@ -149,12 +160,28 @@ async fn save_announced<S: TrustRegistryStore + 'static>(
     .map_err(|e| anyhow::anyhow!("the save task failed: {e}"))?
 }
 
-/// Splits an accepted OOB invitation into the change that records its identity on
-/// the registry's current record, which is then Connecting until the registry
-/// approves it unless the registry has already answered the setup, and the
-/// announcement of its new DID.
-fn record_oob_connection(
-    connection_info: super::communication::OobConnectionInfo
+/// The status a new identity leaves the registry in, when it changes one. Through
+/// a connection point the registry is Connecting until it approves the setup,
+/// unless it has already answered it. As an admin DID it is AwaitingApproval
+/// until an access check finds the DID listed.
+fn status_after_setup(
+    transport: RegistryTransportKind,
+    status: &TrustRegistryConnectionStatus,
+) -> Option<TrustRegistryConnectionStatus> {
+    use TrustRegistryConnectionStatus::{AwaitingApproval, Connected, Connecting};
+    match transport {
+        RegistryTransportKind::ConnectionPoint => {
+            (!matches!(status, AwaitingApproval | Connected)).then_some(Connecting)
+        }
+        RegistryTransportKind::AdminDid => (*status != Connected).then_some(AwaitingApproval),
+    }
+}
+
+/// Splits a new connection into the change that records its identity on the
+/// registry's current record and the announcement of its new DID.
+fn record_connection(
+    transport: RegistryTransportKind,
+    connection_info: super::communication::RegistryConnectionInfo,
 ) -> (RegistryChange, crate::event_hook::CreationGuard) {
     let announcement = connection_info.announcement;
     let change: RegistryChange = Box::new(move |trust_registry| {
@@ -165,78 +192,102 @@ fn record_oob_connection(
                 .clone(),
         );
         trust_registry.did = Some(connection_info.registry_did);
-        trust_registry.main_did = connection_info.main_did;
-        trust_registry.mediator_url = Some(connection_info.mediator_url);
+        if let Some(main_did) = connection_info.main_did {
+            trust_registry.main_did = Some(main_did);
+        }
+        trust_registry.mediator_url = connection_info.mediator_url;
         trust_registry.mediator_did = Some(connection_info.mediator_did);
-        if !matches!(
-            trust_registry.connection_status,
-            TrustRegistryConnectionStatus::AwaitingApproval | TrustRegistryConnectionStatus::Connected
-        ) {
-            trust_registry.connection_status = TrustRegistryConnectionStatus::Connecting;
+        if let Some(status) = status_after_setup(transport, &trust_registry.connection_status) {
+            trust_registry.connection_status = status;
         }
         trust_registry.updated_at = chrono::Utc::now();
     });
     (change, announcement)
 }
 
-/// Why accepting a registry's OOB invitation and saving its identity failed.
-enum OobSetupFailure {
+/// Why setting up a registry's connection and saving its identity failed.
+enum SetupFailure {
     Connect(super::communication::TrustRegistryError),
     Save(anyhow::Error),
 }
 
-/// Accept `trust_registry`'s OOB invitation and save the new identity onto the
-/// registry's current record, keeping any change made to it during the build.
-/// Runs on its own task, so a dropped request cannot install the identity
-/// without saving it.
-async fn accept_oob_and_save<S: TrustRegistryStore + 'static>(
+/// Connect `trust_registry` under a new identity, as its transport sets it up.
+async fn connect_new_identity(
+    listener_mgr: &TrustRegistryListenerManager,
+    trust_registry: &TrustRegistry,
+) -> Result<super::communication::RegistryConnectionInfo, super::communication::TrustRegistryError> {
+    match trust_registry.transport {
+        RegistryTransportKind::ConnectionPoint => {
+            listener_mgr
+                .accept_oob_and_connect(&trust_registry.id, &trust_registry.oob_url, &trust_registry.did_method)
+                .await
+        }
+        RegistryTransportKind::AdminDid => {
+            let (Some(registry_did), Some(mediator_did)) = (
+                trust_registry
+                    .registry_did
+                    .as_deref(),
+                trust_registry
+                    .mediator_did
+                    .as_deref(),
+            ) else {
+                return Err(super::communication::TrustRegistryError::ConnectionError(format!(
+                    "trust registry '{}' has no registry or mediator DID",
+                    trust_registry.id
+                )));
+            };
+            listener_mgr
+                .connect_admin_did_and_wait(&trust_registry.id, registry_did, mediator_did, &trust_registry.did_method)
+                .await
+        }
+    }
+}
+
+/// Set up `trust_registry`'s connection under a new identity and save that
+/// identity onto the registry's current record, keeping any change made to it
+/// during the build. Runs on its own task, so a dropped request cannot install
+/// the identity without saving it.
+async fn set_up_and_save<S: TrustRegistryStore + 'static>(
     store: &Arc<S>,
     listener_mgr: &Arc<TrustRegistryListenerManager>,
     trust_registry: &TrustRegistry,
-) -> Result<TrustRegistry, OobSetupFailure> {
-    let (store, listener_mgr) = (store.clone(), listener_mgr.clone());
-    let (id, oob_url, did_method) = (
-        trust_registry.id.clone(),
-        trust_registry.oob_url.clone(),
-        trust_registry
-            .did_method
-            .clone(),
-    );
+) -> Result<TrustRegistry, SetupFailure> {
+    let (store, listener_mgr, registry) = (store.clone(), listener_mgr.clone(), trust_registry.clone());
     tokio::spawn(async move {
-        let connection_info = listener_mgr
-            .accept_oob_and_connect(&id, &oob_url, &did_method)
+        let connection_info = connect_new_identity(&listener_mgr, &registry)
             .await
-            .map_err(OobSetupFailure::Connect)?;
-        let saved = save_oob_connection(&store, &id, connection_info).await;
+            .map_err(SetupFailure::Connect)?;
+        let saved = save_connection(&store, &registry.id, registry.transport, connection_info).await;
         if saved.is_err() {
             listener_mgr
-                .remove_connection(&id)
+                .remove_connection(&registry.id)
                 .await;
         }
-        saved.map_err(OobSetupFailure::Save)
+        saved.map_err(SetupFailure::Save)
     })
     .await
-    .map_err(|e| OobSetupFailure::Save(anyhow::anyhow!("the setup task failed: {e}")))?
+    .map_err(|e| SetupFailure::Save(anyhow::anyhow!("the setup task failed: {e}")))?
 }
 
-/// Save an accepted OOB invitation onto the current record of `trust_registry_id`.
-async fn save_oob_connection<S: TrustRegistryStore + 'static>(
+/// Save a new connection's identity onto the current record of `trust_registry_id`.
+async fn save_connection<S: TrustRegistryStore + 'static>(
     store: &Arc<S>,
     trust_registry_id: &str,
-    connection_info: super::communication::OobConnectionInfo,
+    transport: RegistryTransportKind,
+    connection_info: super::communication::RegistryConnectionInfo,
 ) -> Result<TrustRegistry, anyhow::Error> {
     let saved = super::communication::trust_registry_payload(
         trust_registry_id,
         &connection_info.mediator_did,
         &connection_info.our_did,
     );
-    let (change, announcement) = record_oob_connection(connection_info);
+    let (change, announcement) = record_connection(transport, connection_info);
     save_announced(store, trust_registry_id, change, announcement, saved).await
 }
 
-/// The response to a create whose OOB invitation could not be accepted. The
-/// registry is marked Failed, unless the node went to Standby during the build,
-/// which leaves it to the Active node.
+/// The response to a create whose connection could not be set up. The registry
+/// is marked Failed, unless the node went to Standby during the build, which
+/// leaves it to the Active node.
 async fn refuse_failed_setup<S: TrustRegistryStore + ?Sized>(
     store: &S,
     listener_mgr: &TrustRegistryListenerManager,
@@ -247,9 +298,9 @@ async fn refuse_failed_setup<S: TrustRegistryStore + ?Sized>(
         tracing::warn!("Trust registry '{}' was not connected: the node went to Standby", trust_registry_id);
         return standby_refusal();
     }
-    tracing::error!("OOB connection failed for trust registry '{}': {}", trust_registry_id, error);
+    tracing::error!("Connection setup failed for trust registry '{}': {}", trust_registry_id, error);
     mark_setup_failed(store, trust_registry_id).await;
-    (StatusCode::BAD_GATEWAY, "OOB connection failed".to_string())
+    (StatusCode::BAD_GATEWAY, "Trust registry connection failed".to_string())
 }
 
 /// Mark a registry whose setup did not connect Failed, keeping any change made to
@@ -273,9 +324,16 @@ async fn mark_setup_failed<S: TrustRegistryStore + ?Sized>(
 
 /// The status a successful reconnect stores, when it changes one: rebuilding the
 /// transport says nothing about the registry's approval, so a Failed registry
-/// waits as Connecting for the registry to approve it.
-fn status_after_reconnect(status: &TrustRegistryConnectionStatus) -> Option<TrustRegistryConnectionStatus> {
-    (*status == TrustRegistryConnectionStatus::Failed).then_some(TrustRegistryConnectionStatus::Connecting)
+/// waits for it, as Connecting through a connection point and as
+/// AwaitingApproval as an admin DID.
+fn status_after_reconnect(
+    transport: RegistryTransportKind,
+    status: &TrustRegistryConnectionStatus,
+) -> Option<TrustRegistryConnectionStatus> {
+    (*status == TrustRegistryConnectionStatus::Failed).then_some(match transport {
+        RegistryTransportKind::ConnectionPoint => TrustRegistryConnectionStatus::Connecting,
+        RegistryTransportKind::AdminDid => TrustRegistryConnectionStatus::AwaitingApproval,
+    })
 }
 
 /// The response for a trust registry connection request on a Standby node.
@@ -300,15 +358,16 @@ pub async fn create_trust_registry<S: TrustRegistryStore + 'static>(
 ) -> Result<Json<TrustRegistry>, (StatusCode, String)> {
     req.tenant_id = tenant_for_create(req.tenant_id.take(), pat.is_some(), tenant_context(&context))
         .map_err(|message| (StatusCode::FORBIDDEN, message.to_string()))?;
+    let setup = RegistrySetup::from_request(req.transport, req.oob_url, req.registry_did, req.mediator_did)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     crate::config::enforce_add("connections.trustregistries")
         .await
         .map_err(|e| (StatusCode::FORBIDDEN, e.message()))?;
 
-    // Create the trust registry object with Connecting status
     let did_method = req
         .did_method
         .unwrap_or_default();
-    let mut trust_registry = TrustRegistry::new(req.name, req.description, req.oob_url, did_method);
+    let mut trust_registry = TrustRegistry::from_setup(req.name, req.description, setup, did_method);
     trust_registry.tenant_id = req.tenant_id;
     if !registry_writable(&trust_registry, &context, &scope) {
         return Err((StatusCode::FORBIDDEN, "Trust registry is outside this token's permitted scope".into()));
@@ -326,9 +385,8 @@ pub async fn create_trust_registry<S: TrustRegistryStore + 'static>(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to store trust registry: {}", e)))?;
 
-    // Attempt OOB connection if listener_manager is available
     if let Some(Extension(listener_mgr)) = listener_manager {
-        match accept_oob_and_save(&store, &listener_mgr, &trust_registry).await {
+        match set_up_and_save(&store, &listener_mgr, &trust_registry).await {
             Ok(saved) => {
                 trust_registry = saved;
 
@@ -338,11 +396,11 @@ pub async fn create_trust_registry<S: TrustRegistryStore + 'static>(
                         .await;
                 }
             }
-            Err(OobSetupFailure::Connect(e)) => {
+            Err(SetupFailure::Connect(e)) => {
                 return Err(refuse_failed_setup(store.as_ref(), &listener_mgr, &trust_registry.id, e).await);
             }
-            Err(OobSetupFailure::Save(e)) => {
-                tracing::error!("Saving the OOB connection of trust registry '{}' failed: {}", trust_registry.id, e);
+            Err(SetupFailure::Save(e)) => {
+                tracing::error!("Saving the connection of trust registry '{}' failed: {}", trust_registry.id, e);
                 return Err((StatusCode::INTERNAL_SERVER_ERROR, "Failed to update trust registry".to_string()));
             }
         }
@@ -673,11 +731,11 @@ pub async fn serve_trust_registry_did_witness<S: TrustRegistryStore>(
 
 /// Rebuild a trust registry's connection from its stored keys, so the registry
 /// keeps its identity. A failure leaves the stored status unchanged; a success
-/// moves a Failed registry to Connecting, to wait for the registry's approval,
-/// and keeps any other status.
+/// moves a Failed registry to wait for the registry's approval (see
+/// [`status_after_reconnect`]) and keeps any other status.
 ///
-/// A registry whose setup never connected has no identity to keep, so its OOB
-/// invitation is accepted again instead, as when it was created.
+/// A registry whose setup never connected has no identity to keep, so it is
+/// set up again instead, as when it was created.
 pub async fn reconnect_trust_registry<S: TrustRegistryStore + 'static>(
     Extension(store): Extension<Arc<S>>,
     listener_manager: Option<Extension<Arc<TrustRegistryListenerManager>>>,
@@ -730,7 +788,9 @@ pub async fn reconnect_trust_registry<S: TrustRegistryStore + 'static>(
         .modify(
             &id,
             Box::new(|trust_registry| {
-                if let Some(status) = status_after_reconnect(&trust_registry.connection_status) {
+                if let Some(status) =
+                    status_after_reconnect(trust_registry.transport, &trust_registry.connection_status)
+                {
                     trust_registry.connection_status = status;
                     trust_registry.updated_at = chrono::Utc::now();
                 }
@@ -746,26 +806,103 @@ pub async fn reconnect_trust_registry<S: TrustRegistryStore + 'static>(
     Ok(Json(current))
 }
 
-/// Accept the OOB invitation of a registry whose setup never connected and save
-/// its new identity. A failure leaves the record unchanged.
+/// Set up again a registry whose setup never connected and save its new
+/// identity. A failure leaves the record unchanged.
 async fn complete_setup<S: TrustRegistryStore + 'static>(
     store: &Arc<S>,
     listener_mgr: &Arc<TrustRegistryListenerManager>,
     trust_registry: &TrustRegistry,
 ) -> Result<Json<TrustRegistry>, (StatusCode, String)> {
-    accept_oob_and_save(store, listener_mgr, trust_registry)
+    set_up_and_save(store, listener_mgr, trust_registry)
         .await
         .map(Json)
         .map_err(|failure| match failure {
-            OobSetupFailure::Connect(e) => {
-                tracing::warn!("OOB setup retry failed for trust registry '{}': {}", trust_registry.id, e);
+            SetupFailure::Connect(e) => {
+                tracing::warn!("Setup retry failed for trust registry '{}': {}", trust_registry.id, e);
                 (StatusCode::BAD_GATEWAY, "Reconnection failed".to_string())
             }
-            OobSetupFailure::Save(e) => {
-                tracing::error!("Saving the OOB connection of trust registry '{}' failed: {}", trust_registry.id, e);
+            SetupFailure::Save(e) => {
+                tracing::error!("Saving the connection of trust registry '{}' failed: {}", trust_registry.id, e);
                 (StatusCode::INTERNAL_SERVER_ERROR, "Failed to update trust registry".to_string())
             }
         })
+}
+
+/// The status an access check stores: Connected while the registry lists the
+/// gateway's DID as an admin DID, AwaitingApproval while it does not.
+fn status_after_access_check(listed: bool) -> TrustRegistryConnectionStatus {
+    if listed {
+        TrustRegistryConnectionStatus::Connected
+    } else {
+        TrustRegistryConnectionStatus::AwaitingApproval
+    }
+}
+
+/// Ask a registry reached by admin DID whether it lists the gateway's DID, with
+/// a record query under the gateway's own authority, and store the answer (see
+/// [`status_after_access_check`]). A registry that does not answer leaves the
+/// stored status unchanged.
+pub async fn check_trust_registry_access<S: TrustRegistryStore + 'static>(
+    Extension(store): Extension<Arc<S>>,
+    listener_manager: Option<Extension<Arc<TrustRegistryListenerManager>>>,
+    Path(id): Path<String>,
+    context: Option<Extension<PatTenantContext>>,
+    scope: Option<Extension<PatResourceScope>>,
+) -> Result<Json<TrustRegistry>, (StatusCode, String)> {
+    let tr = store
+        .get(&id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to get trust registry: {}", e)))?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Trust registry not found".to_string()))?;
+    if !registry_allowed(&tr, &context, &scope) {
+        return Err((StatusCode::NOT_FOUND, "Trust registry not found".to_string()));
+    }
+    if !registry_writable(&tr, &context, &scope) {
+        return Err((StatusCode::FORBIDDEN, "Trust registry is outside this token's permitted scope".to_string()));
+    }
+    if tr.transport != RegistryTransportKind::AdminDid {
+        return Err((
+            StatusCode::CONFLICT,
+            "Only a trust registry reached by admin DID is checked for access".to_string(),
+        ));
+    }
+
+    let Extension(listener_mgr) = listener_manager
+        .ok_or_else(|| (StatusCode::SERVICE_UNAVAILABLE, "Listener manager not available".to_string()))?;
+    if !listener_mgr.is_active() {
+        return Err(standby_refusal());
+    }
+    let (Some(_), Some(registry_did)) = (tr.our_did.as_deref(), tr.registry_did.as_deref()) else {
+        return Err((StatusCode::CONFLICT, "Trust registry has no identity yet; reconnect it first".to_string()));
+    };
+
+    let listed = listener_mgr
+        .check_admin_access(registry_did)
+        .await
+        .map_err(|e| {
+            tracing::warn!(trust_registry_id = %id, error = %e, "Trust registry access check got no answer");
+            (StatusCode::BAD_GATEWAY, "The trust registry did not answer the access check".to_string())
+        })?;
+    let status = status_after_access_check(listed);
+
+    let current = store
+        .modify(
+            &id,
+            Box::new(move |trust_registry| {
+                if trust_registry.connection_status != status {
+                    trust_registry.connection_status = status;
+                    trust_registry.updated_at = chrono::Utc::now();
+                }
+            }),
+        )
+        .await
+        .map_err(|e| {
+            tracing::error!("Saving the access check of trust registry '{}' failed: {}", id, e);
+            (StatusCode::INTERNAL_SERVER_ERROR, "Failed to update trust registry".to_string())
+        })?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Trust registry not found".to_string()))?;
+
+    Ok(Json(current))
 }
 
 pub async fn list_trust_registry_records<S: TrustRegistryStore>(
@@ -1195,7 +1332,10 @@ mod tests {
                 tenant_id: None,
                 name: "New registry".into(),
                 description: String::new(),
-                oob_url: "https://example.com/oob".into(),
+                transport: RegistryTransportKind::ConnectionPoint,
+                oob_url: Some("https://example.com/oob".into()),
+                registry_did: None,
+                mediator_did: None,
                 did_method: None,
             }),
         )
@@ -1310,8 +1450,301 @@ mod tests {
             (TrustRegistryConnectionStatus::AwaitingApproval, None),
             (TrustRegistryConnectionStatus::Connecting, None),
         ] {
-            assert_eq!(status_after_reconnect(&before), after, "for {before:?}");
+            assert_eq!(
+                status_after_reconnect(RegistryTransportKind::ConnectionPoint, &before),
+                after,
+                "for {before:?}"
+            );
         }
+    }
+
+    #[test]
+    fn a_successful_reconnect_moves_a_failed_admin_did_registry_to_awaiting_approval() {
+        for (before, after) in [
+            (TrustRegistryConnectionStatus::Failed, Some(TrustRegistryConnectionStatus::AwaitingApproval)),
+            (TrustRegistryConnectionStatus::Connected, None),
+            (TrustRegistryConnectionStatus::AwaitingApproval, None),
+        ] {
+            assert_eq!(status_after_reconnect(RegistryTransportKind::AdminDid, &before), after, "for {before:?}");
+        }
+    }
+
+    #[test]
+    fn a_new_identity_waits_for_the_registry_as_its_transport_says() {
+        use TrustRegistryConnectionStatus::*;
+        for (transport, before, after) in [
+            (RegistryTransportKind::ConnectionPoint, Failed, Some(Connecting)),
+            (RegistryTransportKind::ConnectionPoint, Connecting, Some(Connecting)),
+            (RegistryTransportKind::ConnectionPoint, AwaitingApproval, None),
+            (RegistryTransportKind::ConnectionPoint, Connected, None),
+            (RegistryTransportKind::AdminDid, Failed, Some(AwaitingApproval)),
+            (RegistryTransportKind::AdminDid, Connecting, Some(AwaitingApproval)),
+            (RegistryTransportKind::AdminDid, AwaitingApproval, Some(AwaitingApproval)),
+            (RegistryTransportKind::AdminDid, Connected, None),
+        ] {
+            assert_eq!(status_after_setup(transport, &before), after, "{transport:?} from {before:?}");
+        }
+    }
+
+    #[test]
+    fn an_access_check_connects_only_a_listed_admin_did() {
+        assert_eq!(status_after_access_check(true), TrustRegistryConnectionStatus::Connected);
+        assert_eq!(status_after_access_check(false), TrustRegistryConnectionStatus::AwaitingApproval);
+    }
+
+    fn admin_did_request(
+        registry_did: Option<&str>,
+        mediator_did: Option<&str>,
+        oob_url: Option<&str>,
+    ) -> Json<CreateTrustRegistryRequest> {
+        Json(CreateTrustRegistryRequest {
+            tenant_id: None,
+            name: "Admin DID registry".into(),
+            description: String::new(),
+            transport: RegistryTransportKind::AdminDid,
+            oob_url: oob_url.map(str::to_string),
+            registry_did: registry_did.map(str::to_string),
+            mediator_did: mediator_did.map(str::to_string),
+            did_method: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn an_admin_did_create_without_both_dids_is_refused_and_stores_nothing() {
+        let (store, _registry, _dir) = stored_registry(None).await;
+        let before = store
+            .list_all()
+            .await
+            .unwrap()
+            .len();
+
+        for (request, reason) in [
+            (
+                admin_did_request(None, Some("did:web:mediator.example"), None),
+                "registry_did is required for the admin_did transport",
+            ),
+            (
+                admin_did_request(Some("did:web:registry.example"), None, None),
+                "mediator_did is required for the admin_did transport",
+            ),
+            (
+                admin_did_request(
+                    Some("did:web:registry.example"),
+                    Some("did:web:mediator.example"),
+                    Some("https://example.com/oob"),
+                ),
+                "oob_url applies only to the connection_point transport",
+            ),
+            (
+                admin_did_request(Some("not a did"), Some("did:web:mediator.example"), None),
+                "registry_did must not contain whitespace or control characters",
+            ),
+        ] {
+            let (status, message) = create_trust_registry(
+                Extension(store.clone()),
+                None,
+                None,
+                Extension(None),
+                Extension(None),
+                None,
+                None,
+                None,
+                request,
+            )
+            .await
+            .expect_err("the request is refused");
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(message, reason);
+        }
+        assert_eq!(
+            store
+                .list_all()
+                .await
+                .unwrap()
+                .len(),
+            before,
+            "no record is stored"
+        );
+    }
+
+    async fn stored_admin_did_registry(
+        status: TrustRegistryConnectionStatus,
+        with_identity: bool,
+    ) -> (
+        Arc<super::super::FileSystemTrustRegistryStore>,
+        TrustRegistry,
+        Arc<TrustRegistryListenerManager>,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            super::super::FileSystemTrustRegistryStore::new(dir.path().to_path_buf())
+                .await
+                .unwrap(),
+        );
+        let mut registry = TrustRegistry::from_setup(
+            "Admin DID registry".into(),
+            String::new(),
+            RegistrySetup::AdminDid {
+                registry_did: "did:example:registry-admin".into(),
+                mediator_did: "did:example:mediator".into(),
+            },
+            DidMethod::Peer,
+        );
+        registry.connection_status = status;
+        if with_identity {
+            registry.our_did = Some(format!("did:example:gateway-{}", registry.id));
+        }
+        store
+            .create(&registry)
+            .await
+            .unwrap();
+        let manager = TrustRegistryListenerManager::with_retry_policy(
+            "example.com".into(),
+            dir.path().join("keys"),
+            None,
+            crate::comm::connection_health::ReconnectPolicy::default(),
+        );
+        manager
+            .set_store(store.clone())
+            .await;
+        (store, registry, manager, dir)
+    }
+
+    #[tokio::test]
+    async fn reconnect_sets_up_an_admin_did_registry_that_never_connected() {
+        let (store, registry, manager, _dir) =
+            stored_admin_did_registry(TrustRegistryConnectionStatus::Failed, false).await;
+        crate::trust_registries::test_builds::install(
+            &registry.id,
+            vec![crate::trust_registries::test_builds::Outcome::Connect],
+        );
+
+        let Json(reconnected) = reconnect_trust_registry(
+            Extension(store.clone()),
+            Some(Extension(manager)),
+            Path(registry.id.clone()),
+            None,
+            None,
+        )
+        .await
+        .expect("the setup completes");
+
+        let expected_did = Some(format!("did:example:gateway-{}", registry.id));
+        let stored = store
+            .get(&registry.id)
+            .await
+            .unwrap()
+            .unwrap();
+        for record in [&reconnected, &stored] {
+            assert_eq!(record.connection_status, TrustRegistryConnectionStatus::AwaitingApproval);
+            assert_eq!(record.transport, RegistryTransportKind::AdminDid);
+            assert_eq!(record.our_did, expected_did);
+            assert_eq!(record.registry_did.as_deref(), Some("did:example:registry-admin"));
+            assert_eq!(record.mediator_did.as_deref(), Some("did:example:mediator"));
+            assert_eq!(record.mediator_url, None, "an admin DID has no OOB invitation to take a mediator URL from");
+            assert_eq!(record.oob_url, "");
+        }
+    }
+
+    async fn check_access(
+        store: &Arc<super::super::FileSystemTrustRegistryStore>,
+        manager: Option<Arc<TrustRegistryListenerManager>>,
+        id: &str,
+        context: Option<Extension<PatTenantContext>>,
+    ) -> Result<Json<TrustRegistry>, (StatusCode, String)> {
+        check_trust_registry_access(
+            Extension(store.clone()),
+            manager.map(Extension),
+            Path(id.to_string()),
+            context,
+            None,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn an_access_check_is_refused_for_a_connection_point_registry() {
+        let (store, registry, manager, _dir) = never_connected_registry().await;
+
+        let (status, message) = check_access(&store, Some(manager), &registry.id, None)
+            .await
+            .expect_err("a connection point registry is approved by the registry itself");
+
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(message, "Only a trust registry reached by admin DID is checked for access");
+    }
+
+    #[tokio::test]
+    async fn an_access_check_needs_the_gateways_identity_first() {
+        let (store, registry, manager, _dir) =
+            stored_admin_did_registry(TrustRegistryConnectionStatus::Failed, false).await;
+
+        let (status, message) = check_access(&store, Some(manager), &registry.id, None)
+            .await
+            .expect_err("there is no DID to check yet");
+
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(message, "Trust registry has no identity yet; reconnect it first");
+    }
+
+    #[tokio::test]
+    async fn an_access_check_on_a_standby_node_is_refused_and_writes_nothing() {
+        let (store, registry, _manager, dir) =
+            stored_admin_did_registry(TrustRegistryConnectionStatus::AwaitingApproval, true).await;
+
+        let (status, _) = check_access(&store, Some(standby_manager(&dir)), &registry.id, None)
+            .await
+            .expect_err("the Active node checks access");
+
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let stored = store
+            .get(&registry.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.connection_status, TrustRegistryConnectionStatus::AwaitingApproval);
+    }
+
+    #[tokio::test]
+    async fn another_tenants_registry_is_not_found_on_an_access_check() {
+        let (store, mut registry, manager, _dir) =
+            stored_admin_did_registry(TrustRegistryConnectionStatus::AwaitingApproval, true).await;
+        registry.tenant_id = Some("tenant-b".into());
+        assert!(
+            crate::trust_registries::store::overwrite(store.as_ref(), &registry)
+                .await
+                .unwrap()
+        );
+
+        let (status, _) = check_access(&store, Some(manager), &registry.id, tenant_a())
+            .await
+            .expect_err("another tenant's registry is hidden");
+
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn an_access_check_without_an_answer_keeps_the_status() {
+        let (store, registry, manager, _dir) =
+            stored_admin_did_registry(TrustRegistryConnectionStatus::Connected, true).await;
+        crate::trust_registries::test_builds::install(
+            &registry.id,
+            vec![crate::trust_registries::test_builds::Outcome::Fail("mediator unreachable".into())],
+        );
+
+        let (status, message) = check_access(&store, Some(manager), &registry.id, None)
+            .await
+            .expect_err("an unreachable registry gives no answer");
+
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(message, "The trust registry did not answer the access check", "the cause is only logged");
+        let stored = store
+            .get(&registry.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.connection_status, TrustRegistryConnectionStatus::Connected);
     }
 
     #[tokio::test]
@@ -1639,7 +2072,7 @@ mod tests {
         .await;
 
         assert_eq!(status, StatusCode::BAD_GATEWAY);
-        assert_eq!(message, "OOB connection failed");
+        assert_eq!(message, "Trust registry connection failed");
         let stored = store
             .get(&registry.id)
             .await

@@ -3218,6 +3218,29 @@ filtered and total counts (`onCountChange`) for the badge, and a tab given `acti
 portals its add button into the tab banner; the Verifiable Trust Agent tab is given none and keeps
 **Add VTA** in its card header.
 
+### Add Trust Registry wizard and registry page
+
+The Add Trust Registry wizard (`/trust-registries/wizard`, `pages/AddTrustRegistryWizardPage.tsx`,
+steps in `components/trust-registry/`) asks on its details step for a **Connection Method**
+(`trust-registry-transport-select`): **Connection point invitation (OOB URL)**, the default,
+shows the OOB Invitation URL field; **Admin DID** shows **Registry DID**
+(`trust-registry-registry-did-input`) and **Mediator DID** (`trust-registry-mediator-did-input`)
+instead, each required to be a DID. A problem shows in `trust-registry-details-error`. The
+create request sends only the fields of the chosen transport (`createTrustRegistryBody` in
+`components/trust-registry/registryDetails.ts`).
+
+For a registry reached by admin DID, the Complete step and the registry page
+(`pages/EditTrustRegistryPage.tsx`) show the shared `AdminDidSetup` panel
+(`trust-registry-admin-did-setup`) with the gateway's DID as the `ADMIN_DIDS=<did>` line
+(`trust-registry-admin-dids-line`) and a copy button for the DID
+(`trust-registry-admin-did-copy-button`), when `ADMIN_AUTHORITIES` is needed too, and the
+registry restart. The registry page shows it until the registry is Connected, shows the
+**Connection Method** (`trust-registry-editor-transport`), hides the OOB URL and shows the
+Mediator DID for an admin DID registry, and offers **Check access**
+(`trust-registry-editor-check-access-button`) whenever it has the gateway's DID, which calls
+`POST /trust-registries/{id}/check-access` and says whether the registry lists the DID. All of
+it sits on the page; no dialog.
+
 ### Payment Gateways tab
 
 `pages/PaymentGatewaysPage.tsx` (`page-payment-gateways`, sections in

@@ -171,7 +171,9 @@ fn map_error(err: TrustRegistryError) -> TrqpClientError {
         | TrustRegistryError::NoConnection(msg)
         | TrustRegistryError::StaleConnection(msg)
         | TrustRegistryError::ConnectionError(msg) => TrqpClientError::Unreachable(msg),
-        TrustRegistryError::SendError(msg) | TrustRegistryError::Timeout(msg) => TrqpClientError::QueryFailed(msg),
+        TrustRegistryError::SendError(msg)
+        | TrustRegistryError::Timeout(msg)
+        | TrustRegistryError::Unsupported(msg) => TrqpClientError::QueryFailed(msg),
         TrustRegistryError::ParseError(msg) => TrqpClientError::ParseError(msg),
         TrustRegistryError::ProblemReport(code, message) => TrqpClientError::ProblemReport { code, message },
     }
@@ -193,6 +195,7 @@ mod tests {
     fn map_error_partitions_transport_failures_as_query_failed() {
         assert!(matches!(map_error(TrustRegistryError::SendError("x".into())), TrqpClientError::QueryFailed(_)));
         assert!(matches!(map_error(TrustRegistryError::Timeout("x".into())), TrqpClientError::QueryFailed(_)));
+        assert!(matches!(map_error(TrustRegistryError::Unsupported("x".into())), TrqpClientError::QueryFailed(_)));
     }
 
     #[test]

@@ -30,9 +30,10 @@ use crate::comm::didcomm::trust_registry::PollResult;
 
 use super::did_manager::{DidMethod, generate_trust_registry_identity, load_trust_registry_secrets};
 use super::store::TrustRegistryStore;
+use super::transport::{AdminDidSigner, PERMISSION_DENIED, PUT_ALREADY_EXISTS, RegistryOperation, RegistryTransport};
 use super::types::{
     CreateReferenceFieldRequest, TrAdminListRecordsResponse, TrAdminRecordRequest, TrAdminRecordResponse,
-    TrProblemReport, TrqpAuthorizationResponse, TrqpQueryRequest, TrqpRecognitionResponse, TrustRecord,
+    TrProblemReport, TrqpAuthorizationResponse, TrqpQueryRequest, TrqpRecognitionResponse,
     TrustRegistryConnectionStatus, UpdateReferenceFieldRequest,
 };
 use crate::egress::{EgressError, EgressPolicy, bdd_egress_allowlist, guarded_send_inner};
@@ -130,55 +131,21 @@ pub(crate) mod connection {
     pub const SETUP_APPROVED: &str = "https://affinidi.com/didcomm/protocols/connection/1.0/setup/approved";
 }
 
-/// TR Admin Protocol message types
-#[allow(dead_code)]
-mod tr_admin {
-    pub const CREATE_RECORD: &str = "https://affinidi.com/didcomm/protocols/tr-admin/1.0/create-record";
-    pub const CREATE_RECORD_RESPONSE: &str =
-        "https://affinidi.com/didcomm/protocols/tr-admin/1.0/create-record/response";
-    pub const UPDATE_RECORD: &str = "https://affinidi.com/didcomm/protocols/tr-admin/1.0/update-record";
-    pub const UPDATE_RECORD_RESPONSE: &str =
-        "https://affinidi.com/didcomm/protocols/tr-admin/1.0/update-record/response";
-    pub const DELETE_RECORD: &str = "https://affinidi.com/didcomm/protocols/tr-admin/1.0/delete-record";
-    pub const DELETE_RECORD_RESPONSE: &str =
-        "https://affinidi.com/didcomm/protocols/tr-admin/1.0/delete-record/response";
-    pub const READ_RECORD: &str = "https://affinidi.com/didcomm/protocols/tr-admin/1.0/read-record";
-    pub const READ_RECORD_RESPONSE: &str = "https://affinidi.com/didcomm/protocols/tr-admin/1.0/read-record/response";
-    pub const LIST_RECORDS: &str = "https://affinidi.com/didcomm/protocols/tr-admin/1.0/list-records";
-    pub const LIST_RECORDS_RESPONSE: &str = "https://affinidi.com/didcomm/protocols/tr-admin/1.0/list-records/response";
-    pub const CREATE_REFERENCE_FIELD: &str =
-        "https://affinidi.com/didcomm/protocols/tr-admin/1.0/create-reference-field";
-    pub const UPDATE_REFERENCE_FIELD: &str =
-        "https://affinidi.com/didcomm/protocols/tr-admin/1.0/update-reference-field";
-}
-
 /// Problem-report code a trust registry returns when a write collides with existing state.
 pub const TR_CONFLICT_CODE: &str = "e.p.msg.conflict";
-
-/// TRQP (Trust Registry Query Protocol) message types
-#[allow(dead_code)]
-mod trqp {
-    pub const QUERY_AUTHORIZATION: &str = "https://affinidi.com/didcomm/protocols/trqp/1.0/query-authorization";
-    pub const QUERY_AUTHORIZATION_RESPONSE: &str =
-        "https://affinidi.com/didcomm/protocols/trqp/1.0/query-authorization/response";
-    pub const QUERY_RECOGNITION: &str = "https://affinidi.com/didcomm/protocols/trqp/1.0/query-recognition";
-    pub const QUERY_RECOGNITION_RESPONSE: &str =
-        "https://affinidi.com/didcomm/protocols/trqp/1.0/query-recognition/response";
-    pub const SEARCH: &str = "https://affinidi.com/didcomm/protocols/trqp/1.0/search";
-}
 
 // =============================================================================
 // Connection Types
 // =============================================================================
 
-/// Result of a successful OOB acceptance and connection establishment
-pub struct OobConnectionInfo {
-    /// The gateway's per-registry did:web
+/// The identity and route of a registry the gateway has just connected to
+pub struct RegistryConnectionInfo {
+    /// The gateway's per-registry DID
     pub our_did: String,
-    /// The trust registry's secure DID (from connection-accepted)
+    /// The trust registry's DID the gateway sends to
     pub registry_did: String,
-    /// Mediator URL extracted from the OOB invitation
-    pub mediator_url: String,
+    /// Mediator URL extracted from an OOB invitation; none for an admin DID
+    pub mediator_url: Option<String>,
     /// Mediator DID resolved from the mediator URL
     pub mediator_did: String,
     /// The canonical DID of the trust registry (from OOB URL `main_did` query param)
@@ -216,6 +183,8 @@ pub(crate) struct TrustRegistryConnection {
     /// Whether this is a temporary connection for querying public registries
     #[allow(dead_code)]
     pub(crate) is_temporary: bool,
+    /// The wire form of this connection's requests
+    pub(crate) transport: RegistryTransport,
     /// DIDComm client (wraps ATM + profile)
     pub(crate) client: crate::comm::didcomm::client::DIDCommClient,
     /// In-flight query response waiters keyed by DIDComm thread id (`thid`).
@@ -395,12 +364,20 @@ pub enum TrustRegistryError {
     ParseError(String),
     #[error("Stale connection: {0}")]
     StaleConnection(String),
+    #[error("Not supported: {0}")]
+    Unsupported(String),
 }
 
 impl TrustRegistryError {
-    /// True only for a problem report carrying exactly [`TR_CONFLICT_CODE`].
+    /// True only for a refusal whose code says a record already holds the key
+    /// written: [`TR_CONFLICT_CODE`] or [`PUT_ALREADY_EXISTS`].
     pub fn is_conflict(&self) -> bool {
-        matches!(self, Self::ProblemReport(code, _) if code == TR_CONFLICT_CODE)
+        matches!(self, Self::ProblemReport(code, _) if code == TR_CONFLICT_CODE || code == PUT_ALREADY_EXISTS)
+    }
+
+    /// True only for a Trust Task refused because the gateway may not do what it asked.
+    pub fn is_permission_denied(&self) -> bool {
+        matches!(self, Self::ProblemReport(code, _) if code == PERMISSION_DENIED)
     }
 }
 
@@ -449,22 +426,26 @@ fn refusal_error(refusal: &TrustTaskRefusal) -> TrustRegistryError {
     )
 }
 
-/// A query to a trust registry and the thread it opens. The query's id is
-/// that thread, so a refusal naming the refused request by its id
-/// (`inResponseTo`) names a thread the reader recognises as the gateway's.
-pub(crate) fn query_message(
+/// A new thread for a request to a trust registry.
+pub(crate) fn new_request_thread() -> String {
+    format!("{REQUEST_THREAD_PREFIX}{}", uuid::Uuid::new_v4())
+}
+
+/// A request to a trust registry on `thread_id`. Its id is that thread, so a
+/// refusal naming the refused request by its id (`inResponseTo`) names a
+/// thread the reader recognises as the gateway's.
+pub(crate) fn thread_message(
     from: &str,
     to: &str,
     message_type: &str,
     body: serde_json::Value,
-) -> (DIDCommMessage, String) {
-    let thread_id = format!("{REQUEST_THREAD_PREFIX}{}", uuid::Uuid::new_v4());
-    let message = DIDCommMessage::build(thread_id.clone(), message_type.to_string(), body)
+    thread_id: &str,
+) -> DIDCommMessage {
+    DIDCommMessage::build(thread_id.to_string(), message_type.to_string(), body)
         .from(from.to_string())
         .to(to.to_string())
-        .thid(thread_id.clone())
-        .finalize();
-    (message, thread_id)
+        .thid(thread_id.to_string())
+        .finalize()
 }
 
 /// Deserialise a registry response into the expected typed shape, returning
@@ -547,21 +528,29 @@ enum BuildPlan {
     /// `allow_failed` is set, which only a manual reconnect does.
     Stored { allow_failed: bool },
     /// By accepting the registry's OOB invitation under a new identity.
-    Oob { oob_url: String, did_method: DidMethod, extras: oneshot::Sender<OobExtras> },
+    Oob { oob_url: String, did_method: DidMethod, extras: oneshot::Sender<SetupExtras> },
+    /// By addressing the registry's DID through its mediator under a new
+    /// identity, which the registry's operator lists as an admin.
+    AdminDid { registry_did: String, mediator_did: String, did_method: DidMethod, extras: oneshot::Sender<SetupExtras> },
     /// Under a throwaway identity, for a registry DID no stored registry has.
     Temporary,
 }
 
 impl BuildPlan {
+    /// Whether this build sets a new registry up under a new identity.
+    fn is_setup(&self) -> bool {
+        matches!(self, Self::Oob { .. } | Self::AdminDid { .. })
+    }
+
     /// Whether a live client for the key satisfies the request instead of a build.
     fn accepts_current(&self) -> bool {
-        !matches!(self, Self::Oob { .. })
+        !self.is_setup()
     }
 }
 
-/// The parts of an OOB acceptance that do not live on the connection.
-struct OobExtras {
-    mediator_url: String,
+/// The parts of a new registry's setup that do not live on the connection.
+struct SetupExtras {
+    mediator_url: Option<String>,
     announcement: crate::event_hook::CreationGuard,
 }
 
@@ -1032,24 +1021,57 @@ impl TrustRegistryListenerManager {
         trust_registry_id: &str,
         oob_url: &str,
         did_method: &DidMethod,
-    ) -> Result<OobConnectionInfo, TrustRegistryError> {
-        let (extras_tx, extras_rx) = oneshot::channel();
+    ) -> Result<RegistryConnectionInfo, TrustRegistryError> {
+        let (extras, setup) = oneshot::channel();
         let plan = BuildPlan::Oob {
             oob_url: oob_url.to_string(),
             did_method: did_method.clone(),
-            extras: extras_tx,
+            extras,
         };
+        self.set_up(trust_registry_id, plan, setup)
+            .await
+    }
+
+    /// Connect to the registry `registry_did` through `mediator_did` under a new
+    /// per-registry identity, without a setup message: the registry admits the
+    /// identity once its operator lists it in `ADMIN_DIDS`. Refused on a
+    /// Standby node or for a deleted registry, as an OOB acceptance is.
+    pub async fn connect_admin_did_and_wait(
+        &self,
+        trust_registry_id: &str,
+        registry_did: &str,
+        mediator_did: &str,
+        did_method: &DidMethod,
+    ) -> Result<RegistryConnectionInfo, TrustRegistryError> {
+        let (extras, setup) = oneshot::channel();
+        let plan = BuildPlan::AdminDid {
+            registry_did: registry_did.to_string(),
+            mediator_did: mediator_did.to_string(),
+            did_method: did_method.clone(),
+            extras,
+        };
+        self.set_up(trust_registry_id, plan, setup)
+            .await
+    }
+
+    /// Run a setup `plan` as the registry's build and wait for the connection it installs.
+    async fn set_up(
+        &self,
+        trust_registry_id: &str,
+        plan: BuildPlan,
+        setup: oneshot::Receiver<SetupExtras>,
+    ) -> Result<RegistryConnectionInfo, TrustRegistryError> {
         let pending = self
             .request_build(BuildKey::Stored(trust_registry_id.to_string()), plan, None)
             .await?;
         let connection = Self::await_build(pending, None).await?;
-        let extras = extras_rx.await.map_err(|_| {
+        let extras = setup.await.map_err(|_| {
             TrustRegistryError::ConnectionError(format!(
                 "trust registry '{}' was connected by another build",
                 trust_registry_id
             ))
         })?;
-        Ok(OobConnectionInfo {
+        Ok(RegistryConnectionInfo {
             our_did: connection.our_did,
             registry_did: connection.registry_did,
             mediator_url: extras.mediator_url,
@@ -1067,7 +1089,7 @@ impl TrustRegistryListenerManager {
         oob_url: &str,
         did_method: &DidMethod,
         clients: &BuildClients,
-    ) -> Result<(TrustRegistryConnection, OobExtras), TrustRegistryError> {
+    ) -> Result<(TrustRegistryConnection, SetupExtras), TrustRegistryError> {
         #[cfg(test)]
         if let Some(built) = super::test_builds::run(trust_registry_id, clients).await {
             let client = built.map_err(TrustRegistryError::ConnectionError)?;
@@ -1084,11 +1106,12 @@ impl TrustRegistryListenerManager {
                 main_did: None,
                 mediator_did,
                 is_temporary: false,
+                transport: RegistryTransport::ConnectionPoint,
                 client,
                 response_waiters: Arc::new(Mutex::new(HashMap::new())),
             };
-            let extras = OobExtras {
-                mediator_url: "https://mediator.example".to_string(),
+            let extras = SetupExtras {
+                mediator_url: Some("https://mediator.example".to_string()),
                 announcement,
             };
             return Ok((connection, extras));
@@ -1214,13 +1237,141 @@ impl TrustRegistryListenerManager {
             main_did,
             mediator_did,
             is_temporary: false,
+            transport: RegistryTransport::ConnectionPoint,
             client,
             response_waiters: Arc::new(Mutex::new(HashMap::new())),
         };
 
         info!("🔗 Trust registry '{}' connection established — awaiting registry-side approval", trust_registry_id);
 
-        Ok((connection, OobExtras { mediator_url, announcement }))
+        Ok((
+            connection,
+            SetupExtras {
+                mediator_url: Some(mediator_url),
+                announcement,
+            },
+        ))
+    }
+
+    /// Generate the per-registry identity and open its client to the registry's
+    /// mediator, returning the connection for the owner to install. Nothing is
+    /// sent to the registry: whether it admits the identity is checked with
+    /// [`Self::check_admin_access`].
+    async fn connect_admin_did(
+        &self,
+        trust_registry_id: &str,
+        registry_did: &str,
+        mediator_did: &str,
+        did_method: &DidMethod,
+        clients: &BuildClients,
+    ) -> Result<(TrustRegistryConnection, SetupExtras), TrustRegistryError> {
+        #[cfg(test)]
+        if let Some(built) = super::test_builds::run(trust_registry_id, clients).await {
+            let client = built.map_err(TrustRegistryError::ConnectionError)?;
+            let our_did = format!("did:example:gateway-{}", trust_registry_id);
+            let signer = super::test_builds::admin_did_signer(&our_did);
+            let announcement = crate::event_hook::CreationGuard::start(
+                self.event_hook.get().cloned(),
+                trust_registry_payload(trust_registry_id, mediator_did, &our_did),
+            );
+            let connection = TrustRegistryConnection {
+                trust_registry_id: trust_registry_id.to_string(),
+                our_did,
+                registry_did: registry_did.to_string(),
+                main_did: None,
+                mediator_did: mediator_did.to_string(),
+                is_temporary: false,
+                transport: RegistryTransport::AdminDid(signer),
+                client,
+                response_waiters: Arc::new(Mutex::new(HashMap::new())),
+            };
+            let extras = SetupExtras {
+                mediator_url: None,
+                announcement,
+            };
+            return Ok((connection, extras));
+        }
+
+        info!(
+            trust_registry_id = %trust_registry_id,
+            registry_did = %registry_did,
+            mediator_did = %mediator_did,
+            "Connecting to trust registry by admin DID"
+        );
+
+        let (our_did, secrets, did_doc) = generate_trust_registry_identity(
+            trust_registry_id,
+            &self.domain,
+            &self.storage_path,
+            mediator_did,
+            mediator_did,
+            did_method.clone(),
+            #[cfg(feature = "didwebvh")]
+            self.didwebvh_identity_store
+                .read()
+                .await
+                .clone(),
+            #[cfg(feature = "didwebvh")]
+            self.didwebvh_log_storage
+                .read()
+                .await
+                .clone(),
+        )
+        .await
+        .map_err(|e| TrustRegistryError::ConnectionError(format!("Failed to generate identity: {}", e)))?;
+        let signer = AdminDidSigner::from_secrets(&our_did, &secrets)?;
+
+        self.remove_connection(trust_registry_id)
+            .await;
+
+        let announcement = crate::event_hook::CreationGuard::start(
+            self.event_hook.get().cloned(),
+            trust_registry_payload(trust_registry_id, mediator_did, &our_did),
+        );
+        let first_call_retry = crate::gateways::connection_points::first_call_retry::policy_for_listed(
+            self.mediator_directory.get(),
+            mediator_did,
+        )
+        .await;
+        let client = create_tr_client(
+            trust_registry_id,
+            &our_did,
+            mediator_did,
+            &secrets,
+            Some((&our_did, &did_doc)),
+            first_call_retry,
+            clients,
+        )
+        .await
+        .map_err(TrustRegistryError::ConnectionError)?;
+
+        set_acl_to_allow_everything_and_more(client.atm(), client.profile().clone())
+            .await
+            .map_err(|e| {
+                warn!("Could not set ACL for trust registry: {:?}", e);
+            })
+            .ok();
+
+        info!(trust_registry_id = %trust_registry_id, our_did = %our_did, "Trust registry identity created; awaiting the registry's admin listing");
+
+        let connection = TrustRegistryConnection {
+            trust_registry_id: trust_registry_id.to_string(),
+            our_did,
+            registry_did: registry_did.to_string(),
+            main_did: None,
+            mediator_did: mediator_did.to_string(),
+            is_temporary: false,
+            transport: RegistryTransport::AdminDid(signer),
+            client,
+            response_waiters: Arc::new(Mutex::new(HashMap::new())),
+        };
+        Ok((
+            connection,
+            SetupExtras {
+                mediator_url: None,
+                announcement,
+            },
+        ))
     }
 
     /// Rebuild a stored registry's client from its stored keys, for a manual
@@ -1272,13 +1423,14 @@ impl TrustRegistryListenerManager {
                 registry.id
             ))));
         };
-        let connection = |client| TrustRegistryConnection {
+        let connection = |client, transport| TrustRegistryConnection {
             trust_registry_id: registry.id.clone(),
             our_did: our_did.to_string(),
             registry_did: registry_did.to_string(),
             main_did: registry.main_did.clone(),
             mediator_did: mediator_did.to_string(),
             is_temporary: false,
+            transport,
             client,
             response_waiters: Arc::new(Mutex::new(HashMap::new())),
         };
@@ -1287,8 +1439,14 @@ impl TrustRegistryListenerManager {
         if let Some(built) = super::test_builds::run(&registry.id, clients).await {
             self.remove_connection(&registry.id)
                 .await;
+            let transport = match registry.transport {
+                super::transport::RegistryTransportKind::ConnectionPoint => RegistryTransport::ConnectionPoint,
+                super::transport::RegistryTransportKind::AdminDid => {
+                    RegistryTransport::AdminDid(super::test_builds::admin_did_signer(our_did))
+                }
+            };
             return built
-                .map(connection)
+                .map(|client| connection(client, transport))
                 .map_err(|e| BuildFailure::retry(TrustRegistryError::ConnectionError(e)));
         }
 
@@ -1296,6 +1454,8 @@ impl TrustRegistryListenerManager {
             .load_stored_secrets(&registry.id, our_did, mediator_did)
             .await
             .map_err(BuildFailure::retry)?;
+        let transport =
+            RegistryTransport::for_stored(registry.transport, our_did, &secrets).map_err(BuildFailure::fatal)?;
 
         self.remove_connection(&registry.id)
             .await;
@@ -1321,7 +1481,7 @@ impl TrustRegistryListenerManager {
             })
             .ok();
 
-        Ok(connection(client))
+        Ok(connection(client, transport))
     }
 
     /// Load a stored registry's DIDComm keys and the DID document to pre-cache.
@@ -1701,11 +1861,12 @@ impl TrustRegistryListenerManager {
         trust_registry_did: &str,
         query: &TrqpQueryRequest,
     ) -> Result<Option<TrqpAuthorizationResponse>, TrustRegistryError> {
-        let body = serde_json::to_value(query)
-            .map_err(|e| TrustRegistryError::ParseError(format!("Failed to serialize query: {}", e)))?;
-
         let response = self
-            .send_with_reconnect(trust_registry_did, trqp::QUERY_AUTHORIZATION, body, self.default_timeout)
+            .send_with_reconnect(
+                trust_registry_did,
+                &RegistryOperation::QueryAuthorization(query),
+                self.default_timeout,
+            )
             .await?;
 
         if is_empty_object(&response) {
@@ -1725,11 +1886,8 @@ impl TrustRegistryListenerManager {
         trust_registry_did: &str,
         query: &TrqpQueryRequest,
     ) -> Result<Option<TrqpRecognitionResponse>, TrustRegistryError> {
-        let body = serde_json::to_value(query)
-            .map_err(|e| TrustRegistryError::ParseError(format!("Failed to serialize query: {}", e)))?;
-
         let response = self
-            .send_with_reconnect(trust_registry_did, trqp::QUERY_RECOGNITION, body, self.default_timeout)
+            .send_with_reconnect(trust_registry_did, &RegistryOperation::QueryRecognition(query), self.default_timeout)
             .await?;
 
         if is_empty_object(&response) {
@@ -1743,7 +1901,7 @@ impl TrustRegistryListenerManager {
     }
 
     // =========================================================================
-    // TR Admin Methods
+    // Record Methods
     // =========================================================================
 
     /// Create a record in a trust registry
@@ -1752,11 +1910,8 @@ impl TrustRegistryListenerManager {
         trust_registry_did: &str,
         record: &TrAdminRecordRequest,
     ) -> Result<TrAdminRecordResponse, TrustRegistryError> {
-        let body = serde_json::to_value(record)
-            .map_err(|e| TrustRegistryError::ParseError(format!("Failed to serialize record: {}", e)))?;
-
         let response = self
-            .send_with_reconnect(trust_registry_did, tr_admin::CREATE_RECORD, body, self.default_timeout)
+            .send_with_reconnect(trust_registry_did, &RegistryOperation::CreateRecord(record), self.default_timeout)
             .await?;
 
         parse_registry_response(response)
@@ -1796,94 +1951,50 @@ impl TrustRegistryListenerManager {
         Ok(responses)
     }
 
-    /// Update a record in a trust registry
-    #[allow(dead_code)]
-    pub async fn update_record(
-        &self,
-        trust_registry_did: &str,
-        record: &TrAdminRecordRequest,
-    ) -> Result<TrAdminRecordResponse, TrustRegistryError> {
-        let body = serde_json::to_value(record)
-            .map_err(|e| TrustRegistryError::ParseError(format!("Failed to serialize record: {}", e)))?;
-
-        let response = self
-            .send_with_reconnect(trust_registry_did, tr_admin::UPDATE_RECORD, body, self.default_timeout)
-            .await?;
-
-        parse_registry_response(response)
-    }
-
     /// Delete a record from a trust registry
     pub async fn delete_record(
         &self,
         trust_registry_did: &str,
         record: &TrAdminRecordRequest,
     ) -> Result<TrAdminRecordResponse, TrustRegistryError> {
-        let body = serde_json::to_value(record)
-            .map_err(|e| TrustRegistryError::ParseError(format!("Failed to serialize record: {}", e)))?;
-
         let response = self
-            .send_with_reconnect(trust_registry_did, tr_admin::DELETE_RECORD, body, self.default_timeout)
+            .send_with_reconnect(trust_registry_did, &RegistryOperation::DeleteRecord(record), self.default_timeout)
             .await?;
 
         parse_registry_response(response)
     }
 
-    /// Read a record from a trust registry
-    #[allow(dead_code)]
-    pub async fn read_record(
-        &self,
-        trust_registry_did: &str,
-        record: &TrAdminRecordRequest,
-    ) -> Result<TrAdminRecordResponse, TrustRegistryError> {
-        let body = serde_json::to_value(record)
-            .map_err(|e| TrustRegistryError::ParseError(format!("Failed to serialize record: {}", e)))?;
-
-        let response = self
-            .send_with_reconnect(trust_registry_did, tr_admin::READ_RECORD, body, self.default_timeout)
-            .await?;
-
-        parse_registry_response(response)
-    }
-
-    /// Search trust registry records using a CEL filter query
-    #[allow(dead_code)]
-    pub async fn search_records(
-        &self,
-        trust_registry_did: &str,
-        cel_query: &str,
-        include_vcs: bool,
-    ) -> Result<Vec<TrustRecord>, TrustRegistryError> {
-        let body = json!({
-            "query":       cel_query,
-            "include_vcs": include_vcs,
-            "limit":       100,
-            "offset":      0,
-        });
-
-        let response = self
-            .send_with_reconnect(trust_registry_did, trqp::SEARCH, body, self.default_timeout)
-            .await?;
-
-        let records: Vec<TrustRecord> = response
-            .get("trust_records")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
-
-        Ok(records)
-    }
-
-    /// List all records from a trust registry
-    #[allow(dead_code)]
+    /// List the records the gateway may read from a trust registry: all of
+    /// them over a connection point, those under the gateway's own DID over an
+    /// admin DID.
     pub async fn list_records(
         &self,
         trust_registry_did: &str,
     ) -> Result<TrAdminListRecordsResponse, TrustRegistryError> {
         let response = self
-            .send_with_reconnect(trust_registry_did, tr_admin::LIST_RECORDS, json!({}), self.default_timeout)
+            .send_with_reconnect(trust_registry_did, &RegistryOperation::ListRecords, self.default_timeout)
             .await?;
 
         parse_registry_response(response)
+    }
+
+    /// Whether the registry `trust_registry_did`, reached by admin DID, admits
+    /// the gateway's identity as an admin: a signed `registry/record/query`
+    /// under the gateway's own DID is answered rather than refused with
+    /// `permissionDenied`. Any other failure is returned, since it says
+    /// nothing about the registry's admin list.
+    pub async fn check_admin_access(
+        &self,
+        trust_registry_did: &str,
+    ) -> Result<bool, TrustRegistryError> {
+        match self
+            .list_records(trust_registry_did)
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(e) if e.is_permission_denied() => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Create a reference field in a trust registry
@@ -1892,11 +2003,12 @@ impl TrustRegistryListenerManager {
         trust_registry_did: &str,
         request: &CreateReferenceFieldRequest,
     ) -> Result<(), TrustRegistryError> {
-        let body = serde_json::to_value(request)
-            .map_err(|e| TrustRegistryError::ParseError(format!("Failed to serialize reference field: {}", e)))?;
-
-        self.send_with_reconnect(trust_registry_did, tr_admin::CREATE_REFERENCE_FIELD, body, self.default_timeout)
-            .await?;
+        self.send_with_reconnect(
+            trust_registry_did,
+            &RegistryOperation::CreateReferenceField(request),
+            self.default_timeout,
+        )
+        .await?;
         Ok(())
     }
 
@@ -1906,11 +2018,12 @@ impl TrustRegistryListenerManager {
         trust_registry_did: &str,
         request: &UpdateReferenceFieldRequest,
     ) -> Result<(), TrustRegistryError> {
-        let body = serde_json::to_value(request)
-            .map_err(|e| TrustRegistryError::ParseError(format!("Failed to serialize reference field: {}", e)))?;
-
-        self.send_with_reconnect(trust_registry_did, tr_admin::UPDATE_REFERENCE_FIELD, body, self.default_timeout)
-            .await?;
+        self.send_with_reconnect(
+            trust_registry_did,
+            &RegistryOperation::UpdateReferenceField(request),
+            self.default_timeout,
+        )
+        .await?;
         Ok(())
     }
 
@@ -1940,14 +2053,14 @@ impl TrustRegistryListenerManager {
         if let Some(building) = ownership.builds.get(&key) {
             return Ok(Pending::Building(building.clone()));
         }
-        if matches!(plan, BuildPlan::Oob { .. })
+        if plan.is_setup()
             && self
                 .current_connection(&key)
                 .await
                 .is_some()
         {
             return Err(TrustRegistryError::ConnectionError(format!(
-                "trust registry {:?} is already connected, so its OOB invitation is not accepted again",
+                "trust registry {:?} is already connected, so it is not set up again",
                 key
             )));
         }
@@ -2111,6 +2224,21 @@ impl TrustRegistryListenerManager {
                     .await
                     .map_err(BuildFailure::fatal)?;
                 (connection, Some((extras, oob)))
+            }
+            (
+                BuildKey::Stored(id),
+                BuildPlan::AdminDid {
+                    registry_did,
+                    mediator_did,
+                    did_method,
+                    extras,
+                },
+            ) => {
+                let (connection, setup) = self
+                    .connect_admin_did(id, &registry_did, &mediator_did, &did_method, &clients)
+                    .await
+                    .map_err(BuildFailure::fatal)?;
+                (connection, Some((extras, setup)))
             }
             (BuildKey::Temporary(did), BuildPlan::Temporary) => {
                 let stale: Vec<String> = self
@@ -2340,6 +2468,7 @@ impl TrustRegistryListenerManager {
                     main_did: Some(trust_registry_did.to_string()),
                     mediator_did: "did:example:mediator".to_string(),
                     is_temporary: true,
+                    transport: RegistryTransport::ConnectionPoint,
                     client,
                     response_waiters: Arc::new(Mutex::new(HashMap::new())),
                 })
@@ -2404,6 +2533,7 @@ impl TrustRegistryListenerManager {
             main_did: Some(trust_registry_did.to_string()),
             mediator_did,
             is_temporary: true,
+            transport: RegistryTransport::ConnectionPoint,
             client,
             response_waiters: Arc::new(Mutex::new(HashMap::new())),
         })
@@ -2417,8 +2547,7 @@ impl TrustRegistryListenerManager {
     async fn send_with_reconnect(
         &self,
         trust_registry_did: &str,
-        message_type: &str,
-        body: serde_json::Value,
+        operation: &RegistryOperation<'_>,
         timeout: Duration,
     ) -> Result<serde_json::Value, TrustRegistryError> {
         let deadline = Instant::now() + timeout;
@@ -2427,7 +2556,7 @@ impl TrustRegistryListenerManager {
             .await?;
 
         match self
-            .send_and_await(&connection, message_type, body.clone(), deadline)
+            .send_and_await(&connection, operation, deadline)
             .await
         {
             Err(TrustRegistryError::StaleConnection(reason)) => {
@@ -2444,15 +2573,16 @@ impl TrustRegistryListenerManager {
                         TrustRegistryError::Timeout("the rebuilt trust registry connection is not ready".to_string())
                     })?;
 
-                self.send_and_await(&fresh, message_type, body, deadline)
+                self.send_and_await(&fresh, operation, deadline)
                     .await
             }
             other => other,
         }
     }
 
-    /// Send a DIDComm message and await the response the stream reader
-    /// demultiplexes back to us by thread id (`thid`).
+    /// Send `operation` in the connection's wire form and await the response
+    /// the stream reader demultiplexes back to us by thread id (`thid`). Each
+    /// attempt is a new message, so a resent Trust Task is signed afresh.
     ///
     /// The per-connection stream reader ([`super::reader`]) is the sole
     /// consumer of the mediator websocket; it delivers each response to the
@@ -2462,17 +2592,19 @@ impl TrustRegistryListenerManager {
     async fn send_and_await(
         &self,
         connection: &TrustRegistryConnection,
-        message_type: &str,
-        body: serde_json::Value,
+        operation: &RegistryOperation<'_>,
         deadline: Instant,
     ) -> Result<serde_json::Value, TrustRegistryError> {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(TrustRegistryError::Timeout("no time left to send to the trust registry".to_string()));
         }
-        let (message, thread_id) = query_message(&connection.our_did, &connection.registry_did, message_type, body);
+        let (message, thread_id) = connection
+            .transport
+            .request(operation, &connection.our_did, &connection.registry_did)
+            .await?;
 
-        debug!("Sending {} to trust registry {} (thid: {})", message_type, connection.registry_did, thread_id);
+        debug!("Sending {} to trust registry {} (thid: {})", message.typ, connection.registry_did, thread_id);
 
         // Stale-connection detection so `send_with_reconnect` can recover. The
         // status response is matched via the SDK `wanted_list`, which has
@@ -2524,7 +2656,9 @@ impl TrustRegistryListenerManager {
                     return Err(refusal_error(&refusal));
                 }
                 info!("Received response: {}", result.msg_type);
-                Ok(result.body)
+                connection
+                    .transport
+                    .read_reply(operation, result.body)
             }
             Ok(Err(_recv_err)) => {
                 // Sender dropped: the reader exited (disconnect) and failed all
@@ -3222,8 +3356,18 @@ mod tests {
             main_did: None,
             mediator_did: "did:example:mediator".to_string(),
             is_temporary: false,
+            transport: RegistryTransport::ConnectionPoint,
             client: super::super::test_builds::offline_client().await,
             response_waiters: empty_waiters(),
+        }
+    }
+
+    fn any_query() -> TrqpQueryRequest {
+        TrqpQueryRequest {
+            entity_id: "did:example:entity".to_string(),
+            authority_id: "did:example:authority".to_string(),
+            action: "issue".to_string(),
+            resource: "credential".to_string(),
         }
     }
 
@@ -3345,8 +3489,13 @@ mod tests {
             .await
             .expect("an Active node installs");
 
+        let query = any_query();
         let result = mgr
-            .send_with_reconnect("did:example:registry", trqp::QUERY_AUTHORIZATION, json!({}), Duration::from_secs(1))
+            .send_with_reconnect(
+                "did:example:registry",
+                &RegistryOperation::QueryAuthorization(&query),
+                Duration::from_secs(1),
+            )
             .await;
 
         assert!(result.is_err(), "an unresolvable registry DID cannot get a new temporary connection");
@@ -3549,12 +3698,12 @@ mod tests {
         let gate = Arc::new(tokio::sync::Notify::new());
         super::super::test_builds::install(&registry.id, vec![super::super::test_builds::Outcome::Hold(gate.clone())]);
 
+        let query = any_query();
         let started = Instant::now();
         let result = mgr
             .send_with_reconnect(
                 &registry_did_of(&registry),
-                trqp::QUERY_AUTHORIZATION,
-                json!({}),
+                &RegistryOperation::QueryAuthorization(&query),
                 Duration::from_millis(300),
             )
             .await;
@@ -4442,8 +4591,14 @@ mod tests {
 
     #[test]
     fn a_query_is_identified_by_the_thread_it_opens() {
-        let (message, thread_id) =
-            query_message("did:example:gateway", "did:example:registry", "https://example.org/query", json!({}));
+        let thread_id = new_request_thread();
+        let message = thread_message(
+            "did:example:gateway",
+            "did:example:registry",
+            "https://example.org/query",
+            json!({}),
+            &thread_id,
+        );
 
         assert!(is_request_thread(&thread_id), "a query's thread marks it as the gateway's");
         assert_eq!(message.thid.as_deref(), Some(thread_id.as_str()));

@@ -2,6 +2,8 @@ import React, { useEffect, useRef, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { apiClient } from '../api';
 import { DeleteButton } from '../components/shared/DeleteButton';
+import AdminDidSetup from '../components/trust-registry/AdminDidSetup';
+import type { TrustRegistryTransport } from '../types';
 import FieldHelp from '../components/shared/FieldHelp';
 import { showToast } from '../utils/toaster';
 import { useSafeNavigate } from '../hooks/useSafeNavigate';
@@ -34,10 +36,12 @@ interface TrustRegistryData {
   id: string;
   name: string;
   description: string;
+  transport: TrustRegistryTransport;
   oob_url: string;
   our_did?: string;
   registry_did?: string;
   main_did?: string;
+  mediator_did?: string;
   connection_status: ConnectionStatus;
   status: string;
   created_at: string;
@@ -51,6 +55,7 @@ const EditTrustRegistryPage: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [reconnecting, setReconnecting] = useState(false);
   const [listingRecords, setListingRecords] = useState(false);
+  const [checkingAccess, setCheckingAccess] = useState(false);
   const [registry, setRegistry] = useState<TrustRegistryData | null>(null);
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
@@ -147,6 +152,36 @@ const EditTrustRegistryPage: React.FC = () => {
     }
   };
 
+  const handleCheckAccess = async () => {
+    try {
+      setCheckingAccess(true);
+      setError('');
+      setSuccess('');
+      const checked = await apiClient.checkTrustRegistryAccess(id!);
+      setRegistry(current =>
+        current
+          ? {
+              ...current,
+              connection_status: checked.connection_status,
+              updated_at: checked.updated_at,
+            }
+          : current
+      );
+      if (checked.connection_status === 'connected') {
+        setSuccess("The registry lists this gateway's DID as an admin DID.");
+        setTimeout(() => setSuccess(''), 3000);
+      } else {
+        setError(
+          "The registry does not list this gateway's DID yet. Ask its operator to add it to ADMIN_DIDS and restart the registry."
+        );
+      }
+    } catch (err: any) {
+      setError(err.message || 'Failed to check access');
+    } finally {
+      setCheckingAccess(false);
+    }
+  };
+
   const handleListRecords = async () => {
     try {
       setListingRecords(true);
@@ -198,6 +233,8 @@ const EditTrustRegistryPage: React.FC = () => {
     );
   }
 
+  const adminDid = registry?.transport === 'admin_did';
+
   if (!registry) {
     return (
       <div className="container-fluid">
@@ -246,27 +283,44 @@ const EditTrustRegistryPage: React.FC = () => {
             <div className="card-body">
               <div className="mb-3">
                 <label className="form-label text-muted mb-1">
-                  OOB URL{' '}
-                  <FieldHelp testId="field-help-tr-oob-url" ariaLabel="About OOB URL">
-                    The out-of-band invitation URL provided by the registry administrator, used to
-                    establish this DIDComm (a secure agent-to-agent messaging protocol) connection.
-                    Not needed for day-to-day use, kept for reference and troubleshooting.
+                  Connection Method{' '}
+                  <FieldHelp testId="field-help-tr-transport" ariaLabel="About Connection Method">
+                    How this gateway reaches the registry: through the registry&apos;s connection
+                    point, from its OOB invitation, or as one of its admin DIDs, sending signed
+                    Trust Tasks through the registry&apos;s mediator.
                   </FieldHelp>
                 </label>
-                <div className="d-flex align-items-center">
-                  <code style={{ fontSize: '0.8rem', wordBreak: 'break-all' }}>
-                    {registry.oob_url}
-                  </code>
-                  <CopyButton text={registry.oob_url} field="oob_url" />
+                <div data-testid="trust-registry-editor-transport">
+                  {adminDid ? 'Admin DID' : 'Connection point invitation (OOB URL)'}
                 </div>
               </div>
+
+              {!adminDid && (
+                <div className="mb-3">
+                  <label className="form-label text-muted mb-1">
+                    OOB URL{' '}
+                    <FieldHelp testId="field-help-tr-oob-url" ariaLabel="About OOB URL">
+                      The out-of-band invitation URL provided by the registry administrator, used to
+                      establish this DIDComm (a secure agent-to-agent messaging protocol)
+                      connection. Not needed for day-to-day use, kept for reference and
+                      troubleshooting.
+                    </FieldHelp>
+                  </label>
+                  <div className="d-flex align-items-center">
+                    <code style={{ fontSize: '0.8rem', wordBreak: 'break-all' }}>
+                      {registry.oob_url}
+                    </code>
+                    <CopyButton text={registry.oob_url} field="oob_url" />
+                  </div>
+                </div>
+              )}
 
               {registry.our_did && (
                 <div className="mb-3">
                   <label className="form-label text-muted mb-1">
                     Our DID{' '}
                     <FieldHelp testId="field-help-tr-our-did" ariaLabel="About Our DID">
-                      This gateway's own per-registry DID, created during the OOB handshake. It's
+                      This gateway's own per-registry DID, created when the registry was added. It's
                       the DID the trust registry uses to identify this gateway.
                     </FieldHelp>
                   </label>
@@ -285,8 +339,9 @@ const EditTrustRegistryPage: React.FC = () => {
                     Registry DID{' '}
                     <FieldHelp testId="field-help-tr-registry-did" ariaLabel="About Registry DID">
                       The trust registry's own DIDComm (a secure agent-to-agent messaging protocol)
-                      identity, discovered during the OOB handshake. Distinct from Main DID, which
-                      is the identity agents reference when naming this registry.
+                      identity, discovered during the OOB handshake or entered for an admin DID
+                      connection. Distinct from Main DID, which is the identity agents reference
+                      when naming this registry.
                     </FieldHelp>
                   </label>
                   <div className="d-flex align-items-center">
@@ -317,6 +372,24 @@ const EditTrustRegistryPage: React.FC = () => {
                 </div>
               )}
 
+              {adminDid && registry.mediator_did && (
+                <div className="mb-3">
+                  <label className="form-label text-muted mb-1">
+                    Mediator DID{' '}
+                    <FieldHelp testId="field-help-tr-mediator-did" ariaLabel="About Mediator DID">
+                      The DIDComm mediator the registry listens on, which this gateway sends its
+                      Trust Tasks through.
+                    </FieldHelp>
+                  </label>
+                  <div className="d-flex align-items-center">
+                    <code style={{ fontSize: '0.8rem', wordBreak: 'break-all' }}>
+                      {registry.mediator_did}
+                    </code>
+                    <CopyButton text={registry.mediator_did} field="mediator_did" />
+                  </div>
+                </div>
+              )}
+
               <div className="mb-0">
                 <label className="form-label text-muted mb-1">
                   Connection Status{' '}
@@ -324,10 +397,11 @@ const EditTrustRegistryPage: React.FC = () => {
                     testId="field-help-tr-connection-status"
                     ariaLabel="About Connection Status"
                   >
-                    CONNECTING and AWAITING APPROVAL are normal during setup. CONNECTED means this
-                    gateway can send TRQP (Trust Registry Query Protocol) queries, also called Trust
-                    Checks, to this registry. DISCONNECTED or FAILED means those queries won't run
-                    until you reconnect.
+                    CONNECTING and AWAITING APPROVAL are normal during setup. An admin DID
+                    connection is AWAITING APPROVAL until Check access finds this gateway's DID
+                    listed by the registry. CONNECTED means this gateway can send TRQP (Trust
+                    Registry Query Protocol) queries, also called Trust Checks, to this registry.
+                    DISCONNECTED or FAILED means those queries won't run until you reconnect.
                   </FieldHelp>
                 </label>
                 <div>
@@ -339,7 +413,7 @@ const EditTrustRegistryPage: React.FC = () => {
                       data-testid="trust-registry-editor-reconnect-button"
                       onClick={handleReconnect}
                       disabled={reconnecting}
-                      title="Restores the connection using this gateway's stored identity for the registry, or completes the setup from the OOB URL if it never connected. If a connected registry still fails, delete and re-add it."
+                      title="Restores the connection using this gateway's stored identity for the registry, or completes the setup if it never connected. If a connected registry still fails, delete and re-add it."
                     >
                       {reconnecting ? (
                         <>
@@ -352,6 +426,29 @@ const EditTrustRegistryPage: React.FC = () => {
                       ) : (
                         <>
                           <i className="fas fa-redo me-1"></i> Reconnect
+                        </>
+                      )}
+                    </button>
+                  )}
+                  {adminDid && registry.our_did && (
+                    <button
+                      className="btn btn-sm btn-outline-primary ms-2"
+                      data-testid="trust-registry-editor-check-access-button"
+                      onClick={handleCheckAccess}
+                      disabled={checkingAccess}
+                      title="Asks the registry whether it lists this gateway's DID as an admin DID, and updates the connection status"
+                    >
+                      {checkingAccess ? (
+                        <>
+                          <span
+                            className="spinner-border spinner-border-sm me-1"
+                            role="status"
+                          ></span>
+                          Checking...
+                        </>
+                      ) : (
+                        <>
+                          <i className="fas fa-user-check me-1"></i> Check access
                         </>
                       )}
                     </button>
@@ -375,6 +472,12 @@ const EditTrustRegistryPage: React.FC = () => {
               </div>
             </div>
           </div>
+
+          {adminDid && registry.our_did && registry.connection_status !== 'connected' && (
+            <div className="mb-4">
+              <AdminDidSetup ourDid={registry.our_did} />
+            </div>
+          )}
 
           {/* Editable fields */}
           <form onSubmit={handleSave}>

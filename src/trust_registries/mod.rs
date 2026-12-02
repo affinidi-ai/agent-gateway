@@ -8,6 +8,7 @@ pub mod reference_fields;
 pub mod store;
 #[cfg(test)]
 pub(crate) mod test_builds;
+pub mod transport;
 pub mod types;
 pub mod worker;
 

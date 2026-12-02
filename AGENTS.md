@@ -247,6 +247,13 @@ reconnects. The login page shows only "You have signed
 out." when reached with `?signed_out=1` and removes the marker and the provider's `state` from
 the address; see _Login page_ and _Signing out_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#signing-out).
 
+The Add Trust Registry wizard asks for a **Connection Method**: the OOB URL of the registry's
+connection point, or **Admin DID** with the registry's DID and its mediator's DID. For an admin
+DID registry, the Complete step and the registry page show the `ADMIN_DIDS` line the registry's
+operator adds, and the registry page a **Check access** button; see _Add Trust Registry wizard
+and registry page_ in
+[`www/default/AGENTS.md`](www/default/AGENTS.md#add-trust-registry-wizard-and-registry-page).
+
 The CLI consent page (`/cli-consent`) is shown outside the dashboard shell and reuses the login card styles from `www/default/src/pages/LoginPage.module.css`; see _CLI consent page_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#cli-consent-page).
 
 The endpoint editor picks a Kafka endpoint's security protocol (`plaintext`, `ssl`,

@@ -399,6 +399,7 @@ mod tests {
             main_did: None,
             mediator_did: "did:example:mediator".to_string(),
             is_temporary: false,
+            transport: crate::trust_registries::transport::RegistryTransport::ConnectionPoint,
             client: crate::trust_registries::test_builds::offline_client().await,
             response_waiters: Arc::new(Mutex::new(HashMap::new())),
         };
@@ -455,11 +456,13 @@ mod tests {
         connection: &TrustRegistryConnection,
         correlator: &str,
     ) -> (String, String) {
-        let (query, thread) = super::super::communication::query_message(
+        let thread = super::super::communication::new_request_thread();
+        let query = super::super::communication::thread_message(
             &connection.our_did,
             &connection.registry_did,
             "https://example.org/query",
             serde_json::json!({}),
+            &thread,
         );
         let named = if correlator == "threadId" {
             thread.clone()

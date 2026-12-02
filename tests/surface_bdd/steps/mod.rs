@@ -45,4 +45,5 @@ pub mod trust_agent_control_key_rotation;
 pub mod trust_agent_security_records;
 pub mod trust_agent_signing;
 pub mod trust_agent_signing_results;
+pub mod trust_registry_admin_did;
 pub mod when;

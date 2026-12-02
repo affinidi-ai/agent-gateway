@@ -1,4 +1,5 @@
 use super::did_manager::DidMethod;
+use super::transport::{RegistrySetup, RegistryTransportKind};
 use crate::storage::filesystem::StorableEntity;
 use serde::{Deserialize, Serialize};
 
@@ -18,7 +19,8 @@ pub enum TrustRegistryConnectionStatus {
     /// Connection is being established via OOB handshake
     #[default]
     Connecting,
-    /// Setup message sent, waiting for TR admin to approve the connection
+    /// Waiting for the registry's operator: to approve the connection
+    /// point's setup message, or to list the gateway's DID as an admin DID
     #[serde(rename = "awaiting_approval")]
     AwaitingApproval,
     /// Connection established and ready for communication
@@ -44,7 +46,14 @@ pub struct TrustRegistry {
     /// Trust registry description
     pub description: String,
 
-    /// OOB invitation URL from the trust registry's connection point
+    /// How the gateway reaches the registry: through its connection point,
+    /// or as one of its admin DIDs
+    #[serde(default)]
+    pub transport: RegistryTransportKind,
+
+    /// OOB invitation URL from the trust registry's connection point; empty
+    /// for a registry reached by admin DID
+    #[serde(default)]
     pub oob_url: String,
 
     /// The trust registry's DID (discovered from OOB handshake)
@@ -61,7 +70,8 @@ pub struct TrustRegistry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub our_did: Option<String>,
 
-    /// The trust registry's secure DID (discovered from OOB handshake connection-accepted)
+    /// The trust registry's secure DID (discovered from OOB handshake
+    /// connection-accepted, or given for a registry reached by admin DID)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub registry_did: Option<String>,
 
@@ -69,7 +79,8 @@ pub struct TrustRegistry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mediator_url: Option<String>,
 
-    /// Mediator DID resolved from the mediator URL during OOB handshake
+    /// Mediator DID resolved from the mediator URL during OOB handshake, or
+    /// given for a registry reached by admin DID
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mediator_did: Option<String>,
 
@@ -103,6 +114,7 @@ impl TrustRegistry {
             tenant_id: None,
             name,
             description,
+            transport: RegistryTransportKind::ConnectionPoint,
             oob_url,
             did: None,
             main_did: None,
@@ -115,6 +127,27 @@ impl TrustRegistry {
             status: TrustRegistryStatus::Active,
             created_at: now,
             updated_at: now,
+        }
+    }
+
+    /// A registry set up as `setup` asks: through its connection point's OOB
+    /// invitation, or as one of its admin DIDs through the mediator it names.
+    pub fn from_setup(
+        name: String,
+        description: String,
+        setup: RegistrySetup,
+        did_method: DidMethod,
+    ) -> Self {
+        match setup {
+            RegistrySetup::ConnectionPoint { oob_url } => Self::new(name, description, oob_url, did_method),
+            RegistrySetup::AdminDid { registry_did, mediator_did } => {
+                let mut registry = Self::new(name, description, String::new(), did_method);
+                registry.transport = RegistryTransportKind::AdminDid;
+                registry.did = Some(registry_did.clone());
+                registry.registry_did = Some(registry_did);
+                registry.mediator_did = Some(mediator_did);
+                registry
+            }
         }
     }
 

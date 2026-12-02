@@ -1,22 +1,18 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { apiClient } from '../../api';
+import type { TrustRegistry } from '../../types';
+import { createTrustRegistryBody, TrustRegistryDetails } from './registryDetails';
 
 interface ConnectingStepProps {
-  name: string;
-  description: string;
-  oobUrl: string;
-  didMethod: string;
-  onComplete: (trustRegistry: any) => void;
+  details: TrustRegistryDetails;
+  onComplete: (trustRegistry: TrustRegistry) => void;
   onError: (error: string) => void;
   onBack: () => void;
   onCancel: () => void;
 }
 
 const ConnectingStep: React.FC<ConnectingStepProps> = ({
-  name,
-  description,
-  oobUrl,
-  didMethod,
+  details,
   onComplete,
   onError,
   onBack,
@@ -25,6 +21,7 @@ const ConnectingStep: React.FC<ConnectingStepProps> = ({
   const [progress, setProgress] = useState(10);
   const [statusMessage, setStatusMessage] = useState('Initiating connection...');
   const [failed, setFailed] = useState(false);
+  const adminDid = details.transport === 'admin_did';
   const onCompleteRef = useRef(onComplete);
   const onErrorRef = useRef(onError);
   onCompleteRef.current = onComplete;
@@ -36,19 +33,21 @@ const ConnectingStep: React.FC<ConnectingStepProps> = ({
     const connect = async () => {
       try {
         setProgress(20);
-        setStatusMessage('Parsing OOB invitation...');
+        setStatusMessage(adminDid ? "Creating this gateway's DID..." : 'Parsing OOB invitation...');
         await new Promise(resolve => setTimeout(resolve, 400));
 
         if (cancelled) return;
         setProgress(40);
-        setStatusMessage('Establishing secure DIDComm connection...');
+        setStatusMessage(
+          adminDid
+            ? "Connecting through the registry's mediator..."
+            : 'Establishing secure DIDComm connection...'
+        );
 
-        const response = await apiClient.post('/trust-registries', {
-          name,
-          description,
-          oob_url: oobUrl,
-          did_method: didMethod,
-        });
+        const response = await apiClient.post(
+          '/trust-registries',
+          createTrustRegistryBody(details)
+        );
 
         if (cancelled) return;
         setProgress(80);
@@ -60,7 +59,9 @@ const ConnectingStep: React.FC<ConnectingStepProps> = ({
         setProgress(100);
 
         const connStatus = response.data?.connection_status;
-        if (connStatus === 'awaiting_approval' || connStatus === 'connecting') {
+        if (adminDid) {
+          setStatusMessage('DID created! The registry operator lists it as an admin DID next.');
+        } else if (connStatus === 'awaiting_approval' || connStatus === 'connecting') {
           setStatusMessage('Setup sent! Awaiting trust registry admin approval.');
         } else {
           setStatusMessage('Connection established!');
@@ -84,7 +85,7 @@ const ConnectingStep: React.FC<ConnectingStepProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [name, description, oobUrl, didMethod]);
+  }, [details, adminDid]);
 
   return (
     <div className="card shadow">
@@ -144,9 +145,9 @@ const ConnectingStep: React.FC<ConnectingStepProps> = ({
           <i className="fas fa-info-circle me-2"></i>
           <strong>What's happening?</strong>
           <p className="mb-0 mt-2">
-            The gateway is accepting the OOB invitation, creating a per-registry identity, and
-            establishing a secure DIDComm connection with the trust registry. This may take a few
-            seconds.
+            {adminDid
+              ? "The gateway is creating a per-registry identity and connecting to the registry's mediator with it. This may take a few seconds."
+              : 'The gateway is accepting the OOB invitation, creating a per-registry identity, and establishing a secure DIDComm connection with the trust registry. This may take a few seconds.'}
           </p>
         </div>
       </div>

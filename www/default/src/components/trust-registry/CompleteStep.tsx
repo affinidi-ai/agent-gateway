@@ -1,23 +1,27 @@
 import React from 'react';
+import type { TrustRegistry, TrustRegistryConnectionStatus } from '../../types';
+import AdminDidSetup from './AdminDidSetup';
 
 interface CompleteStepProps {
-  trustRegistry: any;
+  trustRegistry: TrustRegistry;
   onFinish: () => void;
   onViewTrustRegistry: () => void;
 }
 
-const connectionStatusBadge = (status: string) => {
+const connectionStatusBadge = (status: TrustRegistryConnectionStatus) => {
   switch (status) {
     case 'connected':
       return <span className="badge text-bg-success">CONNECTED</span>;
     case 'connecting':
       return <span className="badge text-bg-warning">CONNECTING</span>;
+    case 'awaiting_approval':
+      return <span className="badge text-bg-info">AWAITING APPROVAL</span>;
     case 'disconnected':
       return <span className="badge text-bg-secondary">DISCONNECTED</span>;
     case 'failed':
       return <span className="badge text-bg-danger">FAILED</span>;
     default:
-      return <span className="badge text-bg-secondary">{status?.toUpperCase()}</span>;
+      return <span className="badge text-bg-secondary">{(status as string)?.toUpperCase()}</span>;
   }
 };
 
@@ -26,6 +30,7 @@ const CompleteStep: React.FC<CompleteStepProps> = ({
   onFinish,
   onViewTrustRegistry,
 }) => {
+  const adminDid = trustRegistry.transport === 'admin_did';
   return (
     <div className="card shadow">
       <div className="card-body">
@@ -36,7 +41,11 @@ const CompleteStep: React.FC<CompleteStepProps> = ({
 
           <h3 className="mb-3">Trust Registry Added Successfully!</h3>
 
-          <p className="text-muted mb-4">The trust registry connection has been established.</p>
+          <p className="text-muted mb-4">
+            {adminDid
+              ? 'This gateway has its DID for the registry. The registry accepts it once its operator lists it as an admin DID.'
+              : 'The trust registry connection has been established.'}
+          </p>
 
           <div className="card bg-light mb-4 mx-auto" style={{ maxWidth: '600px' }}>
             <div className="card-body text-start">
@@ -93,6 +102,12 @@ const CompleteStep: React.FC<CompleteStepProps> = ({
               </div>
             </div>
           </div>
+
+          {adminDid && trustRegistry.our_did && (
+            <div className="mx-auto mb-4" style={{ maxWidth: '600px' }}>
+              <AdminDidSetup ourDid={trustRegistry.our_did} />
+            </div>
+          )}
 
           <div className="d-flex justify-content-center" style={{ gap: '1rem' }}>
             <button type="button" className="btn btn-secondary" onClick={onFinish}>
