@@ -2286,9 +2286,10 @@ pub async fn each_mcp_response_matches_request(world: &mut G2gWorld) {
     assert_eq!(actual_ids, expected_ids, "response ids should exactly match request ids");
 }
 
-/// Waits for gateway `gw_index` to record exchanges on `surface_name`, then checks how
-/// many of them its metrics count as failed: all of them, or none.
-#[then(regex = r#"^the metrics of gateway (\d+) count (every|no) exchange on surface "([^"]+)" as failed$"#)]
+/// Waits for gateway `gw_index` to record exchanges on `surface_name`, then checks whether
+/// its metrics count a failed one. An exchange before the scenario's action, such as the
+/// Fabric route probe, can succeed on the same surface, so "a" means at least one, not all.
+#[then(regex = r#"^the metrics of gateway (\d+) count (a|no) failed exchange on surface "([^"]+)"$"#)]
 pub async fn surface_metrics_count_failures(
     world: &mut G2gWorld,
     gw_index: usize,
@@ -2323,7 +2324,7 @@ pub async fn surface_metrics_count_failures(
         };
         let (total, failed) = (sum("count"), sum("failed"));
         let settled = match quantity.as_str() {
-            "every" => total > 0 && failed == total,
+            "a" => failed > 0,
             _ => total > 0,
         };
         if settled || tokio::time::Instant::now() >= deadline {
@@ -2333,11 +2334,14 @@ pub async fn surface_metrics_count_failures(
     };
     assert!(total > 0, "gateway {gw_index} recorded no exchange on surface '{surface_name}'");
     match quantity.as_str() {
-        "every" => assert_eq!(
-            failed, total,
-            "gateway {gw_index} should count every exchange on surface '{surface_name}' as failed"
+        "a" => assert!(
+            failed > 0,
+            "gateway {gw_index} should count a failed exchange on surface '{surface_name}', got 0 failed of {total}"
         ),
-        _ => assert_eq!(failed, 0, "gateway {gw_index} should count no exchange on surface '{surface_name}' as failed"),
+        _ => assert_eq!(
+            failed, 0,
+            "gateway {gw_index} should count no failed exchange on surface '{surface_name}', got {failed} of {total}"
+        ),
     }
 }
 
