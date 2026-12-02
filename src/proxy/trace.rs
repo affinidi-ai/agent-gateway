@@ -1502,6 +1502,7 @@ mod tests {
                 policy_content_hash: None,
                 removed_tools: None,
                 stage: None,
+                gateway_did: None,
             };
             let mut record = audit_event(decision, None, None, None, None);
             record.event_id = event_id;
