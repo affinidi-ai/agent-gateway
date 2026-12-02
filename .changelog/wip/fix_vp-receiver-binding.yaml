@@ -129,8 +129,9 @@ changes:
         subject_token does not name this gateway as its receiver"). Over Fabric every presentation, from any issuer, must name the
         receiving Connection Point DID: a missing, foreign or label domain refuses the request with
         422 before the Target is called and before the issuer is attributed, and a trusted answer
-        with 502. The refusals are counted as `domain_missing`, `domain_wrong` or `domain_label`
-        on `fabric_request` and `fabric_answer`. A Fabric A2A request's identity binding
+        with 502, to a Transit Point as well as to an Access Point. The refusals are counted as
+        `domain_missing`, `domain_wrong` or `domain_label` on `fabric_request` and
+        `fabric_answer`. A Fabric A2A request's identity binding
         presentation is checked and claimed whether or not the receiving surface has a policy,
         and a verified one is recorded as `vp_injected` (`request_path_fabric_received`) on every
         surface. A gateway answering over Fabric signs the
@@ -147,7 +148,8 @@ changes:
       description: >-
         The gateway records each agent Verifiable Presentation it admits, keyed by its proof's
         signature bytes, and refuses a later request that presents it again before it expires:
-        with 422 at an Access Point and on a Fabric request, 502 on a Fabric answer, and
+        with 422 at an Access Point and on a Fabric request, 502 on a Fabric answer (to an Access
+        Point or a Transit Point), and
         `invalid_grant` ("VP subject_token was already used") at the token exchange. At an Access
         Point with an `http`, `https` or `proxy://` Target the presentation is claimed before
         anything is signed for the Target. A holder over
