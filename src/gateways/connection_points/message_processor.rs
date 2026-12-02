@@ -13610,7 +13610,14 @@ mod tests {
         assert_eq!(owned("X_Caller_Key"), Some("source auth credential"));
         assert_eq!(owned("x-caller-did"), Some("caller-info"));
         assert_eq!(owned("x-tenant"), Some("mapped"));
-        for key in ["TRACEPARENT", "tracestate", "X-GATEWAY-TRACE-ID", "X-Gateway-Trace-Id"] {
+        for key in [
+            "TRACEPARENT",
+            "tracestate",
+            "X-GATEWAY-TRACE-ID",
+            "X-Gateway-Trace-Id",
+            "X_Gateway_Trace_Id",
+            "x-gateway_trace-id",
+        ] {
             assert_eq!(owned(key), Some("trace"), "{key}");
         }
         for key in ["X-Vendor-Tokens", "X-Partner-Context"] {
