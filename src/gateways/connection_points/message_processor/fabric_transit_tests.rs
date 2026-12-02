@@ -537,7 +537,9 @@ async fn a_fabric_request_with_no_known_receiving_connection_point_is_refused() 
     let headers = json!({ "content-type": "application/json", "x-api-key": CALLER_KEY });
 
     let mut unaddressed = forward_request(root.path(), headers.clone(), a2a_body());
-    unaddressed.to_dids.clear();
+    unaddressed
+        .context
+        .remove(crate::gateways::connection_points::message_processor::CONNECTION_POINT_DID_CONTEXT_KEY);
     let response = forward_response(&unaddressed).await;
     assert_eq!(response["status"], 403, "{response}");
     assert!(target.received().is_empty(), "a refused request never reaches the Target");
