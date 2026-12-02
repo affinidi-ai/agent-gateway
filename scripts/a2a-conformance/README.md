@@ -100,8 +100,8 @@ Both run on the JSON-RPC binding only, the one binding the gateway serves.
    are removed only after every check passes.
 2. **Self-tests.** `test_check_results.py`, `test_directline.py` and
    `test_env.py` run first: the scoring, the Direct Line stand-in and the
-   check on the URLs a gateway env forwards to have to be right before a run
-   relies on them.
+   checks on the folder a gateway env replaces and the URLs it forwards to
+   have to be right before a run relies on them.
 3. **Pinned dependencies.** Fetches the suite, restores its checkout to the
    pinned commit with nothing else in it, and installs the suite's packages and
    the test agent's packages into their own virtual environments.
@@ -119,7 +119,12 @@ Both run on the JSON-RPC binding only, the one binding the gateway serves.
    holds a NUL byte, as every UTF-16 report does. No report the suite writes
    has either, so the XML parser is never given an entity to expand or fetch.
 
-`env.py` builds everything from scratch under `target/a2a-conformance/`:
+`env.py` builds everything from scratch under `target/a2a-conformance/`. It
+removes the env folder first, but only when the folder is missing, empty or an
+env it wrote. Such an env has no top-level entry other than `config`,
+`backup-key-var` and `targets.json`, and has the `backup-key-var` file unless
+all it holds is an empty `config`. Any other `--dir` is refused and left as it
+was. It writes
 `config.toml` from the binary's own `--generate-bootstrap`, a certificate from
 `scripts/certs/generate-cert.sh`, a `gateway.json` derived from
 `config/examples/gateway.example.json`, and the records below. Every Access

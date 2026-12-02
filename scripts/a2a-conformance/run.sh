@@ -669,8 +669,9 @@ rm -rf "${RUN}"
 mkdir -p "${LOGS}" "${RESULTS}"
 RUN_CREATED=true
 
-# 2. Harness self-tests: the scoring, the Direct Line stand-in and the check on
-# the URLs a gateway env forwards to have to be right before a run relies on them.
+# 2. Harness self-tests: the scoring, the Direct Line stand-in and the checks on
+# the folder a gateway env replaces and the URLs it forwards to have to be right
+# before a run relies on them.
 if "${PYTHON}" -m unittest discover -s "${HERE}" -p 'test_*.py' > "${LOGS}/self-test.log" 2>&1; then
     record PASS "self-test: $(grep -E '^Ran ' "${LOGS}/self-test.log")"
 else

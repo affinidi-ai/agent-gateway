@@ -26,6 +26,10 @@ PROXY_ID = 'conformance-a2a-proxy'
 DIRECT_LINE_SECRET_ID = 'conformance-direct-line'
 TRANSIT_ALIAS = 'conformance-a2a'
 TRANSIT_PATH = f'/transit/{TRANSIT_ALIAS}'
+CONFIG_DIR = 'config'
+BACKUP_KEY_VAR_FILE = 'backup-key-var'
+TARGETS_FILE = 'targets.json'
+ENV_ENTRIES = frozenset({CONFIG_DIR, BACKUP_KEY_VAR_FILE, TARGETS_FILE})
 
 
 def loopback_url(value: str) -> str:
@@ -41,9 +45,37 @@ def loopback_url(value: str) -> str:
     return value
 
 
+def replaceable_dir(value: str) -> Path:
+    """A folder main() may remove: missing, empty, or an env this script wrote, in whole or in part.
+
+    The backup key file is written before anything goes into the config folder, so
+    every env this script leaves holds that file or nothing but an empty config folder.
+    """
+    path = Path(value).resolve()
+    try:
+        entries = {entry.name for entry in path.iterdir()}
+        begun = entries == {CONFIG_DIR} and not any((path / CONFIG_DIR).iterdir())
+    except FileNotFoundError:
+        return path
+    except OSError as error:
+        raise argparse.ArgumentTypeError(f'{path} cannot be replaced: {error.strerror}') from error
+    other = sorted(entries - ENV_ENTRIES)
+    if other:
+        named = ', '.join(other[:3]) + (f' and {len(other) - 3} more' if len(other) > 3 else '')
+        raise argparse.ArgumentTypeError(
+            f'{path} is not removed, because it holds what this script does not write: {named}'
+        )
+    if entries and not begun and BACKUP_KEY_VAR_FILE not in entries:
+        raise argparse.ArgumentTypeError(
+            f'{path} is not removed, because it holds no {BACKUP_KEY_VAR_FILE} file, as an env this script wrote does; '
+            'remove it yourself if it is an env whose removal was cut short'
+        )
+    return path
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--dir', required=True, type=Path)
+    parser.add_argument('--dir', required=True, type=replaceable_dir)
     parser.add_argument('--binary', required=True, type=Path)
     parser.add_argument('--inbound-port', required=True, type=int)
     parser.add_argument('--outbound-port', required=True, type=int)
@@ -66,7 +98,7 @@ def write_bootstrap(env_dir: Path, config_dir: Path, binary: Path) -> None:
     backup_key = re.search(r'^backup_encryption_key = "env://([A-Za-z_][A-Za-z0-9_]*)"$', bootstrap, re.MULTILINE)
     if backup_key is None:
         sys.exit('env.py: generated bootstrap does not read the backup key from the environment')
-    (env_dir / 'backup-key-var').write_text(backup_key.group(1))
+    (env_dir / BACKUP_KEY_VAR_FILE).write_text(backup_key.group(1))
     (config_dir / 'config.toml').write_text(bootstrap)
     subprocess.run(
         [REPO / 'scripts' / 'certs' / 'generate-cert.sh'],
@@ -205,12 +237,13 @@ def proxy_records(args: argparse.Namespace, now: str) -> dict[str, dict]:
 
 def main() -> None:
     args = parse_args()
-    env_dir = args.dir.resolve()
-    config_dir = env_dir / 'config'
+    env_dir = args.dir
+    config_dir = env_dir / CONFIG_DIR
     inbound = f'http://127.0.0.1:{args.inbound_port}'
     outbound = f'http://127.0.0.1:{args.outbound_port}'
 
-    shutil.rmtree(env_dir, ignore_errors=True)
+    if env_dir.exists():
+        shutil.rmtree(env_dir)
     config_dir.mkdir(parents=True)
     write_bootstrap(env_dir, config_dir, args.binary)
     write_json(config_dir / 'gateway.json', gateway_config(args, inbound, outbound))
@@ -222,7 +255,7 @@ def main() -> None:
     now = datetime.datetime.now(datetime.UTC).isoformat()
     for path, record in proxy_records(args, now).items():
         write_json(storage / path, record)
-    write_json(env_dir / 'targets.json', {
+    write_json(env_dir / TARGETS_FILE, {
         'access-point': f'{inbound}{ROUTE}',
         'access-point-full': f'{inbound}{FULL_VALIDATION_ROUTE}',
         'transit': f'{outbound}{TRANSIT_PATH}',
