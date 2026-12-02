@@ -497,6 +497,23 @@ async fn start_gateway_if_needed(world: &mut SurfaceWorld) {
     {
         egress_allowlist.push(mock.url());
     }
+    // A Transit Point's MCP proxy sends every tool call through Strict egress,
+    // which refuses its loopback REST API fixture unless the allow-list names it.
+    for transit_point in &world
+        .surface_config
+        .transit_points
+    {
+        if transit_point.mcp_proxy.is_some()
+            && let Some(target_url) = transit_target_urls.get(&transit_point.alias)
+        {
+            egress_allowlist.push(
+                url::Url::parse(target_url)
+                    .expect("a Transit Point target URL is a URL")
+                    .origin()
+                    .ascii_serialization(),
+            );
+        }
+    }
     if let Some(files) = &jwks_files {
         egress_allowlist.push(files.issuer.clone());
     }
@@ -3942,6 +3959,19 @@ async fn managed_agent_calls_an_unknown_tool_through_transit_point(
     send_mcp_request_through_transit_point(world, &agent_name, &transit_point, body).await;
 }
 
+/// The managed agent calls `tool_name` with the arguments the scenario's
+/// weather tools take, for city "Paris".
+#[when(expr = "managed agent {string} calls MCP tool {string} through Transit Point {string}")]
+async fn managed_agent_calls_mcp_tool_through_transit_point(
+    world: &mut SurfaceWorld,
+    agent_name: String,
+    tool_name: String,
+    transit_point: String,
+) {
+    let body = build_mcp_tool_call_body(&tool_name, serde_json::json!({ "city": "Paris" }));
+    send_mcp_request_through_transit_point(world, &agent_name, &transit_point, body).await;
+}
+
 #[when("the caller asks the MCP surface for available tools without a token")]
 async fn caller_asks_mcp_surface_for_available_tools_without_token(world: &mut SurfaceWorld) {
     ask_mcp_surface_for_available_tools_with_headers(world, vec![]).await;
@@ -4095,6 +4125,18 @@ async fn caller_asks_mcp_surface_at_path_for_available_tools_with_alternate_api_
 
 #[when(expr = "the caller invokes MCP tool {string}")]
 async fn mcp_tool_call_sent(
+    world: &mut SurfaceWorld,
+    tool_name: String,
+) {
+    let body = build_mcp_tool_call_body(&tool_name, serde_json::json!({}));
+    send_json_request_and_record(world, body, vec![]).await;
+}
+
+/// The caller invokes `tool_name` without its arguments, which the MCP proxy
+/// refuses before it sends anything to its REST API: the scenario's tools
+/// all take a required argument.
+#[when(expr = "the caller's invocation of MCP tool {string} is rejected")]
+async fn mcp_tool_call_rejected(
     world: &mut SurfaceWorld,
     tool_name: String,
 ) {

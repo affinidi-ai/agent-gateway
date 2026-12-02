@@ -41,3 +41,23 @@ Feature: Forwarded requests in the VP Audit Log
     Then the response status is 200
     And the MCP response is a JSON-RPC error with code -32001
     And the VP Audit Log records no forwarded request
+
+  Scenario: A tool call to an MCP proxy Target on revision 2026-07-28 is recorded once as forwarded
+    Given MCP surface "alpha" exists for route "/example" targeting an MCP proxy endpoint backed by REST API "bravo"
+    And the VP Audit Log keeps only audit events "request_forwarded"
+    When the caller invokes the MCP tool "get_weather" for city "Paris" using protocol version "2026-07-28"
+    Then the response status is 200
+    And the VP Audit Log records the forwarded request once
+
+  Scenario: A call to an unknown tool of an MCP proxy Target on revision 2026-07-28 is not recorded as forwarded
+    Given MCP surface "alpha" exists for route "/example" targeting an MCP proxy endpoint backed by REST API "bravo"
+    And the VP Audit Log keeps only audit events "request_forwarded"
+    When the caller invokes MCP tool "no_such_tool" using protocol version "2026-07-28" without a protocol session
+    Then the MCP response is a JSON-RPC error with code -32602
+    And the VP Audit Log records no forwarded request
+
+  Scenario: A tool call the MCP proxy refuses before sending it is not recorded as forwarded
+    Given MCP surface "alpha" exists for route "/example" targeting an MCP proxy endpoint backed by REST API "bravo"
+    And the VP Audit Log keeps only audit events "request_forwarded"
+    When the caller's invocation of MCP tool "get_weather" is rejected
+    Then the VP Audit Log records no forwarded request
