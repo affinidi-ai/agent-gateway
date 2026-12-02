@@ -14,7 +14,11 @@ changes:
         path into nested claims out of the transit token and policy input, binds no caller context
         into the workload-binding VP of a binding that lists a dotted entry, and refuses any save
         of such a surface until the dotted entry is removed.
-  changed:
+  changed: []
+  fixed: []
+  removed: []
+  security: []
+  breaking:
     - timestamp: '2026-12-02T12:00:00Z'
       title: Refuse over-long or space-padded Workload Binding caller fields on save
       description: >-
@@ -23,9 +27,7 @@ changes:
         segments (` sub`, `realm_access. roles`), and quotes only the first 128 characters of a
         refused field. A space-padded field was stored as sent and never matched the claim it
         named. A surface already stored with such a field keeps serving as before, but an API
-        save of it, even of an unrelated setting, answers `400` until the field is corrected; a
-        dashboard save trims whitespace around a field itself.
-  fixed: []
-  removed: []
-  security: []
-  breaking: []
+        save of it, even of an unrelated setting and even while the binding is disabled, answers
+        `400` until the field is corrected, so API, IaC and Terraform clients that resend the
+        stored list must correct it first; a dashboard save trims whitespace around a field
+        itself.
