@@ -1,14 +1,17 @@
 import React from 'react';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import '@testing-library/jest-dom';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import EditTrustRegistryPage from '../EditTrustRegistryPage';
-import { apiClient } from '../../api';
+import { ApiError, apiClient } from '../../api';
 
 jest.mock('../../api', () => ({
+  ApiError: jest.requireActual('../../api').ApiError,
   apiClient: {
-    get: jest.fn(),
+    getTrustRegistry: jest.fn(),
     checkTrustRegistryAccess: jest.fn(),
+    listTrustRegistryRecords: jest.fn(),
+    reconnectTrustRegistry: jest.fn(),
   },
 }));
 
@@ -16,100 +19,190 @@ jest.mock('../../hooks/useSafeNavigate', () => ({
   useSafeNavigate: () => ({ navigate: jest.fn() }),
 }));
 
-const mockGet = apiClient.get as jest.Mock;
-const mockCheckAccess = apiClient.checkTrustRegistryAccess as jest.Mock;
+const api = apiClient as jest.Mocked<typeof apiClient>;
 
-const adminDidRegistry = (connection_status: string) => ({
-  id: 'tr-1',
-  name: 'OSS registry',
-  description: '',
-  transport: 'admin_did',
-  oob_url: '',
-  our_did: 'did:peer:2.gateway',
-  registry_did: 'did:web:registry.example',
-  mediator_did: 'did:web:mediator.example',
-  connection_status,
-  status: 'active',
-  created_at: '2026-11-18T10:00:00Z',
-  updated_at: '2026-11-18T10:00:00Z',
-});
+const ADMIN_DID = 'did:peer:2.Ez6LSgatewayadmindidforthisregistry';
 
-const registry = (name: string, description: string) => ({
-  data: {
+const adminDidRegistry = (connection_status: string) =>
+  ({
+    id: 'tr-1',
+    name: 'OSS registry',
+    description: '',
+    transport: 'admin_did',
+    oob_url: '',
+    our_did: ADMIN_DID,
+    registry_did: 'did:web:registry.example',
+    mediator_did: 'did:web:mediator.example',
+    connection_status,
+    status: 'active',
+    created_at: '2026-11-18T10:00:00Z',
+    updated_at: '2026-11-18T10:00:00Z',
+  }) as never;
+
+const registry = (name: string, description: string) =>
+  ({
     id: 'tr-1',
     name,
     description,
+    transport: 'connection_point',
     oob_url: 'https://registry.example/oob',
     connection_status: 'connected',
     status: 'active',
     created_at: '2026-11-18T10:00:00Z',
     updated_at: '2026-11-18T10:00:00Z',
-  },
-});
+  }) as never;
 
-const renderPage = () =>
-  render(
+const renderPage = ({ strict = false } = {}) => {
+  const page = (
     <MemoryRouter initialEntries={['/trust-registries/tr-1']}>
       <Routes>
         <Route path="/trust-registries/:id" element={<EditTrustRegistryPage />} />
       </Routes>
     </MemoryRouter>
   );
+  return render(strict ? <React.StrictMode>{page}</React.StrictMode> : page);
+};
 
 const refreshDashboard = () =>
   act(() => {
     window.dispatchEvent(new CustomEvent('ws-message', { detail: { type: 'refresh_dashboard' } }));
   });
 
+const result = () => screen.getByTestId('trust-registry-editor-action-result');
+
 describe('EditTrustRegistryPage', () => {
   beforeEach(() => {
-    mockGet.mockReset();
-    mockCheckAccess.mockReset();
+    jest.resetAllMocks();
   });
 
-  it('shows an admin DID registry its operator setup and no OOB URL', async () => {
-    mockGet.mockResolvedValueOnce({ data: adminDidRegistry('awaiting_approval') });
+  it('shows an admin DID registry its operator setup, with the admin DID once and no OOB URL', async () => {
+    api.getTrustRegistry.mockResolvedValueOnce(adminDidRegistry('awaiting_approval'));
     renderPage();
 
-    expect(await screen.findByTestId('trust-registry-admin-dids-line')).toHaveTextContent(
-      'ADMIN_DIDS=did:peer:2.gateway'
-    );
+    expect(await screen.findByTestId('trust-registry-admin-did')).toHaveTextContent(ADMIN_DID);
+    expect(screen.getAllByText(ADMIN_DID)).toHaveLength(1);
+    expect(api.getTrustRegistry).toHaveBeenCalledWith('tr-1');
     expect(screen.getByTestId('trust-registry-editor-transport')).toHaveTextContent('Admin DID');
     expect(screen.queryByText('OOB URL')).not.toBeInTheDocument();
     expect(screen.getByText('did:web:mediator.example')).toBeInTheDocument();
-    expect(screen.getAllByText('AWAITING APPROVAL').length).toBeGreaterThan(0);
+    expect(screen.getByTestId('trust-registry-editor-status')).toHaveTextContent(
+      'AWAITING APPROVAL'
+    );
+    expect(
+      screen.getByText(/Connected means the registry lists this gateway's admin DID/)
+    ).toBeInTheDocument();
+  });
+
+  it('puts Check access right after the setup panel', async () => {
+    api.getTrustRegistry.mockResolvedValueOnce(adminDidRegistry('awaiting_approval'));
+    renderPage();
+
+    const button = await screen.findByTestId('trust-registry-editor-check-access-button');
+    const actions = screen.getByTestId('trust-registry-editor-actions');
+    const setup = screen.getByTestId('trust-registry-admin-did-setup');
+    const follows = (a: HTMLElement, b: HTMLElement) =>
+      Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(follows(setup, actions)).toBe(true);
+    expect(follows(actions, screen.getByLabelText('Name *'))).toBe(true);
+    expect(follows(screen.getByTestId('trust-registry-editor-status'), setup)).toBe(true);
+    expect(actions).toContainElement(button);
+    expect(actions).toContainElement(result());
   });
 
   it('connects an admin DID registry once Check access finds the DID listed', async () => {
-    mockGet.mockResolvedValueOnce({ data: adminDidRegistry('awaiting_approval') });
-    mockCheckAccess.mockResolvedValueOnce(adminDidRegistry('connected'));
-    renderPage();
+    api.getTrustRegistry.mockResolvedValue(adminDidRegistry('awaiting_approval'));
+    api.checkTrustRegistryAccess.mockResolvedValueOnce(adminDidRegistry('connected'));
+    renderPage({ strict: true });
 
     fireEvent.click(await screen.findByTestId('trust-registry-editor-check-access-button'));
 
-    await waitFor(() => expect(screen.getAllByText('CONNECTED').length).toBeGreaterThan(0));
-    expect(mockCheckAccess).toHaveBeenCalledWith('tr-1');
-    expect(screen.getByRole('alert')).toHaveTextContent(
-      "The registry lists this gateway's DID as an admin DID."
+    await waitFor(() =>
+      expect(screen.getByTestId('trust-registry-editor-status')).toHaveTextContent('CONNECTED')
+    );
+    expect(api.checkTrustRegistryAccess).toHaveBeenCalledWith('tr-1');
+    expect(result()).toHaveAttribute('role', 'status');
+    expect(within(result()).getByText(/The registry lists this gateway's admin DID/)).toHaveClass(
+      'alert-success'
     );
     expect(screen.queryByTestId('trust-registry-admin-did-setup')).not.toBeInTheDocument();
+    expect(screen.getByTestId('trust-registry-editor-our-did')).toHaveTextContent(ADMIN_DID);
+    expect(screen.getByText('Gateway admin DID')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 
-  it('says the DID is not listed yet while the registry refuses it', async () => {
-    mockGet.mockResolvedValueOnce({ data: adminDidRegistry('awaiting_approval') });
-    mockCheckAccess.mockResolvedValueOnce(adminDidRegistry('awaiting_approval'));
+  it('says beside the button, as a warning and not an error, that the DID is not listed yet', async () => {
+    api.getTrustRegistry.mockResolvedValueOnce(adminDidRegistry('awaiting_approval'));
+    api.checkTrustRegistryAccess.mockResolvedValueOnce(adminDidRegistry('awaiting_approval'));
     renderPage();
 
     fireEvent.click(await screen.findByTestId('trust-registry-editor-check-access-button'));
 
-    expect(await screen.findByRole('alert')).toHaveTextContent(
-      "The registry does not list this gateway's DID yet."
+    const message = await within(result()).findByText(
+      /The registry doesn't list this gateway's admin DID yet/
     );
+    expect(message).toHaveClass('alert-warning');
+    expect(message).not.toHaveClass('alert-danger');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(screen.getByTestId('trust-registry-admin-did-setup')).toBeInTheDocument();
   });
 
+  it('shows a failed check beside the button as an error', async () => {
+    api.getTrustRegistry.mockResolvedValueOnce(adminDidRegistry('failed'));
+    api.checkTrustRegistryAccess.mockRejectedValueOnce(
+      new ApiError(
+        'Trust registry has no identity yet; reconnect it first (409)',
+        409,
+        undefined,
+        'Trust registry has no identity yet; reconnect it first'
+      )
+    );
+    renderPage();
+
+    fireEvent.click(await screen.findByTestId('trust-registry-editor-check-access-button'));
+
+    const message = await within(result()).findByText(/reconnect it first \(409\)/);
+    expect(message).toHaveClass('alert-danger');
+    expect(screen.getByTestId('trust-registry-editor-status')).toHaveTextContent('FAILED');
+  });
+
+  it('reconnects a failed registry and shows its new status', async () => {
+    api.getTrustRegistry.mockResolvedValueOnce(adminDidRegistry('failed'));
+    api.reconnectTrustRegistry.mockResolvedValueOnce(adminDidRegistry('awaiting_approval'));
+    renderPage();
+
+    fireEvent.click(await screen.findByTestId('trust-registry-editor-reconnect-button'));
+
+    await waitFor(() =>
+      expect(screen.getByTestId('trust-registry-editor-status')).toHaveTextContent(
+        'AWAITING APPROVAL'
+      )
+    );
+    expect(api.reconnectTrustRegistry).toHaveBeenCalledWith('tr-1');
+    expect(within(result()).getByText(/Reconnected with the same admin DID/)).toHaveClass(
+      'alert-success'
+    );
+  });
+
+  it('shows how many records List records found, and when there are more', async () => {
+    api.getTrustRegistry.mockResolvedValueOnce(registry('Registry', ''));
+    api.listTrustRegistryRecords
+      .mockResolvedValueOnce({ count: 3, records: [], round_trip_ms: 9, truncated: false })
+      .mockResolvedValueOnce({ count: 100, records: [], round_trip_ms: 11, truncated: true });
+    renderPage();
+
+    fireEvent.click(await screen.findByTestId('trust-registry-editor-ping-button'));
+    expect(
+      await within(result()).findByText('Ping to "Registry" successful (9ms): 3 records listed.')
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('trust-registry-editor-ping-button'));
+    expect(
+      await within(result()).findByText(/100 records listed; the registry holds more/)
+    ).toBeInTheDocument();
+  });
+
   it('offers no Check access for a connection point registry', async () => {
-    mockGet.mockResolvedValueOnce(registry('Registry', 'Stored description'));
+    api.getTrustRegistry.mockResolvedValueOnce(registry('Registry', 'Stored description'));
     renderPage();
 
     await screen.findByLabelText('Name *');
@@ -118,10 +211,13 @@ describe('EditTrustRegistryPage', () => {
       screen.queryByTestId('trust-registry-editor-check-access-button')
     ).not.toBeInTheDocument();
     expect(screen.queryByTestId('trust-registry-admin-did-setup')).not.toBeInTheDocument();
+    expect(screen.getByTestId('trust-registry-editor-transport')).toHaveTextContent(
+      'Connection point invitation (OOB URL)'
+    );
   });
 
   it('keeps an edited field and updates an untouched one when the dashboard refreshes', async () => {
-    mockGet
+    api.getTrustRegistry
       .mockResolvedValueOnce(registry('Registry', 'Stored description'))
       .mockResolvedValueOnce(registry('Registry renamed', 'Newer description'));
     renderPage();
@@ -130,7 +226,7 @@ describe('EditTrustRegistryPage', () => {
     fireEvent.change(name, { target: { value: 'My unsaved name' } });
     refreshDashboard();
 
-    await waitFor(() => expect(mockGet).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(api.getTrustRegistry).toHaveBeenCalledTimes(2));
     await waitFor(() =>
       expect(screen.getByLabelText('Description')).toHaveValue('Newer description')
     );
@@ -139,7 +235,7 @@ describe('EditTrustRegistryPage', () => {
   });
 
   it('takes the refreshed values while nothing was edited', async () => {
-    mockGet
+    api.getTrustRegistry
       .mockResolvedValueOnce(registry('Registry', 'Stored description'))
       .mockResolvedValueOnce(registry('Registry renamed', 'Newer description'));
     renderPage();

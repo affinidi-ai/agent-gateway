@@ -4,50 +4,16 @@ import { usePermissions } from '../context/PermissionsContext';
 import { useLimitGuard } from '../hooks/useLimitGuard';
 import { apiClient } from '../api';
 import { AppButton } from '../components/shared/AppButton';
-import { Badge } from '../components/shared/Badge';
 import { DeleteButton } from '../components/shared/DeleteButton';
 import { EmptyState } from '../components/shared/EmptyState';
 import FieldHelp from '../components/shared/FieldHelp';
 import SearchInput from '../components/shared/SearchInput';
 import { DOCS_URL } from '../config/docs';
-
-type ConnectionStatus =
-  | 'connecting'
-  | 'awaiting_approval'
-  | 'connected'
-  | 'disconnected'
-  | 'failed';
-
-interface TrustRegistry {
-  id: string;
-  name: string;
-  description: string;
-  oob_url: string;
-  our_did?: string;
-  registry_did?: string;
-  main_did?: string;
-  connection_status: ConnectionStatus;
-  status: 'active' | 'disabled';
-  created_at: string;
-  updated_at: string;
-}
-
-const connectionStatusBadge = (status: ConnectionStatus) => {
-  switch (status) {
-    case 'connected':
-      return <span className="badge text-bg-success">CONNECTED</span>;
-    case 'connecting':
-      return <span className="badge text-bg-warning">CONNECTING</span>;
-    case 'awaiting_approval':
-      return <span className="badge text-bg-info">AWAITING APPROVAL</span>;
-    case 'disconnected':
-      return <span className="badge text-bg-secondary">DISCONNECTED</span>;
-    case 'failed':
-      return <span className="badge text-bg-danger">FAILED</span>;
-    default:
-      return <span className="badge text-bg-secondary">{(status as string)?.toUpperCase()}</span>;
-  }
-};
+import ConnectionStatusBadge from '../components/trust-registry/ConnectionStatusBadge';
+import { listRecordsMessage } from '../components/trust-registry/registryDetails';
+import { useTransientMessage } from '../hooks/useTransientMessage';
+import type { TrustRegistry } from '../types';
+import { getErrorMessage } from '../utils/apiError';
 
 interface TrustRegistriesPageProps {
   externalSearchTerm?: string;
@@ -64,7 +30,7 @@ const TrustRegistriesPage: React.FC<TrustRegistriesPageProps> = ({
   const [trustRegistries, setTrustRegistries] = useState<TrustRegistry[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [success, setSuccess] = useState<string | null>(null);
+  const [success, setSuccess] = useTransientMessage();
   const [listingRecordsId, setListingRecordsId] = useState<string | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
   const effectiveSearchTerm = externalSearchTerm ?? searchTerm;
@@ -88,10 +54,9 @@ const TrustRegistriesPage: React.FC<TrustRegistriesPageProps> = ({
     try {
       setLoading(true);
       setError(null);
-      const response = await apiClient.get('/trust-registries');
-      setTrustRegistries(response.data);
-    } catch (error: any) {
-      setError(error.message || 'Failed to load trust registries');
+      setTrustRegistries(await apiClient.listTrustRegistries());
+    } catch (err) {
+      setError(getErrorMessage(err, 'Failed to load trust registries'));
     } finally {
       setLoading(false);
     }
@@ -99,12 +64,11 @@ const TrustRegistriesPage: React.FC<TrustRegistriesPageProps> = ({
 
   const handleDelete = async (id: string) => {
     try {
-      await apiClient.delete(`/trust-registries/${id}`);
-      setSuccess('Trust registry deleted successfully');
-      setTimeout(() => setSuccess(null), 3000);
+      await apiClient.deleteTrustRegistry(id);
+      setSuccess('Trust registry deleted successfully', 3000);
       fetchTrustRegistries();
-    } catch (error: any) {
-      setError(error.message || 'Failed to delete trust registry');
+    } catch (err) {
+      setError(getErrorMessage(err, 'Failed to delete trust registry'));
     }
   };
 
@@ -114,13 +78,10 @@ const TrustRegistriesPage: React.FC<TrustRegistriesPageProps> = ({
       setListingRecordsId(id);
       setError(null);
       const registry = trustRegistries.find(item => item.id === id);
-      const response = await apiClient.listTrustRegistryRecords(id);
-      setSuccess(
-        `Ping to "${registry?.name ?? 'Trust Registry'}" successful (${response.round_trip_ms}ms)`
-      );
-      setTimeout(() => setSuccess(null), 2000);
-    } catch (err: any) {
-      setError(err.message || 'Failed to list records');
+      const listing = await apiClient.listTrustRegistryRecords(id);
+      setSuccess(listRecordsMessage(registry?.name ?? 'Trust Registry', listing), 4000);
+    } catch (err) {
+      setError(getErrorMessage(err, 'Failed to list records'));
     } finally {
       setListingRecordsId(null);
     }
@@ -288,7 +249,9 @@ const TrustRegistriesPage: React.FC<TrustRegistriesPageProps> = ({
                         <td>
                           <small>{registry.description}</small>
                         </td>
-                        <td>{connectionStatusBadge(registry.connection_status)}</td>
+                        <td>
+                          <ConnectionStatusBadge status={registry.connection_status} />
+                        </td>
                         <td>
                           <span
                             className={`badge ${registry.status === 'active' ? 'text-bg-success' : 'text-bg-secondary'}`}
@@ -301,7 +264,7 @@ const TrustRegistriesPage: React.FC<TrustRegistriesPageProps> = ({
                             <AppButton
                               variant="outline-primary"
                               size="sm"
-                              title="Ping this registry to confirm it's reachable and measure round-trip latency"
+                              title="Ping this registry to confirm it's reachable, measure round-trip latency and count its records"
                               className="me-2"
                               onClick={e => handleListRecords(e, registry.id)}
                               disabled={listingRecordsId === registry.id}

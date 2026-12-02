@@ -27,7 +27,7 @@ use crate::config::agent_surface::AgentSurface;
 use crate::config::types::{EntityTarget, TrustRecorderConfig, TrustRecorderEntry};
 use crate::identity::display_name::DisplayName;
 use crate::trust_registries::TrustRegistryListenerManager;
-use crate::trust_registries::communication::TrustRegistryError;
+use crate::trust_registries::communication::{RegistryAddress, TrustRegistryError};
 use crate::trust_registries::reference_fields::{
     ReferenceFieldPublisher, ReferenceFieldValue, authority_value_for_did, issuer_entity_value_for_did,
 };
@@ -59,9 +59,11 @@ pub enum RecordOutcome {
 /// does not depend on which protocol the registry speaks.
 #[async_trait]
 pub trait RecordWriter: Send + Sync {
+    /// Write `record` to the stored registry `trust_registry_id`, over that
+    /// registry's own connection.
     async fn write_record(
         &self,
-        tr_did: &str,
+        trust_registry_id: &str,
         record: &TrAdminRecordRequest,
     ) -> RecordOutcome;
 }
@@ -70,11 +72,11 @@ pub trait RecordWriter: Send + Sync {
 impl RecordWriter for TrustRegistryListenerManager {
     async fn write_record(
         &self,
-        tr_did: &str,
+        trust_registry_id: &str,
         record: &TrAdminRecordRequest,
     ) -> RecordOutcome {
         match self
-            .create_record(tr_did, record)
+            .create_record(RegistryAddress::Stored(trust_registry_id), record)
             .await
         {
             Ok(_) => RecordOutcome::Created,
@@ -185,7 +187,7 @@ async fn write_entries<W: RecordWriter + ?Sized>(
         let mut first_failure = None;
         for record in &records {
             match writer
-                .write_record(&ready.tr_did, record)
+                .write_record(&ready.entry.trust_registry_id, record)
                 .await
             {
                 RecordOutcome::Created => {
@@ -966,13 +968,13 @@ mod tests {
     impl RecordWriter for ScriptedWriter {
         async fn write_record(
             &self,
-            tr_did: &str,
+            trust_registry_id: &str,
             record: &TrAdminRecordRequest,
         ) -> RecordOutcome {
             self.calls
                 .lock()
                 .unwrap()
-                .push((tr_did.to_string(), record.action.clone(), record.resource.clone()));
+                .push((trust_registry_id.to_string(), record.action.clone(), record.resource.clone()));
             self.outcomes
                 .lock()
                 .unwrap()
@@ -1024,10 +1026,7 @@ mod tests {
         assert_eq!(statuses, vec![EntryStatus::from_counts("tr-1", 2, 0, 0, None)]);
         assert_eq!(
             writer.calls(),
-            vec![
-                ("did:example:tr-1".into(), "is".into(), "a".into()),
-                ("did:example:tr-1".into(), "is".into(), "b".into()),
-            ]
+            vec![("tr-1".into(), "is".into(), "a".into()), ("tr-1".into(), "is".into(), "b".into()),]
         );
     }
 
@@ -1122,6 +1121,14 @@ mod tests {
         assert_eq!(
             classify_write_error(&TrustRegistryError::ProblemReport(TR_CONFLICT_CODE.into(), "x".into())),
             RecordOutcome::AlreadyExisted
+        );
+        assert_eq!(
+            classify_write_error(&TrustRegistryError::ProblemReport(
+                "registry/record/put:alreadyExists".into(),
+                "x".into()
+            )),
+            RecordOutcome::AlreadyExisted,
+            "a registry reached by admin DID answers a duplicate this way"
         );
         assert_eq!(
             classify_write_error(&TrustRegistryError::ProblemReport(

@@ -5,25 +5,41 @@ changes:
       title: ⭐ Connect to a trust registry as one of its admin DIDs
       description: >-
         A trust registry can now be added with the registry's DID and its mediator's DID instead
-        of an OOB invitation (`transport: admin_did`). The gateway creates its own DID for the
-        registry, which the registry's operator lists in `ADMIN_DIDS`, and sends record writes,
-        deletes and listings as signed Trust Tasks, so it works with registries that accept only
-        Trust Tasks for writes. Requests that mix the two transports or leave out a DID are
-        refused with 400.
+        of an OOB invitation (`transport: admin_did`). The gateway creates its own admin DID for
+        the registry; the registry's operator appends it to `ADMIN_DIDS`, lists any other
+        authorities the gateway records under in `ADMIN_AUTHORITIES`, and restarts the registry.
+        `POST /v1/trust-registries/{id}/check-access` then stores Connected or Awaiting approval,
+        and record writes, deletes and listings are sent as signed Trust Tasks, so it works with
+        registries that accept only Trust Tasks for writes. The mediator DID must be a did:web or
+        did:peer whose DIDComm endpoints are at addresses the strict egress policy allows, or the
+        request is refused with 400. When the mediator refuses the new DID, the registry is stored
+        Failed with the DID kept, and Reconnect reuses it. Limitations: the registry reads its
+        admin lists only at startup, no display names (reference fields) are published to it, and
+        one listing reads at most 4,000 records, reporting `truncated` when there are more.
     - timestamp: '2026-12-02T12:00:00Z'
-      title: Check whether a trust registry lists the gateway's admin DID
+      title: Add a trust registry by admin DID from the dashboard
       description: >-
-        `POST /v1/trust-registries/{id}/check-access` asks a registry reached by admin DID whether
-        it accepts the gateway's DID and stores the answer as Connected or Awaiting approval, so
-        an operator can confirm the registry was restarted with the DID listed.
-    - timestamp: '2026-12-02T12:00:00Z'
-      title: Choose the connection method in the Add Trust Registry wizard
-      description: >-
-        The wizard offers Connection point invitation (OOB URL) or Admin DID. For an admin DID
-        registry, the Complete step and the registry page show the `ADMIN_DIDS` line for the
-        registry's operator, and the registry page has a Check access button.
+        The Add Trust Registry wizard asks for the Connection Method first and, for Admin DID, the
+        registry's and mediator's DIDs. The Complete step and the registry page show this gateway's
+        admin DID once, with what the operator appends to `ADMIN_DIDS` and `ADMIN_AUTHORITIES`, and
+        the registry page has Check access and List records with their results, including the
+        record count, beside the buttons. A new issuer prefills its Authority DID with an admin DID
+        registry's admin DID, since the registry refuses other authorities it does not list.
   changed: []
-  fixed: []
+  fixed:
+    - timestamp: '2026-12-02T12:00:00Z'
+      title: Retry a failed trust registry connection without adding a second registry
+      description: >-
+        A create whose connection fails now answers with the id of the registry it stored, and the
+        wizard's Retry reconnects that registry instead of adding another; Back to details deletes
+        it first.
   removed: []
-  security: []
+  security:
+    - timestamp: '2026-12-02T12:00:00Z'
+      title: Send each trust registry request over that registry's own connection
+      description: >-
+        Check access, record listing, the Trust Recorder and Trust Check now address a stored
+        trust registry by its id, and an Issuer's records go only to a registry of its own tenant
+        or an appliance-wide one. Before, a registry DID that several tenants had added could be
+        reached over whichever tenant's connection was found first, signed as that tenant's DID.
   breaking: []

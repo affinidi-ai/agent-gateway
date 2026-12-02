@@ -10,7 +10,7 @@ use crate::authorities::AuthorityStore;
 use crate::tenancy::{
     PatTenantContext, ResourceKind, can_access, can_mutate, scope_allows_resource, tenant_for_create,
 };
-use crate::trust_registries::communication::TrustRegistryListenerManager;
+use crate::trust_registries::communication::{RegistryAddress, TrustRegistryError, TrustRegistryListenerManager};
 use crate::trust_registries::types::TrAdminRecordRequest;
 
 #[derive(Debug, Deserialize)]
@@ -302,10 +302,7 @@ pub async fn create_issuer<S: IssuerStore>(
                 },
             ];
 
-            match manager
-                .create_records(tr_did, &records)
-                .await
-            {
+            match create_issuer_records(manager, tr_did, issuer.tenant_id.as_deref(), &records).await {
                 Ok(_) => {
                     info!(
                         did = %issuer.did,
@@ -485,10 +482,7 @@ pub async fn delete_issuer<S: IssuerStore>(
             },
         ];
 
-        match manager
-            .delete_records(tr_did, &records)
-            .await
-        {
+        match delete_issuer_records(manager, tr_did, issuer.tenant_id.as_deref(), &records).await {
             Ok(_) => {
                 info!(
                     did = %issuer.did,
@@ -597,10 +591,7 @@ pub async fn retry_issuer_tr_registration<S: IssuerStore>(
         },
     ];
 
-    let registered = match manager
-        .create_records(tr_did, &records)
-        .await
-    {
+    let registered = match create_issuer_records(manager, tr_did, issuer.tenant_id.as_deref(), &records).await {
         Ok(_) => {
             info!(
                 issuer_id = %id,
@@ -985,6 +976,46 @@ pub async fn migrate_issuers_to_webvh<S: IssuerStore>(
     info!(migrated = migrated, skipped = skipped, errors = errors.len(), "Issuer did:webvh migration complete");
 
     Ok(Json(MigrateIssuerWebvhResponse { migrated, skipped, errors }))
+}
+
+/// The stored registry `tr_did` names for an issuer of `tenant_id`: the
+/// tenant's own, else an appliance-wide one. Records are written over that
+/// registry's own connection, never over another tenant's.
+async fn issuer_registry(
+    manager: &TrustRegistryListenerManager,
+    tr_did: &str,
+    tenant_id: Option<&str>,
+) -> Result<String, TrustRegistryError> {
+    manager
+        .stored_registry_id_for(tr_did, tenant_id)
+        .await?
+        .ok_or_else(|| TrustRegistryError::NotFound(format!("no trust registry {tr_did} that this issuer may use")))
+}
+
+async fn create_issuer_records(
+    manager: &TrustRegistryListenerManager,
+    tr_did: &str,
+    tenant_id: Option<&str>,
+    records: &[TrAdminRecordRequest],
+) -> Result<(), TrustRegistryError> {
+    let registry = issuer_registry(manager, tr_did, tenant_id).await?;
+    manager
+        .create_records(RegistryAddress::Stored(&registry), records)
+        .await
+        .map(|_| ())
+}
+
+async fn delete_issuer_records(
+    manager: &TrustRegistryListenerManager,
+    tr_did: &str,
+    tenant_id: Option<&str>,
+    records: &[TrAdminRecordRequest],
+) -> Result<(), TrustRegistryError> {
+    let registry = issuer_registry(manager, tr_did, tenant_id).await?;
+    manager
+        .delete_records(RegistryAddress::Stored(&registry), records)
+        .await
+        .map(|_| ())
 }
 
 #[cfg(test)]

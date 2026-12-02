@@ -127,3 +127,24 @@ pub(crate) fn admin_did_signer(did: &str) -> super::transport::AdminDidSigner {
     key.id = format!("{did}#key-1");
     super::transport::AdminDidSigner::from_secrets(did, std::slice::from_ref(&key)).expect("an Ed25519 key-1 signs")
 }
+
+/// A did:peer whose one DIDComm service lists `endpoint`, as a mediator's would.
+pub(crate) fn peer_did_with_endpoint(endpoint: &str) -> String {
+    use affinidi_did_common::{DID, PeerCreateKey, PeerKeyPurpose, PeerService, PeerServiceEndpoint};
+    use affinidi_tdk_common::secrets_resolver::secrets::Secret;
+    let key = Secret::generate_ed25519(None, None);
+    let keys = vec![PeerCreateKey::from_multibase(
+        PeerKeyPurpose::Verification,
+        key.get_public_keymultibase()
+            .expect("an Ed25519 key has a multibase form"),
+    )];
+    let services = vec![PeerService {
+        id: None,
+        type_: "dm".into(),
+        endpoint: PeerServiceEndpoint::Uri(endpoint.to_string()),
+    }];
+    DID::generate_peer(&keys, Some(&services))
+        .expect("a did:peer generates")
+        .0
+        .to_string()
+}

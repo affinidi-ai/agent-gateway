@@ -336,6 +336,9 @@ pub struct TrAdminRecordResponse {
 pub struct TrAdminListRecordsResponse {
     pub count: usize,
     pub records: Vec<TrAdminRecordResponse>,
+    /// Where the listing continues; absent when it holds every record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -343,6 +346,8 @@ pub struct TrustRegistryListRecordsResponse {
     pub count: usize,
     pub records: Vec<TrAdminRecordResponse>,
     pub round_trip_ms: u64,
+    /// Whether the registry holds more records than one listing reads.
+    pub truncated: bool,
 }
 
 impl TrustRegistryListRecordsResponse {
@@ -354,6 +359,7 @@ impl TrustRegistryListRecordsResponse {
             count: response.count,
             records: response.records,
             round_trip_ms,
+            truncated: response.next_cursor.is_some(),
         }
     }
 }

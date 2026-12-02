@@ -1,4 +1,9 @@
-use axum::{Extension, Json, extract::Path, http::StatusCode};
+use axum::{
+    Extension, Json,
+    extract::Path,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
 use serde::Deserialize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,7 +12,9 @@ use std::time::Duration;
 const RECONNECT_READINESS_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 
 use super::TrustRegistryStore;
-use super::communication::TrustRegistryListenerManager;
+use super::communication::{
+    KeptIdentity, MEDIATOR_REFUSED, RegistryAddress, SetupError, TrustRegistryError, TrustRegistryListenerManager,
+};
 use super::did_manager::DidMethod;
 use super::store::RegistryChange;
 use super::transport::{RegistrySetup, RegistryTransportKind};
@@ -207,7 +214,7 @@ fn record_connection(
 
 /// Why setting up a registry's connection and saving its identity failed.
 enum SetupFailure {
-    Connect(super::communication::TrustRegistryError),
+    Connect(TrustRegistryError),
     Save(anyhow::Error),
 }
 
@@ -215,13 +222,11 @@ enum SetupFailure {
 async fn connect_new_identity(
     listener_mgr: &TrustRegistryListenerManager,
     trust_registry: &TrustRegistry,
-) -> Result<super::communication::RegistryConnectionInfo, super::communication::TrustRegistryError> {
+) -> Result<super::communication::RegistryConnectionInfo, SetupError> {
     match trust_registry.transport {
-        RegistryTransportKind::ConnectionPoint => {
-            listener_mgr
-                .accept_oob_and_connect(&trust_registry.id, &trust_registry.oob_url, &trust_registry.did_method)
-                .await
-        }
+        RegistryTransportKind::ConnectionPoint => Ok(listener_mgr
+            .accept_oob_and_connect(&trust_registry.id, &trust_registry.oob_url, &trust_registry.did_method)
+            .await?),
         RegistryTransportKind::AdminDid => {
             let (Some(registry_did), Some(mediator_did)) = (
                 trust_registry
@@ -231,10 +236,11 @@ async fn connect_new_identity(
                     .mediator_did
                     .as_deref(),
             ) else {
-                return Err(super::communication::TrustRegistryError::ConnectionError(format!(
+                return Err(TrustRegistryError::ConnectionError(format!(
                     "trust registry '{}' has no registry or mediator DID",
                     trust_registry.id
-                )));
+                ))
+                .into());
             };
             listener_mgr
                 .connect_admin_did_and_wait(&trust_registry.id, registry_did, mediator_did, &trust_registry.did_method)
@@ -254,9 +260,17 @@ async fn set_up_and_save<S: TrustRegistryStore + 'static>(
 ) -> Result<TrustRegistry, SetupFailure> {
     let (store, listener_mgr, registry) = (store.clone(), listener_mgr.clone(), trust_registry.clone());
     tokio::spawn(async move {
-        let connection_info = connect_new_identity(&listener_mgr, &registry)
-            .await
-            .map_err(SetupFailure::Connect)?;
+        let connection_info = match connect_new_identity(&listener_mgr, &registry).await {
+            Ok(connection_info) => connection_info,
+            Err(SetupError { error, kept }) => {
+                if let Some(kept) = kept
+                    && let Err(e) = save_kept_identity(&store, &registry, kept).await
+                {
+                    tracing::error!("Keeping the identity of trust registry '{}' did not save: {}", registry.id, e);
+                }
+                return Err(SetupFailure::Connect(error));
+            }
+        };
         let saved = save_connection(&store, &registry.id, registry.transport, connection_info).await;
         if saved.is_err() {
             listener_mgr
@@ -285,9 +299,35 @@ async fn save_connection<S: TrustRegistryStore + 'static>(
     save_announced(store, trust_registry_id, change, announcement, saved).await
 }
 
-/// The response to a create whose connection could not be set up. The registry
-/// is marked Failed, unless the node went to Standby during the build, which
-/// leaves it to the Active node.
+/// Save the identity a failed admin DID setup kept onto the registry's record,
+/// which stays Failed: its DID is shown so the mediator's administrator can
+/// admit it, and a reconnect builds from it.
+async fn save_kept_identity<S: TrustRegistryStore + 'static>(
+    store: &Arc<S>,
+    trust_registry: &TrustRegistry,
+    kept: Box<KeptIdentity>,
+) -> Result<TrustRegistry, anyhow::Error> {
+    let KeptIdentity { our_did, announcement } = *kept;
+    let mediator_did = trust_registry
+        .mediator_did
+        .clone()
+        .unwrap_or_default();
+    let saved = super::communication::trust_registry_payload(&trust_registry.id, &mediator_did, &our_did);
+    let change: RegistryChange = Box::new(move |record| {
+        record.our_did = Some(our_did);
+        if record.did.is_none() {
+            record.did = record.registry_did.clone();
+        }
+        record.connection_status = TrustRegistryConnectionStatus::Failed;
+        record.updated_at = chrono::Utc::now();
+    });
+    save_announced(store, &trust_registry.id, change, announcement, saved).await
+}
+
+/// The response to a create whose connection could not be set up: 502 naming
+/// the stored registry, so a retry reconnects it rather than adding another.
+/// The registry is marked Failed, unless the node went to Standby during the
+/// build, which leaves it to the Active node.
 async fn refuse_failed_setup<S: TrustRegistryStore + ?Sized>(
     store: &S,
     listener_mgr: &TrustRegistryListenerManager,
@@ -298,9 +338,51 @@ async fn refuse_failed_setup<S: TrustRegistryStore + ?Sized>(
         tracing::warn!("Trust registry '{}' was not connected: the node went to Standby", trust_registry_id);
         return standby_refusal();
     }
-    tracing::error!("Connection setup failed for trust registry '{}': {}", trust_registry_id, error);
+    tracing::error!("Connection setup failed for trust registry '{}': {:?}", trust_registry_id, error);
     mark_setup_failed(store, trust_registry_id).await;
     (StatusCode::BAD_GATEWAY, "Trust registry connection failed".to_string())
+}
+
+/// Why a create was refused.
+pub enum CreateRefusal {
+    Plain(StatusCode, String),
+    /// The connection failed after the registry was stored: the body is JSON
+    /// naming that registry, so a client can reconnect or delete it.
+    SetupFailed {
+        status: StatusCode,
+        error: String,
+        trust_registry_id: String,
+    },
+}
+
+impl IntoResponse for CreateRefusal {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Plain(status, message) => (status, message).into_response(),
+            Self::SetupFailed {
+                status,
+                error,
+                trust_registry_id,
+            } => (status, Json(serde_json::json!({ "error": error, "trust_registry_id": trust_registry_id })))
+                .into_response(),
+        }
+    }
+}
+
+/// The refusal of a create whose connection failed: a 502 names the registry
+/// it stored; a Standby refusal, which leaves it to the Active node, does not.
+fn failed_setup_response(
+    (status, error): (StatusCode, String),
+    trust_registry_id: &str,
+) -> CreateRefusal {
+    if status != StatusCode::BAD_GATEWAY {
+        return CreateRefusal::Plain(status, error);
+    }
+    CreateRefusal::SetupFailed {
+        status,
+        error,
+        trust_registry_id: trust_registry_id.to_string(),
+    }
 }
 
 /// Mark a registry whose setup did not connect Failed, keeping any change made to
@@ -355,14 +437,15 @@ pub async fn create_trust_registry<S: TrustRegistryStore + 'static>(
     context: Option<Extension<PatTenantContext>>,
     scope: Option<Extension<PatResourceScope>>,
     Json(mut req): Json<CreateTrustRegistryRequest>,
-) -> Result<Json<TrustRegistry>, (StatusCode, String)> {
+) -> Result<Json<TrustRegistry>, CreateRefusal> {
+    let refuse = CreateRefusal::Plain;
     req.tenant_id = tenant_for_create(req.tenant_id.take(), pat.is_some(), tenant_context(&context))
-        .map_err(|message| (StatusCode::FORBIDDEN, message.to_string()))?;
+        .map_err(|message| refuse(StatusCode::FORBIDDEN, message.to_string()))?;
     let setup = RegistrySetup::from_request(req.transport, req.oob_url, req.registry_did, req.mediator_did)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        .map_err(|message| refuse(StatusCode::BAD_REQUEST, message))?;
     crate::config::enforce_add("connections.trustregistries")
         .await
-        .map_err(|e| (StatusCode::FORBIDDEN, e.message()))?;
+        .map_err(|e| refuse(StatusCode::FORBIDDEN, e.message()))?;
 
     let did_method = req
         .did_method
@@ -370,20 +453,30 @@ pub async fn create_trust_registry<S: TrustRegistryStore + 'static>(
     let mut trust_registry = TrustRegistry::from_setup(req.name, req.description, setup, did_method);
     trust_registry.tenant_id = req.tenant_id;
     if !registry_writable(&trust_registry, &context, &scope) {
-        return Err((StatusCode::FORBIDDEN, "Trust registry is outside this token's permitted scope".into()));
+        return Err(refuse(StatusCode::FORBIDDEN, "Trust registry is outside this token's permitted scope".into()));
     }
     if listener_manager
         .as_ref()
         .is_some_and(|Extension(manager)| !manager.is_active())
     {
-        return Err(standby_refusal());
+        let (status, message) = standby_refusal();
+        return Err(refuse(status, message));
+    }
+    if trust_registry.transport == RegistryTransportKind::AdminDid
+        && let Some(mediator_did) = trust_registry
+            .mediator_did
+            .as_deref()
+    {
+        super::communication::vet_mediator_did(mediator_did)
+            .await
+            .map_err(|_| refuse(StatusCode::BAD_REQUEST, format!("mediator_did: {MEDIATOR_REFUSED}")))?;
     }
 
     // Store the trust registry first
     store
         .create(&trust_registry)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to store trust registry: {}", e)))?;
+        .map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to store trust registry: {}", e)))?;
 
     if let Some(Extension(listener_mgr)) = listener_manager {
         match set_up_and_save(&store, &listener_mgr, &trust_registry).await {
@@ -397,11 +490,12 @@ pub async fn create_trust_registry<S: TrustRegistryStore + 'static>(
                 }
             }
             Err(SetupFailure::Connect(e)) => {
-                return Err(refuse_failed_setup(store.as_ref(), &listener_mgr, &trust_registry.id, e).await);
+                let refusal = refuse_failed_setup(store.as_ref(), &listener_mgr, &trust_registry.id, e).await;
+                return Err(failed_setup_response(refusal, &trust_registry.id));
             }
             Err(SetupFailure::Save(e)) => {
                 tracing::error!("Saving the connection of trust registry '{}' failed: {}", trust_registry.id, e);
-                return Err((StatusCode::INTERNAL_SERVER_ERROR, "Failed to update trust registry".to_string()));
+                return Err(refuse(StatusCode::INTERNAL_SERVER_ERROR, "Failed to update trust registry".to_string()));
             }
         }
     } else {
@@ -807,7 +901,8 @@ pub async fn reconnect_trust_registry<S: TrustRegistryStore + 'static>(
 }
 
 /// Set up again a registry whose setup never connected and save its new
-/// identity. A failure leaves the record unchanged.
+/// identity. A failure leaves the record unchanged, except that an admin DID
+/// identity created before its mediator refused it is kept.
 async fn complete_setup<S: TrustRegistryStore + 'static>(
     store: &Arc<S>,
     listener_mgr: &Arc<TrustRegistryListenerManager>,
@@ -838,10 +933,39 @@ fn status_after_access_check(listed: bool) -> TrustRegistryConnectionStatus {
     }
 }
 
+/// The answer to an access check that got no verdict: 409 when the registry's
+/// connection is marked Failed or signs as another DID, so it must be
+/// reconnected first; 502 naming the code when the registry refused the check
+/// for another reason; 504 when it did not answer; 502 when it could not be
+/// reached. The registry's own message is logged, never returned.
+fn access_check_failure(error: &TrustRegistryError) -> (StatusCode, String) {
+    match error {
+        TrustRegistryError::NoConnection(_) | TrustRegistryError::NotFound(_) => {
+            (StatusCode::CONFLICT, "The trust registry's connection must be reconnected first".to_string())
+        }
+        TrustRegistryError::ProblemReport(code, _) => {
+            let code = Some(code.as_str())
+                .filter(|code| {
+                    !code.is_empty()
+                        && code.len() <= 128
+                        && code
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || ":/._-".contains(c))
+                })
+                .unwrap_or("unknown");
+            (StatusCode::BAD_GATEWAY, format!("The trust registry refused the access check ({code})"))
+        }
+        TrustRegistryError::Timeout(_) => {
+            (StatusCode::GATEWAY_TIMEOUT, "The trust registry did not answer the access check".to_string())
+        }
+        _ => (StatusCode::BAD_GATEWAY, "The trust registry could not be reached for the access check".to_string()),
+    }
+}
+
 /// Ask a registry reached by admin DID whether it lists the gateway's DID, with
-/// a record query under the gateway's own authority, and store the answer (see
-/// [`status_after_access_check`]). A registry that does not answer leaves the
-/// stored status unchanged.
+/// a one-record query under that DID over the registry's own connection, and
+/// store the answer (see [`status_after_access_check`]). A check that gets no
+/// verdict leaves the stored status unchanged (see [`access_check_failure`]).
 pub async fn check_trust_registry_access<S: TrustRegistryStore + 'static>(
     Extension(store): Extension<Arc<S>>,
     listener_manager: Option<Extension<Arc<TrustRegistryListenerManager>>>,
@@ -872,16 +996,16 @@ pub async fn check_trust_registry_access<S: TrustRegistryStore + 'static>(
     if !listener_mgr.is_active() {
         return Err(standby_refusal());
     }
-    let (Some(_), Some(registry_did)) = (tr.our_did.as_deref(), tr.registry_did.as_deref()) else {
+    let Some(our_did) = tr.our_did.as_deref() else {
         return Err((StatusCode::CONFLICT, "Trust registry has no identity yet; reconnect it first".to_string()));
     };
 
     let listed = listener_mgr
-        .check_admin_access(registry_did)
+        .check_admin_access(&id, our_did)
         .await
         .map_err(|e| {
-            tracing::warn!(trust_registry_id = %id, error = %e, "Trust registry access check got no answer");
-            (StatusCode::BAD_GATEWAY, "The trust registry did not answer the access check".to_string())
+            tracing::warn!(trust_registry_id = %id, error = ?e, "Trust registry access check got no verdict");
+            access_check_failure(&e)
         })?;
     let status = status_after_access_check(listed);
 
@@ -925,20 +1049,18 @@ pub async fn list_trust_registry_records<S: TrustRegistryStore>(
         return Err((StatusCode::CONFLICT, "Trust registry connection is not approved yet".to_string()));
     }
 
-    let registry_did = tr
-        .registry_did
-        .as_deref()
-        .ok_or_else(|| (StatusCode::BAD_REQUEST, "Trust registry has no registry DID".to_string()))?;
-
     let Extension(listener_mgr) = listener_manager
         .ok_or_else(|| (StatusCode::SERVICE_UNAVAILABLE, "Listener manager not available".to_string()))?;
 
     let start = std::time::Instant::now();
 
     let response = listener_mgr
-        .list_records(registry_did)
+        .list_records(RegistryAddress::Stored(&id))
         .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Failed to list records: {}", e)))?;
+        .map_err(|e| {
+            tracing::warn!(trust_registry_id = %id, error = ?e, "Listing trust registry records failed");
+            (StatusCode::BAD_GATEWAY, "The trust registry's records could not be listed".to_string())
+        })?;
 
     let response = TrustRegistryListRecordsResponse::from_list_records(response, start.elapsed().as_millis() as u64);
 
@@ -953,6 +1075,14 @@ mod tests {
     use crate::auth_manager::pat::PatResourceScope;
     use crate::tenancy::PatTenantContext;
     use regex::Regex;
+
+    async fn refusal_parts(refusal: Response) -> (StatusCode, String) {
+        let status = refusal.status();
+        let body = axum::body::to_bytes(refusal.into_body(), usize::MAX)
+            .await
+            .expect("the refusal body reads");
+        (status, String::from_utf8(body.to_vec()).expect("the refusal body is text"))
+    }
 
     #[test]
     fn trust_registry_actions_require_tenant_and_scope_access() {
@@ -1344,7 +1474,9 @@ mod tests {
         assert_eq!(
             result
                 .err()
-                .map(|(status, _)| status),
+                .map(|refusal| refusal
+                    .into_response()
+                    .status()),
             Some(StatusCode::SERVICE_UNAVAILABLE)
         );
         assert_eq!(
@@ -1540,7 +1672,7 @@ mod tests {
                 "registry_did must not contain whitespace or control characters",
             ),
         ] {
-            let (status, message) = create_trust_registry(
+            let refusal = create_trust_registry(
                 Extension(store.clone()),
                 None,
                 None,
@@ -1553,6 +1685,7 @@ mod tests {
             )
             .await
             .expect_err("the request is refused");
+            let (status, message) = refusal_parts(refusal.into_response()).await;
             assert_eq!(status, StatusCode::BAD_REQUEST);
             assert_eq!(message, reason);
         }
@@ -1647,6 +1780,97 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_setup_the_mediator_refuses_keeps_the_gateway_admin_did() {
+        let (store, registry, manager, _dir) =
+            stored_admin_did_registry(TrustRegistryConnectionStatus::Failed, false).await;
+        crate::trust_registries::test_builds::install(
+            &registry.id,
+            vec![crate::trust_registries::test_builds::Outcome::Fail("the mediator refused the DID".into())],
+        );
+
+        let (status, _) = reconnect_trust_registry(
+            Extension(store.clone()),
+            Some(Extension(manager)),
+            Path(registry.id.clone()),
+            None,
+            None,
+        )
+        .await
+        .expect_err("the mediator refused the new identity");
+
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        let stored = store
+            .get(&registry.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.connection_status, TrustRegistryConnectionStatus::Failed);
+        assert_eq!(
+            stored.our_did,
+            Some(format!("did:example:gateway-{}", registry.id)),
+            "the DID is kept for the mediator's administrator to admit"
+        );
+        assert_eq!(stored.registry_did.as_deref(), Some("did:example:registry-admin"));
+    }
+
+    #[tokio::test]
+    async fn an_admin_did_create_whose_mediator_is_at_an_internal_address_is_refused_and_stores_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            crate::trust_registries::FileSystemTrustRegistryStore::new(dir.path().join("records"))
+                .await
+                .unwrap(),
+        );
+        let mediator = crate::trust_registries::test_builds::peer_did_with_endpoint("http://169.254.169.254/latest");
+        let refusal = create_trust_registry(
+            Extension(store.clone()),
+            None,
+            None,
+            Extension(None),
+            Extension(None),
+            None,
+            None,
+            None,
+            admin_did_request(Some("did:web:registry.example"), Some(&mediator), None),
+        )
+        .await
+        .expect_err("the mediator is refused");
+
+        let (status, message) = refusal_parts(refusal.into_response()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(message, format!("mediator_did: {MEDIATOR_REFUSED}"));
+        assert!(!message.contains("169.254"), "the refusal never names the address");
+        assert!(
+            store
+                .list_all()
+                .await
+                .unwrap()
+                .is_empty(),
+            "nothing is stored"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_create_names_the_registry_it_stored() {
+        let response =
+            failed_setup_response((StatusCode::BAD_GATEWAY, "Trust registry connection failed".to_string()), "tr-1")
+                .into_response();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("the body is JSON");
+        assert_eq!(
+            body,
+            serde_json::json!({ "error": "Trust registry connection failed", "trust_registry_id": "tr-1" })
+        );
+
+        let standby = failed_setup_response(standby_refusal(), "tr-1");
+        let (status, message) = refusal_parts(standby.into_response()).await;
+        assert_eq!((status, message), standby_refusal(), "only a failed connection names the registry");
+    }
+
     async fn check_access(
         store: &Arc<super::super::FileSystemTrustRegistryStore>,
         manager: Option<Arc<TrustRegistryListenerManager>>,
@@ -1738,13 +1962,67 @@ mod tests {
             .expect_err("an unreachable registry gives no answer");
 
         assert_eq!(status, StatusCode::BAD_GATEWAY);
-        assert_eq!(message, "The trust registry did not answer the access check", "the cause is only logged");
+        assert_eq!(message, "The trust registry could not be reached for the access check", "the cause is only logged");
         let stored = store
             .get(&registry.id)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(stored.connection_status, TrustRegistryConnectionStatus::Connected);
+    }
+
+    #[tokio::test]
+    async fn an_access_check_of_a_failed_registry_asks_for_a_reconnect() {
+        let (store, registry, manager, _dir) =
+            stored_admin_did_registry(TrustRegistryConnectionStatus::Failed, true).await;
+
+        let (status, message) = check_access(&store, Some(manager), &registry.id, None)
+            .await
+            .expect_err("a Failed registry is not asked");
+
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(message, "The trust registry's connection must be reconnected first");
+        let stored = store
+            .get(&registry.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.connection_status, TrustRegistryConnectionStatus::Failed);
+    }
+
+    #[test]
+    fn an_access_check_without_a_verdict_says_why() {
+        use crate::trust_registries::communication::TrustRegistryError as E;
+        let cases = [
+            (
+                E::NoConnection("marked Failed".into()),
+                StatusCode::CONFLICT,
+                "The trust registry's connection must be reconnected first",
+            ),
+            (
+                E::ProblemReport("proofInvalid".into(), "secret detail".into()),
+                StatusCode::BAD_GATEWAY,
+                "The trust registry refused the access check (proofInvalid)",
+            ),
+            (
+                E::ProblemReport("bad code\n<script>".into(), String::new()),
+                StatusCode::BAD_GATEWAY,
+                "The trust registry refused the access check (unknown)",
+            ),
+            (
+                E::Timeout("30s".into()),
+                StatusCode::GATEWAY_TIMEOUT,
+                "The trust registry did not answer the access check",
+            ),
+            (
+                E::ConnectionError("refused".into()),
+                StatusCode::BAD_GATEWAY,
+                "The trust registry could not be reached for the access check",
+            ),
+        ];
+        for (error, status, message) in cases {
+            assert_eq!(access_check_failure(&error), (status, message.to_string()), "for {error:?}");
+        }
     }
 
     #[tokio::test]

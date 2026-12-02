@@ -281,7 +281,7 @@ async fn perform_trust_verification(
         issuer_did, agent_did, registry_did
     );
     match manager
-        .query_recognition(registry_did, &q1)
+        .query_recognition(crate::trust_registries::communication::RegistryAddress::Did(registry_did), &q1)
         .await
     {
         Ok(Some(resp)) if resp.recognized => {
@@ -315,7 +315,7 @@ async fn perform_trust_verification(
         authority_did, issuer_did, registry_did
     );
     match manager
-        .query_recognition(registry_did, &q2)
+        .query_recognition(crate::trust_registries::communication::RegistryAddress::Did(registry_did), &q2)
         .await
     {
         Ok(Some(resp)) if resp.recognized => {
@@ -348,7 +348,7 @@ async fn perform_trust_verification(
         authority_did, issuer_did, q3_resource, registry_did
     );
     match manager
-        .query_recognition(registry_did, &q3)
+        .query_recognition(crate::trust_registries::communication::RegistryAddress::Did(registry_did), &q3)
         .await
     {
         Ok(Some(resp)) if resp.recognized => {

@@ -8,7 +8,7 @@ use crate::world::SurfaceWorld;
 
 const REGISTRY_NAME: &str = "bdd-admin-did-registry";
 const REGISTRY_DID: &str = "did:web:registry.example";
-const UNREACHABLE_MEDIATOR_DID: &str = "did:web:127.0.0.1%3A1";
+const INTERNAL_MEDIATOR_DID: &str = "did:web:127.0.0.1%3A1";
 
 fn admin_did_registry(fields: Value) -> Value {
     let mut body = json!({
@@ -64,11 +64,11 @@ async fn adds_registry_with_oob_url(world: &mut SurfaceWorld) {
     add_registry(world, body).await;
 }
 
-#[when("the operator adds an admin DID trust registry whose mediator cannot be reached")]
-async fn adds_registry_with_unreachable_mediator(world: &mut SurfaceWorld) {
+#[when("the operator adds an admin DID trust registry whose mediator is at an internal address")]
+async fn adds_registry_with_internal_mediator(world: &mut SurfaceWorld) {
     let body = admin_did_registry(json!({
         "registry_did": REGISTRY_DID,
-        "mediator_did": UNREACHABLE_MEDIATOR_DID,
+        "mediator_did": INTERNAL_MEDIATOR_DID,
     }));
     add_registry(world, body).await;
 }
@@ -77,23 +77,6 @@ async fn adds_registry_with_unreachable_mediator(world: &mut SurfaceWorld) {
 async fn no_registry_is_stored(world: &mut SurfaceWorld) {
     let stored = stored_admin_did_registry(world).await;
     assert!(stored.is_none(), "a refused request stores nothing, found {stored:?}");
-}
-
-#[then("the admin DID trust registry is stored as failed without a gateway DID")]
-async fn registry_is_stored_failed(world: &mut SurfaceWorld) {
-    let stored = stored_admin_did_registry(world)
-        .await
-        .expect("the registry is stored");
-    assert_eq!(stored["transport"], "admin_did", "{stored}");
-    assert_eq!(stored["connection_status"], "failed", "{stored}");
-    assert_eq!(stored["registry_did"], REGISTRY_DID, "{stored}");
-    assert_eq!(stored["mediator_did"], UNREACHABLE_MEDIATOR_DID, "{stored}");
-    assert!(
-        stored
-            .get("our_did")
-            .is_none(),
-        "no gateway DID is kept for a setup that failed: {stored}"
-    );
 }
 
 #[given("a trust registry reached through its connection point")]

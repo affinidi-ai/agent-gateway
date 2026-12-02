@@ -305,18 +305,51 @@ setup messages sent by that registry's own DID, and never moves back. A rejectio
 registry or its mediator marks the connection Failed, and it stays Failed until an operator
 reconnects it. Messages about the connection from any other sender are ignored.
 
-An `admin_did` connection is Awaiting approval once its DID exists. The registry accepts it only
-after its operator adds the gateway's DID (`our_did`) to the registry's `ADMIN_DIDS`, adds the
-authorities the gateway records under other than that DID to `ADMIN_AUTHORITIES`, and restarts
-the registry, which reads both only at startup. If the registry's mediator admits only the DIDs
-it allows, its administrator adds the gateway's DID there too before the registry is added.
-`POST /v1/trust-registries/{id}/check-access` (`trust_registries.edit`) sends a signed record
-query under the gateway's own DID and stores the answer: Connected when the registry answers,
-Awaiting approval when it refuses with `permissionDenied`. A registry that does not answer gets
-`502` and keeps its status; a `connection_point` registry gets `409`, and so does one with no
-DID yet, which **Reconnect** sets up. Reconnecting a Failed `admin_did` registry leaves it
-Awaiting approval. A registry reached by admin DID has no reference fields, so no names are
-published to it.
+An `admin_did` registry's `mediator_did` must be a `did:web` or `did:peer` whose document lists
+a DIDComm endpoint, and every endpoint it lists must be an address the strict egress policy
+allows (see [`POLICY.md`](POLICY.md#trust-registry-mediators)); otherwise the request is refused
+with `400` (`mediator_did: …`) and nothing is stored. The check runs again whenever the
+connection is built.
+
+An `admin_did` connection is Awaiting approval once its DID exists. That DID, the registry's
+`our_did`, is **the gateway's admin DID** for the registry. The registry accepts it only after
+its operator appends it to the registry's `ADMIN_DIDS`, keeping the DIDs already listed, adds the
+authorities the gateway records under other than that DID to `ADMIN_AUTHORITIES` (a JSON object
+of admin DID to authority DIDs, such as `{"<admin DID>":["did:web:authority.example"]}`), and
+restarts the registry, which reads both only at startup. Without an `ADMIN_AUTHORITIES` entry
+the registry accepts records only with the admin DID itself as their authority. If the
+registry's mediator admits only the DIDs it allows, its administrator admits the admin DID too.
+
+When the mediator refuses the new admin DID, or cannot be reached, the create answers `502` with
+`{"error": "Trust registry connection failed", "trust_registry_id": "<id>"}` and the registry is
+stored Failed with its `our_did` kept, so the DID can be given to the mediator's administrator.
+**Reconnect** (`POST /v1/trust-registries/{id}/reconnect`) then builds the connection from the
+stored keys under the same DID and leaves the registry Awaiting approval; it makes a new DID only
+for a registry that never got one. Every failed create answers with the stored registry's id in
+the same body, so a client retries by reconnecting it rather than adding another.
+
+`POST /v1/trust-registries/{id}/check-access` (`trust_registries.edit`) asks the registry, over
+that registry's own connection, for one record under the admin DID, signed by it, and stores the
+answer: Connected when the registry answers, Awaiting approval when it refuses with
+`permissionDenied`. Connected therefore means the registry lists the admin DID. A check without
+a verdict keeps the stored status and answers `409` when the connection is Failed or signs as
+another DID, so it must be reconnected first; `502` naming the code when the registry refused for
+another reason; `504` when it did not answer; and `502` when it could not be reached. The
+registry's own message is logged, never returned. A `connection_point` registry gets `409`, and
+so does one with no DID yet, which **Reconnect** sets up.
+
+`POST /v1/trust-registries/{id}/list-records` lists the records over that registry's own
+connection: every record through a connection point, and those under the admin DID by admin
+DID, read 200 to a page up to 20 pages. `truncated` is `true` when the registry holds more than
+one listing reads. A listing that fails answers `502` with a generic message.
+
+A stored registry is addressed by its id. Check access, record listing, the Trust Recorder and
+Trust Check go to the registry they name by id, over its own connection. An Issuer's records go
+to the registry its `trust_registry_did` names among the Issuer's tenant's registries, else an
+appliance-wide one, never another tenant's. Anything else addressed by a registry DID is never
+sent over an admin DID connection, except a TRQP query, since every other request on it is
+signed as the DID of the tenant that added it. A registry reached by admin DID has no reference
+fields, so no names are published to it.
 
 See [`POLICY.md`](POLICY.md#trust-check) and
 [`SOURCE_AUTH.md`](SOURCE_AUTH.md#trust-recorder).

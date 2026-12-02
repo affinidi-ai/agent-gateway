@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use dashmap::DashMap;
 use tracing::{debug, info, warn};
 
-use super::communication::{TrustRegistryError, TrustRegistryListenerManager};
+use super::communication::{RegistryAddress, TrustRegistryError, TrustRegistryListenerManager};
 use super::types::{CreateReferenceFieldRequest, ReferenceFieldType, UpdateReferenceFieldRequest};
 use crate::authorities::{AuthorityStore, types::Authority};
 use crate::config::agent_surface::AgentSurface;
@@ -45,7 +45,7 @@ impl ReferenceFieldClient for TrustRegistryListenerManager {
         tr_did: &str,
         request: &CreateReferenceFieldRequest,
     ) -> Result<(), TrustRegistryError> {
-        TrustRegistryListenerManager::create_reference_field(self, tr_did, request).await
+        TrustRegistryListenerManager::create_reference_field(self, RegistryAddress::Did(tr_did), request).await
     }
 
     async fn update_reference_field(
@@ -53,7 +53,7 @@ impl ReferenceFieldClient for TrustRegistryListenerManager {
         tr_did: &str,
         request: &UpdateReferenceFieldRequest,
     ) -> Result<(), TrustRegistryError> {
-        TrustRegistryListenerManager::update_reference_field(self, tr_did, request).await
+        TrustRegistryListenerManager::update_reference_field(self, RegistryAddress::Did(tr_did), request).await
     }
 }
 
@@ -181,14 +181,12 @@ impl ReferenceFieldPublisher {
             }
         };
 
-        if outcome != PublishOutcome::Failed {
+        if !matches!(outcome, PublishOutcome::Failed | PublishOutcome::Unsupported) {
             if self.published.len() >= PUBLISHED_CACHE_CAP {
                 self.published.clear();
             }
             self.published
                 .insert(key, hash);
-        }
-        if !matches!(outcome, PublishOutcome::Failed | PublishOutcome::Unsupported) {
             info!(
                 trust_registry_did = %tr_did,
                 field_type = ?value.field_type,
@@ -1036,9 +1034,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn publish_to_a_registry_without_reference_fields_is_not_retried() {
+    async fn a_registry_without_reference_fields_is_not_remembered_as_published() {
         let client = FakeClient::with_replies(
-            vec![Err(TrustRegistryError::Unsupported("no reference fields".to_string()))],
+            vec![Err(TrustRegistryError::Unsupported("no reference fields".to_string())), Ok(())],
             vec![],
         );
         let publisher = ReferenceFieldPublisher::default();
@@ -1053,9 +1051,10 @@ mod tests {
             publisher
                 .publish(&client, "did:tr", &value("OXYGEN"))
                 .await,
-            PublishOutcome::Unchanged
+            PublishOutcome::Created,
+            "a registry added again under the same DID through its connection point gets its fields"
         );
-        assert_eq!(client.calls().len(), 1, "the registry is asked once");
+        assert_eq!(client.calls().len(), 2);
     }
 
     #[tokio::test]

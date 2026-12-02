@@ -33,7 +33,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use crate::trust_registries::TrustRegistryListenerManager;
-use crate::trust_registries::communication::TrustRegistryError;
+use crate::trust_registries::communication::{RegistryAddress, TrustRegistryError};
 use crate::trust_registries::types::TrqpQueryRequest;
 use crate::trust_registry_verification::trust_check_element::{TrqpQueryParams, TrqpQueryType};
 use crate::trust_registry_verification::trust_check_executor::{TrqpClient, TrqpClientError, TrqpOutcome};
@@ -107,26 +107,20 @@ impl TrqpClient for TrqpListenerClient {
         query_type: TrqpQueryType,
         params: &TrqpQueryParams,
     ) -> Result<TrqpOutcome, TrqpClientError> {
-        let registry_did = self
-            .manager
-            .registry_did_for(registry_id)
-            .await
-            .ok_or_else(|| {
-                TrqpClientError::Unreachable(format!("trust registry '{}' has no DID to query", registry_id))
-            })?;
+        let registry = RegistryAddress::Stored(registry_id);
 
         let request = build_request(query_type, params);
 
         match query_type {
             TrqpQueryType::Authorization => self
                 .manager
-                .query_authorization(&registry_did, &request)
+                .query_authorization(registry, &request)
                 .await
                 .map(map_authorization_outcome)
                 .map_err(map_error),
             TrqpQueryType::Recognition => self
                 .manager
-                .query_recognition(&registry_did, &request)
+                .query_recognition(registry, &request)
                 .await
                 .map(map_recognition_outcome)
                 .map_err(map_error),

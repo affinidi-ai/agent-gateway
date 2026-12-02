@@ -2757,8 +2757,9 @@ A reference field is shared by every writer for its type and id, so gateways tha
 publish different names for the same Authority overwrite each other, and the last write
 wins. Fields are not create-only, so renaming an Authority or Issuer updates the name
 in every registry that already holds it.
-A registry reached by admin DID has no reference fields: the publish is skipped there,
-and the skip is cached like a success.
+A registry reached by admin DID has no reference fields: the publish is skipped there
+without sending anything, and the skip is not cached, so a registry added again under the
+same DID through its connection point gets its fields.
 Successful publishes are cached per registry, field type, and id, so an unchanged name
 is not re-sent. Publishing runs in the background and never delays or fails an HTTP
 response, record creation, forwarding, or a TRQP query.

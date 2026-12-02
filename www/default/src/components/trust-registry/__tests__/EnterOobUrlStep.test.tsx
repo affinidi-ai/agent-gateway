@@ -56,4 +56,58 @@ describe('EnterOobUrlStep', () => {
       })
     );
   });
+
+  it('asks for the Connection Method after Name and Description, then its fields, then DID Method', () => {
+    render(<EnterOobUrlStep onNext={jest.fn()} onCancel={jest.fn()} />);
+    const order = (labels: string[]) =>
+      labels
+        .map(label => screen.getByLabelText(label))
+        .every((field, i, fields) => {
+          if (i === 0) return true;
+          return fields[i - 1].compareDocumentPosition(field) & Node.DOCUMENT_POSITION_FOLLOWING;
+        });
+
+    expect(
+      order(['Name *', 'Description', 'Connection Method', 'OOB Invitation URL *', 'DID Method'])
+    ).toBe(true);
+
+    fireEvent.change(screen.getByTestId('trust-registry-transport-select'), {
+      target: { value: 'admin_did' },
+    });
+    expect(
+      order([
+        'Name *',
+        'Description',
+        'Connection Method',
+        'Registry DID *',
+        'Mediator DID *',
+        'DID Method',
+      ])
+    ).toBe(true);
+    expect(order(['DID Method', 'Connection Method'])).toBe(false);
+  });
+
+  it('keeps a pasted DID on one line in the DID fields', () => {
+    render(<EnterOobUrlStep onNext={jest.fn()} onCancel={jest.fn()} />);
+    fireEvent.change(screen.getByTestId('trust-registry-transport-select'), {
+      target: { value: 'admin_did' },
+    });
+
+    fill('Registry DID *', 'did:web:registry\n.example');
+    fill('Mediator DID *', 'did:peer:2.Ez6LS\r\nmediator');
+
+    expect(screen.getByTestId('trust-registry-registry-did-input')).toHaveValue(
+      'did:web:registry.example'
+    );
+    expect(screen.getByTestId('trust-registry-mediator-did-input')).toHaveValue(
+      'did:peer:2.Ez6LSmediator'
+    );
+    expect(screen.getByTestId('trust-registry-registry-did-input').tagName).toBe('TEXTAREA');
+  });
+
+  it('keeps the OOB URL required for a connection point', () => {
+    render(<EnterOobUrlStep onNext={jest.fn()} onCancel={jest.fn()} />);
+
+    expect(screen.getByLabelText('OOB Invitation URL *')).toBeRequired();
+  });
 });

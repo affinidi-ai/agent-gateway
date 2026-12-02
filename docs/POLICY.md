@@ -1211,6 +1211,21 @@ address) counts as one host, listed as `loopback`, so a trust agent at `127.0.0.
 refused as `localhost:3000` or `[::1]:3000`. Another host name that resolves to the same address
 is not compared. `GET /v1/vta/status` lists the reserved origins under `reserved_origins`.
 
+### Trust registry mediators
+
+A trust registry added by admin DID names its mediator by DID (`mediator_did`), and the DIDComm
+messaging SDK resolves that DID and connects to the endpoints it lists itself, so the gateway
+cannot pin those connections. It vets them instead, when the registry is added and each time its
+connection is built (`vet_mediator_did` in
+[`src/trust_registries/communication.rs`](../src/trust_registries/communication.rs)): the DID must
+be a `did:web` (its document fetched through the Strict guard) or a `did:peer`, its document must
+list a DIDComm endpoint, and every endpoint must be `http`, `https`, `ws` or `wss` with a host the
+Strict policy allows at every address it resolves to (`egress::vet_strict`). A refused add answers
+`400` with a fixed message that never names the address; the reason is logged. A DNS answer that
+changes after the check is not covered, as the SDK resolves the host again. `AG_ALLOW_LOCAL_OOB`
+lifts the address check for local development, as it does for OOB invitation URLs; never set it in
+production.
+
 ### Other pinned egress sinks
 
 The same pin-once-then-`resolve_to_addrs` primitive closes the DNS-rebinding

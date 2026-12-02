@@ -21,10 +21,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use trust_tasks_proof::affinidi::{CryptoSuite, SignOptions, sign_trust_task};
 
-use super::communication::{TrustRegistryError, new_request_thread, thread_message};
+use super::communication::{MAX_REFUSAL_MESSAGE_CHARS, TrustRegistryError, capped, new_request_thread, thread_message};
 use super::types::{
-    CreateReferenceFieldRequest, TrAdminRecordRequest, TrAdminRecordResponse, TrqpQueryRequest,
-    UpdateReferenceFieldRequest,
+    CreateReferenceFieldRequest, TrAdminListRecordsResponse, TrAdminRecordRequest, TrAdminRecordResponse,
+    TrqpQueryRequest, UpdateReferenceFieldRequest,
 };
 
 /// DIDComm message type that carries a Trust Task document as its body.
@@ -141,10 +141,26 @@ pub(crate) enum RegistryOperation<'a> {
     CreateRecord(&'a TrAdminRecordRequest),
     DeleteRecord(&'a TrAdminRecordRequest),
     /// The records the gateway may read: every record over a connection point,
-    /// the records under the gateway's own DID over an admin DID.
-    ListRecords,
+    /// one page of the records under the gateway's own DID over an admin DID.
+    ListRecords(RecordPage<'a>),
     CreateReferenceField(&'a CreateReferenceFieldRequest),
     UpdateReferenceField(&'a UpdateReferenceFieldRequest),
+}
+
+/// Which page of a listing to ask a registry reached by admin DID for: the one
+/// after `cursor`, or the first, of at most `limit` records, or the registry's
+/// default page size. A connection point lists every record at once.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RecordPage<'a> {
+    pub(crate) cursor: Option<&'a str>,
+    pub(crate) limit: Option<u32>,
+}
+
+impl RegistryOperation<'_> {
+    /// Whether this is a TRQP query, which no transport signs.
+    pub(crate) fn is_trqp_query(&self) -> bool {
+        matches!(self, Self::QueryAuthorization(_) | Self::QueryRecognition(_))
+    }
 }
 
 /// The wire form of one connection's requests.
@@ -205,6 +221,14 @@ impl AdminDidSigner {
 }
 
 impl RegistryTransport {
+    /// The kind of transport this is, as a stored registry records it.
+    pub(crate) fn kind(&self) -> RegistryTransportKind {
+        match self {
+            Self::ConnectionPoint => RegistryTransportKind::ConnectionPoint,
+            Self::AdminDid(_) => RegistryTransportKind::AdminDid,
+        }
+    }
+
     /// The transport of a stored registry of `kind`, signing as `our_did` with
     /// its stored `secrets` when it is reached by admin DID.
     pub(crate) fn for_stored(
@@ -267,7 +291,7 @@ fn tr_admin_request(operation: &RegistryOperation<'_>) -> Result<(&'static str, 
     Ok(match operation {
         RegistryOperation::CreateRecord(record) => (tr_admin::CREATE_RECORD, to_body(record)?),
         RegistryOperation::DeleteRecord(record) => (tr_admin::DELETE_RECORD, to_body(record)?),
-        RegistryOperation::ListRecords => (tr_admin::LIST_RECORDS, json!({})),
+        RegistryOperation::ListRecords(_) => (tr_admin::LIST_RECORDS, json!({})),
         RegistryOperation::CreateReferenceField(request) => (tr_admin::CREATE_REFERENCE_FIELD, to_body(request)?),
         RegistryOperation::UpdateReferenceField(request) => (tr_admin::UPDATE_REFERENCE_FIELD, to_body(request)?),
         RegistryOperation::QueryAuthorization(_) | RegistryOperation::QueryRecognition(_) => {
@@ -314,6 +338,10 @@ struct RecordKey<'a> {
 #[serde(rename_all = "camelCase")]
 struct RecordQuery<'a> {
     authority_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cursor: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limit: Option<u32>,
 }
 
 impl<'a> TaskRecord<'a> {
@@ -356,31 +384,46 @@ impl<'a> RecordKey<'a> {
     }
 }
 
+/// The Trust Task type of a write or admin read.
+fn trust_task_type(operation: &RegistryOperation<'_>) -> Result<&'static str, TrustRegistryError> {
+    match operation {
+        RegistryOperation::CreateRecord(_) => Ok(RECORD_PUT),
+        RegistryOperation::DeleteRecord(_) => Ok(RECORD_DELETE),
+        RegistryOperation::ListRecords(_) => Ok(RECORD_QUERY),
+        other => Err(not_a_trust_task(other)),
+    }
+}
+
+/// Why `operation` has no Trust Task form.
+fn not_a_trust_task(operation: &RegistryOperation<'_>) -> TrustRegistryError {
+    if operation.is_trqp_query() {
+        TrustRegistryError::ParseError("a TRQP query is not sent as a Trust Task".to_string())
+    } else {
+        TrustRegistryError::Unsupported("a registry reached by admin DID has no reference fields".to_string())
+    }
+}
+
 /// The Trust Task type and payload of a write or admin read. `issuer` is the
 /// authority the records the gateway lists are held under.
 fn trust_task_request(
     operation: &RegistryOperation<'_>,
     issuer: &str,
 ) -> Result<(&'static str, Value), TrustRegistryError> {
-    Ok(match operation {
-        RegistryOperation::CreateRecord(record) => (
-            RECORD_PUT,
-            to_body(&RecordPut {
-                expected_existing: false,
-                record: TaskRecord::from_request(record)?,
-            })?,
-        ),
-        RegistryOperation::DeleteRecord(record) => (RECORD_DELETE, to_body(&RecordKey::from_request(record))?),
-        RegistryOperation::ListRecords => (RECORD_QUERY, to_body(&RecordQuery { authority_id: issuer })?),
-        RegistryOperation::CreateReferenceField(_) | RegistryOperation::UpdateReferenceField(_) => {
-            return Err(TrustRegistryError::Unsupported(
-                "a registry reached by admin DID has no reference fields".to_string(),
-            ));
-        }
-        RegistryOperation::QueryAuthorization(_) | RegistryOperation::QueryRecognition(_) => {
-            return Err(TrustRegistryError::ParseError("a TRQP query is not sent as a Trust Task".to_string()));
-        }
-    })
+    let type_uri = trust_task_type(operation)?;
+    let payload = match operation {
+        RegistryOperation::CreateRecord(record) => to_body(&RecordPut {
+            expected_existing: false,
+            record: TaskRecord::from_request(record)?,
+        })?,
+        RegistryOperation::DeleteRecord(record) => to_body(&RecordKey::from_request(record))?,
+        RegistryOperation::ListRecords(page) => to_body(&RecordQuery {
+            authority_id: issuer,
+            cursor: page.cursor,
+            limit: page.limit,
+        })?,
+        other => return Err(not_a_trust_task(other)),
+    };
+    Ok((type_uri, payload))
 }
 
 /// An unsigned Trust Task document. Its `threadId` is the DIDComm thread, so the
@@ -412,8 +455,11 @@ struct WriteReply {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct QueryReply {
     records: Vec<QueryRecord>,
+    #[serde(default)]
+    next_cursor: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -465,7 +511,7 @@ fn read_trust_task_reply(
     operation: &RegistryOperation<'_>,
     body: Value,
 ) -> Result<Value, TrustRegistryError> {
-    let (type_uri, _) = trust_task_request(operation, "")?;
+    let type_uri = trust_task_type(operation)?;
     let expected = format!("{type_uri}#response");
     if body
         .get("type")
@@ -487,19 +533,24 @@ fn read_trust_task_reply(
                     type_uri.to_string(),
                     reply
                         .message
+                        .map(|message| capped(&message, MAX_REFUSAL_MESSAGE_CHARS))
                         .unwrap_or_default(),
                 ));
             }
             to_body(&echo(record))
         }
-        RegistryOperation::ListRecords => {
+        RegistryOperation::ListRecords(_) => {
             let reply: QueryReply = serde_json::from_value(payload).map_err(parse)?;
             let records: Vec<TrAdminRecordResponse> = reply
                 .records
                 .into_iter()
                 .map(TrAdminRecordResponse::from)
                 .collect();
-            Ok(json!({ "count": records.len(), "records": records }))
+            to_body(&TrAdminListRecordsResponse {
+                count: records.len(),
+                records,
+                next_cursor: reply.next_cursor,
+            })
         }
         _ => Err(TrustRegistryError::ParseError("no Trust Task reply is read for this request".to_string())),
     }
@@ -509,7 +560,7 @@ fn read_trust_task_reply(
 mod tests {
     use super::*;
     use crate::trust_registries::communication::is_request_thread;
-    use crate::trust_registries::types::{ReferenceFieldType, TrAdminListRecordsResponse};
+    use crate::trust_registries::types::ReferenceFieldType;
 
     const GATEWAY: &str = "did:example:gateway";
     const REGISTRY: &str = "did:example:registry";
@@ -688,9 +739,16 @@ mod tests {
             serde_json::to_string(&delete).unwrap(),
             r#"{"action":"issue","authorityId":"did:example:authority","entityId":"did:example:entity","resource":"vc"}"#
         );
-        let (list_type, list) = trust_task_request(&RegistryOperation::ListRecords, GATEWAY).unwrap();
+        let (list_type, list) =
+            trust_task_request(&RegistryOperation::ListRecords(RecordPage::default()), GATEWAY).unwrap();
         assert_eq!(list_type, RECORD_QUERY);
         assert_eq!(list, json!({ "authorityId": GATEWAY }));
+        let page = RecordPage {
+            cursor: Some("c1"),
+            limit: Some(1),
+        };
+        let (_, next) = trust_task_request(&RegistryOperation::ListRecords(page), GATEWAY).unwrap();
+        assert_eq!(next, json!({ "authorityId": GATEWAY, "cursor": "c1", "limit": 1 }));
     }
 
     #[tokio::test]
@@ -744,6 +802,65 @@ mod tests {
                 affinidi_data_integrity::VerifyOptions::default(),
             )
             .expect("the proof verifies with the gateway's authentication key");
+    }
+
+    #[tokio::test]
+    async fn test_a_generated_identity_signs_trust_tasks_its_document_authenticates() {
+        use crate::trust_registries::did_manager::{DidMethod, generate_trust_registry_identity};
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (id, method) in [("tr-peer", DidMethod::Peer), ("tr-web", DidMethod::Web)] {
+            let (our_did, secrets, document) = generate_trust_registry_identity(
+                id,
+                "gateway.example",
+                dir.path(),
+                "did:example:mediator",
+                "did:example:mediator",
+                method.clone(),
+                #[cfg(feature = "didwebvh")]
+                None,
+                #[cfg(feature = "didwebvh")]
+                None,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("a {method:?} identity generates: {e}"));
+            let signer = AdminDidSigner::from_secrets(&our_did, &secrets)
+                .unwrap_or_else(|e| panic!("a {method:?} identity has a signing key: {e:?}"));
+            let key = secrets
+                .iter()
+                .find(|secret| secret.id == format!("{our_did}#key-1"))
+                .expect("the signing key is #key-1");
+            let authenticates = serde_json::to_value(&document).expect("the document serializes")["authentication"]
+                .as_array()
+                .is_some_and(|methods| {
+                    methods.iter().any(|method| {
+                        method.as_str() == Some(key.id.as_str())
+                            || method.as_str() == Some("#key-1")
+                            || method["id"].as_str() == Some(key.id.as_str())
+                    })
+                });
+            assert!(authenticates, "{method:?}: the registry checks the proof against the document's authentication");
+
+            let record = record();
+            let (message, _) = RegistryTransport::AdminDid(signer)
+                .request(&RegistryOperation::CreateRecord(&record), &our_did, REGISTRY)
+                .await
+                .expect("the write is signed");
+            let mut unsigned = message.body.clone();
+            let proof = unsigned
+                .as_object_mut()
+                .unwrap()
+                .remove("proof")
+                .expect("the write carries a proof");
+            let proof: affinidi_data_integrity::DataIntegrityProof = serde_json::from_value(proof).unwrap();
+            assert_eq!(proof.verification_method, key.id);
+            proof
+                .verify_with_public_key(
+                    &unsigned,
+                    key.get_public_bytes(),
+                    affinidi_data_integrity::VerifyOptions::default(),
+                )
+                .unwrap_or_else(|e| panic!("{method:?}: the proof verifies with the generated key: {e:?}"));
+        }
     }
 
     #[tokio::test]
@@ -849,7 +966,7 @@ mod tests {
         let (signer, _) = signer();
         let reply = RegistryTransport::AdminDid(signer)
             .read_reply(
-                &RegistryOperation::ListRecords,
+                &RegistryOperation::ListRecords(RecordPage::default()),
                 json!({
                     "type": format!("{RECORD_QUERY}#response"),
                     "payload": {
@@ -874,13 +991,14 @@ mod tests {
         assert_eq!(listed.records[0].recognized, Some(true));
         assert_eq!(listed.records[0].authorized, None);
         assert_eq!(listed.records[0].context, None);
+        assert_eq!(listed.next_cursor.as_deref(), Some("c1"), "the next page's cursor is kept");
     }
 
     #[test]
     fn test_connection_point_reply_is_passed_through() {
         let body = json!({ "count": 0, "records": [] });
         let reply = RegistryTransport::ConnectionPoint
-            .read_reply(&RegistryOperation::ListRecords, body.clone())
+            .read_reply(&RegistryOperation::ListRecords(RecordPage::default()), body.clone())
             .unwrap();
         assert_eq!(reply, body);
     }
