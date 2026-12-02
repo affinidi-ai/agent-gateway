@@ -676,8 +676,21 @@ fn xmlsec1_needs_lax_key_search() -> bool {
         std::process::Command::new("xmlsec1")
             .arg("--version")
             .output()
-            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+            .and_then(version_text)
     })
+}
+
+/// The version text of an `xmlsec1 --version` run, or an error when it failed.
+fn version_text(output: std::process::Output) -> std::io::Result<String> {
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        Err(std::io::Error::other(format!(
+            "xmlsec1 --version failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )))
+    }
 }
 
 /// Whether `xmlsec1` needs `--lax-key-search`, from `cache` or, when it holds
@@ -1026,6 +1039,25 @@ mod tests {
 
         let kept = lax_key_search_cached(&cache, || panic!("a kept version is not read again"));
         assert!(kept);
+    }
+
+    #[test]
+    fn an_xmlsec1_version_run_that_fails_is_an_error_not_an_empty_version() {
+        use std::os::unix::process::ExitStatusExt;
+        let run = |code: i32, stdout: &str| std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: b"killed\n".to_vec(),
+        };
+
+        assert_eq!(version_text(run(0, "xmlsec1 1.3.13 (openssl)\n")).unwrap(), "xmlsec1 1.3.13 (openssl)\n");
+        let failed = version_text(run(1, "")).unwrap_err();
+        assert!(
+            failed
+                .to_string()
+                .contains("killed"),
+            "{failed}"
+        );
     }
 
     #[test]

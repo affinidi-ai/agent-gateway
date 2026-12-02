@@ -245,6 +245,28 @@ fn signing_key(
     }
 }
 
+/// `--lax-key-search` on xmlsec1 1.3 and later, which need it to sign with the given key;
+/// 1.2 refuses the option.
+fn lax_key_search() -> Option<&'static str> {
+    let output = Command::new("xmlsec1")
+        .arg("--version")
+        .output()
+        .expect("run xmlsec1 --version");
+    assert!(output.status.success(), "xmlsec1 --version failed: {}", String::from_utf8_lossy(&output.stderr));
+    let version = String::from_utf8_lossy(&output.stdout);
+    let mut parts = version
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or_default()
+        .split('.')
+        .map(str::parse::<u32>);
+    match (parts.next(), parts.next()) {
+        (Some(Ok(major)), Some(Ok(minor))) if (major, minor) >= (1, 3) => Some("--lax-key-search"),
+        (Some(Ok(_)), Some(Ok(_))) => None,
+        _ => panic!("unreadable xmlsec1 version: {version}"),
+    }
+}
+
 fn sign(
     base_dir: &Path,
     unsigned: &str,
@@ -254,7 +276,8 @@ fn sign(
     let signed_path = base_dir.join("idp-signed.xml");
     std::fs::write(&unsigned_path, unsigned).expect("write the unsigned response");
     let output = Command::new("xmlsec1")
-        .args(["--sign", "--lax-key-search"])
+        .arg("--sign")
+        .args(lax_key_search())
         .args(signing_key(base_dir, signer))
         .args(["--id-attr:ID", "urn:oasis:names:tc:SAML:2.0:assertion:Assertion", "--output"])
         .arg(&signed_path)
