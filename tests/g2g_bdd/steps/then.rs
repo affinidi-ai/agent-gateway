@@ -2301,7 +2301,9 @@ pub async fn surface_metrics_count_failures(
         .surface_metrics_baseline
         .get(&(gw_index, surface_id.clone()))
         .copied()
-        .unwrap_or_default();
+        .unwrap_or_else(|| {
+            panic!("gateway {gw_index} metrics of surface '{surface_name}' were not read before the caller's action")
+        });
     let admin = world
         .harness()
         .gw(gw_index)
