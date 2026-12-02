@@ -37,13 +37,14 @@ and `Request blocked by appliance-wide policy`, `Request blocked by gateway poli
 trust policy denied the request`. An id that is not a string or an integer is answered as
 `null` (a `2026-07-28` request with such an id is refused at admission, before policy). A JSON-RPC
 notification, a `tools/call` included, gets `403` and an error with no id, as an HTTP transport
-answers a notification it does not accept (a Legacy SSE session sends no message for a
-notification, so its caller sees only the `202` the session answers every notification with, and a
-notification below `2026-07-28` sent over HTTP never crosses Fabric: the sending gateway answers
-it `204` itself, so the receiving gateway's policy never sees it). On
-a surface with MCP tool policies, a `tools/call` notification is refused before any policy runs,
-with `400` and a `-32600` error with no id, since a tool call needs an id to be checked and
-answered; a `tools/call` without `"jsonrpc": "2.0"` and
+answers a notification it does not accept. On a surface with MCP tool policies, a `tools/call`
+notification is refused before any policy runs, with `400` and a `-32600` error with no id, since a
+tool call needs an id to be checked and answered. These notification answers reach only a peer
+that sends a notification over Fabric. This gateway's own callers never see them: a notification
+sent over HTTP to an MCP surface with a `fabric://` Target, at any protocol revision, is answered
+`204` by the sending gateway and never crosses Fabric, and one sent on a Legacy SSE session is
+forwarded but gets no session message, only the `202` the session answers every notification
+with. A `tools/call` without `"jsonrpc": "2.0"` and
 without an id is not a notification and gets `null`. A surface policy's message is followed by
 `: <deny_reason>` when the policy itself sets one; a surface policy that sets none, defines no
 `allow` or has no engine loaded adds nothing, though the gateway still records its own reason for

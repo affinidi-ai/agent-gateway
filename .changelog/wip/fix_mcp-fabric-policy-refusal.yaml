@@ -3,11 +3,13 @@ changes:
   added: []
   changed:
     - timestamp: '2026-12-01T00:00:00Z'
-      title: Refuse a tool call sent over Fabric to an A2A or AP2 surface with a plain 403
+      title: Refuse a peer's tool call to an A2A or AP2 surface over Fabric with a plain 403
       description: >-
-        A tools/call body sent over Fabric to an A2A or AP2 surface and refused by its surface
-        policy now gets the plain 403 every other refused request on those surfaces gets, instead
-        of a 200 MCP tool policy error, which belongs to MCP surfaces only.
+        A tools/call body that a peer gateway sends over Fabric to an A2A or AP2 surface, and that
+        its surface policy refuses, now gets the plain 403 every other refused request on those
+        surfaces gets, instead of a 200 MCP tool policy error, which belongs to MCP surfaces only.
+        This gateway's own A2A Access Point refuses an MCP body before it is sent, so only another
+        sender can reach this.
   fixed:
     - timestamp: '2026-12-01T00:00:00Z'
       title: Answer a policy refusal of an MCP method over Fabric with an MCP error
@@ -30,13 +32,14 @@ changes:
         single JSON answer as a 403, and its metrics count the exchange as failed. A
         refused event-stream answer still ends its stream, since its status has already been sent.
     - timestamp: '2026-12-02T00:00:00Z'
-      title: Refuse a tools/call notification over Fabric as a notification, not with a 502
+      title: Refuse a peer's tools/call notification over Fabric as a notification
       description: >-
-        On a surface with MCP tool policies, a tools/call sent over Fabric with no id was answered
-        with a 200 JSON-RPC error, which a modern (2026-07-28) sending gateway rejects for a
-        notification and turns into a 502. It is now refused with 400 and a -32600 error with no
-        id, which the sending gateway relays; it still never reaches the tool policy or the
-        Target.
+        On a surface with MCP tool policies, a tools/call with no id that a peer gateway sends over
+        Fabric was answered with a 200 JSON-RPC error, which is not a valid answer to a
+        notification. It is now refused with 400 and a -32600 error with no id; it still never
+        reaches the tool policy or the Target. This gateway answers a notification its callers
+        send over HTTP itself, without sending it over Fabric, and a Legacy SSE session forwards one
+        but answers its caller 202, so only another sender sees this answer.
   removed: []
   security:
     - timestamp: '2026-12-01T00:00:00Z'
