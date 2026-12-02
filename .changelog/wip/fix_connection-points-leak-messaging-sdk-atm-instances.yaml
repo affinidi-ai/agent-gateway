@@ -10,8 +10,9 @@ changes:
         leaked one messaging client, with its tasks and buffers, on every
         reconnect attempt, so memory grew until the host stalled. A failed
         connect, a failed client setup and an inviter's gateway approval now
-        shut their messaging client down. Reconnects and status reporting are
-        unchanged.
+        shut their messaging client down, and so does a connect cancelled by
+        stopping the Connection Point or switching the gateway to standby.
+        Reconnects and status reporting are unchanged.
   removed: []
   security: []
   breaking: []

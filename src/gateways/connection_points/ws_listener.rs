@@ -2045,6 +2045,7 @@ async fn run_websocket_listener<CS: super::ConnectionPointStore + 'static>(
                 }
             }
         };
+        let shut_down_on_abort = client.shut_down_on_drop();
 
         // Hand the client to the startup path on the first connect, or refresh
         // the manager's stored client on reconnects so callers use the live
@@ -2162,6 +2163,7 @@ async fn run_websocket_listener<CS: super::ConnectionPointStore + 'static>(
                     .atm()
                     .graceful_shutdown()
                     .await;
+                shut_down_on_abort.disarm();
                 return Ok(());
             }
             Err(e) => {
@@ -2224,6 +2226,7 @@ async fn run_websocket_listener<CS: super::ConnectionPointStore + 'static>(
                     .atm()
                     .graceful_shutdown()
                     .await;
+                shut_down_on_abort.disarm();
                 tokio::time::sleep(tokio::time::Duration::from_secs(backoff)).await;
             }
         }
@@ -2287,23 +2290,19 @@ async fn create_atm_instance(
         cache_config.as_ref(),
     )
     .await?;
+    let shut_down_unless_kept = client.shut_down_on_drop();
 
     #[cfg(test)]
     if super::test_mediator::connects_offline(mediator_did) {
+        shut_down_unless_kept.disarm();
         return Ok(client);
     }
 
-    // A failed enable may already have started the websocket transport.
-    if let Err(e) = client
+    client
         .enable_websocket()
-        .await
-    {
-        client
-            .shut_down()
-            .await;
-        return Err(e);
-    }
+        .await?;
 
+    shut_down_unless_kept.disarm();
     Ok(client)
 }
 
@@ -5607,7 +5606,13 @@ mod tests {
         .expect("the connect gives up");
 
         assert!(created.is_err());
-        assert!(crate::comm::didcomm::client::test_shutdowns::was_shut_down(connection_point_did));
+        assert!(
+            crate::comm::didcomm::client::test_shutdowns::wait_for_shut_down(
+                connection_point_did,
+                Duration::from_secs(5)
+            )
+            .await
+        );
     }
 
     #[tokio::test]
@@ -5628,7 +5633,13 @@ mod tests {
         .await;
 
         assert!(created.is_ok());
-        assert!(!crate::comm::didcomm::client::test_shutdowns::was_shut_down(connection_point_did));
+        assert!(
+            !crate::comm::didcomm::client::test_shutdowns::wait_for_shut_down(
+                connection_point_did,
+                Duration::from_millis(200)
+            )
+            .await
+        );
     }
 
     #[test]

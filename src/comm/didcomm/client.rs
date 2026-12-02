@@ -139,20 +139,20 @@ impl DIDCommClient {
 
         let config = atm_config(cache_config)?;
 
-        let atm = ATM::new(config, tdk_state.clone())
-            .await
-            .map_err(|e| format!("Failed to initialize ATM: {}", e))?;
+        let atm = Arc::new(
+            ATM::new(config, tdk_state.clone())
+                .await
+                .map_err(|e| format!("Failed to initialize ATM: {}", e))?,
+        );
+        let shut_down_unless_built = ShutDownOnDrop::new(&atm, &did);
 
-        let profile = match ATMProfile::new(&atm, alias, did.clone(), mediator_did).await {
-            Ok(profile) => profile,
-            Err(e) => {
-                shut_down_atm(&atm, &did).await;
-                return Err(format!("Failed to create ATM profile: {:?}", e));
-            }
-        };
+        let profile = ATMProfile::new(&atm, alias, did.clone(), mediator_did)
+            .await
+            .map_err(|e| format!("Failed to create ATM profile: {:?}", e))?;
+        shut_down_unless_built.disarm();
 
         Ok(Self {
-            atm: Arc::new(atm),
+            atm,
             profile: Arc::new(profile),
             tdk_state,
         })
@@ -350,24 +350,12 @@ impl DIDCommClient {
         &self.atm
     }
 
-    /// Shut this client's messaging SDK instance down. The SDK keeps an
-    /// instance alive after its last handle is dropped, so a client that is
-    /// not kept must be shut down.
-    pub async fn shut_down(&self) {
-        shut_down_atm(&self.atm, &self.profile.inner.did).await;
-    }
-
-    /// A guard that shuts this client down when it is dropped, on every path
-    /// out of a one-shot exchange.
+    /// A guard that shuts this client's messaging SDK instance down when it is
+    /// dropped, on every path out of a one-shot exchange or a cancelled setup,
+    /// unless it is disarmed. The SDK keeps an instance alive after its last
+    /// handle is dropped, so a client that is not kept must be shut down.
     pub fn shut_down_on_drop(&self) -> ShutDownOnDrop {
-        ShutDownOnDrop {
-            atm: Arc::clone(&self.atm),
-            did: self
-                .profile
-                .inner
-                .did
-                .clone(),
-        }
+        ShutDownOnDrop::new(&self.atm, &self.profile.inner.did)
     }
 
     pub fn profile(&self) -> &Arc<ATMProfile> {
@@ -556,16 +544,35 @@ async fn shut_down_atm(
 /// Shuts a client's messaging SDK instance down when dropped; see
 /// [`DIDCommClient::shut_down_on_drop`].
 pub struct ShutDownOnDrop {
-    atm: Arc<ATM>,
+    atm: Option<Arc<ATM>>,
     did: String,
+}
+
+impl ShutDownOnDrop {
+    fn new(
+        atm: &Arc<ATM>,
+        did: &str,
+    ) -> Self {
+        Self {
+            atm: Some(Arc::clone(atm)),
+            did: did.to_string(),
+        }
+    }
+
+    /// Keep the client running: dropping a disarmed guard does nothing.
+    pub fn disarm(mut self) {
+        self.atm = None;
+    }
 }
 
 impl Drop for ShutDownOnDrop {
     fn drop(&mut self) {
+        let Some(atm) = self.atm.take() else {
+            return;
+        };
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let atm = Arc::clone(&self.atm);
         let did = std::mem::take(&mut self.did);
         runtime.spawn(async move { shut_down_atm(&atm, &did).await });
     }
@@ -585,6 +592,21 @@ pub(crate) mod test_shutdowns {
 
     pub(crate) fn was_shut_down(did: &str) -> bool {
         shut_down_dids().contains(did)
+    }
+
+    /// Wait up to `within` for `did`'s client to be shut down, which a dropped
+    /// guard does on a spawned task.
+    pub(crate) async fn wait_for_shut_down(
+        did: &str,
+        within: std::time::Duration,
+    ) -> bool {
+        tokio::time::timeout(within, async {
+            while !was_shut_down(did) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok()
     }
 }
 
@@ -758,16 +780,6 @@ mod tests {
         );
     }
 
-    async fn wait_for_shut_down(did: &str) -> bool {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !test_shutdowns::was_shut_down(did) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .is_ok()
-    }
-
     #[tokio::test]
     async fn a_dropped_shut_down_guard_shuts_the_client_down() {
         let did = "did:example:dropped-shut-down-guard";
@@ -777,7 +789,21 @@ mod tests {
 
         drop(client.shut_down_on_drop());
 
-        assert!(wait_for_shut_down(did).await);
+        assert!(test_shutdowns::wait_for_shut_down(did, Duration::from_secs(5)).await);
+    }
+
+    #[tokio::test]
+    async fn a_disarmed_shut_down_guard_leaves_the_client_running() {
+        let did = "did:example:disarmed-shut-down-guard";
+        let client = DIDCommClient::new(did.to_string(), Vec::new(), None, None)
+            .await
+            .unwrap();
+
+        client
+            .shut_down_on_drop()
+            .disarm();
+
+        assert!(!test_shutdowns::wait_for_shut_down(did, Duration::from_millis(200)).await);
     }
 
     #[tokio::test]
