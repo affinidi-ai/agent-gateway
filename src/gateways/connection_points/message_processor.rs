@@ -10576,7 +10576,12 @@ mod tests {
         .await;
 
         assert_eq!(response["status"], 400);
-        let body: serde_json::Value = serde_json::from_str(response["body"].as_str().unwrap()).unwrap();
+        let body: serde_json::Value = serde_json::from_str(
+            response["body"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
         assert!(body.get("id").is_none(), "a notification's answer carries no id: {body}");
         assert_eq!(body["error"]["code"], crate::mcp::error_codes::INVALID_REQUEST);
     }
@@ -10589,7 +10594,12 @@ mod tests {
         .await;
 
         assert_eq!(response["status"], 200);
-        let body: serde_json::Value = serde_json::from_str(response["body"].as_str().unwrap()).unwrap();
+        let body: serde_json::Value = serde_json::from_str(
+            response["body"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(body["id"], 9);
         assert_eq!(body["error"]["code"], crate::mcp::error_codes::INVALID_REQUEST);
     }
