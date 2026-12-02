@@ -5646,9 +5646,13 @@ mod tests {
 
         assert_eq!(verified.holder_did, "did:example:holder");
         assert_eq!(
-            admit(FLOW_ACCESS_POINT, &verified.presented)
-                .await
-                .err(),
+            admit(
+                FLOW_ACCESS_POINT,
+                &verified.presented,
+                &crate::identity::ssi::vp_replay::ClaimBucket::Unauthenticated
+            )
+            .await
+            .err(),
             Some(VpRefusal::Unsupported)
         );
     }

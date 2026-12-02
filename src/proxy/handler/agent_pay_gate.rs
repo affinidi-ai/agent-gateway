@@ -5434,7 +5434,12 @@ pub(crate) mod tests {
     async fn admit_presentation(
         presented: &crate::identity::ssi::vp_replay::Presented
     ) -> Result<crate::identity::ssi::vp_replay::Admitted, crate::identity::ssi::vp_replay::VpRefusal> {
-        crate::identity::ssi::vp_replay::admit(crate::identity::ssi::vp_replay::FLOW_ACCESS_POINT, presented).await
+        crate::identity::ssi::vp_replay::admit(
+            crate::identity::ssi::vp_replay::FLOW_ACCESS_POINT,
+            presented,
+            &crate::identity::ssi::vp_replay::ClaimBucket::Unauthenticated,
+        )
+        .await
     }
 
     #[tokio::test]

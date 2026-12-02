@@ -520,7 +520,8 @@ presentation receiver and single use](SOURCE_AUTH.md#identity-presentation-recei
 This store only gates them: while a disk store does not hold its journals, every claim is refused
 with `503`. Their limits are fixed, with no setting, and counted per node: 250,000 records in
 total, of which 50,000 are reserved for Access Points and 25,000 each for Fabric requests, Fabric
-answers and the token exchange, the rest shared, and 25,000 per holder DID within 420 seconds. A
+answers and the token exchange, the rest shared, and 25,000 per authenticated caller (on each surface
+at an Access Point; one shared count per flow for callers without one) within 420 seconds. A
 flow past its reservation is admitted while the total has room beside the other flows' unused
 reservations (see [Identity presentation receiver and single
 use](SOURCE_AUTH.md#identity-presentation-receiver-and-single-use)). After a restart,

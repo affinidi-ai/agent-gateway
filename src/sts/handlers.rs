@@ -1336,7 +1336,7 @@ async fn handle_token_exchange(
         }
         let aud = audience
             .ok_or_else(|| StsError::InvalidTarget("audience or resource is required for an ID-JAG".to_string()))?;
-        let admitted = admit_presentations(&presented).await?;
+        let admitted = admit_presentations(&presented, &client_id).await?;
         let id_jag_ttl = state
             .config
             .id_jag_ttl_secs
@@ -1397,7 +1397,7 @@ async fn handle_token_exchange(
         jti: &jti,
     });
     claims[crate::sts::token_origin::CONNECTION_ID_CLAIM] = json!(record.id);
-    let admitted = admit_presentations(&presented).await?;
+    let admitted = admit_presentations(&presented, &client_id).await?;
     let token = if profile.is_some() {
         state
             .signer
@@ -1679,16 +1679,21 @@ async fn handle_jwt_bearer(
 }
 
 /// Claims the proofs of the presentations an exchange was verified from, once,
-/// before a token is minted.
+/// counted against the authenticated `client_id`, before a token is minted.
 async fn admit_presentations(
-    presented: &crate::identity::ssi::vp_replay::Presented
+    presented: &crate::identity::ssi::vp_replay::Presented,
+    client_id: &str,
 ) -> Result<crate::identity::ssi::vp_replay::Admitted, StsError> {
-    crate::identity::ssi::vp_replay::admit(crate::identity::ssi::vp_replay::FLOW_STS, presented)
-        .await
-        .map_err(|refusal| {
-            tracing::warn!(?refusal, "STS: VP subject_token not admitted");
-            presentation_not_admitted(refusal)
-        })
+    crate::identity::ssi::vp_replay::admit(
+        crate::identity::ssi::vp_replay::FLOW_STS,
+        presented,
+        &crate::identity::ssi::vp_replay::ClaimBucket::Client(client_id.to_string()),
+    )
+    .await
+    .map_err(|refusal| {
+        tracing::warn!(?refusal, "STS: VP subject_token not admitted");
+        presentation_not_admitted(refusal)
+    })
 }
 
 /// The token-endpoint error for a VP subject_token the replay record did not
@@ -5080,7 +5085,7 @@ mod tests {
         let presented = Presented::new("did:example:holder", vec![None]);
 
         assert_eq!(
-            admit_presentations(&presented)
+            admit_presentations(&presented, "client")
                 .await
                 .err(),
             Some(StsError::InvalidGrant(VP_PROOF_UNSUPPORTED.to_string()))
@@ -5103,13 +5108,13 @@ mod tests {
         let presented = Presented::new("did:example:holder", vec![key]);
 
         assert!(
-            admit_presentations(&presented)
+            admit_presentations(&presented, "client")
                 .await
                 .is_ok(),
             "the first use is admitted"
         );
         assert_eq!(
-            admit_presentations(&presented)
+            admit_presentations(&presented, "client")
                 .await
                 .err(),
             Some(StsError::InvalidGrant(VP_REPLAY_REFUSED.to_string()))

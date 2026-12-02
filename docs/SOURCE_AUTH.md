@@ -1883,10 +1883,10 @@ makes one claim. A request that stops for consent ends before the claim.
 | --- | --- | --- | --- |
 | The presentation was already used | `422` | `502` | `invalid_grant`, "VP subject_token was already used" |
 | The proof format cannot be keyed | `422` | `502` | `invalid_grant` |
-| The holder is over its limit | `429` | `502` | `temporarily_unavailable` (`429`) |
+| The caller is over its limit (below) | `429` | `502` | `temporarily_unavailable` (`429`) |
 | The record has no room for the flow (below), or cannot be written | `503` | `502` | `temporarily_unavailable` (`503`) |
 
-A `429` and a `503` carry `Retry-After`: 420 seconds for a holder over its limit, 540 when the
+A `429` and a `503` carry `Retry-After`: 420 seconds for a caller over its limit, 540 when the
 record has no room for the flow, and 5 when the record cannot be written.
 
 Accepted risk: a Fabric answer comes after the Target has acted, so refusing one the record
@@ -1894,9 +1894,9 @@ cannot take has a cost: the Target already did what the request asked, and the c
 action that happened. The gateway fails closed anyway, because it will not serve an answer whose
 presentation it cannot record. The agent is not stored, the `identity_binding_verified` and
 `vp_injected` records are not written, an `identity_binding_failed` record (`invalid`) names the
-reason, and a payment held for the request is voided. The holder of an answer's presentation is
-the answering agent, so a trusted peer agent that answers more than 25,000 times within 420
-seconds reaches the per-holder limit and gets `502` after the Target acted. A presentation already
+reason, and a payment held for the request is voided. An answer's presentation counts against the
+paired gateway that answered, so a paired gateway whose answers carry more than 25,000
+presentation proofs within 420 seconds reaches its limit and gets `502` after the Target acted. A presentation already
 used refuses the answer with `502`, recorded as `request_rejected` only.
 
 A grant retry needs no new presentation. Neither path that sends a consent-bound Target a grant
@@ -1941,23 +1941,36 @@ within its lifetime (at most 7 minutes) can be used once more, at the receiver i
 warning at startup. A disk store that does not hold its journals, on a Standby node or on an
 Active node still waiting for them, refuses every claim with `503`.
 
-The limits are fixed, with no setting: 250,000 records in total (`503`) and 25,000 per holder DID
+The limits are fixed, with no setting: 250,000 records in total (`503`) and 25,000 per caller
 within 420 seconds (`429`). Part of the total is reserved for each flow: 50,000 for Access Points,
 and 25,000 each for Fabric requests, Fabric answers and the token exchange. The other 125,000 are
 shared. A claim is admitted while its flow is within its own reservation, or while the total has
 room left after the unused part of every other flow's reservation; otherwise it is refused with
 `503` until records expire. So a flow can use the shared part while the others are idle, and a
 flood on one flow cannot refuse another that is within its reservation: presentations flooding
-the Access Points cannot refuse the token exchange or Fabric. The holder is counted by DID, so each
-DID has its own count; on Fabric receive it is the managed agent's DID, which all of a peer
-surface's requests share.
+the Access Points cannot refuse the token exchange or Fabric. The caller is one this gateway
+authenticated, never the presentation's holder DID, which a caller can make for itself: at an
+Access Point, the caller its source authentication identified (an API key, a JWT subject of its
+issuer, an mTLS principal; for a token of this gateway's own Resource Server, the token exchange
+client its `client_id` names), with a count of its own on each surface; on a Fabric request, the
+paired gateway's Connection Point that sent it; on a Fabric answer, the paired gateway that
+answered; at the token exchange, the client that authenticated. Every other caller at an Access
+Point (a surface without source authentication, a public Access Point's failed caller, a Resource
+Server token with no `client_id`, and every DID Auth caller, even on a surface with
+`allowed_dids`) counts against one count per flow that all such callers on the node share.
 
-Accepted risk: a caller can make holder DIDs of its own, so the per-holder limit does not stop one
-caller from filling the Access Point reservation and the shared part. Every Access Point on the
-node, of every tenant, shares them, so while they are full each refuses a request that carries a
-presentation with `503`; a flood on the token exchange or on Fabric can likewise take the shared
-part, leaving the Access Points their reservation. Inbound rate limiting is the only other bound
-on how fast presentations arrive. The refusals are counted in
+Each count allows 25,000 presentation proofs within 420 seconds, about 60 a second: one per API
+key, JWT subject, token exchange client and paired gateway, and one for all callers without an
+authenticated identity per flow across the node.
+
+Accepted risk: one caller without an authenticated identity can use that shared count up, and then
+every request carrying a presentation from a caller without one, at any Access Point on the node,
+of every tenant, is refused with `429` until its claims leave the 420-second window. It cannot
+take more than the Access Point reservation: a record lives 540 seconds, so the shared count holds
+at most twice 25,000 records at once, which is the 50,000 reserved for Access Points, and callers
+this gateway authenticated, Fabric and the token exchange keep their room. Several authenticated
+callers together can still fill the Access Point reservation and the shared part. Inbound rate limiting
+is the only other bound on how fast presentations arrive. The refusals are counted in
 [`agent_gateway_vp_presentation_refused_total`](OBSERVABILITY.md#presentation-refusal-metrics).
 
 Accepted risk: the gateway ignores `is_vp_challenge_required`. A gateway whose

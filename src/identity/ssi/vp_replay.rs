@@ -2,9 +2,9 @@
 //! recorded in this node's memory for [`RECORD_SECS`] from its claim, longer
 //! than any proof verified at the claim stays valid, so the same proof is
 //! refused when it is presented again. Claims are bounded by a total limit,
-//! with a part of it reserved for each flow, and a per-holder limit, all counted on
-//! this node, and are refused while the single-use store does not hold its
-//! journals.
+//! with a part of it reserved for each flow, and a per-caller limit counted
+//! against a [`ClaimBucket`], all counted on this node, and are refused while
+//! the single-use store does not hold its journals.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -17,7 +17,7 @@ use super::verifier::VP_CLOCK_SKEW_SECONDS;
 use super::vp_issuer::VP_LIFETIME_MINUTES;
 use crate::storage::single_use;
 
-/// How long a holder's claim counts against its limit.
+/// How long a claim counts against its bucket's limit.
 pub(crate) const HOLDER_WINDOW_SECS: u64 = 420;
 
 /// How long a caller refused because the record cannot take claims is told to
@@ -88,14 +88,80 @@ impl FlowShare {
     }
 }
 
+/// Who a claim counts against for the per-caller limit: a caller this gateway
+/// authenticated, never the presentation's holder DID, which a caller mints
+/// freely.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClaimBucket {
+    /// A caller source authentication identified on one surface, by the
+    /// surface and its
+    /// [`crate::source_auth::AuthenticatedIdentity::principal_key`], so a
+    /// caller of another surface naming the same principal has its own count.
+    Caller(String),
+    /// The paired peer gateway a Fabric message came from or answered from.
+    Peer(String),
+    /// The token exchange client that authenticated.
+    Client(String),
+    /// No caller this gateway authenticated: one bucket per flow, shared by
+    /// every such caller on this node.
+    Unauthenticated,
+}
+
+impl ClaimBucket {
+    /// The bucket of the caller source authentication identified at an Access
+    /// Point of `surface_id`. A DID Auth caller shares the unauthenticated
+    /// bucket, since a surface with no `allowed_dids` admits any DID it
+    /// controls. A token of this gateway's own Resource Server is counted
+    /// against the token exchange client named in its `client_id`, since its
+    /// `sub` can be a holder DID the client presented; without one it shares
+    /// the unauthenticated bucket.
+    pub fn of_caller(
+        identity: Option<&crate::source_auth::AuthenticatedIdentity>,
+        surface_id: &str,
+    ) -> Self {
+        use crate::source_auth::AuthenticatedIdentity;
+        match identity {
+            None | Some(AuthenticatedIdentity::DidAuth { .. }) => Self::Unauthenticated,
+            Some(AuthenticatedIdentity::JwtBearer { strategy_id: None, claims, .. }) => claims
+                .get("client_id")
+                .and_then(Value::as_str)
+                .filter(|client_id| !client_id.is_empty())
+                .map_or(Self::Unauthenticated, |client_id| {
+                    Self::Caller(format!("{surface_id}\0rs-client:{client_id}"))
+                }),
+            Some(identity) => Self::Caller(format!("{surface_id}\0{}", identity.principal_key())),
+        }
+    }
+
+    /// The bucket of the peer gateway whose Connection Point sent a Fabric
+    /// request; the unauthenticated bucket when the sender is not known.
+    pub fn of_peer(sender_did: Option<&str>) -> Self {
+        sender_did.map_or(Self::Unauthenticated, |did| Self::Peer(did.to_string()))
+    }
+
+    /// The key claims on `flow` are counted under, tagged by kind so no caller
+    /// name can stand for a peer, a client or the unauthenticated bucket.
+    fn key(
+        &self,
+        flow: &str,
+    ) -> String {
+        match self {
+            Self::Caller(caller) => format!("caller\0{caller}"),
+            Self::Peer(peer) => format!("peer\0{peer}"),
+            Self::Client(client) => format!("client\0{client}"),
+            Self::Unauthenticated => format!("unauthenticated\0{}", FlowShare::of(flow).index()),
+        }
+    }
+}
+
 /// The replay key of one presentation proof.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VpReplayKey {
     digest: [u8; 32],
 }
 
-/// The proofs of the presentations a verify result covers, and the holder
-/// they are counted against: the first holder added. `not_keyable` is set when
+/// The proofs of the presentations a verify result covers, and the first
+/// holder added. `not_keyable` is set when
 /// any proof is in a format whose signature can be encoded again, so no key
 /// identifies it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -317,7 +383,7 @@ pub enum VpRefusal {
     /// The claim's flow is past its reservation and the total limit has no
     /// room left beside the other flows' unused reservations (503).
     TotalLimit,
-    /// The holder is over its own limit (429).
+    /// The claim's [`ClaimBucket`] is over its own limit (429).
     HolderLimit,
     /// A proof is in a format whose signature can be encoded again, so no
     /// replay key identifies it.
@@ -336,7 +402,7 @@ impl VpRefusal {
     }
 
     /// The seconds after which a request refused for this reason may be
-    /// tried again: the holder window for a holder over its limit, the life
+    /// tried again: the bucket window for a bucket over its limit, the life
     /// of a record for a full record, and [`UNAVAILABLE_RETRY_SECS`] for a
     /// record that cannot take claims. `None` for a refusal a retry does not
     /// clear.
@@ -452,31 +518,29 @@ impl Admitted {
     }
 }
 
-/// Claims the proofs of `presented` once for the request, counting a refusal
-/// on `flow`. A request that presented nothing is admitted without a claim; one
-/// that presented a proof no replay key identifies is refused.
+/// Claims the proofs of `presented` once for the request, counted against
+/// `bucket`, counting a refusal on `flow`. A request that presented nothing is
+/// admitted without a claim; one that presented a proof no replay key
+/// identifies is refused.
 pub async fn admit(
     flow: &'static str,
     presented: &Presented,
+    bucket: &ClaimBucket,
 ) -> Result<Admitted, VpRefusal> {
     if presented.not_keyable {
         track_refusal(flow, VpRefusalReason::Suite);
         return Err(VpRefusal::Unsupported);
     }
-    let Some(holder) = presented
-        .holder
-        .as_deref()
-        .filter(|_| !presented.keys.is_empty())
-    else {
+    if presented.holder.is_none() || presented.keys.is_empty() {
         return Ok(Admitted(Arc::new(Mutex::new(None))));
-    };
+    }
     let Some(replay) = global() else {
         tracing::error!("Refusing an agent presentation: the replay record is not open");
         track_refusal(flow, VpRefusalReason::StoreUnavailable);
         return Err(VpRefusal::Unavailable);
     };
     let admission = replay
-        .claim(flow, &presented.keys, holder)
+        .claim(flow, &presented.keys, &bucket.key(flow))
         .await?;
     Ok(Admitted(Arc::new(Mutex::new(Some(admission)))))
 }
@@ -577,7 +641,8 @@ pub(crate) fn fresh_presented(holder: &str) -> Presented {
 }
 
 /// How many proof records this node holds at once, part of them reserved for
-/// each flow, and how many one holder may claim within [`HOLDER_WINDOW_SECS`].
+/// each flow, and how many one [`ClaimBucket`] may claim within
+/// [`HOLDER_WINDOW_SECS`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VpReplayLimits {
     pub total: usize,
@@ -606,16 +671,16 @@ impl VpReplay {
         }
     }
 
-    /// Records each of `keys` once for `holder`, counting a refusal on `flow`.
-    /// Admitted only when every key is a first use; otherwise nothing stays
-    /// recorded.
+    /// Records each of `keys` once, counted against the bucket keyed `bucket`
+    /// ([`ClaimBucket::key`]), counting a refusal on `flow`. Admitted only when
+    /// every key is a first use; otherwise nothing stays recorded.
     pub async fn claim(
         &self,
         flow: &'static str,
         keys: &[VpReplayKey],
-        holder: &str,
+        bucket: &str,
     ) -> Result<VpAdmission, VpRefusal> {
-        self.claim_at(flow, keys, holder, unix_now())
+        self.claim_at(flow, keys, bucket, unix_now())
             .await
     }
 
@@ -623,11 +688,11 @@ impl VpReplay {
         &self,
         flow: &'static str,
         keys: &[VpReplayKey],
-        holder: &str,
+        bucket: &str,
         now: u64,
     ) -> Result<VpAdmission, VpRefusal> {
         let outcome = self
-            .claim_keys(FlowShare::of(flow), keys, holder, now)
+            .claim_keys(FlowShare::of(flow), keys, bucket, now)
             .await;
         if let Err(refusal) = outcome {
             track_refusal(flow, refusal.refusal_reason());
@@ -639,7 +704,7 @@ impl VpReplay {
         &self,
         flow: FlowShare,
         keys: &[VpReplayKey],
-        holder: &str,
+        bucket: &str,
         now: u64,
     ) -> Result<VpAdmission, VpRefusal> {
         let keys = deduplicate(keys);
@@ -662,8 +727,8 @@ impl VpReplay {
                 return Err(VpRefusal::Unavailable);
             }
         }
-        let holder: [u8; 32] = Sha256::digest(holder.as_bytes()).into();
-        self.reserve(flow, &keys, &holder, now, expires_at)?;
+        let bucket: [u8; 32] = Sha256::digest(bucket.as_bytes()).into();
+        self.reserve(flow, &keys, &bucket, now, expires_at)?;
         Ok(VpAdmission { keys })
     }
 
@@ -744,8 +809,8 @@ fn deduplicate(keys: &[VpReplayKey]) -> Vec<[u8; 32]> {
 
 /// This node's live proof records, each until its expiry with the flow it
 /// counts against, the count of each flow's records, and the count of each
-/// holder's claims within [`HOLDER_WINDOW_SECS`]. Holders are counted by the
-/// SHA-256 of their identifier.
+/// [`ClaimBucket`]'s claims within [`HOLDER_WINDOW_SECS`]. Buckets are counted
+/// by the SHA-256 of their key.
 #[derive(Default)]
 struct Budget {
     expiries: HashMap<[u8; 32], (u64, FlowShare)>,
@@ -1312,7 +1377,10 @@ mod tests {
         };
         let before = refused();
 
-        assert!(matches!(admit(FLOW, &fresh_presented("did:example:a")).await, Err(VpRefusal::Unavailable)));
+        assert!(matches!(
+            admit(FLOW, &fresh_presented("did:example:a"), &ClaimBucket::Unauthenticated).await,
+            Err(VpRefusal::Unavailable)
+        ));
         assert_eq!(refused(), before + 1);
     }
 
@@ -1584,7 +1652,10 @@ mod tests {
         assert!(alone.keys.is_empty());
 
         for presented in [alone, beside_a_key] {
-            assert!(matches!(admit(FLOW_ACCESS_POINT, &presented).await, Err(VpRefusal::Unsupported)));
+            assert!(matches!(
+                admit(FLOW_ACCESS_POINT, &presented, &ClaimBucket::Unauthenticated).await,
+                Err(VpRefusal::Unsupported)
+            ));
         }
         assert_eq!(
             VpRefusal::Unsupported
@@ -1593,10 +1664,121 @@ mod tests {
             "suite"
         );
         assert!(
-            admit(FLOW_ACCESS_POINT, &Presented::default())
+            admit(FLOW_ACCESS_POINT, &Presented::default(), &ClaimBucket::Unauthenticated)
                 .await
                 .expect("a request that presented nothing")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_record_outlives_every_proof_the_verifier_accepts() {
+        let longest_validity = (VP_LIFETIME_MINUTES * 60 + VP_CLOCK_SKEW_SECONDS).unsigned_abs();
+
+        assert_eq!(
+            (VP_LIFETIME_MINUTES, VP_CLOCK_SKEW_SECONDS, RECORD_SECS),
+            (5, 120, 540),
+            "a changed lifetime or skew is checked against the record life and the bucket window"
+        );
+        assert!(
+            RECORD_SECS >= longest_validity,
+            "a record of {RECORD_SECS}s must outlive a proof valid for {longest_validity}s after its claim"
+        );
+    }
+
+    #[test]
+    fn the_unauthenticated_access_point_bucket_fits_in_the_access_point_reservation() {
+        let limits = VpReplayLimits::default();
+        let windows_per_record = usize::try_from(RECORD_SECS.div_ceil(HOLDER_WINDOW_SECS)).expect("a small count");
+
+        assert!(
+            limits.per_holder * windows_per_record <= FlowShare::AccessPoint.reserved(limits.total),
+            "the records one bucket can hold live at once stay within the Access Point reservation"
+        );
+    }
+
+    #[tokio::test]
+    async fn presentations_from_minted_holders_share_one_unauthenticated_bucket() {
+        let _store = own_store();
+        let _record = use_limits_on_this_thread(VpReplayLimits { total: 100, per_holder: 3 });
+        let admit_from = |holder: String, flow: &'static str, bucket: ClaimBucket| async move {
+            admit(flow, &fresh_presented(&holder), &bucket).await
+        };
+
+        for n in 0..3 {
+            assert!(
+                admit_from(format!("did:key:minted{n}"), FLOW_ACCESS_POINT, ClaimBucket::Unauthenticated)
+                    .await
+                    .is_ok(),
+                "minted holder {n} within the bucket"
+            );
+        }
+        assert!(matches!(
+            admit_from("did:key:minted3".to_string(), FLOW_ACCESS_POINT, ClaimBucket::Unauthenticated).await,
+            Err(VpRefusal::HolderLimit)
+        ));
+        assert!(
+            admit_from(
+                "did:key:minted4".to_string(),
+                FLOW_ACCESS_POINT,
+                ClaimBucket::Caller("api-key:agent".to_string())
+            )
+            .await
+            .is_ok(),
+            "an authenticated caller counts against its own bucket"
+        );
+        assert!(
+            admit_from("did:key:minted5".to_string(), FLOW_STS, ClaimBucket::Unauthenticated)
+                .await
+                .is_ok(),
+            "each flow has its own unauthenticated bucket"
+        );
+        assert_eq!(ClaimBucket::of_caller(None, "surface-a"), ClaimBucket::Unauthenticated);
+        assert_eq!(
+            ClaimBucket::of_caller(
+                Some(&crate::source_auth::AuthenticatedIdentity::DidAuth {
+                    did: "did:key:minted6".to_string()
+                }),
+                "surface-a"
+            ),
+            ClaimBucket::Unauthenticated,
+            "a DID Auth caller may mint its DID"
+        );
+        let resource_server_token = |claims: Value| crate::source_auth::AuthenticatedIdentity::JwtBearer {
+            subject: claims["sub"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+            principal_claim: "sub".to_string(),
+            claims,
+            verification: Default::default(),
+            strategy_id: None,
+        };
+        assert_eq!(
+            ClaimBucket::of_caller(
+                Some(&resource_server_token(json!({ "sub": "did:key:minted7", "client_id": "agent-client" }))),
+                "surface-a"
+            ),
+            ClaimBucket::of_caller(
+                Some(&resource_server_token(json!({ "sub": "did:key:minted8", "client_id": "agent-client" }))),
+                "surface-a"
+            ),
+            "the gateway's own tokens count against their client, whatever subject they name"
+        );
+        assert_eq!(
+            ClaimBucket::of_caller(Some(&resource_server_token(json!({ "sub": "did:key:minted9" }))), "surface-a"),
+            ClaimBucket::Unauthenticated,
+            "a gateway token naming no client shares the unauthenticated bucket"
+        );
+        let api_key = crate::source_auth::AuthenticatedIdentity::ApiKey {
+            key_name: "agent".to_string(),
+            provider_agent_id: None,
+        };
+        assert_ne!(
+            ClaimBucket::of_caller(Some(&api_key), "surface-a"),
+            ClaimBucket::of_caller(Some(&api_key), "surface-b"),
+            "one principal has a count of its own on each surface"
+        );
+        assert_eq!(ClaimBucket::of_peer(None), ClaimBucket::Unauthenticated);
     }
 }

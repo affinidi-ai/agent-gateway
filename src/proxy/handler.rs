@@ -1830,20 +1830,24 @@ impl InboundPayment<'_> {
         &self,
         state: &ProxyState,
     ) -> Result<crate::identity::ssi::vp_replay::Admitted, Response> {
-        crate::identity::ssi::vp_replay::admit(crate::identity::ssi::vp_replay::FLOW_ACCESS_POINT, self.presented)
-            .await
-            .map_err(|refusal| {
-                presentation_not_admitted(
-                    refusal,
-                    &state.surface,
-                    &crate::audit::request_events::RequestFacts {
-                        surface_id: &state.surface.surface_id,
-                        channel_name: &state.surface.name,
-                        trace_id: Some(self.trace_id),
-                        via_fabric: false,
-                    },
-                )
-            })
+        crate::identity::ssi::vp_replay::admit(
+            crate::identity::ssi::vp_replay::FLOW_ACCESS_POINT,
+            self.presented,
+            &crate::identity::ssi::vp_replay::ClaimBucket::of_caller(self.identity, &state.surface.surface_id),
+        )
+        .await
+        .map_err(|refusal| {
+            presentation_not_admitted(
+                refusal,
+                &state.surface,
+                &crate::audit::request_events::RequestFacts {
+                    surface_id: &state.surface.surface_id,
+                    channel_name: &state.surface.name,
+                    trace_id: Some(self.trace_id),
+                    via_fabric: false,
+                },
+            )
+        })
     }
 
     /// Puts the admitted request through the gate, just before it is
@@ -27788,7 +27792,7 @@ allow if {
     }
 
     async fn open_circuit_refuses_and_gives_the_presentation_back() {
-        use crate::identity::ssi::vp_replay::{FLOW_ACCESS_POINT, VpReplayLimits, admit};
+        use crate::identity::ssi::vp_replay::{ClaimBucket, FLOW_ACCESS_POINT, VpReplayLimits, admit};
 
         let _record = crate::identity::ssi::vp_replay::use_limits_on_this_thread(VpReplayLimits::default());
         let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("https://gateway.example").await;
@@ -27852,7 +27856,7 @@ allow if {
             .unwrap()
             .presented;
         assert!(
-            admit(FLOW_ACCESS_POINT, &presented)
+            admit(FLOW_ACCESS_POINT, &presented, &ClaimBucket::Unauthenticated)
                 .await
                 .is_ok(),
             "the presentation was given back"
@@ -27918,7 +27922,7 @@ allow if {
         presented: &crate::identity::ssi::vp_replay::Presented,
     ) -> (axum::http::StatusCode, std::sync::Arc<super::agent_pay_gate::tests::MockGate>) {
         use super::agent_pay_gate::{install_test_transport, tests::MockGate};
-        use crate::identity::ssi::vp_replay::{FLOW_ACCESS_POINT, VpRefusal, admit};
+        use crate::identity::ssi::vp_replay::{ClaimBucket, FLOW_ACCESS_POINT, VpRefusal, admit};
 
         let gate = MockGate::answering(200, &[("Payment-Receipt", "held-receipt")], serde_json::json!({}))
             .delayed(std::time::Duration::from_millis(300));
@@ -27945,7 +27949,10 @@ allow if {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
             assert!(
-                matches!(admit(FLOW_ACCESS_POINT, presented).await, Err(VpRefusal::Duplicate)),
+                matches!(
+                    admit(FLOW_ACCESS_POINT, presented, &ClaimBucket::Unauthenticated).await,
+                    Err(VpRefusal::Duplicate)
+                ),
                 "the request claimed its presentation before it was charged"
             );
             let _ = breaker
@@ -27963,7 +27970,7 @@ allow if {
     }
 
     async fn circuit_opened_after_the_charge_gives_the_presentation_back() {
-        use crate::identity::ssi::vp_replay::{FLOW_ACCESS_POINT, VpReplayLimits, admit};
+        use crate::identity::ssi::vp_replay::{ClaimBucket, FLOW_ACCESS_POINT, VpReplayLimits, admit};
 
         let _record = crate::identity::ssi::vp_replay::use_limits_on_this_thread(VpReplayLimits::default());
         let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("https://gateway.example").await;
@@ -28001,7 +28008,7 @@ allow if {
         assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(gate.calls(), 1, "the request was charged before it met the open circuit");
         assert!(
-            admit(FLOW_ACCESS_POINT, &presented)
+            admit(FLOW_ACCESS_POINT, &presented, &ClaimBucket::Unauthenticated)
                 .await
                 .is_ok(),
             "the presentation was given back"
@@ -28018,7 +28025,7 @@ allow if {
     }
 
     async fn circuit_opened_after_the_charge_of_an_mcp_proxy_call_gives_the_presentation_back() {
-        use crate::identity::ssi::vp_replay::{FLOW_ACCESS_POINT, VpReplayLimits, admit};
+        use crate::identity::ssi::vp_replay::{ClaimBucket, FLOW_ACCESS_POINT, VpReplayLimits, admit};
         use crate::mcp_proxies::filesystem::McpProxyStore;
 
         let _record = crate::identity::ssi::vp_replay::use_limits_on_this_thread(VpReplayLimits::default());
@@ -28081,7 +28088,7 @@ allow if {
         assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(gate.calls(), 1, "the request was charged before it met the open circuit");
         assert!(
-            admit(FLOW_ACCESS_POINT, &presented)
+            admit(FLOW_ACCESS_POINT, &presented, &ClaimBucket::Unauthenticated)
                 .await
                 .is_ok(),
             "the presentation was given back"

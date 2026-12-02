@@ -161,20 +161,21 @@ changes:
         Point or a Transit Point), and
         `invalid_grant` ("VP subject_token was already used") at the token exchange. At an Access
         Point with an `http`, `https` or `proxy://` Target the presentation is claimed before
-        anything is signed for the Target. A holder over
+        anything is signed for the Target. A caller over
         its limit gets 429 at an Access Point and on a Fabric request and
         `temporarily_unavailable` (429) at the token exchange; a gateway that cannot record
         presentations answers 503, or `temporarily_unavailable` (503). These 429 and 503 refusals
-        carry `Retry-After`: 420 seconds for a holder over its limit, 540 for a full record and 5
+        carry `Retry-After`: 420 seconds for a caller over its limit, 540 for a full record and 5
         for a record that cannot be written. A Fabric answer whose
-        presentation the calling gateway cannot record, because the holder or the node is at its
+        presentation the calling gateway cannot record, because the peer or the node is at its
         limit or the record cannot be written, is refused with 502 as well: the agent is not
         stored, an `identity_binding_failed` record (`invalid`) names the reason, the refusal is
         counted as `limit_holder`, `limit_total` or `store_unavailable` on `fabric_answer`, and a
         payment held for the request is voided. The Target has already acted by then, so the
         caller may retry an action that happened; the gateway fails closed rather than serve an
-        answer it cannot record. A trusted peer agent that answers more than 25,000 times within
-        420 seconds reaches the per-holder limit and gets 502 after the Target acted. A resend is
+        answer it cannot record. A paired gateway whose answers carry more than 25,000
+        presentation proofs within 420 seconds reaches its limit and gets 502 after the Target
+        acted. A resend is
         accepted after a refusal that took no money (402, 429 or 503), after a payment given back,
         after a request that ended before it reached the Target (the identity binding presentation
         could not be added to an MCP request, the payment continuation could not be recorded, the
@@ -192,8 +193,16 @@ changes:
         keeps nor gives back what the first admitted. Records and their limits are kept in each
         node's memory: 250,000 records, of which 50,000 are reserved for Access Points and 25,000
         each for Fabric requests, Fabric answers and the token exchange, the rest shared, so a
-        flood on one flow cannot refuse another within its reservation, and 25,000 per holder
-        DID. A request cancelled before it is sent keeps its claim. After a restart, or on
+        flood on one flow cannot refuse another within its reservation, and 25,000 within 420
+        seconds per caller this gateway authenticated (the source-authenticated caller on each
+        Access Point surface, the sending or answering paired gateway on Fabric, the client at the token
+        exchange; for a token of the gateway's own Resource Server, the client its `client_id`
+        names), never per holder DID, which a caller can make for itself: about 60 proofs a
+        second per API key, JWT subject, token exchange client or paired gateway. Every other
+        caller at an Access Point, including every DID Auth caller even on a surface with
+        `allowed_dids`, shares one such count per flow across the node (25,000 within 420
+        seconds), so one caller cannot fill the record past the Access Point reservation. A request
+        cancelled before it is sent keeps its claim. After a restart, or on
         another active node, a copy within its lifetime (at most 7 minutes) can be used once more
         at the receiver it names. Migration: sign a new presentation for every request, retries
         included.

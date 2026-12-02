@@ -541,6 +541,7 @@ async fn record_response_presentation(
         && let Err(refusal) = crate::identity::ssi::vp_replay::admit(
             crate::identity::ssi::vp_replay::FLOW_FABRIC_ANSWER,
             &presentation.presented,
+            &crate::identity::ssi::vp_replay::ClaimBucket::Peer(gateway_id.to_string()),
         )
         .await
     {

@@ -4046,6 +4046,7 @@ mod tests {
         let admitted = crate::identity::ssi::vp_replay::admit(
             crate::identity::ssi::vp_replay::FLOW_ACCESS_POINT,
             &Default::default(),
+            &crate::identity::ssi::vp_replay::ClaimBucket::Unauthenticated,
         )
         .await
         .expect("a request with no presentation is admitted");

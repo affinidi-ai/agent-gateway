@@ -7348,14 +7348,14 @@ mod listener_lifecycle_tests {
     /// admitted.
     async fn two_dispatches_holding_the_first_admission()
     -> (DispatchSettlement, DispatchSettlement, crate::identity::ssi::vp_replay::Presented) {
-        use crate::identity::ssi::vp_replay::{FLOW_FABRIC_REQUEST, admit, fresh_presented};
+        use crate::identity::ssi::vp_replay::{ClaimBucket, FLOW_FABRIC_REQUEST, admit, fresh_presented};
         let (in_flight, metrics) = one_in_flight();
         let mut first = forward_request();
         let mut second = first.clone();
         let first_dispatch = DispatchSettlement::new(&mut first, Arc::clone(&in_flight), Arc::clone(&metrics));
         let second_dispatch = DispatchSettlement::new(&mut second, in_flight, metrics);
         let presented = fresh_presented("did:example:agent");
-        let admitted = admit(FLOW_FABRIC_REQUEST, &presented)
+        let admitted = admit(FLOW_FABRIC_REQUEST, &presented, &ClaimBucket::Unauthenticated)
             .await
             .expect("a first use");
         super::super::envelope_replay::hold_admission(&first, &admitted);
@@ -7363,9 +7363,13 @@ mod listener_lifecycle_tests {
     }
 
     async fn admitted_again(presented: &crate::identity::ssi::vp_replay::Presented) -> bool {
-        crate::identity::ssi::vp_replay::admit(crate::identity::ssi::vp_replay::FLOW_FABRIC_REQUEST, presented)
-            .await
-            .is_ok()
+        crate::identity::ssi::vp_replay::admit(
+            crate::identity::ssi::vp_replay::FLOW_FABRIC_REQUEST,
+            presented,
+            &crate::identity::ssi::vp_replay::ClaimBucket::Unauthenticated,
+        )
+        .await
+        .is_ok()
     }
 
     #[tokio::test]

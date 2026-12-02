@@ -84,9 +84,10 @@ VP (`urn:affinidi:params:oauth:token-type:vp`).
   formats are listed under
   [Identity presentation receiver and single use](SOURCE_AUTH.md#identity-presentation-receiver-and-single-use).
   A VP is accepted once: a repeat is
-  `invalid_grant` ("VP subject_token was already used"), a holder over its limit or a gateway
+  `invalid_grant` ("VP subject_token was already used"), a client over its limit (25,000 VP
+  proofs within 420 seconds) or a gateway
   that cannot record the VP gets `temporarily_unavailable` (`429` or `503`, with `Retry-After`:
-  420 seconds for the holder limit, 540 when the record has no room for the token exchange (past
+  420 seconds for the client limit, 540 when the record has no room for the token exchange (past
   its reservation of 25,000 records, with no shared room left), 5 when it cannot record), and
   the refusals are
   logged and counted only (see

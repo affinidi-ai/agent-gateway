@@ -534,8 +534,9 @@ for each agent presentation refused. `flow` is where: `access_point`, `fabric_re
 `fabric_answer` or `sts` (the token exchange). `reason` is why: `replay` (already used),
 `domain_missing`, `domain_wrong` (another receiver, or a `domain` that is not a DID or an http(s)
 origin), `domain_label` (a reserved `urn:agent-gateway:label:` value or `urn:affinidi:audit-only`), `lifetime`,
-`store_unavailable`, `limit_total`, `limit_holder` or `suite` (a proof format whose signature can be
-encoded another way). `fabric_request` counts `replay`, `domain_*`, `store_unavailable`,
+`store_unavailable`, `limit_total`, `limit_holder` (the authenticated caller, or the count callers
+without one share, is over its limit, not the presentation's holder) or `suite` (a proof format
+whose signature can be encoded another way). `fabric_request` counts `replay`, `domain_*`, `store_unavailable`,
 `limit_total`, `limit_holder` and `suite`, and `lifetime` for an identity binding or identity
 credential presentation, once per presentation; on a request gateway policy refuses, only the
 presentation the caller identity stage checked (the identity credential presentation when the

@@ -4889,6 +4889,11 @@ impl FabricPayment<'_> {
         match crate::identity::ssi::vp_replay::admit(
             crate::identity::ssi::vp_replay::FLOW_FABRIC_REQUEST,
             self.presented,
+            &crate::identity::ssi::vp_replay::ClaimBucket::of_peer(
+                self.message
+                    .from_did
+                    .as_deref(),
+            ),
         )
         .await
         {
@@ -11296,7 +11301,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_fabric_gate_admits_a_binding_presentation_addressed_to_the_receiving_connection_point() {
-        use crate::identity::ssi::vp_replay::{FLOW_FABRIC_REQUEST, VpRefusal, VpReplayLimits, admit};
+        use crate::identity::ssi::vp_replay::{ClaimBucket, FLOW_FABRIC_REQUEST, VpRefusal, VpReplayLimits, admit};
 
         let _record = crate::identity::ssi::vp_replay::use_limits_on_this_thread(VpReplayLimits::default());
         let signed = presentation_naming(Some(RECEIVING_CONNECTION_POINT_DID)).await;
@@ -11311,13 +11316,13 @@ mod tests {
             "the received presentation is recorded once the request is admitted"
         );
         assert!(
-            admit(FLOW_FABRIC_REQUEST, &presented)
+            admit(FLOW_FABRIC_REQUEST, &presented, &ClaimBucket::Unauthenticated)
                 .await
                 .is_ok(),
             "the binding's proofs are handed to the claim on a surface with no policy"
         );
         assert_eq!(
-            admit(FLOW_FABRIC_REQUEST, &presented)
+            admit(FLOW_FABRIC_REQUEST, &presented, &ClaimBucket::Unauthenticated)
                 .await
                 .err(),
             Some(VpRefusal::Duplicate),
