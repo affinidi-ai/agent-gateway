@@ -38,7 +38,10 @@ trust policy denied the request`. An id that is not a string or an integer is an
 `null` (a `2026-07-28` request with such an id is refused at admission, before policy). A JSON-RPC
 notification, a `tools/call` included, gets `403` and an error with no id, as an HTTP transport
 answers a notification it does not accept (a Legacy SSE session sends no message for a
-notification, so its caller sees only the `202` the session answers every notification with); a `tools/call` without `"jsonrpc": "2.0"` and
+notification, so its caller sees only the `202` the session answers every notification with). On
+a surface with MCP tool policies, a `tools/call` notification is refused before any policy runs,
+with `400` and a `-32600` error with no id, since a tool call needs an id to be checked and
+answered; a `tools/call` without `"jsonrpc": "2.0"` and
 without an id is not a notification and gets `null`. A surface policy's message is followed by
 `: <deny_reason>` when the policy itself sets one; a surface policy that sets none, defines no
 `allow` or has no engine loaded adds nothing, though the gateway still records its own reason for

@@ -29,6 +29,14 @@ changes:
         caller got before: the receiving gateway's modern adapter now passes the refusal of a
         single JSON answer under its own status, and its metrics count the exchange as failed. A
         refused event-stream answer still ends its stream, since its status has already been sent.
+    - timestamp: '2026-12-02T00:00:00Z'
+      title: Refuse a tools/call notification over Fabric as a notification, not with a 502
+      description: >-
+        On a surface with MCP tool policies, a tools/call sent over Fabric with no id was answered
+        with a 200 JSON-RPC error, which a modern (2026-07-28) sending gateway rejects for a
+        notification and turns into a 502. It is now refused with 400 and a -32600 error with no
+        id, which the sending gateway relays; it still never reaches the tool policy or the
+        Target.
   removed: []
   security:
     - timestamp: '2026-12-01T00:00:00Z'

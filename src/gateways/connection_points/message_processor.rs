@@ -8416,6 +8416,24 @@ async fn evaluate_mcp_tool_policies_for_fabric(
         return None;
     }
 
+    // A tool call sent as a notification cannot be checked against its tool policy
+    // or answered under an id; refuse it the way a transport refuses a notification.
+    if crate::mcp::json_rpc_request_id(body_bytes) == Some(None) && crate::mcp::is_tools_call_request(body_bytes) {
+        return Some(ProcessingResult::RequiresResponse {
+            response_type: MessageType::ForwardResponse.to_string(),
+            response_body: forward_refusal::mcp_error_forward_body(
+                axum::http::StatusCode::BAD_REQUEST,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "error": {
+                        "code": crate::mcp::error_codes::INVALID_REQUEST,
+                        "message": "Invalid MCP tools/call request: a tool call needs an id",
+                    },
+                }),
+            ),
+        });
+    }
+
     let tool_request = match crate::mcp::McpToolRequest::from_json_rpc(body_bytes) {
         Ok(request) => request,
         Err(error) => {
@@ -10515,6 +10533,65 @@ mod tests {
             }
             other => panic!("expected a policy decision, got {other:?}"),
         }
+    }
+
+    fn surface_with_tool_policy() -> crate::config::agent_surface::AgentSurface {
+        serde_json::from_value(serde_json::json!({
+            "surface_id": "tooled", "name": "tooled",
+            "access_point": {"listen_address": "https://gateway.example", "route": "/tooled", "protocol": "mcp"},
+            "target": {
+                "endpoint": "https://agent.example",
+                "mcp_tool_policies": [{"tool_name": "read", "policy_definition_id": "read-policy"}]
+            }
+        }))
+        .unwrap()
+    }
+
+    async fn tool_policy_answer(body: serde_json::Value) -> serde_json::Value {
+        let body = bytes::Bytes::from(body.to_string());
+        let result = evaluate_mcp_tool_policies_for_fabric(
+            &surface_with_tool_policy(),
+            "tooled",
+            &body,
+            None,
+            "POST",
+            "/tooled",
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+        match result {
+            Some(ProcessingResult::RequiresResponse { response_body, .. }) => response_body,
+            other => panic!("expected the tool policy gate to answer, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_fabric_tool_policy_gate_refuses_a_tool_call_notification_as_a_notification() {
+        let response = tool_policy_answer(serde_json::json!({
+            "jsonrpc": "2.0", "method": "tools/call", "params": {"name": "read"}
+        }))
+        .await;
+
+        assert_eq!(response["status"], 400);
+        let body: serde_json::Value = serde_json::from_str(response["body"].as_str().unwrap()).unwrap();
+        assert!(body.get("id").is_none(), "a notification's answer carries no id: {body}");
+        assert_eq!(body["error"]["code"], crate::mcp::error_codes::INVALID_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn the_fabric_tool_policy_gate_answers_a_tool_call_without_a_name_under_its_id() {
+        let response = tool_policy_answer(serde_json::json!({
+            "jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {}
+        }))
+        .await;
+
+        assert_eq!(response["status"], 200);
+        let body: serde_json::Value = serde_json::from_str(response["body"].as_str().unwrap()).unwrap();
+        assert_eq!(body["id"], 9);
+        assert_eq!(body["error"]["code"], crate::mcp::error_codes::INVALID_REQUEST);
     }
 
     #[tokio::test]
