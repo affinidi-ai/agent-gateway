@@ -49,7 +49,8 @@ Feature: Gateway caller rule
     And managed agent "bravo" was not called
 
   Scenario: A gateway caller rule does not see a credential issuer beside a DID the request asserts
-    Given the gateway has a caller rule that admits only credentials the caller issued itself
+    Given the surface has a request policy that allows all requests
+    And the gateway has a caller rule that admits only credentials the caller issued itself
     When the caller sends a request with a presentation of a credential it issued itself, asserting DID "did:example:asserted-by-the-body"
     Then the response status is 403
     And the response body is error "request_denied_gateway_policy"
