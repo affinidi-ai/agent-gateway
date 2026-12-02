@@ -101,6 +101,9 @@ pub enum Signer {
     /// The sender's own RSA key, carried in `KeyInfo` as a `KeyValue`, with the identity
     /// provider's certificate copied into a comment.
     EmbeddedKey,
+    /// The sender's own key, with its own certificate for the identity provider's host name in
+    /// `KeyInfo`.
+    EmbeddedCertificate,
 }
 
 /// The `SignatureMethod` and `KeyInfo` of the signature template for `signer`.
@@ -109,7 +112,9 @@ fn signature_parts(
     signer: Signer,
 ) -> (&'static str, String) {
     match signer {
-        Signer::IdentityProvider => ("ecdsa-sha256", "<ds:KeyInfo><ds:X509Data/></ds:KeyInfo>".to_string()),
+        Signer::IdentityProvider | Signer::EmbeddedCertificate => {
+            ("ecdsa-sha256", "<ds:KeyInfo><ds:X509Data/></ds:KeyInfo>".to_string())
+        }
         Signer::IdentityProviderWithoutKeyInfo => ("ecdsa-sha256", String::new()),
         Signer::EmbeddedKey => {
             let pem =
@@ -224,6 +229,18 @@ fn signing_key(
                 "--enabled-key-data".to_string(),
                 "key-value,rsa".to_string(),
             ]
+        }
+        Signer::EmbeddedCertificate => {
+            let key = rcgen::KeyPair::generate().expect("a key of the sender's own");
+            let cert = rcgen::CertificateParams::new(vec!["idp.example.test".to_string()])
+                .expect("certificate parameters for the identity provider's host name")
+                .self_signed(&key)
+                .expect("a certificate of the sender's own");
+            let key_path = base_dir.join("embedded-cert.key");
+            let cert_path = base_dir.join("embedded-cert.crt");
+            std::fs::write(&key_path, key.serialize_pem()).expect("write the sender's key");
+            std::fs::write(&cert_path, cert.pem()).expect("write the sender's certificate");
+            vec!["--privkey-pem".to_string(), format!("{},{}", key_path.display(), cert_path.display())]
         }
     }
 }

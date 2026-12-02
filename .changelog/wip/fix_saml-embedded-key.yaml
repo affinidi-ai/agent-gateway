@@ -1,7 +1,14 @@
 branch: fix/saml-embedded-key
 changes:
   added: []
-  changed: []
+  changed:
+    - timestamp: '2026-12-02T09:00:00Z'
+      title: Warn at startup when the SAML IdP certificate file holds several certificates
+      description: >-
+        SAML sign-in verifies only with the first certificate in idp_cert_path, so a response signed
+        with any later one is refused. The gateway now names such a file in a startup warning, so an
+        operator rotating signing certificates sees why sign-in fails and can put the one the
+        identity provider signs with first.
   fixed: []
   removed: []
   security:

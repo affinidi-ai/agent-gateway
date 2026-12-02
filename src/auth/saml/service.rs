@@ -69,6 +69,13 @@ impl SamlService {
         if idp_certs.is_empty() {
             anyhow::bail!("No IdP certificates found in {}", config.idp_cert_path);
         }
+        if idp_certs.len() > 1 {
+            warn!(
+                path = %config.idp_cert_path,
+                certificates = idp_certs.len(),
+                "The IdP certificate file holds more than one certificate; SAML sign-in verifies only with the first"
+            );
+        }
 
         // Load SP signing credentials if request signing is enabled
         let (sp_key, sp_cert) = if config.sign_requests {
@@ -662,28 +669,40 @@ fn verify_xml_signature(
     }
 }
 
-/// Whether the installed `xmlsec1` is 1.3 or later, asked once per process and
-/// logged. When the version can't be read it is treated as 1.2, which on 1.3
-/// refuses every response rather than accepting one.
+/// Whether the installed `xmlsec1` is 1.3 or later.
 fn xmlsec1_needs_lax_key_search() -> bool {
     static NEEDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *NEEDS.get_or_init(|| {
-        match std::process::Command::new("xmlsec1")
+    lax_key_search_cached(&NEEDS, || {
+        std::process::Command::new("xmlsec1")
             .arg("--version")
             .output()
-        {
-            Ok(output) => {
-                let version = String::from_utf8_lossy(&output.stdout);
-                let needs = needs_lax_key_search(&version);
-                info!(version = %version.trim(), lax_key_search = needs, "SAML signature verification uses xmlsec1");
-                needs
-            }
-            Err(e) => {
-                warn!(error = %e, "Could not read the xmlsec1 version; SAML signature verification treats it as 1.2");
-                false
-            }
-        }
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
     })
+}
+
+/// Whether `xmlsec1` needs `--lax-key-search`, from `cache` or, when it holds
+/// nothing yet, from `read_version`. A version that was read is kept and logged
+/// once. A read that fails is logged and not kept, so the next sign-in asks
+/// again; until then xmlsec1 is treated as 1.2, which on 1.3 refuses the
+/// response rather than accepting it.
+fn lax_key_search_cached(
+    cache: &std::sync::OnceLock<bool>,
+    read_version: impl FnOnce() -> std::io::Result<String>,
+) -> bool {
+    if let Some(needs) = cache.get() {
+        return *needs;
+    }
+    match read_version() {
+        Ok(version) => {
+            let needs = needs_lax_key_search(&version);
+            info!(version = %version.trim(), lax_key_search = needs, "SAML signature verification uses xmlsec1");
+            *cache.get_or_init(|| needs)
+        }
+        Err(e) => {
+            warn!(error = %e, "Could not read the xmlsec1 version; this SAML sign-in treats it as 1.2");
+            false
+        }
+    }
 }
 
 /// Whether `xmlsec1 --version` output, such as `xmlsec1 1.3.13 (openssl)`,
@@ -991,6 +1010,22 @@ mod tests {
         assert!(!needs_lax_key_search(""));
         assert!(!needs_lax_key_search("xmlsec1"));
         assert!(!needs_lax_key_search("xmlsec1 unknown"));
+    }
+
+    #[test]
+    fn a_failed_xmlsec1_version_read_is_asked_again_and_a_read_version_is_kept() {
+        let cache = std::sync::OnceLock::new();
+
+        let failed = lax_key_search_cached(&cache, || Err(std::io::Error::other("spawn failed")));
+        assert!(!failed);
+        assert_eq!(cache.get(), None);
+
+        let read = lax_key_search_cached(&cache, || Ok("xmlsec1 1.3.13 (openssl)\n".to_string()));
+        assert!(read);
+        assert_eq!(cache.get(), Some(&true));
+
+        let kept = lax_key_search_cached(&cache, || panic!("a kept version is not read again"));
+        assert!(kept);
     }
 
     #[test]

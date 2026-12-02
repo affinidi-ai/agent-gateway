@@ -634,8 +634,10 @@ Read when `auth_mode = "saml"`. Ignored otherwise.
 
 `idp_cert_path` names a PEM file holding the identity provider's signing certificate. A
 response is accepted only when it is signed with the key of the first certificate in that file.
-A key or certificate the response carries in `KeyInfo` is never used, and a response without one
-is accepted.
+A file holding more than one certificate is named in a startup warning, so during a signing
+certificate rotation put the certificate the identity provider signs with first. A key or
+certificate the response carries in `KeyInfo` is never used, and a response without one is
+accepted.
 
 `role_mapping` decides what an authenticated user may do. A mapping that sends an
 unexpected identity-provider role to `administrator` grants full management access, so

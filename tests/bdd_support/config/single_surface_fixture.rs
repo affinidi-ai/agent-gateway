@@ -191,6 +191,9 @@ pub struct SurfaceConfigBuilder {
     pub signs_in_with_saml: bool,
     /// Further `saml.json` settings, key to JSON value, written over the SAML fixture's.
     pub saml_settings: serde_json::Map<String, serde_json::Value>,
+    /// The SAML identity provider certificate file also holds a certificate of another key, after
+    /// the one the identity provider signs with.
+    pub saml_idp_cert_file_holds_another: bool,
     /// Console users sign in with OpenID Connect at the provider with this issuer.
     pub signs_in_with_oidc: Option<String>,
     /// Further `oidc.json` settings, key to JSON value, written over the OIDC fixture's.
@@ -406,6 +409,7 @@ impl Default for SurfaceConfigBuilder {
             streams_sign_in_records: false,
             signs_in_with_saml: false,
             saml_settings: serde_json::Map::new(),
+            saml_idp_cert_file_holds_another: false,
             signs_in_with_oidc: None,
             oidc_settings: serde_json::Map::new(),
             human_user_limit: None,

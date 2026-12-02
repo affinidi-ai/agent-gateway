@@ -142,6 +142,16 @@ fn saml_json_sets(
         .keeps_gateway_log = true;
 }
 
+#[given("the identity provider certificate file also holds a certificate of another key")]
+fn saml_idp_cert_file_holds_another(world: &mut SurfaceWorld) {
+    world
+        .surface_config
+        .saml_idp_cert_file_holds_another = true;
+    world
+        .surface_config
+        .keeps_gateway_log = true;
+}
+
 #[given(expr = "saml.json maps the identity provider role {string} to {string}")]
 fn saml_json_maps_role(
     world: &mut SurfaceWorld,
@@ -482,6 +492,17 @@ async fn sign_in_with_saml_signed_by_an_embedded_key(
     roles: String,
 ) {
     sign_in_with_saml_signer(world, subject, roles, AssertionLayout::SameStatement, Signer::EmbeddedKey).await;
+}
+
+#[when(
+    expr = "{string} signs in with SAML carrying the identity provider roles {string} through a response signed with a certificate it carries itself"
+)]
+async fn sign_in_with_saml_signed_by_an_embedded_certificate(
+    world: &mut SurfaceWorld,
+    subject: String,
+    roles: String,
+) {
+    sign_in_with_saml_signer(world, subject, roles, AssertionLayout::SameStatement, Signer::EmbeddedCertificate).await;
 }
 
 async fn sign_in_with_saml_layout(
