@@ -1438,6 +1438,15 @@ impl GatewayAdminClient {
             .await
     }
 
+    /// The surface's connection metrics, as the dashboard reads them.
+    pub async fn surface_metrics(
+        &self,
+        surface_id: &str,
+    ) -> Result<Value> {
+        self.send_json::<(), _>(Method::GET, &format!("/v1/dashboard/surface/{surface_id}/metrics"), None)
+            .await
+    }
+
     /// Replace a surface's config. The handler refreshes the resolved-surface
     /// cache the request pipeline reads from, so changes (e.g. a new
     /// `target.endpoint`) take effect immediately — unlike the per-surface

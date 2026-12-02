@@ -8315,6 +8315,13 @@ async fn process_charged_forward_request(
                 )).await;
                 return match result {
                     Ok(response) => {
+                        let refused_by_policy = response.status().as_u16() != status;
+                        let complete = move |outcome: crate::mcp::modern_sse::ResponseOutcome| {
+                            complete(crate::mcp::modern_sse::ResponseOutcome {
+                                failed: outcome.failed || refused_by_policy,
+                                ..outcome
+                            })
+                        };
                         let response = match subscription_lifetime {
                             Some(lifetime) => lifetime.wrap(response),
                             None => response,

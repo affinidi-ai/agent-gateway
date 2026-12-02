@@ -187,6 +187,7 @@ Feature: Surface response policies over Fabric
     And the caller receives no result from MCP server "bravo"
     And MCP server "bravo" received the forwarded MCP request
     And the VP Audit Log of gateway 2 records a response policy "deny" on the Fabric request
+    And the metrics of gateway 2 count every exchange on surface "alpha" as failed
 
   Scenario: A response policy lets a modern MCP answer through to a Fabric caller
     Given a fabric with 2 gateways
@@ -199,6 +200,7 @@ Feature: Surface response policies over Fabric
     Then the response status is 200
     And the MCP response tool catalog includes a tool named "echo"
     And the VP Audit Log of gateway 2 records a response policy "allow" on the Fabric request
+    And the metrics of gateway 2 count no exchange on surface "alpha" as failed
 
   Scenario: MCP tool gating hides a tool from an MCP Proxy's tool list sent over Fabric
     Given a fabric with 2 gateways

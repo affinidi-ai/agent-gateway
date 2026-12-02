@@ -18,7 +18,8 @@ Feature: Gateway-level policies control fabric callers
     And gateway 1 has an MCP surface "charlie" forwarding over fabric to gateway 2 surface "alpha"
     And surface "alpha" has a request policy that denies all requests with reason "listing tools is not allowed"
     When the caller asks gateway 1 MCP surface "charlie" for available tools twice over one Legacy SSE session
-    Then the MCP response is a JSON-RPC error with code -32001
+    Then the response status is 200
+    And the MCP response is a JSON-RPC error with code -32001
     And the MCP response id matches the request id
     And the response says "Agent trust policy denied the request: listing tools is not allowed"
     And MCP server "bravo" did not receive a forwarded MCP request

@@ -2286,6 +2286,57 @@ pub async fn each_mcp_response_matches_request(world: &mut G2gWorld) {
     assert_eq!(actual_ids, expected_ids, "response ids should exactly match request ids");
 }
 
+/// Waits for gateway `gw_index` to record exchanges on `surface_name`, then checks how
+/// many of them its metrics count as failed: all of them, or none.
+#[then(regex = r#"^the metrics of gateway (\d+) count (every|no) exchange on surface "([^"]+)" as failed$"#)]
+pub async fn surface_metrics_count_failures(
+    world: &mut G2gWorld,
+    gw_index: usize,
+    quantity: String,
+    surface_name: String,
+) {
+    let (_, surface_id) = world.surface(&surface_name);
+    let admin = world
+        .harness()
+        .gw(gw_index)
+        .admin
+        .clone();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let (total, failed) = loop {
+        let metrics = admin
+            .surface_metrics(&surface_id)
+            .await
+            .unwrap_or_else(|error| panic!("gateway {gw_index} metrics of surface '{surface_name}': {error:#}"));
+        let points = metrics["time_series"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let sum = |field: &str| {
+            points
+                .iter()
+                .map(|point| point[field].as_u64().unwrap_or(0))
+                .sum::<u64>()
+        };
+        let (total, failed) = (sum("count"), sum("failed"));
+        let settled = match quantity.as_str() {
+            "every" => total > 0 && failed == total,
+            _ => total > 0,
+        };
+        if settled || tokio::time::Instant::now() >= deadline {
+            break (total, failed);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    assert!(total > 0, "gateway {gw_index} recorded no exchange on surface '{surface_name}'");
+    match quantity.as_str() {
+        "every" => assert_eq!(
+            failed, total,
+            "gateway {gw_index} should count every exchange on surface '{surface_name}' as failed"
+        ),
+        _ => assert_eq!(failed, 0, "gateway {gw_index} should count no exchange on surface '{surface_name}' as failed"),
+    }
+}
+
 #[then(expr = "the response content type is {string}")]
 pub async fn response_content_type_is(
     world: &mut G2gWorld,
