@@ -3399,11 +3399,11 @@ where
             if response_type != MessageType::ForwardResponse.to_string() {
                 return Err(SseReadError::ResponseRejected);
             }
-            // A refusal of the result (the response policy) answers with its own
-            // client error; the adapter accepts it only as a JSON-RPC error.
+            // A refusal of the result is the response policy's 403; the adapter
+            // accepts it only as a JSON-RPC error, and any other changed status is rejected.
             let refused = match processed_status {
                 Some(processed) if processed == status => None,
-                Some(processed) if processed.is_client_error() => Some(processed),
+                Some(processed) if processed == axum::http::StatusCode::FORBIDDEN => Some(processed),
                 _ => return Err(SseReadError::ResponseRejected),
             };
             let body = response_body

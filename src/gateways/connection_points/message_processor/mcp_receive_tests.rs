@@ -257,8 +257,9 @@ async fn modern_fabric_response_reuses_final_processing_in_json_and_sse() {
 }
 
 /// A refusal of a complete modern result (the response policy) reaches the peer as
-/// its client error and JSON-RPC error when the Target answered JSON; an event
-/// stream has already sent its status, so the refusal ends the stream instead.
+/// its 403 and JSON-RPC error when the Target answered JSON, and any other changed
+/// status is rejected; an event stream has already sent its status, so the refusal
+/// ends the stream instead.
 #[tokio::test]
 async fn modern_fabric_response_passes_a_refusal_of_a_json_result() {
     use crate::mcp::request_validation::{LegacySessionEvidence, McpRequestClassification, validate_mcp_post};
@@ -292,6 +293,7 @@ async fn modern_fabric_response_passes_a_refusal_of_a_json_result() {
         ("a JSON answer refused", false, 403, refusal.clone()),
         ("an event stream refused", true, 403, refusal.clone()),
         ("a JSON answer given a server error", false, 502, refusal.clone()),
+        ("a JSON answer given another client error", false, 400, refusal.clone()),
         ("a JSON answer refused with a result", false, 403, message.clone()),
     ] {
         let (content_type, wire_body) = if sse {
