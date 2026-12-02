@@ -1066,7 +1066,9 @@ pub async fn mcp_notification_sent_to_surface(
     send_rpc(world, gw_index, &surface_name, build_mcp_initialized_notification_body(), &[]).await;
 }
 
-#[when(expr = "the caller sends a modern MCP notification to gateway {int} surface {string} using protocol version {string}")]
+#[when(
+    expr = "the caller sends a modern MCP notification to gateway {int} surface {string} using protocol version {string}"
+)]
 pub async fn modern_mcp_notification_sent_to_surface(
     world: &mut G2gWorld,
     gw_index: usize,
