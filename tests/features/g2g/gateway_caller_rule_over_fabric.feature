@@ -22,6 +22,24 @@ Feature: Gateway caller rule over Fabric
     And gateway 2 has a caller rule that admits only callers verified by a presentation from a connection issuer
     When the caller asks gateway 1 MCP surface "charlie" for available tools
     Then the response status is 403
+    And the MCP response is a JSON-RPC error with code -32001
+    And the MCP response id matches the request id
+    And the response says "Request blocked by gateway policy"
+    And the response does not say "caller not presented by a connection issuer"
+    And MCP server "bravo" was not called
+
+  Scenario: A receiving gateway's caller rule refuses a modern MCP caller with an MCP error and no reason
+    Given a fabric with 2 gateways
+    And gateway 2 has an MCP surface "alpha" targeting MCP server "bravo"
+    And MCP server "bravo" serves a modern MCP tool catalog
+    And gateway 1 has an MCP surface "charlie" forwarding over fabric to gateway 2 surface "alpha"
+    And gateway 2 has a caller rule that admits only callers verified by a presentation from a connection issuer
+    When the caller asks gateway 1 MCP surface "charlie" for available tools using protocol version "2026-07-28"
+    Then the response status is 403
+    And the MCP response is a JSON-RPC error with code -32001
+    And the MCP response id matches the request id
+    And the response says "Request blocked by gateway policy"
+    And the response does not say "caller not presented by a connection issuer"
     And MCP server "bravo" was not called
 
   Scenario: A sending gateway's caller rule refuses before anything crosses Fabric

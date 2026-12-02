@@ -2377,6 +2377,12 @@ pub async fn mcp_response_id_matches_request(world: &mut G2gWorld) {
     assert_json_rpc_id_matches_request_body(response_body(world), sent, "caller MCP request");
 }
 
+#[then("the MCP response has no id")]
+pub async fn mcp_response_has_no_id(world: &mut G2gWorld) {
+    let body = response_body(world);
+    assert!(body.get("id").is_none(), "an answer to a notification should carry no id, got: {body}");
+}
+
 #[then(expr = "the MCP response is a JSON-RPC error with code {int}")]
 pub async fn mcp_response_is_json_rpc_error(
     world: &mut G2gWorld,
