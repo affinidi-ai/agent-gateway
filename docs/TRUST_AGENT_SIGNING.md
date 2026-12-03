@@ -228,9 +228,11 @@ never changed: a change to a credential's terms is a new context at a new URL.
 The gateway still verifies credentials issued with the earlier contexts,
 `https://d2oeuqaac90cm.cloudfront.net/TAgentIdentityCredentialV1R0.jsonld` and
 `https://fabric.affinidi.io/credentials/delegation/v1`, but issues none. A gateway that predates
-the published contexts cannot verify a credential the gateway signs itself
-(`eddsa-rdfc-2022`) with them, so gateways that exchange presentations are upgraded together; a
-credential a trust agent signs (`eddsa-jcs-2022`) is unaffected.
+the published contexts cannot verify an `eddsa-rdfc-2022` proof over a credential that names
+them: a credential the gateway signs itself, or a credential a trust agent signs inside a
+presentation the gateway signs, since that presentation's proof covers the credential too. So
+gateways that exchange presentations are upgraded together. Only a presentation a trust agent signs
+(`eddsa-jcs-2022`) around a credential it also signs verifies on such a gateway.
 
 ## Context DIDs
 

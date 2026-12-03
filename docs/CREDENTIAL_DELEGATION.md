@@ -2534,7 +2534,9 @@ token and issues an `AgentDelegationCredential`, a verifiable credential recordi
 delegation chain, kept with the token as `delegation_vc`. For a consent under a
 [time limit](#consent-time-limit) its `validUntil` is the end of the consent. Its context is
 published at `https://schema.affinidi.io/TAgentDelegationCredentialV1R0.jsonld`, so anyone can
-verify it; see [Credential contexts](TRUST_AGENT_SIGNING.md#credential-contexts).
+verify it; see [Credential contexts](TRUST_AGENT_SIGNING.md#credential-contexts). A
+`delegation_vc` stored before that context keeps its `DelegationCredential` type and the earlier,
+unpublished context: the gateway still verifies it, but a verifier outside the gateway cannot.
 
 ## Consent time limit
 

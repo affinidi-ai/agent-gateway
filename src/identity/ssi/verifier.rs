@@ -1176,6 +1176,42 @@ mod tests {
             .expect("a credential issued with the earlier context still verifies");
     }
 
+    /// Delegation credentials issued before the published contexts are a `DelegationCredential`
+    /// under the earlier delegation context, which the gateway keeps for verification.
+    #[tokio::test]
+    async fn verifies_a_credential_issued_with_the_earlier_delegation_context() {
+        let f = fixture().await;
+        let credential = json!({
+            "@context": [
+                "https://www.w3.org/ns/credentials/v2",
+                crate::identity::ssi::context::CTX_DELEGATION_V1_URL,
+            ],
+            "type": ["VerifiableCredential", "DelegationCredential"],
+            "issuer": f.issuer_did,
+            "validFrom": chrono::Utc::now().to_rfc3339(),
+            "credentialSubject": {
+                "id": f.holder_did,
+                "delegationType": "oauth2_on_behalf_of",
+                "delegatedBy": { "identityHash": "sha256:alpha", "claimSource": "jwt_bearer" },
+                "resource": { "providerId": "github", "providerName": "GitHub", "scopes": ["repo"] },
+                "consentedAt": chrono::Utc::now().to_rfc3339(),
+            },
+            "id": "urn:uuid:1c5d0000-0000-4000-8000-0000000de1e8",
+        });
+        let vc = LocalVcSigner::new(f.issuer_config.clone())
+            .sign(credential)
+            .await
+            .expect("signing with the earlier delegation context");
+        let vp = present(&f.holder_key, &f.holder_did, vec![vc]).await;
+
+        let result = verify(&f, &vp)
+            .await
+            .expect("a delegation credential issued with the earlier context still verifies");
+
+        assert_eq!(result.raw_credentials[0]["type"], json!(["VerifiableCredential", "DelegationCredential"]));
+        assert_eq!(result.credentials[0].subject_did, f.holder_did);
+    }
+
     async fn issue_delegation_vc(f: &Fixture) -> Value {
         let credential = json!({
             "@context": [

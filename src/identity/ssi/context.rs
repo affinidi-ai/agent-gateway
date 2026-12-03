@@ -116,26 +116,25 @@ mod tests {
         binding
     }
 
+    /// A delegation credential built by the gateway's own builder, under a consent time limit so
+    /// it carries `validUntil` too.
+    async fn delegation() -> Value {
+        crate::delegation_vault::oauth::build_delegation_vc(
+            "did:example:gateway",
+            "did:example:alpha",
+            "sha256:alpha",
+            &crate::delegation_vault::test_support::provider("cp-alpha", None),
+            &["repo".to_string()],
+            Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            None,
+        )
+        .await
+        .expect("delegation credential")
+    }
+
     /// One credential of each kind the gateway issues, with every subject term it can carry.
-    fn sample_credentials() -> Vec<Value> {
-        vec![
-            agent_identity(None),
-            agent_identity(Some(full_workload_binding())),
-            json!({
-                "@context": ["https://www.w3.org/ns/credentials/v2", CTX_AGENT_DELEGATION_URL],
-                "type": ["VerifiableCredential", "AgentDelegationCredential"],
-                "id": "urn:uuid:1c5d0000-0000-4000-8000-0000000de1e9",
-                "issuer": "did:example:gateway",
-                "validFrom": "2026-12-03T10:00:00Z",
-                "credentialSubject": {
-                    "id": "did:example:alpha",
-                    "delegationType": "oauth2_on_behalf_of",
-                    "delegatedBy": { "identityHash": "sha256:alpha", "claimSource": "jwt_bearer" },
-                    "resource": { "providerId": "github", "providerName": "GitHub", "scopes": ["repo"] },
-                    "consentedAt": "2026-12-03T10:00:00Z",
-                },
-            }),
-        ]
+    async fn sample_credentials() -> Vec<Value> {
+        vec![agent_identity(None), agent_identity(Some(full_workload_binding())), delegation().await]
     }
 
     /// Why `credential` carries a term its contexts do not define, or `None` when every term is
@@ -170,7 +169,7 @@ mod tests {
         let env = create_signature_environment(None)
             .await
             .expect("signature environment");
-        for credential in sample_credentials() {
+        for credential in sample_credentials().await {
             assert_every_term_is_defined(&env.json_ld_loader, &credential).await;
         }
     }
@@ -222,7 +221,7 @@ mod tests {
                     .collect::<HashMap<_, _>>(),
             )
             .expect("loader over the published contexts");
-        for credential in sample_credentials() {
+        for credential in sample_credentials().await {
             assert_every_term_is_defined(&loader, &credential).await;
         }
     }
