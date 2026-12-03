@@ -4,11 +4,11 @@ changes:
   changed: []
   fixed:
     - timestamp: '2026-12-03T00:00:00Z'
-      title: Stop the Credentials page crashing on an audit event with no timestamp
+      title: Show a dash instead of crashing when a relative time has no date
       description: >-
-        The Delegation Audit tab on the Credentials page no longer crashes the whole page when
-        an audit record has no timestamp. The age column now shows a dash for that record, the
-        same as the date helper beside it, and the rest of the log renders.
+        The dashboard's relative time ("5 minutes ago") now shows a dash when it is given no
+        date, as the full date beside it already does, instead of throwing and blanking the page
+        that shows it. A date that can't be read still shows "Invalid date".
   removed: []
   security: []
   breaking: []
