@@ -2109,19 +2109,71 @@ async fn process_modern_mcp_request_with_headers(
     sent_token: Option<&crate::proxy::handler::SentServiceToken<'_>>,
     progress: Option<&TransitCallProgress>,
 ) -> Result<serde_json::Value, Box<crate::mcp::request_validation::McpRequestValidationError>> {
+    prepare_modern_request(proxy, manager, request, versions, request_headers)
+        .await?
+        .execute(target_headers, sent_token, progress)
+        .await
+}
+
+fn modern_failure(
+    request: &crate::mcp::request_validation::ValidatedModernMessage,
+    status: StatusCode,
+    code: i32,
+    message: &str,
+) -> Box<crate::mcp::request_validation::McpRequestValidationError> {
+    Box::new(crate::mcp::request_validation::McpRequestValidationError {
+        status,
+        id: request.id.clone(),
+        code,
+        message: message.to_string(),
+        data: None,
+    })
+}
+
+/// A `2026-07-28` request `proxy` has checked: everything the proxy refuses
+/// before a tool call's REST request goes out has been refused, so serving it
+/// can fail only at the REST API or on its answer.
+pub(crate) struct PreparedModernRequest {
+    request: crate::mcp::request_validation::ValidatedModernMessage,
+    serve: ModernServe,
+}
+
+enum ModernServe {
+    /// `server/discover` or `tools/list`, which the proxy answers itself.
+    Answer(serde_json::Value),
+    Call(Box<ModernToolCall>),
+}
+
+/// A `tools/call` whose tool, arguments and REST encoding the proxy accepted.
+struct ModernToolCall {
+    proxy_id: String,
+    name: String,
+    base_url: String,
+    config: crate::config::McpHttpConfig,
+    egress_allowlist: Option<String>,
+    metadata: rmcp_openapi::ToolMetadata,
+    file: Option<super::modern_rest::FileAnswers>,
+    arguments: serde_json::Value,
+    content_type: String,
+}
+
+/// Check a `2026-07-28` request against `proxy` without calling its REST API.
+async fn prepare_modern_request(
+    proxy: &McpProxy,
+    manager: &McpServerManager,
+    request: &crate::mcp::request_validation::ValidatedModernMessage,
+    versions: crate::mcp::request_validation::McpVersionPolicy<'_>,
+    request_headers: &HeaderMap,
+) -> Result<PreparedModernRequest, Box<crate::mcp::request_validation::McpRequestValidationError>> {
     use crate::mcp::error_codes;
     use crate::mcp::modern::{complete_response, owned_discovery_response, require_active_version};
-    use crate::mcp::request_validation::{McpMessageKind, McpRequestValidationError};
+    use crate::mcp::request_validation::McpMessageKind;
 
     require_active_version(request, versions)?;
-    let failure = |status, code, message: &str| {
-        Box::new(McpRequestValidationError {
-            status,
-            id: request.id.clone(),
-            code,
-            message: message.to_string(),
-            data: None,
-        })
+    let failure = |status, code, message: &str| modern_failure(request, status, code, message);
+    let prepared = |serve| PreparedModernRequest {
+        request: request.clone(),
+        serve,
     };
     if request.kind != McpMessageKind::Request
         || !matches!(request.method.as_str(), "server/discover" | "tools/list" | "tools/call")
@@ -2155,7 +2207,7 @@ async fn process_modern_mcp_request_with_headers(
                     })
             });
         }
-        return Ok(response);
+        return Ok(prepared(ModernServe::Answer(response)));
     }
     let server = catalogs.modern;
     if request.method == "tools/call" {
@@ -2184,20 +2236,19 @@ async fn process_modern_mcp_request_with_headers(
                 "Tool arguments must be an object",
             ));
         }
-        let (tool, file, arguments, content_type) = {
+        let (metadata, file, arguments, content_type) = {
             let server = server.read().await;
-            let mut tool = server
+            let mut metadata = server
                 .get_tool(name)
-                .cloned()
+                .map(|tool| tool.metadata.clone())
                 .ok_or_else(|| failure(StatusCode::BAD_REQUEST, error_codes::INVALID_PARAMS, "Tool was not found"))?;
-            let schema =
-                modern_tool_input_schema(&server, &tool.metadata, proxy.flatten_post_params).map_err(|_| {
-                    failure(
-                        StatusCode::BAD_REQUEST,
-                        error_codes::INVALID_PARAMS,
-                        "Tool schema cannot be safely transformed",
-                    )
-                })?;
+            let schema = modern_tool_input_schema(&server, &metadata, proxy.flatten_post_params).map_err(|_| {
+                failure(
+                    StatusCode::BAD_REQUEST,
+                    error_codes::INVALID_PARAMS,
+                    "Tool schema cannot be safely transformed",
+                )
+            })?;
             let bindings = crate::mcp::tool_headers::ToolHeaderBindings::compile(&schema).map_err(|error| {
                 warn!(proxy_id = %proxy.id, tool = %name, error = %error, "Invalid MCP tool header annotations");
                 failure(StatusCode::BAD_REQUEST, error_codes::INVALID_PARAMS, "Tool has invalid header annotations")
@@ -2226,113 +2277,41 @@ async fn process_modern_mcp_request_with_headers(
                 arguments
             };
             let content_type =
-                super::modern_rest::request_content_type(&server.openapi_spec, &tool.metadata).map_err(|_| {
+                super::modern_rest::request_content_type(&server.openapi_spec, &metadata).map_err(|_| {
                     failure(
                         StatusCode::BAD_REQUEST,
                         error_codes::INVALID_PARAMS,
                         "Tool request body cannot be safely encoded",
                     )
                 })?;
-            let (output_schema, file) = super::modern_rest::answer_contract(&server.openapi_spec, &tool.metadata)
-                .map_err(|_| {
+            let (output_schema, file) =
+                super::modern_rest::answer_contract(&server.openapi_spec, &metadata).map_err(|_| {
                     failure(
                         StatusCode::BAD_REQUEST,
                         error_codes::INVALID_PARAMS,
                         "Tool output schema cannot be validated offline",
                     )
                 })?;
-            tool.metadata.output_schema = output_schema;
-            (tool, file, arguments, content_type)
+            metadata.output_schema = output_schema;
+            (metadata, file, arguments, content_type)
         };
         crate::url_validation::reject_cloud_metadata_url(&proxy.base_url).map_err(|_| {
             failure(StatusCode::BAD_GATEWAY, error_codes::INTERNAL_ERROR, "MCP proxy target is not permitted")
         })?;
-        let config = proxy
-            .mcp_http
-            .clone()
-            .unwrap_or_default();
-        let target_headers = if let Some(headers) = target_headers {
-            let mut forwarded = extract_forwardable_headers(headers);
-            let names: Vec<_> = forwarded
-                .keys()
-                .filter(|name| {
-                    name.as_str()
-                        .starts_with("mcp-")
-                        || name.as_str() == "last-event-id"
-                })
-                .cloned()
-                .collect();
-            for name in names {
-                forwarded.remove(name);
-            }
-            forwarded
-        } else {
-            HeaderMap::new()
-        };
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(
-                config
-                    .stream_max_lifetime_secs
-                    .get(),
-            ),
-            super::modern_rest::call(
-                &proxy.base_url,
-                &tool.metadata,
-                file.as_ref(),
-                &arguments,
-                &target_headers,
-                &config,
-                &content_type,
-                rest_egress_allowlist(proxy).as_deref(),
-                sent_token,
-                progress,
-            ),
-        )
-        .await
-        .map_err(|_| {
-            failure(StatusCode::GATEWAY_TIMEOUT, error_codes::INTERNAL_ERROR, "MCP tool execution timed out")
-        })?;
-        let fields = match result {
-            Ok(result) => serde_json::to_value(result).map_err(|_| {
-                failure(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    error_codes::INTERNAL_ERROR,
-                    "Failed to serialize tool result",
-                )
-            })?,
-            Err(super::modern_rest::RestError::Arguments) => {
-                return Err(failure(StatusCode::BAD_REQUEST, error_codes::INVALID_PARAMS, "Invalid tool arguments"));
-            }
-            Err(super::modern_rest::RestError::Execution) => {
-                warn!(proxy_id = %proxy.id, tool = %name, "Modern MCP tool execution failed");
-                serde_json::json!({"isError": true, "content": [{"type": "text", "text": "Tool execution failed"}]})
-            }
-            Err(error) => {
-                return Err(failure(StatusCode::BAD_GATEWAY, error_codes::INTERNAL_ERROR, &error.to_string()));
-            }
-        };
-        let fields = fields
-            .as_object()
-            .cloned()
-            .ok_or_else(|| {
-                failure(StatusCode::INTERNAL_SERVER_ERROR, error_codes::INTERNAL_ERROR, "Invalid tool result")
-            })?;
-        let response = complete_response(request, fields).map_err(|_| {
-            failure(StatusCode::INTERNAL_SERVER_ERROR, error_codes::INTERNAL_ERROR, "Failed to build tool result")
-        })?;
-        if serde_json::to_vec(&response).map_or(true, |bytes| {
-            bytes.len()
-                > config
-                    .max_response_bytes
-                    .get()
-        }) {
-            return Err(failure(
-                StatusCode::BAD_GATEWAY,
-                error_codes::INTERNAL_ERROR,
-                "MCP tool result exceeds the configured limit",
-            ));
-        }
-        return Ok(response);
+        return Ok(prepared(ModernServe::Call(Box::new(ModernToolCall {
+            proxy_id: proxy.id.clone(),
+            name: name.to_string(),
+            base_url: proxy.base_url.clone(),
+            config: proxy
+                .mcp_http
+                .clone()
+                .unwrap_or_default(),
+            egress_allowlist: rest_egress_allowlist(proxy),
+            metadata,
+            file,
+            arguments,
+            content_type,
+        }))));
     }
     if request
         .params
@@ -2383,39 +2362,178 @@ async fn process_modern_mcp_request_with_headers(
     }
     let mut fields = serde_json::Map::new();
     fields.insert("tools".to_string(), serde_json::Value::Array(tools));
-    complete_response(request, fields).map_err(|_| {
+    let response = complete_response(request, fields).map_err(|_| {
         failure(
             StatusCode::INTERNAL_SERVER_ERROR,
             error_codes::INTERNAL_ERROR,
             "Failed to build MCP tool catalog response",
         )
-    })
+    })?;
+    Ok(prepared(ModernServe::Answer(response)))
 }
 
-pub(crate) async fn handle_modern_surface_http_request(
+impl PreparedModernRequest {
+    /// Serve the request: answer it, or send the tool call to the REST API.
+    async fn execute(
+        self,
+        target_headers: Option<&HeaderMap>,
+        sent_token: Option<&crate::proxy::handler::SentServiceToken<'_>>,
+        progress: Option<&TransitCallProgress>,
+    ) -> Result<serde_json::Value, Box<crate::mcp::request_validation::McpRequestValidationError>> {
+        use crate::mcp::error_codes;
+
+        let call = match self.serve {
+            ModernServe::Answer(response) => return Ok(response),
+            ModernServe::Call(call) => call,
+        };
+        let request = &self.request;
+        let failure = |status, code, message: &str| modern_failure(request, status, code, message);
+        let target_headers = if let Some(headers) = target_headers {
+            let mut forwarded = extract_forwardable_headers(headers);
+            let names: Vec<_> = forwarded
+                .keys()
+                .filter(|name| {
+                    name.as_str()
+                        .starts_with("mcp-")
+                        || name.as_str() == "last-event-id"
+                })
+                .cloned()
+                .collect();
+            for name in names {
+                forwarded.remove(name);
+            }
+            forwarded
+        } else {
+            HeaderMap::new()
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(
+                call.config
+                    .stream_max_lifetime_secs
+                    .get(),
+            ),
+            super::modern_rest::call(
+                &call.base_url,
+                &call.metadata,
+                call.file.as_ref(),
+                &call.arguments,
+                &target_headers,
+                &call.config,
+                &call.content_type,
+                call.egress_allowlist
+                    .as_deref(),
+                sent_token,
+                progress,
+            ),
+        )
+        .await
+        .map_err(|_| {
+            failure(StatusCode::GATEWAY_TIMEOUT, error_codes::INTERNAL_ERROR, "MCP tool execution timed out")
+        })?;
+        let fields = match result {
+            Ok(result) => serde_json::to_value(result).map_err(|_| {
+                failure(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    error_codes::INTERNAL_ERROR,
+                    "Failed to serialize tool result",
+                )
+            })?,
+            Err(super::modern_rest::RestError::Arguments) => {
+                return Err(failure(StatusCode::BAD_REQUEST, error_codes::INVALID_PARAMS, "Invalid tool arguments"));
+            }
+            Err(super::modern_rest::RestError::Execution) => {
+                warn!(proxy_id = %call.proxy_id, tool = %call.name, "Modern MCP tool execution failed");
+                serde_json::json!({"isError": true, "content": [{"type": "text", "text": "Tool execution failed"}]})
+            }
+            Err(error) => {
+                return Err(failure(StatusCode::BAD_GATEWAY, error_codes::INTERNAL_ERROR, &error.to_string()));
+            }
+        };
+        let fields = fields
+            .as_object()
+            .cloned()
+            .ok_or_else(|| {
+                failure(StatusCode::INTERNAL_SERVER_ERROR, error_codes::INTERNAL_ERROR, "Invalid tool result")
+            })?;
+        let response = crate::mcp::modern::complete_response(request, fields).map_err(|_| {
+            failure(StatusCode::INTERNAL_SERVER_ERROR, error_codes::INTERNAL_ERROR, "Failed to build tool result")
+        })?;
+        if serde_json::to_vec(&response).map_or(true, |bytes| {
+            bytes.len()
+                > call
+                    .config
+                    .max_response_bytes
+                    .get()
+        }) {
+            return Err(failure(
+                StatusCode::BAD_GATEWAY,
+                error_codes::INTERNAL_ERROR,
+                "MCP tool result exceeds the configured limit",
+            ));
+        }
+        Ok(response)
+    }
+}
+
+/// A `2026-07-28` request to an MCP proxy Target that the proxy accepted, with
+/// the surface's MCP HTTP limits applied: checked before the request is
+/// charged, and served once it is paid for.
+pub(crate) enum PreparedSurfaceRequest {
+    Subscription(axum::response::Response),
+    Request(Box<PreparedModernRequest>),
+}
+
+/// Check a `2026-07-28` request to an MCP proxy Target, with the headers of
+/// the request the gateway built for it, before it is charged.
+pub(crate) async fn prepare_modern_surface_request(
     proxy: &McpProxy,
     surface: &crate::config::agent_surface::AgentSurface,
     request: &crate::mcp::request_validation::ValidatedModernMessage,
-    prepared: reqwest::Request,
-    client: &reqwest::Client,
     versions: crate::mcp::request_validation::McpVersionPolicy<'_>,
-    sent_token: Option<&crate::proxy::handler::SentServiceToken<'_>>,
-    progress: Option<&TransitCallProgress>,
-) -> Result<axum::response::Response, Box<crate::mcp::request_validation::McpRequestValidationError>> {
-    use axum::response::IntoResponse;
+    request_headers: &HeaderMap,
+) -> Result<PreparedSurfaceRequest, Box<crate::mcp::request_validation::McpRequestValidationError>> {
+    crate::mcp::modern::require_active_version(request, versions)?;
+    let mut proxy = proxy.clone();
+    proxy.mcp_http = surface.mcp_http.clone();
     if request.method == "subscriptions/listen" {
-        let mut proxy = proxy.clone();
-        proxy.mcp_http = surface.mcp_http.clone();
-        return owned_modern_subscription(&proxy, request, versions);
+        return owned_modern_subscription(&proxy, request, versions).map(PreparedSurfaceRequest::Subscription);
     }
-    let message =
-        handle_modern_surface_request(proxy, surface, request, prepared, client, versions, sent_token, progress)
+    let manager = McpServerManager::new();
+    manager
+        .create_server(&proxy)
+        .await
+        .map_err(|error| {
+            warn!(proxy_id = %proxy.id, error = %error, "Failed to prepare modern surface tools");
+            Box::new(catalog_unavailable(request))
+        })?;
+    prepare_modern_request(&proxy, &manager, request, versions, request_headers)
+        .await
+        .map(|prepared| PreparedSurfaceRequest::Request(Box::new(prepared)))
+}
+
+impl PreparedSurfaceRequest {
+    /// Serve the request, with `target_headers` the headers of the request the
+    /// gateway built for it.
+    pub(crate) async fn serve(
+        self,
+        target_headers: &HeaderMap,
+        sent_token: Option<&crate::proxy::handler::SentServiceToken<'_>>,
+        progress: Option<&TransitCallProgress>,
+    ) -> Result<axum::response::Response, Box<crate::mcp::request_validation::McpRequestValidationError>> {
+        use axum::response::IntoResponse;
+        let prepared = match self {
+            Self::Subscription(response) => return Ok(response),
+            Self::Request(prepared) => prepared,
+        };
+        let message = prepared
+            .execute(Some(target_headers), sent_token, progress)
             .await?;
-    let mut response = Json(message).into_response();
-    response
-        .headers_mut()
-        .insert("cache-control", axum::http::HeaderValue::from_static("no-store"));
-    Ok(response)
+        let mut response = Json(message).into_response();
+        response
+            .headers_mut()
+            .insert("cache-control", axum::http::HeaderValue::from_static("no-store"));
+        Ok(response)
+    }
 }
 
 /// Where a tool call of an MCP proxy would send its REST request, as far as a credential sent
@@ -2516,7 +2634,8 @@ pub(crate) async fn legacy_tool_call_destination(
     }
 }
 
-pub(crate) async fn handle_modern_surface_request(
+#[cfg(test)]
+async fn handle_modern_surface_request(
     proxy: &McpProxy,
     surface: &crate::config::agent_surface::AgentSurface,
     request: &crate::mcp::request_validation::ValidatedModernMessage,
@@ -2526,28 +2645,13 @@ pub(crate) async fn handle_modern_surface_request(
     sent_token: Option<&crate::proxy::handler::SentServiceToken<'_>>,
     progress: Option<&TransitCallProgress>,
 ) -> Result<serde_json::Value, Box<crate::mcp::request_validation::McpRequestValidationError>> {
-    crate::mcp::modern::require_active_version(request, versions)?;
-    let mut proxy = proxy.clone();
-    proxy.mcp_http = surface.mcp_http.clone();
-    let manager = McpServerManager::new();
-    manager
-        .create_server(&proxy)
-        .await
-        .map_err(|error| {
-            warn!(proxy_id = %proxy.id, error = %error, "Failed to prepare modern surface tools");
-            Box::new(catalog_unavailable(request))
-        })?;
-    process_modern_mcp_request_with_headers(
-        &proxy,
-        &manager,
-        request,
-        versions,
-        prepared.headers(),
-        Some(prepared.headers()),
-        sent_token,
-        progress,
-    )
-    .await
+    match prepare_modern_surface_request(proxy, surface, request, versions, prepared.headers()).await? {
+        PreparedSurfaceRequest::Request(call) => {
+            call.execute(Some(prepared.headers()), sent_token, progress)
+                .await
+        }
+        PreparedSurfaceRequest::Subscription(_) => unreachable!("a subscription is not a JSON-RPC request"),
+    }
 }
 
 /// Extract headers from an inbound request that should be forwarded to the
@@ -5700,6 +5804,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_surface_request_is_checked_against_the_proxy_without_reaching_the_rest_api() {
+        use serde_json::json;
+
+        let target =
+            crate::component_tests::helpers::MockServer::start_with_response(json!({"value": "kept"}).to_string())
+                .await;
+        let mut proxy = McpProxy::new(
+            "Prepared tool".into(),
+            String::new(),
+            target.url(),
+            json!({
+                "openapi": "3.0.0", "info": {"title": "Tools", "version": "1.0"}, "paths": {
+                    "/echo": {"get": {"operationId": "echo", "parameters": [
+                        {"name": "q", "in": "query", "required": true, "schema": {"type": "string"}}
+                    ], "responses": {"200": {"description": "OK"}}}}
+                }
+            })
+            .to_string(),
+            "/mcp".into(),
+            "/prepared".into(),
+        );
+        let surface: crate::config::agent_surface::AgentSurface = serde_json::from_value(json!({
+            "surface_id": "surface-prepared", "name": "Surface prepared",
+            "access_point": {"listen_address": "https://gateway.example", "route": "/tools", "protocol": "mcp"},
+            "target": {"endpoint": format!("proxy://{}", proxy.id)}
+        }))
+        .unwrap();
+        let versions = crate::mcp::request_validation::MODERN_ONLY_POLICY;
+        let headers = axum::http::HeaderMap::new();
+        let call = |name: &str, arguments: serde_json::Value| {
+            let mut request = owned_modern_request("tools/list");
+            request.method = "tools/call".to_string();
+            request.params = Some(json!({"name": name, "arguments": arguments}));
+            request
+        };
+        let sent = || {
+            target
+                .request_count
+                .load(std::sync::atomic::Ordering::SeqCst)
+        };
+
+        for (request, message) in [
+            (call("missing", json!({"q": "x"})), "Tool was not found"),
+            (call("echo", json!({})), "Invalid tool arguments"),
+            (call("echo", json!({"q": 1})), "Invalid tool arguments"),
+            (call("echo", json!("q")), "Tool arguments must be an object"),
+        ] {
+            let Err(error) =
+                super::prepare_modern_surface_request(&proxy, &surface, &request, versions, &headers).await
+            else {
+                panic!("{message}: the proxy accepted the call");
+            };
+            assert_eq!(error.status, StatusCode::BAD_REQUEST, "{message}");
+            assert_eq!(error.code, crate::mcp::error_codes::INVALID_PARAMS, "{message}");
+            assert_eq!(error.message, message);
+            assert_eq!(error.id, Some(json!("owned")));
+        }
+
+        let accepted = call("echo", json!({"q": "x"}));
+        let prepared = super::prepare_modern_surface_request(&proxy, &surface, &accepted, versions, &headers)
+            .await
+            .unwrap();
+        assert_eq!(sent(), 0, "no refused or prepared call reached the REST API");
+        let response = prepared
+            .serve(&headers, None, None)
+            .await
+            .unwrap();
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["result"]["resultType"], "complete", "{body}");
+        assert_eq!(sent(), 1, "the prepared call is sent when it is served");
+
+        proxy.status = crate::mcp_proxies::types::McpProxyStatus::Disabled;
+        let Err(error) = super::prepare_modern_surface_request(&proxy, &surface, &accepted, versions, &headers).await
+        else {
+            panic!("a disabled proxy accepted the call");
+        };
+        assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error.message, "MCP proxy is unavailable");
+        assert_eq!(sent(), 1);
+    }
+
+    #[tokio::test]
     async fn owned_modern_file_results_count_against_the_limit_once_encoded() {
         use axum::response::IntoResponse;
         use serde_json::json;
@@ -6071,20 +6263,16 @@ mod tests {
             .params
             .as_mut()
             .unwrap()["notifications"] = json!({});
-        let client = reqwest::Client::new();
-        let response = super::handle_modern_surface_http_request(
+        let response = super::prepare_modern_surface_request(
             &proxy,
             &surface,
             &request,
-            client
-                .post(format!("proxy://{}", proxy.id))
-                .build()
-                .unwrap(),
-            &client,
             crate::mcp::request_validation::MODERN_ONLY_POLICY,
-            None,
-            None,
+            &axum::http::HeaderMap::new(),
         )
+        .await
+        .unwrap()
+        .serve(&axum::http::HeaderMap::new(), None, None)
         .await
         .unwrap();
         assert_eq!(response.headers()["content-type"], "text/event-stream");

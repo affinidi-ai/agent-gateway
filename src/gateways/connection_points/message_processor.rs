@@ -6866,13 +6866,28 @@ async fn process_charged_forward_request(
         }
     }
 
-    // A request that cannot be built for the MCP proxy Target loaded above is refused before
-    // the payment is taken.
-    if modern_proxy.is_some() && req.try_clone().is_none_or(|request| request.build().is_err()) {
-        return axum_response_to_forward_result(crate::a2a::create_error_response(
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Failed to prepare modern MCP proxy request",
-        )).await;
-    }
+    // A request to the MCP proxy Target loaded above is built and checked against the proxy
+    // before the payment is taken, so one the proxy refuses is never charged.
+    let modern_proxy_call = match (modern_request.as_ref(), modern_proxy.as_ref()) {
+        (Some(request), Some(proxy)) => {
+            let Some(built) = req.try_clone().and_then(|request| request.build().ok()) else {
+                return axum_response_to_forward_result(crate::a2a::create_error_response(
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Failed to prepare modern MCP proxy request",
+                )).await;
+            };
+            match crate::mcp_proxies::handlers::prepare_modern_surface_request(
+                proxy, &surface, request,
+                crate::mcp::request_validation::runtime_policy_for(
+                    crate::mcp::request_validation::McpPathKind::FabricReceive,
+                ),
+                built.headers(),
+            ).await {
+                Ok(prepared) => Some((built, prepared)),
+                Err(error) => return axum_response_to_forward_result((*error).into_response()).await,
+            }
+        }
+        _ => None,
+    };
 
     // The payment is taken last: every refusal that does not depend on it has
     // been made, and what follows is the dispatch itself.
@@ -7003,27 +7018,21 @@ async fn process_charged_forward_request(
         }
     }
 
-    let mut response = if let Some(request) = modern_request.as_ref()
-        && let Some(proxy) = modern_proxy.as_ref()
-    {
-        let prepared = match req.build() {
-            Ok(prepared) => prepared,
-            Err(_) => return axum_response_to_forward_result(crate::a2a::create_error_response(
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Failed to prepare modern MCP proxy request",
-            )).await,
-        };
+    let mut response = if let Some((built, prepared)) = modern_proxy_call {
         let vault = get_delegation_vault_store();
         let sent_token =
             crate::proxy::handler::SentServiceToken::of(vault.as_deref(), target_token.as_ref(), &surface.surface_id);
-        let execute = crate::mcp_proxies::handlers::handle_modern_surface_http_request(
-            proxy, &surface, request, prepared, &client,
-            crate::mcp::request_validation::runtime_policy_for(
-                crate::mcp::request_validation::McpPathKind::FabricReceive,
-            ),
-            sent_token.as_ref(),
-            None,
-        );
-        let result = match tokio::time::timeout(header_timeout, Box::pin(execute)).await {
+        let progress = crate::mcp_proxies::handlers::TransitCallProgress::default();
+        let execute = prepared.serve(built.headers(), sent_token.as_ref(), Some(&progress));
+        let result = tokio::time::timeout(header_timeout, Box::pin(execute)).await;
+        // A paid call that failed before it reached the REST API gives its credential back, so
+        // the client can retry it without paying again.
+        if !matches!(result, Ok(Ok(_))) && !progress.sent()
+            && let Some((receipt, _)) = gate_receipt.as_ref()
+        {
+            receipt.revoke();
+        }
+        let result = match result {
             Ok(Ok(result)) => result,
             Ok(Err(error)) => return axum_response_to_forward_result((*error).into_response()).await,
             Err(_) => return axum_response_to_forward_result(crate::a2a::create_error_response(

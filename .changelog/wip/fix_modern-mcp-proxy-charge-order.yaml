@@ -1,0 +1,18 @@
+branch: fix/modern-mcp-proxy-charge-order
+changes:
+  added: []
+  changed: []
+  fixed:
+    - timestamp: '2026-12-03T00:00:00Z'
+      title: Charge a 2026-07-28 MCP proxy tool call only once the proxy accepts it
+      description: >-
+        A paid 2026-07-28 tool call to an MCP proxy Target was charged before the proxy checked it,
+        so a call for a tool the proxy does not have, with arguments the tool refuses, or to a
+        disabled proxy was charged and then refused, and its credential could not be used again.
+        The proxy now checks the call before agent-pay is asked, on the direct Access Point and
+        on Fabric receive, as it already did for legacy MCP requests. A paid call that then fails
+        before its REST request goes out hands its credential back, so the client can retry it
+        without paying again.
+  removed: []
+  security: []
+  breaking: []
