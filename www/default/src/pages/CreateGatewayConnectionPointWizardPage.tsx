@@ -60,7 +60,7 @@ const CreateGatewayConnectionPointWizardPage: React.FC = () => {
     mediatorAccess: null,
   });
 
-  const didMethodSupport = useDidMethodSupport();
+  const { support: didMethodSupport, loading: didMethodLoading } = useDidMethodSupport();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [continuing, setContinuing] = useState(false);
@@ -375,6 +375,7 @@ const CreateGatewayConnectionPointWizardPage: React.FC = () => {
             initialExpirySeconds={wizardState.expirySeconds}
             initialDidMethod={wizardState.didMethod}
             didMethodSupport={didMethodSupport}
+            didMethodLoading={didMethodLoading}
             mediatorEndpointIsLocal={wizardState.mediatorEndpointIsLocal}
           />
         );

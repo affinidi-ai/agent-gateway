@@ -162,6 +162,7 @@ pub(crate) const ROUTE_SCOPES: &[RouteScope] = &[
     ("GET", "/v1/gateways/payment-logos/{sha256}", &[PaymentGatewaysView]),
     ("GET", "/v1/gateways/payment-providers", &[PaymentGatewaysView]),
     ("GET", "/v1/payment-gateways", &[PaymentGatewaysView]),
+    ("GET", "/v1/payment-gateways/did-methods", &[PaymentGatewaysView]),
     ("POST", "/v1/payment-gateways/connect-via-oob", &[PaymentGatewaysEdit]),
     ("GET", "/v1/payment-gateways/{id}", &[PaymentGatewaysView]),
     ("PUT", "/v1/payment-gateways/{id}", &[PaymentGatewaysEdit]),
@@ -594,6 +595,20 @@ mod tests {
         assert_eq!(route_permissions(&Method::GET, "/v1/profile"), None);
         assert_eq!(access(&["settings.view", "users.view"], Method::GET, "/v1/profile"), ScopedAccess::Refused);
         assert_eq!(access(&["settings.view"], Method::GET, "/v1/unlisted"), ScopedAccess::Refused);
+    }
+
+    /// The payment gateway wizard reads the DID methods with the payment permission alone;
+    /// the Connection Point route stays behind `gateways.view`.
+    #[test]
+    fn the_payment_gateway_did_methods_need_only_the_payment_view_permission() {
+        let route = "/v1/payment-gateways/did-methods";
+        assert_eq!(route_permissions(&Method::GET, route), Some(&[Feature::PaymentGatewaysView][..]));
+        assert_eq!(access(&["payment_gateways.view"], Method::GET, route), ScopedAccess::Allowed);
+        assert_eq!(access(&["gateways.view"], Method::GET, route), ScopedAccess::Refused);
+        assert_eq!(
+            access(&["payment_gateways.view"], Method::GET, "/v1/connection-points/did-methods"),
+            ScopedAccess::Refused
+        );
     }
 
     #[test]

@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter, useNavigate } from 'react-router-dom';
 import AddGatewayViaOOBWizardPage from '../AddGatewayViaOOBWizardPage';
 import { ApiError, apiClient } from '../../api';
+import { DID_METHODS_TIMEOUT_MS } from '../../utils/didMethods';
 
 jest.mock('../../api', () => ({
   ApiError: jest.requireActual('../../api').ApiError,
@@ -15,13 +16,16 @@ jest.mock(
     ({
       onNext,
       didMethodSupport,
+      didMethodLoading,
     }: {
       onNext: (...args: string[]) => void;
       didMethodSupport?: { did_host: string } | null;
+      didMethodLoading?: boolean;
     }) => (
       <>
         <button onClick={() => onNext('Partner', 'For the partner', 'peer', '')}>details</button>
         <span data-testid="stub-did-host">{didMethodSupport?.did_host ?? 'unknown'}</span>
+        <span data-testid="stub-did-loading">{String(didMethodLoading)}</span>
       </>
     )
 );
@@ -154,7 +158,25 @@ test('the details step gets where the DIDs live', async () => {
   );
 
   expect(await screen.findByText('localhost:8976')).toBeInTheDocument();
-  expect(apiClient.get).toHaveBeenCalledWith('/connection-points/did-methods');
+  expect(screen.getByTestId('stub-did-loading')).toHaveTextContent('false');
+  expect(apiClient.get).toHaveBeenCalledWith('/connection-points/did-methods', {
+    timeout: DID_METHODS_TIMEOUT_MS,
+  });
+});
+
+test('the details step knows while the DID methods are still loading', async () => {
+  let answer: (value: unknown) => void = () => {};
+  (apiClient.get as jest.Mock).mockReturnValue(new Promise(resolve => (answer = resolve)));
+  render(
+    <MemoryRouter>
+      <AddGatewayViaOOBWizardPage />
+    </MemoryRouter>
+  );
+
+  expect(screen.getByTestId('stub-did-loading')).toHaveTextContent('true');
+  await act(async () => answer({ data: [] }));
+  expect(screen.getByTestId('stub-did-loading')).toHaveTextContent('false');
+  expect(screen.getByTestId('stub-did-host')).toHaveTextContent('unknown');
 });
 
 test('a DID method the mediator cannot reach shows the reason, not the DIDs to allow', async () => {

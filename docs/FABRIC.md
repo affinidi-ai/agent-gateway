@@ -428,8 +428,9 @@ and a peer's messages are refused with `e.p.delivery.refused`.
 ## DID methods on a local DID domain
 
 A did:web or did:webvh names the host its DID document is served from, the gateway's DID domain
-(`[did] domain`). A mediator fetches that document to authenticate the DID, so a hosted mediator
-can't resolve one minted on a local DID domain. A did:peer carries its keys inside the DID and
+(`did.domain` in `gateway.json`, see [CONFIGURATION_REFERENCE.md](CONFIGURATION_REFERENCE.md)).
+A mediator fetches that document to authenticate the DID, so a hosted mediator can't resolve one
+minted on a local DID domain. A did:peer carries its keys inside the DID and
 works with any mediator ([`did_reach.rs`](../src/gateways/connection_points/did_reach.rs)).
 Locality is read from the name alone; nothing is resolved. There are two tiers:
 
@@ -450,7 +451,9 @@ Locality is read from the name alone; nothing is resolved. There are two tiers:
   `gateway.lan` or `host.docker.internal` counts as public.
 
 `GET /v1/connection-points/did-methods` (`gateways.view`) answers with this gateway's DID domain
-and the method a new Connection Point should use:
+and the method a new Connection Point should use. `GET /v1/payment-gateways/did-methods`
+(`payment_gateways.view`) gives the same answer to the payment gateway wizard, so a role that may
+add payment gateways but not view peer gateways reads it too:
 
 ```json
 {"did_host": "localhost:8451", "did_host_is_local": true, "did_host_is_loopback": true, "recommended": "peer"}
@@ -460,7 +463,9 @@ and the method a new Connection Point should use:
 `recommended` is `peer` when `did_host_is_local`, else `web`. The dashboard's pairing wizards
 start on `recommended`. Every mediator in `GET /v1/mediators`, `GET /v1/mediators/{id}` and
 `GET /v1/mediators/compatible` carries `endpoint_is_local`, by the mediator rule above applied to
-its HTTP endpoint; `false` when the endpoint can't be resolved from its DID or document.
+its HTTP endpoint; `false` when the endpoint can't be resolved from its DID or document. A
+mediator directory entry has no document of its own, so its `endpoint_is_local` comes from the
+document of the provided record a Connection Point on that entry reuses, else from the entry's DID.
 
 ## Pausing for mediator access
 
@@ -513,8 +518,8 @@ Continue authenticates every DID and reads its own mediator account first. While
 refuses one (`403`, which a live `explicit_allow` mediator returns from `/authenticate/challenge`,
 or an ACL denial) it answers `409` with `code: mediator_access_refused` and the refused DID's `role`
 and `did`, and the pause stays. A `403` whose problem report is the mediator's unpack failure
-(`e.p.message.unpack`) for a sender key it could not get is not a refusal: the mediator can't fetch
-the DID's document (see [DID methods on a local DID domain](#did-methods-on-a-local-did-domain)),
+(a JSON answer whose problem code is `e.p.message.unpack`: the mediator sends `errorCodeStr` `DIDCommProblemReport` with the report, and its `code`, as JSON text in `message`) for a sender key it could not get is not a
+refusal: the mediator can't fetch the DID's document (see [DID methods on a local DID domain](#did-methods-on-a-local-did-domain)),
 so Continue answers `502` "The mediator can't resolve <did>: it can't fetch this DID's document.",
 adding the did:peer advice for a did:web or did:webvh when the gateway's DID domain is likely
 local, and otherwise asking to check that the DID's host is reachable from the mediator. Any other failure, a socket

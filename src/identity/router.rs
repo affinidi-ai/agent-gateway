@@ -1368,6 +1368,10 @@ pub async fn create_identity_api_router(
                 ),
             )
             .route(
+                "/v1/payment-gateways/did-methods",
+                gate(get(crate::gateways::connection_points::did_reach::get_did_methods), Feature::PaymentGatewaysView),
+            )
+            .route(
                 "/v1/payment-gateways/connect-via-oob",
                 payment_gate(
                     crate::gateways::agent_pay_flag::gate_adding_payment_gateways(post(

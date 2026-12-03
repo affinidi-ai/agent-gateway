@@ -4,10 +4,13 @@ Feature: Connection Point DID method on a gateway whose DIDs are on localhost
   so a mediator elsewhere can never resolve one on localhost. The gateway under
   test has its DIDs on localhost, so it refuses a did:web or did:webvh through a
   hosted mediator before minting any DID, and recommends did:peer, which carries
-  its keys inside the DID. A local mediator still accepts did:web.
+  its keys inside the DID. A local mediator still accepts did:web. An operator
+  whose role may view payment gateways but not peer gateways reads the same
+  recommendation for a new payment gateway.
 
   Scenario: A did:web Connection Point through a hosted mediator is refused
     Given mediator "hosted" is stored at "https://mediator.example.com"
+    And the operator has found the self gateway
     When the operator creates a Connection Point with DID method "web" through mediator "hosted" that waits for mediator access
     Then the admin API response status is 400
     And the admin API error response carries the code "did_method_unreachable"
@@ -15,12 +18,14 @@ Feature: Connection Point DID method on a gateway whose DIDs are on localhost
 
   Scenario: A did:web Connection Point through a local mediator is created
     Given mediator "local" is stored at "http://localhost:7037"
+    And the operator has found the self gateway
     When the operator creates a Connection Point with DID method "web" through mediator "local" that waits for mediator access
     Then the admin API response status is 200
     And a Connection Point with DID method "web" is stored
 
   Scenario: A did:peer Connection Point through a hosted mediator is created
     Given mediator "hosted" is stored at "https://mediator.example.com"
+    And the operator has found the self gateway
     When the operator creates a Connection Point with DID method "peer" through mediator "hosted" that waits for mediator access
     Then the admin API response status is 200
     And a Connection Point with DID method "peer" is stored
@@ -48,6 +53,13 @@ Feature: Connection Point DID method on a gateway whose DIDs are on localhost
     When the operator reads the DID methods a new Connection Point can use
     Then the admin API response status is 200
     And the DID domain on localhost is reported as local and on this machine only
+    And the recommended DID method is "peer"
+
+  Scenario: An operator who may view payment gateways but not peer gateways reads the DID methods for a new payment gateway
+    Given the "administrator" role is granted "gateways.view"
+    And operator "uma" has the "user" role
+    When operator "uma" reads the DID methods a new payment gateway can use
+    Then the admin API response status is 200
     And the recommended DID method is "peer"
 
   Scenario: The mediator list says which mediators are local

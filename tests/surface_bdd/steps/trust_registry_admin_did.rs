@@ -2,8 +2,8 @@ use cucumber::{given, then, when};
 use reqwest::Method;
 use serde_json::{Value, json};
 
-use crate::steps::credential_save::send;
 use crate::steps::given::create_unconnected_trust_registry;
+use crate::support::send;
 use crate::world::SurfaceWorld;
 
 const REGISTRY_NAME: &str = "bdd-admin-did-registry";

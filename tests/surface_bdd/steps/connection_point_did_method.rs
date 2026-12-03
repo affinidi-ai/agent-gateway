@@ -3,7 +3,7 @@ use reqwest::Method;
 use serde_json::{Value, json};
 
 use crate::bdd_support::oob_invitation::ServedInvitation;
-use crate::steps::credential_save::send;
+use crate::support::send;
 use crate::world::SurfaceWorld;
 
 /// The feature flag that lets this gateway add payment gateways.
@@ -86,17 +86,10 @@ async fn mediator_is_stored_at(
         .insert(name, id);
 }
 
-/// Waiting for mediator access stops after the DIDs are minted, before the first
-/// mediator call, so a created Connection Point needs no live mediator.
-#[when(
-    expr = "the operator creates a Connection Point with DID method {string} through mediator {string} that waits for mediator access"
-)]
-async fn creates_connection_point(
-    world: &mut SurfaceWorld,
-    did_method: String,
-    mediator: String,
-) {
-    let mediator_id = mediator_id(world, &mediator);
+/// Reads the self gateway's id from the gateway list, for the Connection Point
+/// a later step creates on it.
+#[given("the operator has found the self gateway")]
+async fn operator_has_found_the_self_gateway(world: &mut SurfaceWorld) {
     let gateways = send(world, Method::GET, "/v1/gateways", None).await;
     assert_eq!(gateways.status, 200, "listing gateways: {}", gateways.body);
     let gateway_id = gateways
@@ -108,6 +101,24 @@ async fn creates_connection_point(
         .and_then(|gateway| gateway["id"].as_str())
         .expect("the gateway lists itself")
         .to_string();
+    world.self_gateway_id = Some(gateway_id);
+}
+
+/// Waiting for mediator access stops after the DIDs are minted, before the first
+/// mediator call, so a created Connection Point needs no live mediator.
+#[when(
+    expr = "the operator creates a Connection Point with DID method {string} through mediator {string} that waits for mediator access"
+)]
+async fn creates_connection_point(
+    world: &mut SurfaceWorld,
+    did_method: String,
+    mediator: String,
+) {
+    let mediator_id = mediator_id(world, &mediator);
+    let gateway_id = world
+        .self_gateway_id
+        .clone()
+        .expect("the operator has found the self gateway");
     let body = json!({
         "gateway_id": gateway_id,
         "mediator_id": mediator_id,
@@ -199,6 +210,23 @@ async fn no_remote_gateway_is_stored(world: &mut SurfaceWorld) {
         let stored = remote_gateways(world, path).await;
         assert!(stored.is_empty(), "a refused acceptance stores no remote gateway, found on {path}: {stored:?}");
     }
+}
+
+/// Sent with `operator`'s own session, so only the permissions of their role count.
+#[when(expr = "operator {string} reads the DID methods a new payment gateway can use")]
+async fn operator_reads_the_payment_gateway_did_methods(
+    world: &mut SurfaceWorld,
+    operator: String,
+) {
+    let path = "/v1/payment-gateways/did-methods";
+    let response = world
+        .operator_clients
+        .get(&operator)
+        .unwrap_or_else(|| panic!("operator '{operator}' must have a role before calling {path}"))
+        .send_recorded_json(Method::GET, path, None::<&Value>)
+        .await
+        .unwrap_or_else(|error| panic!("{path} as operator '{operator}': {error}"));
+    world.admin_response = Some(response);
 }
 
 #[when("the operator reads the DID methods a new Connection Point can use")]

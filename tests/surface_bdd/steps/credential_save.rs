@@ -4,24 +4,9 @@ use serde_json::{Value, json};
 
 use crate::bdd_support::admin_client::RecordedResponse;
 use crate::bdd_support::config::single_surface_fixture::TargetAuthClientAuthentication;
-use crate::steps::when::{build_primary_target_surface_payload, ensure_admin_session};
+use crate::steps::when::build_primary_target_surface_payload;
+use crate::support::send;
 use crate::world::SurfaceWorld;
-
-pub(crate) async fn send(
-    world: &mut SurfaceWorld,
-    method: Method,
-    path: &str,
-    body: Option<&Value>,
-) -> RecordedResponse {
-    ensure_admin_session(world).await;
-    world
-        .admin_client
-        .as_ref()
-        .expect("admin client must exist")
-        .send_recorded_json(method, path, body)
-        .await
-        .unwrap_or_else(|error| panic!("{path} through admin API: {error}"))
-}
 
 pub(crate) const SECRET_VALUE: &str = "bdd-secret-value";
 

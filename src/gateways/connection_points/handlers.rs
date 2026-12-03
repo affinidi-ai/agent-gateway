@@ -4012,6 +4012,22 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(resumed["dids"], access["dids"]);
 
+        super::super::test_mediator::unresolvable(&permanent_did);
+        let (status, failed) =
+            call(&fixture.router, "POST", &format!("/v1/connection-points/{id}/continue"), None).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{failed}");
+        assert!(
+            fixture
+                .points
+                .get(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .awaiting_mediator_access,
+            "a DID the mediator can't resolve keeps the pause"
+        );
+
+        super::super::test_mediator::admit(&permanent_did);
         super::super::test_mediator::refuse(&permanent_did);
         let (status, refused) =
             call(&fixture.router, "POST", &format!("/v1/connection-points/{id}/continue"), None).await;

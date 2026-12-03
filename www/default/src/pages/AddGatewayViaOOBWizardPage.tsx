@@ -53,7 +53,7 @@ const AddGatewayViaOOBWizardPage: React.FC = () => {
     mediatorAccess: null,
   });
 
-  const didMethodSupport = useDidMethodSupport();
+  const { support: didMethodSupport, loading: didMethodLoading } = useDidMethodSupport();
   const [error, setError] = useState('');
   const [pausing, setPausing] = useState(false);
   const [refusal, setRefusal] = useState<MediatorAccessRefusal | null>(null);
@@ -267,6 +267,7 @@ const AddGatewayViaOOBWizardPage: React.FC = () => {
             initialDidMethod={wizardState.didMethod}
             initialAcceptorMediatorId={wizardState.acceptorMediatorId}
             didMethodSupport={didMethodSupport}
+            didMethodLoading={didMethodLoading}
           />
         );
       case 'enter-link':

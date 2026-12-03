@@ -3,8 +3,9 @@ use reqwest::Method;
 use serde_json::{Value, json};
 
 use crate::bdd_support::admin_client::{RecordedResponse, recorded_response};
-use crate::steps::credential_save::{create_provider, send, surface_id};
+use crate::steps::credential_save::{create_provider, surface_id};
 use crate::steps::when::build_primary_target_surface_payload;
+use crate::support::send;
 use crate::world::SurfaceWorld;
 
 async fn stored_secrets(world: &mut SurfaceWorld) -> Vec<Value> {

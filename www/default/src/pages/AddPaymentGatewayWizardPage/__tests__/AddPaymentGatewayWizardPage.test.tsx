@@ -1,5 +1,5 @@
 import React from 'react';
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import '@testing-library/jest-dom';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import AddPaymentGatewayWizardPage from '../../AddPaymentGatewayWizardPage';
@@ -32,17 +32,20 @@ jest.mock(
       name,
       oobLink,
       acceptorMediatorId,
+      didMethod,
       onConnected,
     }: {
       endpoint: string;
       name: string;
       oobLink: string;
       acceptorMediatorId?: string;
+      didMethod?: string;
       onConnected: (gateway: { id: string }) => void;
     }) => (
       <div data-testid="stub-connect">
         {endpoint} {name} {oobLink}
         <span data-testid="stub-connect-mediator">{acceptorMediatorId ?? ''}</span>
+        <span data-testid="stub-connect-did-method">{didMethod ?? ''}</span>
         <button onClick={() => onConnected({ id: 'gw-new' })}>connected</button>
       </div>
     )
@@ -78,6 +81,34 @@ const Where: React.FC = () => {
   return <div data-testid="where">{location.pathname + location.search}</div>;
 };
 
+const LOOPBACK = {
+  did_host: 'localhost:8451',
+  did_host_is_local: true,
+  did_host_is_loopback: true,
+  recommended: 'peer',
+};
+
+/** Next on the details step, once the DID method support has answered. */
+async function nextWhenReady() {
+  await waitFor(() => expect(screen.getByTestId('wizard-next')).toBeEnabled());
+  fireEvent.click(screen.getByTestId('wizard-next'));
+}
+
+/** Leaves the details step with a name, then fills the link step and moves on. */
+async function fillDetailsAndLink() {
+  fireEvent.change(screen.getByTestId('wizard-oob-name-input'), {
+    target: { value: 'Agent Pay' },
+  });
+  await nextWhenReady();
+  fireEvent.change(screen.getByTestId('wizard-oob-link-input'), {
+    target: { value: 'https://mediator.example/oob?_oobid=abc' },
+  });
+  fireEvent.change(screen.getByTestId('wizard-oob-secret-input'), {
+    target: { value: 's3cret' },
+  });
+  fireEvent.click(screen.getByTestId('wizard-next'));
+}
+
 function renderWizard(path = '/payment-gateways/connect') {
   render(
     <MemoryRouter initialEntries={[path]}>
@@ -108,14 +139,14 @@ afterEach(() => {
 });
 
 describe('AddPaymentGatewayWizardPage', () => {
-  it('starts at the details step in payment gateway wording and refuses an empty name', () => {
+  it('starts at the details step in payment gateway wording and refuses an empty name', async () => {
     renderWizard();
 
     expect(screen.getByTestId('wizard-step-details')).toHaveTextContent(
       'Enter Payment Gateway Details'
     );
     expect(screen.getByTestId('wizard-progress-step-enter-details')).toHaveClass('active');
-    fireEvent.click(screen.getByTestId('wizard-next'));
+    await nextWhenReady();
 
     expect(screen.getByTestId('wizard-oob-details-error')).toHaveTextContent(
       'Payment gateway name is required'
@@ -123,22 +154,12 @@ describe('AddPaymentGatewayWizardPage', () => {
     expect(screen.queryByTestId('wizard-step-link')).not.toBeInTheDocument();
   });
 
-  it('offers no mediator picker without mediators.view and connects with no mediator chosen', () => {
+  it('offers no mediator picker without mediators.view and connects with no mediator chosen', async () => {
     renderWizard();
 
     expect(screen.queryByTestId('wizard-oob-acceptor-mediator')).not.toBeInTheDocument();
     expect(mockGet).not.toHaveBeenCalledWith('/mediators');
-    fireEvent.change(screen.getByTestId('wizard-oob-name-input'), {
-      target: { value: 'Agent Pay' },
-    });
-    fireEvent.click(screen.getByTestId('wizard-next'));
-    fireEvent.change(screen.getByTestId('wizard-oob-link-input'), {
-      target: { value: 'https://mediator.example/oob?_oobid=abc' },
-    });
-    fireEvent.change(screen.getByTestId('wizard-oob-secret-input'), {
-      target: { value: 's3cret' },
-    });
-    fireEvent.click(screen.getByTestId('wizard-next'));
+    await fillDetailsAndLink();
 
     expect(screen.getByTestId('stub-connect-mediator')).toBeEmptyDOMElement();
   });
@@ -167,17 +188,7 @@ describe('AddPaymentGatewayWizardPage', () => {
     expect(screen.getByTestId('wizard-step-details')).not.toHaveTextContent("inviter's mediator");
 
     fireEvent.change(picker, { target: { value: 'm-own' } });
-    fireEvent.change(screen.getByTestId('wizard-oob-name-input'), {
-      target: { value: 'Agent Pay' },
-    });
-    fireEvent.click(screen.getByTestId('wizard-next'));
-    fireEvent.change(screen.getByTestId('wizard-oob-link-input'), {
-      target: { value: 'https://mediator.example/oob?_oobid=abc' },
-    });
-    fireEvent.change(screen.getByTestId('wizard-oob-secret-input'), {
-      target: { value: 's3cret' },
-    });
-    fireEvent.click(screen.getByTestId('wizard-next'));
+    await fillDetailsAndLink();
 
     expect(screen.getByTestId('stub-connect')).toHaveTextContent(
       '/payment-gateways/connect-via-oob'
@@ -199,17 +210,7 @@ describe('AddPaymentGatewayWizardPage', () => {
     );
     renderWizard();
 
-    fireEvent.change(screen.getByTestId('wizard-oob-name-input'), {
-      target: { value: 'Agent Pay' },
-    });
-    fireEvent.click(screen.getByTestId('wizard-next'));
-    fireEvent.change(screen.getByTestId('wizard-oob-link-input'), {
-      target: { value: 'https://mediator.example/oob?_oobid=abc' },
-    });
-    fireEvent.change(screen.getByTestId('wizard-oob-secret-input'), {
-      target: { value: 's3cret' },
-    });
-    fireEvent.click(screen.getByTestId('wizard-next'));
+    await fillDetailsAndLink();
 
     expect(screen.getByTestId('stub-connect')).toHaveTextContent(
       '/payment-gateways/connect-via-oob Agent Pay https://mediator.example/oob?_oobid=abc'
@@ -305,5 +306,66 @@ describe('AddPaymentGatewayWizardPage', () => {
     expect(await screen.findByTestId('payment-gateway-verify-ok')).toBeInTheDocument();
     expect(screen.queryByTestId('payment-gateway-verify-no-surface')).not.toBeInTheDocument();
     expect(mockInfo).toHaveBeenCalledTimes(2);
+  });
+
+  describe('DID method', () => {
+    /** GETs that answer at once, except the DID methods, which answer when the test says. */
+    function deferDidMethods() {
+      const answer: { resolve?: (v: unknown) => void; reject?: (e: Error) => void } = {};
+      mockGet.mockImplementation((url: string) =>
+        url === '/payment-gateways/did-methods'
+          ? new Promise((resolve, reject) => Object.assign(answer, { resolve, reject }))
+          : Promise.resolve({ data: record('active') })
+      );
+      return answer;
+    }
+
+    it('reads the payment gateway route, not the connection points one', async () => {
+      mockGet.mockResolvedValue({ data: LOOPBACK });
+      renderWizard();
+
+      await waitFor(() =>
+        expect(screen.getByTestId('wizard-oob-did-method-select')).toHaveValue('peer')
+      );
+      expect(mockGet).toHaveBeenCalledWith('/payment-gateways/did-methods', expect.anything());
+      expect(mockGet).not.toHaveBeenCalledWith('/connection-points/did-methods', expect.anything());
+    });
+
+    it('keeps Next disabled while the DID methods load, then starts with the recommended Peer', async () => {
+      const answer = deferDidMethods();
+      renderWizard();
+
+      fireEvent.change(screen.getByTestId('wizard-oob-name-input'), {
+        target: { value: 'Agent Pay' },
+      });
+      expect(screen.getByTestId('wizard-oob-did-method-select')).toHaveValue('');
+      expect(screen.getByTestId('wizard-next')).toBeDisabled();
+      fireEvent.click(screen.getByTestId('wizard-next'));
+      expect(screen.getByTestId('wizard-step-details')).toBeInTheDocument();
+
+      await act(async () => answer.resolve!({ data: LOOPBACK }));
+
+      expect(screen.getByTestId('wizard-oob-did-method-select')).toHaveValue('peer');
+      fireEvent.click(screen.getByTestId('wizard-next'));
+      fireEvent.change(screen.getByTestId('wizard-oob-link-input'), {
+        target: { value: 'https://mediator.example/oob?_oobid=abc' },
+      });
+      fireEvent.change(screen.getByTestId('wizard-oob-secret-input'), {
+        target: { value: 's3cret' },
+      });
+      fireEvent.click(screen.getByTestId('wizard-next'));
+      expect(screen.getByTestId('stub-connect-did-method')).toHaveTextContent('peer');
+    });
+
+    it('falls back to Web once the DID methods request failed', async () => {
+      const answer = deferDidMethods();
+      renderWizard();
+      expect(screen.getByTestId('wizard-next')).toBeDisabled();
+
+      await act(async () => answer.reject!(new ApiError('Forbidden (403)', 403)));
+
+      expect(screen.getByTestId('wizard-oob-did-method-select')).toHaveValue('web');
+      expect(screen.getByTestId('wizard-next')).toBeEnabled();
+    });
   });
 });

@@ -167,4 +167,77 @@ describe('EnterDetailsStep DID method', () => {
     await waitFor(() => expect(onCreate).toHaveBeenCalled());
     expect(onCreate.mock.calls[0][5]).toBe('peer');
   });
+
+  describe('while the DID methods load', () => {
+    const fillName = () =>
+      fireEvent.change(screen.getByLabelText(/Connection Point Name/), {
+        target: { value: 'Partner link' },
+      });
+
+    it('commits no default and keeps Next disabled', async () => {
+      const onCreate = jest.fn();
+      renderStep({ onCreate, didMethodLoading: true, mediatorEndpointIsLocal: false });
+
+      const select = await didMethodSelect();
+      expect(select).toHaveValue('');
+      expect(select).toHaveAttribute('aria-busy', 'true');
+      expect(screen.getByRole('option', { name: /Checking which DID methods/ })).toBeDisabled();
+      expect(screen.getByTestId('wizard-next')).toBeDisabled();
+
+      fillName();
+      fireEvent.click(screen.getByTestId('wizard-next'));
+      expect(onCreate).not.toHaveBeenCalled();
+    });
+
+    it('starts with Peer when the recommendation arrives after render', async () => {
+      const onCreate = jest.fn();
+      const { rerender } = renderStep({ onCreate, didMethodLoading: true });
+      await didMethodSelect();
+
+      rerender(
+        <EnterDetailsStep
+          onCreate={onCreate}
+          onBack={jest.fn()}
+          onCancel={jest.fn()}
+          didMethodSupport={localHost}
+          didMethodLoading={false}
+          mediatorEndpointIsLocal={false}
+        />
+      );
+
+      const select = await didMethodSelect();
+      expect(select).toHaveValue('peer');
+      expect(screen.queryByRole('option', { name: /Checking which DID methods/ })).toBeNull();
+      expect(screen.getByTestId('wizard-next')).toBeEnabled();
+      fillName();
+      fireEvent.click(screen.getByTestId('wizard-next'));
+      await waitFor(() => expect(onCreate).toHaveBeenCalled());
+      expect(onCreate.mock.calls[0][5]).toBe('peer');
+    });
+
+    it('falls back to Web once the request failed', async () => {
+      const { rerender } = renderStep({ didMethodLoading: true });
+      await didMethodSelect();
+
+      rerender(
+        <EnterDetailsStep
+          onCreate={jest.fn()}
+          onBack={jest.fn()}
+          onCancel={jest.fn()}
+          didMethodSupport={null}
+          didMethodLoading={false}
+        />
+      );
+
+      expect(await didMethodSelect()).toHaveValue('web');
+      expect(screen.getByTestId('wizard-next')).toBeEnabled();
+    });
+
+    it('keeps a method picked earlier, and still waits before Next', async () => {
+      renderStep({ didMethodLoading: true, initialDidMethod: 'webvh' });
+
+      expect(await didMethodSelect()).toHaveValue('webvh');
+      expect(screen.getByTestId('wizard-next')).toBeDisabled();
+    });
+  });
 });

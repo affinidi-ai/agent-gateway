@@ -447,8 +447,10 @@ The Gateways list shows, under a remote gateway's status, when its peer was last
 _Elsewhere_ under remote gateway issuer DIDs in [`www/default/AGENTS.md`](www/default/AGENTS.md).
 
 On a gateway whose DID domain is likely local (`did_host_is_local` on
-`GET /v1/connection-points/did-methods`), the pairing wizards' shared `DidMethodField` starts on
-the `recommended` did:peer and explains did:web and did:webvh. Only on a loopback DID domain
+`GET /v1/connection-points/did-methods`, or `GET /v1/payment-gateways/did-methods` for the payment
+gateway wizard), the pairing wizards start on the `recommended` did:peer
+([`www/default/src/utils/didMethods.ts`](www/default/src/utils/didMethods.ts)), and their shared
+`DidMethodField` explains did:web and did:webvh. Only on a loopback DID domain
 (`did_host_is_loopback`) does the API refuse them for a hosted mediator, so only there does the
 field disable them for a known hosted one; a `400 did_method_unreachable` or a `502` unresolvable
 DID shows as an error, not the allow-list step; see _DID method in the pairing wizards_ in

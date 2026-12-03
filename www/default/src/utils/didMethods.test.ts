@@ -1,6 +1,9 @@
 import { renderHook, waitFor } from '@testing-library/react';
 import { apiClient } from '../api';
 import {
+  CONNECTION_POINT_DID_METHODS,
+  DID_METHODS_TIMEOUT_MS,
+  PAYMENT_GATEWAY_DID_METHODS,
   defaultDidMethod,
   didHostReason,
   effectiveDidMethod,
@@ -33,21 +36,45 @@ const publicHost = {
 describe('useDidMethodSupport', () => {
   beforeEach(() => get.mockReset());
 
-  it('reads where the DIDs live', async () => {
+  it('is loading, with no support, until the gateway answers', async () => {
+    let answer: (value: unknown) => void = () => {};
+    get.mockReturnValue(new Promise(resolve => (answer = resolve)));
+    const { result } = renderHook(() => useDidMethodSupport());
+
+    expect(result.current).toEqual({ support: null, loading: true });
+
+    answer({ data: local });
+    await waitFor(() => expect(result.current).toEqual({ support: local, loading: false }));
+  });
+
+  it('reads where the DIDs live from the connection points route by default', async () => {
     get.mockResolvedValue({ data: local });
     const { result } = renderHook(() => useDidMethodSupport());
 
-    await waitFor(() => expect(result.current).toEqual(local));
-    expect(get).toHaveBeenCalledWith('/connection-points/did-methods');
+    await waitFor(() => expect(result.current).toEqual({ support: local, loading: false }));
+    expect(get).toHaveBeenCalledWith(CONNECTION_POINT_DID_METHODS, {
+      timeout: DID_METHODS_TIMEOUT_MS,
+    });
     expect(get).toHaveBeenCalledTimes(1);
   });
 
-  it('is unknown when the request fails', async () => {
+  it('reads the route it is given', async () => {
+    get.mockResolvedValue({ data: publicHost });
+    const { result } = renderHook(() => useDidMethodSupport(PAYMENT_GATEWAY_DID_METHODS));
+
+    await waitFor(() => expect(result.current).toEqual({ support: publicHost, loading: false }));
+    expect(PAYMENT_GATEWAY_DID_METHODS).toBe('/payment-gateways/did-methods');
+    expect(get).toHaveBeenCalledWith('/payment-gateways/did-methods', {
+      timeout: DID_METHODS_TIMEOUT_MS,
+    });
+  });
+
+  it('is unknown, and no longer loading, when the request fails', async () => {
     get.mockRejectedValue(new Error('Not Found (404)'));
     const { result } = renderHook(() => useDidMethodSupport());
 
-    await waitFor(() => expect(get).toHaveBeenCalled());
-    expect(result.current).toBeNull();
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.support).toBeNull();
   });
 
   it.each([
@@ -60,8 +87,8 @@ describe('useDidMethodSupport', () => {
     get.mockResolvedValue({ data });
     const { result } = renderHook(() => useDidMethodSupport());
 
-    await waitFor(() => expect(get).toHaveBeenCalled());
-    expect(result.current).toBeNull();
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.support).toBeNull();
   });
 });
 
@@ -99,5 +126,11 @@ describe('DID method choice', () => {
     expect(effectiveDidMethod('webvh', privateHost, false)).toBe('webvh');
     expect(effectiveDidMethod('', privateHost, false)).toBe('peer');
     expect(effectiveDidMethod('', null, false)).toBe('web');
+  });
+
+  it('commits no default while the support is loading, but keeps a picked method', () => {
+    expect(effectiveDidMethod('', null, false, true)).toBe('');
+    expect(effectiveDidMethod('webvh', null, false, true)).toBe('webvh');
+    expect(effectiveDidMethod('', null, false, false)).toBe('web');
   });
 });

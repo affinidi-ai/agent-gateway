@@ -33,29 +33,52 @@ function asDidMethodSupport(value: unknown): DidMethodSupport | null {
   };
 }
 
+/** Where the gateway wizards read their DID method support. */
+export const CONNECTION_POINT_DID_METHODS = '/connection-points/did-methods';
+/** The same answer for the payment wizard, under the payment gateways view permission. */
+export const PAYMENT_GATEWAY_DID_METHODS = '/payment-gateways/did-methods';
+/** How long a wizard waits for the answer before it falls back to Web. */
+export const DID_METHODS_TIMEOUT_MS = 10_000;
+
+/** What a wizard knows about its DID methods. */
+export interface DidMethodSupportState {
+  /** Where this gateway's DIDs live; `null` while loading, or when the gateway can't say. */
+  support: DidMethodSupport | null;
+  /**
+   * The request hasn't answered yet. The step then commits no default and can't move on,
+   * so a fast Next never saves Web before the recommendation arrives.
+   */
+  loading: boolean;
+}
+
 /**
- * Loads where this gateway's DIDs live, once per mount. `null` while loading, or when
- * the gateway can't say (an older gateway, or a failed request): the wizards then keep
- * their usual behaviour.
+ * Loads where this gateway's DIDs live, once per mount, from `endpoint`. When the gateway
+ * can't say (an older gateway, no access, a timeout or another shape), `support` stays
+ * `null` and `loading` turns false: the wizards then start on Web, as before.
  */
-export function useDidMethodSupport(): DidMethodSupport | null {
-  const [support, setSupport] = useState<DidMethodSupport | null>(null);
+export function useDidMethodSupport(
+  endpoint: string = CONNECTION_POINT_DID_METHODS
+): DidMethodSupportState {
+  const [state, setState] = useState<DidMethodSupportState>({ support: null, loading: true });
   useEffect(() => {
     let current = true;
+    setState({ support: null, loading: true });
     const load = async () => {
+      let support: DidMethodSupport | null = null;
       try {
-        const response = await apiClient.get('/connection-points/did-methods');
-        if (current) setSupport(asDidMethodSupport(response?.data));
+        const response = await apiClient.get(endpoint, { timeout: DID_METHODS_TIMEOUT_MS });
+        support = asDidMethodSupport(response?.data);
       } catch {
-        if (current) setSupport(null);
+        support = null;
       }
+      if (current) setState({ support, loading: false });
     };
     load();
     return () => {
       current = false;
     };
-  }, []);
-  return support;
+  }, [endpoint]);
+  return state;
 }
 
 /** The method a wizard starts with: the one the gateway recommends, else Web. */
@@ -101,13 +124,16 @@ export function didHostReason(support: DidMethodSupport): string {
 /**
  * The method a wizard step shows and submits: the one the user picked (or a resumed
  * wizard state), else the default; Peer when the picked one can't work (the option is
- * then disabled and the field shows why, so the switch is never silent).
+ * then disabled and the field shows why, so the switch is never silent). Empty while
+ * the support is `loading` and nothing was picked: no default is committed yet.
  */
 export function effectiveDidMethod(
   picked: string,
   support: DidMethodSupport | null,
-  mediatorIsLocal: boolean | undefined
+  mediatorIsLocal: boolean | undefined,
+  loading = false
 ): string {
+  if (!picked && loading) return '';
   const chosen = picked || defaultDidMethod(support);
   return webDidsBlocked(support, mediatorIsLocal) && needsReachableDidHost(chosen)
     ? 'peer'

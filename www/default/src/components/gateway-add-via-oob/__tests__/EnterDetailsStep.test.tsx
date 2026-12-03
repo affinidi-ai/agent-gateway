@@ -368,4 +368,84 @@ describe('EnterDetailsStep DID method', () => {
       screen.getByText('The DID method used to generate the identity for this connection.')
     ).toBeInTheDocument();
   });
+
+  describe('while the DID methods load', () => {
+    const select = () => screen.getByTestId('wizard-oob-did-method-select');
+
+    it('commits no default and keeps Next disabled', async () => {
+      const onNext = jest.fn();
+      render(<EnterDetailsStep onNext={onNext} onCancel={jest.fn()} didMethodLoading />);
+      await screen.findByRole('option', { name: 'Hosted mediator' });
+
+      expect(select()).toHaveValue('');
+      expect(screen.getByTestId('wizard-next')).toBeDisabled();
+      fireEvent.change(screen.getByLabelText(/Gateway Name/), { target: { value: 'Partner' } });
+      fireEvent.click(screen.getByTestId('wizard-next'));
+      expect(onNext).not.toHaveBeenCalled();
+    });
+
+    it('starts with Peer when the recommendation arrives after render', async () => {
+      const onNext = jest.fn();
+      const { rerender } = render(
+        <EnterDetailsStep onNext={onNext} onCancel={jest.fn()} didMethodLoading />
+      );
+      await screen.findByRole('option', { name: 'Hosted mediator' });
+
+      rerender(
+        <EnterDetailsStep
+          onNext={onNext}
+          onCancel={jest.fn()}
+          didMethodSupport={localHost}
+          didMethodLoading={false}
+        />
+      );
+
+      expect(select()).toHaveValue('peer');
+      fireEvent.change(screen.getByLabelText(/Gateway Name/), { target: { value: 'Partner' } });
+      fireEvent.click(screen.getByTestId('wizard-next'));
+      await waitFor(() => expect(onNext).toHaveBeenCalledWith('Partner', '', 'peer', ''));
+    });
+
+    it('falls back to Web once the request failed', async () => {
+      const { rerender } = render(
+        <EnterDetailsStep onNext={jest.fn()} onCancel={jest.fn()} didMethodLoading />
+      );
+      await screen.findByRole('option', { name: 'Hosted mediator' });
+
+      rerender(
+        <EnterDetailsStep
+          onNext={jest.fn()}
+          onCancel={jest.fn()}
+          didMethodSupport={null}
+          didMethodLoading={false}
+        />
+      );
+
+      expect(select()).toHaveValue('web');
+      expect(screen.getByTestId('wizard-next')).toBeEnabled();
+    });
+
+    it('keeps a method picked while loading once the recommendation arrives', async () => {
+      const onNext = jest.fn();
+      const { rerender } = render(
+        <EnterDetailsStep onNext={onNext} onCancel={jest.fn()} didMethodLoading />
+      );
+      await screen.findByRole('option', { name: 'Hosted mediator' });
+      fireEvent.change(select(), { target: { value: 'webvh' } });
+      expect(select()).toHaveValue('webvh');
+      expect(screen.getByTestId('wizard-next')).toBeDisabled();
+
+      rerender(
+        <EnterDetailsStep
+          onNext={onNext}
+          onCancel={jest.fn()}
+          didMethodSupport={localHost}
+          didMethodLoading={false}
+        />
+      );
+
+      expect(select()).toHaveValue('webvh');
+      expect(screen.getByTestId('wizard-next')).toBeEnabled();
+    });
+  });
 });

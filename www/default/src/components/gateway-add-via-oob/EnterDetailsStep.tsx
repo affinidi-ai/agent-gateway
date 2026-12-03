@@ -56,6 +56,8 @@ interface EnterDetailsStepProps {
   initialAcceptorMediatorId?: string;
   /** Where this gateway's DIDs live; `null` when unknown. */
   didMethodSupport?: DidMethodSupport | null;
+  /** `didMethodSupport` is still loading: no default yet, and Next waits for it. */
+  didMethodLoading?: boolean;
   wording?: Partial<DetailsStepWording>;
 }
 
@@ -67,6 +69,7 @@ const EnterDetailsStep: React.FC<EnterDetailsStepProps> = ({
   initialDidMethod = '',
   initialAcceptorMediatorId = '',
   didMethodSupport = null,
+  didMethodLoading = false,
   wording: wordingOverrides,
 }) => {
   const wording = { ...DEFAULT_WORDING, ...wordingOverrides };
@@ -101,10 +104,19 @@ const EnterDetailsStep: React.FC<EnterDetailsStepProps> = ({
   const mediatorIsLocal = acceptorMediator
     ? acceptorMediator.endpoint_is_local === true
     : undefined;
-  const didMethod = effectiveDidMethod(pickedDidMethod, didMethodSupport, mediatorIsLocal);
+  const didMethod = effectiveDidMethod(
+    pickedDidMethod,
+    didMethodSupport,
+    mediatorIsLocal,
+    didMethodLoading
+  );
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+
+    // Next waits for the DID method support, so a default is never sent before the
+    // recommendation arrives; Enter must not get past that either.
+    if (didMethodLoading) return;
 
     if (!name.trim()) {
       setError(wording.nameRequired);
@@ -185,6 +197,7 @@ const EnterDetailsStep: React.FC<EnterDetailsStepProps> = ({
             value={didMethod}
             onChange={setPickedDidMethod}
             support={didMethodSupport}
+            loading={didMethodLoading}
             mediatorIsLocal={mediatorIsLocal}
             // The inviter's mediator also has to fetch the DID, and it isn't known yet.
             otherMediatorUnknown
@@ -247,6 +260,7 @@ const EnterDetailsStep: React.FC<EnterDetailsStepProps> = ({
               type="submit"
               variant="primary"
               size="md"
+              disabled={didMethodLoading}
               iconEnd={<i className="fas fa-arrow-right"></i>}
               data-testid="wizard-next"
             >

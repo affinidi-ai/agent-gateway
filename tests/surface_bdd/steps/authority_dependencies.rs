@@ -3,10 +3,11 @@ use reqwest::Method;
 use serde_json::{Value, json};
 
 use crate::steps::credential_references::{delete_with_scoped_token, references};
-use crate::steps::credential_save::{send, surface_id};
+use crate::steps::credential_save::surface_id;
 use crate::steps::given::{authority_list, create_unconnected_trust_registry};
 use crate::steps::policy_changes::{client, user_id};
 use crate::steps::when::build_primary_target_surface_payload;
+use crate::support::send;
 use crate::world::SurfaceWorld;
 
 async fn stored_authorities(world: &mut SurfaceWorld) -> Vec<Value> {

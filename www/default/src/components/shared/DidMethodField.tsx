@@ -12,6 +12,11 @@ interface DidMethodFieldProps {
   onChange: (method: string) => void;
   /** Where this gateway's DIDs live; `null` when unknown. */
   support: DidMethodSupport | null;
+  /**
+   * The support is still loading. With no `value` yet, the select shows a placeholder
+   * instead of committing a default.
+   */
+  loading?: boolean;
   /** Whether the mediator is on a local host; `undefined` while it isn't known. */
   mediatorIsLocal?: boolean;
   /**
@@ -37,6 +42,7 @@ const DidMethodField: React.FC<DidMethodFieldProps> = ({
   value,
   onChange,
   support,
+  loading = false,
   mediatorIsLocal,
   otherMediatorUnknown = false,
   help,
@@ -64,8 +70,14 @@ const DidMethodField: React.FC<DidMethodFieldProps> = ({
         value={value}
         onChange={e => onChange(e.target.value)}
         aria-describedby={showReason ? `${helpId} ${reasonId}` : helpId}
+        aria-busy={loading || undefined}
         data-testid={testId}
       >
+        {!value && (
+          <option value="" disabled>
+            {loading ? 'Checking which DID methods work here...' : 'Select a DID method'}
+          </option>
+        )}
         <option value="web" disabled={blocked}>
           Web (did:web)
         </option>

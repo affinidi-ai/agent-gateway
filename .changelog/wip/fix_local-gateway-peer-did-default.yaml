@@ -1,26 +1,51 @@
 branch: fix/local-gateway-peer-did-default
 changes:
-  added: []
+  added:
+    - timestamp: '2026-12-03T00:00:00Z'
+      title: Add GET /v1/connection-points/did-methods and /v1/payment-gateways/did-methods
+      description: >-
+        Both routes answer with this gateway's DID domain and the DID method a new pairing
+        should use: did_host, did_host_is_local (loopback, private, link-local, shared
+        100.64.0.0/10 or an mDNS .local name), did_host_is_loopback and recommended (peer when
+        did_host_is_local, else web). The Connection Point route needs gateways.view and the
+        payment gateway route payment_gateways.view, so a role that may add payment gateways
+        without viewing peer gateways can read it too.
+    - timestamp: '2026-12-03T00:00:00Z'
+      title: Report endpoint_is_local on every mediator response
+      description: >-
+        GET /v1/mediators, GET /v1/mediators/{id} and GET /v1/mediators/compatible carry
+        endpoint_is_local: whether the mediator's HTTP endpoint is localhost, a *.localhost name,
+        or a loopback, private, link-local or unique-local address, so it may fetch a did:web or
+        did:webvh document from a local DID domain. It is false when the endpoint can't be
+        resolved. A mediator directory entry takes it from the provided record a Connection
+        Point on that entry reuses, else from the entry's DID.
   changed:
     - timestamp: '2026-12-03T00:00:00Z'
       title: Refuse did:web and did:webvh on a loopback DID domain through a hosted mediator
       description: >-
         POST /v1/connection-points, POST /v1/gateways/connect-via-oob and POST
-        /v1/payment-gateways/connect-via-oob answer 400 did_method_unreachable for did:web and
-        did:webvh when the gateway's DID domain is loopback (localhost, 127.0.0.1) and a mediator
-        the new DIDs sign in to isn't local, before any DID or record is stored. Such a DID could
-        never sign in. Continue answers 502 instead of 409 mediator_access_refused when the mediator
-        can't resolve the sender's DID, since adding the DID to its allow list can't help.
+        /v1/payment-gateways/connect-via-oob answer 400 did_method_unreachable when did_method
+        is web or webvh, the gateway's DID domain is loopback (localhost, 127.0.0.1) and a
+        mediator the new DIDs sign in to isn't local, before any DID or record is stored. Such a
+        DID could never sign in. A missing did_method still means web, so such a call is refused,
+        not defaulted to did:peer. A private, shared or .local DID domain is never refused.
+    - timestamp: '2026-12-03T00:00:00Z'
+      title: Answer 502 on Continue when the mediator can't resolve the sender's DID
+      description: >-
+        POST /v1/connection-points/{id}/continue and POST /v1/gateways/{id}/continue answer 502,
+        not 409 mediator_access_refused, when the mediator answers 403 with its unpack failure
+        (e.p.message.unpack) for a sender key it could not get, since adding the DID to its allow
+        list can't help. The pairing stays paused. Any other 403 is still a 409.
   fixed:
     - timestamp: '2026-12-03T00:00:00Z'
-      title: Default Connection Points to did:peer on a gateway a hosted mediator can't reach
+      title: Start the dashboard pairing wizards on did:peer on a local DID domain
       description: >-
-        On a gateway whose DID domain is loopback, private, link-local, shared (100.64.0.0/10) or
-        an mDNS .local name, the pairing wizards default to did:peer, which
-        GET /v1/connection-points/did-methods now recommends. A hosted mediator can't fetch a
-        did:web or did:webvh document from such a domain, so the DID could never sign in to it.
-        Only a loopback DID domain refuses did:web and did:webvh, and only through a mediator that
-        isn't local; a mediator on the same network may still reach a private one.
+        The dashboard's Connection Point, gateway and payment gateway pairing wizards start on
+        the method the gateway recommends: did:peer on a loopback, private, link-local, shared or
+        .local DID domain, since a hosted mediator can't fetch a did:web or did:webvh document
+        from there. Their DID method field explains why, and on a loopback DID domain disables
+        did:web and did:webvh for a hosted mediator, which the API would refuse. The API itself
+        still defaults to did:web.
   removed: []
   security: []
   breaking: []

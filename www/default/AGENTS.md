@@ -3415,15 +3415,24 @@ to it over `fabric://`) shows the gateway's message.
 
 Create Connection Point (`gateway-create-connection-point/EnterDetailsStep.tsx`) and both
 Connect via OOB wizards (`gateway-add-via-oob/EnterDetailsStep.tsx`, gateway and payment) render
-**DID Method** with the shared `components/shared/DidMethodField.tsx`; the page reads
-`GET /connection-points/did-methods` once through `useDidMethodSupport` (`utils/didMethods.ts`).
-The response is `{ did_host, did_host_is_local, did_host_is_loopback, recommended }`. A did:web or
-did:webvh names a document the mediator has to fetch from `did_host`, so the field has two tiers:
+**DID Method** with the shared `components/shared/DidMethodField.tsx`; the page reads the DID
+method support once through `useDidMethodSupport(endpoint)` (`utils/didMethods.ts`), which returns
+`{ support, loading }`. The gateway wizards read `GET /connection-points/did-methods`
+(`CONNECTION_POINT_DID_METHODS`, the default); the payment wizard reads
+`GET /payment-gateways/did-methods` (`PAYMENT_GATEWAY_DID_METHODS`), gated by the payment gateways
+view permission, which answers the same. The response is `{ did_host, did_host_is_local,
+did_host_is_loopback, recommended }`. A did:web or did:webvh names a document the mediator has to
+fetch from `did_host`, so the field has two tiers:
 
-- **Default:** the step starts on the server's `recommended` (`defaultDidMethod`), which is `peer`
-  when `did_host_is_local` is true and `web` otherwise; the UI doesn't re-derive it from the flags.
-  When the request fails (an older gateway, or no access) it starts on **Web (did:web)** as before.
-  A method the user picked, or one saved before Back, is kept unless it is disabled.
+- **Loading:** until the request answers (`loading`, at most `DID_METHODS_TIMEOUT_MS`), the step
+  commits no default: the select shows "Checking which DID methods work here..." with
+  `aria-busy`, and **Next** (`wizard-next`) is disabled, so a fast Next can't save Web before the
+  recommendation arrives. A method the user picks meanwhile is kept.
+- **Default:** once it answers, the step starts on the server's `recommended` (`defaultDidMethod`),
+  which is `peer` when `did_host_is_local` is true and `web` otherwise; the UI doesn't re-derive it
+  from the flags. Only when the request failed (an older gateway, no access, a timeout or another
+  shape) does it start on **Web (did:web)**, as before. A method the user picked, or one saved
+  before Back, is kept unless it is disabled.
 - **Loopback** (`did_host_is_loopback`: `localhost`, `*.localhost`, `127/8`, `::1`, or the
   unspecified `0.0.0.0` and `::`; the API refuses did:web and did:webvh with a hosted mediator):
   when the chosen mediator has
@@ -3448,7 +3457,7 @@ did:webvh names a document the mediator has to fetch from `did_host`, so the fie
 
 | Element | Test id |
 | --- | --- |
-| DID method select | `connection-point-did-method-select` (Create Connection Point), `wizard-oob-did-method-select` (both OOB wizards) |
+| DID method select | `connection-point-did-method-select` (Create Connection Point), `wizard-oob-did-method-select` (both OOB wizards); value `""` while loading |
 | Reason (both tiers) | `did-method-local-host-reason` |
 
 ### Mediator access step

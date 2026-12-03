@@ -24,6 +24,8 @@ interface EnterDetailsStepProps {
   initialDidMethod?: string;
   /** Where this gateway's DIDs live; `null` when unknown. */
   didMethodSupport?: DidMethodSupport | null;
+  /** `didMethodSupport` is still loading: no default yet, and Next waits for it. */
+  didMethodLoading?: boolean;
   /** Whether the selected mediator is on a local host. */
   mediatorEndpointIsLocal?: boolean;
 }
@@ -45,6 +47,7 @@ const EnterDetailsStep: React.FC<EnterDetailsStepProps> = ({
   initialExpirySeconds,
   initialDidMethod = '',
   didMethodSupport = null,
+  didMethodLoading = false,
   mediatorEndpointIsLocal = false,
 }) => {
   const [gateways, setGateways] = useState<Gateway[]>([]);
@@ -53,7 +56,12 @@ const EnterDetailsStep: React.FC<EnterDetailsStepProps> = ({
   const [description, setDescription] = useState(initialDescription);
   const [secret, setSecret] = useState(initialSecret);
   const [pickedDidMethod, setPickedDidMethod] = useState(initialDidMethod);
-  const didMethod = effectiveDidMethod(pickedDidMethod, didMethodSupport, mediatorEndpointIsLocal);
+  const didMethod = effectiveDidMethod(
+    pickedDidMethod,
+    didMethodSupport,
+    mediatorEndpointIsLocal,
+    didMethodLoading
+  );
   const [expiryDateTime, setExpiryDateTime] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -105,6 +113,10 @@ const EnterDetailsStep: React.FC<EnterDetailsStepProps> = ({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+
+    // Next waits for the DID method support, so a default is never sent before the
+    // recommendation arrives; Enter must not get past that either.
+    if (didMethodLoading) return;
 
     if (!selectedGatewayId) {
       setError('Please select a gateway');
@@ -255,6 +267,7 @@ const EnterDetailsStep: React.FC<EnterDetailsStepProps> = ({
             value={didMethod}
             onChange={setPickedDidMethod}
             support={didMethodSupport}
+            loading={didMethodLoading}
             mediatorIsLocal={mediatorEndpointIsLocal}
             help="The DID method used to generate the identity for this connection point."
             labelClassName="form-label"
@@ -333,6 +346,7 @@ const EnterDetailsStep: React.FC<EnterDetailsStepProps> = ({
                 type="submit"
                 variant="primary"
                 size="md"
+                disabled={didMethodLoading}
                 iconEnd={<i className="fas fa-arrow-right"></i>}
                 data-testid="wizard-next"
               >

@@ -322,6 +322,13 @@ mod tests {
         );
     }
 
+    /// The payment gateway family is outside the resource-path check, so its DID
+    /// methods route, which takes no id, is too.
+    #[test]
+    fn the_payment_gateway_did_methods_route_is_outside_the_resource_path_check() {
+        assert_eq!(classify_resource_path("/api/v1/payment-gateways/did-methods"), PathScope::Unscoped);
+    }
+
     /// The connect API and the grants by binding are a family a tenant's token
     /// may use, each handler enforcing the surface; the vault's other routes
     /// stay closed to a resource-scoped token for writes, as before. The
