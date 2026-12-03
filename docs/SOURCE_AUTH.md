@@ -1983,11 +1983,9 @@ callers together can still fill the Access Point reservation and the shared part
 is the only other bound on how fast presentations arrive. The refusals are counted in
 [`agent_gateway_vp_presentation_refused_total`](OBSERVABILITY.md#presentation-refusal-metrics).
 
-The gateway issues no presentation challenge. A gateway whose `issuer_config.json` still sets
-`is_vp_challenge_required` to `true` refuses every agent presentation (VP identities and STS VP
-subject tokens), as it did while the setting was read, and logs one warning at startup. Once the
-setting is removed and the gateway restarted, it accepts presentations that pass the receiver,
-lifetime, proof format and replay checks.
+The gateway issues no presentation challenge and does not read `is_vp_challenge_required`; a
+leftover value in `issuer_config.json` is ignored. It accepts presentations (VP identities and STS
+VP subject tokens) that pass the receiver, lifetime, proof format and replay checks.
 
 ### `from_api_key` on the inbound slot
 
