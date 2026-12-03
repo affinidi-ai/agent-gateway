@@ -966,7 +966,8 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
   picker: `ApiKey` for API key secrets, `Token` for a Bearer header, otherwise `General`) and
   Value (hidden unless **Show the value you entered** is checked, with **Generate**; shown, it is
   a textarea, so a pasted certificate keeps its line breaks, which a password input drops), and sends
-  `POST /secrets/new` with the surface's `tenant_id` when the surface belongs to a tenant, so a
+  `POST /secrets/new`, with every field locked until it answers so the secret created is the one
+  shown, and with the surface's `tenant_id` when the surface belongs to a tenant, so a
   tenant picker offers the new secret. On success it selects the new `secret_id` in that picker
   (the Metadata Injection menu writes `$SECRET:<secret_id>`); a refused create keeps the dialog
   open with the gateway's message (`<testId>-dialog-error`). After `CREATE_TIMEOUT_MS` (30 s)
@@ -1006,7 +1007,9 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
   marks a stored secret "(not found)" only once the list was read. A read on focus or after a
   create that fails keeps the list on screen; Refresh and **Try again** report a failure as before.
   A read after a failed or refused one keeps that status until it succeeds, never going back to
-  loading, so **Add secret** and an open dialog stay mounted; **Try again** is disabled while it runs.
+  loading, so **Add secret** and an open dialog stay mounted; in every picker **Try again** is
+  disabled while its read runs (`SecretListLead` takes the list's `refreshing`). Playwright covers
+  the flow in `ui-tests/specs/secret-in-place.spec.ts`.
 - **Tenant-aware pickers.** A surface's tenant (`tenantId` in `SurfaceMetaContext`, from the stored
   surface's `tenant_id`; `null` is appliance-wide, absent while creating) decides what the credential
   provider pickers (`TargetAuthProviderSelect`, `TransitCredentialBindingSection`,

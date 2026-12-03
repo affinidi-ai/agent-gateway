@@ -330,6 +330,8 @@ describe('TargetAuthSecretField', () => {
       try {
         fireEvent.click(screen.getByTestId(`${dialog}-create-button`));
         expect(screen.getByTestId(`${dialog}-cancel-button`)).toBeDisabled();
+        expect(screen.getByTestId(`${dialog}-name`)).toBeDisabled();
+        expect(screen.getByTestId(`${dialog}-value`)).toBeDisabled();
         await act(async () => {
           jest.advanceTimersByTime(CREATE_TIMEOUT_MS);
         });
@@ -342,6 +344,7 @@ describe('TargetAuthSecretField', () => {
       );
       expect(screen.getByTestId(`${dialog}-cancel-button`)).not.toBeDisabled();
       expect(screen.getByTestId(`${dialog}-create-button`)).toBeDisabled();
+      expect(screen.getByTestId(`${dialog}-name`)).not.toBeDisabled();
       expect(get.mock.calls.length).toBeGreaterThan(reads);
       expect(onChange).not.toHaveBeenCalled();
     });

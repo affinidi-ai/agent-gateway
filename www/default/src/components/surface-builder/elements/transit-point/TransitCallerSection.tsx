@@ -61,6 +61,7 @@ const TransitCallerSection: React.FC<Props> = ({ config, alias, updateField, upd
   const {
     secrets,
     status: secretsStatus,
+    refreshing: refreshingSecrets,
     reload: reloadSecrets,
   } = useApiKeySecrets(choice === 'api_key');
   const strategies = useJwtStrategies(choice === 'jwt_bearer');
@@ -288,6 +289,7 @@ const TransitCallerSection: React.FC<Props> = ({ config, alias, updateField, upd
                     status={secretsStatus}
                     count={secrets.length}
                     onRetry={reloadSecrets}
+                    refreshing={refreshingSecrets}
                     testId="transit-point-caller-auth-secret"
                   />
                   <AddSecretAction

@@ -10,7 +10,12 @@ import SecretListLead from '../_shared/SecretListLead';
 
 const CustomMetadataPanel: React.FC<ConfigPanelProps> = ({ config, updateField, node }) => {
   const entries: Array<{ key: string; value: string; target?: string }> = config.entries || [];
-  const { secrets: allSecrets, status: secretsStatus, reload: reloadSecrets } = useSecretList();
+  const {
+    secrets: allSecrets,
+    status: secretsStatus,
+    refreshing: refreshingSecrets,
+    reload: reloadSecrets,
+  } = useSecretList();
   const secrets = splitByTenant(allSecrets, useSurfaceTenant()).offered;
   const [openSecretsIdx, setOpenSecretsIdx] = useState<number | null>(null);
 
@@ -153,6 +158,7 @@ const CustomMetadataPanel: React.FC<ConfigPanelProps> = ({ config, updateField, 
                     status={secretsStatus}
                     count={secrets.length}
                     onRetry={reloadSecrets}
+                    refreshing={refreshingSecrets}
                     testId="custom-metadata-secret"
                   />
                   {addSecret(idx)}

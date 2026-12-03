@@ -48,6 +48,7 @@ const ResponseAuthSection: React.FC<Props> = ({ endpoint, value, onChange }) => 
   const {
     secrets,
     status: secretsStatus,
+    refreshing: refreshingSecrets,
     reload: reloadSecrets,
   } = useApiKeySecrets(method === 'api_key');
   const {
@@ -202,6 +203,7 @@ const ResponseAuthSection: React.FC<Props> = ({ endpoint, value, onChange }) => 
                 status={secretsStatus}
                 count={secrets.length}
                 onRetry={reloadSecrets}
+                refreshing={refreshingSecrets}
                 testId={`${T}-secret`}
               />
               <AddSecretAction

@@ -35,7 +35,8 @@ function orTimeout<T>(request: Promise<T>): Promise<T | typeof TIMED_OUT> {
 
 /**
  * Creates a secret without leaving the page: name, secret ID (from the name until edited),
- * type and value. Keys pressed in it never reach the page's own shortcuts; Cmd/Ctrl+S creates.
+ * type and value, locked while a create is sent so what is created is what is shown. Keys
+ * pressed in it never reach the page's own shortcuts; Cmd/Ctrl+S creates.
  */
 export const NewSecretDialog: React.FC<NewSecretDialogProps> = ({
   testId,
@@ -159,101 +160,103 @@ export const NewSecretDialog: React.FC<NewSecretDialogProps> = ({
               from the list.
             </Alert>
           )}
-          <Form.Group className="mb-3" controlId={`${testId}-name`}>
-            <Form.Label className="fw-bold">
-              Name <span className="text-danger">*</span>
-            </Form.Label>
-            <Form.Control
-              autoFocus
-              value={name}
-              onChange={e => setName(e.target.value)}
-              placeholder="e.g. Billing API token"
-              data-testid={`${testId}-name`}
-            />
-          </Form.Group>
-          <Form.Group className="mb-3" controlId={`${testId}-id`}>
-            <Form.Label className="fw-bold">
-              Secret ID <span className="text-danger">*</span>
-            </Form.Label>
-            <Form.Control
-              value={effectiveId}
-              onChange={e => {
-                setSecretIdEdited(true);
-                setSecretId(e.target.value);
-              }}
-              data-testid={`${testId}-id`}
-            />
-            <Form.Text className="text-muted">
-              Surfaces refer to the secret by this ID. It can&apos;t be changed later.
-            </Form.Text>
-          </Form.Group>
-          <Form.Group className="mb-3" controlId={`${testId}-type`}>
-            <Form.Label className="fw-bold">Type</Form.Label>
-            <Form.Select
-              value={type}
-              onChange={e => {
-                typeTouchedRef.current = true;
-                setType(e.target.value);
-              }}
-              data-testid={`${testId}-type`}
-            >
-              {types.map(t => (
-                <option key={t} value={t}>
-                  {t}
-                </option>
-              ))}
-            </Form.Select>
-          </Form.Group>
-          <Form.Group controlId={`${testId}-value`}>
-            <Form.Label className="fw-bold">
-              Value <span className="text-danger">*</span>
-            </Form.Label>
-            <div className="d-flex gap-2 align-items-start">
-              {reveal ? (
-                <Form.Control
-                  as="textarea"
-                  rows={4}
-                  className="font-monospace"
-                  spellCheck={false}
-                  value={value}
-                  onChange={e => setValue(e.target.value)}
-                  placeholder="API key, password, token, certificate, etc."
-                  data-testid={`${testId}-value`}
-                />
-              ) : (
-                <Form.Control
-                  type="password"
-                  autoComplete="new-password"
-                  className="font-monospace"
-                  spellCheck={false}
-                  value={value}
-                  onChange={e => setValue(e.target.value)}
-                  placeholder="API key, password, token, etc."
-                  data-testid={`${testId}-value`}
-                />
-              )}
-              <Button
-                variant="outline-secondary"
-                onClick={() => setValue(generateSecretValue())}
-                data-testid={`${testId}-generate-button`}
-              >
-                Generate
-              </Button>
-            </div>
-            <Form.Check
-              className="mt-2 small"
-              id={`${testId}-reveal`}
-              label="Show the value you entered"
-              checked={reveal}
-              onChange={e => setReveal(e.target.checked)}
-              data-testid={`${testId}-reveal-checkbox`}
-            />
-            {!reveal && (
+          <fieldset disabled={saving} className="border-0 p-0 m-0">
+            <Form.Group className="mb-3" controlId={`${testId}-name`}>
+              <Form.Label className="fw-bold">
+                Name <span className="text-danger">*</span>
+              </Form.Label>
+              <Form.Control
+                autoFocus
+                value={name}
+                onChange={e => setName(e.target.value)}
+                placeholder="e.g. Billing API token"
+                data-testid={`${testId}-name`}
+              />
+            </Form.Group>
+            <Form.Group className="mb-3" controlId={`${testId}-id`}>
+              <Form.Label className="fw-bold">
+                Secret ID <span className="text-danger">*</span>
+              </Form.Label>
+              <Form.Control
+                value={effectiveId}
+                onChange={e => {
+                  setSecretIdEdited(true);
+                  setSecretId(e.target.value);
+                }}
+                data-testid={`${testId}-id`}
+              />
               <Form.Text className="text-muted">
-                To paste a value with line breaks, such as a certificate, show the value first.
+                Surfaces refer to the secret by this ID. It can&apos;t be changed later.
               </Form.Text>
-            )}
-          </Form.Group>
+            </Form.Group>
+            <Form.Group className="mb-3" controlId={`${testId}-type`}>
+              <Form.Label className="fw-bold">Type</Form.Label>
+              <Form.Select
+                value={type}
+                onChange={e => {
+                  typeTouchedRef.current = true;
+                  setType(e.target.value);
+                }}
+                data-testid={`${testId}-type`}
+              >
+                {types.map(t => (
+                  <option key={t} value={t}>
+                    {t}
+                  </option>
+                ))}
+              </Form.Select>
+            </Form.Group>
+            <Form.Group controlId={`${testId}-value`}>
+              <Form.Label className="fw-bold">
+                Value <span className="text-danger">*</span>
+              </Form.Label>
+              <div className="d-flex gap-2 align-items-start">
+                {reveal ? (
+                  <Form.Control
+                    as="textarea"
+                    rows={4}
+                    className="font-monospace"
+                    spellCheck={false}
+                    value={value}
+                    onChange={e => setValue(e.target.value)}
+                    placeholder="API key, password, token, certificate, etc."
+                    data-testid={`${testId}-value`}
+                  />
+                ) : (
+                  <Form.Control
+                    type="password"
+                    autoComplete="new-password"
+                    className="font-monospace"
+                    spellCheck={false}
+                    value={value}
+                    onChange={e => setValue(e.target.value)}
+                    placeholder="API key, password, token, etc."
+                    data-testid={`${testId}-value`}
+                  />
+                )}
+                <Button
+                  variant="outline-secondary"
+                  onClick={() => setValue(generateSecretValue())}
+                  data-testid={`${testId}-generate-button`}
+                >
+                  Generate
+                </Button>
+              </div>
+              <Form.Check
+                className="mt-2 small"
+                id={`${testId}-reveal`}
+                label="Show the value you entered"
+                checked={reveal}
+                onChange={e => setReveal(e.target.checked)}
+                data-testid={`${testId}-reveal-checkbox`}
+              />
+              {!reveal && (
+                <Form.Text className="text-muted">
+                  To paste a value with line breaks, such as a certificate, show the value first.
+                </Form.Text>
+              )}
+            </Form.Group>
+          </fieldset>
         </Modal.Body>
         <Modal.Footer>
           <Button

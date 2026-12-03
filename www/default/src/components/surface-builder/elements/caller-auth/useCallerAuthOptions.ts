@@ -78,11 +78,12 @@ export function useApiKeySecrets(enabled: boolean): {
   secrets: ApiKeySecretOption[];
   loading: boolean;
   status: SecretListStatus;
+  refreshing: boolean;
   reload: () => void;
 } {
-  const { secrets, status, reload } = useSecretList(enabled);
+  const { secrets, status, refreshing, reload } = useSecretList(enabled);
   const sorted = useMemo(() => [...secrets].sort(apiKeyTypeFirst), [secrets]);
-  return { secrets: sorted, loading: status === 'loading', status, reload };
+  return { secrets: sorted, loading: status === 'loading', status, refreshing, reload };
 }
 
 /**

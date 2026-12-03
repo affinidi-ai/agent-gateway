@@ -33,7 +33,12 @@ const ManagedAgentAuthFullscreen: React.FC<ConfigPanelProps> = ({
 }) => {
   const authType: AuthType = (config.target_auth_type as AuthType) || 'bearer';
   const source = config.target_auth_source === 'provider' ? 'provider' : 'secret';
-  const { secrets, status: secretsStatus, reload: reloadSecrets } = useSecretList();
+  const {
+    secrets,
+    status: secretsStatus,
+    refreshing: refreshingSecrets,
+    reload: reloadSecrets,
+  } = useSecretList();
   const loadingSecrets = secretsStatus === 'loading';
   const selectedSecretUnlisted =
     !!config.target_auth_secret_id &&
@@ -210,6 +215,7 @@ const ManagedAgentAuthFullscreen: React.FC<ConfigPanelProps> = ({
                 status={secretsStatus}
                 count={secrets.length}
                 onRetry={reloadSecrets}
+                refreshing={refreshingSecrets}
                 testId="managed-agent-target-auth-secret"
               />
               <AddSecretAction

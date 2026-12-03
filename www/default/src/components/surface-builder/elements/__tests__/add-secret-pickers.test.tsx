@@ -235,6 +235,11 @@ describe('a secret list that cannot be read', () => {
       await screen.findByTestId('managed-agent-response-auth-secret-load-error')
     ).toHaveTextContent('Couldn’t load secrets.');
     expect(screen.queryByText(/No secrets configured yet/)).toBeNull();
+
+    get.mockReturnValue(new Promise(() => undefined));
+    const retry = screen.getByTestId('managed-agent-response-auth-secret-retry');
+    fireEvent.click(retry);
+    await waitFor(() => expect(retry).toBeDisabled());
   });
 
   it('is reported, not called empty, by the Transit Point caller key picker', async () => {

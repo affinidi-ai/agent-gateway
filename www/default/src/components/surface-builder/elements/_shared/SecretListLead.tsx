@@ -6,6 +6,8 @@ interface SecretListLeadProps {
   /** How many secrets the picker offers. */
   count: number;
   onRetry: () => void;
+  /** Whether a read is running, which disables Try again. */
+  refreshing: boolean;
   /** Prefix of the `-load-error`, `-retry` and `-denied` test ids. */
   testId: string;
 }
@@ -15,7 +17,13 @@ interface SecretListLeadProps {
  * secret exists yet, or that the list could not be read (with Try again) or was refused. A
  * failed or refused list is never reported as empty.
  */
-const SecretListLead: React.FC<SecretListLeadProps> = ({ status, count, onRetry, testId }) => {
+const SecretListLead: React.FC<SecretListLeadProps> = ({
+  status,
+  count,
+  onRetry,
+  refreshing,
+  testId,
+}) => {
   if (status === 'loading') return <>Loading secrets… </>;
   if (status === 'ready') {
     return <>{count === 0 ? 'No secrets configured yet. ' : 'Don’t see the one you need? '}</>;
@@ -29,6 +37,7 @@ const SecretListLead: React.FC<SecretListLeadProps> = ({ status, count, onRetry,
           className="btn btn-link p-0 align-baseline border-0"
           style={{ fontSize: 'inherit' }}
           onClick={onRetry}
+          disabled={refreshing}
           data-testid={`${testId}-retry`}
         >
           Try again

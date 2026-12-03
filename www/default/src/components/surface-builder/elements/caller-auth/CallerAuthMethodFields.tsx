@@ -51,6 +51,7 @@ const CallerAuthMethodFields: React.FC<CallerAuthMethodFieldsProps> = ({
     secrets: apiKeySecrets,
     loading: loadingApiKeySecrets,
     status: apiKeySecretsStatus,
+    refreshing: refreshingApiKeySecrets,
     reload: reloadApiKeySecrets,
   } = useApiKeySecrets(method === 'api_key');
   const { certificates, loading: loadingCertificates } = useCertificates(method === 'mtls');
@@ -452,6 +453,7 @@ const CallerAuthMethodFields: React.FC<CallerAuthMethodFieldsProps> = ({
                   status={apiKeySecretsStatus}
                   count={apiKeySecrets.length}
                   onRetry={reloadApiKeySecrets}
+                  refreshing={refreshingApiKeySecrets}
                   testId={`${idPrefix}-secret`}
                 />
                 <AddSecretAction
