@@ -4934,6 +4934,23 @@ impl FabricPayment<'_> {
         }
     }
 
+    /// Records that the request is being dispatched toward its Target: its
+    /// payment claim and its admitted presentations are kept from here, so an
+    /// aborted dispatch gives back neither and the mediator's redelivery cannot
+    /// reach the Target with them again. A failure before the Target still
+    /// gives both back through [`crate::proxy::handler::give_back`].
+    async fn dispatched(
+        &self,
+        receipt: Option<&crate::proxy::handler::agent_pay_gate::Receipt>,
+    ) {
+        if let Some(receipt) = receipt {
+            receipt.commit().await;
+        }
+        if self.redeliverable {
+            super::envelope_replay::dispatched(self.message);
+        }
+    }
+
     /// Puts the admitted request through the agent-pay payment gate.
     /// `Continue(None)` when it is free and `Continue(Some(receipt))` when it
     /// was paid for, which [`crate::proxy::handler::give_back`] revokes with
@@ -7172,9 +7189,9 @@ async fn process_charged_forward_request(
         ControlFlow::Continue(None) => {}
         ControlFlow::Break(answer) => return axum_response_to_forward_result(answer.into_response()).await,
     }
-    if let Some((receipt, _)) = gate_receipt.as_ref() {
-        receipt.commit().await;
-    }
+    fabric_payment
+        .dispatched(gate_receipt.as_ref().map(|(receipt, _)| receipt))
+        .await;
 
     // MCP shortcut: if we already have a persistent SSE session to this upstream
     // (established during a previous request that got 400), use it directly
@@ -9416,9 +9433,13 @@ async fn handle_a2a_proxy_forward(
                             return axum_response_to_forward_result(answer.into_response()).await;
                         }
                     }
-                    if let Some((receipt, _)) = gate_receipt.as_ref() {
-                        receipt.commit().await;
-                    }
+                    payment
+                        .dispatched(
+                            gate_receipt
+                                .as_ref()
+                                .map(|(receipt, _)| receipt),
+                        )
+                        .await;
                     let secrets_store = get_secrets_store();
                     crate::a2a_proxies::A2aProxyTargetAdapter::dispatch_message_send(
                         &proxy,
@@ -9913,9 +9934,13 @@ async fn handle_mcp_proxy_forward(
                     }
                     ControlFlow::Break(answer) => return axum_response_to_forward_result(answer.into_response()).await,
                 }
-                if let Some((receipt, _)) = gate_receipt.as_ref() {
-                    receipt.commit().await;
-                }
+                payment
+                    .dispatched(
+                        gate_receipt
+                            .as_ref()
+                            .map(|(receipt, _)| receipt),
+                    )
+                    .await;
                 // Use execute_mcp_request to apply all surface policies
                 // This ensures MCP channels have feature parity with A2A (timeout, retry, circuit breaker, mirroring)
                 let executed = crate::mcp_proxies::handlers::execute_mcp_request(
@@ -10663,6 +10688,26 @@ mod tests {
         let (status, body, _) = refused_admission(&payment).await;
 
         assert_eq!(status, 422);
+        assert!(body.contains(crate::protocols::extensions::PRESENTATION_RECEIVER_REFUSED), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_request_dispatched_toward_its_target_keeps_its_presentation_when_it_goes_unanswered() {
+        use crate::gateways::connection_points::envelope_replay;
+        let message = presentation_message(&format!("dispatched-{}", uuid::Uuid::new_v4()));
+        let surface = presentation_surface("a2a");
+        let presented = crate::identity::ssi::vp_replay::fresh_presented("did:example:holder");
+        let payment = payment_for(&message, &surface, &presented, true);
+
+        payment
+            .admit()
+            .await
+            .expect("the first delivery is admitted");
+        payment.dispatched(None).await;
+        envelope_replay::forget_unanswered(&message);
+        let (status, body, _) = refused_admission(&payment).await;
+
+        assert_eq!(status, 422, "the redelivery of a dispatched request reuses its presentation");
         assert!(body.contains(crate::protocols::extensions::PRESENTATION_RECEIVER_REFUSED), "{body}");
     }
 

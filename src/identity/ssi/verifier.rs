@@ -279,6 +279,32 @@ fn proof_domains(proof: &Value) -> Result<Vec<String>> {
     }
 }
 
+/// Refuses a later proof whose `domain` names other receivers than the holder
+/// proof's `holder_domains`, in any order: [`crate::identity::VpDomainRefusal::Missing`]
+/// when it names none, `Label` when it names a label, `Wrong` otherwise.
+fn check_same_receivers(
+    holder_domains: &[String],
+    domains: &[String],
+) -> Result<()> {
+    let holder_receivers: std::collections::BTreeSet<&String> = holder_domains
+        .iter()
+        .collect();
+    if holder_receivers == domains.iter().collect() {
+        return Ok(());
+    }
+    let refusal = if domains.is_empty() {
+        crate::identity::VpDomainRefusal::Missing
+    } else if domains.iter().any(|domain| {
+        domain.starts_with(crate::identity::vp_domain::VP_DOMAIN_LABEL_PREFIX)
+            || domain == crate::identity::vc_issuer::AUDIT_ONLY_VP_DOMAIN
+    }) {
+        crate::identity::VpDomainRefusal::Label
+    } else {
+        crate::identity::VpDomainRefusal::Wrong
+    };
+    Err(anyhow::Error::new(refusal).context("VP proofs name different receivers"))
+}
+
 /// Checks one VP proof's lifetime: its `expires`, or its `created` plus the VP lifetime when it
 /// has none, must not have passed.
 fn verify_vp_proof_lifetime(proof: &Value) -> Result<()> {
@@ -1041,11 +1067,14 @@ impl LocalVerifier {
         // Replay bindings come from the holder's proof. `proofs_of` guarantees
         // at least one, every proof's signature was verified above (one suite
         // per document), and the first is the holder proof in every shape the
-        // gateway produces or accepts. The caller checks the domains against
-        // the receivers it expects and refuses a challenge on any proof, since
-        // this gateway issues none.
-        let proof = &proofs[0];
-        let domains = proof_domains(proof)?;
+        // gateway produces or accepts. Every proof must name the same receivers
+        // as the first, so the caller's check of those domains covers them all.
+        // The caller also refuses a challenge on any proof, since this gateway
+        // issues none.
+        let domains = proof_domains(&proofs[0])?;
+        for proof in &proofs[1..] {
+            check_same_receivers(&domains, &proof_domains(proof)?)?;
+        }
         let challenge = proofs
             .iter()
             .find_map(|proof| proof.get("challenge"))
@@ -2425,6 +2454,48 @@ mod tests {
                 .await
                 .unwrap_or_else(|e| panic!("both proofs are signed by the holder: {e}"));
             assert_eq!(result.challenge.as_deref(), Some(read));
+        }
+    }
+
+    /// Every signed proof must name the holder proof's receivers, so a later
+    /// proof cannot name none, a label or another receiver past the caller's
+    /// check of the first proof's domain.
+    #[tokio::test]
+    async fn refuses_a_later_proof_that_names_other_receivers() {
+        use crate::identity::VpDomainRefusal;
+
+        let f = fixture().await;
+        let ours = "did:web:receiver.example";
+        for (second, outcome) in [
+            (Some(ours), None),
+            (None, Some(VpDomainRefusal::Missing)),
+            (Some("urn:agent-gateway:label:answer"), Some(VpDomainRefusal::Label)),
+            (Some(crate::identity::vc_issuer::AUDIT_ONLY_VP_DOMAIN), Some(VpDomainRefusal::Label)),
+            (Some("did:web:other.example"), Some(VpDomainRefusal::Wrong)),
+        ] {
+            let (mut vp, holder_key, holder_vm, _) = unsigned_trust_agent_presentation().await;
+            let first = trust_agent_proof(&vp, &holder_key, &holder_vm, None, Some(ours));
+            let later = trust_agent_proof(&vp, &holder_key, &holder_vm, None, second);
+            vp["proof"] = json!([first, later]);
+
+            let result = f
+                .verifier
+                .verify_vp(&vp)
+                .await;
+            match outcome {
+                None => assert_eq!(
+                    result
+                        .unwrap_or_else(|e| panic!("{second:?}: {e:#}"))
+                        .domains,
+                    vec![ours.to_string()]
+                ),
+                Some(refusal) => {
+                    let error = result
+                        .err()
+                        .expect("a later proof naming other receivers is refused");
+                    assert_eq!(error.downcast_ref::<VpDomainRefusal>(), Some(&refusal), "{second:?}: {error:#}");
+                }
+            }
         }
     }
 

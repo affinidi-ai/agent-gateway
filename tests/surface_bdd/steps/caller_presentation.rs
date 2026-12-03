@@ -409,8 +409,9 @@ async fn caller_sends_presentation_of_own_credential_asserting_did(
     world: &mut SurfaceWorld,
     asserted_did: String,
 ) {
+    let receiver = access_point_origin(world).await;
     let presentation = presentation_signer(world)
-        .present_own_credential()
+        .present_own_credential_addressed_to(&receiver)
         .await;
     send_json_request_and_record(world, message_with_presentation(&asserted_did, &presentation), vec![]).await;
 }

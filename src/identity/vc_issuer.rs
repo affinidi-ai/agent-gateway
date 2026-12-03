@@ -282,8 +282,9 @@ pub struct VCIssuerConfig {
 }
 
 /// Whether a stored `issuer_config.json` still sets `is_vp_challenge_required`
-/// to `true`, a setting the gateway no longer reads.
-fn challenge_setting_ignored(content: &str) -> bool {
+/// to `true`. The gateway issues no challenge, so it keeps refusing every
+/// agent presentation until the setting is removed.
+fn challenge_still_required(content: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(content).is_ok_and(|saved| {
         saved
             .get("is_vp_challenge_required")
@@ -317,6 +318,10 @@ pub struct AgentIdentityResponse {
 
 /// VC Issuer for agent identities
 pub struct VCIssuer {
+    /// Set while the stored `issuer_config.json` sets `is_vp_challenge_required`
+    /// to `true`: every agent presentation is refused, as it was while the
+    /// setting was read, until the operator removes it.
+    presentations_refused: bool,
     config: Arc<RwLock<VCIssuerConfig>>,
     identity_store: Arc<dyn IdentityStore>,
     did_cache: Arc<RwLock<Option<Arc<crate::gateways::did_cache::DIDCache>>>>,
@@ -433,6 +438,19 @@ impl VCIssuer {
         // Ensure storage directory exists
         tokio::fs::create_dir_all(&storage_path).await?;
 
+        let presentations_refused = read_issuer_file(&storage_path.join("issuer_config.json"))
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|content| challenge_still_required(&content));
+        if presentations_refused {
+            warn!(
+                "issuer_config.json sets is_vp_challenge_required to true: every agent presentation is refused, as \
+                 before, because this gateway issues no challenge. Remove the setting to accept presentations that \
+                 pass the receiver, lifetime, proof format and replay checks"
+            );
+        }
+
         // Load or generate proxy DID and keys
         let config = Self::load_or_create_config(storage_path.clone(), proxy_domain).await?;
         let config = Arc::new(RwLock::new(config));
@@ -453,6 +471,7 @@ impl VCIssuer {
         let verifier: Arc<dyn Verifier> = Arc::new(LocalVerifier::new(resolver_client));
 
         Ok(Self {
+            presentations_refused,
             config,
             identity_store,
             did_cache: Arc::new(RwLock::new(None)),
@@ -1472,14 +1491,6 @@ impl VCIssuer {
     ) -> Result<VCIssuerConfig> {
         use crate::storage::file_lock::LockOutcome;
 
-        if let Ok(Some(content)) = read_issuer_file(&storage_path.join("issuer_config.json")).await
-            && challenge_setting_ignored(&content)
-        {
-            warn!(
-                "issuer_config.json sets is_vp_challenge_required to true, which is ignored: agent presentations are \
-                 accepted after the receiver, lifetime, proof format and replay checks"
-            );
-        }
         if let Some(config) = Self::load_published_config(&storage_path).await? {
             return Ok(config);
         }
@@ -2557,11 +2568,16 @@ impl VCIssuer {
     /// Verifies a presentation's signatures and lifetime without checking who
     /// it is addressed to; the caller must call [`check_presentation_audience`]
     /// before relying on it. A presentation carrying a `challenge` is refused,
-    /// since this gateway issues none.
+    /// since this gateway issues none, and so is every presentation while the
+    /// stored configuration still requires one.
     pub async fn verify_agent_presentation_unaddressed(
         &self,
         vp_input: &str,
     ) -> Result<VerifiedAgentPresentation> {
+        anyhow::ensure!(
+            !self.presentations_refused,
+            "Agent presentations are refused while issuer_config.json sets is_vp_challenge_required to true"
+        );
         let vp: serde_json::Value = serde_json::from_str(vp_input).context("Failed to parse VP as JSON")?;
 
         let result = self
@@ -5900,8 +5916,67 @@ mod tests {
         assert_eq!(saved.proxy_did, "did:web:gateway.example.com");
     }
 
+    #[tokio::test]
+    async fn a_stored_challenge_requirement_keeps_refusing_every_presentation() {
+        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to_its_gateway().await;
+        let storage = tempfile::tempdir().unwrap();
+        let path = storage
+            .path()
+            .join("issuer_config.json");
+        let created = VCIssuer::new(storage.path(), "example.com", Arc::new(MockIdentityStore::new()), None, None)
+            .await
+            .unwrap();
+        drop(created);
+        let mut saved: serde_json::Value = serde_json::from_str(
+            &read_issuer_file(&path)
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        saved["is_vp_challenge_required"] = json!(true);
+        write_issuer_file(&path, &saved.to_string())
+            .await
+            .unwrap();
+
+        let restarted = VCIssuer::new(storage.path(), "example.com", Arc::new(MockIdentityStore::new()), None, None)
+            .await
+            .unwrap();
+        let error = restarted
+            .verify_agent_presentation_unaddressed(
+                &signed
+                    .presentation
+                    .to_string(),
+            )
+            .await
+            .expect_err("a stored challenge requirement refuses every presentation");
+        assert_eq!(
+            error.to_string(),
+            "Agent presentations are refused while issuer_config.json sets is_vp_challenge_required to true"
+        );
+
+        saved
+            .as_object_mut()
+            .unwrap()
+            .remove("is_vp_challenge_required");
+        write_issuer_file(&path, &saved.to_string())
+            .await
+            .unwrap();
+        let cleared = VCIssuer::new(storage.path(), "example.com", Arc::new(MockIdentityStore::new()), None, None)
+            .await
+            .unwrap();
+        cleared
+            .verify_agent_presentation_unaddressed(
+                &signed
+                    .presentation
+                    .to_string(),
+            )
+            .await
+            .expect("with the setting removed the presentation verifies");
+    }
+
     #[test]
-    fn only_a_stored_challenge_setting_of_true_is_reported_as_ignored() {
+    fn only_a_stored_challenge_setting_of_true_still_requires_a_challenge() {
         let config = |extra: serde_json::Value| {
             let mut saved = json!({"proxy_did": "did:web:gateway.example.com", "signing_key": {"kty": "OKP"}});
             if let (Some(saved), Some(extra)) = (saved.as_object_mut(), extra.as_object()) {
@@ -5910,10 +5985,10 @@ mod tests {
             saved.to_string()
         };
 
-        assert!(challenge_setting_ignored(&config(json!({"is_vp_challenge_required": true}))));
-        assert!(!challenge_setting_ignored(&config(json!({"is_vp_challenge_required": false}))));
-        assert!(!challenge_setting_ignored(&config(json!({}))));
-        assert!(!challenge_setting_ignored("not json"));
+        assert!(challenge_still_required(&config(json!({"is_vp_challenge_required": true}))));
+        assert!(!challenge_still_required(&config(json!({"is_vp_challenge_required": false}))));
+        assert!(!challenge_still_required(&config(json!({}))));
+        assert!(!challenge_still_required("not json"));
     }
 
     #[tokio::test]

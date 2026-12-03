@@ -1837,7 +1837,10 @@ peer receives over Fabric](#what-a-peer-receives-over-fabric)).
 | Token exchange ([`STS.md`](STS.md)) | The gateway DID, the `id` of its stored DID document and the DIDs that document also names it by (`alsoKnownAs`) | `invalid_grant` |
 
 A missing `domain`, a reserved label and another receiver are all refused there, and so is a
-`domain` array with any value that is neither a DID nor an http(s) origin. The audit-only value
+`domain` array with any value that is neither a DID nor an http(s) origin. The receivers checked
+are the first proof's: every other proof on the presentation must name the same ones, in any
+order, or the presentation fails verification and is refused, wherever it is verified, as a
+missing, label or wrong `domain`, by what that proof names. The audit-only value
 `urn:affinidi:audit-only` is refused as a reserved label at every site, Fabric included, so an
 audit-log copy refuses the request at an A2A or AP2 Access Point too. At an Access Point the
 refusals that refuse the request are a `domain` that names no expected receiver, a presentation
@@ -1926,9 +1929,10 @@ presentation to send it again. A proxy Target
 (`proxy://`, the owned modern MCP proxy, `a2a-proxy://`) keeps the claim when its backend refuses
 the connection; only an open circuit breaker releases it on the `proxy://` and owned MCP paths, and
 `a2a-proxy://` never does. A Fabric message admitted but never
-answered releases it too, even if the Target was already called (a dispatch aborted on a
-reconnect), and is accepted again on redelivery; a framed Fabric stream is not
-redelivered, so this does not apply to it. Refusals at an Access Point and on a Fabric request
+answered (a dispatch aborted on a reconnect) releases it too, and is accepted again on
+redelivery, unless its request was already being dispatched toward the Target: from that point,
+where its payment claim is kept as well, the claim stays and the redelivery is refused as a
+repeat. A framed Fabric stream is not redelivered, so this does not apply to it. Refusals at an Access Point and on a Fabric request
 or answer are `request_rejected` audit records (reason `extension_rejected`), except a Fabric
 answer's refusals other than a repeat, which are `identity_binding_failed` records; the token
 exchange logs and counts them only.
@@ -1974,10 +1978,11 @@ callers together can still fill the Access Point reservation and the shared part
 is the only other bound on how fast presentations arrive. The refusals are counted in
 [`agent_gateway_vp_presentation_refused_total`](OBSERVABILITY.md#presentation-refusal-metrics).
 
-Accepted risk: the gateway ignores `is_vp_challenge_required`. A gateway whose
-`issuer_config.json` sets it to `true` now accepts agent presentations (VP identities and STS VP
-subject tokens) that pass the receiver, lifetime, proof format and replay checks, and logs one
-warning at startup. Refusing them takes a surface or gateway policy.
+The gateway issues no presentation challenge. A gateway whose `issuer_config.json` still sets
+`is_vp_challenge_required` to `true` refuses every agent presentation (VP identities and STS VP
+subject tokens), as it did while the setting was read, and logs one warning at startup. Once the
+setting is removed and the gateway restarted, it accepts presentations that pass the receiver,
+lifetime, proof format and replay checks.
 
 ### `from_api_key` on the inbound slot
 

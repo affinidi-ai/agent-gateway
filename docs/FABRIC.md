@@ -293,8 +293,9 @@ binding VP nor a raw identity extension.
 Each presentation on a Fabric request is also used once: the receiving gateway claims it at
 admission, before the payment charge, and a repeat, or a proof format that cannot be keyed, is
 refused with `422`. A Fabric message admitted but never answered releases its claim, so the
-mediator's redelivery is accepted; a framed stream is not redelivered, so its claim is not held
-for that. The claim records are in memory, one set per node, and are not part of the single-use
+mediator's redelivery is accepted, unless its request was already being dispatched toward the
+Target, after which the claim stays and the redelivery is refused; a framed stream is not
+redelivered, so its claim is not held for that. The claim records are in memory, one set per node, and are not part of the single-use
 store's `dynamodb` backend. See
 [Identity presentation receiver and single
 use](SOURCE_AUTH.md#identity-presentation-receiver-and-single-use).

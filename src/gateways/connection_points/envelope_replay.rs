@@ -421,6 +421,19 @@ pub fn hold_admission(
 
 /// Lets `message`, now answered, keep its admitted presentations recorded.
 pub fn answered(message: &ReceivedMessage) {
+    keep_admission(message);
+}
+
+/// Lets `message`, whose request is being dispatched toward its Target, keep
+/// its admitted presentations recorded, so [`forget_unanswered`] after an
+/// abort no longer releases them and the redelivery cannot reach the Target
+/// with them again. A request that fails before the Target still gives them
+/// back through its own admission.
+pub fn dispatched(message: &ReceivedMessage) {
+    keep_admission(message);
+}
+
+fn keep_admission(message: &ReceivedMessage) {
     if let Ok(sender) = sender_of(message) {
         take_admission(sender, message);
     }

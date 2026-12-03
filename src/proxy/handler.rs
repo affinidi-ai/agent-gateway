@@ -8005,6 +8005,7 @@ async fn proxy_charged_request(
                                 }
                             }),
                         mcp_metadata_context,
+                        onward: &onward,
                     };
                     presentation
                         .sign()
@@ -18383,6 +18384,9 @@ struct TargetPresentation<'a> {
     channel_name: &'a str,
     meta_field_to_strip: Option<String>,
     mcp_metadata_context: crate::mcp::meta::McpMetadataContext,
+    /// The trace the request is sent under, whose `traceparent` an MCP body's
+    /// metadata names on every attempt.
+    onward: &'a crate::proxy::trace::SentTrace,
 }
 
 impl TargetPresentation<'_> {
@@ -18415,10 +18419,18 @@ impl TargetPresentation<'_> {
         )
     }
 
-    /// A newly signed VP, and the body before the VP carrying it.
+    /// A newly signed VP, and the body before the VP carrying it, its MCP
+    /// metadata naming the onward `traceparent` as the first attempt's did.
     async fn signed_again(&self) -> anyhow::Result<(String, bytes::Bytes)> {
         let vp_jwt = self.sign().await?;
         let body = self.inject(&vp_jwt)?;
+        let body = match self.protocol {
+            crate::config::ChannelProtocol::Mcp => self
+                .onward
+                .mcp_body(&body)
+                .map_or(body, Into::into),
+            _ => body,
+        };
         Ok((vp_jwt, body))
     }
 }
@@ -29428,6 +29440,24 @@ mod fabric_send_tests {
             Self { peer, target, issuer_dir }
         }
 
+        /// An MCP surface that signs a presentation of the agent named in each
+        /// request's `_meta` into the request to its Target; it retries once.
+        async fn mcp(answers: Vec<crate::delegation_vault::revocation::tests::Answer>) -> Self {
+            let target = crate::delegation_vault::revocation::tests::RecordingServer::start_answering(answers).await;
+            let endpoint = format!("{}/mcp", target.origin());
+            let mut peer = fabric_peer_fronted_by(200, json!({}), |_| {
+                json!({
+                    "surface_id": "retrying-mcp", "name": "Retrying MCP",
+                    "access_point": {"listen_address": "https://gateway.example", "route": "/mcp", "protocol": "mcp"},
+                    "target": {"endpoint": endpoint, "networking": {"retry":
+                        {"max_attempts": 1, "initial_backoff_ms": 1, "retryable_status_codes": [503]}}}
+                })
+            })
+            .await;
+            let issuer_dir = Some(with_request_agent_identity(&mut peer).await);
+            Self { peer, target, issuer_dir }
+        }
+
         /// Sends an A2A message carrying an agent identity; the status answered.
         async fn send(&self) -> axum::http::StatusCode {
             let request = axum::http::Request::builder()
@@ -29436,6 +29466,29 @@ mod fabric_send_tests {
                 .header("content-type", "application/json")
                 .body(axum::body::Body::from(message_with_agent_identity().to_string()))
                 .unwrap();
+            self.answer(request).await
+        }
+
+        /// Sends the MCP request `body` to the surface; the status answered.
+        async fn send_mcp(
+            &self,
+            body: &serde_json::Value,
+        ) -> axum::http::StatusCode {
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .header("mcp-protocol-version", crate::mcp::MCP_LEGACY_VERSION)
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap();
+            self.answer(request).await
+        }
+
+        async fn answer(
+            &self,
+            request: axum::http::Request<axum::body::Body>,
+        ) -> axum::http::StatusCode {
             match Box::pin(super::proxy_handler_with_mcp_runtime(
                 "127.0.0.1:12345"
                     .parse()
@@ -29507,6 +29560,50 @@ mod fabric_send_tests {
             body
         };
         assert_eq!(without_presentation(&sent[0]), without_presentation(&sent[1]));
+    }
+
+    /// A retry of an MCP request carries a newly signed presentation in
+    /// metadata that names the onward `traceparent`, as the first attempt's
+    /// does, never the one the caller sent.
+    #[test]
+    fn an_mcp_retry_keeps_the_onward_traceparent_in_its_metadata() {
+        run_on_large_stack(mcp_retry_keeps_the_onward_traceparent_in_its_metadata());
+    }
+
+    async fn mcp_retry_keeps_the_onward_traceparent_in_its_metadata() {
+        use crate::identity::test_helpers::presentation_proof_values;
+        const CALLER_TRACEPARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+        let retrying = RetryingTarget::mcp(target_answered_after_a_retry()).await;
+        let request = json!({"jsonrpc": "2.0", "id": "m-1", "method": "tools/list", "params": {"_meta": {
+            "agentIdentity": {"cloudProvider": "local", "model": "gpt-4"},
+            "traceparent": CALLER_TRACEPARENT
+        }}});
+
+        assert_eq!(
+            retrying
+                .send_mcp(&request)
+                .await,
+            axum::http::StatusCode::OK
+        );
+
+        let sent: Vec<serde_json::Value> = retrying
+            .bodies()
+            .iter()
+            .map(|body| serde_json::from_str(body).unwrap())
+            .collect();
+        assert_eq!(sent.len(), 2, "one retry");
+        let traceparents: Vec<_> = sent
+            .iter()
+            .map(|body| body["params"]["_meta"]["traceparent"].clone())
+            .collect();
+        assert!(traceparents[0].is_string(), "{traceparents:?}");
+        assert_ne!(traceparents[0], json!(CALLER_TRACEPARENT), "the first attempt names the onward trace");
+        assert_eq!(traceparents[1], traceparents[0], "the retry names the same onward trace");
+        let proofs: Vec<_> = sent
+            .iter()
+            .map(presentation_proof_values)
+            .collect();
+        assert_ne!(proofs[0], proofs[1], "the retry carries a newly signed presentation");
     }
 
     /// A retried request that carries no presentation is sent again as it was.

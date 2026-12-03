@@ -96,18 +96,18 @@ changes:
         saved. Migration: remove the field from automation that sets it; relayed presentations
         with no `domain`, or naming another receiver, are refused on every connection.
     - timestamp: '2026-12-01T12:00:00Z'
-      title: Ignore is_vp_challenge_required and remove the presentation challenge store
+      title: Retire is_vp_challenge_required and remove the presentation challenge store
       description: >-
         A gateway whose `issuer_config.json` set `is_vp_challenge_required` to `true` refused every
         agent Verifiable Presentation, since it never issued a challenge to present. The gateway
-        now ignores the setting and keeps no `vp_challenges` store, and accepts a presentation
-        that passes the receiver (`domain`), lifetime, proof format and replay checks. A
-        presentation that carries a `challenge` is refused, because no challenge it names was
-        issued by this gateway. An `issuer_config.json` that still has the setting loads, and one
-        that sets it to `true` logs one warning at startup saying it is ignored. A leftover
-        `vp_challenges` folder is not read and can be deleted. Migration: a gateway that relied
-        on the setting to refuse agent presentations must refuse them in a surface or gateway
-        policy.
+        keeps no `vp_challenges` store, and accepts a presentation that passes the receiver
+        (`domain`), lifetime, proof format and replay checks. A presentation that carries a
+        `challenge` is refused, because no challenge it names was issued by this gateway. An
+        `issuer_config.json` that still sets the setting to `true` keeps refusing every agent
+        presentation, as before, and logs one warning at startup saying so. A leftover
+        `vp_challenges` folder is not read and can be deleted. Migration: to accept agent
+        presentations, remove `is_vp_challenge_required` from `issuer_config.json` and restart;
+        to keep refusing them, refuse them in a surface or gateway policy before removing it.
     - timestamp: '2026-11-30T19:00:00Z'
       title: Refuse agent presentations signed in a format with no fixed signature encoding
       description: >-
@@ -133,7 +133,8 @@ changes:
         aliases at the token exchange. A
         missing domain, a reserved label (a `urn:agent-gateway:label:` value, or
         `urn:affinidi:audit-only`, which marks a copy taken from the VP Audit Log), a value that
-        is not a DID or an http(s) origin, or another receiver refuses the request with 422 at an
+        is not a DID or an http(s) origin, or another receiver, on any proof of the presentation
+        (every proof must name the same receivers as the first), refuses the request with 422 at an
         Access Point, A2A and AP2 included, and a token exchange with `invalid_grant` ("VP
         subject_token does not name this gateway as its receiver"). Over Fabric every presentation, from any issuer, must name the
         receiving Connection Point DID: a missing, foreign or label domain refuses the request with
@@ -189,7 +190,9 @@ changes:
         before serving it (no live capability offer, or a surface that serves legacy MCP only) or
         the message could not be handed to the mediator, or a request whose credential
         delegation could not continue was answered 503 before forwarding, paid or not), and after
-        a Fabric message redelivered unanswered; a second delivery of the same message neither
+        a Fabric message redelivered unanswered before its request was dispatched toward the
+        Target (once dispatched, its presentation stays used, as its payment does, so the
+        redelivery cannot reach the Target with it again); a second delivery of the same message neither
         keeps nor gives back what the first admitted. Records and their limits are kept in each
         node's memory: 250,000 records, of which 50,000 are reserved for Access Points and 25,000
         each for Fabric requests, Fabric answers and the token exchange, the rest shared, so a
