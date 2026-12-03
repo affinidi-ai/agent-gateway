@@ -215,6 +215,9 @@ fn transit_point_json(
         transit_point_json["managed_identity"] = serde_json::json!({ "type": "from_mtls" });
         transit_point_json["identity_injection"] = serde_json::json!({ "inject_vp": true });
     }
+    if transit_point.workload_binding {
+        transit_point_json["workload_binding"] = serde_json::json!({ "enabled": true });
+    }
     if !transit_point
         .trust_check_list
         .is_empty()

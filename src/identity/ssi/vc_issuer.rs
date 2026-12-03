@@ -16,9 +16,13 @@ use ssi_json_ld::IriBuf;
 use tokio::sync::RwLock;
 
 use crate::identity::VCIssuerConfig;
-use crate::identity::ssi::context::{CTX_AGENT_IDENTITY_V1_URL, create_signature_environment};
+use crate::identity::ssi::context::{
+    CTX_AGENT_IDENTITY_URL, CTX_WORKLOAD_ATTESTATION_URL, create_signature_environment,
+};
 
 pub const VC_LIFETIME_DAYS: i64 = 365;
+pub const AGENT_IDENTITY_CREDENTIAL_TYPE: &str = "AgentIdentityCredential";
+pub const WORKLOAD_ATTESTATION_CREDENTIAL_TYPE: &str = "WorkloadAttestationCredential";
 pub const DEFAULT_SIGNING_KEY_ID: &str = "key-2";
 
 pub struct AgentIdentity<'a> {
@@ -61,20 +65,28 @@ pub fn build_agent_identity_credential(
     agent: &AgentIdentity<'_>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Value> {
-    // The structured workload binding when present, the flat identity fields
-    // otherwise.
-    let mut credential_subject = if let Some(ref binding) = agent.workload_binding {
-        json!({
-            "id": agent.did.as_ref(),
-            "workloadBinding": binding,
-        })
+    // A workload binding is an attestation of one request, issued under its own
+    // type and context; the flat identity fields describe the agent alone.
+    let (mut credential_subject, credential_type, context_url) = if let Some(ref binding) = agent.workload_binding {
+        (
+            json!({
+                "id": agent.did.as_ref(),
+                "workloadBinding": binding,
+            }),
+            WORKLOAD_ATTESTATION_CREDENTIAL_TYPE,
+            CTX_WORKLOAD_ATTESTATION_URL,
+        )
     } else {
         let identity_json =
             serde_json::to_value(&*agent.identity_fields).context("Failed to serialize identity fields")?;
-        json!({
-            "id": agent.did.as_ref(),
-            "identityFields": identity_json,
-        })
+        (
+            json!({
+                "id": agent.did.as_ref(),
+                "identityFields": identity_json,
+            }),
+            AGENT_IDENTITY_CREDENTIAL_TYPE,
+            CTX_AGENT_IDENTITY_URL,
+        )
     };
     if let Some(name) = agent.display_name.as_deref() {
         credential_subject["name"] = json!(name);
@@ -83,9 +95,9 @@ pub fn build_agent_identity_credential(
     Ok(json!({
         "@context": [
             "https://www.w3.org/ns/credentials/v2",
-            CTX_AGENT_IDENTITY_V1_URL.to_string()
+            context_url
         ],
-        "type": ["VerifiableCredential", "AgentIdentityCredential"],
+        "type": ["VerifiableCredential", credential_type],
         "issuer": issuer_did,
         "validFrom": now.to_rfc3339(),
         "validUntil": (now + chrono::Duration::days(VC_LIFETIME_DAYS)).to_rfc3339(),
@@ -338,6 +350,33 @@ mod tests {
             .as_array()
             .unwrap();
         assert!(context.contains(&json!("https://www.w3.org/ns/credentials/v2")));
+        assert_eq!(context[1], json!(crate::identity::ssi::context::CTX_AGENT_IDENTITY_URL));
+    }
+
+    #[test]
+    fn a_workload_binding_is_issued_as_a_workload_attestation() {
+        let agent = AgentIdentity {
+            did: Cow::Borrowed("did:web:example.com:agent:123"),
+            identity_fields: Cow::Owned(HashMap::new()),
+            workload_binding: Some(json!({ "traceId": "4bf92f3577b34da6a3ce929d0e0e4736" })),
+            display_name: None,
+        };
+
+        let vc = build_agent_identity_credential("did:web:gateway.example.com", &agent, chrono::Utc::now()).unwrap();
+
+        assert_eq!(vc["type"], json!(["VerifiableCredential", "WorkloadAttestationCredential"]));
+        assert_eq!(
+            vc["@context"],
+            json!([
+                "https://www.w3.org/ns/credentials/v2",
+                crate::identity::ssi::context::CTX_WORKLOAD_ATTESTATION_URL
+            ])
+        );
+        assert!(
+            vc["credentialSubject"]
+                .get("identityFields")
+                .is_none()
+        );
     }
 
     #[tokio::test]

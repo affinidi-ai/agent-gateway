@@ -172,7 +172,7 @@ mod tests {
         );
         assert_eq!(
             document["@context"][1],
-            json!(crate::identity::ssi::context::CTX_AGENT_IDENTITY_V1_URL),
+            json!(crate::identity::ssi::context::CTX_AGENT_IDENTITY_URL),
             "the credential's own terms must travel with it"
         );
         assert!(document["validUntil"].is_string() && document["validFrom"].is_string());
@@ -207,6 +207,12 @@ mod tests {
                 .get("identityFields")
                 .is_none(),
             "the two subject shapes are alternatives, never both"
+        );
+        assert_eq!(vc["type"], json!(["VerifiableCredential", "WorkloadAttestationCredential"]));
+        assert_eq!(
+            vc["@context"][1],
+            json!(crate::identity::ssi::context::CTX_WORKLOAD_ATTESTATION_URL),
+            "a trust agent signs the same workload attestation the local issuer would"
         );
     }
 

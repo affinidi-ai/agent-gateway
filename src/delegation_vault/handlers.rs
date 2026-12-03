@@ -1438,7 +1438,7 @@ pub async fn oauth_callback(
         }
     };
 
-    // Build the DelegationCredential VC
+    // Build the AgentDelegationCredential VC
     let granted_scopes: Vec<String> = token_response
         .scope
         .as_deref()
@@ -1489,7 +1489,7 @@ pub async fn oauth_callback(
             warn!(
                 target: "credential_delegation",
                 error = %e,
-                "Failed to build signed DelegationCredential VC — storing without VC"
+                "Failed to build signed AgentDelegationCredential VC — storing without VC"
             );
             None
         }

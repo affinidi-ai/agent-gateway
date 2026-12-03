@@ -64,6 +64,13 @@ cargo test --bin agent-gateway "<module name>"
 
 For a compile check without running anything, `cargo test --no-run`.
 
+One unit test needs the network and is `#[ignore]`d:
+`the_built_in_contexts_match_the_published_ones` fetches the JSON-LD contexts credentials are
+issued with from `schema.affinidi.io` and fails when a built-in copy differs from the published
+file. The **Published credential contexts** job in `checks.yml` runs it on every pull request and
+daily; run it locally with
+`cargo test --bin agent-gateway the_built_in_contexts_match_the_published_ones -- --ignored`.
+
 A seam test lives in the module that owns the seam, such as the store that notifies a
 registry. It wires the real collaborators in process, keeps storage in a temporary
 directory, and fakes only what sits outside the gateway, through its trait. Fixtures

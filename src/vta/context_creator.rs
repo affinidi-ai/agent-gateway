@@ -733,7 +733,7 @@ mod live_tests {
         assert_eq!(credential["proof"]["cryptosuite"], "eddsa-jcs-2022");
         assert_eq!(
             credential["@context"][1],
-            json!(crate::identity::ssi::context::CTX_AGENT_IDENTITY_V1_URL),
+            json!(crate::identity::ssi::context::CTX_AGENT_IDENTITY_URL),
             "the agent-identity context must travel with the credential"
         );
 

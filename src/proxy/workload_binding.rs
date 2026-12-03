@@ -253,8 +253,8 @@ pub struct WorkloadBindingInputs<'a> {
 /// Build the `credentialSubject.workloadBinding` object for a configured
 /// Transit Point. Emits the nested caller-context vocabulary
 /// (`agentIdentity`, `caller.{fields,user_hash,assurance,credential}`,
-/// `traceId`, `intent`, `delegationAction`, `target`, `delegated`) while
-/// preserving the `AgentIdentityCredential` wire shape. Policy decisions are
+/// `traceId`, `intent`, `delegationAction`, `target`, `delegated`), every term of
+/// which the workload attestation context defines. Policy decisions are
 /// audited, never embedded: what the VP carries does not depend on audit
 /// configuration.
 pub fn build_workload_binding_subject(
@@ -347,8 +347,9 @@ pub fn build_workload_binding_subject(
 }
 
 /// Build a workload-binding object only when Workload Binding is configured and
-/// enabled for the Transit Point. Returns `None` otherwise, so the caller falls
-/// back to the legacy flat `identityFields` credential-subject shape.
+/// enabled for the Transit Point. Returns `None` otherwise, so the caller issues
+/// an `AgentIdentityCredential` with flat `identityFields` instead of a
+/// `WorkloadAttestationCredential`.
 pub fn maybe_build_workload_binding_subject(
     config: Option<&WorkloadBindingConfig>,
     inputs: WorkloadBindingInputs<'_>,

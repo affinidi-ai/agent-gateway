@@ -204,6 +204,34 @@ after five consecutive failures. A signing quota (`sign_quota_max` per `sign_quo
 600 per minute by default) bounds what a looping or compromised caller can mint, and fails
 closed. The calls are counted in the [trust agent metrics](OBSERVABILITY.md#trust-agent-metrics).
 
+## Credential contexts
+
+The Data Integrity credentials in the table below name, after the VC 2.0 context, a JSON-LD
+context published at its URL. The gateway builds each context into its binary, byte-identical to
+the published file, and never fetches one, so signing and verifying do not depend on the network,
+while a verifier outside the gateway that loads the URL canonicalizes the same statements that
+were signed. Every term these credentials carry is defined by their context; none falls back to
+the VC 2.0 `issuer-dependent` vocabulary
+([`src/identity/ssi/context.rs`](../src/identity/ssi/context.rs)). The JWT agent identity
+credential and the payment credentials do not use these contexts.
+
+| Credential | `type` | Context |
+| --- | --- | --- |
+| Agent identity, without a Workload Binding | `AgentIdentityCredential` | `https://schema.affinidi.io/TAgentIdentityCredentialV1R1.jsonld` |
+| Agent identity with a Workload Binding | `WorkloadAttestationCredential` | `https://schema.affinidi.io/TWorkloadAttestationCredentialV1R0.jsonld` |
+| Credential delegation | `AgentDelegationCredential` | `https://schema.affinidi.io/TAgentDelegationCredentialV1R0.jsonld` |
+
+The same applies whether the gateway signs (`eddsa-rdfc-2022`) or a trust agent does
+(`eddsa-jcs-2022`, which reads no context but carries the same document). A published context is
+never changed: a change to a credential's terms is a new context at a new URL.
+
+The gateway still verifies credentials issued with the earlier contexts,
+`https://d2oeuqaac90cm.cloudfront.net/TAgentIdentityCredentialV1R0.jsonld` and
+`https://fabric.affinidi.io/credentials/delegation/v1`, but issues none. A gateway that predates
+the published contexts cannot verify a credential the gateway signs itself
+(`eddsa-rdfc-2022`) with them, so gateways that exchange presentations are upgraded together; a
+credential a trust agent signs (`eddsa-jcs-2022`) is unaffected.
+
 ## Context DIDs
 
 A context the gateway creates (its issuer context, a surface's, an agent's) signs as one DID, set

@@ -277,6 +277,11 @@ at all.
 On the fabric path the credential's issuer must also be one of the connection's issuers,
 which the diagram above does not show.
 
+The credential names a published JSON-LD context that both gateways build in. A peer on a release
+that predates a context cannot verify a credential this gateway signed with it, so peers that
+exchange presentations are upgraded together; see
+[Credential contexts](TRUST_AGENT_SIGNING.md#credential-contexts).
+
 ![Workload binding across the fabric: the caller reaches gateway 1, which builds and signs a presentation, sends it over fabric to gateway 2, which verifies it and exposes it to policy as input.identity_binding](assets/diagrams/workload-binding-fabric.png)
 
 Attribution fails closed. A presentation that does not verify, or whose issuer is not one

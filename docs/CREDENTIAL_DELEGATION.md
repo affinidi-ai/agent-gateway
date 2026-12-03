@@ -2530,9 +2530,11 @@ sets `oauth_callback_route`; a reverse proxy in front of the gateway must forwar
 `{route}/{segment}`, `{route}/{segment}/start` and, for [consent confirmation](#consent-confirmation),
 `{route}/{segment}/confirm`, where `{segment}` is the provider's id for a
 new provider and its `provider_id` for one stored before. On success the gateway stores the
-token and issues a `DelegationCredential`, a verifiable credential recording the
+token and issues an `AgentDelegationCredential`, a verifiable credential recording the
 delegation chain, kept with the token as `delegation_vc`. For a consent under a
-[time limit](#consent-time-limit) its `validUntil` is the end of the consent.
+[time limit](#consent-time-limit) its `validUntil` is the end of the consent. Its context is
+published at `https://schema.affinidi.io/TAgentDelegationCredentialV1R0.jsonld`, so anyone can
+verify it; see [Credential contexts](TRUST_AGENT_SIGNING.md#credential-contexts).
 
 ## Consent time limit
 

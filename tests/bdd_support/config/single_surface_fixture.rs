@@ -585,6 +585,9 @@ pub struct SurfaceTransitPointConfig {
     /// transit token (`workload_binding.caller_context_fields`); none means no
     /// Workload Binding.
     pub bound_caller_claims: Vec<String>,
+    /// The Transit Point binds its managed agent's workload to each request
+    /// (`workload_binding.enabled`).
+    pub workload_binding: bool,
 }
 
 /// The outbound listener serves https with `server_certificate_pem` and asks each caller for a
@@ -626,6 +629,7 @@ impl SurfaceTransitPointConfig {
             identity_from_jwt_claim: None,
             identity_from_caller_certificate: false,
             bound_caller_claims: Vec::new(),
+            workload_binding: false,
         }
     }
 }
