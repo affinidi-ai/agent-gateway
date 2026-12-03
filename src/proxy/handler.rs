@@ -2965,7 +2965,7 @@ async fn proxy_charged_request(
                 connection_guard
                     .decrement()
                     .await;
-                return Err(refusal);
+                return Err(refusal.record(&audit_facts));
             }
         };
     }
@@ -3029,7 +3029,15 @@ async fn proxy_charged_request(
                         connection_guard
                             .decrement()
                             .await;
-                        return Err(refusal);
+                        return Err(refusal
+                            .for_mcp_revision(
+                                matches!(
+                                    classification,
+                                    crate::mcp::request_validation::McpRequestClassification::Modern(_)
+                                ),
+                                &body_bytes,
+                            )
+                            .record(&audit_facts));
                     }
                 };
             }
@@ -3278,7 +3286,7 @@ async fn proxy_charged_request(
                                 connection_guard
                                     .decrement()
                                     .await;
-                                return Err(refusal);
+                                return Err(refusal.record(&audit_facts));
                             }
                         }
                     } else {
@@ -3388,10 +3396,11 @@ async fn proxy_charged_request(
         .channel_protocol()
         == crate::config::ChannelProtocol::Mcp
     {
-        match mcp_classification.as_ref() {
+        let context = match mcp_classification.as_ref() {
             Some(classification) => crate::mcp::build_validated_mcp_context(&body_bytes, classification),
             None => crate::mcp::build_mcp_context(&body_bytes),
-        }
+        };
+        without_unidentified_caller_claims_mcp(context, caller_identified)
     } else {
         None
     };
@@ -3460,10 +3469,11 @@ async fn proxy_charged_request(
             payment.strip_modern(message);
         }
         if mcp_context.is_some() {
-            mcp_context = match mcp_classification.as_ref() {
+            let context = match mcp_classification.as_ref() {
                 Some(classification) => crate::mcp::build_validated_mcp_context(&body_bytes, classification),
                 None => crate::mcp::build_mcp_context(&body_bytes),
             };
+            mcp_context = without_unidentified_caller_claims_mcp(context, caller_identified);
         }
     }
 
@@ -3479,7 +3489,7 @@ async fn proxy_charged_request(
             .channel_protocol(),
         crate::config::ChannelProtocol::A2a | crate::config::ChannelProtocol::Ap2
     ) {
-        serde_json::from_slice::<serde_json::Value>(&body_bytes)
+        let context = serde_json::from_slice::<serde_json::Value>(&body_bytes)
             .ok()
             .map(|body| {
                 // `method` reaches policy exactly as the caller sent it (v0.3
@@ -3495,7 +3505,8 @@ async fn proxy_charged_request(
                     .or_else(|| body.get("message"))
                     .cloned();
                 crate::surface_context::A2aContext::new(method, message)
-            })
+            });
+        without_unidentified_caller_claims_a2a(context, caller_identified)
     } else {
         None
     };
@@ -8623,9 +8634,12 @@ async fn proxy_charged_request(
                                     path: uri.path(),
                                     headers: &headers,
                                     source_auth: source_auth_context.as_ref(),
-                                    mcp: mcp_classification
-                                        .as_ref()
-                                        .and_then(crate::mcp::modern_mcp_context),
+                                    mcp: without_unidentified_caller_claims_mcp(
+                                        mcp_classification
+                                            .as_ref()
+                                            .and_then(crate::mcp::modern_mcp_context),
+                                        caller_identified,
+                                    ),
                                     agent: agent_context.as_ref(),
                                     a2a: a2a_context.as_ref(),
                                     extension_identity: extension_identity.as_ref(),
@@ -9256,9 +9270,12 @@ async fn proxy_charged_request(
                         path: uri.path(),
                         headers: &headers,
                         source_auth: source_auth_context.as_ref(),
-                        mcp: mcp_classification
-                            .as_ref()
-                            .and_then(crate::mcp::modern_mcp_context),
+                        mcp: without_unidentified_caller_claims_mcp(
+                            mcp_classification
+                                .as_ref()
+                                .and_then(crate::mcp::modern_mcp_context),
+                            caller_identified,
+                        ),
                         agent: agent_context.as_ref(),
                         a2a: a2a_context.as_ref(),
                         extension_identity: extension_identity.as_ref(),
@@ -11825,11 +11842,22 @@ async fn handle_fabric_request_inner(
                 connection_guard
                     .decrement()
                     .await;
-                return Err(refusal);
+                return Err(refusal.record(&crate::audit::request_events::RequestFacts {
+                    surface_id: state
+                        .surface
+                        .surface_id
+                        .as_str(),
+                    channel_name,
+                    trace_id: Some(&trace_id),
+                    via_fabric: false,
+                }));
             }
         },
     };
-    let modern_mcp_context = mcp_classification.and_then(crate::mcp::modern_mcp_context);
+    let modern_mcp_context = without_unidentified_caller_claims_mcp(
+        mcp_classification.and_then(crate::mcp::modern_mcp_context),
+        caller_identified,
+    );
     let mut modern_request = match mcp_classification {
         Some(crate::mcp::request_validation::McpRequestClassification::Modern(request)) => Some((**request).clone()),
         _ => None,
@@ -12254,7 +12282,9 @@ async fn handle_fabric_request_inner(
     {
         modern_mcp_context
             .clone()
-            .or_else(|| crate::mcp::build_mcp_context(&body_bytes))
+            .or_else(|| {
+                without_unidentified_caller_claims_mcp(crate::mcp::build_mcp_context(&body_bytes), caller_identified)
+            })
     } else {
         None
     };
@@ -12264,9 +12294,12 @@ async fn handle_fabric_request_inner(
             .channel_protocol(),
         crate::config::ChannelProtocol::A2a | crate::config::ChannelProtocol::Ap2
     ) {
-        fabric_body_json
-            .as_ref()
-            .map(crate::surface_context::A2aContext::from_request_body)
+        without_unidentified_caller_claims_a2a(
+            fabric_body_json
+                .as_ref()
+                .map(crate::surface_context::A2aContext::from_request_body),
+            caller_identified,
+        )
     } else {
         None
     };
@@ -12614,7 +12647,10 @@ async fn handle_fabric_request_inner(
                 .and_then(|p| p.get("message"))
                 .or_else(|| body.get("message"))
                 .cloned();
-            policy_input.a2a = Some(crate::surface_context::A2aContext::new(method, message));
+            policy_input.a2a = without_unidentified_caller_claims_a2a(
+                Some(crate::surface_context::A2aContext::new(method, message)),
+                caller_identified,
+            );
         }
         // ── Trust Check stage (target leg, fabric send) ──────────────────────
         {
@@ -12820,14 +12856,20 @@ async fn handle_fabric_request_inner(
                 payment_context.as_ref(),
                 modern_mcp_context
                     .clone()
-                    .unwrap_or_else(|| crate::surface_context::McpContext {
-                        method: tool_request.method.clone(),
-                        tool_name: Some(tool_name.to_string()),
-                        resource_uri: None,
-                        prompt_name: None,
-                        params: tool_request.params.clone(),
-                        ..Default::default()
-                    }),
+                    .or_else(|| {
+                        without_unidentified_caller_claims_mcp(
+                            Some(crate::surface_context::McpContext {
+                                method: tool_request.method.clone(),
+                                tool_name: Some(tool_name.to_string()),
+                                resource_uri: None,
+                                prompt_name: None,
+                                params: tool_request.params.clone(),
+                                ..Default::default()
+                            }),
+                            caller_identified,
+                        )
+                    })
+                    .unwrap_or_default(),
                 identity_binding.as_ref(),
             )
         } else {
@@ -15774,7 +15816,9 @@ async fn evaluate_mcp_tool_policies(
     // Build policy context
     let context = crate::mcp::McpPolicyContext::new(
         tool_request.method.clone(),
-        tool_request.params.clone(),
+        mcp_context
+            .and_then(|context| context.params.clone())
+            .or_else(|| tool_request.params.clone()),
         jwt_claims,
         channel_name.to_string(),
         Some(
@@ -17573,9 +17617,10 @@ fn caller_gets_inbound_identity(
     }
 }
 
-/// The identity proofs a caller can put in its request body: the identity
-/// binding VP and the identity credential.
-const CALLER_IDENTITY_PROOFS: [&str; 2] = [
+/// The identity data a caller can put in its request body: the raw identity
+/// payload, the identity binding VP and the identity credential.
+const CALLER_IDENTITY_PROOFS: [&str; 3] = [
+    crate::config::AFFINIDI_AGENT_IDENTITY_EXTENSION,
     crate::config::AFFINIDI_AGENT_IDENTITY_BINDING_EXTENSION,
     crate::config::AFFINIDI_AGENT_IDENTITY_CREDENTIAL_EXTENSION,
 ];
@@ -17585,14 +17630,16 @@ const CALLER_IDENTITY_PROOFS: [&str; 2] = [
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct CallerProofDrop {
     keys: &'static [&'static str],
+    mcp_keys: &'static [&'static str],
     refuse_unreadable: bool,
 }
 
 impl CallerProofDrop {
-    /// Both proofs of a caller that gets no inbound identity; a body whose
-    /// proofs cannot be removed is refused.
+    /// Every identity datum of a caller that gets no inbound identity; a body
+    /// whose data cannot be removed is refused.
     const ALL: Self = Self {
         keys: &CALLER_IDENTITY_PROOFS,
+        mcp_keys: &crate::mcp::meta::NATIVE_IDENTITY_KEYS,
         refuse_unreadable: true,
     };
     /// The identity credential of a caller its own credential names, whose DID
@@ -17601,6 +17648,7 @@ impl CallerProofDrop {
     /// credential from goes on unchanged.
     const CREDENTIAL: Self = Self {
         keys: &[crate::config::AFFINIDI_AGENT_IDENTITY_CREDENTIAL_EXTENSION],
+        mcp_keys: &[],
         refuse_unreadable: false,
     };
 }
@@ -17622,6 +17670,135 @@ fn caller_proofs_to_drop(
     }
 }
 
+const PARSE_ERROR_CODE: i32 = -32700;
+
+/// A body [`strip_caller_identity_proofs`] refused, with its JSON-RPC error code.
+#[derive(Debug)]
+struct CallerBodyRefusal {
+    response: Response,
+    rpc_error_code: i32,
+    message: String,
+}
+
+impl CallerBodyRefusal {
+    fn new(
+        status: StatusCode,
+        rpc_error_code: i32,
+        message: &str,
+    ) -> Self {
+        Self {
+            response: create_jsonrpc_error_response(status, rpc_error_code, message),
+            rpc_error_code,
+            message: message.to_string(),
+        }
+    }
+
+    /// The refusal as an MCP POST of this revision gets one at admission: a
+    /// legacy request an HTTP `200` with a null `id`, a modern request an HTTP
+    /// `400` echoing its `id`.
+    fn for_mcp_revision(
+        mut self,
+        modern: bool,
+        body: &[u8],
+    ) -> Self {
+        let (status, id) = if modern {
+            (self.response.status(), crate::mcp::tool_analyzer::unambiguous_id(body).unwrap_or(serde_json::Value::Null))
+        } else {
+            (StatusCode::OK, serde_json::Value::Null)
+        };
+        self.response =
+            crate::a2a::errors::create_jsonrpc_error_response_with_id(status, id, self.rpc_error_code, &self.message);
+        self
+    }
+
+    fn reason(&self) -> crate::audit::request_events::RejectionReason {
+        if self.rpc_error_code == PARSE_ERROR_CODE {
+            crate::audit::request_events::RejectionReason::InvalidEnvelope
+        } else {
+            crate::audit::request_events::RejectionReason::InvalidRequestShape
+        }
+    }
+
+    /// Record the refusal as a `request_rejected` and return its response.
+    fn record(
+        self,
+        facts: &crate::audit::request_events::RequestFacts<'_>,
+    ) -> Response {
+        crate::audit::request_events::request_rejected(
+            facts,
+            crate::audit::request_events::RejectionStage::Admission,
+            self.reason(),
+            self.response
+                .status()
+                .as_u16(),
+            Some(i64::from(self.rpc_error_code)),
+        );
+        self.response
+    }
+}
+
+/// The keys the proof removal looks for inside `metadata` and `_meta`: the
+/// identity proof URIs and, for MCP, their historical and canonical aliases.
+fn caller_identity_proof_keys(removed: &[&'static str]) -> Vec<&'static str> {
+    let mut keys = removed.to_vec();
+    keys.extend(
+        crate::config::MCP_METADATA_ALIASES
+            .iter()
+            .filter(|(historical, canonical)| removed.contains(historical) || removed.contains(canonical))
+            .flat_map(|(historical, canonical)| [*historical, *canonical]),
+    );
+    keys
+}
+
+/// Whether a request spells, in a case other than the exact one, a key the
+/// proof removal looks for: a path to the metadata (`Metadata`, `_META`) or an
+/// identity proof key inside it. A case-folding parser reads either as the
+/// exact key, which the exact-key removal does not find.
+fn has_case_variant_proof_path(
+    request: &serde_json::Value,
+    protocol: &crate::config::ChannelProtocol,
+    removed: &[&'static str],
+) -> bool {
+    use crate::mcp::tool_analyzer::has_case_variant_of;
+    let object_at = |pointer: &str| {
+        request
+            .pointer(pointer)
+            .and_then(serde_json::Value::as_object)
+    };
+    let variant_in =
+        |pointer: &str, fields: &[&str]| object_at(pointer).is_some_and(|o| has_case_variant_of(o, fields));
+    let proof_keys = if matches!(protocol, crate::config::ChannelProtocol::Mcp) {
+        caller_identity_proof_keys(removed)
+    } else {
+        removed.to_vec()
+    };
+    match protocol {
+        crate::config::ChannelProtocol::Mcp => {
+            variant_in("", &["params", "_meta", "result"])
+                || variant_in("/params", &["_meta"])
+                || variant_in("/result", &["_meta"])
+                || variant_in("/_meta", &proof_keys)
+                || variant_in("/params/_meta", &proof_keys)
+                || variant_in("/result/_meta", &proof_keys)
+        }
+        _ => crate::a2a::extensions::MESSAGE_POINTERS
+            .iter()
+            .any(|pointer| {
+                let mut parent = String::new();
+                let in_path = pointer
+                    .split('/')
+                    .skip(1)
+                    .any(|segment| {
+                        let variant = variant_in(&parent, &[segment]);
+                        parent.push('/');
+                        parent.push_str(segment);
+                        variant
+                    });
+                in_path || variant_in(pointer, &["metadata"]) || variant_in(&format!("{pointer}/metadata"), &proof_keys)
+            }),
+    }
+}
+
 /// `body_bytes` without the identity proofs `drop` names, so none of the
 /// caller's own reaches the Target: the MCP `_meta` entries, and the A2A and
 /// AP2 message `metadata` entries (at each of
@@ -17631,12 +17808,16 @@ fn caller_proofs_to_drop(
 /// empty one, or one of another protocol is returned byte for byte. A body the
 /// gateway cannot read (not JSON, or nested past what the parser reads) is
 /// refused with a JSON-RPC parse error when `drop` refuses an unreadable body,
-/// since its proofs cannot be removed, and otherwise returned unchanged.
+/// since its proofs cannot be removed, and otherwise returned unchanged. Every
+/// readable body with duplicate or case-variant keys at any depth, or a lone
+/// case variant of a key the removal navigates to or of a key it removes, is
+/// refused with an invalid request error, since its proofs cannot be removed for
+/// every parser.
 fn strip_caller_identity_proofs(
     body_bytes: &bytes::Bytes,
     protocol: &crate::config::ChannelProtocol,
     drop: CallerProofDrop,
-) -> Result<bytes::Bytes, Response> {
+) -> Result<bytes::Bytes, CallerBodyRefusal> {
     let remove: fn(&mut serde_json::Value, &[&str]) -> bool = match protocol {
         crate::config::ChannelProtocol::Mcp => remove_mcp_identity_proofs,
         crate::config::ChannelProtocol::A2a | crate::config::ChannelProtocol::Ap2 => remove_a2a_identity_proofs,
@@ -17645,17 +17826,40 @@ fn strip_caller_identity_proofs(
     if body_bytes.is_empty() {
         return Ok(body_bytes.clone());
     }
-    let unreadable = || create_jsonrpc_error_response(StatusCode::BAD_REQUEST, -32700, "Parse error: invalid JSON");
+    let unreadable = || CallerBodyRefusal::new(StatusCode::BAD_REQUEST, PARSE_ERROR_CODE, "Parse error: invalid JSON");
     let mut body = match serde_json::from_slice::<serde_json::Value>(body_bytes) {
         Ok(body) => body,
         Err(_) if drop.refuse_unreadable => return Err(unreadable()),
         Err(_) => return Ok(body_bytes.clone()),
     };
+    let keys: Vec<&'static str> = match protocol {
+        crate::config::ChannelProtocol::Mcp => drop
+            .keys
+            .iter()
+            .chain(drop.mcp_keys)
+            .copied()
+            .collect(),
+        _ => drop.keys.to_vec(),
+    };
+    let ambiguous = crate::mcp::tool_analyzer::has_ambiguous_keys(body_bytes)
+        || match &body {
+            serde_json::Value::Array(requests) => requests
+                .iter()
+                .any(|request| has_case_variant_proof_path(request, protocol, &keys)),
+            request => has_case_variant_proof_path(request, protocol, &keys),
+        };
+    if ambiguous {
+        return Err(CallerBodyRefusal::new(
+            StatusCode::BAD_REQUEST,
+            -32600,
+            "Invalid Request: duplicate or case-variant JSON keys",
+        ));
+    }
     let removed = match &mut body {
         serde_json::Value::Array(requests) => requests
             .iter_mut()
-            .fold(false, |removed, request| remove(request, drop.keys) | removed),
-        request => remove(request, drop.keys),
+            .fold(false, |removed, request| remove(request, &keys) | removed),
+        request => remove(request, &keys),
     };
     if !removed {
         return Ok(body_bytes.clone());
@@ -17663,6 +17867,73 @@ fn strip_caller_identity_proofs(
     serde_json::to_vec(&body)
         .map(bytes::Bytes::from)
         .map_err(|_| unreadable())
+}
+
+/// The keys of a caller's own identity data: the identity proofs and the
+/// trust-registry claims. Policy input of a caller that gets no inbound identity
+/// has none of them, while the Target still receives the unsigned claims.
+const CALLER_IDENTITY_CLAIMS: [&str; 4] = [
+    CALLER_IDENTITY_PROOFS[0],
+    CALLER_IDENTITY_PROOFS[1],
+    CALLER_IDENTITY_PROOFS[2],
+    crate::config::TRUST_REGISTRY_EXTENSION,
+];
+
+/// `context` for policy input without the identity proofs and trust-registry
+/// claims in `params._meta`, when the caller gets no inbound identity.
+fn without_unidentified_caller_claims_mcp(
+    mut context: Option<crate::surface_context::McpContext>,
+    caller_identified: bool,
+) -> Option<crate::surface_context::McpContext> {
+    if !caller_identified
+        && let Some(params) = context
+            .as_mut()
+            .and_then(|context| context.params.as_mut())
+    {
+        let claims: Vec<&str> = CALLER_IDENTITY_CLAIMS
+            .iter()
+            .chain(&crate::mcp::meta::NATIVE_IDENTITY_KEYS)
+            .copied()
+            .collect();
+        if let Some(meta) = params
+            .get_mut("_meta")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            remove_claim_keys_in_any_case(meta, &caller_identity_proof_keys(&claims));
+        }
+    }
+    context
+}
+
+/// Removes from `object` every key that reads as one of `claims` to a
+/// case-folding parser, whatever its spelling.
+fn remove_claim_keys_in_any_case(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    claims: &[&str],
+) {
+    let folded: Vec<String> = claims
+        .iter()
+        .map(|claim| crate::mcp::tool_analyzer::fold_case(claim))
+        .collect();
+    object.retain(|key, _| !folded.contains(&crate::mcp::tool_analyzer::fold_case(key)));
+}
+
+/// `context` for policy input without the identity proofs and trust-registry
+/// claims in `message.metadata`, when the caller gets no inbound identity.
+fn without_unidentified_caller_claims_a2a(
+    mut context: Option<crate::surface_context::A2aContext>,
+    caller_identified: bool,
+) -> Option<crate::surface_context::A2aContext> {
+    if !caller_identified
+        && let Some(metadata) = context
+            .as_mut()
+            .and_then(|context| context.message.as_mut())
+            .and_then(|message| message.get_mut("metadata"))
+            .and_then(serde_json::Value::as_object_mut)
+    {
+        remove_claim_keys_in_any_case(metadata, &CALLER_IDENTITY_CLAIMS);
+    }
+    context
 }
 
 /// Remove the identity proofs `keys` from an MCP request's `_meta`; whether any was there.
@@ -25757,9 +26028,442 @@ allow if {
                         super::super::CallerProofDrop::ALL,
                     )
                     .expect_err("an unreadable body cannot lose its proofs");
-                    assert_eq!(refused.status(), axum::http::StatusCode::BAD_REQUEST);
+                    assert_eq!(refused.response.status(), axum::http::StatusCode::BAD_REQUEST);
                 }
             }
+        }
+
+        #[test]
+        fn a_body_with_duplicate_keys_is_refused_so_no_parser_reads_a_proof_the_gateway_did_not() {
+            let binding = crate::config::AFFINIDI_AGENT_IDENTITY_BINDING_EXTENSION;
+            let a2a = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"message/send","params":{{"message":{{"metadata":{{"{binding}":{{"verifiablePresentation":"caller-made"}}}},"metadata":{{}}}}}}}}"#
+            );
+            let mcp = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{{"_meta":{{"{binding}":{{"verifiablePresentation":"caller-made"}}}},"_meta":{{}}}}}}"#
+            );
+            let unrelated = r#"{"jsonrpc":"2.0","id":1,"method":"message/send","id":2,"params":{}}"#;
+            for (body, protocol) in [
+                (a2a.as_str(), crate::config::ChannelProtocol::A2a),
+                (a2a.as_str(), crate::config::ChannelProtocol::Ap2),
+                (mcp.as_str(), crate::config::ChannelProtocol::Mcp),
+                (unrelated, crate::config::ChannelProtocol::A2a),
+            ] {
+                let refused = super::super::strip_caller_identity_proofs(
+                    &axum::body::Bytes::copy_from_slice(body.as_bytes()),
+                    &protocol,
+                    super::super::CallerProofDrop::ALL,
+                )
+                .expect_err("a duplicated key cannot be stripped for every parser");
+                assert_eq!(refused.response.status(), axum::http::StatusCode::BAD_REQUEST, "{body}");
+            }
+        }
+
+        #[test]
+        fn a_lone_case_variant_of_a_key_the_removal_navigates_to_is_refused() {
+            let binding = crate::config::AFFINIDI_AGENT_IDENTITY_BINDING_EXTENSION;
+            let proof = format!(r#"{{"{binding}":{{"verifiablePresentation":"caller-made"}}}}"#);
+            let a2a = [
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"method":"message/send","params":{{"message":{{"Metadata":{proof}}}}}}}"#
+                ),
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"method":"message/send","params":{{"Message":{{"metadata":{proof}}}}}}}"#
+                ),
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"method":"message/send","Params":{{"message":{{"metadata":{proof}}}}}}}"#
+                ),
+                format!(r#"{{"message":{{"METADATA":{proof}}}}}"#),
+                format!(r#"{{"result":{{"Status":{{"message":{{"metadata":{proof}}}}}}}}}"#),
+                format!(r#"{{"result":{{"message":{{"Metadata":{proof}}}}}}}"#),
+                format!(
+                    r#"[{{"jsonrpc":"2.0","id":1,"method":"message/send","params":{{"message":{{"Metadata":{proof}}}}}}}]"#
+                ),
+            ];
+            let mcp = [
+                format!(r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{{"_META":{proof}}}}}"#),
+                format!(r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list","Params":{{"_meta":{proof}}}}}"#),
+                format!(r#"{{"jsonrpc":"2.0","id":1,"Result":{{"_meta":{proof}}}}}"#),
+                format!(r#"{{"jsonrpc":"2.0","id":1,"result":{{"_META":{proof}}}}}"#),
+            ];
+            let bodies = a2a
+                .iter()
+                .flat_map(|body| {
+                    [crate::config::ChannelProtocol::A2a, crate::config::ChannelProtocol::Ap2]
+                        .map(|protocol| (body, protocol))
+                })
+                .chain(
+                    mcp.iter()
+                        .map(|body| (body, crate::config::ChannelProtocol::Mcp)),
+                );
+            for (body, protocol) in bodies {
+                let refused = super::super::strip_caller_identity_proofs(
+                    &axum::body::Bytes::copy_from_slice(body.as_bytes()),
+                    &protocol,
+                    super::super::CallerProofDrop::ALL,
+                )
+                .expect_err("a lone case variant cannot be stripped for every parser");
+                assert_eq!(refused.response.status(), axum::http::StatusCode::BAD_REQUEST, "{body}");
+                assert_eq!(refused.rpc_error_code, -32600, "{body}");
+            }
+        }
+
+        #[test]
+        fn a_caller_identified_by_its_credential_gets_the_same_refusals_for_the_credential_key() {
+            let credential = crate::config::AFFINIDI_AGENT_IDENTITY_CREDENTIAL_EXTENSION;
+            let variant = credential.replace("agent-identity-credential", "AGENT-IDENTITY-CREDENTIAL");
+            assert_ne!(variant, credential);
+            let bodies = [
+                (
+                    crate::config::ChannelProtocol::A2a,
+                    format!(
+                        r#"{{"jsonrpc":"2.0","id":1,"method":"message/send","params":{{"message":{{"metadata":{{"{variant}":{{"jwt":"caller-made"}}}}}}}}}}"#
+                    ),
+                ),
+                (
+                    crate::config::ChannelProtocol::A2a,
+                    r#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"parts":[{"data":{"a":1,"a":2}}]}}}"#
+                        .to_string(),
+                ),
+                (
+                    crate::config::ChannelProtocol::Mcp,
+                    format!(
+                        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{{"_meta":{{"{variant}":{{"jwt":"caller-made"}}}}}}}}"#
+                    ),
+                ),
+            ];
+            for (protocol, body) in bodies {
+                let refused = super::super::strip_caller_identity_proofs(
+                    &axum::body::Bytes::copy_from_slice(body.as_bytes()),
+                    &protocol,
+                    super::super::CallerProofDrop::CREDENTIAL,
+                )
+                .expect_err("the credential cannot be removed for every parser");
+                assert_eq!(refused.rpc_error_code, -32600, "{body}");
+            }
+            let binding = crate::config::AFFINIDI_AGENT_IDENTITY_BINDING_EXTENSION;
+            let upstream_binding = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"message/send","params":{{"message":{{"metadata":{{"{}":{{"verifiablePresentation":"upstream"}}}}}}}}}}"#,
+                binding.replace("agent-identity-binding", "AGENT-IDENTITY-BINDING")
+            );
+            assert!(
+                super::super::strip_caller_identity_proofs(
+                    &axum::body::Bytes::from(upstream_binding),
+                    &crate::config::ChannelProtocol::A2a,
+                    super::super::CallerProofDrop::CREDENTIAL,
+                )
+                .is_ok(),
+                "a key this caller's removal does not touch is not refused"
+            );
+        }
+
+        async fn mcp_refusal_for(
+            modern: bool,
+            body: &[u8],
+        ) -> (axum::http::StatusCode, serde_json::Value) {
+            let refusal = super::super::CallerBodyRefusal::new(
+                axum::http::StatusCode::BAD_REQUEST,
+                -32600,
+                "Invalid Request: duplicate or case-variant JSON keys",
+            )
+            .for_mcp_revision(modern, body);
+            let status = refusal.response.status();
+            let bytes = axum::body::to_bytes(refusal.response.into_body(), usize::MAX)
+                .await
+                .expect("a readable body");
+            (status, serde_json::from_slice(&bytes).expect("a JSON-RPC error"))
+        }
+
+        #[tokio::test]
+        async fn a_legacy_mcp_refusal_answers_http_200_with_a_null_id() {
+            let (status, json) = mcp_refusal_for(false, br#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#).await;
+            assert_eq!(status, axum::http::StatusCode::OK);
+            assert_eq!(json["error"]["code"], -32600);
+            assert_eq!(json["id"], serde_json::Value::Null);
+        }
+
+        #[tokio::test]
+        async fn a_modern_mcp_refusal_answers_http_400_and_echoes_an_unambiguous_id() {
+            let (status, json) = mcp_refusal_for(true, br#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#).await;
+            assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+            assert_eq!(json["error"]["code"], -32600);
+            assert_eq!(json["id"], 7);
+
+            let (status, json) =
+                mcp_refusal_for(true, br#"{"jsonrpc":"2.0","id":7,"ID":8,"method":"tools/list"}"#).await;
+            assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+            assert_eq!(json["id"], serde_json::Value::Null, "a repeated id has no single value to echo");
+        }
+
+        #[test]
+        fn policy_input_of_an_unidentified_caller_has_no_case_variant_of_a_claim_either() {
+            let variants = serde_json::json!({
+                "io.affinidi.fabric/Trust-Registry": {"agent_did": "did:web:asserted.example"},
+                "HTTPS://FABRIC.AFFINIDI.IO/EXTENSIONS/TRUST-REGISTRY": {"agent_did": "did:web:asserted.example"},
+                "AGENTIDENTITY": {"did": "did:web:asserted.example"},
+                "keep": 1
+            });
+            let mcp = crate::surface_context::McpContext {
+                method: "tools/call".into(),
+                params: Some(serde_json::json!({"name": "echo", "_meta": variants})),
+                ..Default::default()
+            };
+            let scrubbed = super::super::without_unidentified_caller_claims_mcp(Some(mcp), false).unwrap();
+            assert_eq!(scrubbed.params, Some(serde_json::json!({"name": "echo", "_meta": {"keep": 1}})));
+
+            let a2a = crate::surface_context::A2aContext::new(
+                Some("message/send".into()),
+                Some(serde_json::json!({"role": "user", "metadata": variants})),
+            );
+            let scrubbed = super::super::without_unidentified_caller_claims_a2a(Some(a2a), false).unwrap();
+            assert_eq!(
+                scrubbed.message.unwrap()["metadata"],
+                serde_json::json!({
+                    "io.affinidi.fabric/Trust-Registry": {"agent_did": "did:web:asserted.example"},
+                    "AGENTIDENTITY": {"did": "did:web:asserted.example"},
+                    "keep": 1
+                }),
+                "A2A metadata has neither the MCP aliases nor the native keys, only the claim URIs fold"
+            );
+        }
+
+        #[test]
+        fn the_mcp_policy_scrub_touches_only_the_immediate_meta_of_params() {
+            let proof = crate::config::AFFINIDI_AGENT_IDENTITY_BINDING_EXTENSION;
+            let nested = serde_json::json!({proof: {"verifiablePresentation": "application-value"}});
+            let params = serde_json::json!({
+                "name": "echo",
+                "_meta": {proof: {"verifiablePresentation": "caller-made"}, "keep": 1},
+                "params": {"_meta": nested},
+                "result": {"_meta": nested}
+            });
+            let context = crate::surface_context::McpContext {
+                method: "tools/call".into(),
+                params: Some(params.clone()),
+                ..Default::default()
+            };
+            let scrubbed = super::super::without_unidentified_caller_claims_mcp(Some(context), false).unwrap();
+            let mut expected = params;
+            expected["_meta"] = serde_json::json!({"keep": 1});
+            assert_eq!(scrubbed.params, Some(expected), "values outside params._meta are application data");
+        }
+
+        #[test]
+        fn a_lone_mcp_alias_case_variant_in_a2a_metadata_is_not_refused() {
+            let body = axum::body::Bytes::from(
+                r#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"metadata":{"io.affinidi.fabric/Agent-Identity":{"x":1}}}}}"#,
+            );
+            assert_eq!(strip_readable(&body, &crate::config::ChannelProtocol::A2a), body);
+        }
+
+        #[test]
+        fn a_lone_case_variant_of_a_native_mcp_identity_key_is_refused() {
+            for key in ["AgentIdentity", "DIDWEBVHIDENTITY", "didwebvhidentity", "agentidentity"] {
+                let body = format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{{"_meta":{{"{key}":{{"did":"did:web:asserted.example"}}}}}}}}"#
+                );
+                let refused = super::super::strip_caller_identity_proofs(
+                    &axum::body::Bytes::from(body.clone()),
+                    &crate::config::ChannelProtocol::Mcp,
+                    super::super::CallerProofDrop::ALL,
+                )
+                .expect_err("a case-folding parser would read it as the native key");
+                assert_eq!(refused.rpc_error_code, -32600, "{body}");
+            }
+        }
+
+        #[test]
+        fn a_lone_case_variant_of_an_identity_proof_key_is_refused() {
+            let binding = crate::config::AFFINIDI_AGENT_IDENTITY_BINDING_EXTENSION;
+            let variant = binding.replace("agent-identity-binding", "AGENT-IDENTITY-BINDING");
+            assert_ne!(variant, binding);
+            let canonical = crate::config::MCP_AGENT_IDENTITY_BINDING_KEY.to_uppercase();
+            let a2a = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"message/send","params":{{"message":{{"metadata":{{"{variant}":{{"verifiablePresentation":"caller-made"}}}}}}}}}}"#
+            );
+            let mcp = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{{"_meta":{{"{canonical}":{{"verifiablePresentation":"caller-made"}}}}}}}}"#
+            );
+            for (body, protocol) in [
+                (&a2a, crate::config::ChannelProtocol::A2a),
+                (&a2a, crate::config::ChannelProtocol::Ap2),
+                (&mcp, crate::config::ChannelProtocol::Mcp),
+            ] {
+                let refused = super::super::strip_caller_identity_proofs(
+                    &axum::body::Bytes::copy_from_slice(body.as_bytes()),
+                    &protocol,
+                    super::super::CallerProofDrop::ALL,
+                )
+                .expect_err("a lone case variant of a proof key cannot be removed for every parser");
+                assert_eq!(refused.rpc_error_code, -32600, "{body}");
+            }
+        }
+
+        #[test]
+        fn a_refusal_is_audited_as_an_invalid_envelope_when_unreadable_and_a_bad_shape_otherwise() {
+            use crate::audit::request_events::RejectionReason;
+            let unreadable = super::super::strip_caller_identity_proofs(
+                &axum::body::Bytes::from_static(b"not json"),
+                &crate::config::ChannelProtocol::A2a,
+                super::super::CallerProofDrop::ALL,
+            )
+            .expect_err("unreadable");
+            assert_eq!(unreadable.reason(), RejectionReason::InvalidEnvelope);
+            let ambiguous = super::super::strip_caller_identity_proofs(
+                &axum::body::Bytes::from_static(br#"{"a":1,"A":2}"#),
+                &crate::config::ChannelProtocol::A2a,
+                super::super::CallerProofDrop::ALL,
+            )
+            .expect_err("ambiguous");
+            assert_eq!(ambiguous.reason(), RejectionReason::InvalidRequestShape);
+        }
+
+        #[test]
+        fn a_case_variant_key_outside_the_proof_paths_is_refused_only_when_it_collides() {
+            let lone = axum::body::Bytes::from_static(
+                br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"Name":"a"}}}"#,
+            );
+            assert_eq!(strip_readable(&lone, &crate::config::ChannelProtocol::Mcp), lone);
+            let data_part = axum::body::Bytes::from_static(
+                br#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"parts":[{"data":{"Name":"a"}}]}}}"#,
+            );
+            assert_eq!(strip_readable(&data_part, &crate::config::ChannelProtocol::A2a), data_part);
+
+            let colliding_arguments = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"Name":"a","name":"b"}}}"#;
+            let colliding_data = br#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"parts":[{"data":{"Name":"a","name":"b"}}]}}}"#;
+            for (body, protocol) in [
+                (&colliding_arguments[..], crate::config::ChannelProtocol::Mcp),
+                (&colliding_data[..], crate::config::ChannelProtocol::A2a),
+                (&colliding_data[..], crate::config::ChannelProtocol::Ap2),
+            ] {
+                let refused = super::super::strip_caller_identity_proofs(
+                    &axum::body::Bytes::copy_from_slice(body),
+                    &protocol,
+                    super::super::CallerProofDrop::ALL,
+                )
+                .expect_err("colliding keys at any depth read differently to different parsers");
+                assert_eq!(refused.rpc_error_code, -32600);
+            }
+        }
+
+        #[test]
+        fn a_raw_identity_descriptor_is_removed_with_the_proofs_but_its_extension_uri_stays() {
+            let raw = crate::config::AFFINIDI_AGENT_IDENTITY_EXTENSION;
+            let a2a = axum::body::Bytes::from(format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"message/send","params":{{"message":{{"extensions":["{raw}"],"metadata":{{"{raw}":{{"did":"did:web:asserted.example"}},"keep":1}}}}}}}}"#
+            ));
+            let stripped: serde_json::Value =
+                serde_json::from_slice(&strip_readable(&a2a, &crate::config::ChannelProtocol::A2a)).unwrap();
+            assert_eq!(
+                stripped["params"]["message"],
+                serde_json::json!({"extensions": [raw], "metadata": {"keep": 1}})
+            );
+            let mcp = axum::body::Bytes::from(format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{{"_meta":{{"{raw}":{{"did":"did:web:asserted.example"}},"keep":1}}}}}}"#
+            ));
+            let stripped: serde_json::Value =
+                serde_json::from_slice(&strip_readable(&mcp, &crate::config::ChannelProtocol::Mcp)).unwrap();
+            assert_eq!(stripped["params"]["_meta"], serde_json::json!({"keep": 1}));
+        }
+
+        #[test]
+        fn the_native_mcp_identity_keys_of_an_unidentified_caller_are_removed_from_the_body_and_policy_input() {
+            let native = serde_json::json!({"agentIdentity": {"did": "did:web:asserted.example"}, "didwebvhIdentity": "did:web:asserted.example", "keep": 1});
+            let mcp = axum::body::Bytes::from(
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"_meta": native}})
+                    .to_string(),
+            );
+            let stripped: serde_json::Value =
+                serde_json::from_slice(&strip_readable(&mcp, &crate::config::ChannelProtocol::Mcp)).unwrap();
+            assert_eq!(stripped["params"]["_meta"], serde_json::json!({"keep": 1}));
+
+            let kept = super::super::strip_caller_identity_proofs(
+                &mcp,
+                &crate::config::ChannelProtocol::Mcp,
+                super::super::CallerProofDrop::CREDENTIAL,
+            )
+            .expect("a readable body");
+            assert_eq!(kept, mcp, "a caller identified by its credential keeps them");
+
+            let a2a = axum::body::Bytes::from(
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "message/send", "params": {"message": {"metadata": native}}})
+                    .to_string(),
+            );
+            assert_eq!(
+                strip_readable(&a2a, &crate::config::ChannelProtocol::A2a),
+                a2a,
+                "an A2A message has no such reserved keys"
+            );
+
+            let context = crate::surface_context::McpContext {
+                method: "tools/call".into(),
+                params: Some(serde_json::json!({"name": "echo", "_meta": native})),
+                ..Default::default()
+            };
+            let scrubbed = super::super::without_unidentified_caller_claims_mcp(Some(context), false).unwrap();
+            assert_eq!(scrubbed.params, Some(serde_json::json!({"name": "echo", "_meta": {"keep": 1}})));
+        }
+
+        #[test]
+        fn duplicate_keys_in_a_body_of_another_protocol_are_not_this_functions_business() {
+            let body = axum::body::Bytes::from_static(br#"{"a":1,"a":2}"#);
+            assert_eq!(strip_readable(&body, &crate::config::ChannelProtocol::DIDComm), body);
+        }
+
+        fn claims_of_an_unidentified_caller() -> serde_json::Value {
+            serde_json::json!({
+                crate::config::AFFINIDI_AGENT_IDENTITY_EXTENSION: {"did": "did:web:asserted.example"},
+                crate::config::AFFINIDI_AGENT_IDENTITY_BINDING_EXTENSION: {"verifiablePresentation": "caller-made"},
+                crate::config::AFFINIDI_AGENT_IDENTITY_CREDENTIAL_EXTENSION: {"verifiableCredential": "caller-made"},
+                crate::config::TRUST_REGISTRY_EXTENSION: {"agent_did": "did:web:asserted.example"},
+                crate::config::MCP_TRUST_REGISTRY_KEY: {"agent_did": "did:web:asserted.example"},
+                crate::config::MCP_AGENT_IDENTITY_BINDING_KEY: {"verifiablePresentation": "caller-made"},
+                "progressToken": 7
+            })
+        }
+
+        #[test]
+        fn mcp_policy_input_of_an_unidentified_caller_has_no_proof_or_trust_registry_claim() {
+            let context = || crate::surface_context::McpContext {
+                method: "tools/call".into(),
+                params: Some(serde_json::json!({"name": "echo", "_meta": claims_of_an_unidentified_caller()})),
+                ..Default::default()
+            };
+            let scrubbed = super::super::without_unidentified_caller_claims_mcp(Some(context()), false).unwrap();
+            assert_eq!(scrubbed.params, Some(serde_json::json!({"name": "echo", "_meta": {"progressToken": 7}})));
+            assert_eq!(scrubbed.method, "tools/call");
+
+            let identified = super::super::without_unidentified_caller_claims_mcp(Some(context()), true).unwrap();
+            assert_eq!(identified.params, context().params, "an identified caller is unchanged");
+            assert!(super::super::without_unidentified_caller_claims_mcp(None, false).is_none());
+        }
+
+        #[test]
+        fn a2a_policy_input_of_an_unidentified_caller_has_no_proof_or_trust_registry_claim() {
+            let message = || serde_json::json!({"role": "user", "metadata": claims_of_an_unidentified_caller()});
+            let context = || crate::surface_context::A2aContext::new(Some("message/send".into()), Some(message()));
+            let scrubbed = super::super::without_unidentified_caller_claims_a2a(Some(context()), false).unwrap();
+            let keep = |key: &str| {
+                scrubbed
+                    .message
+                    .as_ref()
+                    .unwrap()["metadata"]
+                    .get(key)
+                    .cloned()
+            };
+            assert_eq!(keep("progressToken"), Some(serde_json::json!(7)));
+            for gone in [
+                crate::config::AFFINIDI_AGENT_IDENTITY_EXTENSION,
+                crate::config::AFFINIDI_AGENT_IDENTITY_BINDING_EXTENSION,
+                crate::config::AFFINIDI_AGENT_IDENTITY_CREDENTIAL_EXTENSION,
+                crate::config::TRUST_REGISTRY_EXTENSION,
+            ] {
+                assert_eq!(keep(gone), None, "{gone}");
+            }
+            assert_eq!(scrubbed.method.as_deref(), Some("message/send"));
+
+            let identified = super::super::without_unidentified_caller_claims_a2a(Some(context()), true).unwrap();
+            assert_eq!(identified.message, Some(message()), "an identified caller is unchanged");
         }
 
         #[test]

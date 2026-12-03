@@ -1,0 +1,25 @@
+branch: fix/unidentified-caller-identity-data
+changes:
+  added: []
+  changed: []
+  fixed: []
+  removed: []
+  security:
+    - timestamp: '2026-11-27T09:00:00Z'
+      title: Keep an unidentified caller's identity data out of policy input and the Target
+      description: >-
+        A caller that gets no inbound identity, such as an API key caller on a surface whose
+        inbound identity is From JWT Claims, could still get its own identity data through in
+        three ways. A body with duplicate or case-variant keys at any depth, or a lone case
+        variant of a metadata key such as Metadata or of an identity proof key inside it, could
+        forward a proof the gateway had removed from the other, so such an A2A or AP2 body is now
+        refused with 400 and a JSON-RPC invalid request error, as is an MCP body whose top-level
+        _meta, result or proof key is cased differently, with the status and id an MCP admission
+        refusal has (the MCP collisions were already refused at admission). The refusal is recorded in the audit log, and a caller whose own credential
+        the inbound identity reads gets it for its identity credential key too. The raw identity
+        payload, identity proofs and trust-registry claims, and for MCP agentIdentity and
+        didwebvhIdentity, in input.mcp.params._meta of an MCP
+        request, including tool gating and tool policy input, and in input.a2a.message.metadata of
+        an A2A request are now removed from policy input, and the raw identity payload no longer
+        reaches the Target. The Target still receives the unsigned trust-registry metadata.
+  breaking: []

@@ -979,6 +979,7 @@ fn audited_refusal_reason(refusal: &str) -> &'static str {
         "a malformed request" => "invalid_envelope",
         "a rejected request extension" => "extension_rejected",
         "a path outside the Target base path" => "target_path_refused",
+        "an unidentified caller's body with keys that read differently" => "invalid_request_shape",
         "a Target response that is not authenticated" => "target_response_auth_failed",
         other => panic!("no audited reason for the request refusal '{other}'"),
     }
@@ -3288,7 +3289,7 @@ fn named_managed_agent_received_no_caller_identity(
 ) {
     let request = get_observed_request_for_actor(world, &agent_name, TargetActorKind::ManagedAgent);
     let body = request.json_body();
-    for uri in [AGENT_IDENTITY_BINDING_URI, AGENT_IDENTITY_CREDENTIAL_URI] {
+    for uri in [AGENT_IDENTITY_URI, AGENT_IDENTITY_BINDING_URI, AGENT_IDENTITY_CREDENTIAL_URI] {
         let pointer = format!("/params/message/metadata/{}", uri.replace('/', "~1"));
         assert!(
             body.pointer(&pointer)

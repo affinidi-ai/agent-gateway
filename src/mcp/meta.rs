@@ -403,9 +403,13 @@ const ASSERTED_IDENTITY_KEYS: [&str; 5] = [
     crate::config::MCP_AGENT_IDENTITY_KEY,
     crate::config::MCP_AGENT_IDENTITY_CREDENTIAL_KEY,
     crate::config::MCP_AGENT_IDENTITY_BINDING_KEY,
-    "agentIdentity",
-    "didwebvhIdentity",
+    NATIVE_IDENTITY_KEYS[0],
+    NATIVE_IDENTITY_KEYS[1],
 ];
+
+/// The gateway-reserved `_meta` keys an MCP message asserts an agent identity
+/// through, beside the identity extension keys.
+pub const NATIVE_IDENTITY_KEYS: [&str; 2] = ["agentIdentity", "didwebvhIdentity"];
 
 /// Removes every agent identity a message's `_meta` asserts (see
 /// [`ASSERTED_IDENTITY_KEYS`]), so none is forwarded. A body that is not JSON

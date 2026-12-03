@@ -974,7 +974,7 @@ Reasons are fixed codes; no record carries a credential, token or validator mess
     authenticate body over its 64 KiB limit is refused before any record is built),
     `protocol_mismatch` (an MCP body on an A2A Access Point or the
     reverse), `invalid_envelope` (not JSON, or not a JSON-RPC request, on every protocol and MCP
-    revision), `invalid_request_shape` (A2A fields), `version_unsupported` (A2A or MCP),
+    revision), `invalid_request_shape` (A2A fields and ambiguous identity metadata paths; MCP collisions and some path variants are recorded instead as `invalid_envelope`, see [source authentication](SOURCE_AUTH.md#several-methods-on-one-access-point)), `version_unsupported` (A2A or MCP),
     `mcp_admission` (MCP transport rules: Origin, header size, mirrored method or protocol
     headers, HTTP method, per-request capabilities, `_meta`), `extension_rejected` (request
     extension rules, and an inbound identity that is missing or invalid),
