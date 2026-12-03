@@ -377,6 +377,7 @@ Network topology and the surfaces served. The largest configuration file; the ex
 | `payment_gate` | `breaker_failures` (default `5`, 1 to 1000) consecutive failed calls to one agent-pay gateway open its circuit breaker for `breaker_open_secs` (default `30`, 1 to 3600); the gate then answers `503` at once. Read at startup. Opening and closing are logged and counted (see [`OBSERVABILITY.md`](OBSERVABILITY.md#settlement-breaker-and-ledger-metrics)). |
 | `payment_ledger` | `retention_days` (default `7`, 1 to 400): how long the payments ledger keeps its hourly segments. `max_size_mb` (default `2048`, 16 to 1,048,576): the oldest segments are deleted early while the ledger is larger. Neither deletes a segment holding a payment still awaiting capture or void. Read at startup; a value out of range is clamped and logged as a warning. See [Taking the payment](#taking-the-payment). |
 | `single_use_store` | Where single-use records are kept: `{"backend":"disk"}` (the default) or `{"backend":"dynamodb","table":"<name>"}`. Read at startup. See [Single-use store](#single-use-store). |
+| `presentation_replay` | The agent presentation replay record's limits on this node: `max_records` (default `250000`, 10,000 to 5,000,000) and `max_per_caller` (default `25000`, 1 to a fifth of `max_records`) within 420 seconds. Read at startup; a value out of range or an unknown key stops the gateway from starting. See [Single-use store](#single-use-store). |
 | `client_ip` | `trusted_proxies`: proxy CIDRs whose `X-Forwarded-For` gives the client IP for the SAML, OIDC and CLI login limits and the STS token endpoint throttle, and whose `X-Forwarded-Host` and `X-Forwarded-Proto` (or `Forwarded` `host` and `proto`) STS discovery may use when no inbound `external_urls` is set (default empty, so the TCP peer is the client and forwarded headers are ignored). Behind a load balancer, list it here: until then every caller it forwards counts as one client for these limits. A listed proxy that passes a caller's own `X-Forwarded-Host`, `X-Forwarded-Proto` or `Forwarded` through unchanged lets that caller choose the URLs STS discovery advertises, so have it set or strip them, or set inbound `external_urls`. Each listed proxy must append the address it saw to `X-Forwarded-For` or overwrite it; `Forwarded` is read only when `X-Forwarded-For` is absent. Separate from `tls.client_auth.trusted_proxies`. |
 | `facilitator_mode` | x402 facilitator behaviour. `facilitator_via_fabric`, `facilitator_via_http` and `enable_test_endpoints` are ignored, and a warning is logged when any is set: a peer's fabric x402 verify and settle requests are refused with `facilitator_disabled`, and `/api/x402/*` and the x402 test endpoints are not served. x402 transactions already in the transaction store are kept as they are and do not settle. |
 | `cors` | Exact origins whose pages may call the gateway from a browser: the dashboard, and any surface. Read once, at startup. A surface can allow more origins for itself alone with `browser_origins` (see [Browser origins of a surface](#browser-origins-of-a-surface)). |
@@ -518,10 +519,15 @@ The proofs of admitted agent presentations are not kept in this store but in a r
 node's memory: never in the journals or in DynamoDB, so a restart forgets them (see [Identity
 presentation receiver and single use](SOURCE_AUTH.md#identity-presentation-receiver-and-single-use)).
 This store only gates them: while a disk store does not hold its journals, every claim is refused
-with `503`. Their limits are fixed, with no setting, and counted per node: 250,000 records in
-total, of which 50,000 are reserved for Access Points and 25,000 each for Fabric requests, Fabric
-answers and the token exchange, the rest shared, and 25,000 per authenticated caller (on each surface
-at an Access Point; one shared count per flow for callers without one) within 420 seconds. A
+with `503`. Their limits are counted per node and set by `presentation_replay`, read at startup:
+`max_records` (default 250,000, 10,000 to 5,000,000) records in total, of which a fifth is
+reserved for Access Points and a tenth each for Fabric requests, Fabric answers and the token
+exchange, the rest shared, and `max_per_caller` (default 25,000, 1 to a fifth of `max_records`)
+per authenticated caller (on each surface at an Access Point; the sending or answering paired
+gateway on Fabric; one shared count per flow for callers without one) within 420 seconds. A value
+out of range, or an unknown key, stops the gateway from starting. Raise `max_per_caller` for a
+paired gateway whose requests or answers carry more than about 60 presentation proofs a second: an
+answer over it is refused with `502` after the Target acted. A
 flow past its reservation is admitted while the total has room beside the other flows' unused
 reservations (see [Identity presentation receiver and single
 use](SOURCE_AUTH.md#identity-presentation-receiver-and-single-use)). After a restart,

@@ -534,10 +534,10 @@ for each agent presentation refused. `flow` is where: `access_point`, `fabric_re
 `fabric_answer` or `sts` (the token exchange). `reason` is why: `replay` (already used),
 `domain_missing`, `domain_wrong` (another receiver, or a `domain` that is not a DID or an http(s)
 origin), `domain_label` (a reserved `urn:agent-gateway:label:` value or `urn:affinidi:audit-only`), `lifetime`,
-`store_unavailable`, `limit_total`, `limit_holder` (the authenticated caller, or the count callers
-without one share, is over its limit, not the presentation's holder) or `suite` (a proof format
+`store_unavailable`, `limit_total`, `limit_caller` (the authenticated caller, or the count callers
+without one share, is over its limit) or `suite` (a proof format
 whose signature can be encoded another way). `fabric_request` counts `replay`, `domain_*`, `store_unavailable`,
-`limit_total`, `limit_holder` and `suite`, and `lifetime` for an identity binding or identity
+`limit_total`, `limit_caller` and `suite`, and `lifetime` for an identity binding or identity
 credential presentation, once per presentation; on a request gateway policy refuses, only the
 presentation the caller identity stage checked (the identity credential presentation when the
 message's `extensions` names it, otherwise the identity binding presentation it names). At an Access Point a `lifetime` count is a presentation that
@@ -552,8 +552,9 @@ counts are `identity_binding_failed` records (`invalid`); the token exchange log
 
 `agent_gateway_vp_proof_records` is a gauge of the presentation proof records this node holds,
 updated on every claim and release and every 60 seconds as expired records are dropped. It counts
-every flow together. The total limit is 250,000, with a part reserved for each flow (50,000
-`access_point`, 25,000 each for `fabric_request`, `fabric_answer` and `sts`) and the rest shared.
+every flow together. The total limit is `presentation_replay.max_records` (250,000 by default),
+with a part reserved for each flow (a fifth for `access_point`, a tenth each for `fabric_request`,
+`fabric_answer` and `sts`) and the rest shared.
 A flow past its reservation is refused as `limit_total` once the total has no room beside the
 other flows' unused reservations. The limits are counted per node: another active node holds
 records of its own.

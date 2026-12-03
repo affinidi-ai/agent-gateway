@@ -1570,7 +1570,7 @@ mod tests {
         use crate::identity::ssi::vp_replay::{VpReplayLimits, use_limits_on_this_thread};
         for (limits, reason) in [
             (VpReplayLimits { total: 0, per_caller: 10 }, "limit_total"),
-            (VpReplayLimits { total: 10, per_caller: 0 }, "limit_holder"),
+            (VpReplayLimits { total: 10, per_caller: 0 }, "limit_caller"),
         ] {
             let _record = use_limits_on_this_thread(limits);
             let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to(LOCAL_CP).await;

@@ -144,6 +144,11 @@ pub struct NetworkConfig {
     /// shared by every node. Read at startup.
     #[serde(default, skip_serializing_if = "crate::storage::single_use::SingleUseStoreConfig::is_default")]
     pub single_use_store: crate::storage::single_use::SingleUseStoreConfig,
+
+    /// The limits of the agent presentation replay record on this node. Read
+    /// at startup.
+    #[serde(default, skip_serializing_if = "crate::identity::ssi::vp_replay::VpReplayLimits::is_default")]
+    pub presentation_replay: crate::identity::ssi::vp_replay::VpReplayLimits,
 }
 
 /// One entry of `external_consent_issuer_patterns`: the issuers of one vendor

@@ -7,7 +7,7 @@ changes:
         `agent_gateway_vp_presentation_refused_total{flow,reason}` counts each agent Verifiable
         Presentation refused, by where (`access_point`, `fabric_request`, `fabric_answer`, `sts`)
         and why (`replay`, `domain_missing`, `domain_wrong`, `domain_label`, `lifetime`, `suite`,
-        `store_unavailable`, `limit_total`, `limit_holder`), a Fabric request's identity binding
+        `store_unavailable`, `limit_total`, `limit_caller`), a Fabric request's identity binding
         or identity credential presentation that fails for its lifetime counted once, and on a
         request gateway policy refuses, the one the caller identity check read.
         `agent_gateway_vp_proof_records` is a
@@ -21,6 +21,15 @@ changes:
         An agent Verifiable Presentation at an Access Point must name an origin of those URLs, so
         with none configured every presentation is refused with 422, and startup only warned
         about URLs that do not parse.
+    - timestamp: '2026-12-03T14:00:00Z'
+      title: Size the agent presentation replay record with presentation_replay
+      description: >-
+        `presentation_replay` in `gateway.json` sets the replay record's limits on each node:
+        `max_records` (default 250,000, 10,000 to 5,000,000) and `max_per_caller` (default 25,000,
+        1 to a fifth of `max_records`) presentation proofs within 420 seconds. Read at startup; a
+        value out of range or an unknown key stops the gateway from starting. A busy paired gateway
+        whose answers carry more than about 60 proofs a second can be given room, instead of having
+        its answers refused with 502 after the Target acted.
   changed:
     - timestamp: '2026-11-26T15:20:00Z'
       title: Name the receiver of answer, MCP Proxy and Transit Point presentations
@@ -171,7 +180,7 @@ changes:
         presentation the calling gateway cannot record, because the peer or the node is at its
         limit or the record cannot be written, is refused with 502 as well: the agent is not
         stored, an `identity_binding_failed` record (`invalid`) names the reason, the refusal is
-        counted as `limit_holder`, `limit_total` or `store_unavailable` on `fabric_answer`, and a
+        counted as `limit_caller`, `limit_total` or `store_unavailable` on `fabric_answer`, and a
         payment held for the request is voided. The Target has already acted by then, so the
         caller may retry an action that happened; the gateway fails closed rather than serve an
         answer it cannot record. A paired gateway whose answers carry more than 25,000

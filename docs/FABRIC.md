@@ -380,9 +380,11 @@ check is the only check the calling gateway applies.
 Accepted risk: an answer is refused with `502` after the Target has acted when its presentation
 cannot be recorded (at a limit, or with a store that cannot record), so the caller may retry an
 action that happened; the gateway fails closed rather than serve an answer whose presentation it
-cannot record. A paired gateway whose answers carry more than 25,000 presentation proofs within 420
-seconds reaches its limit and gets `502` after the Target acted. All Fabric requests from one
-paired gateway likewise share one count of 25,000 presentation proofs within 420 seconds. See
+cannot record. A paired gateway whose answers carry more presentation proofs within 420 seconds than
+`presentation_replay.max_per_caller` (25,000 by default, about 60 a second) reaches its limit and
+gets `502` after the Target acted. All Fabric requests from one paired gateway likewise share one
+such count. Size `max_per_caller` for the busiest peer (see
+[`CONFIGURATION_REFERENCE.md`](CONFIGURATION_REFERENCE.md#single-use-store)). See
 [Identity presentation receiver and single use](SOURCE_AUTH.md#identity-presentation-receiver-and-single-use).
 
 Accepted risk: a sending gateway takes a stream the paired gateway refuses as a stale capability

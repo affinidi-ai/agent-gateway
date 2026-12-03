@@ -405,7 +405,7 @@ impl VpRefusal {
             Self::Duplicate => VpRefusalReason::Replay,
             Self::Unavailable => VpRefusalReason::StoreUnavailable,
             Self::TotalLimit => VpRefusalReason::LimitTotal,
-            Self::CallerLimit => VpRefusalReason::LimitHolder,
+            Self::CallerLimit => VpRefusalReason::LimitCaller,
             Self::Unsupported => VpRefusalReason::Suite,
         }
     }
@@ -436,7 +436,7 @@ pub enum VpRefusalReason {
     Lifetime,
     StoreUnavailable,
     LimitTotal,
-    LimitHolder,
+    LimitCaller,
     Suite,
 }
 
@@ -450,7 +450,7 @@ impl VpRefusalReason {
             Self::Lifetime => "lifetime",
             Self::StoreUnavailable => "store_unavailable",
             Self::LimitTotal => "limit_total",
-            Self::LimitHolder => "limit_holder",
+            Self::LimitCaller => "limit_caller",
             Self::Suite => "suite",
         }
     }
@@ -558,13 +558,13 @@ static REPLAY: OnceLock<VpReplay> = OnceLock::new();
 
 /// Opens this process's replay record and, inside a runtime, starts dropping
 /// its expired records every [`PRUNE_INTERVAL`], so the published record count
-/// follows them without waiting for a claim. It is opened once; later calls
-/// keep it.
-pub fn install() {
+/// follows them without waiting for a claim. It is opened once, with `limits`;
+/// later calls keep it.
+pub fn install(limits: VpReplayLimits) {
     let mut opened = false;
     let replay = REPLAY.get_or_init(|| {
         opened = true;
-        VpReplay::new(VpReplayLimits::default())
+        VpReplay::new(limits)
     });
     if let (true, Ok(runtime)) = (opened, tokio::runtime::Handle::try_current()) {
         runtime.spawn(async move {
@@ -651,10 +651,14 @@ pub(crate) fn fresh_presented(holder: &str) -> Presented {
 
 /// How many proof records this node holds at once, part of them reserved for
 /// each flow, and how many one [`ClaimBucket`] may claim within
-/// [`BUCKET_WINDOW_SECS`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// [`BUCKET_WINDOW_SECS`]: `presentation_replay` in `gateway.json`, read at
+/// startup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct VpReplayLimits {
+    #[serde(rename = "max_records")]
     pub total: usize,
+    #[serde(rename = "max_per_caller")]
     pub per_caller: usize,
 }
 
@@ -664,6 +668,39 @@ impl Default for VpReplayLimits {
             total: 250_000,
             per_caller: 25_000,
         }
+    }
+}
+
+impl VpReplayLimits {
+    const MIN_TOTAL: usize = 10_000;
+    const MAX_TOTAL: usize = 5_000_000;
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Refuses a total outside [`Self::MIN_TOTAL`] to [`Self::MAX_TOTAL`], and
+    /// a per-caller limit of zero or one whose records alive at once exceed
+    /// the Access Point reservation, which the unauthenticated Access Point
+    /// bucket must fit in.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if !(Self::MIN_TOTAL..=Self::MAX_TOTAL).contains(&self.total) {
+            anyhow::bail!(
+                "presentation_replay.max_records must be from {} to {}, not {}",
+                Self::MIN_TOTAL,
+                Self::MAX_TOTAL,
+                self.total
+            );
+        }
+        let windows_per_record = usize::try_from(RECORD_SECS.div_ceil(BUCKET_WINDOW_SECS))?;
+        let most = FlowShare::AccessPoint.reserved(self.total) / windows_per_record;
+        if self.per_caller == 0 || self.per_caller > most {
+            anyhow::bail!(
+                "presentation_replay.max_per_caller must be from 1 to {most} (a fifth of max_records), not {}",
+                self.per_caller
+            );
+        }
+        Ok(())
     }
 }
 
@@ -1704,6 +1741,58 @@ mod tests {
             limits.per_caller * windows_per_record <= FlowShare::AccessPoint.reserved(limits.total),
             "the records one bucket can hold live at once stay within the Access Point reservation"
         );
+        limits
+            .validate()
+            .expect("the default limits are valid");
+    }
+
+    #[test]
+    fn presentation_replay_limits_read_from_gateway_json_and_default_when_unset() {
+        let set: VpReplayLimits =
+            serde_json::from_value(json!({"max_records": 1_000_000, "max_per_caller": 100_000})).unwrap();
+        let unset: VpReplayLimits = serde_json::from_value(json!({})).unwrap();
+        let total_only: VpReplayLimits = serde_json::from_value(json!({"max_records": 500_000})).unwrap();
+
+        assert_eq!(
+            set,
+            VpReplayLimits {
+                total: 1_000_000,
+                per_caller: 100_000
+            }
+        );
+        assert_eq!(unset, VpReplayLimits::default());
+        assert_eq!(
+            total_only,
+            VpReplayLimits {
+                total: 500_000,
+                per_caller: 25_000
+            }
+        );
+        assert!(serde_json::from_value::<VpReplayLimits>(json!({"total": 1})).is_err(), "a misspelt key is refused");
+    }
+
+    #[test]
+    fn presentation_replay_limits_outside_their_range_are_refused() {
+        for (total, per_caller) in [(10_000, 2_000), (5_000_000, 1_000_000), (250_000, 1)] {
+            assert!(
+                VpReplayLimits { total, per_caller }
+                    .validate()
+                    .is_ok(),
+                "{total}/{per_caller}"
+            );
+        }
+        for (total, per_caller, field) in [
+            (9_999, 1_000, "max_records"),
+            (5_000_001, 1_000, "max_records"),
+            (250_000, 0, "max_per_caller"),
+            (250_000, 50_001, "max_per_caller"),
+        ] {
+            let error = VpReplayLimits { total, per_caller }
+                .validate()
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(field), "{total}/{per_caller}: {error}");
+        }
     }
 
     #[tokio::test]

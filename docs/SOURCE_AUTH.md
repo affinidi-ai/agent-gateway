@@ -1844,7 +1844,7 @@ missing, label or wrong `domain`, by what that proof names. The audit-only value
 `urn:affinidi:audit-only` is refused as a reserved label at every site, Fabric included, so an
 audit-log copy refuses the request at an A2A or AP2 Access Point too. At an Access Point the
 refusals that refuse the request are a `domain` that names no expected receiver, a presentation
-already used, a holder over its limit, a record that cannot take it and a proof format that cannot
+already used, a caller over its limit, a record that cannot take it and a proof format that cannot
 be keyed (below). A presentation that fails verification for another reason (signature, issuer,
 lifetime) leaves an A2A or AP2 request without a caller identity; an MCP Access Point refuses any
 failed verification of the presentation in its metadata with `422` ("Invalid MCP identity
@@ -1898,8 +1898,8 @@ action that happened. The gateway fails closed anyway, because it will not serve
 presentation it cannot record. The agent is not stored, the `identity_binding_verified` and
 `vp_injected` records are not written, an `identity_binding_failed` record (`invalid`) names the
 reason, and a payment held for the request is voided. An answer's presentation counts against the
-paired gateway that answered, so a paired gateway whose answers carry more than 25,000
-presentation proofs within 420 seconds reaches its limit and gets `502` after the Target acted. A presentation already
+paired gateway that answered, so a paired gateway whose answers carry more than the per-caller
+limit (25,000 presentation proofs within 420 seconds by default) reaches it and gets `502` after the Target acted. A presentation already
 used refuses the answer with `502`, recorded as `request_rejected` only.
 
 A grant retry needs no new presentation. Neither path that sends a consent-bound Target a grant
@@ -1946,10 +1946,11 @@ within its lifetime (at most 7 minutes) can be used once more, at the receiver i
 warning at startup. A disk store that does not hold its journals, on a Standby node or on an
 Active node still waiting for them, refuses every claim with `503`.
 
-The limits are fixed, with no setting: 250,000 records in total (`503`) and 25,000 per caller
-within 420 seconds (`429`). Part of the total is reserved for each flow: 50,000 for Access Points,
-and 25,000 each for Fabric requests, Fabric answers and the token exchange. The other 125,000 are
-shared. A claim is admitted while its flow is within its own reservation, or while the total has
+By default the limits are 250,000 records in total (`503`) and 25,000 per caller within 420
+seconds (`429`); `presentation_replay` in `gateway.json` sets both, read at startup (see
+[`CONFIGURATION_REFERENCE.md`](CONFIGURATION_REFERENCE.md#single-use-store)). Part of the total is
+reserved for each flow: a fifth for Access Points (50,000 by default), and a tenth each for Fabric
+requests, Fabric answers and the token exchange (25,000 each). The other half is shared. A claim is admitted while its flow is within its own reservation, or while the total has
 room left after the unused part of every other flow's reservation; otherwise it is refused with
 `503` until records expire. So a flow can use the shared part while the others are idle, and a
 flood on one flow cannot refuse another that is within its reservation: presentations flooding
@@ -1965,7 +1966,7 @@ public Access Point's failed caller, a Resource Server token with no `client_id`
 caller whose DID no `allowed_dids` names, which it can make for itself) counts against one count
 per flow that all such callers on the node share.
 
-Each count allows 25,000 presentation proofs within 420 seconds, about 60 a second: one per API
+Each count allows 25,000 presentation proofs within 420 seconds by default, about 60 a second: one per API
 key, JWT subject, listed DID Auth DID, token exchange client and paired gateway, and one for all
 callers without an authenticated identity per flow across the node.
 
@@ -1973,7 +1974,8 @@ Accepted risk: one caller without an authenticated identity can use that shared 
 every request carrying a presentation from a caller without one, at any Access Point on the node,
 of every tenant, is refused with `429` until its claims leave the 420-second window. It cannot
 take more than the Access Point reservation: a record lives 540 seconds, so the shared count holds
-at most twice 25,000 records at once, which is the 50,000 reserved for Access Points, and callers
+at most twice the per-caller limit at once, which startup holds within the Access Point
+reservation (25,000 and 50,000 by default), and callers
 this gateway authenticated, Fabric and the token exchange keep their room. Several authenticated
 callers together can still fill the Access Point reservation and the shared part. Inbound rate limiting
 is the only other bound on how fast presentations arrive. The refusals are counted in

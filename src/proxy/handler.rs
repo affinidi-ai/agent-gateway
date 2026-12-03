@@ -2092,7 +2092,7 @@ fn refuse_presentation(facts: &crate::audit::request_events::RequestFacts<'_>) -
 
 /// The answer to a request whose presentations were not admitted, at an
 /// Access Point and on Fabric receive: the surface's `422` for a presentation
-/// already used or in a format that has no replay key, `429` for a holder over
+/// already used or in a format that has no replay key, `429` for a caller over
 /// its limit and `503` when the replay record cannot take them, both with a
 /// `Retry-After`.
 pub(crate) fn presentation_refusal_response(
