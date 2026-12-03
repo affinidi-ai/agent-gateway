@@ -2033,6 +2033,39 @@ pub async fn gateway_has_an_unavailable_mediator(
         .insert(mediator_name, mediator.id);
 }
 
+#[given(regex = r#"^gateway (\d+) has a Connection Point whose secret is "([^"]+)"$"#)]
+pub async fn gateway_has_a_connection_point_with_a_secret(
+    world: &mut G2gWorld,
+    gateway: usize,
+    secret: String,
+) {
+    world.start().await;
+    let did_method = world
+        .harness()
+        .mediator()
+        .did_method()
+        .to_string();
+    let node = world.harness().gw(gateway);
+    let admin = node.admin.clone();
+    let mediator_id = node.mediator_id.clone();
+    let own_gateway = admin
+        .find_self_gateway()
+        .await
+        .expect("locate the gateway's own record");
+    let connection_point = admin
+        .create_connection_point(
+            &own_gateway.id,
+            &mediator_id,
+            &format!("g2g-bdd-secret-cp-gw{gateway}"),
+            "a Connection Point whose invitation secret no read may return",
+            &secret,
+            &did_method,
+        )
+        .await
+        .expect("create the Connection Point");
+    world.connection_point_with_secret = Some((connection_point.id, secret));
+}
+
 #[given(regex = r"^gateway (\d+) has published an OOB invitation for gateway (\d+)$")]
 pub async fn gateway_has_published_an_oob_invitation_for_gateway(
     world: &mut G2gWorld,
