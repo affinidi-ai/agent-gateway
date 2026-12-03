@@ -21,7 +21,6 @@ interface ConnectionPoint {
   last_used_at?: string;
   expires_at?: string;
   cp_type?: 'user' | 'system';
-  secret?: string;
   exposed_channels?: string[];
   enabled?: boolean;
 }
@@ -137,14 +136,6 @@ const EditConnectionPointPage: React.FC = () => {
     if (connectionPoint) {
       navigator.clipboard.writeText(connectionPoint.oob_url);
       //setSuccess('Connection point link copied to clipboard!');
-      setTimeout(() => setSuccess(null), 2000);
-    }
-  };
-
-  const handleCopySecret = () => {
-    if (connectionPoint?.secret) {
-      navigator.clipboard.writeText(connectionPoint.secret);
-      //setSuccess('Connection secret copied to clipboard!');
       setTimeout(() => setSuccess(null), 2000);
     }
   };
@@ -304,7 +295,6 @@ const EditConnectionPointPage: React.FC = () => {
                 connectionPoint={connectionPoint}
                 onInputChange={handleInputChange}
                 onCopyUrl={handleCopyUrl}
-                onCopySecret={handleCopySecret}
               />
             </Tab>
             <Tab

@@ -624,7 +624,6 @@ const connectionPoints: ConnectionPointFixture[] = [
         last_used_at: iso(15),
         expires_at: iso(-60 * 24 * 14),
         cp_type: 'user',
-        secret: 'layout-fixture-connection-point-secret-0001',
         enabled: true,
         did_method: 'webvh',
     },

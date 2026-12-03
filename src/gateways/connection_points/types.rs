@@ -124,6 +124,30 @@ pub struct GatewayConnectionPoint {
     pub reserved_permanent: Option<ReservedPermanent>,
 }
 
+/// A connection point as the management API returns it on every route except creation: the
+/// stored record without the invitation `secret`, which is shown once when the point is created.
+#[derive(Debug, Clone)]
+pub struct ConnectionPointView(GatewayConnectionPoint);
+
+impl From<GatewayConnectionPoint> for ConnectionPointView {
+    fn from(connection_point: GatewayConnectionPoint) -> Self {
+        Self(connection_point)
+    }
+}
+
+impl Serialize for ConnectionPointView {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut value = serde_json::to_value(&self.0).map_err(serde::ser::Error::custom)?;
+        if let Some(fields) = value.as_object_mut() {
+            fields.remove("secret");
+        }
+        value.serialize(serializer)
+    }
+}
+
 /// A permanent connection point whose keys are on disk but whose record is stored
 /// only when the pairing completes.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -274,6 +298,18 @@ mod tests {
             ConnectionPointType::System,
             "secret".to_string(),
         )
+    }
+
+    #[test]
+    fn the_view_omits_the_secret_and_keeps_every_other_field() {
+        let point = temporary_point();
+        let stored = serde_json::to_value(&point).unwrap();
+        let mut served = serde_json::to_value(super::ConnectionPointView::from(point)).unwrap();
+
+        assert_eq!(stored["secret"], "secret", "the stored record keeps the secret");
+        assert!(served.get("secret").is_none(), "the view must not carry the secret");
+        served["secret"] = stored["secret"].clone();
+        assert_eq!(served, stored);
     }
 
     #[test]

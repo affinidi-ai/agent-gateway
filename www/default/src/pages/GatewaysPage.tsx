@@ -43,7 +43,6 @@ interface ConnectionPoint {
   last_used_at?: string;
   expires_at?: string;
   cp_type?: 'user' | 'system'; // Optional for backward compatibility
-  secret?: string; // Optional secret for OOB connection validation
   exposed_channels?: string[]; // List of channel config IDs to expose
   enabled?: boolean; // Whether the connection point is enabled
   did_method?: string;
@@ -311,10 +310,6 @@ const GatewaysPage: React.FC<GatewaysPageProps> = ({ externalSearchTerm, onCount
 
   const handleCopyUrl = useCallback((url: string) => {
     navigator.clipboard.writeText(url);
-  }, []);
-
-  const handleCopySecret = useCallback((secret: string) => {
-    navigator.clipboard.writeText(secret);
   }, []);
 
   const isEmbedded = externalSearchTerm !== undefined;
@@ -809,19 +804,6 @@ const GatewaysPage: React.FC<GatewaysPageProps> = ({ externalSearchTerm, onCount
                                   <i className="fas fa-link" aria-hidden="true"></i>
                                 </AppButton>
                               )}
-                              {connectionPoint.secret &&
-                                !connectionPoint.awaiting_mediator_access && (
-                                  <AppButton
-                                    variant="secondary"
-                                    size="sm"
-                                    onClick={() => handleCopySecret(connectionPoint.secret!)}
-                                    title="Copy Connection Point Secret"
-                                    data-testid={`connection-points-copy-secret-button-${connectionPoint.id}`}
-                                    aria-label={`Copy secret for ${connectionPoint.name}`}
-                                  >
-                                    <i className="fas fa-key" aria-hidden="true"></i>
-                                  </AppButton>
-                                )}
                               {hasPermission('gateways.delete') && (
                                 <DeleteButton
                                   data-testid={`connection-points-delete-button-${connectionPoint.id}`}

@@ -10,7 +10,7 @@ use tracing::{debug, error, info, warn};
 
 use super::filesystem::ConnectionPointStore;
 use super::types::ConnectionPointDidMethod;
-use super::types::GatewayConnectionPoint;
+use super::types::{ConnectionPointView, GatewayConnectionPoint};
 use super::ws_listener::ConnectionPointListenerManager;
 use crate::auth_manager::pat::PatResourceScope;
 use crate::gateways::filesystem::GatewayStore;
@@ -633,7 +633,7 @@ pub async fn list_connection_points<S: ConnectionPointStore>(
     Extension(gateway_store): Extension<std::sync::Arc<crate::gateways::FileSystemGatewayStore>>,
     context: Option<Extension<PatTenantContext>>,
     scope: Option<Extension<PatResourceScope>>,
-) -> Result<Json<Vec<GatewayConnectionPoint>>, (StatusCode, String)> {
+) -> Result<Json<Vec<ConnectionPointView>>, (StatusCode, String)> {
     let connection_points = store
         .list_all()
         .await
@@ -648,7 +648,7 @@ pub async fn list_connection_points<S: ConnectionPointStore>(
         .into_iter()
         .map(|gateway| (gateway.id.clone(), gateway))
         .collect();
-    let user_connection_points: Vec<GatewayConnectionPoint> = connection_points
+    let user_connection_points: Vec<ConnectionPointView> = connection_points
         .into_iter()
         .filter(|cp| {
             cp.cp_type == super::types::ConnectionPointType::User
@@ -656,6 +656,7 @@ pub async fn list_connection_points<S: ConnectionPointStore>(
                     .get(&cp.gateway_id)
                     .is_some_and(|gateway| connection_point_allowed(cp, gateway, &context, &scope))
         })
+        .map(ConnectionPointView::from)
         .collect();
 
     Ok(Json(user_connection_points))
@@ -668,7 +669,7 @@ pub async fn list_gateway_connection_points<S: ConnectionPointStore>(
     Path(gateway_id): Path<String>,
     context: Option<Extension<PatTenantContext>>,
     scope: Option<Extension<PatResourceScope>>,
-) -> Result<Json<Vec<GatewayConnectionPoint>>, (StatusCode, String)> {
+) -> Result<Json<Vec<ConnectionPointView>>, (StatusCode, String)> {
     let gateway = gateway_store
         .get(&gateway_id)
         .await
@@ -683,12 +684,13 @@ pub async fn list_gateway_connection_points<S: ConnectionPointStore>(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to list connection points: {}", e)))?;
 
     // Filter to only show User type connection points
-    let user_connection_points: Vec<GatewayConnectionPoint> = connection_points
+    let user_connection_points: Vec<ConnectionPointView> = connection_points
         .into_iter()
         .filter(|cp| {
             cp.cp_type == super::types::ConnectionPointType::User
                 && connection_point_allowed(cp, &gateway, &context, &scope)
         })
+        .map(ConnectionPointView::from)
         .collect();
 
     Ok(Json(user_connection_points))
@@ -701,11 +703,11 @@ pub async fn get_connection_point<S: ConnectionPointStore>(
     Path(id): Path<String>,
     context: Option<Extension<PatTenantContext>>,
     scope: Option<Extension<PatResourceScope>>,
-) -> Result<Json<GatewayConnectionPoint>, (StatusCode, String)> {
+) -> Result<Json<ConnectionPointView>, (StatusCode, String)> {
     let (connection_point, _) =
         load_user_connection_point(store.as_ref(), gateway_store.as_ref(), &id, &context, &scope, false).await?;
 
-    Ok(Json(connection_point))
+    Ok(Json(connection_point.into()))
 }
 
 /// An error answer of connection point creation, with the seconds a client
@@ -1635,7 +1637,7 @@ pub async fn use_connection_point<S: ConnectionPointStore>(
     Path(id): Path<String>,
     context: Option<Extension<PatTenantContext>>,
     scope: Option<Extension<PatResourceScope>>,
-) -> Result<Json<GatewayConnectionPoint>, (StatusCode, String)> {
+) -> Result<Json<ConnectionPointView>, (StatusCode, String)> {
     // Waits for a Continue of this connection point, which rewrites the whole record,
     // so neither change is lost.
     let _continuing = crate::gateways::mediator_access::lock(&id).await;
@@ -1650,7 +1652,7 @@ pub async fn use_connection_point<S: ConnectionPointStore>(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to update connection point: {}", e)))?;
 
-    Ok(Json(connection_point))
+    Ok(Json(connection_point.into()))
 }
 
 /// Request body for updating connection point basic information
@@ -1670,7 +1672,7 @@ pub async fn update_connection_point<S: ConnectionPointStore>(
     context: Option<Extension<PatTenantContext>>,
     scope: Option<Extension<PatResourceScope>>,
     Json(req): Json<UpdateConnectionPointRequest>,
-) -> Result<Json<GatewayConnectionPoint>, (StatusCode, String)> {
+) -> Result<Json<ConnectionPointView>, (StatusCode, String)> {
     info!("Updating connection point: {}", id);
 
     // Waits for a Continue of this connection point, which rewrites the whole record,
@@ -1718,7 +1720,7 @@ pub async fn update_connection_point<S: ConnectionPointStore>(
 
     info!("✓ Connection point '{}' updated successfully", connection_point.name);
 
-    Ok(Json(connection_point))
+    Ok(Json(connection_point.into()))
 }
 
 /// Request body for updating connection point exposed channels
@@ -1736,7 +1738,7 @@ pub async fn update_connection_point_exposed_channels<S: ConnectionPointStore>(
     context: Option<Extension<PatTenantContext>>,
     scope: Option<Extension<PatResourceScope>>,
     Json(req): Json<UpdateExposedChannelsRequest>,
-) -> Result<Json<GatewayConnectionPoint>, (StatusCode, String)> {
+) -> Result<Json<ConnectionPointView>, (StatusCode, String)> {
     info!("Updating exposed channels for connection point: {}", id);
 
     // Waits for a Continue of this connection point, which rewrites the whole record,
@@ -1796,7 +1798,7 @@ pub async fn update_connection_point_exposed_channels<S: ConnectionPointStore>(
         );
     }
 
-    Ok(Json(connection_point))
+    Ok(Json(connection_point.into()))
 }
 
 /// Get messages for a connection point
@@ -1952,7 +1954,7 @@ pub async fn get_connection_point_metrics(
 /// Response for a manual connection point reconnect.
 #[derive(Debug, Serialize)]
 pub struct ReconnectConnectionPointResponse {
-    pub connection_point: GatewayConnectionPoint,
+    pub connection_point: ConnectionPointView,
 }
 
 /// Manually retry (reconnect) a connection point's DIDComm link.
@@ -2022,7 +2024,9 @@ pub async fn reconnect_connection_point<P: ConnectionPointStore, M: MediatorStor
         warn!("Failed to request listener restart for connection point '{}': {}", id, e);
     }
 
-    Ok(Json(ReconnectConnectionPointResponse { connection_point }))
+    Ok(Json(ReconnectConnectionPointResponse {
+        connection_point: connection_point.into(),
+    }))
 }
 
 /// The directory holding the DID artifacts of connection point `cp_id`, refusing
@@ -2725,6 +2729,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_read_and_reconnect_routes_never_return_the_connection_point_secret() {
+        use crate::auth_manager::pat::PatResourceScope;
+        use crate::gateways::connection_points::ConnectionPointStore;
+        use crate::gateways::store::GatewayStore;
+        use crate::gateways::types::{Gateway, GatewayType};
+        use crate::tenancy::PatTenantContext;
+        use axum::Extension;
+        use axum::extract::Path;
+
+        let dir = tempfile::tempdir().unwrap();
+        let gateways = Arc::new(
+            crate::gateways::FileSystemGatewayStore::new(dir.path().join("gateways"), None)
+                .await
+                .unwrap(),
+        );
+        let gateway = Gateway::new("Partner".into(), String::new(), "did:peer:2.partner".into(), GatewayType::Remote);
+        gateways
+            .create(&gateway)
+            .await
+            .unwrap();
+        let points = Arc::new(
+            crate::gateways::connection_points::FileSystemConnectionPointStore::new(dir.path().join("points"))
+                .await
+                .unwrap(),
+        );
+        let point = connection_point_for(&gateway.id);
+        points
+            .create(&point)
+            .await
+            .unwrap();
+        assert_eq!(serde_json::to_value(&point).unwrap()["secret"], "secret");
+
+        let no_context: Option<Extension<PatTenantContext>> = None;
+        let no_scope: Option<Extension<PatResourceScope>> = None;
+        let listed = super::list_connection_points(
+            Extension(points.clone()),
+            Extension(gateways.clone()),
+            no_context.clone(),
+            no_scope.clone(),
+        )
+        .await
+        .unwrap();
+        let listed_for_gateway = super::list_gateway_connection_points(
+            Extension(points.clone()),
+            Extension(gateways.clone()),
+            Path(gateway.id.clone()),
+            no_context.clone(),
+            no_scope.clone(),
+        )
+        .await
+        .unwrap();
+        let fetched = super::get_connection_point(
+            Extension(points.clone()),
+            Extension(gateways.clone()),
+            Path(point.id.clone()),
+            no_context.clone(),
+            no_scope.clone(),
+        )
+        .await
+        .unwrap();
+        let used = super::use_connection_point(
+            Extension(points.clone()),
+            Extension(gateways.clone()),
+            Path(point.id.clone()),
+            no_context.clone(),
+            no_scope.clone(),
+        )
+        .await
+        .unwrap();
+
+        let (listener_manager, _listener_dir) = crate::gateways::test_helpers::test_listener_manager(dir.path()).await;
+        let updated = super::update_connection_point(
+            Extension(points.clone()),
+            Extension(gateways.clone()),
+            Extension(Arc::new(listener_manager)),
+            Path(point.id.clone()),
+            no_context.clone(),
+            no_scope.clone(),
+            axum::Json(super::UpdateConnectionPointRequest {
+                name: Some("Renamed".into()),
+                description: None,
+                enabled: None,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let bodies = [
+            serde_json::to_string(&listed.0).unwrap(),
+            serde_json::to_string(&listed_for_gateway.0).unwrap(),
+            serde_json::to_string(&fetched.0).unwrap(),
+            serde_json::to_string(&used.0).unwrap(),
+            serde_json::to_string(&updated.0).unwrap(),
+        ];
+        for body in bodies {
+            assert!(body.contains(&point.id), "the point is still served: {body}");
+            assert!(!body.contains("\"secret\""), "no secret field: {body}");
+        }
+    }
+
+    #[tokio::test]
     async fn the_by_id_routes_neither_return_nor_change_a_system_connection_point() {
         use crate::gateways::connection_points::ConnectionPointStore;
         use crate::gateways::connection_points::types::{ConnectionPointType, GatewayConnectionPoint};
@@ -2790,11 +2895,13 @@ mod tests {
             .expect_err("a viewer must not read a System point");
         assert_eq!(err.0, StatusCode::NOT_FOUND);
         assert_eq!(
-            get(&user.id)
-                .await
-                .expect("a User point is still served")
-                .0
-                .id,
+            serde_json::to_value(
+                get(&user.id)
+                    .await
+                    .expect("a User point is still served")
+                    .0
+            )
+            .unwrap()["id"],
             user.id
         );
 
@@ -3126,7 +3233,10 @@ mod tests {
         assert_eq!(
             listed
                 .into_iter()
-                .map(|point| point.id)
+                .map(|point| serde_json::to_value(point).unwrap()["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string())
                 .collect::<Vec<_>>(),
             vec![ids[0].clone()]
         );
