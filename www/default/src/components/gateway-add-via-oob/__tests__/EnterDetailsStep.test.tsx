@@ -200,3 +200,114 @@ describe('EnterDetailsStep wording', () => {
     expect(onNext).not.toHaveBeenCalled();
   });
 });
+
+describe('EnterDetailsStep DID method', () => {
+  const localHost = {
+    did_host: 'localhost:8976',
+    did_host_is_local: true,
+    recommended: 'peer' as const,
+  };
+  const reason =
+    "This gateway runs on localhost:8976, so a hosted mediator can't fetch a did:web or did:webvh from it. Use did:peer, or run the gateway on a public domain.";
+  const option = (name: RegExp) => screen.getByRole('option', { name }) as HTMLOptionElement;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    withMediatorView(true);
+    mockedGet.mockResolvedValue({
+      data: [
+        {
+          id: 'm-hosted',
+          name: 'Hosted mediator',
+          status: 'active',
+          registered: true,
+          endpoint_is_local: false,
+        },
+        {
+          id: 'm-local',
+          name: 'Local mediator',
+          status: 'active',
+          registered: true,
+          endpoint_is_local: true,
+        },
+      ],
+    });
+  });
+
+  it('starts with Web when the gateway cannot say where its DIDs live', async () => {
+    const onNext = jest.fn();
+    render(<EnterDetailsStep onNext={onNext} onCancel={jest.fn()} didMethodSupport={null} />);
+    await screen.findByRole('option', { name: 'Hosted mediator' });
+
+    expect(screen.getByTestId('wizard-oob-did-method-select')).toHaveValue('web');
+    expect(option(/did:web\)/).disabled).toBe(false);
+    expect(screen.queryByTestId('did-method-local-host-reason')).not.toBeInTheDocument();
+  });
+
+  it("starts with Peer on a local gateway, and explains Web when picked for the inviter's mediator", async () => {
+    const onNext = jest.fn();
+    render(<EnterDetailsStep onNext={onNext} onCancel={jest.fn()} didMethodSupport={localHost} />);
+    await screen.findByRole('option', { name: 'Hosted mediator' });
+    const select = screen.getByTestId('wizard-oob-did-method-select');
+
+    expect(select).toHaveValue('peer');
+    expect(screen.queryByTestId('did-method-local-host-reason')).not.toBeInTheDocument();
+
+    fireEvent.change(select, { target: { value: 'web' } });
+    expect(select).toHaveValue('web');
+    expect(option(/did:web\)/).disabled).toBe(false);
+    const hint = screen.getByTestId('did-method-local-host-reason');
+    expect(hint).toHaveTextContent(reason);
+    expect(select.getAttribute('aria-describedby')?.split(' ')).toContain(hint.id);
+
+    fireEvent.change(screen.getByLabelText(/Gateway Name/), { target: { value: 'Partner' } });
+    fireEvent.click(screen.getByRole('button', { name: /Next/ }));
+    await waitFor(() => expect(onNext).toHaveBeenCalledWith('Partner', '', 'web', ''));
+  });
+
+  it("disables Web and WebVH for a hosted acceptor mediator, and keeps them with the hint for a local one, since the inviter's is still unknown", async () => {
+    const onNext = jest.fn();
+    render(
+      <EnterDetailsStep
+        onNext={onNext}
+        onCancel={jest.fn()}
+        didMethodSupport={localHost}
+        initialDidMethod="webvh"
+      />
+    );
+    await screen.findByRole('option', { name: 'Hosted mediator' });
+    const select = screen.getByTestId('wizard-oob-did-method-select');
+    expect(select).toHaveValue('webvh');
+
+    fireEvent.change(screen.getByTestId('wizard-oob-acceptor-mediator'), {
+      target: { value: 'm-hosted' },
+    });
+    expect(select).toHaveValue('peer');
+    expect(option(/did:web\)/).disabled).toBe(true);
+    expect(option(/did:webvh/).disabled).toBe(true);
+    expect(screen.getByTestId('did-method-local-host-reason')).toHaveTextContent(reason);
+
+    fireEvent.change(screen.getByTestId('wizard-oob-acceptor-mediator'), {
+      target: { value: 'm-local' },
+    });
+    expect(select).toHaveValue('webvh');
+    expect(option(/did:web\)/).disabled).toBe(false);
+    expect(option(/did:webvh/).disabled).toBe(false);
+    const hint = screen.getByTestId('did-method-local-host-reason');
+    expect(hint).toHaveTextContent(reason);
+    expect(select.getAttribute('aria-describedby')?.split(' ')).toContain(hint.id);
+
+    fireEvent.change(select, { target: { value: 'web' } });
+    expect(screen.getByTestId('did-method-local-host-reason')).toHaveTextContent(reason);
+
+    fireEvent.change(select, { target: { value: 'peer' } });
+    expect(screen.queryByTestId('did-method-local-host-reason')).not.toBeInTheDocument();
+  });
+
+  it('keeps the existing help text', () => {
+    renderStep();
+    expect(
+      screen.getByText('The DID method used to generate the identity for this connection.')
+    ).toBeInTheDocument();
+  });
+});

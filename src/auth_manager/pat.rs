@@ -124,6 +124,7 @@ fn is_handler_enforced_collection_action(
     matches!(
         (kind, rest),
         (ResourceKind::Mediators, ["compatible" | "check-auth"])
+            | (ResourceKind::ConnectionPoints, ["did-methods"])
             | (ResourceKind::McpProxies, ["validate" | "discover-tools"])
     )
 }
@@ -305,6 +306,20 @@ mod tests {
         assert_eq!(classify_resource_path("/v1/surfaces/id/agent-card/refresh/future"), PathScope::DenyScoped);
         assert_eq!(classify_resource_path("/v1/sts/clients/id/future-action"), PathScope::DenyScoped);
         assert_eq!(classify_resource_path("/v1/gateways/id/connection-points/future-action"), PathScope::DenyScoped);
+    }
+
+    /// The DID methods a new connection point can use describe the gateway, not a
+    /// connection point, so `did-methods` is not read as a connection point's id.
+    #[test]
+    fn the_connection_point_did_methods_route_is_handler_enforced() {
+        assert_eq!(classify_resource_path("/api/v1/connection-points/did-methods"), PathScope::HandlerEnforced);
+        assert_eq!(
+            classify_resource_path("/api/v1/connection-points/cp-1"),
+            PathScope::EnforceId {
+                kind: ResourceKind::ConnectionPoints,
+                id: "cp-1".into(),
+            }
+        );
     }
 
     /// The connect API and the grants by binding are a family a tenant's token

@@ -1776,6 +1776,13 @@ pub async fn create_identity_api_router(
                     ),
                 )
                 .route(
+                    "/v1/connection-points/did-methods",
+                    gate(
+                        get(crate::gateways::connection_points::did_reach::get_did_methods),
+                        crate::rbac::Feature::GatewaysView,
+                    ),
+                )
+                .route(
                     "/v1/connection-points",
                     gate(
                         post(

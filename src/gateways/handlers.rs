@@ -2626,6 +2626,35 @@ pub struct ConnectViaOOBRequest {
     pub await_mediator_access: bool,
 }
 
+/// An error answer of accepting a link: a status and text, or a DID method the
+/// mediators can't resolve, answered as JSON.
+#[derive(Debug)]
+pub enum ConnectError {
+    Status(StatusCode, String),
+    DidMethodUnreachable(crate::gateways::connection_points::did_reach::DidMethodUnreachable),
+}
+
+impl From<(StatusCode, String)> for ConnectError {
+    fn from((status, message): (StatusCode, String)) -> Self {
+        Self::Status(status, message)
+    }
+}
+
+impl From<crate::gateways::connection_points::did_reach::DidMethodUnreachable> for ConnectError {
+    fn from(refusal: crate::gateways::connection_points::did_reach::DidMethodUnreachable) -> Self {
+        Self::DidMethodUnreachable(refusal)
+    }
+}
+
+impl axum::response::IntoResponse for ConnectError {
+    fn into_response(self) -> axum::response::Response {
+        match self {
+            Self::Status(status, message) => (status, message).into_response(),
+            Self::DidMethodUnreachable(refusal) => refusal.into_response(),
+        }
+    }
+}
+
 /// Looks up and validates the acceptor mediator, returning its DID and the
 /// endpoint the permanent connection point advertises.
 async fn resolve_acceptor_mediator<M: crate::mediators::MediatorStore>(
@@ -3183,7 +3212,7 @@ pub async fn connect_via_oob<
     context: Option<Extension<PatTenantContext>>,
     scope: Option<Extension<PatResourceScope>>,
     Json(mut req): Json<ConnectViaOOBRequest>,
-) -> Result<Json<ConnectViaOOBResponse>, (StatusCode, String)> {
+) -> Result<Json<ConnectViaOOBResponse>, ConnectError> {
     let role = scoped_role(&role_scope);
     pause_allowed_for(role, req.await_mediator_access)?;
     req.tenant_id = tenant_for_create(req.tenant_id.take(), pat.is_some(), tenant_context(&context))
@@ -3195,7 +3224,7 @@ pub async fn connect_via_oob<
         ResourceKind::Gateways,
         &pending_gateway_id,
     ) {
-        return Err((StatusCode::FORBIDDEN, "Gateway is outside this token's permitted scope".to_string()));
+        return Err((StatusCode::FORBIDDEN, "Gateway is outside this token's permitted scope".to_string()).into());
     }
     let acceptor_mediator = match req
         .acceptor_mediator_id
@@ -3272,13 +3301,14 @@ pub async fn connect_via_oob<
         .await
     {
         if !gateway_allowed(&existing_gateway, &context, &scope) {
-            return Err((StatusCode::NOT_FOUND, "Gateway not found".to_string()));
+            return Err((StatusCode::NOT_FOUND, "Gateway not found".to_string()).into());
         }
         if existing_gateway.role != role {
             return Err((
                 StatusCode::CONFLICT,
                 "This connection point is already connected as a gateway of another kind".to_string(),
-            ));
+            )
+                .into());
         }
         info!("⚠️  Gateway already exists for DID {}", inviter_temporary_did);
         info!("  Gateway ID: {}", existing_gateway.id);
@@ -3379,6 +3409,28 @@ pub async fn connect_via_oob<
     };
     info!("");
 
+    let did_method = req
+        .did_method
+        .as_ref()
+        .unwrap_or(&crate::gateways::connection_points::types::ConnectionPointDidMethod::Web);
+
+    // Before any DID is minted: the temporary DID signs in to the inviter's mediator and
+    // the permanent one to the acceptor's, and a hosted mediator can't fetch a did:web or
+    // did:webvh document from a local DID domain.
+    crate::gateways::connection_points::did_reach::check_did_method_reach(
+        did_method,
+        &network_config.did.domain,
+        &[their_mediator_endpoint.as_str(), acceptor_mediator_endpoint.as_str()],
+    )
+    .inspect_err(|refusal| {
+        warn!(
+            did_method = refusal.did_method,
+            did_host = %refusal.did_host,
+            mediator_host = %refusal.mediator_host,
+            "Refusing a gateway connection whose DIDs the mediator can't resolve"
+        );
+    })?;
+
     // Step 5: Create TWO DIDs for proper OOB flow
     info!("🔑 Step 5: Creating temporary DID for handshake...");
     info!("  DID #1: Temporary (ephemeral) - used only for initial handshake");
@@ -3387,11 +3439,6 @@ pub async fn connect_via_oob<
     let temp_cp_id = temp_cp_uuid.to_string();
     info!("  Temporary CP ID: {}", temp_cp_id);
     info!("  Generating identity...");
-
-    let did_method = req
-        .did_method
-        .as_ref()
-        .unwrap_or(&crate::gateways::connection_points::types::ConnectionPointDidMethod::Web);
 
     let (temporary_did, temp_secrets, _temp_doc) =
         crate::gateways::connection_points::handlers::generate_connection_point_identity(
@@ -3538,7 +3585,7 @@ pub async fn connect_via_oob<
                 Ok(lock) => lock,
                 Err(refusal) => {
                     cleanup.undo().await;
-                    return Err(refusal);
+                    return Err(refusal.into());
                 }
             }
         }
@@ -3569,7 +3616,7 @@ pub async fn connect_via_oob<
     if let Err(e) = stored {
         error!("Storing the pending connection failed: {e}");
         cleanup.undo().await;
-        return Err((StatusCode::INTERNAL_SERVER_ERROR, "Failed to store the pending connection".to_string()));
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, "Failed to store the pending connection".to_string()).into());
     }
     info!("✓ Pending connection state stored");
     info!("");
@@ -3697,7 +3744,7 @@ pub async fn connect_via_oob<
             }
             Err(error) => {
                 cleanup.undo().await;
-                Err(error)
+                Err(error.into())
             }
         };
     }
@@ -3806,7 +3853,7 @@ pub async fn connect_via_oob<
         Ok(_) => cleanup.finished(),
         Err(_) => cleanup.undo().await,
     }
-    outcome
+    outcome.map_err(ConnectError::from)
 }
 
 /// The DIDs a gateway paused for mediator access waits for, for the dashboard to
@@ -3863,6 +3910,7 @@ pub async fn continue_gateway<
     Extension(mediator_store): Extension<Arc<M>>,
     Extension(vc_issuer): Extension<Arc<crate::identity::VCIssuer>>,
     Extension(bootstrap_config): Extension<Arc<crate::config::BootstrapConfig>>,
+    Extension(network_config): Extension<Arc<crate::config::NetworkConfig>>,
     Extension(listener_manager): Extension<Option<Arc<ConnectionPointListenerManager>>>,
     Extension(mediator_directory): Extension<Option<Arc<crate::event_hook::MediatorDirectory>>>,
     Path(id): Path<String>,
@@ -3972,7 +4020,7 @@ pub async fn continue_gateway<
             _ => temp_secrets.clone(),
         };
         let document = mediator_document_of(mediator_store.as_ref(), &awaited.mediator_did).await;
-        require_admitted(awaited, secrets, document).await?;
+        require_admitted(awaited, secrets, document, &network_config.did.domain).await?;
     }
     info!("✓ The mediator admits the handshake and permanent DIDs of gateway {}", id);
 
@@ -5610,6 +5658,7 @@ mod pause_tests {
             .layer(Extension(mediators))
             .layer(Extension(Arc::new(vc_issuer)))
             .layer(Extension(Arc::new(bootstrap)))
+            .layer(Extension(Arc::new(test_network_config())))
             .layer(Extension(Some(Arc::new(listener_manager))))
             .layer(Extension(None::<Arc<crate::event_hook::MediatorDirectory>>));
         Paused {
@@ -5897,5 +5946,192 @@ mod pause_tests {
         .unwrap();
 
         assert!(!parsed.await_mediator_access);
+    }
+
+    fn test_network_config() -> crate::config::NetworkConfig {
+        network_config_on("test.local")
+    }
+
+    fn network_config_on(did_domain: &str) -> crate::config::NetworkConfig {
+        serde_json::from_value(serde_json::json!({
+            "did": { "domain": did_domain },
+            "webauthn": { "rp_id": "localhost", "external_origin": "https://localhost" },
+            "integration": { "types": [], "categories": [] },
+            "listeners": [],
+            "routes": {},
+        }))
+        .unwrap()
+    }
+
+    /// Accepting a link on a gateway whose DID domain is localhost, with the permanent
+    /// connection homed on a hosted mediator, is refused before any DID is minted. The
+    /// inviter's invitation and mediator are served on loopback, which only the BDD
+    /// egress allow-list admits, so the test runs in a process of its own with it set.
+    #[test]
+    fn accepting_a_link_with_a_did_web_on_a_localhost_gateway_is_refused_for_a_hosted_mediator() {
+        let reserved = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let inviter_origin = format!("http://{reserved}");
+        if !crate::a2a::version::run_isolated_from_other_tests_with_env(
+            &[("AG_TEST_MODE", "true"), ("AG_BDD_EGRESS_ALLOWLIST", inviter_origin.as_str())],
+            &[],
+        ) {
+            return;
+        }
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                use crate::mediators::MediatorStore;
+
+                // The child starts with the allow-list naming the port the parent reserved,
+                // so the inviter's mediator listens there.
+                let inviter_origin = std::env::var("AG_BDD_EGRESS_ALLOWLIST").unwrap();
+                let inviter_addr: std::net::SocketAddr = inviter_origin
+                    .trim_start_matches("http://")
+                    .parse()
+                    .unwrap();
+                let invitation = affinidi_messaging_didcomm::Message::build(
+                    "invitation-1".to_string(),
+                    "https://didcomm.org/out-of-band/2.0/invitation".to_string(),
+                    serde_json::json!({}),
+                )
+                .from("did:peer:2.inviter".to_string())
+                .finalize();
+                let inviter_mediator_did = format!("did:web:{}", inviter_addr.to_string().replace(':', "%3A"));
+                let inviter = axum::Router::new()
+                    .route("/oob", axum::routing::get(move || async move { axum::Json(invitation) }))
+                    .route(
+                        "/.well-known/did.json",
+                        axum::routing::get(move || async move { axum::Json(serde_json::json!({"id": inviter_mediator_did})) }),
+                    );
+                let listener = tokio::net::TcpListener::bind(inviter_addr)
+                    .await
+                    .unwrap();
+                tokio::spawn(async move { axum::serve(listener, inviter).await });
+
+                let dir = tempfile::tempdir().unwrap();
+                let keys = dir.path().join("keys");
+                let gateways = Arc::new(
+                    crate::gateways::FileSystemGatewayStore::new(dir.path().join("gateways"), None)
+                        .await
+                        .unwrap(),
+                );
+                let points = Arc::new(
+                    FileSystemConnectionPointStore::new(dir.path().join("points"))
+                        .await
+                        .unwrap(),
+                );
+                let mediators = Arc::new(
+                    FileSystemMediatorStore::new(dir.path().join("mediators"))
+                        .await
+                        .unwrap(),
+                );
+                let mut hosted = crate::mediators::types::Mediator::new(
+                    "Hosted mediator".into(),
+                    String::new(),
+                    "did:web:mediator.example.com".into(),
+                    Some(serde_json::json!({
+                        "id": "did:web:mediator.example.com",
+                        "service": [{"serviceEndpoint": [{"uri": "https://mediator.example.com"}]}],
+                    })),
+                );
+                hosted.our_did = Some("did:peer:2.our-identity".into());
+                hosted.our_secrets = Some(serde_json::json!([]));
+                mediators
+                    .create(&hosted)
+                    .await
+                    .unwrap();
+                let pending = Arc::new(
+                    crate::gateways::PendingConnectionStore::new(dir.path().join("pending"))
+                        .await
+                        .unwrap(),
+                );
+                let (vc_issuer, _issuer_dir) = crate::identity::test_helpers::test_vc_issuer().await;
+                let bootstrap: crate::config::BootstrapConfig = toml::from_str(&format!(
+                    "backup_encryption_key = \"env://UNUSED\"\n[tls]\ncert_path = \"cert.pem\"\nkey_path = \"key.pem\"\n[storage_paths]\nconnection_points = {:?}\n",
+                    keys.to_string_lossy()
+                ))
+                .unwrap();
+                let router = axum::Router::new()
+                    .route(
+                        "/v1/gateways/connect-via-oob",
+                        axum::routing::post(
+                            connect_via_oob::<
+                                crate::gateways::FileSystemGatewayStore,
+                                FileSystemConnectionPointStore,
+                                FileSystemMediatorStore,
+                            >,
+                        ),
+                    )
+                    .layer(Extension(gateways.clone()))
+                    .layer(Extension(points.clone()))
+                    .layer(Extension(mediators))
+                    .layer(Extension(Arc::new(vc_issuer)))
+                    .layer(Extension(Arc::new(bootstrap)))
+                    .layer(Extension(Arc::new(network_config_on("localhost:8451"))))
+                    .layer(Extension(pending.clone()))
+                    .layer(Extension(None::<Arc<ConnectionPointListenerManager>>))
+                    .layer(Extension(None::<Arc<crate::event_hook::MediatorDirectory>>))
+                    .layer(Extension(None::<Arc<dyn crate::storage::DidLogStorage>>))
+                    .layer(Extension(None::<Arc<dyn crate::identity::didwebvh::DidWebVhIdentityStore>>));
+                let request = serde_json::json!({
+                    "oob_url": format!("{inviter_origin}/oob?_oobid=invitation-1"),
+                    "secret": "s3cret",
+                    "name": "Partner",
+                    "description": "",
+                    "did_method": "web",
+                    "acceptor_mediator_id": hosted.id,
+                });
+                let response = router
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method("POST")
+                            .uri("/v1/gateways/connect-via-oob")
+                            .header("content-type", "application/json")
+                            .body(axum::body::Body::from(request.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(&bytes));
+                let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(body["code"], "did_method_unreachable");
+                assert_eq!(body["did_host"], "localhost:8451");
+                assert_eq!(body["mediator_host"], "mediator.example.com");
+
+                assert!(
+                    gateways
+                        .list_all()
+                        .await
+                        .unwrap()
+                        .iter()
+                        .all(|gateway| gateway.gateway_type == GatewayType::SelfGateway),
+                    "no remote gateway is stored"
+                );
+                assert!(
+                    points
+                        .list_all()
+                        .await
+                        .unwrap()
+                        .is_empty(),
+                    "no connection point is stored"
+                );
+                assert!(
+                    pending
+                        .list_all()
+                        .await
+                        .is_empty(),
+                    "no pending pairing is stored"
+                );
+                assert_eq!(std::fs::read_dir(&keys).map_or(0, |entries| entries.count()), 0, "no DID or key is written");
+            });
     }
 }

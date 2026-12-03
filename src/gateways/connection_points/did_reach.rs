@@ -1,0 +1,242 @@
+//! Whether a mediator can resolve the DIDs this gateway mints.
+//!
+//! A did:web or did:webvh names the host its DID document is served from, this
+//! gateway's DID domain. A mediator fetches that document to authenticate the DID,
+//! so a mediator hosted elsewhere can never resolve a DID on `localhost` or a
+//! private address. A did:peer carries its keys inside the DID and needs no fetch.
+
+use axum::{Extension, Json, http::StatusCode, response::IntoResponse};
+use serde::Serialize;
+
+use super::types::ConnectionPointDidMethod;
+use crate::url_validation::{is_local_did_domain, is_local_url};
+
+/// A did:web or did:webvh on a local DID domain, refused because a mediator that is
+/// not local can't fetch its document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DidMethodUnreachable {
+    /// `web` or `webvh`.
+    pub did_method: &'static str,
+    /// This gateway's DID domain, as configured.
+    pub did_host: String,
+    /// The `host[:port]` of the mediator's endpoint.
+    pub mediator_host: String,
+}
+
+impl DidMethodUnreachable {
+    pub fn message(&self) -> String {
+        format!(
+            "This gateway's DIDs are on {}, which the mediator at {} can't reach, so a did:{} can't sign in to it. \
+             Use did:peer, or run the gateway on a public domain.",
+            self.did_host, self.mediator_host, self.did_method
+        )
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "code": "did_method_unreachable",
+            "did_method": self.did_method,
+            "did_host": self.did_host,
+            "mediator_host": self.mediator_host,
+            "message": self.message(),
+        })
+    }
+}
+
+impl IntoResponse for DidMethodUnreachable {
+    fn into_response(self) -> axum::response::Response {
+        (StatusCode::BAD_REQUEST, Json(self.to_json())).into_response()
+    }
+}
+
+/// The `host[:port]` of `endpoint`, else the endpoint as given.
+fn endpoint_host(endpoint: &str) -> String {
+    url::Url::parse(endpoint)
+        .ok()
+        .and_then(|url| {
+            let host = url.host_str()?.to_string();
+            Some(match url.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host,
+            })
+        })
+        .unwrap_or_else(|| endpoint.to_string())
+}
+
+/// Refuses `did_method` when it is did:web or did:webvh, `did_domain` is local and
+/// any of `mediator_endpoints`, the mediators the new DIDs must sign in to, is not.
+/// A local mediator can fetch a local DID document, so it is allowed.
+pub fn check_did_method_reach(
+    did_method: &ConnectionPointDidMethod,
+    did_domain: &str,
+    mediator_endpoints: &[&str],
+) -> Result<(), DidMethodUnreachable> {
+    let did_method = match did_method {
+        ConnectionPointDidMethod::Peer => return Ok(()),
+        ConnectionPointDidMethod::Web => "web",
+        #[cfg(feature = "didwebvh")]
+        ConnectionPointDidMethod::Webvh => "webvh",
+    };
+    if !is_local_did_domain(did_domain) {
+        return Ok(());
+    }
+    match mediator_endpoints
+        .iter()
+        .find(|endpoint| !is_local_url(endpoint))
+    {
+        Some(endpoint) => Err(DidMethodUnreachable {
+            did_method,
+            did_host: did_domain.to_string(),
+            mediator_host: endpoint_host(endpoint),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Whether a mediator's HTTP endpoint is on this machine or a private network;
+/// `false` when its endpoint can't be resolved.
+pub fn mediator_endpoint_is_local(
+    mediator_did: &str,
+    did_document: Option<&serde_json::Value>,
+) -> bool {
+    super::handlers::resolve_mediator_endpoint(mediator_did, did_document).is_ok_and(|endpoint| is_local_url(&endpoint))
+}
+
+/// The DID methods a new Connection Point can use on this gateway.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DidMethodsResponse {
+    /// This gateway's DID domain, which a did:web or did:webvh is served from.
+    pub did_host: String,
+    /// Whether `did_host` is on this machine or a private network, where only a
+    /// local mediator can resolve a did:web or did:webvh.
+    pub did_host_is_local: bool,
+    /// The method a new Connection Point should default to: `peer` on a local
+    /// DID domain, else `web`.
+    pub recommended: &'static str,
+}
+
+impl DidMethodsResponse {
+    pub fn for_domain(did_domain: &str) -> Self {
+        let did_host_is_local = is_local_did_domain(did_domain);
+        Self {
+            did_host: did_domain.to_string(),
+            did_host_is_local,
+            recommended: if did_host_is_local {
+                "peer"
+            } else {
+                "web"
+            },
+        }
+    }
+}
+
+/// `GET /v1/connection-points/did-methods`: this gateway's DID domain and the DID
+/// method a new Connection Point should default to.
+pub async fn get_did_methods(
+    Extension(network_config): Extension<std::sync::Arc<crate::config::NetworkConfig>>
+) -> Json<DidMethodsResponse> {
+    Json(DidMethodsResponse::for_domain(&network_config.did.domain))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HOSTED: &str = "https://mediator.example.com";
+
+    #[test]
+    fn a_did_web_on_localhost_is_refused_for_a_hosted_mediator() {
+        let refused = check_did_method_reach(&ConnectionPointDidMethod::Web, "localhost:8451", &[HOSTED]).unwrap_err();
+        assert_eq!(refused.did_method, "web");
+        assert_eq!(refused.did_host, "localhost:8451");
+        assert_eq!(refused.mediator_host, "mediator.example.com");
+        assert_eq!(
+            refused.message(),
+            "This gateway's DIDs are on localhost:8451, which the mediator at \
+             mediator.example.com can't reach, so a did:web can't sign in to it. \
+             Use did:peer, or run the gateway on a public domain."
+        );
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[test]
+    fn a_did_webvh_on_a_private_address_is_refused_for_a_hosted_mediator() {
+        let refused = check_did_method_reach(
+            &ConnectionPointDidMethod::Webvh,
+            "192.168.1.2:9000",
+            &["http://localhost:7037", "https://mediator.example:8443/mediator/v1"],
+        )
+        .unwrap_err();
+        assert_eq!(refused.did_method, "webvh");
+        assert_eq!(refused.mediator_host, "mediator.example:8443");
+    }
+
+    #[test]
+    fn a_did_peer_is_never_refused() {
+        assert!(check_did_method_reach(&ConnectionPointDidMethod::Peer, "localhost:8451", &[HOSTED]).is_ok());
+    }
+
+    #[test]
+    fn a_local_mediator_can_resolve_a_local_did() {
+        assert!(
+            check_did_method_reach(
+                &ConnectionPointDidMethod::Web,
+                "localhost:8451",
+                &["http://localhost:7037", "http://127.0.0.1:7038"]
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_public_did_domain_is_never_refused() {
+        assert!(check_did_method_reach(&ConnectionPointDidMethod::Web, "gateway.example.com", &[HOSTED]).is_ok());
+        assert!(check_did_method_reach(&ConnectionPointDidMethod::Web, "test.local", &[HOSTED]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn the_refusal_answers_400_with_its_reason() {
+        let refused = check_did_method_reach(&ConnectionPointDidMethod::Web, "localhost:8451", &[HOSTED]).unwrap_err();
+        let response = refused.into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["code"], "did_method_unreachable");
+        assert_eq!(body["did_method"], "web");
+        assert_eq!(body["did_host"], "localhost:8451");
+        assert_eq!(body["mediator_host"], "mediator.example.com");
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("This gateway's DIDs are on localhost:8451")
+        );
+    }
+
+    #[test]
+    fn a_local_did_domain_recommends_did_peer() {
+        assert_eq!(
+            DidMethodsResponse::for_domain("localhost:8451"),
+            DidMethodsResponse {
+                did_host: "localhost:8451".to_string(),
+                did_host_is_local: true,
+                recommended: "peer",
+            }
+        );
+        assert_eq!(DidMethodsResponse::for_domain("gateway.example.com").recommended, "web");
+        assert!(!DidMethodsResponse::for_domain("gateway.example.com").did_host_is_local);
+    }
+
+    #[test]
+    fn a_mediator_endpoint_is_local_by_its_resolved_host() {
+        let local = serde_json::json!({
+            "service": [{"serviceEndpoint": [{"uri": "http://localhost:7037/mediator/v1"}]}],
+        });
+        assert!(mediator_endpoint_is_local("did:web:localhost%3A7037", Some(&local)));
+        assert!(mediator_endpoint_is_local("did:web:localhost%3A7037", None));
+        assert!(!mediator_endpoint_is_local("did:web:mediator.example", None));
+        assert!(!mediator_endpoint_is_local("did:peer:2.unresolvable", None));
+    }
+}

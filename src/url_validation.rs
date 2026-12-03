@@ -566,6 +566,64 @@ pub fn validate_resolved_webhook_url(raw: &str) -> Result<Url, String> {
     Ok(parsed)
 }
 
+// ── Locality ────────────────────────────────────────────────────────────────
+
+/// Returns `true` if `host` is only reachable from this machine or its private
+/// network: `localhost` or a `*.localhost` name, a loopback or unspecified
+/// address, an RFC 1918, link-local or unique-local address, or one of those in
+/// a form [`embedded_ipv4`] decodes. A host name is not resolved.
+fn is_local_host(host: &Host<&str>) -> bool {
+    match host {
+        Host::Ipv4(ip) => is_loopback_or_unspecified_v4(*ip) || is_private_or_link_local_v4(*ip),
+        Host::Ipv6(ip) => is_loopback_or_unspecified_v6(*ip) || is_private_or_link_local_v6(*ip),
+        Host::Domain(domain) => {
+            let h = domain.to_ascii_lowercase();
+            let h = h
+                .strip_suffix('.')
+                .unwrap_or(&h);
+            h == "localhost" || h.ends_with(".localhost")
+        }
+    }
+}
+
+/// Whether a DID domain, the `host[:port]` a did:web or did:webvh names (e.g.
+/// `localhost:8451`, `[::1]:80`, `10.0.0.5`), is on this machine or a private
+/// network. The port may be percent-encoded as in the DID (`localhost%3A8451`), and
+/// a path after the host is ignored. Nothing is resolved: a public-looking name
+/// that only a local resolver knows counts as public. A value that is not a host
+/// is not local.
+pub(crate) fn is_local_did_domain(domain: &str) -> bool {
+    let decoded = domain
+        .trim()
+        .replace("%3A", ":")
+        .replace("%3a", ":");
+    let authority = decoded
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    if authority.is_empty() {
+        return false;
+    }
+    Url::parse(&format!("http://{authority}"))
+        .ok()
+        .is_some_and(|url| {
+            url.host()
+                .is_some_and(|host| is_local_host(&host))
+        })
+}
+
+/// Whether `raw`, an absolute URL such as a mediator's endpoint, names a host on
+/// this machine or a private network, as [`is_local_did_domain`] decides it. A URL
+/// that does not parse or has no host is not local.
+pub(crate) fn is_local_url(raw: &str) -> bool {
+    Url::parse(raw)
+        .ok()
+        .is_some_and(|url| {
+            url.host()
+                .is_some_and(|host| is_local_host(&host))
+        })
+}
+
 // ── Tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -1200,5 +1258,63 @@ mod tests {
     fn resolved_webhook_rejects_localhost_domain() {
         // localhost resolves to 127.0.0.1 — blocked by base check before DNS.
         resolved_webhook_must_block("http://localhost/hook");
+    }
+
+    // ── locality ─────────────────────────────────────────────────────────
+
+    #[test]
+    fn a_did_domain_on_this_machine_or_a_private_network_is_local() {
+        for domain in [
+            "localhost",
+            "localhost:8451",
+            "localhost%3A8451",
+            "LOCALHOST.:8451",
+            "foo.localhost",
+            "gw.foo.localhost:9000",
+            "127.0.0.1:9000",
+            "0.0.0.0",
+            "[::1]:80",
+            "[::]",
+            "10.0.0.5",
+            "172.16.4.1:8443",
+            "192.168.1.2",
+            "169.254.10.10",
+            "[fd00::1]:443",
+            "[fe80::1]",
+            "[::ffff:192.168.1.2]",
+            "localhost:8451/gateway",
+        ] {
+            assert!(is_local_did_domain(domain), "{domain} is local");
+        }
+    }
+
+    #[test]
+    fn a_public_did_domain_is_not_local() {
+        for domain in [
+            "gateway.example.com",
+            "gateway.example.com:8443",
+            "localhost.example.com",
+            "notlocalhost",
+            "8.8.8.8",
+            "172.32.0.1",
+            "[2001:db8::1]",
+            "test.local",
+            "",
+            "   ",
+        ] {
+            assert!(!is_local_did_domain(domain), "{domain:?} is not local");
+        }
+    }
+
+    #[test]
+    fn a_url_is_local_by_its_host() {
+        assert!(is_local_url("http://localhost:7037"));
+        assert!(is_local_url("https://127.0.0.1:7037/mediator/v1"));
+        assert!(is_local_url("http://[::1]:7037"));
+        assert!(is_local_url("https://192.168.0.10"));
+        assert!(!is_local_url("https://mediator.example.com"));
+        assert!(!is_local_url("https://mediator.example/mediator/v1"));
+        assert!(!is_local_url("not a url"));
+        assert!(!is_local_url("localhost:7037"));
     }
 }

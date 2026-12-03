@@ -8,7 +8,7 @@ import { dropdownMediators } from '../../utils/mediators';
 import { initialMediatorSelection, MediatorOption } from './mediatorOptions';
 
 interface SelectMediatorStepProps {
-  onNext: (mediatorId: string) => void;
+  onNext: (mediatorId: string, mediator?: MediatorOption) => void;
   onCancel: () => void;
   initialMediatorId?: string | null;
 }
@@ -55,7 +55,10 @@ const SelectMediatorStep: React.FC<SelectMediatorStepProps> = ({
       setError('Please select a mediator');
       return;
     }
-    onNext(selectedMediator);
+    onNext(
+      selectedMediator,
+      mediators.find(mediator => mediator.id === selectedMediator)
+    );
   };
 
   if (loading) {

@@ -1,0 +1,16 @@
+branch: fix/local-gateway-peer-did-default
+changes:
+  added: []
+  changed: []
+  fixed:
+    - timestamp: '2026-12-03T00:00:00Z'
+      title: Default Connection Points to did:peer on a gateway a hosted mediator can't reach
+      description: >-
+        On a gateway on localhost or a private address, Connection Points default to did:peer, and
+        did:web and did:webvh are refused with a clear reason when the mediator is hosted elsewhere;
+        a mediator that can't resolve a DID is no longer shown as an allow-list refusal. A hosted
+        mediator can't fetch such a DID's document, so the DID could never sign in to it. A mediator
+        on localhost or a private address still accepts did:web and did:webvh.
+  removed: []
+  security: []
+  breaking: []

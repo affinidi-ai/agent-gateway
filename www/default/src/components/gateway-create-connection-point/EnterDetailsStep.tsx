@@ -1,6 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { apiClient } from '../../api';
 import { AppButton } from '../shared/AppButton';
+import DidMethodField from '../shared/DidMethodField';
+import { DidMethodSupport, effectiveDidMethod } from '../../utils/didMethods';
 
 interface EnterDetailsStepProps {
   onCreate: (
@@ -18,7 +20,12 @@ interface EnterDetailsStepProps {
   initialDescription?: string;
   initialSecret?: string;
   initialExpirySeconds?: number;
+  /** The DID method picked earlier; empty when none was, so the default applies. */
   initialDidMethod?: string;
+  /** Where this gateway's DIDs live; `null` when unknown. */
+  didMethodSupport?: DidMethodSupport | null;
+  /** Whether the selected mediator is on a local host. */
+  mediatorEndpointIsLocal?: boolean;
 }
 
 interface Gateway {
@@ -36,14 +43,17 @@ const EnterDetailsStep: React.FC<EnterDetailsStepProps> = ({
   initialDescription = '',
   initialSecret = '',
   initialExpirySeconds,
-  initialDidMethod = 'web',
+  initialDidMethod = '',
+  didMethodSupport = null,
+  mediatorEndpointIsLocal = false,
 }) => {
   const [gateways, setGateways] = useState<Gateway[]>([]);
   const [selectedGatewayId, setSelectedGatewayId] = useState(initialGatewayId || '');
   const [name, setName] = useState(initialName);
   const [description, setDescription] = useState(initialDescription);
   const [secret, setSecret] = useState(initialSecret);
-  const [didMethod, setDidMethod] = useState(initialDidMethod);
+  const [pickedDidMethod, setPickedDidMethod] = useState(initialDidMethod);
+  const didMethod = effectiveDidMethod(pickedDidMethod, didMethodSupport, mediatorEndpointIsLocal);
   const [expiryDateTime, setExpiryDateTime] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -241,24 +251,15 @@ const EnterDetailsStep: React.FC<EnterDetailsStepProps> = ({
             </small>
           </div>
 
-          <div className="mb-3">
-            <label htmlFor="didMethod" className="form-label">
-              DID Method
-            </label>
-            <select
-              className="form-select"
-              id="didMethod"
-              value={didMethod}
-              onChange={e => setDidMethod(e.target.value)}
-            >
-              <option value="web">Web (did:web)</option>
-              <option value="webvh">WebVH (did:webvh)</option>
-              <option value="peer">Peer (did:peer)</option>
-            </select>
-            <small className="form-text text-muted">
-              The DID method used to generate the identity for this connection point.
-            </small>
-          </div>
+          <DidMethodField
+            value={didMethod}
+            onChange={setPickedDidMethod}
+            support={didMethodSupport}
+            mediatorIsLocal={mediatorEndpointIsLocal}
+            help="The DID method used to generate the identity for this connection point."
+            labelClassName="form-label"
+            testId="connection-point-did-method-select"
+          />
 
           <div className="mb-3">
             <label htmlFor="secret" className="form-label">

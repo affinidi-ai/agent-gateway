@@ -8,6 +8,7 @@ import ConnectStep from '../components/gateway-add-via-oob/ConnectStep';
 import CompleteStep from '../components/gateway-add-via-oob/CompleteStep';
 import { ROUTES, paymentGatewayPath } from '../routes';
 import type { GatewayRecord } from '../utils/gateways';
+import { useDidMethodSupport } from '../utils/didMethods';
 import AwaitApprovalStep from './AddPaymentGatewayWizardPage/AwaitApprovalStep';
 import VerifyPaymentGatewayStep from './AddPaymentGatewayWizardPage/VerifyPaymentGatewayStep';
 import {
@@ -49,12 +50,13 @@ const AddPaymentGatewayWizardPage: React.FC = () => {
   const [details, setDetails] = useState<Details>({
     name: '',
     description: '',
-    didMethod: 'web',
+    didMethod: '',
     acceptorMediatorId: '',
     oobLink: '',
     secret: '',
   });
 
+  const didMethodSupport = useDidMethodSupport();
   const currentIndex = STEPS.findIndex(s => s.key === step);
   const leave = () => navigate(ROUTES.PAYMENT_GATEWAYS_TAB);
 
@@ -78,6 +80,7 @@ const AddPaymentGatewayWizardPage: React.FC = () => {
             initialDescription={details.description}
             initialDidMethod={details.didMethod}
             initialAcceptorMediatorId={details.acceptorMediatorId}
+            didMethodSupport={didMethodSupport}
             wording={DETAILS_WORDING}
           />
         );

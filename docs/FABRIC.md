@@ -425,6 +425,29 @@ manage its own access list (the Affinidi Portal registers DIDs with `71000`, whi
 list right). Without them the update is refused with `not_self_manageable`, logged as a warning,
 and a peer's messages are refused with `e.p.delivery.refused`.
 
+## DID methods on a local DID domain
+
+A did:web or did:webvh names the host its DID document is served from, the gateway's DID domain
+(`[did] domain`). A mediator fetches that document to authenticate the DID, so a hosted mediator
+can never resolve one minted on a local DID domain. A did:peer carries its keys inside the DID and
+works with any mediator ([`did_reach.rs`](../src/gateways/connection_points/did_reach.rs)).
+
+- **Local** means `localhost`, a `*.localhost` name, or a loopback, unspecified, private,
+  link-local or unique-local IP literal, with or without a port. Nothing is resolved, so a LAN or
+  Docker host name such as `mediator.lan` or `host.docker.internal` counts as hosted.
+- `POST /v1/connection-points`, `POST /v1/gateways/connect-via-oob` and
+  `POST /v1/payment-gateways/connect-via-oob` refuse `did_method` `web` or `webvh` (the default is
+  `web`) when the DID domain is local and a mediator the new DIDs sign in to is not: for a
+  Connection Point its mediator, for an acceptance the inviter's mediator and the acceptor
+  mediator. The answer is `400` before any DID is minted or stored:
+  `{"code": "did_method_unreachable", "did_method", "did_host", "mediator_host", "message"}`.
+- `GET /v1/connection-points/did-methods` (`gateways.view`) answers
+  `{"did_host": "localhost:8451", "did_host_is_local": true, "recommended": "peer"}`;
+  `recommended` is `web` on a public DID domain. The dashboard's wizards default to it.
+- Every mediator in `GET /v1/mediators`, `GET /v1/mediators/{id}` and
+  `GET /v1/mediators/compatible` carries `endpoint_is_local`, by the same rule applied to its
+  HTTP endpoint; `false` when the endpoint can't be resolved from its DID or document.
+
 ## Pausing for mediator access
 
 A mediator in `explicit_allow` mode refuses every DID its administrator has not added, and the
@@ -475,8 +498,12 @@ expiry sweep deletes.
 Continue authenticates every DID and reads its own mediator account first. While the mediator
 refuses one (`403`, which a live `explicit_allow` mediator returns from `/authenticate/challenge`,
 or an ACL denial) it answers `409` with `code: mediator_access_refused` and the refused DID's `role`
-and `did`, and the pause stays. Any other failure, a socket timeout included, answers `502`: it says
-nothing about admission. Continuing twice is serialised, a delete of the same record waits for it
+and `did`, and the pause stays. A `403` whose problem report is the mediator's unpack failure
+(`e.p.message.unpack`) for a sender key it could not get is not a refusal: the mediator can't fetch
+the DID's document (see [DID methods on a local DID domain](#did-methods-on-a-local-did-domain)),
+so Continue answers `502` "The mediator can't resolve <did>: it can't fetch this DID's document.",
+adding the did:peer advice when the gateway's DID domain is local. Any other failure, a socket
+timeout included, answers `502`: it says nothing about admission. Continuing twice is serialised, a delete of the same record waits for it
 (also for the writes after the connection-setup when the request is cancelled), and a pairing that already went on is returned as it is. An acceptance whose connection-setup was
 sent but whose result was not fully stored (`pending` with its point still flagged) is finished by
 the next Continue without sending again. Only the pairing flow sets or clears

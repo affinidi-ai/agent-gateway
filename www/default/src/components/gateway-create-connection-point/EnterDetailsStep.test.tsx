@@ -1,0 +1,131 @@
+import React from 'react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import '@testing-library/jest-dom';
+import EnterDetailsStep from './EnterDetailsStep';
+import { apiClient } from '../../api';
+import type { DidMethodSupport } from '../../utils/didMethods';
+
+jest.mock('../../api', () => ({
+  apiClient: { get: jest.fn() },
+}));
+
+const get = apiClient.get as jest.Mock;
+
+if (typeof globalThis.crypto?.randomUUID !== 'function') {
+  Object.defineProperty(globalThis, 'crypto', {
+    value: { randomUUID: () => '00000000-0000-4000-8000-000000000000' },
+    configurable: true,
+  });
+}
+
+const localHost: DidMethodSupport = {
+  did_host: 'localhost:8976',
+  did_host_is_local: true,
+  recommended: 'peer',
+};
+const publicHost: DidMethodSupport = {
+  did_host: 'gateway.example.com',
+  did_host_is_local: false,
+  recommended: 'web',
+};
+
+const REASON =
+  "This gateway runs on localhost:8976, so a hosted mediator can't fetch a did:web or did:webvh from it. Use did:peer, or run the gateway on a public domain.";
+
+type Props = Partial<React.ComponentProps<typeof EnterDetailsStep>>;
+
+const renderStep = (props: Props = {}) =>
+  render(
+    <EnterDetailsStep onCreate={jest.fn()} onBack={jest.fn()} onCancel={jest.fn()} {...props} />
+  );
+
+const didMethodSelect = async () =>
+  (await screen.findByTestId('connection-point-did-method-select')) as HTMLSelectElement;
+
+const option = (name: RegExp) => screen.getByRole('option', { name }) as HTMLOptionElement;
+
+describe('EnterDetailsStep DID method', () => {
+  beforeEach(() => {
+    get.mockReset().mockResolvedValue({
+      data: [{ id: 'gw-1', name: 'This gateway', gateway_type: 'self' }],
+    });
+  });
+
+  it('starts with Web when the gateway cannot say where its DIDs live', async () => {
+    renderStep();
+
+    expect(await didMethodSelect()).toHaveValue('web');
+    expect(option(/did:web\)/).disabled).toBe(false);
+    expect(screen.queryByTestId('did-method-local-host-reason')).not.toBeInTheDocument();
+    expect(
+      screen.getByText('The DID method used to generate the identity for this connection point.')
+    ).toBeInTheDocument();
+  });
+
+  it('starts with Web on a gateway with public DIDs', async () => {
+    renderStep({ didMethodSupport: publicHost, mediatorEndpointIsLocal: false });
+
+    expect(await didMethodSelect()).toHaveValue('web');
+    expect(option(/did:webvh/).disabled).toBe(false);
+  });
+
+  it('starts with Peer and disables Web and WebVH, saying why, for a hosted mediator', async () => {
+    renderStep({ didMethodSupport: localHost, mediatorEndpointIsLocal: false });
+
+    const select = await didMethodSelect();
+    expect(select).toHaveValue('peer');
+    expect(option(/did:web\)/).disabled).toBe(true);
+    expect(option(/did:webvh/).disabled).toBe(true);
+    expect(option(/did:peer/).disabled).toBe(false);
+    const reason = screen.getByTestId('did-method-local-host-reason');
+    expect(reason).toHaveTextContent(REASON);
+    expect(select.getAttribute('aria-describedby')?.split(' ')).toContain(reason.id);
+  });
+
+  it('starts with Peer but keeps Web and WebVH for a local mediator', async () => {
+    renderStep({ didMethodSupport: localHost, mediatorEndpointIsLocal: true });
+
+    const select = await didMethodSelect();
+    expect(select).toHaveValue('peer');
+    expect(option(/did:web\)/).disabled).toBe(false);
+    expect(option(/did:webvh/).disabled).toBe(false);
+
+    fireEvent.change(select, { target: { value: 'webvh' } });
+    expect(select).toHaveValue('webvh');
+    expect(screen.queryByTestId('did-method-local-host-reason')).not.toBeInTheDocument();
+  });
+
+  it('keeps a method picked earlier over the default', async () => {
+    renderStep({
+      didMethodSupport: localHost,
+      mediatorEndpointIsLocal: true,
+      initialDidMethod: 'web',
+    });
+
+    expect(await didMethodSelect()).toHaveValue('web');
+  });
+
+  it('turns a method picked earlier to Peer once the mediator is hosted', async () => {
+    renderStep({
+      didMethodSupport: localHost,
+      mediatorEndpointIsLocal: false,
+      initialDidMethod: 'webvh',
+    });
+
+    expect(await didMethodSelect()).toHaveValue('peer');
+  });
+
+  it('creates with the method it shows', async () => {
+    const onCreate = jest.fn();
+    renderStep({ onCreate, didMethodSupport: localHost, mediatorEndpointIsLocal: false });
+    await didMethodSelect();
+
+    fireEvent.change(screen.getByLabelText(/Connection Point Name/), {
+      target: { value: 'Partner link' },
+    });
+    fireEvent.click(screen.getByTestId('wizard-next'));
+
+    await waitFor(() => expect(onCreate).toHaveBeenCalled());
+    expect(onCreate.mock.calls[0][5]).toBe('peer');
+  });
+});

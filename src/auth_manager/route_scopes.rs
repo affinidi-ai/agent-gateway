@@ -173,6 +173,7 @@ pub(crate) const ROUTE_SCOPES: &[RouteScope] = &[
 
     // Connection points
     ("GET", "/v1/connection-points", &[GatewaysView]),
+    ("GET", "/v1/connection-points/did-methods", &[GatewaysView]),
     ("POST", "/v1/connection-points", &[GatewaysEdit]),
     ("GET", "/v1/connection-points/{id}", &[GatewaysView]),
     ("PUT", "/v1/connection-points/{id}", &[GatewaysEdit]),

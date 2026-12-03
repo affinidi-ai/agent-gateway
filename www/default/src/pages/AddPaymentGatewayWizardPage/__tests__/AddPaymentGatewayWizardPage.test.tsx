@@ -187,9 +187,16 @@ describe('AddPaymentGatewayWizardPage', () => {
 
   it('connects through the payment gateway route, waits for approval, verifies and completes', async () => {
     jest.useFakeTimers();
-    mockGet
-      .mockResolvedValueOnce({ data: record('awaiting-approval') })
-      .mockResolvedValue({ data: record('active') });
+    // The first read of the new gateway awaits approval; the next ones find it active.
+    let gatewayReads = 0;
+    mockGet.mockImplementation((url: string) =>
+      Promise.resolve({
+        data:
+          url === '/payment-gateways/gw-new' && gatewayReads++ === 0
+            ? record('awaiting-approval')
+            : record('active'),
+      })
+    );
     renderWizard();
 
     fireEvent.change(screen.getByTestId('wizard-oob-name-input'), {

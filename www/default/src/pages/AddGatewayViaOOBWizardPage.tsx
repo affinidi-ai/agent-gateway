@@ -12,6 +12,7 @@ import {
   labelledDids,
   mediatorAccessExpired,
 } from '../utils/mediatorAccess';
+import { useDidMethodSupport } from '../utils/didMethods';
 
 // Import step components
 import EnterDetailsStep from '../components/gateway-add-via-oob/EnterDetailsStep';
@@ -26,6 +27,7 @@ interface WizardState {
   currentStep: WizardStep;
   name: string | null;
   description: string | null;
+  /** Empty until the details are entered, so the details step offers the default. */
   didMethod: string;
   acceptorMediatorId: string;
   oobLink: string | null;
@@ -43,7 +45,7 @@ const AddGatewayViaOOBWizardPage: React.FC = () => {
     currentStep: 'enter-details',
     name: null,
     description: null,
-    didMethod: 'web',
+    didMethod: '',
     acceptorMediatorId: '',
     oobLink: null,
     secret: null,
@@ -51,6 +53,7 @@ const AddGatewayViaOOBWizardPage: React.FC = () => {
     mediatorAccess: null,
   });
 
+  const didMethodSupport = useDidMethodSupport();
   const [error, setError] = useState('');
   const [pausing, setPausing] = useState(false);
   const [refusal, setRefusal] = useState<MediatorAccessRefusal | null>(null);
@@ -263,6 +266,7 @@ const AddGatewayViaOOBWizardPage: React.FC = () => {
             initialDescription={wizardState.description || ''}
             initialDidMethod={wizardState.didMethod}
             initialAcceptorMediatorId={wizardState.acceptorMediatorId}
+            didMethodSupport={didMethodSupport}
           />
         );
       case 'enter-link':
