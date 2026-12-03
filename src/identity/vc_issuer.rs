@@ -1547,21 +1547,20 @@ impl VCIssuer {
     ) -> Result<VCIssuerConfig> {
         let config_path = storage_path.join("issuer_config.json");
 
-        let (key, proxy_did, is_new_config) =
-            if let Some(content) = read_issuer_file(&config_path).await? {
-                // Load existing config
-                let saved: SavedIssuerConfig = serde_json::from_str(&content)?;
+        let (key, proxy_did, is_new_config) = if let Some(content) = read_issuer_file(&config_path).await? {
+            // Load existing config
+            let saved: SavedIssuerConfig = serde_json::from_str(&content)?;
 
-                (serde_json::from_value(saved.signing_key)?, saved.proxy_did, false)
-            } else {
-                // Generate new key pair
-                let key = JWK::generate_ed25519().context("Failed to generate Ed25519 key")?;
+            (serde_json::from_value(saved.signing_key)?, saved.proxy_did, false)
+        } else {
+            // Generate new key pair
+            let key = JWK::generate_ed25519().context("Failed to generate Ed25519 key")?;
 
-                // Create did:web DID
-                let proxy_did = format!("did:web:{}", proxy_domain.replace(":", "%3A"));
+            // Create did:web DID
+            let proxy_did = format!("did:web:{}", proxy_domain.replace(":", "%3A"));
 
-                (key, proxy_did, true)
-            };
+            (key, proxy_did, true)
+        };
 
         // Save config if it's new
         if is_new_config {
