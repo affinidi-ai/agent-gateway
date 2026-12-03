@@ -27,6 +27,7 @@ pub const CTX_DELEGATION_V1_URL: &str = "https://fabric.affinidi.io/credentials/
 pub const CTX_DELEGATION_V1: &str = include_str!("./contexts/delegation-v1.json");
 
 /// Every context the gateway issues with, paired with the URL it is published at.
+/// `scripts/check-published-contexts.sh` lists the same pairs to compare them with the published files.
 pub const PUBLISHED_CONTEXTS: [(&str, &str); 3] = [
     (CTX_AGENT_IDENTITY_URL, CTX_AGENT_IDENTITY),
     (CTX_WORKLOAD_ATTESTATION_URL, CTX_WORKLOAD_ATTESTATION),
@@ -187,42 +188,5 @@ mod tests {
                 .is_some(),
             "the check must see an undefined term"
         );
-    }
-
-    /// Run by the published-contexts CI job: each built-in context must be byte-identical to the
-    /// file at its URL, and issued credentials must expand against the published copies, or a
-    /// verifier outside the gateway canonicalizes different statements than were signed.
-    #[tokio::test]
-    #[ignore = "fetches the published contexts from schema.affinidi.io"]
-    async fn the_built_in_contexts_match_the_published_ones() {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .expect("HTTP client");
-        let mut published = Vec::new();
-        for (url, built_in) in PUBLISHED_CONTEXTS {
-            let body = client
-                .get(url)
-                .send()
-                .await
-                .and_then(reqwest::Response::error_for_status)
-                .unwrap_or_else(|e| panic!("fetch {url}: {e}"))
-                .text()
-                .await
-                .unwrap_or_else(|e| panic!("read {url}: {e}"));
-            assert_eq!(body, built_in, "the built-in copy of {url} differs from the published file");
-            published.push((url.to_string(), body));
-        }
-
-        let loader = ContextLoader::default()
-            .with_context_map_from(
-                published
-                    .into_iter()
-                    .collect::<HashMap<_, _>>(),
-            )
-            .expect("loader over the published contexts");
-        for credential in sample_credentials().await {
-            assert_every_term_is_defined(&loader, &credential).await;
-        }
     }
 }
