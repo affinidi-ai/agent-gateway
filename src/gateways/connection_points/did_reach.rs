@@ -299,4 +299,16 @@ mod tests {
         assert!(!mediator_endpoint_is_local("did:web:mediator.example", None));
         assert!(!mediator_endpoint_is_local("did:peer:2.unresolvable", None));
     }
+
+    #[test]
+    fn an_object_service_endpoint_decides_a_mediators_locality() {
+        let local = serde_json::json!({
+            "service": [{"serviceEndpoint": {"uri": "http://127.0.0.1:7037"}}],
+        });
+        let hosted = serde_json::json!({
+            "service": [{"serviceEndpoint": {"uri": "https://mediator.example"}}],
+        });
+        assert!(mediator_endpoint_is_local("did:web:mediator.example", Some(&local)));
+        assert!(!mediator_endpoint_is_local("did:web:localhost%3A7037", Some(&hosted)));
+    }
 }

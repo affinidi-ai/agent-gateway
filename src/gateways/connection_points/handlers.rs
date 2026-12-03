@@ -1364,6 +1364,11 @@ fn mediator_http_endpoint_from_document(doc: &serde_json::Value) -> Option<Strin
                 })
                 .collect(),
             serde_json::Value::String(s) => vec![s.as_str()],
+            serde_json::Value::Object(_) => endpoints
+                .get("uri")
+                .and_then(|u| u.as_str())
+                .into_iter()
+                .collect(),
             _ => Vec::new(),
         };
         for uri in uris {
