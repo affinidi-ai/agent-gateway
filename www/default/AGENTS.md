@@ -3230,6 +3230,84 @@ filtered and total counts (`onCountChange`) for the badge, and a tab given `acti
 portals its add button into the tab banner; the Verifiable Trust Agent tab is given none and keeps
 **Add VTA** in its card header.
 
+### Add Trust Registry wizard and registry page
+
+The Add Trust Registry wizard (`/trust-registries/wizard`, `pages/AddTrustRegistryWizardPage.tsx`,
+steps in `components/trust-registry/`) asks on its details step (`wizard-step-details`) for Name
+and Description, then the **Connection Method** (`trust-registry-transport-select`, labels from
+`TRUST_REGISTRY_TRANSPORT_LABELS`), then that method's own fields, then **DID Method**.
+**Connection point invitation (OOB URL)**, the default, shows the required **OOB Invitation URL**;
+**Admin DID** shows **Registry DID** (`trust-registry-registry-did-input`) and **Mediator DID**
+(`trust-registry-mediator-did-input`) instead, each a two-row field that shows a long DID whole and
+takes no line breaks, and each required to be a `did:web` or `did:peer` (`isDid` in `utils/did.ts`,
+then the method), as the gateway requires. A problem shows in
+`trust-registry-details-error`. The create request (`apiClient.createTrustRegistry`) sends only the
+fields of the chosen transport (`createTrustRegistryBody` in
+`components/trust-registry/registryDetails.ts`).
+
+The UI calls the DID the gateway creates for an admin DID registry (`our_did`) **this gateway's
+admin DID**, and labels it **Gateway admin DID** wherever a label is needed; a connection point
+registry's DID stays **Our DID**. No other name is used.
+
+When the create fails, the Connecting step shows its failure view (`wizard-step-connect-failed`)
+with the error (`trust-registry-connect-error`). A `502` or `500` that names the registry it
+stored (`trust_registry_id`, read by `failedTrustRegistryId`) offers **Retry**
+(`trust-registry-connect-retry-button`: `POST /trust-registries/{id}/reconnect`, then the
+registry is read again and the wizard goes on to Complete; it never creates a second registry),
+**Open registry** (`trust-registry-connect-open-button`) and **Back to details** (`wizard-back`),
+which deletes the stored registry first and returns to the form with what was entered; a delete
+that fails shows `trust-registry-connect-delete-error` and stays (a `404` counts as deleted). For an
+admin DID registry whose stored record has `our_did`, the view says the mediator refused the DID
+(`trust-registry-connect-mediator-refused`) and shows the `AdminDidSetup` panel. A failure that
+stored nothing offers only **Back to details**.
+
+The Complete step (`wizard-step-complete`) says "Registry added — waiting for its operator"
+(`trust-registry-complete-heading`, info icon `trust-registry-complete-icon`) while the registry
+is not Connected, and "Trust Registry Added Successfully!" with the green check only once it is.
+For an admin DID registry it shows the `AdminDidSetup` panel, and its primary button **Open
+Registry Page** (`trust-registry-complete-open-button`) leads to Check access; **View All Trust
+Registries** is `trust-registry-complete-list-button`.
+
+The shared `AdminDidSetup` panel (`trust-registry-admin-did-setup`) prints this gateway's admin DID
+once, in a box with a copy button (`trust-registry-admin-did`,
+`trust-registry-admin-did-copy-button`), and asks the registry operator to append it to
+`ADMIN_DIDS` keeping the DIDs already listed (`trust-registry-admin-dids-example`:
+`ADMIN_DIDS=<existing DIDs>,<this DID>`), to list other authorities for it in `ADMIN_AUTHORITIES`
+when this gateway records under authorities other than this DID
+(`trust-registry-admin-authorities-example`:
+`ADMIN_AUTHORITIES={"<this DID>":["did:web:authority.example"]}`), and to restart the registry;
+and says an Explicit Allow mediator must admit the DID too (`trust-registry-admin-did-mediator`).
+The examples name the DID `<this DID>`, so a long DID is never printed twice on a page.
+
+The registry page (`pages/EditTrustRegistryPage.tsx`) shows the **Connection Method**
+(`trust-registry-editor-transport`), hides the OOB URL and shows the Mediator DID for an admin DID
+registry, and shows the status badge (`trust-registry-editor-status`), with "Connected means the
+registry lists this gateway's admin DID" for an admin DID registry. The status badge on every
+trust registry view is the shared `ConnectionStatusBadge`. Until an admin DID registry is
+Connected, the page shows the `AdminDidSetup` panel under the status in place of the Gateway admin
+DID field. `RegistryConnectionActions` (`trust-registry-editor-actions`) follows directly: **Reconnect**
+(`trust-registry-editor-reconnect-button`, Failed or Disconnected), **Check access**
+(`trust-registry-editor-check-access-button`, an admin DID registry with its DID; `POST
+/trust-registries/{id}/check-access`) and **List records** (`trust-registry-editor-ping-button`,
+Connected). The outcome of the last one shows beside them in a `role="status"` region that stays on
+the page (`trust-registry-editor-action-result`): listed or a successful action in the success
+tone, not listed yet in the warning tone, and a refused or failed request in the danger tone,
+never as an error banner at the top of the page. List records, here and on the Registries tab,
+reports the round trip and how many records were listed, and says when the registry holds more
+than one listing reads (`truncated`; `listRecordsMessage`). All of it sits on the page; no dialog.
+
+The issuer editor (`pages/EditIssuerPage.tsx`), for a new issuer with a trust registry selected,
+fills **Authority DID** (`issuer-authority-did-input`) with this gateway's DID, or, for a registry
+reached by admin DID, with that registry's `our_did`, and follows a registry change until the user
+types a value of their own. An issuer created here has no tenant, so the Trust Registry select
+offers only appliance-wide registries (`registryServesTenant`), and of several registries the
+selected DID names it reads the one the gateway writes an issuer's records to (`registryForDid`):
+the issuer's tenant's own before an appliance-wide one, never another tenant's, a Connected one
+first. For an admin DID registry it says the registry accepts records only
+under this gateway's admin DID unless its operator lists other authorities for it in
+`ADMIN_AUTHORITIES` (`issuer-authority-did-admin-hint`), and warns, without blocking Save, when
+another authority is entered (`issuer-authority-did-admin-warning`).
+
 ### Payment Gateways tab
 
 `pages/PaymentGatewaysPage.tsx` (`page-payment-gateways`, sections in

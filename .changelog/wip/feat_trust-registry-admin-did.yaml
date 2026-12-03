@@ -1,0 +1,80 @@
+branch: feat/trust-registry-admin-did
+changes:
+  added:
+    - timestamp: '2026-12-02T12:00:00Z'
+      title: ⭐ Connect to a trust registry as one of its admin DIDs
+      description: >-
+        A trust registry can now be added with the registry's DID and its mediator's DID instead
+        of an OOB invitation (`transport: admin_did`). The gateway creates its own admin DID for
+        the registry; the registry's operator appends it to `ADMIN_DIDS`, lists any other
+        authorities the gateway records under in `ADMIN_AUTHORITIES`, and restarts the registry.
+        `POST /v1/trust-registries/{id}/check-access` then stores Connected or Awaiting approval,
+        and record writes, deletes and listings are sent as signed Trust Tasks, so it works with
+        registries that accept only Trust Tasks for writes. Both DIDs must be a did:web or
+        did:peer: the mediator's DIDComm endpoints must be at addresses the strict egress policy
+        allows, and the registry must be reached through that mediator or such an address, or the
+        request is refused with 400. The connection is built with both vetted DID documents
+        cached. When the mediator refuses the new DID, the registry is stored Failed with the DID
+        kept, and Reconnect reuses it. Only an access check moves the registry to Connected.
+        Limitations: the registry reads its admin lists only at startup, no display names
+        (reference fields) are published to it, and one listing, through either connection
+        method, keeps at most 4,000 records and takes at most 30 seconds including sending each
+        request, reporting `truncated` when there are more.
+    - timestamp: '2026-12-02T12:00:00Z'
+      title: Add a trust registry by admin DID from the dashboard
+      description: >-
+        The Add Trust Registry wizard asks for the Connection Method first and, for Admin DID, the
+        registry's and mediator's DIDs. The Complete step and the registry page show this gateway's
+        admin DID once, with what the operator appends to `ADMIN_DIDS` and `ADMIN_AUTHORITIES`, and
+        the registry page has Check access and List records with their results, including the
+        record count, beside the buttons. A new issuer prefills its Authority DID with an admin DID
+        registry's admin DID, since the registry refuses other authorities it does not list, from
+        the registry the gateway writes the issuer's records to: an appliance-wide one, a
+        Connected one first. Another tenant's registry is not offered.
+  changed: []
+  fixed:
+    - timestamp: '2026-12-02T12:00:00Z'
+      title: Retry a failed trust registry connection without adding a second registry
+      description: >-
+        A create that fails after storing the registry, because its connection failed or the
+        connected registry could not be saved, now answers with the id of the registry it stored,
+        and the wizard's Retry reconnects that registry instead of adding another; Back to details
+        deletes it first.
+    - timestamp: '2026-12-02T21:30:00Z'
+      title: Complete an issuer's trust registry registration that stopped part way
+      description: >-
+        Registering an issuer writes two records. A record the registry already holds now counts
+        as written, so retrying a registration that stopped after the first record writes the
+        second instead of being refused on the first every time.
+    - timestamp: '2026-12-02T21:30:00Z'
+      title: Read a did:web trust registry or mediator DID that names a port
+      description: >-
+        A did:web with a port, such as `did:web:registry.example%3A8443`, was fetched from
+        `https://registry.example/8443/did.json`. Its document is now read from
+        `https://registry.example:8443/.well-known/did.json`, so such a registry or mediator DID
+        can be added and reached.
+  removed: []
+  security:
+    - timestamp: '2026-12-02T12:00:00Z'
+      title: Send each trust registry request over that registry's own connection
+      description: >-
+        Check access, record listing, the Trust Recorder and Trust Check now address a stored
+        trust registry by its id, and the Trust Recorder and Trust Check (on a surface or an STS
+        client) use it only when it is their tenant's own or appliance-wide: a Trust Recorder entry
+        naming another tenant's registry is skipped, and a Trust Check query to one answers as
+        unreachable. An Issuer's records, a policy's recognition queries and the names published as
+        reference fields go only to a registry of the Issuer's or surface's tenant, else an
+        appliance-wide one, else over a temporary connection; of several under one DID, a
+        Connected one is used first, and a request by DID other than a TRQP query goes over a
+        connection point rather than an admin DID connection. Before, a registry DID that several
+        tenants had added could be reached over whichever tenant's connection was found first,
+        signed as that tenant's DID, and a temporary connection gave way to it. An Issuer whose records were
+        written through another tenant's registry before keeps them there when it is deleted: the
+        gateway logs a warning and the registry's operator removes them.
+    - timestamp: '2026-12-02T18:30:00Z'
+      title: Refuse management routes that are mounted without a permission check
+      description: >-
+        The mediator, Issuer, Authority and MCP proxy routes now refuse every request with 403
+        when the gateway has no user store to check permissions against, as the other management
+        routes already did. Before, they were served without a permission check in that case.
+  breaking: []

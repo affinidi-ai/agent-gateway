@@ -812,7 +812,7 @@ fn mtls_caller_fields_and_hash(
 
 /// Validate a DID string. Accepts `did:METHOD:method-specific-id` where
 /// METHOD is non-empty lowercase alphanumeric.
-fn validate_did(did: &str) -> Result<(), String> {
+pub(crate) fn validate_did(did: &str) -> Result<(), String> {
     if did != did.trim() {
         return Err(format!("DID has leading/trailing whitespace: '{did}'"));
     }

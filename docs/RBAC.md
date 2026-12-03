@@ -10,8 +10,10 @@ Management API authorization uses named `Feature` values and role-to-feature ass
 `RbacConfig`.
 
 Protected routes apply `require_feature(...)`. The middleware resolves the authenticated user's role
-and rejects a missing feature with `403 Forbidden`. Dashboard visibility checks are convenience and
-defence in depth; they do not replace route enforcement.
+and rejects a missing feature with `403 Forbidden`. A protected route mounted while the gateway has
+no user store to check against refuses every request with `403` (`maybe_gate` in
+[`middleware.rs`](../src/auth_manager/middleware.rs)), never serves it unchecked. Dashboard
+visibility checks are convenience and defence in depth; they do not replace route enforcement.
 
 With single sign-on, the identity provider assigns roles. SAML sets each user's role from
 `saml.json` `role_mapping` at every sign-in, except the first user's, who is the primary

@@ -572,7 +572,7 @@ mod tests {
         // ── Fix: input built the way the patched fabric seam builds it ──
         // `build_agent_context(body, None, None)` — source mode, no recognition
         // queries — extracts provider_did synchronously from the caller body.
-        let agent_ctx = crate::policies::build_agent_context(Some(&caller_body), None, None, false).await;
+        let agent_ctx = crate::policies::build_agent_context(Some(&caller_body), None, None, None, false).await;
         assert_eq!(
             agent_ctx
                 .provider_did
@@ -670,6 +670,7 @@ mod tests {
         let agent_ctx = crate::policies::build_agent_context_for_protocol(
             crate::config::ChannelProtocol::Mcp,
             Some(&caller_body),
+            None,
             None,
             None,
             false,

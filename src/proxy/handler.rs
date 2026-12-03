@@ -3536,6 +3536,10 @@ async fn proxy_charged_request(
                 state
                     .trust_registry_listener_manager
                     .as_deref(),
+                state
+                    .surface
+                    .tenant_id
+                    .as_deref(),
                 // Caller leg: skip the TR-extension / identity-credential cross-check
                 // so a payload that carries a TR extension without a matching identity
                 // credential still surfaces its TR fields to OPA / Trust Check.
@@ -5909,7 +5913,13 @@ async fn proxy_charged_request(
                 .trust_registry_listener_manager
                 .clone()
         {
-            let client = crate::trust_registry_verification::TrqpListenerClient::new(manager);
+            let client = crate::trust_registry_verification::TrqpListenerClient::new(
+                manager,
+                state
+                    .surface
+                    .tenant_id
+                    .as_deref(),
+            );
             let mut probe_input = crate::surface_context::PolicyInput::new(
                 method.as_ref(),
                 uri.path(),
@@ -5979,6 +5989,10 @@ async fn proxy_charged_request(
                         state
                             .trust_registry_listener_manager
                             .as_deref(),
+                        state
+                            .surface
+                            .tenant_id
+                            .as_deref(),
                         true,
                     )
                     .await;
@@ -6015,7 +6029,13 @@ async fn proxy_charged_request(
                             crate::trust_registry_verification::TrustCheckLeg::Target,
                             target_elements,
                             &probe_value,
-                            &crate::trust_registry_verification::TrqpListenerClient::new(manager),
+                            &crate::trust_registry_verification::TrqpListenerClient::new(
+                                manager,
+                                state
+                                    .surface
+                                    .tenant_id
+                                    .as_deref(),
+                            ),
                         ),
                     )
                     .await
@@ -12316,6 +12336,10 @@ async fn handle_fabric_request_inner(
                     state
                         .trust_registry_listener_manager
                         .as_deref(),
+                    state
+                        .surface
+                        .tenant_id
+                        .as_deref(),
                     // Caller leg (GW2 fabric receive): skip the cross-check.
                     false,
                 )
@@ -12537,6 +12561,10 @@ async fn handle_fabric_request_inner(
                 state
                     .trust_registry_listener_manager
                     .as_deref(),
+                state
+                    .surface
+                    .tenant_id
+                    .as_deref(),
                 true,
             )
             .await;
@@ -12590,7 +12618,13 @@ async fn handle_fabric_request_inner(
                     .trust_registry_listener_manager
                     .clone()
             {
-                let client = crate::trust_registry_verification::TrqpListenerClient::new(manager);
+                let client = crate::trust_registry_verification::TrqpListenerClient::new(
+                    manager,
+                    state
+                        .surface
+                        .tenant_id
+                        .as_deref(),
+                );
                 let probe_input = serde_json::to_value(&policy_input).unwrap_or_default();
                 policy_input.trust_check_results = crate::audit::context::with_caller(
                     authenticated_identity
@@ -16174,6 +16208,10 @@ async fn evaluate_mcp_proxy_opa_policies(
                 state
                     .trust_registry_listener_manager
                     .as_deref(),
+                state
+                    .surface
+                    .tenant_id
+                    .as_deref(),
                 // Caller leg: skip the TR-extension / identity-credential
                 // cross-check so a payload carrying a TR extension without a
                 // matching identity credential still surfaces `provider_did` to
@@ -16209,7 +16247,13 @@ async fn evaluate_mcp_proxy_opa_policies(
                 .trust_registry_listener_manager
                 .clone()
         {
-            let client = crate::trust_registry_verification::TrqpListenerClient::new(manager);
+            let client = crate::trust_registry_verification::TrqpListenerClient::new(
+                manager,
+                state
+                    .surface
+                    .tenant_id
+                    .as_deref(),
+            );
             policy_input.trust_check_results = crate::audit::context::with_caller(
                 authenticated_identity.map(crate::delegation_vault::audit::build_caller_context),
                 crate::trust_registry_verification::run_caller_trust_check(
@@ -18816,8 +18860,28 @@ pub(crate) mod target_auth_tests {
         (router, directory)
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_mcp_proxy_tool_call_drops_a_token_its_backend_refuses_as_invalid() {
+    /// Drives the whole MCP proxy handler, whose debug-build frames come close to
+    /// the default 2 MiB test stack, so it runs on an 8 MiB one like the other
+    /// full-handler tests.
+    #[test]
+    fn an_mcp_proxy_tool_call_drops_a_token_its_backend_refuses_as_invalid() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .thread_stack_size(8 * 1024 * 1024)
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(Box::pin(an_mcp_proxy_tool_call_drops_a_refused_token()));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn an_mcp_proxy_tool_call_drops_a_refused_token() {
         for modern in [false, true] {
             let fixture = Fixture::new(200).await;
             let answer = BackendAnswer::new(std::sync::Mutex::new((200, None)));
@@ -25431,12 +25495,14 @@ allow if {
                 super::super::claims_of_the_body(false, Some(&body)),
                 Some(&card),
                 None,
+                None,
                 true,
             )
             .await;
             let identified = crate::policies::build_agent_context(
                 super::super::claims_of_the_body(true, Some(&body)),
                 Some(&card),
+                None,
                 None,
                 true,
             )

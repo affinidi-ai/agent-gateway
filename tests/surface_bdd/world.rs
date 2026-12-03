@@ -126,6 +126,8 @@ pub struct SurfaceWorld {
     pub trust_agent_connections: HashMap<String, String>,
     /// Issuer ids the gateway assigned, by the name a scenario gave them.
     pub issuers: HashMap<String, String>,
+    /// The id the gateway assigned the trust registry a scenario added.
+    pub trust_registry_id: Option<String>,
     /// The mock trust agent a scenario about the control key rotation configures the gateway against.
     pub trust_agent: Option<crate::bdd_support::trust_agent::MockTrustAgent>,
     pub custom_trust_agent: Option<crate::bdd_support::custom_trust_agent::CustomTrustAgent>,
@@ -273,6 +275,7 @@ impl SurfaceWorld {
             surface_under_test_id: None,
             trust_agent_connections: HashMap::new(),
             issuers: HashMap::new(),
+            trust_registry_id: None,
             trust_agent: None,
             custom_trust_agent: None,
             signing_trust_agent: None,

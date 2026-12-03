@@ -23,6 +23,8 @@ import {
   TrustRecorderState,
   TrustRecorderStatus,
   TrustRegistry,
+  TrustRegistryRecordsListing,
+  CreateTrustRegistryRequest,
   SurfacePaymentPolicy,
   UpdateAccessTokenRequest,
   UserSettingsOverrides,
@@ -943,16 +945,40 @@ class APIClient {
     return this.request<TrustRegistry[]>('/trust-registries');
   }
 
-  async reconnectTrustRegistry(id: string): Promise<void> {
-    await this.request<void>(`/trust-registries/${id}/reconnect`, {
+  async getTrustRegistry(id: string): Promise<TrustRegistry> {
+    return this.request<TrustRegistry>(`/trust-registries/${encodeURIComponent(id)}`);
+  }
+
+  async createTrustRegistry(body: CreateTrustRegistryRequest): Promise<TrustRegistry> {
+    return this.request<TrustRegistry>('/trust-registries', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  async deleteTrustRegistry(id: string): Promise<void> {
+    await this.request<void>(`/trust-registries/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async reconnectTrustRegistry(id: string): Promise<TrustRegistry> {
+    return this.request<TrustRegistry>(`/trust-registries/${encodeURIComponent(id)}/reconnect`, {
       method: 'POST',
     });
   }
 
-  async listTrustRegistryRecords(id: string): Promise<{ round_trip_ms: number }> {
-    return this.request<{ round_trip_ms: number }>(`/trust-registries/${id}/list-records`, {
+  async checkTrustRegistryAccess(id: string): Promise<TrustRegistry> {
+    return this.request<TrustRegistry>(`/trust-registries/${encodeURIComponent(id)}/check-access`, {
       method: 'POST',
     });
+  }
+
+  async listTrustRegistryRecords(id: string): Promise<TrustRegistryRecordsListing> {
+    return this.request<TrustRegistryRecordsListing>(
+      `/trust-registries/${encodeURIComponent(id)}/list-records`,
+      { method: 'POST' }
+    );
   }
 
   // Issuers

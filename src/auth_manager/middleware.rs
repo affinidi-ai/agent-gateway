@@ -1018,6 +1018,14 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_management_route_without_an_rbac_guard_refuses_every_request() {
+        let app = Router::new()
+            .route("/v1/mediators", maybe_gate(None, get(ok_handler), crate::rbac::Feature::MediatorsView));
+
+        assert_eq!(get_status(&app, "/v1/mediators").await, StatusCode::FORBIDDEN.as_u16());
+    }
+
+    #[tokio::test]
     async fn management_route_guard_intersects_pat_scope_with_user_role() {
         let denied = feature_guard_app(vec!["surfaces.view".into()]).await;
         let allowed = feature_guard_app(vec!["mediators.view".into()]).await;

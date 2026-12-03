@@ -3,7 +3,7 @@
 //! Publishing is best effort: every entry point either spawns a task or returns a
 //! [`PublishOutcome`]; none returns an error or blocks the operation that triggered it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, LazyLock};
 
@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use dashmap::DashMap;
 use tracing::{debug, info, warn};
 
-use super::communication::{TrustRegistryError, TrustRegistryListenerManager};
+use super::communication::{RegistryAddress, TrustRegistryError, TrustRegistryListenerManager};
 use super::types::{CreateReferenceFieldRequest, ReferenceFieldType, UpdateReferenceFieldRequest};
 use crate::authorities::{AuthorityStore, types::Authority};
 use crate::config::agent_surface::AgentSurface;
@@ -23,17 +23,22 @@ use crate::issuers::{IssuerStore, types::Issuer};
 
 const PUBLISHED_CACHE_CAP: usize = 10_000;
 
+/// Sends a reference field to the trust registry `tr_did` names for a resource
+/// of `tenant_id`: that tenant's registry, else an appliance-wide one, never
+/// another tenant's.
 #[async_trait]
 pub trait ReferenceFieldClient: Send + Sync {
     async fn create_reference_field(
         &self,
         tr_did: &str,
+        tenant_id: Option<&str>,
         request: &CreateReferenceFieldRequest,
     ) -> Result<(), TrustRegistryError>;
 
     async fn update_reference_field(
         &self,
         tr_did: &str,
+        tenant_id: Option<&str>,
         request: &UpdateReferenceFieldRequest,
     ) -> Result<(), TrustRegistryError>;
 }
@@ -43,17 +48,21 @@ impl ReferenceFieldClient for TrustRegistryListenerManager {
     async fn create_reference_field(
         &self,
         tr_did: &str,
+        tenant_id: Option<&str>,
         request: &CreateReferenceFieldRequest,
     ) -> Result<(), TrustRegistryError> {
-        TrustRegistryListenerManager::create_reference_field(self, tr_did, request).await
+        let registry = RegistryAddress::Did { did: tr_did, tenant_id };
+        TrustRegistryListenerManager::create_reference_field(self, registry, request).await
     }
 
     async fn update_reference_field(
         &self,
         tr_did: &str,
+        tenant_id: Option<&str>,
         request: &UpdateReferenceFieldRequest,
     ) -> Result<(), TrustRegistryError> {
-        TrustRegistryListenerManager::update_reference_field(self, tr_did, request).await
+        let registry = RegistryAddress::Did { did: tr_did, tenant_id };
+        TrustRegistryListenerManager::update_reference_field(self, registry, request).await
     }
 }
 
@@ -119,13 +128,16 @@ pub enum PublishOutcome {
     Updated,
     UpdatedAfterRetry,
     Unchanged,
+    /// The registry is reached in a way that has no reference fields.
+    Unsupported,
     Failed,
 }
 
 type PublishedKey = (String, ReferenceFieldType, String);
 
 /// Remembers the content last published per `(TR DID, field type, id)` so repeat
-/// triggers with an unchanged name skip the wire. Only successes are remembered.
+/// triggers with an unchanged name skip the wire. Successes are remembered, and
+/// so is a registry that has no reference fields, so it is not asked again.
 #[derive(Default)]
 pub struct ReferenceFieldPublisher {
     published: DashMap<PublishedKey, u64>,
@@ -144,6 +156,7 @@ impl ReferenceFieldPublisher {
         &self,
         client: &dyn ReferenceFieldClient,
         tr_did: &str,
+        tenant_id: Option<&str>,
         value: &ReferenceFieldValue,
     ) -> PublishOutcome {
         let key = (tr_did.to_string(), value.field_type, value.id.clone());
@@ -157,11 +170,15 @@ impl ReferenceFieldPublisher {
         }
 
         let outcome = match client
-            .create_reference_field(tr_did, &value.create_request())
+            .create_reference_field(tr_did, tenant_id, &value.create_request())
             .await
         {
             Ok(_) => PublishOutcome::Created,
-            Err(e) if e.is_conflict() => Self::update_with_retry(client, tr_did, value).await,
+            Err(e) if e.is_conflict() => Self::update_with_retry(client, tr_did, tenant_id, value).await,
+            Err(TrustRegistryError::Unsupported(reason)) => {
+                debug!(trust_registry_did = %tr_did, reason = %reason, "Reference field not published");
+                PublishOutcome::Unsupported
+            }
             Err(e) => {
                 warn!(
                     trust_registry_did = %tr_did,
@@ -174,7 +191,7 @@ impl ReferenceFieldPublisher {
             }
         };
 
-        if outcome != PublishOutcome::Failed {
+        if !matches!(outcome, PublishOutcome::Failed | PublishOutcome::Unsupported) {
             if self.published.len() >= PUBLISHED_CACHE_CAP {
                 self.published.clear();
             }
@@ -194,11 +211,12 @@ impl ReferenceFieldPublisher {
     async fn update_with_retry(
         client: &dyn ReferenceFieldClient,
         tr_did: &str,
+        tenant_id: Option<&str>,
         value: &ReferenceFieldValue,
     ) -> PublishOutcome {
         let request = value.update_request();
         match client
-            .update_reference_field(tr_did, &request)
+            .update_reference_field(tr_did, tenant_id, &request)
             .await
         {
             Ok(_) => return PublishOutcome::Updated,
@@ -221,7 +239,7 @@ impl ReferenceFieldPublisher {
             }
         }
         match client
-            .update_reference_field(tr_did, &request)
+            .update_reference_field(tr_did, tenant_id, &request)
             .await
         {
             Ok(_) => PublishOutcome::UpdatedAfterRetry,
@@ -242,13 +260,14 @@ impl ReferenceFieldPublisher {
         &self,
         client: &dyn ReferenceFieldClient,
         tr_dids: &BTreeSet<String>,
+        tenant_id: Option<&str>,
         values: &[ReferenceFieldValue],
     ) -> Vec<PublishOutcome> {
         let mut outcomes = Vec::with_capacity(tr_dids.len() * values.len());
         for tr_did in tr_dids {
             for value in values {
                 outcomes.push(
-                    self.publish(client, tr_did, value)
+                    self.publish(client, tr_did, tenant_id, value)
                         .await,
                 );
             }
@@ -287,7 +306,7 @@ impl ReferenceFieldPublisher {
             _ => None,
         };
         let values = issuer_reference_values(issuer, authority.as_ref());
-        self.publish_all(client, &BTreeSet::from([tr_did.to_string()]), &values)
+        self.publish_all(client, &BTreeSet::from([tr_did.to_string()]), issuer.tenant_id.as_deref(), &values)
             .await
     }
 
@@ -300,8 +319,14 @@ impl ReferenceFieldPublisher {
         let Some(value) = authority_reference_value(authority) else {
             return Vec::new();
         };
-        self.publish_all(client, &registries_for_authority(authority, issuers), &[value])
-            .await
+        let mut outcomes = Vec::new();
+        for (tenant_id, tr_dids) in registries_for_authority(authority, issuers) {
+            outcomes.extend(
+                self.publish_all(client, &tr_dids, tenant_id.as_deref(), std::slice::from_ref(&value))
+                    .await,
+            );
+        }
+        outcomes
     }
 }
 
@@ -426,11 +451,14 @@ async fn find_issuer(
 }
 
 /// Trust registries the authority's issuers are registered with.
+/// The trust registry DIDs of the Issuers recording under `authority`, by the
+/// tenant of those Issuers, whose registries they are reached through.
 pub fn registries_for_authority(
     authority: &Authority,
     issuers: &[Issuer],
-) -> BTreeSet<String> {
-    issuers
+) -> BTreeMap<Option<String>, BTreeSet<String>> {
+    let mut registries: BTreeMap<Option<String>, BTreeSet<String>> = BTreeMap::new();
+    for issuer in issuers
         .iter()
         .filter(|issuer| {
             issuer
@@ -439,12 +467,15 @@ pub fn registries_for_authority(
                 == Some(authority.did.as_str())
         })
         .filter(|issuer| authority_visible_to_issuer(authority, issuer))
-        .filter_map(|issuer| {
-            issuer
-                .trust_registry_did
-                .clone()
-        })
-        .collect()
+    {
+        if let Some(tr_did) = &issuer.trust_registry_did {
+            registries
+                .entry(issuer.tenant_id.clone())
+                .or_default()
+                .insert(tr_did.clone());
+        }
+    }
+    registries
 }
 
 /// Entity fields naming every managed DID of `surface`; shared managed DIDs publish nothing.
@@ -586,11 +617,14 @@ pub fn spawn_surface_rename_publish(surface: AgentSurface) {
         if values.is_empty() {
             return;
         }
-        let tr_dids =
-            crate::trust_registry_verification::trust_recorder::recorder_registry_dids(&recorder, tr_store.as_ref())
-                .await;
+        let tr_dids = crate::trust_registry_verification::trust_recorder::recorder_registry_dids(
+            &recorder,
+            surface.tenant_id.as_deref(),
+            tr_store.as_ref(),
+        )
+        .await;
         ReferenceFieldPublisher::global()
-            .publish_all(manager.as_ref(), &tr_dids, &values)
+            .publish_all(manager.as_ref(), &tr_dids, surface.tenant_id.as_deref(), &values)
             .await;
     });
 }
@@ -611,6 +645,7 @@ pub(crate) mod test_support {
     #[derive(Default)]
     pub(crate) struct FakeClient {
         calls: Mutex<Vec<Call>>,
+        tenants: Mutex<Vec<(String, Option<String>)>>,
         create_replies: Mutex<Vec<Reply>>,
         update_replies: Mutex<Vec<Reply>>,
     }
@@ -622,6 +657,7 @@ pub(crate) mod test_support {
         ) -> Self {
             Self {
                 calls: Mutex::new(Vec::new()),
+                tenants: Mutex::new(Vec::new()),
                 create_replies: Mutex::new(create),
                 update_replies: Mutex::new(update),
             }
@@ -632,6 +668,25 @@ pub(crate) mod test_support {
                 .lock()
                 .unwrap()
                 .clone()
+        }
+
+        /// The registry DID and tenant each call was sent for, in order.
+        pub(crate) fn tenants(&self) -> Vec<(String, Option<String>)> {
+            self.tenants
+                .lock()
+                .unwrap()
+                .clone()
+        }
+
+        fn record_tenant(
+            &self,
+            tr_did: &str,
+            tenant_id: Option<&str>,
+        ) {
+            self.tenants
+                .lock()
+                .unwrap()
+                .push((tr_did.to_string(), tenant_id.map(str::to_string)));
         }
 
         fn next(replies: &Mutex<Vec<Reply>>) -> Reply {
@@ -649,8 +704,10 @@ pub(crate) mod test_support {
         async fn create_reference_field(
             &self,
             tr_did: &str,
+            tenant_id: Option<&str>,
             request: &CreateReferenceFieldRequest,
         ) -> Result<(), TrustRegistryError> {
+            self.record_tenant(tr_did, tenant_id);
             let body = serde_json::to_value(request).unwrap();
             self.calls
                 .lock()
@@ -662,8 +719,10 @@ pub(crate) mod test_support {
         async fn update_reference_field(
             &self,
             tr_did: &str,
+            tenant_id: Option<&str>,
             request: &UpdateReferenceFieldRequest,
         ) -> Result<(), TrustRegistryError> {
+            self.record_tenant(tr_did, tenant_id);
             let body = serde_json::to_value(request).unwrap();
             self.calls
                 .lock()
@@ -920,13 +979,13 @@ mod tests {
 
         assert_eq!(
             publisher
-                .publish(&client, "did:tr", &value("OXYGEN"))
+                .publish(&client, "did:tr", None, &value("OXYGEN"))
                 .await,
             PublishOutcome::Created
         );
         assert_eq!(
             publisher
-                .publish(&client, "did:tr", &value("OXYGEN"))
+                .publish(&client, "did:tr", None, &value("OXYGEN"))
                 .await,
             PublishOutcome::Unchanged
         );
@@ -947,7 +1006,7 @@ mod tests {
 
         assert_eq!(
             publisher
-                .publish(&client, "did:tr", &value("OXYGEN"))
+                .publish(&client, "did:tr", None, &value("OXYGEN"))
                 .await,
             PublishOutcome::Updated
         );
@@ -968,7 +1027,7 @@ mod tests {
 
         assert_eq!(
             publisher
-                .publish(&client, "did:tr", &value("OXYGEN"))
+                .publish(&client, "did:tr", None, &value("OXYGEN"))
                 .await,
             PublishOutcome::UpdatedAfterRetry
         );
@@ -982,7 +1041,7 @@ mod tests {
 
         assert_eq!(
             publisher
-                .publish(&client, "did:tr", &value("OXYGEN"))
+                .publish(&client, "did:tr", None, &value("OXYGEN"))
                 .await,
             PublishOutcome::Failed
         );
@@ -990,7 +1049,7 @@ mod tests {
 
         assert_eq!(
             publisher
-                .publish(&client, "did:tr", &value("OXYGEN"))
+                .publish(&client, "did:tr", None, &value("OXYGEN"))
                 .await,
             PublishOutcome::Created
         );
@@ -1004,7 +1063,7 @@ mod tests {
 
         assert_eq!(
             publisher
-                .publish(&client, "did:tr", &value("OXYGEN"))
+                .publish(&client, "did:tr", None, &value("OXYGEN"))
                 .await,
             PublishOutcome::Failed
         );
@@ -1019,7 +1078,7 @@ mod tests {
 
         assert_eq!(
             publisher
-                .publish(&client, "did:tr", &value("OXYGEN"))
+                .publish(&client, "did:tr", None, &value("OXYGEN"))
                 .await,
             PublishOutcome::Failed
         );
@@ -1027,16 +1086,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_registry_without_reference_fields_is_not_remembered_as_published() {
+        let client = FakeClient::with_replies(
+            vec![Err(TrustRegistryError::Unsupported("no reference fields".to_string())), Ok(())],
+            vec![],
+        );
+        let publisher = ReferenceFieldPublisher::default();
+
+        assert_eq!(
+            publisher
+                .publish(&client, "did:tr", None, &value("OXYGEN"))
+                .await,
+            PublishOutcome::Unsupported
+        );
+        assert_eq!(
+            publisher
+                .publish(&client, "did:tr", None, &value("OXYGEN"))
+                .await,
+            PublishOutcome::Created,
+            "a registry added again under the same DID through its connection point gets its fields"
+        );
+        assert_eq!(client.calls().len(), 2);
+    }
+
+    #[tokio::test]
     async fn publish_rename_updates_existing_field() {
         let client = FakeClient::with_replies(vec![Ok(()), conflict()], vec![]);
         let publisher = ReferenceFieldPublisher::default();
         publisher
-            .publish(&client, "did:tr", &value("OXYGEN"))
+            .publish(&client, "did:tr", None, &value("OXYGEN"))
             .await;
 
         assert_eq!(
             publisher
-                .publish(&client, "did:tr", &value("HELIUM"))
+                .publish(&client, "did:tr", None, &value("HELIUM"))
                 .await,
             PublishOutcome::Updated
         );
@@ -1052,7 +1135,12 @@ mod tests {
         let client = FakeClient::default();
         let publisher = ReferenceFieldPublisher::default();
         let outcomes = publisher
-            .publish_all(&client, &BTreeSet::from(["did:tr:a".to_string(), "did:tr:b".to_string()]), &[value("OXYGEN")])
+            .publish_all(
+                &client,
+                &BTreeSet::from(["did:tr:a".to_string(), "did:tr:b".to_string()]),
+                None,
+                &[value("OXYGEN")],
+            )
             .await;
 
         assert_eq!(outcomes, vec![PublishOutcome::Created, PublishOutcome::Created]);
@@ -1117,9 +1205,38 @@ mod tests {
 
         assert_eq!(
             registries_for_authority(&authority, &issuers),
-            BTreeSet::from(["did:tr:a".to_string(), "did:tr:b".to_string(), "did:tr:c".to_string()])
+            BTreeMap::from([
+                (None, BTreeSet::from(["did:tr:a".to_string(), "did:tr:b".to_string()])),
+                (Some("t2".to_string()), BTreeSet::from(["did:tr:c".to_string()])),
+            ])
         );
         assert!(registries_for_authority(&scoped, &issuers).is_empty());
+    }
+
+    #[tokio::test]
+    async fn names_go_through_the_registries_of_their_issuers_tenants() {
+        let client = FakeClient::default();
+        let publisher = ReferenceFieldPublisher::default();
+        let mut owned = issuer("did:web:i1", Some("did:web:authority"), Some("did:tr:a"));
+        owned.tenant_id = Some("t1".to_string());
+        let global = issuer("did:web:i2", Some("did:web:authority"), Some("did:tr:b"));
+
+        publisher
+            .publish_issuer_fields(&client, None, &owned)
+            .await;
+        publisher
+            .publish_authority_fields(&client, &[owned, global], &authority("Acme"))
+            .await;
+
+        let sent = client.tenants();
+        let tenants_of = |did: &str| {
+            sent.iter()
+                .filter(|(tr_did, _)| tr_did == did)
+                .map(|(_, tenant)| tenant.clone())
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(tenants_of("did:tr:a"), BTreeSet::from([Some("t1".to_string())]));
+        assert_eq!(tenants_of("did:tr:b"), BTreeSet::from([None]));
     }
 
     #[test]

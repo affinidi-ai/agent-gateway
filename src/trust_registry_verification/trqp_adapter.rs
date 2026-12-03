@@ -33,7 +33,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use crate::trust_registries::TrustRegistryListenerManager;
-use crate::trust_registries::communication::TrustRegistryError;
+use crate::trust_registries::communication::{RegistryAddress, TrustRegistryError};
 use crate::trust_registries::types::TrqpQueryRequest;
 use crate::trust_registry_verification::trust_check_element::{TrqpQueryParams, TrqpQueryType};
 use crate::trust_registry_verification::trust_check_executor::{TrqpClient, TrqpClientError, TrqpOutcome};
@@ -88,14 +88,23 @@ fn build_request(
     }
 }
 
-/// Adapter that fronts a `TrustRegistryListenerManager` as a [`TrqpClient`].
+/// Adapter that fronts a `TrustRegistryListenerManager` as a [`TrqpClient`]
+/// for a resource of `tenant_id`, which queries only that tenant's own and
+/// appliance-wide registries.
 pub struct TrqpListenerClient {
     manager: Arc<TrustRegistryListenerManager>,
+    tenant_id: Option<String>,
 }
 
 impl TrqpListenerClient {
-    pub fn new(manager: Arc<TrustRegistryListenerManager>) -> Self {
-        Self { manager }
+    pub fn new(
+        manager: Arc<TrustRegistryListenerManager>,
+        tenant_id: Option<&str>,
+    ) -> Self {
+        Self {
+            manager,
+            tenant_id: tenant_id.map(str::to_string),
+        }
     }
 }
 
@@ -107,26 +116,23 @@ impl TrqpClient for TrqpListenerClient {
         query_type: TrqpQueryType,
         params: &TrqpQueryParams,
     ) -> Result<TrqpOutcome, TrqpClientError> {
-        let registry_did = self
-            .manager
-            .registry_did_for(registry_id)
-            .await
-            .ok_or_else(|| {
-                TrqpClientError::Unreachable(format!("trust registry '{}' has no DID to query", registry_id))
-            })?;
+        let registry = RegistryAddress::StoredFor {
+            id: registry_id,
+            tenant_id: self.tenant_id.as_deref(),
+        };
 
         let request = build_request(query_type, params);
 
         match query_type {
             TrqpQueryType::Authorization => self
                 .manager
-                .query_authorization(&registry_did, &request)
+                .query_authorization(registry, &request)
                 .await
                 .map(map_authorization_outcome)
                 .map_err(map_error),
             TrqpQueryType::Recognition => self
                 .manager
-                .query_recognition(&registry_did, &request)
+                .query_recognition(registry, &request)
                 .await
                 .map(map_recognition_outcome)
                 .map_err(map_error),
@@ -171,7 +177,9 @@ fn map_error(err: TrustRegistryError) -> TrqpClientError {
         | TrustRegistryError::NoConnection(msg)
         | TrustRegistryError::StaleConnection(msg)
         | TrustRegistryError::ConnectionError(msg) => TrqpClientError::Unreachable(msg),
-        TrustRegistryError::SendError(msg) | TrustRegistryError::Timeout(msg) => TrqpClientError::QueryFailed(msg),
+        TrustRegistryError::SendError(msg)
+        | TrustRegistryError::Timeout(msg)
+        | TrustRegistryError::Unsupported(msg) => TrqpClientError::QueryFailed(msg),
         TrustRegistryError::ParseError(msg) => TrqpClientError::ParseError(msg),
         TrustRegistryError::ProblemReport(code, message) => TrqpClientError::ProblemReport { code, message },
     }
@@ -193,6 +201,7 @@ mod tests {
     fn map_error_partitions_transport_failures_as_query_failed() {
         assert!(matches!(map_error(TrustRegistryError::SendError("x".into())), TrqpClientError::QueryFailed(_)));
         assert!(matches!(map_error(TrustRegistryError::Timeout("x".into())), TrqpClientError::QueryFailed(_)));
+        assert!(matches!(map_error(TrustRegistryError::Unsupported("x".into())), TrqpClientError::QueryFailed(_)));
     }
 
     #[test]

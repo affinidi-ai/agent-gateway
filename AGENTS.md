@@ -247,6 +247,21 @@ reconnects. The login page shows only "You have signed
 out." when reached with `?signed_out=1` and removes the marker and the provider's `state` from
 the address; see _Login page_ and _Signing out_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#signing-out).
 
+The Add Trust Registry wizard asks for a **Connection Method** right after Name and
+Description: the OOB URL of the registry's connection point, or **Admin DID** with the registry's
+DID and its mediator's DID, then the DID Method. The UI calls the DID the gateway creates for an
+admin DID registry "this gateway's admin DID" (label **Gateway admin DID**). A create that fails
+after storing the registry offers **Retry** (reconnects that registry, never a second create),
+**Open registry** and **Back to details** (deletes it first). The Complete step says it is waiting
+for the registry's operator until the registry is Connected. The shared `AdminDidSetup` panel prints
+the DID once and asks the operator to append it to `ADMIN_DIDS`, with `ADMIN_AUTHORITIES` and
+mediator examples. The registry page shows **Check access** right after that panel, with its
+result beside the button in a `role="status"` region (success, warning for not listed yet, danger
+for a failure), and List records reports the record count. A new issuer's Authority DID for an
+admin DID registry starts as that registry's admin DID, with a warning for another one; see _Add
+Trust Registry wizard and registry page_ in
+[`www/default/AGENTS.md`](www/default/AGENTS.md#add-trust-registry-wizard-and-registry-page).
+
 The CLI consent page (`/cli-consent`) is shown outside the dashboard shell and reuses the login card styles from `www/default/src/pages/LoginPage.module.css`; see _CLI consent page_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#cli-consent-page).
 
 The endpoint editor picks a Kafka endpoint's security protocol (`plaintext`, `ssl`,

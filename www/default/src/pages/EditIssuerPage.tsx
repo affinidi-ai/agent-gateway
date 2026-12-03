@@ -1,9 +1,15 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { apiClient } from '../api';
 import { showToast } from '../utils/toaster';
 import { formatDateTime } from '../utils/stringUtils';
 import { TrustRegistry } from '../types';
+import { getErrorMessage } from '../utils/apiError';
+import {
+  registryDidOf,
+  registryForDid,
+  registryServesTenant,
+} from '../components/trust-registry/registryDetails';
 import { DeleteButton } from '../components/shared/DeleteButton';
 import { useSafeNavigate } from '../hooks/useSafeNavigate';
 import FieldHelp from '../components/shared/FieldHelp';
@@ -40,6 +46,9 @@ const EditIssuerPage: React.FC<EditIssuerPageProps> = ({ embeddedId, onDone }) =
   const [did, setDid] = useState('');
   const [trustRegistryDid, setTrustRegistryDid] = useState('');
   const [authorityDid, setAuthorityDid] = useState('');
+  // Until the user types an Authority DID, a new issuer's follows the selected registry.
+  const [authorityEdited, setAuthorityEdited] = useState(false);
+  const [gatewayDid, setGatewayDid] = useState('');
   const [signing, setSigning] = useState<SurfaceSigning | undefined>(undefined);
   // The gateway refuses a changed signing choice without `key_management.edit`.
   const canChooseSigning = useOptionalPermissions()?.hasPermission('key_management.edit') ?? false;
@@ -66,8 +75,8 @@ const EditIssuerPage: React.FC<EditIssuerPageProps> = ({ embeddedId, onDone }) =
       setSigning(issuer.signing);
       setCreatedAt(issuer.created_at || null);
       setUpdatedAt(issuer.updated_at || null);
-    } catch (err: any) {
-      setError(err.message || 'Failed to load issuer');
+    } catch (err) {
+      setError(getErrorMessage(err, 'Failed to load issuer'));
     } finally {
       setLoading(false);
     }
@@ -84,8 +93,8 @@ const EditIssuerPage: React.FC<EditIssuerPageProps> = ({ embeddedId, onDone }) =
       } else {
         showToast('error', res?.data?.message || 'TR registration failed');
       }
-    } catch (err: any) {
-      showToast('error', err?.message || 'TR registration retry failed');
+    } catch (err) {
+      showToast('error', getErrorMessage(err, 'TR registration retry failed'));
     } finally {
       setRetryingTr(false);
     }
@@ -102,18 +111,33 @@ const EditIssuerPage: React.FC<EditIssuerPageProps> = ({ embeddedId, onDone }) =
       apiClient
         .listTrustRegistries()
         .then(registries => {
-          setTrustRegistries(registries.filter(r => r.status === 'active'));
+          // An issuer created here has no tenant, so it may use appliance-wide registries only.
+          setTrustRegistries(
+            registries.filter(r => r.status === 'active' && registryServesTenant(r))
+          );
         })
         .catch(() => {});
 
       apiClient
         .getGatewayDidDocument()
-        .then((doc: any) => {
-          if (doc?.id) setAuthorityDid(doc.id);
+        .then((doc: { id?: unknown } | null) => {
+          if (typeof doc?.id === 'string') setGatewayDid(doc.id);
         })
         .catch(() => {});
     }
   }, [isEditMode]);
+
+  const selectedRegistry = useMemo(
+    () => (trustRegistryDid ? registryForDid(trustRegistries, trustRegistryDid) : undefined),
+    [trustRegistries, trustRegistryDid]
+  );
+  // A registry reached by admin DID accepts records only under this gateway's admin DID for it,
+  // unless its operator lists other authorities for that DID in ADMIN_AUTHORITIES.
+  const registryAdminDid =
+    selectedRegistry?.transport === 'admin_did' ? selectedRegistry.our_did : undefined;
+  const authority = isEditMode || authorityEdited ? authorityDid : (registryAdminDid ?? gatewayDid);
+  const authorityNotAdminDid =
+    !!registryAdminDid && !!authority.trim() && authority.trim() !== registryAdminDid;
 
   const handleSubmit = useCallback(async () => {
     if (!name.trim()) {
@@ -124,7 +148,7 @@ const EditIssuerPage: React.FC<EditIssuerPageProps> = ({ embeddedId, onDone }) =
       setError('Issuer description is required');
       return;
     }
-    if (!isEditMode && trustRegistryDid && !authorityDid.trim()) {
+    if (!isEditMode && trustRegistryDid && !authority.trim()) {
       setError('Authority DID is required when a Trust Registry is selected');
       return;
     }
@@ -139,11 +163,17 @@ const EditIssuerPage: React.FC<EditIssuerPageProps> = ({ embeddedId, onDone }) =
           signing: isSigningEmpty(signing) ? {} : signing,
         });
       } else {
-        const payload: any = { name: name.trim(), description: description.trim() };
+        const payload: {
+          name: string;
+          description: string;
+          signing?: SurfaceSigning;
+          trust_registry_did?: string;
+          authority_did?: string;
+        } = { name: name.trim(), description: description.trim() };
         if (!isSigningEmpty(signing)) payload.signing = signing;
-        if (trustRegistryDid && authorityDid.trim()) {
+        if (trustRegistryDid && authority.trim()) {
           payload.trust_registry_did = trustRegistryDid;
-          payload.authority_did = authorityDid.trim();
+          payload.authority_did = authority.trim();
         }
         await apiClient.post('/issuers', payload);
       }
@@ -151,17 +181,7 @@ const EditIssuerPage: React.FC<EditIssuerPageProps> = ({ embeddedId, onDone }) =
     } finally {
       setSaving(false);
     }
-  }, [
-    name,
-    description,
-    signing,
-    id,
-    isEditMode,
-    trustRegistryDid,
-    authorityDid,
-    navigate,
-    onDone,
-  ]);
+  }, [name, description, signing, id, isEditMode, trustRegistryDid, authority, navigate, onDone]);
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
@@ -178,8 +198,8 @@ const EditIssuerPage: React.FC<EditIssuerPageProps> = ({ embeddedId, onDone }) =
     try {
       await apiClient.delete(`/issuers/${id}`);
       onDone ? onDone() : navigate(-1);
-    } catch (err: any) {
-      showToast('error', err.message || 'Failed to delete issuer');
+    } catch (err) {
+      showToast('error', getErrorMessage(err, 'Failed to delete issuer'));
     }
   };
 
@@ -336,7 +356,7 @@ const EditIssuerPage: React.FC<EditIssuerPageProps> = ({ embeddedId, onDone }) =
                 >
                   <option value="">None</option>
                   {trustRegistries.map(tr => (
-                    <option key={tr.id} value={tr.main_did ?? tr.registry_did ?? ''}>
+                    <option key={tr.id} value={registryDidOf(tr)}>
                       {tr.name}
                     </option>
                   ))}
@@ -361,10 +381,38 @@ const EditIssuerPage: React.FC<EditIssuerPageProps> = ({ embeddedId, onDone }) =
                     id="issuer-authority-did"
                     type="text"
                     className="form-control"
-                    value={authorityDid}
-                    onChange={e => setAuthorityDid(e.target.value)}
+                    data-testid="issuer-authority-did-input"
+                    value={authority}
+                    onChange={e => {
+                      setAuthorityEdited(true);
+                      setAuthorityDid(e.target.value);
+                    }}
                     placeholder="did:web:your-company-did"
                   />
+                  {registryAdminDid && (
+                    <small
+                      className="form-text text-muted d-block"
+                      data-testid="issuer-authority-did-admin-hint"
+                    >
+                      This registry is reached by admin DID, so it accepts records only under this
+                      gateway&apos;s admin DID for it, the default here, unless its operator lists
+                      other authorities for that DID in <code>ADMIN_AUTHORITIES</code>.
+                    </small>
+                  )}
+                  <div role="status">
+                    {authorityNotAdminDid && (
+                      <small
+                        className="form-text text-warning d-block"
+                        data-testid="issuer-authority-did-admin-warning"
+                      >
+                        <i className="fas fa-exclamation-triangle me-1" aria-hidden="true"></i>
+                        The registry refuses this issuer&apos;s records under this authority unless
+                        its operator lists it for this gateway&apos;s admin DID in{' '}
+                        <code>ADMIN_AUTHORITIES</code>. The issuer is still created, and its
+                        registration can be retried later.
+                      </small>
+                    )}
+                  </div>
                 </div>
               )}
             </>

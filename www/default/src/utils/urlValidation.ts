@@ -10,6 +10,8 @@
  *  - Cap length to avoid pathological inputs.
  */
 
+import { isDid } from './did';
+
 export interface UrlValidationOptions {
   /** Allowed URL schemes (without trailing colon). Defaults to ['http', 'https']. */
   allowedSchemes?: string[];
@@ -207,7 +209,7 @@ export function validateTargetEndpoint(input: unknown): UrlValidationResult {
     const trimmed = input.trim();
     // Lightweight checks for non-URL schemes the WHATWG parser handles loosely.
     if (trimmed.startsWith('did:')) {
-      if (!/^did:[a-z0-9]+:[^\s]+$/i.test(trimmed)) {
+      if (!isDid(trimmed)) {
         return { valid: false, error: 'Invalid did: identifier' };
       }
       return { valid: true, error: '', normalized: trimmed };
