@@ -1828,8 +1828,8 @@ impl InboundPayment<'_> {
     /// signed for an `http(s)` or `proxy://` Target, and just before the charge
     /// on a `fabric://` Target; released on every refusal up to the charge,
     /// and when the request never left this gateway (an open circuit breaker,
-    /// a connection refused by an `http(s)` Target, a Fabric message that could
-    /// not be packed, a tool call an owned MCP proxy refused). `Err`
+    /// a connection refused by an `http(s)` Target, a failed Fabric send, a tool
+    /// call an owned MCP proxy refused). `Err`
     /// is the recorded answer to a request not admitted.
     async fn admit(
         &self,
@@ -13984,9 +13984,8 @@ async fn handle_fabric_request_inner(
             return Ok(answer.into_response());
         }
     }
-    // Written once the request may have reached the peer: its packed message
-    // was sent, or its send failed after packing, or its stream was
-    // dispatched. Own trace id (not
+    // Written once the request may have reached the peer: its message was
+    // handed to the mediator, or its stream was dispatched. Own trace id (not
     // the egress one on the wire) groups this record with this gateway's
     // policy decisions; when the trace was terminated the detail names the
     // downstream trace so the operator can bridge to it locally.
@@ -14302,17 +14301,14 @@ async fn handle_fabric_request_inner(
 
         async {
         // Sent through the shared helper so it is routed like every other gateway send.
-        gateway_listener.client.pack_and_send(
+        gateway_listener.client.pack_and_send_message(
         &forward_request_msg,
         &remote_gateway_did,
         &gateway_listener.gateway_did,
     ).await
     .map_err(|e| {
         crate::proxy::fabric_response_waiter::remove_forward_response_waiter(&forward_request_msg.id);
-        match &e {
-            crate::comm::didcomm::client::SendFailure::NotSent(_) => give_back(gate_receipt.as_ref(), &admitted),
-            crate::comm::didcomm::client::SendFailure::MayHaveBeenSent(_) => record_vp_sent(),
-        }
+        give_back(gate_receipt.as_ref(), &admitted);
         channel_error!(config_id, "Failed to send ForwardRequest to gateway {} (DID: {}): {:?}", gateway_id, remote_gateway_did, e);
         channel_warn!(config_id, "If the error mentions DID resolution, the remote gateway may be offline or its DID document unreachable");
         channel_warn!(config_id, "Consider checking if a cached DID document exists but is expired");
@@ -30972,43 +30968,6 @@ mod fabric_send_tests {
             1,
             "only the first request reached the peer"
         );
-    }
-
-    /// The presentations of a request to a `fabric://` Target whose message
-    /// could not be packed are given back, so the same request is taken
-    /// again; once the message was packed and its send failed, the mediator
-    /// may hold it, so its presentations stay used and the one signed for the
-    /// peer is recorded as sent.
-    #[tokio::test]
-    async fn a_fabric_send_gives_its_presentation_back_only_when_nothing_reached_the_mediator() {
-        use crate::comm::didcomm::client::{SendFailure, test_send_hook};
-        use crate::identity::ssi::vp_replay::{VpReplayLimits, use_limits_on_this_thread};
-
-        let _store = crate::storage::single_use::use_on_this_thread(Some(
-            crate::storage::single_use::SingleUseStore::in_memory(),
-        ));
-        let _record = use_limits_on_this_thread(VpReplayLimits::default());
-        for (failure, injections, again) in [
-            (SendFailure::NotSent("packing failed".to_string()), 0, axum::http::StatusCode::BAD_GATEWAY),
-            (SendFailure::MayHaveBeenSent("send failed".to_string()), 1, axum::http::StatusCode::UNPROCESSABLE_ENTITY),
-        ] {
-            let signed =
-                crate::identity::test_helpers::signed_agent_presentation_bound_to("https://gateway.example").await;
-            let peer = identity_injecting_peer(signed.issuer.clone()).await;
-            test_send_hook::fail(&peer.peer_did, failure.clone());
-            let mut body = identified_message();
-            body["params"]["message"]["metadata"][crate::config::AFFINIDI_AGENT_IDENTITY_BINDING_EXTENSION] =
-                json!({"verifiablePresentation": signed.presentation.to_string()});
-
-            let (first, first_events) = send_over_fabric(&peer, &body, None).await;
-            let (second, _) = send_over_fabric(&peer, &body, None).await;
-
-            let first = first.expect_err("a failed send is answered with an error");
-            assert_eq!(first.status(), axum::http::StatusCode::BAD_GATEWAY, "{failure:?}");
-            assert_eq!(fabric_vp_injections(&first_events).len(), injections, "{failure:?}: {first_events:?}");
-            let second = second.expect_err("the second send fails too or is refused");
-            assert_eq!(second.status(), again, "{failure:?}");
-        }
     }
 
     /// The status a Fabric send answers for `path` on a surface whose Target authentication

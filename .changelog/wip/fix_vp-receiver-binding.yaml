@@ -61,8 +61,7 @@ changes:
         request carrying it may have reached the Target: for an HTTP Target once an attempt got
         past the connection, one record per such attempt with the presentation it carried, for
         the owned MCP proxy when the call runs, even if its backend then refuses the connection,
-        and for a `fabric://` Target once the packed message was sent to the mediator, or its send
-        failed after packing (the mediator may hold it), or the stream was
+        and for a `fabric://` Target once the message was handed to the mediator or the stream was
         dispatched. A request refused before it is sent, for a presentation already used, a
         refused payment, an open circuit breaker or, on a Fabric send, a refused Target
         authentication, and an attempt whose connection was refused, leave no `vp_injected`
@@ -219,9 +218,7 @@ changes:
         invalid, the remote gateway was not connected, its stream peer did not match, its stream could not be opened (this
         gateway's stream cap was full, among others), the remote gateway refused the stream
         before serving it (no live capability offer, or a surface that serves legacy MCP only) or
-        the message could not be packed for the mediator (a packed message whose send fails keeps
-        the claim, since the mediator may hold it, and its payment credential stays used too), or
-        a request whose credential
+        the message could not be handed to the mediator, or a request whose credential
         delegation could not continue was answered 503 before forwarding, paid or not), and after
         a Fabric message redelivered unanswered before its request was dispatched toward the
         Target (once dispatched, its presentation stays used, as its payment does, so the

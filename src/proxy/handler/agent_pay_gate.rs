@@ -1808,10 +1808,9 @@ impl Receipt {
 
     /// Gives the credential back after [`Self::commit`] when the request failed
     /// before it reached its Target (an open circuit breaker, a connection an
-    /// `http(s)` Target refused, a send whose message could not be packed, a
-    /// tool call an owned MCP proxy refused before sending it), so the client can
-    /// retry it within agent-pay's
-    /// replay window instead of paying again.
+    /// `http(s)` Target refused, a failed send, a tool call an owned MCP proxy
+    /// refused before sending it), so the client can retry it within
+    /// agent-pay's replay window instead of paying again.
     pub(crate) fn revoke(&self) {
         if let Some(claim) = &self.claim {
             claim.revoke();

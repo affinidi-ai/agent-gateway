@@ -1921,9 +1921,8 @@ or a request over Fabric failed because its stream request was invalid (such as 
 than the stream frame allows), the remote gateway was not connected, its stream peer did
 not match, the stream to it could not be opened (this gateway's stream cap was full, among
 others), the remote gateway refused the stream before serving it (it held no live capability
-offer, or the surface serves legacy MCP only), or the message could not be packed for the
-mediator (a packed message whose send fails keeps the claim, since the mediator may hold it, and
-its payment credential stays used too), or a request whose credential delegation could not continue was answered `503` before
+offer, or the surface serves legacy MCP only), or the message could not be handed to the
+mediator, or a request whose credential delegation could not continue was answered `503` before
 forwarding, paid or not. A request cancelled before it is sent, such as a caller that goes away
 while the Target presentation is being signed, keeps its claim: the caller signs a new
 presentation to send it again. A proxy Target
