@@ -463,7 +463,7 @@ pub struct CreateConnectionPointRequest {
 /// Response for connection point creation
 #[derive(Debug, Serialize)]
 pub struct CreateConnectionPointResponse {
-    pub connection_point: GatewayConnectionPoint,
+    pub connection_point: ConnectionPointView,
     /// Present while the connection point waits for its mediator to admit its DIDs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mediator_access: Option<crate::gateways::mediator_access::MediatorAccess>,
@@ -1111,7 +1111,7 @@ pub async fn create_connection_point<P: ConnectionPointStore + 'static, G: Gatew
         info!("Connection point {} saved, waiting for mediator access", connection_point.id);
         let mediator_access = connection_point_access(&connection_point, &mediator.did, mediator.name.clone());
         return Ok(Json(CreateConnectionPointResponse {
-            connection_point,
+            connection_point: ConnectionPointView::with_secret(connection_point),
             mediator_access: Some(mediator_access),
         }));
     }
@@ -1119,7 +1119,7 @@ pub async fn create_connection_point<P: ConnectionPointStore + 'static, G: Gatew
     open_listener(&connection_point, &listener_manager, &mediator.did, &mediator_url, bootstrap_config).await;
 
     Ok(Json(CreateConnectionPointResponse {
-        connection_point,
+        connection_point: ConnectionPointView::with_secret(connection_point),
         mediator_access: None,
     }))
 }
@@ -1199,7 +1199,7 @@ pub async fn continue_connection_point<P: ConnectionPointStore + 'static, M: Med
         load_user_connection_point(store.as_ref(), gateway_store.as_ref(), &id, &context, &scope, true).await?;
     if !connection_point.awaiting_mediator_access {
         return Ok(Json(CreateConnectionPointResponse {
-            connection_point,
+            connection_point: connection_point.into(),
             mediator_access: None,
         }));
     }
@@ -1280,7 +1280,7 @@ pub async fn continue_connection_point<P: ConnectionPointStore + 'static, M: Med
     open_listener(&connection_point, &listener_manager, &mediator.did, &mediator_url, bootstrap_config).await;
 
     Ok(Json(CreateConnectionPointResponse {
-        connection_point,
+        connection_point: ConnectionPointView::with_secret(connection_point),
         mediator_access: None,
     }))
 }
@@ -2830,6 +2830,116 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_user_role_caller_reads_a_connection_point_without_its_secret() {
+        use crate::auth_manager::middleware::{AuthGuardOk, require_feature};
+        use crate::gateways::connection_points::ConnectionPointStore;
+        use crate::gateways::store::GatewayStore;
+        use crate::gateways::types::{Gateway, GatewayType};
+        use axum::Extension;
+        use axum::routing::get;
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(
+            crate::auth::storage::PasskeyStorage::new(
+                dir.path()
+                    .join("users")
+                    .to_string_lossy()
+                    .into_owned(),
+                dir.path()
+                    .join("avatars")
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+            .await
+            .unwrap(),
+        );
+        let now = chrono::Utc::now();
+        storage
+            .save_user(&crate::auth::storage::UserData {
+                user_id: "reader".into(),
+                username: "reader".into(),
+                passkeys: Vec::new(),
+                role: crate::auth::types::UserRole::User,
+                status: crate::auth::types::UserStatus::Approved,
+                is_primary: false,
+                first_name: None,
+                last_name: None,
+                email: None,
+                department: None,
+                job_title: None,
+                avatar_path: None,
+                created_at: now,
+                updated_at: now,
+                last_logged_in: None,
+                saml_id: None,
+                oidc: None,
+                deleted_at: None,
+            })
+            .await
+            .unwrap();
+        let gateways = Arc::new(
+            crate::gateways::FileSystemGatewayStore::new(dir.path().join("gateways"), None)
+                .await
+                .unwrap(),
+        );
+        let gateway = Gateway::new("Partner".into(), String::new(), "did:peer:2.partner".into(), GatewayType::Remote);
+        gateways
+            .create(&gateway)
+            .await
+            .unwrap();
+        let points = Arc::new(
+            crate::gateways::connection_points::FileSystemConnectionPointStore::new(dir.path().join("points"))
+                .await
+                .unwrap(),
+        );
+        let point = connection_point_for(&gateway.id);
+        points
+            .create(&point)
+            .await
+            .unwrap();
+
+        let gate = || {
+            require_feature(
+                storage.clone(),
+                Arc::new(crate::rbac::RbacConfig::default()),
+                crate::rbac::Feature::GatewaysView,
+            )
+        };
+        let router = axum::Router::new()
+            .route(
+                "/v1/connection-points",
+                get(super::list_connection_points::<crate::gateways::FileSystemConnectionPointStore>).layer(gate()),
+            )
+            .route(
+                "/v1/connection-points/{id}",
+                get(super::get_connection_point::<crate::gateways::FileSystemConnectionPointStore>).layer(gate()),
+            )
+            .layer(Extension(points))
+            .layer(Extension(gateways))
+            .layer(Extension(AuthGuardOk("reader".into())));
+
+        let (status, listed) = call(&router, "GET", "/v1/connection-points", None).await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        assert_eq!(listed[0]["id"], point.id.as_str());
+        assert!(
+            listed[0]
+                .get("secret")
+                .is_none(),
+            "the list must not carry the secret: {listed}"
+        );
+
+        let (status, fetched) = call(&router, "GET", &format!("/v1/connection-points/{}", point.id), None).await;
+        assert_eq!(status, StatusCode::OK, "{fetched}");
+        assert_eq!(fetched["id"], point.id.as_str());
+        assert!(
+            fetched
+                .get("secret")
+                .is_none(),
+            "the point must not carry the secret: {fetched}"
+        );
+    }
+
+    #[tokio::test]
     async fn the_by_id_routes_neither_return_nor_change_a_system_connection_point() {
         use crate::gateways::connection_points::ConnectionPointStore;
         use crate::gateways::connection_points::types::{ConnectionPointType, GatewayConnectionPoint};
@@ -3683,6 +3793,7 @@ mod tests {
         let (status, created) =
             call(&fixture.router, "POST", "/v1/connection-points", Some(create_body(&fixture, true))).await;
         assert_eq!(status, StatusCode::OK, "{created}");
+        assert_eq!(created["connection_point"]["secret"], "s3cret", "creation shows the secret once");
         let id = created["connection_point"]["id"]
             .as_str()
             .unwrap()
@@ -3760,10 +3871,21 @@ mod tests {
             call(&fixture.router, "POST", &format!("/v1/connection-points/{id}/continue"), None).await;
         assert_eq!(status, StatusCode::OK, "{opened}");
         assert_eq!(opened["connection_point"]["oob_url"], "https://mediator.example/oob?_oobid=oob-paused");
+        assert_eq!(opened["connection_point"]["secret"], "s3cret", "the continue that opens the invitation shows it");
         assert!(
             opened
                 .get("mediator_access")
                 .is_none()
+        );
+        let (status, again) =
+            call(&fixture.router, "POST", &format!("/v1/connection-points/{id}/continue"), None).await;
+        assert_eq!(status, StatusCode::OK, "{again}");
+        assert_eq!(again["connection_point"]["id"], id.as_str());
+        assert!(
+            again["connection_point"]
+                .get("secret")
+                .is_none(),
+            "a continue of a point that is no longer paused does not return the secret again"
         );
         let stored = fixture
             .points

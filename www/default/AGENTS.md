@@ -3375,7 +3375,8 @@ of the step bar too.
   expiry has passed shows `EXPIRED` and no **Continue** (the list has no expiry for a paused
   gateway, so its wizard says so on resume). Both **Continue** buttons are
   `outline-primary`, `sm`, like the per-row **Edit** button. Such a Connection Point has no
-  copy-link or copy-secret button until it has an invitation; such a gateway is treated as
+  copy-link button until it has an invitation, and no row or page shows a Connection Point's
+  secret: the create wizard's last step shows it once; such a gateway is treated as
   pending (`isGatewayPending`): no ping, edit or row link.
 - A `pending` gateway (the connection-setup was sent, the inviter has not accepted it) has no
   ping or edit button, but its row opens `/gateways/{id}`, the page the Add Gateway wizard's

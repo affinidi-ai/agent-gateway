@@ -121,11 +121,12 @@ its mediator serves, and accepts a `connection-setup` only when all of these hol
 - the Connection Point has not already been redeemed;
 - the setup's `pthid` names that invitation message.
 
-The secret is compared in constant time. It is returned only when a point is created and when a
-paused point is continued; the lists, get, use, update, exposed surfaces and reconnect routes omit
-the `secret` field, and the dashboard shows it only on the create wizard's last step. A successful setup increments the invitation's
-`use_count`, so every later setup on it is refused, even if an administrator rejects the resulting
-request; create a new invitation to pair again. A setup that fails after its secret is accepted
+The secret is compared in constant time. It is returned only by the response that completes
+creating a point: the create, or the continue that opens a paused point's invitation. Every other
+route omits the `secret` field (the lists, get, use, update, exposed surfaces and reconnect, and a
+continue of a point that is no longer paused), and the dashboard shows it only on the create
+wizard's last step. A successful setup increments the invitation's `use_count`, so every later
+setup on it is refused, even if an administrator rejects the resulting request; create a new invitation to pair again. A setup that fails after its secret is accepted
 and before the request is stored, for example on an invalid issuer attestation or at the appliance
 gateway limit, returns the invitation to unused so the peer can retry it. The redeemed Connection Point is kept, because
 approval sends `connection-accepted` from its DID. System Connection Points (`oobresponder`,

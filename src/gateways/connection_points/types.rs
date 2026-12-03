@@ -124,27 +124,104 @@ pub struct GatewayConnectionPoint {
     pub reserved_permanent: Option<ReservedPermanent>,
 }
 
-/// A connection point as the management API returns it on every route except creation: the
-/// stored record without the invitation `secret`, which is shown once when the point is created.
-#[derive(Debug, Clone)]
-pub struct ConnectionPointView(GatewayConnectionPoint);
+/// A connection point as the management API returns it. Every field the API exposes is named
+/// here, so a field added to the stored record stays out of the response until it is added to
+/// this view. The invitation `secret` is present only on the response that completes creation.
+#[derive(Debug, Clone, Serialize)]
+pub struct ConnectionPointView {
+    id: String,
+    gateway_id: String,
+    mediator_id: String,
+    connection_point_did: String,
+    name: String,
+    description: String,
+    oob_id: String,
+    oob_url: String,
+    oob_message: serde_json::Value,
+    use_count: u32,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    created_at: chrono::DateTime<chrono::Utc>,
+    last_used_at: Option<chrono::DateTime<chrono::Utc>>,
+    cp_type: ConnectionPointType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    secret: Option<String>,
+    exposed_channels: Vec<String>,
+    enabled: bool,
+    did_method: ConnectionPointDidMethod,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runtime_status: Option<crate::comm::connection_health::ConnectionRuntimeStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mediator_did: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    awaiting_mediator_access: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reserved_permanent: Option<ReservedPermanent>,
+}
 
-impl From<GatewayConnectionPoint> for ConnectionPointView {
-    fn from(connection_point: GatewayConnectionPoint) -> Self {
-        Self(connection_point)
+impl ConnectionPointView {
+    pub fn with_secret(connection_point: GatewayConnectionPoint) -> Self {
+        let secret = Some(
+            connection_point
+                .secret
+                .clone(),
+        );
+        Self {
+            secret,
+            ..Self::from(connection_point)
+        }
     }
 }
 
-impl Serialize for ConnectionPointView {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        let mut value = serde_json::to_value(&self.0).map_err(serde::ser::Error::custom)?;
-        if let Some(fields) = value.as_object_mut() {
-            fields.remove("secret");
+impl From<GatewayConnectionPoint> for ConnectionPointView {
+    fn from(connection_point: GatewayConnectionPoint) -> Self {
+        let GatewayConnectionPoint {
+            id,
+            gateway_id,
+            mediator_id,
+            connection_point_did,
+            name,
+            description,
+            oob_id,
+            oob_url,
+            oob_message,
+            use_count,
+            expires_at,
+            created_at,
+            last_used_at,
+            cp_type,
+            secret: _,
+            exposed_channels,
+            enabled,
+            did_method,
+            runtime_status,
+            mediator_did,
+            awaiting_mediator_access,
+            reserved_permanent,
+        } = connection_point;
+        Self {
+            id,
+            gateway_id,
+            mediator_id,
+            connection_point_did,
+            name,
+            description,
+            oob_id,
+            oob_url,
+            oob_message,
+            use_count,
+            expires_at,
+            created_at,
+            last_used_at,
+            cp_type,
+            secret: None,
+            exposed_channels,
+            enabled,
+            did_method,
+            runtime_status,
+            mediator_did,
+            awaiting_mediator_access,
+            reserved_permanent,
         }
-        value.serialize(serializer)
     }
 }
 
@@ -310,6 +387,9 @@ mod tests {
         assert!(served.get("secret").is_none(), "the view must not carry the secret");
         served["secret"] = stored["secret"].clone();
         assert_eq!(served, stored);
+
+        let creation = serde_json::to_value(super::ConnectionPointView::with_secret(temporary_point())).unwrap();
+        assert_eq!(creation["secret"], "secret", "the creation view shows the secret");
     }
 
     #[test]
