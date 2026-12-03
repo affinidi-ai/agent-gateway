@@ -29,6 +29,30 @@ use crate::bdd_support::config::target_auth::{
 
 const A2A_PROXY_DIRECT_LINE_SECRET_VALUE: &str = "g2g-bdd-direct-line-secret-value";
 
+/// The issuer of the JWTs callers present to an Access Point with `caller_jwt_audience`.
+pub const CALLER_JWT_ISSUER: &str = "https://callers.g2g-bdd.example";
+
+const CALLER_JWT_STRATEGY_ID: &str = "g2g-bdd-callers";
+
+/// The verification strategy for [`CALLER_JWT_ISSUER`], holding the shared BDD key.
+fn write_caller_jwt_strategy(base_dir: &Path) {
+    let strategies_dir = base_dir.join("_storage/jwt_verification_strategies");
+    std::fs::create_dir_all(&strategies_dir).unwrap();
+    let strategy = serde_json::json!({
+        "id": CALLER_JWT_STRATEGY_ID,
+        "name": "g2g BDD callers",
+        "expected_issuer": CALLER_JWT_ISSUER,
+        "jwks_source": { "type": "static", "jwks": [crate::bdd_support::jwt::public_jwk()] },
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+    });
+    std::fs::write(
+        strategies_dir.join(format!("{CALLER_JWT_STRATEGY_ID}.json")),
+        serde_json::to_string_pretty(&strategy).unwrap(),
+    )
+    .unwrap();
+}
+
 /// Write the full config tree for one gateway listening on `gateway_port` and
 /// exposing `surfaces`.
 pub fn write_fabric_gateway_config(
@@ -89,6 +113,16 @@ pub fn write_fabric_gateway_config(
     }
 
     write_gateway_config_tree(base_dir, &config_tree, true);
+    if surfaces
+        .iter()
+        .any(|surface| {
+            surface
+                .caller_jwt_audience
+                .is_some()
+        })
+    {
+        write_caller_jwt_strategy(base_dir);
+    }
 }
 
 /// Deterministic policy-definition id derived from the surface id.
@@ -227,6 +261,13 @@ fn build_surface_fixture(
         let SourceAuthSpec::ApiKey { header_name, secret_id, .. } = source_auth;
         fixture = fixture.with_caller_auth_method(api_key_source_auth_method_json(header_name, secret_id));
     }
+    if let Some(audience) = &surface.caller_jwt_audience {
+        fixture = fixture.with_caller_auth_method(serde_json::json!({
+            "type": "jwt_bearer",
+            "jwt_verification_strategy_id": CALLER_JWT_STRATEGY_ID,
+            "audiences": [audience],
+        }));
+    }
     if surface.legacy_access_point {
         fixture = fixture.with_legacy_access_point();
     }
@@ -342,6 +383,22 @@ fn build_surface_fixture(
                 // into its outbound request when its own inject_vp is on.
                 if surface.managed_identity {
                     point["identity_injection"] = serde_json::json!({ "inject_vp": true });
+                }
+                if !tp
+                    .bound_caller_claims
+                    .is_empty()
+                {
+                    point["workload_binding"] = serde_json::json!({
+                        "enabled": true,
+                        "caller_source": "transit_token",
+                        "caller_context_fields": tp.bound_caller_claims,
+                    });
+                    if surface.managed_identity {
+                        point["managed_identity"] =
+                            crate::bdd_support::config::managed_identity::transit_point_managed_identity_json(
+                                &crate::bdd_support::config::managed_identity::default_identity_payload_schema(),
+                            );
+                    }
                 }
                 // Pin a `fabric://` Transit Point to the gateway's outbound
                 // listener, as the dashboard persists it.

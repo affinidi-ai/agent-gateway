@@ -33,6 +33,9 @@ pub struct SurfaceSpec {
     /// The surface's `target.response_auth` by API key, and the secret it names.
     pub response_auth: Option<ResponseAuthFixture>,
     pub source_auth: Option<SourceAuthSpec>,
+    /// The Access Point authenticates callers by a JWT the shared BDD key
+    /// signs for this audience.
+    pub caller_jwt_audience: Option<String>,
     pub inbound_policy_rego: Option<String>,
     /// Surface-level request policy (`target.policy`) written into the config at boot.
     pub target_policy_rego: Option<String>,
@@ -89,6 +92,8 @@ pub struct TransitPointSpec {
     pub require_transit_token: bool,
     /// The Transit Point's own caller authentication.
     pub source_auth: Option<SourceAuthSpec>,
+    /// The caller claims its Workload Binding binds from the transit token.
+    pub bound_caller_claims: Vec<String>,
 }
 
 impl TransitPointSpec {
@@ -106,6 +111,7 @@ impl TransitPointSpec {
             identity_from_caller_api_key: false,
             require_transit_token: false,
             source_auth: None,
+            bound_caller_claims: Vec::new(),
         }
     }
 }
@@ -147,6 +153,7 @@ impl SurfaceSpec {
             target_auth_provider: None,
             response_auth: None,
             source_auth: None,
+            caller_jwt_audience: None,
             inbound_policy_rego: None,
             target_policy_rego: None,
             transit_policy_rego: None,

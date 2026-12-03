@@ -434,7 +434,7 @@ fn decode_json_or_jwt(value: &Value) -> Value {
     }
 }
 
-fn first_credential_subject_from_identity_proof(proof: &Value) -> Value {
+pub(crate) fn first_credential_subject_from_identity_proof(proof: &Value) -> Value {
     let vp = proof
         .get("verifiablePresentation")
         .unwrap_or_else(|| panic!("identity proof should contain verifiablePresentation, got: {proof}"));
@@ -1388,7 +1388,7 @@ fn is_discovery_request(request: &crate::bdd_support::mock_server::ReceivedReque
         .contains(".well-known/agent")
 }
 
-async fn forwarded_messages_for(
+pub(crate) async fn forwarded_messages_for(
     world: &G2gWorld,
     target_name: &str,
 ) -> Vec<crate::bdd_support::mock_server::ReceivedRequest> {

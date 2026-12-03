@@ -210,6 +210,14 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
 - Partial templates with a recognized protocol tag are shown only when that protocol
   matches the active surface. Partials without a recognized protocol tag remain available
   across protocols.
+- **Workload Binding** (`elements/workload-binding/`) takes each caller field as a claim name or
+  a dot path into nested claims (`realm_access.roles`), shown in the placeholder and the one-line
+  hint under the Caller field allowlist label, with how a path is read behind that label's
+  `FieldHelp`. `validateWorkloadBinding` refuses what the gateway's save refuses, with the
+  same rules on the trimmed field Save sends: a blank or duplicate field, one longer than 128
+  characters (its message quotes the first 128), whitespace around a path segment
+  (`realm_access. roles`), and a path with an empty segment (`a..b`, `.a`, `a.`). The suggested
+  claims stay `sub`, `email`, `name` and `org`.
 - Payment setup dependency alerts stay hidden until the first Save attempt. Invalid
   payment configuration remains blocked on Save, while embedded safety warnings stay
   visible. The one exception is a local x402/MPP policy, which is always flagged.

@@ -92,6 +92,18 @@ pub fn public_jwk() -> serde_json::Value {
     })
 }
 
+/// `value` placed at the dot `path`, one nested object per segment, as an
+/// identity provider issues a nested claim.
+pub fn nested_claim(
+    path: &str,
+    value: serde_json::Value,
+) -> serde_json::Value {
+    path.rsplit('.')
+        .fold(value, |inner, segment| {
+            serde_json::Value::Object(serde_json::Map::from_iter([(segment.to_string(), inner)]))
+        })
+}
+
 pub fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -135,6 +147,15 @@ mod tests {
         let header = jsonwebtoken::decode_header(&token).expect("decode JWT header");
         assert_eq!(header.typ.as_deref(), Some("logout+jwt"));
         assert_eq!(header.kid.as_deref(), Some(super::get_jwks_key_id()));
+    }
+
+    #[test]
+    fn nested_claim_places_the_value_under_each_path_segment() {
+        assert_eq!(
+            super::nested_claim("realm_access.roles", serde_json::json!(["editor"])),
+            serde_json::json!({ "realm_access": { "roles": ["editor"] } })
+        );
+        assert_eq!(super::nested_claim("sub", serde_json::json!("alice")), serde_json::json!({ "sub": "alice" }));
     }
 
     #[test]

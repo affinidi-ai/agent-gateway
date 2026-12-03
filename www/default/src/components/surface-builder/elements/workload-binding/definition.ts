@@ -81,8 +81,9 @@ export const workloadBindingDefinition: NodeDefinition = {
         the caller identity and its <code>SHA-256</code> hash the
         delegation-vault user key.</li>
       </ul>
-      <p>The <strong>caller field allowlist</strong> selects which
-      top-level caller claims are copied into the binding; only listed
+      <p>The <strong>caller field allowlist</strong> selects which caller
+      claims are copied into the binding, by name or by a dot path into
+      nested claims such as <code>realm_access.roles</code>; only listed
       claims cross the boundary.</p>
     `,
   },
