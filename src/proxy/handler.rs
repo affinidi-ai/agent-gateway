@@ -13652,116 +13652,13 @@ async fn handle_fabric_request_inner(
             )
         });
 
-    // ── Create the identity binding VP the request carries to the peer ─────
+    // Whether the request carries a presentation signed for the peer, which is
+    // signed and injected once the request is admitted.
     let carries = carries_fabric_presentation(&state.surface, &body_bytes);
-    let fabric_binding_vp_jwt = if carries && let Some(ref result) = identity_result {
-        let selector = state
-            .identity_selector
-            .as_ref();
-        if let Some(selector) = selector {
-            let vc_issuer = selector.get_vc_issuer();
-            let chained_credentials = identity_binding
-                .as_ref()
-                .map(|b| b.inbound_credentials.clone())
-                .unwrap_or_default();
-            let chain_len = chained_credentials.len();
-            let fabric_vp = match crate::identity::VpDomain::did(&remote_gateway_did) {
-                Some(peer) => {
-                    vc_issuer
-                        .create_agent_identity_presentation_chained(
-                            &result.did,
-                            &result.identity_fields,
-                            fabric_workload_binding,
-                            None,
-                            Some(peer.as_str()),
-                            chained_credentials,
-                            &state.key_scope(),
-                        )
-                        .await
-                }
-                None => Err(anyhow::anyhow!("the peer's Connection Point address {remote_gateway_did} is not a DID")),
-            };
-            match fabric_vp {
-                Ok(vp_jwt) => {
-                    channel_info!(
-                        config_id,
-                        "Created identity binding VP for fabric forwarding did={} chained_vcs={}",
-                        result.did,
-                        chain_len
-                    );
-                    Some(vp_jwt)
-                }
-                Err(e) => {
-                    channel_warn!(config_id, "Failed to create identity binding VP for fabric forwarding error={}", e);
-                    None
-                }
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    if carries
-        && state
-            .surface
-            .inject_identity_vp()
-        && fabric_binding_vp_jwt.is_none()
-    {
-        channel_info!(
-            config_id,
-            "inject_vp is enabled but no identity binding VP was produced on the fabric path — no inbound agent identity was resolved (configure managed_identity / protected_identity, or have the caller send an identity VP); toggle has no effect for this request"
-        );
-    }
 
     // The identity read from the caller's own proofs is resolved by now; what
     // goes to the peer carries only the presentation this gateway signs for it.
     body_bytes = strip_caller_presentations_for_fabric(&body_bytes);
-
-    // The presentation and agent DID injected for the peer, audited only once
-    // the request passes its payment gate.
-    let mut injected_vp: Option<(&str, &str)> = None;
-    if carries
-        && !body_bytes.is_empty()
-        && let Some(ref vp_jwt) = fabric_binding_vp_jwt
-        && let Some(ref result) = identity_result
-    {
-        let inbound_meta_field_to_strip: Option<String> = state
-            .surface
-            .inbound_identity()
-            .and_then(|c| {
-                if let crate::source_auth::ManagedIdentityConfig::PayloadExtraction(cfg) = c {
-                    cfg.strip_raw_meta
-                        .then(|| cfg.meta_field.clone())
-                } else {
-                    None
-                }
-            });
-        match inject_identity_binding_vp_into_request(
-            &body_bytes,
-            vp_jwt,
-            &state
-                .surface
-                .channel_protocol(),
-            channel_name,
-            inbound_meta_field_to_strip.as_deref(),
-            mcp_metadata_context,
-        ) {
-            Ok(modified) => {
-                body_bytes = modified;
-                channel_info!(config_id, "Identity binding VP injected into fabric forward request");
-                injected_vp = Some((vp_jwt.as_str(), result.did.as_str()));
-            }
-            Err(e) => {
-                channel_warn!(
-                    config_id,
-                    "Failed to inject identity binding VP into fabric forward request error={}",
-                    e
-                );
-            }
-        }
-    }
 
     // Inject source gateway DID for fabric-to-fabric connections
     // This allows tracking gateway-to-gateway communication in metrics
@@ -13984,6 +13881,114 @@ async fn handle_fabric_request_inner(
             return Ok(answer.into_response());
         }
     }
+    // ── Create the identity binding VP the request carries to the peer ─────
+    // Signed only for an admitted request, so a refused or replayed one costs
+    // no signature.
+    let fabric_binding_vp_jwt = if carries && let Some(ref result) = identity_result {
+        let selector = state
+            .identity_selector
+            .as_ref();
+        if let Some(selector) = selector {
+            let vc_issuer = selector.get_vc_issuer();
+            let chained_credentials = identity_binding
+                .as_ref()
+                .map(|b| b.inbound_credentials.clone())
+                .unwrap_or_default();
+            let chain_len = chained_credentials.len();
+            let fabric_vp = match crate::identity::VpDomain::did(&remote_gateway_did) {
+                Some(peer) => {
+                    vc_issuer
+                        .create_agent_identity_presentation_chained(
+                            &result.did,
+                            &result.identity_fields,
+                            fabric_workload_binding,
+                            None,
+                            Some(peer.as_str()),
+                            chained_credentials,
+                            &state.key_scope(),
+                        )
+                        .await
+                }
+                None => Err(anyhow::anyhow!("the peer's Connection Point address {remote_gateway_did} is not a DID")),
+            };
+            match fabric_vp {
+                Ok(vp_jwt) => {
+                    channel_info!(
+                        config_id,
+                        "Created identity binding VP for fabric forwarding did={} chained_vcs={}",
+                        result.did,
+                        chain_len
+                    );
+                    Some(vp_jwt)
+                }
+                Err(e) => {
+                    channel_warn!(config_id, "Failed to create identity binding VP for fabric forwarding error={}", e);
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if carries
+        && state
+            .surface
+            .inject_identity_vp()
+        && fabric_binding_vp_jwt.is_none()
+    {
+        channel_info!(
+            config_id,
+            "inject_vp is enabled but no identity binding VP was produced on the fabric path — no inbound agent identity was resolved (configure managed_identity / protected_identity, or have the caller send an identity VP); toggle has no effect for this request"
+        );
+    }
+
+    // The presentation and agent DID injected for the peer, audited only once
+    // the request passes its payment gate.
+    let mut injected_vp: Option<(&str, &str)> = None;
+    if carries
+        && !body_bytes.is_empty()
+        && let Some(ref vp_jwt) = fabric_binding_vp_jwt
+        && let Some(ref result) = identity_result
+    {
+        let inbound_meta_field_to_strip: Option<String> = state
+            .surface
+            .inbound_identity()
+            .and_then(|c| {
+                if let crate::source_auth::ManagedIdentityConfig::PayloadExtraction(cfg) = c {
+                    cfg.strip_raw_meta
+                        .then(|| cfg.meta_field.clone())
+                } else {
+                    None
+                }
+            });
+        match inject_identity_binding_vp_into_request(
+            &body_bytes,
+            vp_jwt,
+            &state
+                .surface
+                .channel_protocol(),
+            channel_name,
+            inbound_meta_field_to_strip.as_deref(),
+            mcp_metadata_context,
+        ) {
+            Ok(modified) => {
+                body_bytes = modified;
+                channel_info!(config_id, "Identity binding VP injected into fabric forward request");
+                injected_vp = Some((vp_jwt.as_str(), result.did.as_str()));
+            }
+            Err(e) => {
+                channel_warn!(
+                    config_id,
+                    "Failed to inject identity binding VP into fabric forward request error={}",
+                    e
+                );
+            }
+        }
+    }
+
     // Written once the request may have reached the peer: its message was
     // handed to the mediator, or its stream was dispatched. Own trace id (not
     // the egress one on the wire) groups this record with this gateway's
@@ -31053,18 +31058,35 @@ mod fabric_send_tests {
 
         let _record = use_limits_on_this_thread(VpReplayLimits::default());
         let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("https://gateway.example").await;
+        let presentations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        signed
+            .issuer
+            .set_di_vp_issuer(Arc::new(CountingVpIssuer {
+                inner: crate::identity::ssi::vp_issuer::LocalVpIssuer::new(Arc::new(
+                    crate::identity::ssi::vp_issuer::LocalVpSigner::new(),
+                )),
+                signed: presentations.clone(),
+            }))
+            .await;
         let peer = identity_injecting_peer(signed.issuer.clone()).await;
         let mut body = identified_message();
         body["params"]["message"]["metadata"][crate::config::AFFINIDI_AGENT_IDENTITY_BINDING_EXTENSION] =
             json!({"verifiablePresentation": signed.presentation.to_string()});
 
         let (first, first_events) = send_over_fabric(&peer, &body, None).await;
+        let signed_for_first = presentations.load(std::sync::atomic::Ordering::SeqCst);
         let (replayed, replayed_events) = send_over_fabric(&peer, &body, None).await;
 
         assert!(first.is_ok(), "the first use of the presentation is sent");
         assert_eq!(fabric_vp_injections(&first_events).len(), 1, "{first_events:?}");
+        assert!(signed_for_first > 0, "the first use signs a presentation for the peer");
         let refused = replayed.expect_err("the replayed presentation is refused");
         assert_eq!(refused.status(), axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            presentations.load(std::sync::atomic::Ordering::SeqCst),
+            signed_for_first,
+            "a replayed presentation is refused before one is signed for the peer"
+        );
         assert!(
             fabric_vp_injections(&replayed_events).is_empty(),
             "a presentation never sent is not recorded as injected: {replayed_events:?}"
