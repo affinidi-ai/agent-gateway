@@ -4904,6 +4904,8 @@ struct FabricPayment<'a> {
     trace_id: Option<&'a str>,
     evidence: Option<&'a crate::mcp::continuations::protected::ContinuationPayment>,
     received_at: std::time::Instant,
+    /// Resolves the sender's Remote gateway record for its claim bucket.
+    listeners: Option<&'a super::ConnectionPointListenerManager>,
 }
 
 impl FabricPayment<'_> {
@@ -4913,9 +4915,7 @@ impl FabricPayment<'_> {
     async fn admit(&self) -> Result<crate::identity::ssi::vp_replay::Admitted, Box<ProcessingResult>> {
         use crate::identity::ssi::vp_replay::{PresentationRefusal, VpRefusal};
         let bucket = peer_claim_bucket(
-            GLOBAL_LISTENER_MANAGER
-                .get()
-                .map(Arc::as_ref),
+            self.listeners,
             self.message
                 .from_did
                 .as_deref(),
@@ -6238,6 +6238,9 @@ async fn process_charged_forward_request(
         trace_id: audit_trace_id,
         evidence: None,
         received_at,
+        listeners: GLOBAL_LISTENER_MANAGER
+            .get()
+            .map(Arc::as_ref),
     };
     let credentialed_card_fetch =
         surface.target_auth().is_some() && crate::proxy::handler::is_fabric_card_fetch(&surface, method, path);
@@ -10541,6 +10544,7 @@ mod tests {
             trace_id: None,
             evidence: None,
             received_at: std::time::Instant::now(),
+            listeners: None,
         }
     }
 
@@ -12742,6 +12746,72 @@ mod tests {
             Some(VpRefusal::CallerLimit),
             "the answer counted against the limit the requests use"
         );
+    }
+
+    /// A Fabric request admitted through the receive path is counted under the
+    /// sending peer's Remote gateway record, so an answer from that peer uses
+    /// the same per-caller limit.
+    #[tokio::test]
+    async fn a_fabric_request_admitted_from_a_paired_peer_shares_its_answers_limit() {
+        use crate::gateways::GatewayStore;
+        use crate::identity::ssi::vp_replay::{
+            ClaimBucket, FLOW_FABRIC_ANSWER, VpReplayLimits, admit, fresh_presented, use_limits_on_this_thread,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let peer = crate::gateways::types::Gateway::new(
+            "GW-B".into(),
+            String::new(),
+            PEER_CP_DID.into(),
+            crate::gateways::types::GatewayType::Remote,
+        );
+        let store = Arc::new(
+            crate::gateways::FileSystemGatewayStore::new(
+                root.path().join("gateways"),
+                Some("did:web:gw-a.example".into()),
+            )
+            .await
+            .unwrap(),
+        );
+        store
+            .create(&peer)
+            .await
+            .unwrap();
+        let (manager, _issuer_dir) = crate::gateways::test_helpers::test_listener_manager(root.path()).await;
+        let manager = manager.with_gateway_store(store);
+        let _store = crate::storage::single_use::use_on_this_thread(Some(
+            crate::storage::single_use::SingleUseStore::in_memory(),
+        ));
+        let _record = use_limits_on_this_thread(VpReplayLimits { total: 100, per_caller: 2 });
+        assert_ne!(peer.id, PEER_CP_DID, "the record's id is not the Connection Point DID");
+        let surface = presentation_surface("a2a");
+        let mut message = presentation_message(&format!("paired-peer-{}", uuid::Uuid::new_v4()));
+        message.from_did = Some(PEER_CP_DID.to_string());
+
+        let first = fresh_presented("did:key:a");
+        let admitted = FabricPayment {
+            listeners: Some(&manager),
+            ..payment_for(&message, &surface, &first, false)
+        }
+        .admit()
+        .await;
+        assert!(admitted.is_ok(), "the peer's first request is admitted");
+        assert!(
+            admit(FLOW_FABRIC_ANSWER, &fresh_presented("did:key:b"), &ClaimBucket::of_peer(Some(&peer.id)))
+                .await
+                .is_ok(),
+            "the peer's answer is admitted"
+        );
+
+        let third = fresh_presented("did:key:c");
+        let (status, body, _) = refused_admission(&FabricPayment {
+            listeners: Some(&manager),
+            ..payment_for(&message, &surface, &third, false)
+        })
+        .await;
+
+        assert_eq!(status, 429, "the answer counted against the limit the peer's requests use");
+        assert!(body.contains("Too many agent presentations"), "{body}");
     }
 
     #[test]

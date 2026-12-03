@@ -30652,6 +30652,115 @@ mod fabric_send_tests {
         );
     }
 
+    /// A Fabric peer speaking MCP whose surface reads the caller's agent
+    /// identity from `_meta.agentIdentity` through its protected identity slot
+    /// alone, with no inbound one, and signs with `vc_issuer`. The peer answers
+    /// with an error, so nothing is signed for the answer.
+    async fn protected_slot_peer(
+        vc_issuer: Arc<crate::identity::VCIssuer>,
+        inject_vp: bool,
+    ) -> FabricPeer {
+        let mut peer = fabric_peer_fronted_by(
+            400,
+            json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32600, "message": "refused"}}),
+            |peer_id| {
+                json!({
+                    "surface_id": "fabric-mcp", "name": "Fabric MCP",
+                    "access_point": {"listen_address": "https://gateway.example", "route": "/a2a", "protocol": "mcp"},
+                    "target": {"endpoint": format!("fabric://{peer_id}/remote-surface")}
+                })
+            },
+        )
+        .await;
+        peer.state.identity_selector = Some(Arc::new(
+            crate::identity::IdentitySelector::new(
+                &json!({"type": "object", "properties": {"agentIdentity": {"type": "object", "properties": {
+                    "cloudProvider": {"type": "string", "x-identity": true},
+                    "model": {"type": "string", "x-identity": true}
+                }}}}),
+                vc_issuer.clone(),
+            )
+            .unwrap(),
+        ));
+        peer.state.vc_issuer = Some(vc_issuer);
+        let mut surface = (*peer.state.surface).clone();
+        surface
+            .identity_slots
+            .protected = Some(crate::source_auth::ManagedIdentityConfig::PayloadExtraction(
+            crate::source_auth::models::PayloadExtractionConfig {
+                extension_uri: None,
+                meta_field: "agentIdentity".to_string(),
+                fields: Vec::new(),
+                json_schema: None,
+                extension_rules: None,
+                strip_raw_meta: false,
+            },
+        ));
+        surface
+            .target
+            .identity_injection
+            .inject_vp = inject_vp;
+        peer.state.surface = Arc::new(surface);
+        peer
+    }
+
+    /// A caller whose agent identity is resolved, on a surface that injects
+    /// no identity VP and has no workload binding, has no presentation signed
+    /// for the peer; with `inject_vp` on, the same caller has one signed.
+    #[tokio::test]
+    async fn an_identified_caller_with_nothing_to_carry_has_no_presentation_signed_for_the_peer() {
+        let body = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "echo", "_meta": {"agentIdentity": {"cloudProvider": "local", "model": "gpt-4"}}}
+        });
+        for inject_vp in [true, false] {
+            let (vc_issuer, _issuer_dir) = crate::identity::test_helpers::test_vc_issuer().await;
+            let vc_issuer = Arc::new(vc_issuer);
+            let signed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            vc_issuer
+                .set_di_vp_issuer(Arc::new(CountingVpIssuer {
+                    inner: crate::identity::ssi::vp_issuer::LocalVpIssuer::new(Arc::new(
+                        crate::identity::ssi::vp_issuer::LocalVpSigner::new(),
+                    )),
+                    signed: signed.clone(),
+                }))
+                .await;
+            let peer = protected_slot_peer(vc_issuer, inject_vp).await;
+            assert!(
+                peer.state
+                    .surface
+                    .identity_slots
+                    .inbound
+                    .is_none(),
+                "the identity is not read through the inbound identity slot"
+            );
+            assert_eq!(
+                peer.state
+                    .surface
+                    .inject_identity_vp(),
+                inject_vp
+            );
+
+            let _ = send_over_fabric(&peer, &body, None).await;
+
+            let forwarded = peer
+                .forwards
+                .lock()
+                .unwrap()
+                .clone();
+            assert_eq!(forwarded.len(), 1, "inject_vp {inject_vp}: the request is sent once");
+            let signed = signed.load(std::sync::atomic::Ordering::SeqCst);
+            let domains = crate::identity::test_helpers::presentation_domains(&forwarded[0]);
+            if inject_vp {
+                assert!(signed > 0, "the resolved identity has a presentation signed for the peer");
+                assert_eq!(domains, vec![Some(peer.peer_did.clone())], "{}", forwarded[0]);
+            } else {
+                assert_eq!(signed, 0, "nothing is signed for a request that carries no presentation");
+                assert!(domains.is_empty(), "{}", forwarded[0]);
+            }
+        }
+    }
+
     /// An A2A message whose payload names the caller's agent identity.
     fn identified_message() -> serde_json::Value {
         json!({
@@ -31521,6 +31630,80 @@ mod fabric_send_tests {
                 "attempt {attempt}: the credential of a request never sent is taken again"
             );
         }
+    }
+
+    #[test]
+    fn a_paid_call_the_fabric_could_not_send_gives_its_presentation_back() {
+        run_on_large_stack(a_paid_call_the_fabric_could_not_send_gives_its_presentation_back_flow());
+    }
+
+    /// A paid call carrying a presentation that the fabric could not send gives
+    /// the presentation and the payment credential back, so the same call is
+    /// sent and charged once the peer is reachable; once sent, the
+    /// presentation is refused as a replay.
+    async fn a_paid_call_the_fabric_could_not_send_gives_its_presentation_back_flow() {
+        use crate::identity::ssi::vp_replay::{VpReplayLimits, use_limits_on_this_thread};
+
+        const ANSWER: &str = r#"{"jsonrpc": "2.0", "id": 7, "result": {"content": []}}"#;
+        let _record = use_limits_on_this_thread(VpReplayLimits::default());
+        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("https://gateway.example").await;
+        let gate = taking_gate("fabric-unsent-presenting-gate");
+        let mut peer =
+            fabric_peer_fronted_by(200, json!({}), |id| paid_mcp_surface(id, "fabric-unsent-presenting-gate")).await;
+        read_payload_identity(&mut peer, "mcp", signed.issuer.clone());
+        crate::comm::didcomm::client::test_send_hook::uninstall(&peer.peer_did);
+        let body = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
+            "name": "paid_tool", "arguments": {}, "_meta": {
+                "agentIdentity": {"cloudProvider": "local", "model": "gpt-4"},
+                crate::config::MCP_AGENT_IDENTITY_CREDENTIAL_KEY: {
+                    "did": signed.holder_did, "verifiablePresentation": signed.presentation.to_string()
+                }
+            }
+        }});
+        let url = "https://gateway.example/mcp";
+
+        let (status, _, answered) = answer(post(&peer.state, url, &body, Some("unsent-presenting-proof")).await).await;
+        assert!(status.is_server_error(), "the send failed: {status} {answered}");
+        assert_eq!(gate.calls(), 1);
+
+        let responder_did = peer.peer_did.clone();
+        let recorded = peer.forwards.clone();
+        crate::comm::didcomm::client::test_send_hook::install(&peer.peer_did, move |request| {
+            recorded
+                .lock()
+                .unwrap()
+                .push(request.body.clone());
+            let reply = forward_response(request, &responder_did, 200, ANSWER);
+            assert!(crate::proxy::fabric_response_waiter::complete_forward_response_waiter(&reply));
+        });
+
+        let (status, headers, answered) =
+            answer(post(&peer.state, url, &body, Some("unsent-presenting-proof")).await).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "the presentation was given back: {answered}");
+        assert_eq!(headers["payment-response"], RECEIPT);
+        assert_eq!(gate.calls(), 2, "the payment credential was given back and taken again");
+        assert_eq!(
+            peer.forwards
+                .lock()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let (status, _, answered) = answer(post(&peer.state, url, &body, Some("sent-presenting-proof")).await).await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "a presentation sent to the peer stays claimed: {answered}"
+        );
+        assert_eq!(
+            peer.forwards
+                .lock()
+                .unwrap()
+                .len(),
+            1,
+            "a replay is never sent"
+        );
     }
 
     #[test]
