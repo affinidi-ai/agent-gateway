@@ -298,6 +298,8 @@ fn challenge_still_required(content: &str) -> bool {
 struct SavedIssuerConfig {
     proxy_did: String,
     signing_key: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    is_vp_challenge_required: Option<bool>,
 }
 
 /// Response containing agent DID and credential
@@ -1577,11 +1579,18 @@ impl VCIssuer {
     ) -> Result<VCIssuerConfig> {
         let config_path = storage_path.join("issuer_config.json");
 
-        let (key, proxy_did, is_new_config) = if let Some(content) = read_issuer_file(&config_path).await? {
+        let (key, proxy_did, is_new_config, is_vp_challenge_required) = if let Some(content) =
+            read_issuer_file(&config_path).await?
+        {
             // Load existing config
             let saved: SavedIssuerConfig = serde_json::from_str(&content)?;
 
-            (serde_json::from_value(saved.signing_key)?, saved.proxy_did, false)
+            (
+                serde_json::from_value(saved.signing_key)?,
+                saved.proxy_did,
+                false,
+                saved.is_vp_challenge_required,
+            )
         } else {
             // Generate new key pair
             let key = JWK::generate_ed25519().context("Failed to generate Ed25519 key")?;
@@ -1589,7 +1598,7 @@ impl VCIssuer {
             // Create did:web DID
             let proxy_did = format!("did:web:{}", proxy_domain.replace(":", "%3A"));
 
-            (key, proxy_did, true)
+            (key, proxy_did, true, None)
         };
 
         // Save config if it's new
@@ -1597,6 +1606,7 @@ impl VCIssuer {
             let saved = SavedIssuerConfig {
                 proxy_did: proxy_did.clone(),
                 signing_key: serde_json::to_value(&key)?,
+                is_vp_challenge_required: None,
             };
 
             let content = serde_json::to_string_pretty(&saved)?;
@@ -1664,6 +1674,8 @@ impl VCIssuer {
             };
         #[cfg(not(feature = "didwebvh"))]
         let restored = false;
+        #[cfg(not(feature = "didwebvh"))]
+        let _ = is_vp_challenge_required;
 
         if should_update_did_doc && !restored {
             let did_doc = gateway_did_document(
@@ -1691,6 +1703,7 @@ impl VCIssuer {
                     let saved = SavedIssuerConfig {
                         proxy_did: new_did.clone(),
                         signing_key: serde_json::to_value(&key)?,
+                        is_vp_challenge_required,
                     };
                     write_issuer_file(&config_path, &serde_json::to_string_pretty(&saved)?).await?;
 
@@ -5973,6 +5986,62 @@ mod tests {
             )
             .await
             .expect("with the setting removed the presentation verifies");
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn the_did_webvh_migration_keeps_a_stored_challenge_requirement() {
+        crate::gateways::did_cache::init_shared_resolver()
+            .await
+            .unwrap();
+        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to_its_gateway().await;
+        let storage = tempfile::tempdir().unwrap();
+        let path = storage
+            .path()
+            .join("issuer_config.json");
+        let store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
+        let legacy = json!({
+            "proxy_did": "did:web:example.com",
+            "signing_key": JWK::generate_ed25519().unwrap(),
+            "is_vp_challenge_required": true
+        });
+        write_issuer_file(&path, &legacy.to_string())
+            .await
+            .unwrap();
+
+        let migrated = VCIssuer::new(storage.path(), "example.com", Arc::clone(&store), None, None)
+            .await
+            .unwrap();
+        assert!(migrated
+            .get_issuer_did()
+            .await
+            .unwrap()
+            .starts_with("did:webvh:"));
+        drop(migrated);
+        let rewritten: serde_json::Value = serde_json::from_str(
+            &read_issuer_file(&path)
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rewritten["is_vp_challenge_required"], json!(true));
+
+        let restarted = VCIssuer::new(storage.path(), "example.com", store, None, None)
+            .await
+            .unwrap();
+        let error = restarted
+            .verify_agent_presentation_unaddressed(
+                &signed
+                    .presentation
+                    .to_string(),
+            )
+            .await
+            .expect_err("the restart after the migration still refuses every presentation");
+        assert_eq!(
+            error.to_string(),
+            "Agent presentations are refused while issuer_config.json sets is_vp_challenge_required to true"
+        );
     }
 
     #[test]
