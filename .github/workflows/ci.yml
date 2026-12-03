@@ -51,6 +51,7 @@ jobs:
               - 'src/mcp/**'
               - 'src/mcp_proxies/**'
               - 'scripts/mcp-conformance/**'
+              - 'scripts/_conformance-harness.sh'
             a2a:
               - 'src/a2a/**'
               - 'src/a2a_proxies/**'
@@ -61,6 +62,7 @@ jobs:
               - 'src/proxy/agent_card_cache.rs'
               - 'src/proxy/protocol_router.rs'
               - 'scripts/a2a-conformance/**'
+              - 'scripts/_conformance-harness.sh'
 
   frontend:
     name: Frontend - format, lint, test, build

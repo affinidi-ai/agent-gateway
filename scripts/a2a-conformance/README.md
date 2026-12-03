@@ -97,7 +97,10 @@ Both run on the JSON-RPC binding only, the one binding the gateway serves.
    one is in progress exits `2`, whatever its port base or suite. A lock left
    by a killed run is replaced once its PID no longer runs the harness. The
    harness never stops a process it did not start. The previous run's outputs
-   are removed only after every check passes.
+   are removed only after every check passes. The lock, the port checks, the
+   stopping of started processes, the summary and the exit on a signal live in
+   `scripts/_conformance-harness.sh`, which the MCP conformance harness uses
+   too.
 2. **Self-tests.** `test_check_results.py`, `test_directline.py`,
    `test_env.py` and `test_probes.py` run first: the scoring, the Direct Line
    stand-in, the checks on the folder a gateway env replaces and the URLs it
