@@ -1579,27 +1579,21 @@ impl VCIssuer {
     ) -> Result<VCIssuerConfig> {
         let config_path = storage_path.join("issuer_config.json");
 
-        let (key, proxy_did, is_new_config, is_vp_challenge_required) = if let Some(content) =
-            read_issuer_file(&config_path).await?
-        {
-            // Load existing config
-            let saved: SavedIssuerConfig = serde_json::from_str(&content)?;
+        let (key, proxy_did, is_new_config, is_vp_challenge_required) =
+            if let Some(content) = read_issuer_file(&config_path).await? {
+                // Load existing config
+                let saved: SavedIssuerConfig = serde_json::from_str(&content)?;
 
-            (
-                serde_json::from_value(saved.signing_key)?,
-                saved.proxy_did,
-                false,
-                saved.is_vp_challenge_required,
-            )
-        } else {
-            // Generate new key pair
-            let key = JWK::generate_ed25519().context("Failed to generate Ed25519 key")?;
+                (serde_json::from_value(saved.signing_key)?, saved.proxy_did, false, saved.is_vp_challenge_required)
+            } else {
+                // Generate new key pair
+                let key = JWK::generate_ed25519().context("Failed to generate Ed25519 key")?;
 
-            // Create did:web DID
-            let proxy_did = format!("did:web:{}", proxy_domain.replace(":", "%3A"));
+                // Create did:web DID
+                let proxy_did = format!("did:web:{}", proxy_domain.replace(":", "%3A"));
 
-            (key, proxy_did, true, None)
-        };
+                (key, proxy_did, true, None)
+            };
 
         // Save config if it's new
         if is_new_config {
@@ -6012,11 +6006,13 @@ mod tests {
         let migrated = VCIssuer::new(storage.path(), "example.com", Arc::clone(&store), None, None)
             .await
             .unwrap();
-        assert!(migrated
-            .get_issuer_did()
-            .await
-            .unwrap()
-            .starts_with("did:webvh:"));
+        assert!(
+            migrated
+                .get_issuer_did()
+                .await
+                .unwrap()
+                .starts_with("did:webvh:")
+        );
         drop(migrated);
         let rewritten: serde_json::Value = serde_json::from_str(
             &read_issuer_file(&path)
