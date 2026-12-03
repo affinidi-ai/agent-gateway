@@ -98,7 +98,10 @@ pub enum ClaimBucket {
     /// [`crate::source_auth::AuthenticatedIdentity::principal_key`], so a
     /// caller of another surface naming the same principal has its own count.
     Caller(String),
-    /// The paired peer gateway a Fabric message came from or answered from.
+    /// The paired peer gateway a Fabric message came from or answered from,
+    /// by the id of its Remote gateway record, so its requests and its
+    /// answers count against one limit; by the sending Connection Point DID
+    /// when no record is found for it.
     Peer(String),
     /// The token exchange client that authenticated.
     Client(String),
@@ -142,10 +145,11 @@ impl ClaimBucket {
         }
     }
 
-    /// The bucket of the peer gateway whose Connection Point sent a Fabric
-    /// request; the unauthenticated bucket when the sender is not known.
-    pub fn of_peer(sender_did: Option<&str>) -> Self {
-        sender_did.map_or(Self::Unauthenticated, |did| Self::Peer(did.to_string()))
+    /// The bucket of the peer gateway keyed `peer` (its Remote gateway record
+    /// id, or its Connection Point DID when no record is found); the
+    /// unauthenticated bucket when there is no peer.
+    pub fn of_peer(peer: Option<&str>) -> Self {
+        peer.map_or(Self::Unauthenticated, |peer| Self::Peer(peer.to_string()))
     }
 
     /// The key claims on `flow` are counted under, tagged by kind so no caller
@@ -696,7 +700,7 @@ impl VpReplayLimits {
         let most = FlowShare::AccessPoint.reserved(self.total) / windows_per_record;
         if self.per_caller == 0 || self.per_caller > most {
             anyhow::bail!(
-                "presentation_replay.max_per_caller must be from 1 to {most} (a fifth of max_records), not {}",
+                "presentation_replay.max_per_caller must be from 1 to {most} (a tenth of max_records), not {}",
                 self.per_caller
             );
         }
@@ -1773,7 +1777,7 @@ mod tests {
 
     #[test]
     fn presentation_replay_limits_outside_their_range_are_refused() {
-        for (total, per_caller) in [(10_000, 2_000), (5_000_000, 1_000_000), (250_000, 1)] {
+        for (total, per_caller) in [(10_000, 1_000), (5_000_000, 500_000), (250_000, 1)] {
             assert!(
                 VpReplayLimits { total, per_caller }
                     .validate()
@@ -1785,6 +1789,7 @@ mod tests {
             (9_999, 1_000, "max_records"),
             (5_000_001, 1_000, "max_records"),
             (250_000, 0, "max_per_caller"),
+            (250_000, 25_001, "max_per_caller"),
             (250_000, 50_001, "max_per_caller"),
         ] {
             let error = VpReplayLimits { total, per_caller }

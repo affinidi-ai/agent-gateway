@@ -3537,11 +3537,8 @@ pub async fn execute_mcp_request(
             {
                 match serde_json::to_vec(&request) {
                     Ok(payload) => {
-                        let payload = crate::proxy::credential_delegation::mirror_body(
-                            surface,
-                            &payload.into(),
-                            sender_meta_fields,
-                        );
+                        let payload =
+                            crate::proxy::handler::traffic_mirror_body(surface, &payload.into(), sender_meta_fields);
                         let mirror_request = mirror::MirrorRequest::new(mirror_config, reqwest::Method::POST, payload)
                             .header("Content-Type", "application/json")
                             .mirrored(None);

@@ -1807,8 +1807,10 @@ impl Receipt {
     }
 
     /// Gives the credential back after [`Self::commit`] when the request failed
-    /// before it reached its Target (an open circuit breaker, a refused
-    /// connection, a failed send), so the client can retry it within agent-pay's
+    /// before it reached its Target (an open circuit breaker, a connection an
+    /// `http(s)` Target refused, a send whose message could not be packed, a
+    /// tool call an owned MCP proxy refused before sending it), so the client can
+    /// retry it within agent-pay's
     /// replay window instead of paying again.
     pub(crate) fn revoke(&self) {
         if let Some(claim) = &self.claim {
@@ -5604,6 +5606,184 @@ pub(crate) mod tests {
         assert!(
             matches!(charge(&again, call(&surface, &fabric)).await, GateOutcome::Answered(_)),
             "the credential that paid for a request the Target may have seen is not accepted again"
+        );
+    }
+
+    /// A `2026-07-28` call of `arguments` to the `item` tool of an owned MCP
+    /// proxy whose REST API is `base_url`, run as an Access Point runs it, and
+    /// how far it got.
+    async fn owned_modern_tool_call(
+        base_url: String,
+        arguments: Value,
+    ) -> (
+        Result<Response, Box<crate::mcp::request_validation::McpRequestValidationError>>,
+        crate::mcp_proxies::handlers::TransitCallProgress,
+    ) {
+        let proxy = crate::mcp_proxies::types::McpProxy::new(
+            "Items".into(),
+            String::new(),
+            base_url,
+            json!({
+                "openapi": "3.0.0", "info": {"title": "Items", "version": "1.0"}, "paths": {
+                    "/items/{id}": {"get": {
+                        "operationId": "item",
+                        "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+                        "responses": {"200": {"description": "OK"}}
+                    }}
+                }
+            })
+            .to_string(),
+            "/mcp".into(),
+            "/items".into(),
+        );
+        let surface: AgentSurface = serde_json::from_value(json!({
+            "surface_id": "owned-items", "name": "Owned items",
+            "access_point": {"listen_address": "https://gateway.example", "route": "/items", "protocol": "mcp"},
+            "target": {"endpoint": format!("proxy://{}", proxy.id)}
+        }))
+        .unwrap();
+        let body = json!({"jsonrpc": "2.0", "id": "owned", "method": "tools/list", "params": {"_meta": {
+            "io.modelcontextprotocol/protocolVersion": crate::mcp::MCP_MODERN_VERSION,
+            "io.modelcontextprotocol/clientCapabilities": {}
+        }}});
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "mcp-protocol-version",
+            crate::mcp::MCP_MODERN_VERSION
+                .parse()
+                .unwrap(),
+        );
+        headers.insert("mcp-method", HeaderValue::from_static("tools/list"));
+        let crate::mcp::request_validation::McpRequestClassification::Modern(mut request) =
+            crate::mcp::request_validation::validate_mcp_post(
+                &headers,
+                &serde_json::to_vec(&body).unwrap(),
+                crate::mcp::request_validation::LegacySessionEvidence::Absent,
+                crate::mcp::request_validation::MODERN_ONLY_POLICY,
+            )
+            .unwrap()
+        else {
+            panic!("a modern request");
+        };
+        request.method = "tools/call".to_string();
+        request.params = Some(json!({"name": "item", "arguments": arguments}));
+        let client = reqwest::Client::new();
+        let prepared = client
+            .post(format!("proxy://{}", proxy.id))
+            .body("{}")
+            .build()
+            .unwrap();
+        let progress = crate::mcp_proxies::handlers::TransitCallProgress::default();
+        let answered = crate::mcp_proxies::handlers::handle_modern_surface_http_request(
+            &proxy,
+            &surface,
+            &request,
+            prepared,
+            &client,
+            crate::mcp::request_validation::MODERN_ONLY_POLICY,
+            None,
+            Some(&progress),
+        )
+        .await;
+        (answered, progress)
+    }
+
+    #[tokio::test]
+    async fn a_tool_call_the_owned_mcp_proxy_refuses_before_sending_gives_back_the_payment_and_the_presentation() {
+        use crate::identity::ssi::vp_replay::fresh_presented;
+
+        let backend =
+            crate::component_tests::helpers::MockServer::start_with_response(json!({"value": "kept"}).to_string())
+                .await;
+        let gateway = unique("gw-owned-mcp-refused");
+        let gate = paid_gate();
+        install_test_transport(&gateway, gate.clone());
+        let surface = mcp_surface(&gateway, json!({"require_all": true}));
+        let fabric = no_fabric();
+        let presented = fresh_presented("did:example:agent");
+        let admitted = admit_presentation(&presented)
+            .await
+            .expect("a first use");
+        let proof = unique("proof");
+        let paid = read(&surface, &x402_headers(&proof), &tool_call("item", json!({})));
+        let receipt = dispatched(&paid, call(&surface, &fabric)).await;
+
+        let (answered, progress) = owned_modern_tool_call(backend.url(), json!({})).await;
+
+        let refused = answered.expect_err("arguments the tool's schema refuses are refused");
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+        assert_eq!(refused.message, "Invalid tool arguments");
+        assert!(!progress.sent(), "nothing went out");
+        assert!(
+            backend
+                .last_request_rx
+                .borrow()
+                .is_none(),
+            "the REST API was not called"
+        );
+        crate::proxy::handler::give_back_unsent(&progress, Some(&receipt), &admitted);
+
+        assert!(
+            admit_presentation(&presented)
+                .await
+                .is_ok(),
+            "the presentation can be sent again"
+        );
+        let again = read(&surface, &x402_headers(&proof), &tool_call("item", json!({})));
+        assert!(
+            matches!(charge(&again, call(&surface, &fabric)).await, GateOutcome::Paid(_)),
+            "and so can the payment credential"
+        );
+        assert_eq!(gate.calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_tool_call_the_owned_mcp_proxy_sent_keeps_the_payment_and_the_presentation_used() {
+        use crate::identity::ssi::vp_replay::{VpRefusal, fresh_presented};
+
+        let backend =
+            crate::component_tests::helpers::MockServer::start_with_response(json!({"value": "kept"}).to_string())
+                .await;
+        let gateway = unique("gw-owned-mcp-sent");
+        let gate = paid_gate().challenging(&[("payment-required", "eyJ4IjoxfQ==")], json!({"accepts": []}));
+        install_test_transport(&gateway, gate);
+        let surface = mcp_surface(&gateway, json!({"require_all": true}));
+        let fabric = no_fabric();
+        let presented = fresh_presented("did:example:agent");
+        let admitted = admit_presentation(&presented)
+            .await
+            .expect("a first use");
+        let proof = unique("proof");
+        let paid = read(&surface, &x402_headers(&proof), &tool_call("item", json!({"id": "1"})));
+        let GateOutcome::Paid(first) = charge(&paid, call(&surface, &fabric)).await else {
+            panic!("the call is paid");
+        };
+        let receipt = first.receipt;
+        receipt.commit().await;
+
+        let (answered, progress) = owned_modern_tool_call(backend.url(), json!({"id": "1"})).await;
+
+        assert!(answered.is_ok(), "the call is answered");
+        assert!(progress.sent(), "the call went out");
+        assert!(
+            backend
+                .last_request_rx
+                .borrow()
+                .is_some(),
+            "the REST API was called"
+        );
+        crate::proxy::handler::give_back_unsent(&progress, Some(&receipt), &admitted);
+
+        assert_eq!(
+            admit_presentation(&presented)
+                .await
+                .err(),
+            Some(VpRefusal::Duplicate)
+        );
+        let again = read(&surface, &x402_headers(&proof), &tool_call("item", json!({"id": "1"})));
+        assert!(
+            matches!(charge(&again, call(&surface, &fabric)).await, GateOutcome::Answered(_)),
+            "the credential that paid for a call the Target received is not accepted again"
         );
     }
 

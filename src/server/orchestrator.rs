@@ -1016,6 +1016,10 @@ pub async fn run_axum_proxy(
         .sts
         .validate()
         .map_err(|e| anyhow::anyhow!("Configuration validation failed: {e}"))?;
+    network_config
+        .presentation_replay
+        .validate()
+        .map_err(|e| anyhow::anyhow!("Configuration validation failed: {e}"))?;
     {
         let config = &network_config.single_use_store;
         config.check_shared_with(
@@ -1052,10 +1056,6 @@ pub async fn run_axum_proxy(
             crate::storage::single_use::SingleUseStore::open(config, &dir, dynamodb, now).await?,
         )?;
         info!(path = ?dir, store = ?config, "✓ Single-use store opened");
-        network_config
-            .presentation_replay
-            .validate()
-            .map_err(|e| anyhow::anyhow!("Configuration validation failed: {e}"))?;
         crate::identity::ssi::vp_replay::install(network_config.presentation_replay);
     }
 

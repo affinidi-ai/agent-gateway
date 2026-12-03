@@ -705,7 +705,8 @@ the answer to a `fabric://` Target or to a Transit Point whose destination is `f
 `vp_injected` only once a request carrying it may have reached the Target: for an HTTP Target,
 once an attempt got past the connection (a refused connection records nothing); for the owned MCP
 proxy, when the call runs, even if its backend then refuses the connection; and for a `fabric://`
-Target, once the message was handed to the mediator or the stream was dispatched. A
+Target, once the packed message was sent to the mediator, or its send failed after packing (the
+mediator may hold it), or the stream was dispatched. A
 request to the Target that is retried carries a newly signed presentation on each attempt and
 records one `vp_injected`, with the same detail as the first, for each attempt that may have
 reached the Target. A retry whose presentation cannot be signed is not sent. A request refused

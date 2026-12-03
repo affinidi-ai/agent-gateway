@@ -1688,6 +1688,32 @@ async fn resolve_peer_issuers(from_did: Option<&str>) -> Result<crate::gateways:
         .await
 }
 
+/// The claim bucket of the paired gateway whose Connection Point is
+/// `from_did`, keyed by its Remote gateway record as its answers are; keyed by
+/// `from_did` itself when no record is found for it, and the unauthenticated
+/// bucket only when the message names no sender.
+async fn peer_claim_bucket(
+    manager: Option<&super::ConnectionPointListenerManager>,
+    from_did: Option<&str>,
+) -> crate::identity::ssi::vp_replay::ClaimBucket {
+    let Some(from_did) = from_did else {
+        return crate::identity::ssi::vp_replay::ClaimBucket::Unauthenticated;
+    };
+    let gateway = match manager {
+        Some(manager) => {
+            manager
+                .find_gateway_by_did(from_did)
+                .await
+        }
+        None => None,
+    };
+    crate::identity::ssi::vp_replay::ClaimBucket::of_peer(Some(
+        gateway
+            .as_ref()
+            .map_or(from_did, |gateway| gateway.id.as_str()),
+    ))
+}
+
 fn forbidden_forward_response(message: &str) -> Value {
     refused_forward_response(403, "Forbidden", message)
 }
@@ -4886,14 +4912,19 @@ impl FabricPayment<'_> {
     /// recorded answer to a request not admitted.
     async fn admit(&self) -> Result<crate::identity::ssi::vp_replay::Admitted, Box<ProcessingResult>> {
         use crate::identity::ssi::vp_replay::{PresentationRefusal, VpRefusal};
+        let bucket = peer_claim_bucket(
+            GLOBAL_LISTENER_MANAGER
+                .get()
+                .map(Arc::as_ref),
+            self.message
+                .from_did
+                .as_deref(),
+        )
+        .await;
         match crate::identity::ssi::vp_replay::admit(
             crate::identity::ssi::vp_replay::FLOW_FABRIC_REQUEST,
             self.presented,
-            &crate::identity::ssi::vp_replay::ClaimBucket::of_peer(
-                self.message
-                    .from_did
-                    .as_deref(),
-            ),
+            &bucket,
         )
         .await
         {
@@ -7304,15 +7335,24 @@ async fn process_charged_forward_request(
         let vault = get_delegation_vault_store();
         let sent_token =
             crate::proxy::handler::SentServiceToken::of(vault.as_deref(), target_token.as_ref(), &surface.surface_id);
+        let progress = crate::mcp_proxies::handlers::TransitCallProgress::default();
         let execute = crate::mcp_proxies::handlers::handle_modern_surface_http_request(
             proxy, &surface, request, prepared, &client,
             crate::mcp::request_validation::runtime_policy_for(
                 crate::mcp::request_validation::McpPathKind::FabricReceive,
             ),
             sent_token.as_ref(),
-            None,
+            Some(&progress),
         );
-        let result = match tokio::time::timeout(header_timeout, Box::pin(execute)).await {
+        let executed = tokio::time::timeout(header_timeout, Box::pin(execute)).await;
+        if !matches!(executed, Ok(Ok(_))) {
+            crate::proxy::handler::give_back_unsent(
+                &progress,
+                gate_receipt.as_ref().map(|(receipt, _)| receipt),
+                &admitted,
+            );
+        }
+        let result = match executed {
             Ok(Ok(result)) => result,
             Ok(Err(error)) => return axum_response_to_forward_result((*error).into_response()).await,
             Err(_) => return axum_response_to_forward_result(crate::a2a::create_error_response(
@@ -12631,6 +12671,76 @@ mod tests {
         assert!(
             err == "listener manager not available" || err == format!("unknown peer gateway {PEER_CP_DID}"),
             "{err}"
+        );
+    }
+
+    /// A paired gateway's Fabric requests are counted under its Remote gateway
+    /// record, as its answers are, so the two share one per-caller limit; a
+    /// sender no record is found for is counted under its own DID, and only a
+    /// message with no sender shares the unauthenticated bucket.
+    #[tokio::test]
+    async fn a_peers_requests_and_answers_count_against_one_presentation_limit() {
+        use crate::gateways::GatewayStore;
+        use crate::identity::ssi::vp_replay::{
+            ClaimBucket, FLOW_FABRIC_ANSWER, FLOW_FABRIC_REQUEST, VpRefusal, VpReplayLimits, admit, fresh_presented,
+            use_limits_on_this_thread,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let peer = crate::gateways::types::Gateway::new(
+            "GW-B".into(),
+            String::new(),
+            PEER_CP_DID.into(),
+            crate::gateways::types::GatewayType::Remote,
+        );
+        let store = Arc::new(
+            crate::gateways::FileSystemGatewayStore::new(
+                root.path().join("gateways"),
+                Some("did:web:gw-a.example".into()),
+            )
+            .await
+            .unwrap(),
+        );
+        store
+            .create(&peer)
+            .await
+            .unwrap();
+        let (manager, _issuer_dir) = crate::gateways::test_helpers::test_listener_manager(root.path()).await;
+        let manager = manager.with_gateway_store(store);
+        let _store = crate::storage::single_use::use_on_this_thread(Some(
+            crate::storage::single_use::SingleUseStore::in_memory(),
+        ));
+        let _record = use_limits_on_this_thread(VpReplayLimits { total: 100, per_caller: 2 });
+
+        let requests = peer_claim_bucket(Some(&manager), Some(PEER_CP_DID)).await;
+        let answers = ClaimBucket::of_peer(Some(&peer.id));
+
+        assert_eq!(requests, answers);
+        assert_eq!(
+            peer_claim_bucket(Some(&manager), Some("did:example:unpaired")).await,
+            ClaimBucket::Peer("did:example:unpaired".to_string())
+        );
+        assert_eq!(
+            peer_claim_bucket(None, Some("did:example:unpaired")).await,
+            ClaimBucket::Peer("did:example:unpaired".to_string())
+        );
+        assert_eq!(peer_claim_bucket(Some(&manager), None).await, ClaimBucket::Unauthenticated);
+        assert!(
+            admit(FLOW_FABRIC_REQUEST, &fresh_presented("did:key:a"), &requests)
+                .await
+                .is_ok()
+        );
+        assert!(
+            admit(FLOW_FABRIC_ANSWER, &fresh_presented("did:key:b"), &answers)
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            admit(FLOW_FABRIC_REQUEST, &fresh_presented("did:key:c"), &requests)
+                .await
+                .err(),
+            Some(VpRefusal::CallerLimit),
+            "the answer counted against the limit the requests use"
         );
     }
 

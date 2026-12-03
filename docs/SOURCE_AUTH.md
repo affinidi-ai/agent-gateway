@@ -1921,14 +1921,17 @@ or a request over Fabric failed because its stream request was invalid (such as 
 than the stream frame allows), the remote gateway was not connected, its stream peer did
 not match, the stream to it could not be opened (this gateway's stream cap was full, among
 others), the remote gateway refused the stream before serving it (it held no live capability
-offer, or the surface serves legacy MCP only), or the message could not be handed to the
-mediator, or a request whose credential delegation could not continue was answered `503` before
+offer, or the surface serves legacy MCP only), or the message could not be packed for the
+mediator (a packed message whose send fails keeps the claim, since the mediator may hold it, and
+its payment credential stays used too), or a request whose credential delegation could not continue was answered `503` before
 forwarding, paid or not. A request cancelled before it is sent, such as a caller that goes away
 while the Target presentation is being signed, keeps its claim: the caller signs a new
 presentation to send it again. A proxy Target
 (`proxy://`, the owned modern MCP proxy, `a2a-proxy://`) keeps the claim when its backend refuses
-the connection; only an open circuit breaker releases it on the `proxy://` and owned MCP paths, and
-`a2a-proxy://` never does. A Fabric message admitted but never
+the connection; only an open circuit breaker releases it on the `proxy://` path, the owned
+modern MCP proxy, directly or as the receiving gateway's Target over Fabric, also releases it
+when it answers a `2026-07-28` request itself before any tool call went out (arguments the tool's
+schema refuses, an unknown tool, a deadline that passed first), and `a2a-proxy://` never does. A Fabric message admitted but never
 answered (a dispatch aborted on a reconnect) releases it too, and is accepted again on
 redelivery, unless its request was already being dispatched toward the Target: from that point,
 where its payment claim is kept as well, the claim stays and the redelivery is refused as a
@@ -1959,8 +1962,8 @@ authenticated, never the presentation's holder DID, which a caller can make for 
 Access Point, the caller its source authentication identified (an API key, a JWT subject of its
 issuer, an mTLS principal, a DID Auth DID the surface's `allowed_dids` names; for a token of this
 gateway's own Resource Server, the token exchange client its `client_id` names), with a count of
-its own on each surface; on a Fabric request, the paired gateway's Connection Point that sent it;
-on a Fabric answer, the paired gateway that answered; at the token exchange, the client that
+its own on each surface; on a Fabric request or answer, the paired gateway that sent it, by its
+Remote gateway record, so a peer's requests and answers share one count; at the token exchange, the client that
 authenticated. Every other caller at an Access Point (a surface without source authentication, a
 public Access Point's failed caller, a Resource Server token with no `client_id`, and a DID Auth
 caller whose DID no `allowed_dids` names, which it can make for itself) counts against one count

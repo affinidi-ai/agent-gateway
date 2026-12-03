@@ -1824,8 +1824,13 @@ struct InboundPayment<'a> {
 }
 
 impl InboundPayment<'_> {
-    /// Claims the request's presentation proofs once, just before it is
-    /// charged. `Err` is the recorded answer to a request not admitted.
+    /// Claims the request's presentation proofs once, before anything is
+    /// signed for an `http(s)` or `proxy://` Target, and just before the charge
+    /// on a `fabric://` Target; released on every refusal up to the charge,
+    /// and when the request never left this gateway (an open circuit breaker,
+    /// a connection refused by an `http(s)` Target, a Fabric message that could
+    /// not be packed, a tool call an owned MCP proxy refused). `Err`
+    /// is the recorded answer to a request not admitted.
     async fn admit(
         &self,
         state: &ProxyState,
@@ -1915,6 +1920,20 @@ pub(crate) fn give_back(
         receipt.revoke();
     }
     admitted.release();
+}
+
+/// Gives a request an owned `2026-07-28` MCP proxy refused its claims back
+/// when no tool call went out to the REST API: `progress` is marked sent just
+/// before the call goes out, so a refusal of the proxy's own checks, an open
+/// circuit breaker or a deadline that fired before then leaves it unsent.
+pub(crate) fn give_back_unsent(
+    progress: &crate::mcp_proxies::handlers::TransitCallProgress,
+    receipt: Option<&agent_pay_gate::Receipt>,
+    admitted: &crate::identity::ssi::vp_replay::Admitted,
+) {
+    if !progress.sent() {
+        give_back(receipt, admitted);
+    }
 }
 
 fn access_point_upstream_key(state: &ProxyState) -> crate::mcp::upstream_versions::UpstreamKey {
@@ -8186,7 +8205,7 @@ async fn proxy_charged_request(
         && mirror::selected(mirror_config.percentage)
     {
         let mirror_endpoint_for_log = loggable::url(&mirror_config.endpoint);
-        let mirror_body = crate::proxy::credential_delegation::mirror_body(
+        let mirror_body = traffic_mirror_body(
             &state.surface,
             &body_bytes,
             &crate::proxy::credential_delegation::SenderDelegatedMeta::NONE,
@@ -8409,20 +8428,20 @@ async fn proxy_charged_request(
                 .call(execute)
                 .await
                 .map_err(|error| match error {
-                    crate::policies::CircuitBreakerError::Open { .. } => {
-                        give_back(gate_receipt.as_ref(), &admitted);
-                        target_unreachable_response(
-                            &state.surface,
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            &body_bytes,
-                            "MCP proxy circuit breaker is open",
-                        )
-                    }
+                    crate::policies::CircuitBreakerError::Open { .. } => target_unreachable_response(
+                        &state.surface,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        &body_bytes,
+                        "MCP proxy circuit breaker is open",
+                    ),
                     crate::policies::CircuitBreakerError::Inner(response) => response,
                 })
         } else {
             execute.await
         };
+        if response.is_err() {
+            give_back_unsent(&progress, gate_receipt.as_ref(), &admitted);
+        }
         // A tool call is recorded as forwarded only once it passed every check
         // and went out; the MCP proxy answers any other method itself.
         if request.method != "tools/call" || progress.sent() {
@@ -13402,7 +13421,7 @@ async fn handle_fabric_request_inner(
                 .header_metadata_mapping_if_supported();
             let bound_target = crate::proxy::target_grant::binds_the_target(&state.surface);
             let credential_headers = target_credential_header_names(&state.surface);
-            let mirror_body = crate::proxy::credential_delegation::mirror_body(
+            let mirror_body = traffic_mirror_body(
                 &state.surface,
                 &body_bytes,
                 &crate::proxy::credential_delegation::SenderDelegatedMeta::NONE,
@@ -13633,8 +13652,9 @@ async fn handle_fabric_request_inner(
             )
         });
 
-    // ── Create identity binding VP for fabric forwarding (audit + optional injection) ─────
-    let fabric_binding_vp_jwt = if let Some(ref result) = identity_result {
+    // ── Create the identity binding VP the request carries to the peer ─────
+    let carries = carries_fabric_presentation(&state.surface, &body_bytes);
+    let fabric_binding_vp_jwt = if carries && let Some(ref result) = identity_result {
         let selector = state
             .identity_selector
             .as_ref();
@@ -13683,9 +13703,10 @@ async fn handle_fabric_request_inner(
         None
     };
 
-    if state
-        .surface
-        .inject_identity_vp()
+    if carries
+        && state
+            .surface
+            .inject_identity_vp()
         && fabric_binding_vp_jwt.is_none()
     {
         channel_info!(
@@ -13701,14 +13722,7 @@ async fn handle_fabric_request_inner(
     // The presentation and agent DID injected for the peer, audited only once
     // the request passes its payment gate.
     let mut injected_vp: Option<(&str, &str)> = None;
-    // Inject VP into outbound request body only if channel toggle is enabled
-    if (state
-        .surface
-        .inject_identity_vp()
-        || state
-            .surface
-            .target_workload_binding()
-            .is_some())
+    if carries
         && !body_bytes.is_empty()
         && let Some(ref vp_jwt) = fabric_binding_vp_jwt
         && let Some(ref result) = identity_result
@@ -13970,8 +13984,9 @@ async fn handle_fabric_request_inner(
             return Ok(answer.into_response());
         }
     }
-    // Written once the request may have reached the peer: its message was
-    // handed to the mediator, or its stream was dispatched. Own trace id (not
+    // Written once the request may have reached the peer: its packed message
+    // was sent, or its send failed after packing, or its stream was
+    // dispatched. Own trace id (not
     // the egress one on the wire) groups this record with this gateway's
     // policy decisions; when the trace was terminated the detail names the
     // downstream trace so the operator can bridge to it locally.
@@ -14287,14 +14302,17 @@ async fn handle_fabric_request_inner(
 
         async {
         // Sent through the shared helper so it is routed like every other gateway send.
-        gateway_listener.client.pack_and_send_message(
+        gateway_listener.client.pack_and_send(
         &forward_request_msg,
         &remote_gateway_did,
         &gateway_listener.gateway_did,
     ).await
     .map_err(|e| {
         crate::proxy::fabric_response_waiter::remove_forward_response_waiter(&forward_request_msg.id);
-        give_back(gate_receipt.as_ref(), &admitted);
+        match &e {
+            crate::comm::didcomm::client::SendFailure::NotSent(_) => give_back(gate_receipt.as_ref(), &admitted),
+            crate::comm::didcomm::client::SendFailure::MayHaveBeenSent(_) => record_vp_sent(),
+        }
         channel_error!(config_id, "Failed to send ForwardRequest to gateway {} (DID: {}): {:?}", gateway_id, remote_gateway_did, e);
         channel_warn!(config_id, "If the error mentions DID resolution, the remote gateway may be offline or its DID document unreachable");
         channel_warn!(config_id, "Consider checking if a cached DID document exists but is expired");
@@ -18335,6 +18353,32 @@ pub(crate) fn strip_caller_presentations_for_fabric(body_bytes: &bytes::Bytes) -
     serde_json::to_vec(&body)
         .map(bytes::Bytes::from)
         .unwrap_or_default()
+}
+
+/// Whether a request with `body` to `surface`'s `fabric://` Target carries a
+/// presentation signed for the peer: an identity VP or a workload binding is
+/// injected into a non-empty body.
+fn carries_fabric_presentation(
+    surface: &crate::config::agent_surface::AgentSurface,
+    body: &[u8],
+) -> bool {
+    (surface.inject_identity_vp()
+        || surface
+            .target_workload_binding()
+            .is_some())
+        && !body.is_empty()
+}
+
+/// The body a surface's traffic mirror is sent for `body`: the
+/// [`crate::proxy::credential_delegation::mirror_body`], without any agent
+/// presentation, so the mirror never holds one it could present to the Target
+/// or to this gateway.
+pub(crate) fn traffic_mirror_body(
+    surface: &crate::config::agent_surface::AgentSurface,
+    body: &bytes::Bytes,
+    sender: &crate::proxy::credential_delegation::SenderDelegatedMeta,
+) -> bytes::Bytes {
+    strip_caller_presentations_for_fabric(&crate::proxy::credential_delegation::mirror_body(surface, body, sender))
 }
 
 /// Remove the caller identity proofs, and their MCP aliases, in any letter
@@ -28130,6 +28174,259 @@ allow if {
         );
     }
 
+    /// An owned MCP proxy whose `item` tool needs an `id` and calls the REST
+    /// API at `base_url`, served by a paid surface charging through `gate_id`,
+    /// behind an Access Point that verifies `signed`'s presentations. Answers
+    /// the proxy state, the surface, the gate and the proxy store's directory.
+    async fn paid_owned_items_access_point(
+        base_url: String,
+        gate_id: &str,
+        signed: &crate::identity::test_helpers::SignedAgentPresentation,
+    ) -> (
+        crate::state::ProxyState,
+        crate::config::agent_surface::AgentSurface,
+        std::sync::Arc<super::agent_pay_gate::tests::MockGate>,
+        tempfile::TempDir,
+    ) {
+        use super::agent_pay_gate::{install_test_transport, tests::MockGate};
+        use crate::mcp_proxies::filesystem::McpProxyStore;
+
+        let gate = MockGate::answering(200, &[("Payment-Receipt", "owned-receipt")], serde_json::json!({}));
+        install_test_transport(gate_id, gate.clone());
+        let directory = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(
+            crate::mcp_proxies::FileSystemMcpProxyStore::new(directory.path().to_path_buf())
+                .await
+                .unwrap(),
+        );
+        let proxy = crate::mcp_proxies::types::McpProxy::new(
+            "Items".into(),
+            String::new(),
+            base_url,
+            serde_json::json!({"openapi": "3.0.0", "info": {"title": "Items", "version": "1.0"}, "paths": {
+                "/items/{id}": {"get": {
+                    "operationId": "item",
+                    "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+                    "responses": {"200": {"description": "OK"}}
+                }}
+            }})
+            .to_string(),
+            "/mcp".into(),
+            format!("/{gate_id}-proxy"),
+        );
+        store
+            .create(&proxy)
+            .await
+            .unwrap();
+        let surface: crate::config::agent_surface::AgentSurface = serde_json::from_value(serde_json::json!({
+            "surface_id": gate_id, "name": "Owned items",
+            "access_point": {"listen_address": "https://gateway.example", "route": format!("/{gate_id}"), "protocol": "mcp"},
+            "target": {
+                "endpoint": format!("proxy://{}", proxy.id),
+                "payment_policy": {"type": "agent_pay", "payment_gateway_id": gate_id,
+                    "payment_surface_id": "pay-1", "mcp_payment_triggers": {"mode": "all"}}
+            }
+        }))
+        .unwrap();
+        let policies = std::sync::Arc::new(crate::policies::SurfacePolicyManager::new());
+        policies
+            .update_channel_policy(&surface)
+            .await
+            .unwrap();
+        let state = crate::state::ProxyState {
+            mcp_proxy_store: Some(store),
+            ..presentation_checking_state(surface.clone(), policies, &signed.issuer)
+        };
+        (state, surface, gate, directory)
+    }
+
+    /// Sends a `2026-07-28` call of the `item` tool with `arguments`, carrying
+    /// `signed`'s presentation and the payment credential `proof`, through the
+    /// Access Point of `surface`; the status and body it answered with.
+    async fn modern_item_call(
+        state: &crate::state::ProxyState,
+        surface: crate::config::agent_surface::AgentSurface,
+        signed: &crate::identity::test_helpers::SignedAgentPresentation,
+        proof: &str,
+        arguments: serde_json::Value,
+    ) -> (axum::http::StatusCode, String) {
+        let body = serde_json::json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
+            "name": "item", "arguments": arguments, "_meta": {
+                "io.modelcontextprotocol/protocolVersion": crate::mcp::MCP_MODERN_VERSION,
+                "io.modelcontextprotocol/clientCapabilities": {},
+                crate::config::MCP_AGENT_IDENTITY_CREDENTIAL_KEY: {
+                    "did": signed.holder_did, "verifiablePresentation": signed.presentation.to_string()
+                }
+            }
+        }});
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri(
+                surface
+                    .access_point
+                    .route
+                    .as_str(),
+            )
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-protocol-version", crate::mcp::MCP_MODERN_VERSION)
+            .header("mcp-method", "tools/call")
+            .header("mcp-name", "item")
+            .header("payment-signature", proof)
+            .body(axum::body::Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        let response = Box::pin(super::multi_channel_proxy_handler_with_mcp_runtime(
+            "127.0.0.1:12345"
+                .parse()
+                .unwrap(),
+            direct_router_state(state, surface),
+            request,
+            crate::mcp::request_validation::MODERN_CAPABLE_POLICY,
+            None,
+        ))
+        .await;
+        let status = response.status();
+        (status, String::from_utf8_lossy(&body_of(response).await).into_owned())
+    }
+
+    /// A `2026-07-28` tool call an owned MCP proxy refuses before calling its
+    /// REST API gives the caller's presentation and payment credential back at
+    /// the Access Point, so the same call can be sent again with both.
+    #[test]
+    fn a_modern_tool_call_the_owned_proxy_refuses_gives_the_presentation_and_payment_back() {
+        super::fabric_send_tests::run_on_large_stack(
+            modern_tool_call_the_owned_proxy_refuses_gives_the_presentation_and_payment_back(),
+        );
+    }
+
+    async fn modern_tool_call_the_owned_proxy_refuses_gives_the_presentation_and_payment_back() {
+        use crate::identity::ssi::vp_replay::VpReplayLimits;
+
+        let _record = crate::identity::ssi::vp_replay::use_limits_on_this_thread(VpReplayLimits::default());
+        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("https://gateway.example").await;
+        let backend = crate::component_tests::helpers::MockServer::start_with_response(
+            serde_json::json!({"value": "kept"}).to_string(),
+        )
+        .await;
+        let (state, surface, gate, _directory) =
+            paid_owned_items_access_point(backend.url(), "owned-refused-gate", &signed).await;
+
+        for attempt in ["first", "resent"] {
+            let (status, body) =
+                modern_item_call(&state, surface.clone(), &signed, "owned-refused-proof", serde_json::json!({})).await;
+            assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{attempt}: {body}");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&body).unwrap()["error"]["message"],
+                "Invalid tool arguments",
+                "{attempt}: the same presentation and payment credential are admitted again: {body}"
+            );
+        }
+        assert_eq!(gate.calls(), 2, "each call was charged after its presentation was admitted");
+        assert_eq!(
+            backend
+                .request_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the REST API was never called"
+        );
+    }
+
+    /// A `2026-07-28` tool call an owned MCP proxy sent to its REST API keeps
+    /// the caller's presentation used.
+    #[test]
+    fn a_modern_tool_call_the_owned_proxy_sent_keeps_the_presentation_used() {
+        super::fabric_send_tests::run_on_large_stack(
+            modern_tool_call_the_owned_proxy_sent_keeps_the_presentation_used(),
+        );
+    }
+
+    async fn modern_tool_call_the_owned_proxy_sent_keeps_the_presentation_used() {
+        use crate::identity::ssi::vp_replay::{ClaimBucket, FLOW_ACCESS_POINT, VpRefusal, VpReplayLimits, admit};
+
+        let _record = crate::identity::ssi::vp_replay::use_limits_on_this_thread(VpReplayLimits::default());
+        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("https://gateway.example").await;
+        let presented = signed
+            .issuer
+            .verify_agent_presentation_unaddressed(
+                &signed
+                    .presentation
+                    .to_string(),
+            )
+            .await
+            .unwrap()
+            .presented;
+        let backend = crate::component_tests::helpers::MockServer::start_with_response(
+            serde_json::json!({"value": "kept"}).to_string(),
+        )
+        .await;
+        let (state, surface, gate, _directory) =
+            paid_owned_items_access_point(backend.url(), "owned-sent-gate", &signed).await;
+
+        let (status, body) =
+            modern_item_call(&state, surface, &signed, "owned-sent-proof", serde_json::json!({"id": "1"})).await;
+
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert_eq!(gate.calls(), 1);
+        assert_eq!(
+            backend
+                .request_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the REST API was called"
+        );
+        assert_eq!(
+            admit(FLOW_ACCESS_POINT, &presented, &ClaimBucket::Unauthenticated)
+                .await
+                .err(),
+            Some(VpRefusal::Duplicate),
+            "the presentation stays used"
+        );
+    }
+
+    /// A `2026-07-28` tool call an owned MCP proxy sent to its REST API keeps
+    /// the caller's presentation used when the surface's deadline fires before
+    /// the REST API answers.
+    #[test]
+    fn a_modern_tool_call_sent_before_its_deadline_fired_keeps_the_presentation_used() {
+        super::fabric_send_tests::run_on_large_stack(
+            modern_tool_call_sent_before_its_deadline_fired_keeps_the_presentation_used(),
+        );
+    }
+
+    async fn modern_tool_call_sent_before_its_deadline_fired_keeps_the_presentation_used() {
+        use crate::identity::ssi::vp_replay::{ClaimBucket, FLOW_ACCESS_POINT, VpRefusal, VpReplayLimits, admit};
+
+        let _record = crate::identity::ssi::vp_replay::use_limits_on_this_thread(VpReplayLimits::default());
+        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("https://gateway.example").await;
+        let presented = signed
+            .issuer
+            .verify_agent_presentation_unaddressed(
+                &signed
+                    .presentation
+                    .to_string(),
+            )
+            .await
+            .unwrap()
+            .presented;
+        let (state, mut surface, gate, _directory) =
+            paid_owned_items_access_point(stalling_endpoint("").await, "owned-stalled-gate", &signed).await;
+        surface.target.networking =
+            Some(serde_json::from_value(serde_json::json!({"timeout": {"request_secs": 1, "idle_secs": 1}})).unwrap());
+
+        let (status, body) =
+            modern_item_call(&state, surface, &signed, "owned-stalled-proof", serde_json::json!({"id": "1"})).await;
+
+        assert_eq!(status, axum::http::StatusCode::GATEWAY_TIMEOUT, "{body}");
+        assert_eq!(gate.calls(), 1);
+        assert_eq!(
+            admit(FLOW_ACCESS_POINT, &presented, &ClaimBucket::Unauthenticated)
+                .await
+                .err(),
+            Some(VpRefusal::Duplicate),
+            "the presentation of a call the REST API may have seen stays used"
+        );
+    }
+
     #[tokio::test]
     async fn an_unreachable_target_on_an_mcp_surface_answers_a_notification_with_no_body() {
         let endpoint = unreachable_endpoint().await;
@@ -30240,6 +30537,45 @@ mod fabric_send_tests {
         assert_eq!(first.replace("VP-ONE", "X"), again.replace("VP-TWO", "X"));
     }
 
+    /// The traffic mirror is sent the request without the presentation signed
+    /// for the Target, on MCP and A2A, and keeps the rest of the body.
+    #[test]
+    fn the_traffic_mirror_gets_no_presentation_signed_for_the_target() {
+        let surface = crate::config::agent_surface::AgentSurface::default();
+        let context = crate::mcp::meta::McpMetadataContext::default();
+        let mcp = bytes::Bytes::from(
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "t", "arguments": {}, "_meta": {"x-other": "kept"}}})
+            .to_string(),
+        );
+        let a2a = bytes::Bytes::from(
+            json!({"jsonrpc": "2.0", "id": 1, "method": "message/send",
+                "params": {"message": {"role": "user", "parts": [], "metadata": {"x-other": "kept"}}}})
+            .to_string(),
+        );
+
+        for (protocol, body) in [(crate::config::ChannelProtocol::Mcp, mcp), (crate::config::ChannelProtocol::A2a, a2a)]
+        {
+            let sent =
+                super::inject_identity_binding_vp_into_request(&body, "TARGET-VP", &protocol, "c", None, context)
+                    .unwrap();
+            assert!(String::from_utf8_lossy(&sent).contains("TARGET-VP"), "{protocol:?}");
+
+            let mirrored = String::from_utf8(
+                super::traffic_mirror_body(
+                    &surface,
+                    &sent,
+                    &crate::proxy::credential_delegation::SenderDelegatedMeta::NONE,
+                )
+                .to_vec(),
+            )
+            .unwrap();
+
+            assert!(!mirrored.contains("TARGET-VP"), "{protocol:?}: {mirrored}");
+            assert!(mirrored.contains("x-other"), "{protocol:?}: {mirrored}");
+        }
+    }
+
     /// A Fabric peer whose surface reads the caller's agent identity from its
     /// payload and signs the presentation it forwards with `vc_issuer`.
     async fn identity_injecting_peer(vc_issuer: Arc<crate::identity::VCIssuer>) -> FabricPeer {
@@ -30268,6 +30604,56 @@ mod fabric_send_tests {
         ));
         peer.state.surface = Arc::new(surface);
         peer
+    }
+
+    /// A `fabric://` request carries a presentation for the peer only when an
+    /// identity VP or a workload binding goes into a non-empty body.
+    #[test]
+    fn a_fabric_request_carries_a_presentation_only_when_one_is_injected_into_its_body() {
+        let mut surface = crate::config::agent_surface::AgentSurface::default();
+        let body = br#"{"jsonrpc": "2.0"}"#.as_slice();
+
+        assert!(!super::carries_fabric_presentation(&surface, body), "nothing injects one");
+        surface
+            .target
+            .identity_injection
+            .inject_vp = true;
+        assert!(super::carries_fabric_presentation(&surface, body));
+        assert!(!super::carries_fabric_presentation(&surface, b""), "an empty body carries none");
+    }
+
+    /// A request that carries a presentation to the peer has one signed and
+    /// put in its body.
+    #[tokio::test]
+    async fn a_carried_fabric_presentation_is_signed_and_injected() {
+        let (vc_issuer, _issuer_dir) = crate::identity::test_helpers::test_vc_issuer().await;
+        let vc_issuer = Arc::new(vc_issuer);
+        let signed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        vc_issuer
+            .set_di_vp_issuer(Arc::new(CountingVpIssuer {
+                inner: crate::identity::ssi::vp_issuer::LocalVpIssuer::new(Arc::new(
+                    crate::identity::ssi::vp_issuer::LocalVpSigner::new(),
+                )),
+                signed: signed.clone(),
+            }))
+            .await;
+        let peer = identity_injecting_peer(vc_issuer).await;
+
+        let (sent, _) = send_over_fabric(&peer, &identified_message(), None).await;
+
+        assert!(sent.is_ok());
+        assert!(signed.load(std::sync::atomic::Ordering::SeqCst) > 0, "a presentation is signed for the peer");
+        let forwarded = peer
+            .forwards
+            .lock()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            crate::identity::test_helpers::presentation_domains(&forwarded[0]),
+            vec![Some(peer.peer_did.clone())],
+            "{}",
+            forwarded[0]
+        );
     }
 
     /// An A2A message whose payload names the caller's agent identity.
@@ -30586,6 +30972,43 @@ mod fabric_send_tests {
             1,
             "only the first request reached the peer"
         );
+    }
+
+    /// The presentations of a request to a `fabric://` Target whose message
+    /// could not be packed are given back, so the same request is taken
+    /// again; once the message was packed and its send failed, the mediator
+    /// may hold it, so its presentations stay used and the one signed for the
+    /// peer is recorded as sent.
+    #[tokio::test]
+    async fn a_fabric_send_gives_its_presentation_back_only_when_nothing_reached_the_mediator() {
+        use crate::comm::didcomm::client::{SendFailure, test_send_hook};
+        use crate::identity::ssi::vp_replay::{VpReplayLimits, use_limits_on_this_thread};
+
+        let _store = crate::storage::single_use::use_on_this_thread(Some(
+            crate::storage::single_use::SingleUseStore::in_memory(),
+        ));
+        let _record = use_limits_on_this_thread(VpReplayLimits::default());
+        for (failure, injections, again) in [
+            (SendFailure::NotSent("packing failed".to_string()), 0, axum::http::StatusCode::BAD_GATEWAY),
+            (SendFailure::MayHaveBeenSent("send failed".to_string()), 1, axum::http::StatusCode::UNPROCESSABLE_ENTITY),
+        ] {
+            let signed =
+                crate::identity::test_helpers::signed_agent_presentation_bound_to("https://gateway.example").await;
+            let peer = identity_injecting_peer(signed.issuer.clone()).await;
+            test_send_hook::fail(&peer.peer_did, failure.clone());
+            let mut body = identified_message();
+            body["params"]["message"]["metadata"][crate::config::AFFINIDI_AGENT_IDENTITY_BINDING_EXTENSION] =
+                json!({"verifiablePresentation": signed.presentation.to_string()});
+
+            let (first, first_events) = send_over_fabric(&peer, &body, None).await;
+            let (second, _) = send_over_fabric(&peer, &body, None).await;
+
+            let first = first.expect_err("a failed send is answered with an error");
+            assert_eq!(first.status(), axum::http::StatusCode::BAD_GATEWAY, "{failure:?}");
+            assert_eq!(fabric_vp_injections(&first_events).len(), injections, "{failure:?}: {first_events:?}");
+            let second = second.expect_err("the second send fails too or is refused");
+            assert_eq!(second.status(), again, "{failure:?}");
+        }
     }
 
     /// The status a Fabric send answers for `path` on a surface whose Target authentication

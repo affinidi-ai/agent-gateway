@@ -219,6 +219,13 @@ const VP_RECEIVER_REFUSED: &str = "VP subject_token does not name this gateway a
 const VP_REPLAY_REFUSED: &str = "VP subject_token was already used";
 const VP_PROOF_UNSUPPORTED: &str = "VP subject_token proof format is not supported";
 
+/// The `error_description` of a VP `subject_token` that fails verification for
+/// any reason other than its receiver; the reason is logged, not sent.
+const VP_NOT_VERIFIED: &str = "VP subject_token could not be verified";
+
+/// How many characters of a VP verification error the token exchange logs.
+const VP_ERROR_LOG_MAX_CHARS: usize = 256;
+
 /// Authenticates a client and loads its managed connection.
 #[async_trait::async_trait]
 pub trait StsClientRegistry: Send + Sync {
@@ -568,7 +575,12 @@ impl StsVpVerifier for VcIssuerVpVerifier {
                     tracing::warn!(error = %e, "STS: VP subject_token refused");
                     StsError::InvalidGrant(VP_RECEIVER_REFUSED.to_string())
                 } else {
-                    StsError::InvalidGrant(format!("VP verification failed: {e}"))
+                    let error: String = format!("{e:#}")
+                        .chars()
+                        .take(VP_ERROR_LOG_MAX_CHARS)
+                        .collect();
+                    tracing::warn!(error = %error, "STS: VP subject_token could not be verified");
+                    StsError::InvalidGrant(VP_NOT_VERIFIED.to_string())
                 }
             })?;
         let sub = verified
@@ -2264,6 +2276,17 @@ mod tests {
                 }
                 other => panic!("{domain:?}: expected invalid_grant, got {other:?}"),
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_vp_subject_token_that_fails_verification_is_refused_with_fixed_text() {
+        let mut tampered = crate::identity::test_helpers::signed_agent_presentation_bound_to_its_gateway().await;
+        tampered.presentation["id"] = json!("urn:uuid:00000000-0000-4000-8000-000000000000");
+
+        match signed_subject_token_with_alias(&tampered, "did:web:alias.example").await {
+            Err(StsError::InvalidGrant(description)) => assert_eq!(description, VP_NOT_VERIFIED),
+            other => panic!("expected invalid_grant, got {other:?}"),
         }
     }
 

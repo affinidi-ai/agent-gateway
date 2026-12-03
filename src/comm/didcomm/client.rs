@@ -19,6 +19,26 @@ use crate::egress::{EgressError, EgressPolicy, bdd_egress_allowlist, guarded_sen
 use crate::gateways::connection_points::first_call_retry::{FirstCallRetry, profile_add};
 use crate::http_client::EXTERNAL_TIMEOUT_SECS;
 
+/// Why [`DIDCommClient::pack_and_send`] failed: the message could not be
+/// packed, so no byte of it left this gateway, or it was packed and its send
+/// failed, so the mediator may hold it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SendFailure {
+    NotSent(String),
+    MayHaveBeenSent(String),
+}
+
+impl std::fmt::Display for SendFailure {
+    fn fmt(
+        &self,
+        f: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        match self {
+            Self::NotSent(reason) | Self::MayHaveBeenSent(reason) => f.write_str(reason),
+        }
+    }
+}
+
 /// Parse an OOB invitation response body into a DIDComm message.
 ///
 /// Accepts the mediator envelope `{ "data": "<base64url DIDComm message>" }`
@@ -224,15 +244,28 @@ impl DIDCommClient {
         to_did: &str,
         from_did: &str,
     ) -> Result<(), String> {
+        self.pack_and_send(message, to_did, from_did)
+            .await
+            .map_err(|failure| failure.to_string())
+    }
+
+    /// [`Self::pack_and_send_message`], saying on failure whether the
+    /// message may have reached the mediator.
+    pub async fn pack_and_send(
+        &self,
+        message: &DIDCommMessage,
+        to_did: &str,
+        from_did: &str,
+    ) -> Result<(), SendFailure> {
         #[cfg(test)]
-        if test_send_hook::intercept(message, to_did) {
-            return Ok(());
+        if let Some(sent) = test_send_hook::intercept(message, to_did) {
+            return sent;
         }
         let packed = self
             .atm
             .pack_encrypted(message, to_did, Some(from_did), Some(from_did))
             .await
-            .map_err(|e| format!("Failed to pack message: {:?}", e))?;
+            .map_err(|e| SendFailure::NotSent(format!("Failed to pack message: {:?}", e)))?;
 
         let forward_via = match self
             .profile
@@ -281,13 +314,13 @@ impl DIDCommClient {
                         false,
                     )
                     .await
-                    .map_err(|e| format!("Failed to send message: {:?}", e))?;
+                    .map_err(|e| SendFailure::MayHaveBeenSent(format!("Failed to send message: {:?}", e)))?;
             }
             None => {
                 self.atm
                     .send_message(&self.profile, &packed.0, &message.id, false, false)
                     .await
-                    .map_err(|e| format!("Failed to send message: {:?}", e))?;
+                    .map_err(|e| SendFailure::MayHaveBeenSent(format!("Failed to send message: {:?}", e)))?;
             }
         }
 
@@ -631,16 +664,34 @@ pub(crate) mod test_send_hook {
 
     pub(crate) fn uninstall(to_did: &str) {
         hooks().remove(to_did);
+        failures().remove(to_did);
+    }
+
+    fn failures() -> &'static dashmap::DashMap<String, super::SendFailure> {
+        static FAILURES: std::sync::OnceLock<dashmap::DashMap<String, super::SendFailure>> = std::sync::OnceLock::new();
+        FAILURES.get_or_init(dashmap::DashMap::new)
+    }
+
+    /// Fail every send to `to_did` with `failure` until [`uninstall`] is
+    /// called.
+    pub(crate) fn fail(
+        to_did: &str,
+        failure: super::SendFailure,
+    ) {
+        failures().insert(to_did.to_string(), failure);
     }
 
     pub(super) fn intercept(
         message: &DIDCommMessage,
         to_did: &str,
-    ) -> bool {
+    ) -> Option<Result<(), super::SendFailure>> {
+        if let Some(failure) = failures().get(to_did) {
+            return Some(Err(failure.clone()));
+        }
         hooks()
             .get(to_did)
             .map(|hook| hook(message))
-            .is_some()
+            .map(Ok)
     }
 }
 

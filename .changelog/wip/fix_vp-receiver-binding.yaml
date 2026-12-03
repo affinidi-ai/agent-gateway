@@ -11,8 +11,8 @@ changes:
         or identity credential presentation that fails for its lifetime counted once, and on a
         request gateway policy refuses, the one the caller identity check read.
         `agent_gateway_vp_proof_records` is a
-        gauge of the presentation proof records this node holds, against its limit of 250,000,
-        part of it reserved for each flow, updated on every claim and release and every 60 seconds
+        gauge of the presentation proof records this node holds, against its limit,
+        `presentation_replay.max_records` (250,000 by default), part of it reserved for each flow, updated on every claim and release and every 60 seconds
         as expired records are dropped.
     - timestamp: '2026-11-30T20:00:00Z'
       title: Warn at startup when no inbound listener lists external_urls
@@ -26,10 +26,11 @@ changes:
       description: >-
         `presentation_replay` in `gateway.json` sets the replay record's limits on each node:
         `max_records` (default 250,000, 10,000 to 5,000,000) and `max_per_caller` (default 25,000,
-        1 to a fifth of `max_records`) presentation proofs within 420 seconds. Read at startup; a
+        1 to a tenth of `max_records`) presentation proofs within 420 seconds. Read at startup; a
         value out of range or an unknown key stops the gateway from starting. A busy paired gateway
         whose answers carry more than about 60 proofs a second can be given room, instead of having
-        its answers refused with 502 after the Target acted.
+        its answers refused with 502 after the Target acted: raise `max_per_caller` and raise
+        `max_records` with it (at least 10 x `max_per_caller`).
   changed:
     - timestamp: '2026-11-26T15:20:00Z'
       title: Name the receiver of answer, MCP Proxy and Transit Point presentations
@@ -60,7 +61,8 @@ changes:
         request carrying it may have reached the Target: for an HTTP Target once an attempt got
         past the connection, one record per such attempt with the presentation it carried, for
         the owned MCP proxy when the call runs, even if its backend then refuses the connection,
-        and for a `fabric://` Target once the message was handed to the mediator or the stream was
+        and for a `fabric://` Target once the packed message was sent to the mediator, or its send
+        failed after packing (the mediator may hold it), or the stream was
         dispatched. A request refused before it is sent, for a presentation already used, a
         refused payment, an open circuit breaker or, on a Fabric send, a refused Target
         authentication, and an attempt whose connection was refused, leave no `vp_injected`
@@ -71,16 +73,23 @@ changes:
         On Fabric receive the `vp_injected` record (`request_path_fabric_received`) is written only
         once the request is admitted, so a request a policy denies is no longer recorded as
         received.
-    - timestamp: '2026-11-30T22:00:00Z'
-      title: Keep a paid request's idempotency key across newly signed presentations
-      description: >-
-        The payment idempotency key no longer covers the caller's identity binding and identity
-        credential, in MCP `_meta` or A2A message `metadata`. A caller must sign a new agent
-        presentation for every request, so a retry of a paid request now keeps its key: agent-pay
-        replays its paid answer instead of seeing a new request, and a duplicate sent with the
-        same payment credential is still answered `402` with `payment_already_used`.
   removed: []
   security:
+    - timestamp: '2026-12-03T16:30:00Z'
+      title: Answer a token exchange VP that fails verification with one fixed text
+      description: >-
+        A token exchange whose VP `subject_token` fails verification for any reason other than its
+        receiver is answered `invalid_grant` with the fixed description "VP subject_token could
+        not be verified", in place of the verifier's own error text. The reason is logged at
+        warning level.
+    - timestamp: '2026-12-03T16:00:00Z'
+      title: Send a surface's traffic mirror no agent presentation
+      description: >-
+        A request copied to a surface's traffic mirror no longer carries an agent Verifiable
+        Presentation: the identity binding and identity credential, and the raw identity payload,
+        are removed from MCP `_meta` and A2A or AP2 message `metadata`, whatever the letter case
+        of the key, whether the caller sent them or the gateway signed them for the Target. A
+        presentation is addressed to one receiver, so the mirror is sent none.
     - timestamp: '2026-11-30T10:30:00Z'
       title: Refuse agent presentations that carry more than four proofs
       description: >-
@@ -95,6 +104,16 @@ changes:
         user information or query parameters. It logs how many domains the proof named and, on
         Fabric, the receiving Connection Point DID.
   breaking:
+    - timestamp: '2026-11-30T22:00:00Z'
+      title: Keep a paid request's idempotency key across newly signed presentations
+      description: >-
+        The payment idempotency key sent to agent-pay no longer covers the caller's identity
+        binding and identity credential, in MCP `_meta` or A2A message `metadata`. A caller must
+        sign a new agent presentation for every request, so a retry of a paid request now keeps
+        its key: agent-pay replays its paid answer instead of seeing a new request, and a
+        duplicate sent with the same payment credential is still answered `402` with
+        `payment_already_used`. Migration: a retry that spans the upgrade gets a different key
+        from the attempt sent before it, and agent-pay treats it as a new request.
     - timestamp: '2026-12-02T13:00:00Z'
       title: Remove require_addressed_presentations from Remote gateway records
       description: >-
@@ -183,13 +202,16 @@ changes:
         counted as `limit_caller`, `limit_total` or `store_unavailable` on `fabric_answer`, and a
         payment held for the request is voided. The Target has already acted by then, so the
         caller may retry an action that happened; the gateway fails closed rather than serve an
-        answer it cannot record. A paired gateway whose answers carry more than 25,000
-        presentation proofs within 420 seconds reaches its limit and gets 502 after the Target
+        answer it cannot record. A paired gateway whose answers carry more than
+        `presentation_replay.max_per_caller` (25,000 by default) presentation proofs within 420
+        seconds reaches its limit and gets 502 after the Target
         acted. A resend is
         accepted after a refusal that took no money (402, 429 or 503), after a payment given back,
         after a request that ended before it reached the Target (the identity binding presentation
         could not be added to an MCP request, the payment continuation could not be recorded, the
-        request could not be prepared, the circuit breaker was open, a Target bound by external
+        request could not be prepared, the circuit breaker was open, the owned MCP proxy answered
+        a 2026-07-28 request itself before any tool call went out (such as arguments the tool's
+        schema refuses), a Target bound by external
         consent had no grant to send, the connection to a direct HTTP Target failed (a proxy
         Target keeps the claim when its backend refuses the connection), a receiving gateway's
         existing legacy MCP SSE session advertised an endpoint outside the Target base path
@@ -197,23 +219,27 @@ changes:
         invalid, the remote gateway was not connected, its stream peer did not match, its stream could not be opened (this
         gateway's stream cap was full, among others), the remote gateway refused the stream
         before serving it (no live capability offer, or a surface that serves legacy MCP only) or
-        the message could not be handed to the mediator, or a request whose credential
+        the message could not be packed for the mediator (a packed message whose send fails keeps
+        the claim, since the mediator may hold it, and its payment credential stays used too), or
+        a request whose credential
         delegation could not continue was answered 503 before forwarding, paid or not), and after
         a Fabric message redelivered unanswered before its request was dispatched toward the
         Target (once dispatched, its presentation stays used, as its payment does, so the
         redelivery cannot reach the Target with it again); a second delivery of the same message neither
         keeps nor gives back what the first admitted. Records and their limits are kept in each
-        node's memory: 250,000 records, of which 50,000 are reserved for Access Points and 25,000
+        node's memory: `presentation_replay.max_records` (250,000 by default) records, of which a
+        fifth (50,000 by default) is reserved for Access Points and a tenth (25,000 by default)
         each for Fabric requests, Fabric answers and the token exchange, the rest shared, so a
-        flood on one flow cannot refuse another within its reservation, and 25,000 within 420
-        seconds per caller this gateway authenticated (the source-authenticated caller on each
-        Access Point surface, the sending or answering paired gateway on Fabric, the client at the token
+        flood on one flow cannot refuse another within its reservation, and
+        `presentation_replay.max_per_caller` (25,000 by default) within 420 seconds per caller this gateway authenticated (the source-authenticated caller on each
+        Access Point surface, the paired gateway on Fabric, one count for its requests and its
+        answers, the client at the token
         exchange; for a token of the gateway's own Resource Server, the client its `client_id`
         names; for a DID Auth caller, a DID the surface's `allowed_dids` names), never per holder
-        DID, which a caller can make for itself: about 60 proofs a second per API key, JWT
+        DID, which a caller can make for itself: about 60 proofs a second by default per API key, JWT
         subject, listed DID Auth DID, token exchange client or paired gateway. Every other caller
         at an Access Point, including a DID Auth caller whose DID no `allowed_dids` names, shares
-        one such count per flow across the node (25,000 within 420 seconds), so one caller cannot
+        one such count per flow across the node (25,000 within 420 seconds by default), so one caller cannot
         fill the record past the Access Point reservation. A request
         cancelled before it is sent keeps its claim. After a restart, or on
         another active node, a copy within its lifetime (at most 7 minutes) can be used once more
