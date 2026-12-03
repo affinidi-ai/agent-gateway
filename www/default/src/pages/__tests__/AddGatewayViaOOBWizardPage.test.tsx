@@ -140,7 +140,12 @@ test('continuing from Connections shows the DIDs at once, without testing the co
 
 test('the details step gets where the DIDs live', async () => {
   (apiClient.get as jest.Mock).mockResolvedValue({
-    data: { did_host: 'localhost:8976', did_host_is_local: true, recommended: 'peer' },
+    data: {
+      did_host: 'localhost:8976',
+      did_host_is_local: true,
+      did_host_is_loopback: true,
+      recommended: 'peer',
+    },
   });
   render(
     <MemoryRouter>

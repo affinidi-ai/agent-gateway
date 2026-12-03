@@ -108,7 +108,14 @@ test('the details step gets where the DIDs live and whether the picked mediator 
   (apiClient.get as jest.Mock).mockImplementation((url: string) =>
     Promise.resolve(
       url === '/connection-points/did-methods'
-        ? { data: { did_host: 'localhost:8976', did_host_is_local: true, recommended: 'peer' } }
+        ? {
+            data: {
+              did_host: 'localhost:8976',
+              did_host_is_local: true,
+              did_host_is_loopback: true,
+              recommended: 'peer',
+            },
+          }
         : { data: [] }
     )
   );

@@ -3417,21 +3417,30 @@ Create Connection Point (`gateway-create-connection-point/EnterDetailsStep.tsx`)
 Connect via OOB wizards (`gateway-add-via-oob/EnterDetailsStep.tsx`, gateway and payment) render
 **DID Method** with the shared `components/shared/DidMethodField.tsx`; the page reads
 `GET /connection-points/did-methods` once through `useDidMethodSupport` (`utils/didMethods.ts`).
-A did:web or did:webvh on a gateway whose DID domain is localhost or a private address names a
-document a hosted mediator can't fetch, so:
+The response is `{ did_host, did_host_is_local, did_host_is_loopback, recommended }`. A did:web or
+did:webvh names a document the mediator has to fetch from `did_host`, so the field has two tiers:
 
-- With `did_host_is_local` true the step starts on **Peer (did:peer)**; otherwise, and when the
-  request fails (an older gateway, or no access), it starts on **Web (did:web)** as before. A method
-  the user picked, or one saved before Back, is kept unless it is blocked.
-- Create Connection Point: when the mediator picked on the first step doesn't have
-  `endpoint_is_local: true`, **Web** and **WebVH** are disabled, the value falls back to Peer, and
+- **Default:** the step starts on the server's `recommended` (`defaultDidMethod`), which is `peer`
+  when `did_host_is_local` is true and `web` otherwise; the UI doesn't re-derive it from the flags.
+  When the request fails (an older gateway, or no access) it starts on **Web (did:web)** as before.
+  A method the user picked, or one saved before Back, is kept unless it is disabled.
+- **Loopback** (`did_host_is_loopback`: `localhost`, `*.localhost`, `127/8`, `::1`, or the
+  unspecified `0.0.0.0` and `::`; the API refuses did:web and did:webvh with a hosted mediator):
+  when the chosen mediator has
+  `endpoint_is_local: false`, **Web** and **WebVH** are disabled, the value switches to Peer, and
   the reason (`did-method-local-host-reason`, "This gateway runs on {did_host}, so a hosted
-  mediator can't fetch …") shows under the help text. With a local mediator they stay enabled with
-  no reason.
+  mediator can't fetch …") shows under the help text. The reason shows whenever an option is
+  disabled, so the switch is never silent; picking a local mediator, or none, brings the picked
+  method back. With a local mediator they stay enabled with no reason.
+- **Private** (`did_host_is_local` but not loopback: a private, link-local, CGNAT or `*.local`
+  domain; the API never refuses it, since a mediator on the same network might reach it): **Web**
+  and **WebVH** stay enabled and nothing switches. While one of them is selected and the mediator
+  isn't known to be local, the softer reason shows: "This gateway's DIDs are on {did_host}, a
+  private address a hosted mediator usually can't reach. Use did:peer unless …".
 - Connect via OOB: the inviter's mediator isn't known until the link is accepted, so the reason
-  shows whenever Web or WebVH is selected, even with a local mediator of one's own picked. A
-  hosted mediator of one's own (`wizard-oob-acceptor-mediator`) disables them with the reason, as
-  above.
+  (certain or soft, by tier) shows whenever Web or WebVH is selected, even with a local mediator of
+  one's own picked. A hosted mediator of one's own (`wizard-oob-acceptor-mediator`) on a loopback
+  host disables them with the reason, as above.
 - The reason joins the select's `aria-describedby`. The gateway still checks: a
   `400 did_method_unreachable` shows its `message` as an error on the step that posted (the page
   alert on Create Connection Point's details and Add Gateway's link step, `wizard-oob-connect-error`
@@ -3440,7 +3449,7 @@ document a hosted mediator can't fetch, so:
 | Element | Test id |
 | --- | --- |
 | DID method select | `connection-point-did-method-select` (Create Connection Point), `wizard-oob-did-method-select` (both OOB wizards) |
-| Reason | `did-method-local-host-reason` |
+| Reason (both tiers) | `did-method-local-host-reason` |
 
 ### Mediator access step
 

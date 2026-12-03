@@ -1,7 +1,7 @@
 import React from 'react';
 import {
   DidMethodSupport,
-  localDidHostReason,
+  didHostReason,
   needsReachableDidHost,
   webDidsBlocked,
 } from '../../utils/didMethods';
@@ -26,10 +26,11 @@ interface DidMethodFieldProps {
 }
 
 /**
- * The DID method select. On a gateway whose DIDs live on a local host it disables
- * did:web and did:webvh for a mediator known to be hosted, and explains why; while the
- * mediator (or another one it depends on) isn't known it explains why when one of them
- * is selected.
+ * The DID method select. On a gateway whose DIDs live on a loopback host it disables
+ * did:web and did:webvh for a mediator known to be hosted, and always explains why. On a
+ * local host (loopback or private) it explains the risk while did:web or did:webvh is
+ * selected and the mediator, or another one it depends on, isn't known to be local; a
+ * private host gets the softer wording, since a mediator on the same network might reach it.
  */
 const DidMethodField: React.FC<DidMethodFieldProps> = ({
   id = 'didMethod',
@@ -43,10 +44,12 @@ const DidMethodField: React.FC<DidMethodFieldProps> = ({
   testId,
 }) => {
   const blocked = webDidsBlocked(support, mediatorIsLocal);
+  // Whenever an option is disabled the reason shows, so a switch to Peer is never silent.
   const showReason =
-    Boolean(support?.did_host_is_local) &&
-    (blocked ||
-      ((mediatorIsLocal === undefined || otherMediatorUnknown) && needsReachableDidHost(value)));
+    blocked ||
+    (Boolean(support?.did_host_is_local) &&
+      (mediatorIsLocal !== true || otherMediatorUnknown) &&
+      needsReachableDidHost(value));
   const helpId = `${id}-help`;
   const reasonId = `${id}-local-host-reason`;
 
@@ -81,7 +84,7 @@ const DidMethodField: React.FC<DidMethodFieldProps> = ({
           data-testid="did-method-local-host-reason"
         >
           <i className="fas fa-info-circle me-1" aria-hidden="true"></i>
-          {localDidHostReason(support.did_host)}
+          {didHostReason(support)}
         </small>
       )}
     </div>

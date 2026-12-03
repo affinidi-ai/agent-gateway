@@ -205,10 +205,19 @@ describe('EnterDetailsStep DID method', () => {
   const localHost = {
     did_host: 'localhost:8976',
     did_host_is_local: true,
+    did_host_is_loopback: true,
+    recommended: 'peer' as const,
+  };
+  const privateHost = {
+    did_host: '192.168.1.20:8976',
+    did_host_is_local: true,
+    did_host_is_loopback: false,
     recommended: 'peer' as const,
   };
   const reason =
     "This gateway runs on localhost:8976, so a hosted mediator can't fetch a did:web or did:webvh from it. Use did:peer, or run the gateway on a public domain.";
+  const softReason =
+    "This gateway's DIDs are on 192.168.1.20:8976, a local-network address a hosted mediator usually can't reach. Use did:peer unless the mediator is on the same network.";
   const option = (name: RegExp) => screen.getByRole('option', { name }) as HTMLOptionElement;
 
   beforeEach(() => {
@@ -302,6 +311,55 @@ describe('EnterDetailsStep DID method', () => {
 
     fireEvent.change(select, { target: { value: 'peer' } });
     expect(screen.queryByTestId('did-method-local-host-reason')).not.toBeInTheDocument();
+  });
+
+  it('says why when a picked Web turns to Peer for a hosted acceptor mediator, and restores it', async () => {
+    const onNext = jest.fn();
+    render(<EnterDetailsStep onNext={onNext} onCancel={jest.fn()} didMethodSupport={localHost} />);
+    await screen.findByRole('option', { name: 'Hosted mediator' });
+    const select = screen.getByTestId('wizard-oob-did-method-select');
+    const mediator = screen.getByTestId('wizard-oob-acceptor-mediator');
+
+    fireEvent.change(select, { target: { value: 'web' } });
+    fireEvent.change(mediator, { target: { value: 'm-hosted' } });
+    expect(select).toHaveValue('peer');
+    const hint = screen.getByTestId('did-method-local-host-reason');
+    expect(hint).toHaveTextContent(reason);
+    expect(select.getAttribute('aria-describedby')?.split(' ')).toContain(hint.id);
+
+    fireEvent.change(mediator, { target: { value: '' } });
+    expect(select).toHaveValue('web');
+    expect(screen.getByTestId('did-method-local-host-reason')).toHaveTextContent(reason);
+  });
+
+  it('keeps Web and WebVH on a private host even for a hosted acceptor mediator, with the softer hint', async () => {
+    const onNext = jest.fn();
+    render(
+      <EnterDetailsStep onNext={onNext} onCancel={jest.fn()} didMethodSupport={privateHost} />
+    );
+    await screen.findByRole('option', { name: 'Hosted mediator' });
+    const select = screen.getByTestId('wizard-oob-did-method-select');
+    expect(select).toHaveValue('peer');
+    expect(screen.queryByTestId('did-method-local-host-reason')).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByTestId('wizard-oob-acceptor-mediator'), {
+      target: { value: 'm-hosted' },
+    });
+    fireEvent.change(select, { target: { value: 'webvh' } });
+    expect(select).toHaveValue('webvh');
+    expect(option(/did:web\)/).disabled).toBe(false);
+    expect(option(/did:webvh/).disabled).toBe(false);
+    expect(screen.getByTestId('did-method-local-host-reason')).toHaveTextContent(softReason);
+
+    // The inviter's mediator is still unknown, so a local one of one's own keeps the hint.
+    fireEvent.change(screen.getByTestId('wizard-oob-acceptor-mediator'), {
+      target: { value: 'm-local' },
+    });
+    expect(screen.getByTestId('did-method-local-host-reason')).toHaveTextContent(softReason);
+
+    fireEvent.change(screen.getByLabelText(/Gateway Name/), { target: { value: 'Partner' } });
+    fireEvent.click(screen.getByRole('button', { name: /Next/ }));
+    await waitFor(() => expect(onNext).toHaveBeenCalledWith('Partner', '', 'webvh', 'm-local'));
   });
 
   it('keeps the existing help text', () => {

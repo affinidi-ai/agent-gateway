@@ -3415,8 +3415,8 @@ pub async fn connect_via_oob<
         .unwrap_or(&crate::gateways::connection_points::types::ConnectionPointDidMethod::Web);
 
     // Before any DID is minted: the temporary DID signs in to the inviter's mediator and
-    // the permanent one to the acceptor's, and a hosted mediator can't fetch a did:web or
-    // did:webvh document from a local DID domain.
+    // the permanent one to the acceptor's, and a mediator elsewhere can't fetch a did:web
+    // or did:webvh document from a loopback DID domain.
     crate::gateways::connection_points::did_reach::check_did_method_reach(
         did_method,
         &network_config.did.domain,

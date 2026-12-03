@@ -130,6 +130,9 @@ pub struct SurfaceWorld {
     pub trust_registry_id: Option<String>,
     /// Mediator ids the gateway assigned, by the name a scenario gave them.
     pub mediators: HashMap<String, String>,
+    /// Another gateway's OOB invitation, served from this machine; its origin joins
+    /// the gateway's egress allow-list when the gateway starts.
+    pub served_invitation: Option<crate::bdd_support::oob_invitation::ServedInvitation>,
     /// The mock trust agent a scenario about the control key rotation configures the gateway against.
     pub trust_agent: Option<crate::bdd_support::trust_agent::MockTrustAgent>,
     pub custom_trust_agent: Option<crate::bdd_support::custom_trust_agent::CustomTrustAgent>,
@@ -279,6 +282,7 @@ impl SurfaceWorld {
             issuers: HashMap::new(),
             trust_registry_id: None,
             mediators: HashMap::new(),
+            served_invitation: None,
             trust_agent: None,
             custom_trust_agent: None,
             signing_trust_agent: None,

@@ -1,16 +1,26 @@
 branch: fix/local-gateway-peer-did-default
 changes:
   added: []
-  changed: []
+  changed:
+    - timestamp: '2026-12-03T00:00:00Z'
+      title: Refuse did:web and did:webvh on a loopback DID domain through a hosted mediator
+      description: >-
+        POST /v1/connection-points, POST /v1/gateways/connect-via-oob and POST
+        /v1/payment-gateways/connect-via-oob answer 400 did_method_unreachable for did:web and
+        did:webvh when the gateway's DID domain is loopback (localhost, 127.0.0.1) and a mediator
+        the new DIDs sign in to isn't local, before any DID or record is stored. Such a DID could
+        never sign in. Continue answers 502 instead of 409 mediator_access_refused when the mediator
+        can't resolve the sender's DID, since adding the DID to its allow list can't help.
   fixed:
     - timestamp: '2026-12-03T00:00:00Z'
       title: Default Connection Points to did:peer on a gateway a hosted mediator can't reach
       description: >-
-        On a gateway on localhost or a private address, Connection Points default to did:peer, and
-        did:web and did:webvh are refused with a clear reason when the mediator is hosted elsewhere;
-        a mediator that can't resolve a DID is no longer shown as an allow-list refusal. A hosted
-        mediator can't fetch such a DID's document, so the DID could never sign in to it. A mediator
-        on localhost or a private address still accepts did:web and did:webvh.
+        On a gateway whose DID domain is loopback, private, link-local, shared (100.64.0.0/10) or
+        an mDNS .local name, the pairing wizards default to did:peer, which
+        GET /v1/connection-points/did-methods now recommends. A hosted mediator can't fetch a
+        did:web or did:webvh document from such a domain, so the DID could never sign in to it.
+        Only a loopback DID domain refuses did:web and did:webvh, and only through a mediator that
+        isn't local; a mediator on the same network may still reach a private one.
   removed: []
   security: []
   breaking: []

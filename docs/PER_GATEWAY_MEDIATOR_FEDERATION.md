@@ -155,9 +155,10 @@ connection point moves.
    generic response.
 2. The acceptor's permanent DID is minted on the selected mediator. Its
    temporary handshake DID stays on the inviter's mediator. On a gateway whose
-   DID domain is local, a `did_method` of `web` or `webvh` is refused with
-   `400 did_method_unreachable` when either mediator is hosted, since it can't
-   fetch the DID's document (see
+   DID domain is loopback (`localhost`, `127.0.0.1`), a `did_method` of `web`
+   or `webvh` is refused with `400 did_method_unreachable` when either mediator
+   is hosted, since it can't fetch the DID's document. A private or `*.local`
+   DID domain is never refused (see
    [FABRIC.md](FABRIC.md#did-methods-on-a-local-did-domain)).
 3. The inviter's permanent connection point is unchanged: it is always on the
    inviter's own mediator.

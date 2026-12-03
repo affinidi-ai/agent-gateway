@@ -429,24 +429,38 @@ and a peer's messages are refused with `e.p.delivery.refused`.
 
 A did:web or did:webvh names the host its DID document is served from, the gateway's DID domain
 (`[did] domain`). A mediator fetches that document to authenticate the DID, so a hosted mediator
-can never resolve one minted on a local DID domain. A did:peer carries its keys inside the DID and
+can't resolve one minted on a local DID domain. A did:peer carries its keys inside the DID and
 works with any mediator ([`did_reach.rs`](../src/gateways/connection_points/did_reach.rs)).
+Locality is read from the name alone; nothing is resolved. There are two tiers:
 
-- **Local** means `localhost`, a `*.localhost` name, or a loopback, unspecified, private,
-  link-local or unique-local IP literal, with or without a port. Nothing is resolved, so a LAN or
-  Docker host name such as `mediator.lan` or `host.docker.internal` counts as hosted.
-- `POST /v1/connection-points`, `POST /v1/gateways/connect-via-oob` and
-  `POST /v1/payment-gateways/connect-via-oob` refuse `did_method` `web` or `webvh` (the default is
-  `web`) when the DID domain is local and a mediator the new DIDs sign in to is not: for a
-  Connection Point its mediator, for an acceptance the inviter's mediator and the acceptor
-  mediator. The answer is `400` before any DID is minted or stored:
+- **Loopback**: `localhost`, a `*.localhost` name, or a loopback or unspecified address, with or
+  without a port. Nothing off this machine can fetch from it, so `POST /v1/connection-points`,
+  `POST /v1/gateways/connect-via-oob` and `POST /v1/payment-gateways/connect-via-oob` refuse
+  `did_method` `web` or `webvh` (the default is `web`) when a mediator the new DIDs sign in to is
+  not local: for a Connection Point its mediator, for an acceptance the inviter's mediator and the
+  acceptor mediator. The answer is `400` before any DID is minted and before anything is stored,
+  a directory mediator's record included:
   `{"code": "did_method_unreachable", "did_method", "did_host", "mediator_host", "message"}`.
-- `GET /v1/connection-points/did-methods` (`gateways.view`) answers
-  `{"did_host": "localhost:8451", "did_host_is_local": true, "recommended": "peer"}`;
-  `recommended` is `web` on a public DID domain. The dashboard's wizards default to it.
-- Every mediator in `GET /v1/mediators`, `GET /v1/mediators/{id}` and
-  `GET /v1/mediators/compatible` carries `endpoint_is_local`, by the same rule applied to its
-  HTTP endpoint; `false` when the endpoint can't be resolved from its DID or document.
+  A mediator counts as local when its endpoint is `localhost`, a `*.localhost` name, or a
+  loopback, unspecified, private, link-local or unique-local address.
+- **Likely local**: loopback, or a private (RFC 1918), link-local, unique-local (`fc00::/7`),
+  shared (`100.64.0.0/10`, e.g. Tailscale) address, or an mDNS `*.local` name. A mediator on the
+  same network may still fetch from it, so did:web and did:webvh are never refused here; a new
+  Connection Point defaults to did:peer, with a hint. A LAN or Docker host name such as
+  `gateway.lan` or `host.docker.internal` counts as public.
+
+`GET /v1/connection-points/did-methods` (`gateways.view`) answers with this gateway's DID domain
+and the method a new Connection Point should use:
+
+```json
+{"did_host": "localhost:8451", "did_host_is_local": true, "did_host_is_loopback": true, "recommended": "peer"}
+```
+
+`did_host_is_local` is the likely-local tier and `did_host_is_loopback` the loopback one;
+`recommended` is `peer` when `did_host_is_local`, else `web`. The dashboard's pairing wizards
+start on `recommended`. Every mediator in `GET /v1/mediators`, `GET /v1/mediators/{id}` and
+`GET /v1/mediators/compatible` carries `endpoint_is_local`, by the mediator rule above applied to
+its HTTP endpoint; `false` when the endpoint can't be resolved from its DID or document.
 
 ## Pausing for mediator access
 
@@ -502,7 +516,8 @@ and `did`, and the pause stays. A `403` whose problem report is the mediator's u
 (`e.p.message.unpack`) for a sender key it could not get is not a refusal: the mediator can't fetch
 the DID's document (see [DID methods on a local DID domain](#did-methods-on-a-local-did-domain)),
 so Continue answers `502` "The mediator can't resolve <did>: it can't fetch this DID's document.",
-adding the did:peer advice when the gateway's DID domain is local. Any other failure, a socket
+adding the did:peer advice for a did:web or did:webvh when the gateway's DID domain is likely
+local, and otherwise asking to check that the DID's host is reachable from the mediator. Any other failure, a socket
 timeout included, answers `502`: it says nothing about admission. Continuing twice is serialised, a delete of the same record waits for it
 (also for the writes after the connection-setup when the request is cancelled), and a pairing that already went on is returned as it is. An acceptance whose connection-setup was
 sent but whose result was not fully stored (`pending` with its point still flagged) is finished by

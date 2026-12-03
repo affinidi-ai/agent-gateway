@@ -21,16 +21,26 @@ if (typeof globalThis.crypto?.randomUUID !== 'function') {
 const localHost: DidMethodSupport = {
   did_host: 'localhost:8976',
   did_host_is_local: true,
+  did_host_is_loopback: true,
+  recommended: 'peer',
+};
+const privateHost: DidMethodSupport = {
+  did_host: '192.168.1.20:8976',
+  did_host_is_local: true,
+  did_host_is_loopback: false,
   recommended: 'peer',
 };
 const publicHost: DidMethodSupport = {
   did_host: 'gateway.example.com',
   did_host_is_local: false,
+  did_host_is_loopback: false,
   recommended: 'web',
 };
 
 const REASON =
   "This gateway runs on localhost:8976, so a hosted mediator can't fetch a did:web or did:webvh from it. Use did:peer, or run the gateway on a public domain.";
+const SOFT_REASON =
+  "This gateway's DIDs are on 192.168.1.20:8976, a local-network address a hosted mediator usually can't reach. Use did:peer unless the mediator is on the same network.";
 
 type Props = Partial<React.ComponentProps<typeof EnterDetailsStep>>;
 
@@ -82,6 +92,33 @@ describe('EnterDetailsStep DID method', () => {
     expect(select.getAttribute('aria-describedby')?.split(' ')).toContain(reason.id);
   });
 
+  it('starts with Peer on a private host but keeps Web and WebVH, with the softer hint, for a hosted mediator', async () => {
+    renderStep({ didMethodSupport: privateHost, mediatorEndpointIsLocal: false });
+
+    const select = await didMethodSelect();
+    expect(select).toHaveValue('peer');
+    expect(option(/did:web\)/).disabled).toBe(false);
+    expect(option(/did:webvh/).disabled).toBe(false);
+    expect(screen.queryByTestId('did-method-local-host-reason')).not.toBeInTheDocument();
+
+    fireEvent.change(select, { target: { value: 'web' } });
+    expect(select).toHaveValue('web');
+    const reason = screen.getByTestId('did-method-local-host-reason');
+    expect(reason).toHaveTextContent(SOFT_REASON);
+    expect(select.getAttribute('aria-describedby')?.split(' ')).toContain(reason.id);
+  });
+
+  it('keeps a method picked earlier on a private host with a hosted mediator', async () => {
+    renderStep({
+      didMethodSupport: privateHost,
+      mediatorEndpointIsLocal: false,
+      initialDidMethod: 'webvh',
+    });
+
+    expect(await didMethodSelect()).toHaveValue('webvh');
+    expect(screen.getByTestId('did-method-local-host-reason')).toHaveTextContent(SOFT_REASON);
+  });
+
   it('starts with Peer but keeps Web and WebVH for a local mediator', async () => {
     renderStep({ didMethodSupport: localHost, mediatorEndpointIsLocal: true });
 
@@ -105,7 +142,7 @@ describe('EnterDetailsStep DID method', () => {
     expect(await didMethodSelect()).toHaveValue('web');
   });
 
-  it('turns a method picked earlier to Peer once the mediator is hosted', async () => {
+  it('turns a method picked earlier to Peer once the mediator is hosted, and says why', async () => {
     renderStep({
       didMethodSupport: localHost,
       mediatorEndpointIsLocal: false,
@@ -113,6 +150,8 @@ describe('EnterDetailsStep DID method', () => {
     });
 
     expect(await didMethodSelect()).toHaveValue('peer');
+    expect(option(/did:webvh/).disabled).toBe(true);
+    expect(screen.getByTestId('did-method-local-host-reason')).toHaveTextContent(REASON);
   });
 
   it('creates with the method it shows', async () => {

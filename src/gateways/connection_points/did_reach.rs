@@ -1,18 +1,21 @@
 //! Whether a mediator can resolve the DIDs this gateway mints.
 //!
 //! A did:web or did:webvh names the host its DID document is served from, this
-//! gateway's DID domain. A mediator fetches that document to authenticate the DID,
-//! so a mediator hosted elsewhere can never resolve a DID on `localhost` or a
-//! private address. A did:peer carries its keys inside the DID and needs no fetch.
+//! gateway's DID domain. A mediator fetches that document to authenticate the DID.
+//! On a loopback DID domain (`localhost`, `127.0.0.1`) a mediator elsewhere can
+//! never fetch it, so such a DID is refused. On a private, link-local, shared or
+//! `*.local` DID domain it likely can't either, but a mediator on the same network
+//! might, so a new Connection Point only defaults to did:peer there. A did:peer
+//! carries its keys inside the DID and needs no fetch.
 
 use axum::{Extension, Json, http::StatusCode, response::IntoResponse};
 use serde::Serialize;
 
 use super::types::ConnectionPointDidMethod;
-use crate::url_validation::{is_local_did_domain, is_local_url};
+use crate::url_validation::{is_local_did_domain, is_local_url, is_loopback_did_domain};
 
-/// A did:web or did:webvh on a local DID domain, refused because a mediator that is
-/// not local can't fetch its document.
+/// A did:web or did:webvh on a loopback DID domain, refused because a mediator that
+/// is not local can't fetch its document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DidMethodUnreachable {
     /// `web` or `webvh`.
@@ -63,9 +66,10 @@ fn endpoint_host(endpoint: &str) -> String {
         .unwrap_or_else(|| endpoint.to_string())
 }
 
-/// Refuses `did_method` when it is did:web or did:webvh, `did_domain` is local and
-/// any of `mediator_endpoints`, the mediators the new DIDs must sign in to, is not.
-/// A local mediator can fetch a local DID document, so it is allowed.
+/// Refuses `did_method` when it is did:web or did:webvh, `did_domain` is loopback
+/// and any of `mediator_endpoints`, the mediators the new DIDs must sign in to, is
+/// not local. Only that case is certain to fail: a local mediator may fetch the DID
+/// document, and on a private DID domain a mediator on the same network may too.
 pub fn check_did_method_reach(
     did_method: &ConnectionPointDidMethod,
     did_domain: &str,
@@ -77,7 +81,7 @@ pub fn check_did_method_reach(
         #[cfg(feature = "didwebvh")]
         ConnectionPointDidMethod::Webvh => "webvh",
     };
-    if !is_local_did_domain(did_domain) {
+    if !is_loopback_did_domain(did_domain) {
         return Ok(());
     }
     match mediator_endpoints
@@ -107,11 +111,15 @@ pub fn mediator_endpoint_is_local(
 pub struct DidMethodsResponse {
     /// This gateway's DID domain, which a did:web or did:webvh is served from.
     pub did_host: String,
-    /// Whether `did_host` is on this machine or a private network, where only a
-    /// local mediator can resolve a did:web or did:webvh.
+    /// Whether `did_host` is likely out of a hosted mediator's reach: on this
+    /// machine, a private, link-local or shared (`100.64.0.0/10`) network, or an
+    /// mDNS `*.local` name.
     pub did_host_is_local: bool,
-    /// The method a new Connection Point should default to: `peer` on a local
-    /// DID domain, else `web`.
+    /// Whether `did_host` is on this machine only, so a did:web or did:webvh is
+    /// refused unless every mediator it signs in to is local.
+    pub did_host_is_loopback: bool,
+    /// The method a new Connection Point should default to: `peer` when
+    /// `did_host_is_local`, else `web`.
     pub recommended: &'static str,
 }
 
@@ -121,6 +129,7 @@ impl DidMethodsResponse {
         Self {
             did_host: did_domain.to_string(),
             did_host_is_local,
+            did_host_is_loopback: is_loopback_did_domain(did_domain),
             recommended: if did_host_is_local {
                 "peer"
             } else {
@@ -160,15 +169,27 @@ mod tests {
 
     #[cfg(feature = "didwebvh")]
     #[test]
-    fn a_did_webvh_on_a_private_address_is_refused_for_a_hosted_mediator() {
+    fn a_did_webvh_on_a_loopback_address_is_refused_when_any_mediator_is_hosted() {
         let refused = check_did_method_reach(
             &ConnectionPointDidMethod::Webvh,
-            "192.168.1.2:9000",
+            "127.0.0.1:9000",
             &["http://localhost:7037", "https://mediator.example:8443/mediator/v1"],
         )
         .unwrap_err();
         assert_eq!(refused.did_method, "webvh");
         assert_eq!(refused.mediator_host, "mediator.example:8443");
+    }
+
+    /// A mediator on the same private network may fetch the DID document, so only a
+    /// loopback DID domain is refused.
+    #[test]
+    fn a_did_web_on_a_private_shared_or_mdns_domain_is_never_refused() {
+        for did_domain in ["192.168.1.2:9000", "10.0.0.5", "[fd00::1]:443", "100.64.0.1:8451", "gateway.local"] {
+            assert!(
+                check_did_method_reach(&ConnectionPointDidMethod::Web, did_domain, &[HOSTED]).is_ok(),
+                "{did_domain} is not refused"
+            );
+        }
     }
 
     #[test]
@@ -191,7 +212,6 @@ mod tests {
     #[test]
     fn a_public_did_domain_is_never_refused() {
         assert!(check_did_method_reach(&ConnectionPointDidMethod::Web, "gateway.example.com", &[HOSTED]).is_ok());
-        assert!(check_did_method_reach(&ConnectionPointDidMethod::Web, "test.local", &[HOSTED]).is_ok());
     }
 
     #[tokio::test]
@@ -216,17 +236,57 @@ mod tests {
     }
 
     #[test]
-    fn a_local_did_domain_recommends_did_peer() {
+    fn a_loopback_did_domain_recommends_did_peer() {
         assert_eq!(
             DidMethodsResponse::for_domain("localhost:8451"),
             DidMethodsResponse {
                 did_host: "localhost:8451".to_string(),
                 did_host_is_local: true,
+                did_host_is_loopback: true,
                 recommended: "peer",
             }
         );
-        assert_eq!(DidMethodsResponse::for_domain("gateway.example.com").recommended, "web");
-        assert!(!DidMethodsResponse::for_domain("gateway.example.com").did_host_is_local);
+    }
+
+    #[test]
+    fn a_private_did_domain_recommends_did_peer_without_being_loopback() {
+        for did_domain in ["192.168.1.2:9000", "100.64.0.1", "gateway.local"] {
+            assert_eq!(
+                DidMethodsResponse::for_domain(did_domain),
+                DidMethodsResponse {
+                    did_host: did_domain.to_string(),
+                    did_host_is_local: true,
+                    did_host_is_loopback: false,
+                    recommended: "peer",
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_public_did_domain_recommends_did_web() {
+        assert_eq!(
+            DidMethodsResponse::for_domain("gateway.example.com"),
+            DidMethodsResponse {
+                did_host: "gateway.example.com".to_string(),
+                did_host_is_local: false,
+                did_host_is_loopback: false,
+                recommended: "web",
+            }
+        );
+    }
+
+    #[test]
+    fn the_did_methods_response_has_exactly_its_four_fields() {
+        assert_eq!(
+            serde_json::to_value(DidMethodsResponse::for_domain("localhost:8451")).unwrap(),
+            serde_json::json!({
+                "did_host": "localhost:8451",
+                "did_host_is_local": true,
+                "did_host_is_loopback": true,
+                "recommended": "peer",
+            })
+        );
     }
 
     #[test]

@@ -208,14 +208,16 @@ async fn admission(
 }
 
 /// What Continue answers when the mediator can't resolve `did`, minted on this
-/// gateway's `did_domain`. Only a local DID domain explains why: a hosted mediator
-/// can't fetch a document served there.
+/// gateway's `did_domain`. Only a did:web or did:webvh on a local DID domain
+/// explains why, since a hosted mediator likely can't fetch a document served
+/// there, so only that DID gets the did:peer advice.
 fn unresolvable_message(
     did: &str,
     did_domain: &str,
 ) -> String {
-    let advice = if crate::url_validation::is_local_did_domain(did_domain) {
-        "A did:web or did:webvh on localhost or a private address can't be reached by a hosted mediator; use did:peer."
+    let fetched = did.starts_with("did:web:") || did.starts_with("did:webvh:");
+    let advice = if fetched && crate::url_validation::is_local_did_domain(did_domain) {
+        "A did:web or did:webvh on localhost or a local-network address can't be reached by a hosted mediator; use did:peer."
     } else {
         "Check that the DID's host is reachable from the mediator."
     };
@@ -490,9 +492,28 @@ mod tests {
         assert_eq!(
             unresolvable_message("did:web:localhost%3A8451:connection-points:cp", "localhost:8451"),
             "The mediator can't resolve did:web:localhost%3A8451:connection-points:cp: it can't fetch this DID's \
-             document. A did:web or did:webvh on localhost or a private address can't be reached by a hosted \
+             document. A did:web or did:webvh on localhost or a local-network address can't be reached by a hosted \
              mediator; use did:peer."
         );
+    }
+
+    #[test]
+    fn the_unresolvable_message_for_a_did_webvh_on_a_private_did_domain_advises_did_peer() {
+        assert!(
+            unresolvable_message("did:webvh:QmScid:192.168.1.2%3A9000:connection-points:cp", "192.168.1.2:9000")
+                .ends_with("use did:peer.")
+        );
+    }
+
+    #[test]
+    fn the_unresolvable_message_for_a_did_peer_on_a_local_did_domain_stays_neutral() {
+        let message = unresolvable_message("did:peer:2.Vz6Mk", "localhost:8451");
+        assert_eq!(
+            message,
+            "The mediator can't resolve did:peer:2.Vz6Mk: it can't fetch this DID's document. Check that the DID's \
+             host is reachable from the mediator."
+        );
+        assert!(!message.contains("use did:peer"));
     }
 
     #[test]

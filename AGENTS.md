@@ -446,11 +446,14 @@ The Gateways list shows, under a remote gateway's status, when its peer was last
 (`peer_last_seen_at` on `GET /v1/gateways`), apart from this gateway's own mediator link; see
 _Elsewhere_ under remote gateway issuer DIDs in [`www/default/AGENTS.md`](www/default/AGENTS.md).
 
-On a gateway whose DID domain is local (`GET /v1/connection-points/did-methods`), the pairing
-wizards' shared `DidMethodField` starts on did:peer and explains, or disables for a known hosted
-mediator, did:web and did:webvh; a `400 did_method_unreachable` or a `502` unresolvable DID shows
-as an error, not the allow-list step; see _DID method in the pairing wizards_ in
-[`www/default/AGENTS.md`](www/default/AGENTS.md#did-method-in-the-pairing-wizards).
+On a gateway whose DID domain is likely local (`did_host_is_local` on
+`GET /v1/connection-points/did-methods`), the pairing wizards' shared `DidMethodField` starts on
+the `recommended` did:peer and explains did:web and did:webvh. Only on a loopback DID domain
+(`did_host_is_loopback`) does the API refuse them for a hosted mediator, so only there does the
+field disable them for a known hosted one; a `400 did_method_unreachable` or a `502` unresolvable
+DID shows as an error, not the allow-list step; see _DID method in the pairing wizards_ in
+[`www/default/AGENTS.md`](www/default/AGENTS.md#did-method-in-the-pairing-wizards) and
+[`docs/FABRIC.md`](docs/FABRIC.md#did-methods-on-a-local-did-domain).
 
 A Trust Recorder dropped on a Managed Agent → Transit Point arrow is that Transit Point's own,
 saved to `transit.points[i].trust_recorder` with the same panels as the surface's on the
