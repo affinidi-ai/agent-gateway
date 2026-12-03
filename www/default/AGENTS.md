@@ -987,6 +987,8 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
   a secret created in another tab appears without a reload, and after any secret is created in
   place (`announceSecretsChanged`), so every open picker lists it. A read on focus or after a
   create that fails keeps the list on screen; Refresh and **Try again** report a failure as before.
+  A read after a failed or refused one keeps that status until it succeeds, never going back to
+  loading, so **Add secret** and an open dialog stay mounted; **Try again** is disabled while it runs.
 - **Tenant-aware pickers.** A surface's tenant (`tenantId` in `SurfaceMetaContext`, from the stored
   surface's `tenant_id`; `null` is appliance-wide, absent while creating) decides what the credential
   provider pickers (`TargetAuthProviderSelect`, `TransitCredentialBindingSection`,

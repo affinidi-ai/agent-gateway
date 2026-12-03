@@ -125,6 +125,7 @@ const TargetAuthSecretField: React.FC<TargetAuthSecretFieldProps> = ({
             className="btn btn-link btn-sm p-0 align-baseline"
             style={NOTE_STYLE}
             onClick={reload}
+            disabled={refreshing}
             data-testid={`${FIELD_ID}-retry`}
           >
             Try again

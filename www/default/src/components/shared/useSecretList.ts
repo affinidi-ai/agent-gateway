@@ -23,8 +23,10 @@ export function announceSecretsChanged(): void {
  * `announceSecretsChanged` is called, so a secret created in place appears in every picker.
  *
  * `reload` reads the list again on request, keeping the current one on screen while
- * `refreshing`. A refused read reports `denied` and any other failure `failed`; a failed
- * background read (focus or announcement) after a successful one keeps the list it has.
+ * `refreshing`. A refused read reports `denied` and any other failure `failed`, and a read
+ * after either keeps that status until it succeeds, so a picker does not go back to loading
+ * and unmount an open Add secret dialog; a failed background read (focus or announcement)
+ * after a successful one keeps the list it has.
  */
 export function useSecretList(enabled = true): {
   secrets: SecretListEntry[];
@@ -44,8 +46,8 @@ export function useSecretList(enabled = true): {
   useEffect(() => {
     if (!enabled) return;
     let current = true;
-    if (loadedRef.current) setRefreshing(true);
-    else setStatus('loading');
+    setRefreshing(true);
+    setStatus(current => (current === 'idle' ? 'loading' : current));
     apiClient
       .get<SecretListEntry[]>('/secrets/')
       .then(res => {

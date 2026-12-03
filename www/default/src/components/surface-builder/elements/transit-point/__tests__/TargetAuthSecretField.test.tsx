@@ -297,6 +297,56 @@ describe('TargetAuthSecretField', () => {
       expect(onChange).not.toHaveBeenCalled();
     });
 
+    describe('after the list failed to load', () => {
+      async function openDialogAfterFailure() {
+        get.mockRejectedValueOnce(new ApiError('Server error', 500));
+        const onChange = setupField();
+        fireEvent.click(await screen.findByTestId('transit-point-target-auth-secret-add-button'));
+        fireEvent.change(await screen.findByTestId(`${dialog}-name`), {
+          target: { value: 'Partner key' },
+        });
+        return onChange;
+      }
+
+      it('keeps the dialog and what was typed when the window regains focus', async () => {
+        await openDialogAfterFailure();
+        let resolve: (value: { data: typeof secrets }) => void = () => {};
+        get.mockReturnValue(new Promise(r => (resolve = r)));
+        fireEvent.focus(window);
+        await waitFor(() =>
+          expect(screen.getByTestId('transit-point-target-auth-secret-retry')).toBeDisabled()
+        );
+        expect(screen.getByTestId(`${dialog}-name`)).toHaveValue('Partner key');
+
+        await act(async () => resolve({ data: secrets }));
+        expect(screen.getByTestId(`${dialog}-name`)).toHaveValue('Partner key');
+        expect(
+          screen.getByText('Choose mission MCP key (choose_mission_mcp_key)')
+        ).toBeInTheDocument();
+      });
+
+      it('keeps the timeout warning on screen while the list is read again', async () => {
+        await openDialogAfterFailure();
+        fireEvent.change(screen.getByTestId(`${dialog}-value`), { target: { value: 'v' } });
+        post.mockReturnValue(new Promise(() => undefined));
+        get.mockReturnValue(new Promise(() => undefined));
+        jest.useFakeTimers();
+        try {
+          fireEvent.click(screen.getByTestId(`${dialog}-create-button`));
+          await act(async () => {
+            jest.advanceTimersByTime(CREATE_TIMEOUT_MS);
+          });
+        } finally {
+          jest.useRealTimers();
+        }
+
+        expect(await screen.findByTestId(`${dialog}-error`)).toHaveTextContent(
+          'The gateway didn’t answer in time. The secret may have been created'
+        );
+        expect(get.mock.calls.length).toBeGreaterThan(1);
+      });
+    });
+
     it('sends nothing until a name and a value are entered', async () => {
       await openDialog();
       fireEvent.click(screen.getByTestId(`${dialog}-create-button`));
