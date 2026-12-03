@@ -7,10 +7,18 @@
 # --- Test key pairs (generated for unit/BDD tests, not production keys) ---
 # The JWKS fixtures depend on each key's fixed public component, so the keys
 # are kept in source rather than generated at runtime.
+src/auth/oidc/test_support.rs:private-key:33
+src/auth/oidc/test_support.rs:private-key:42
 src/component_tests/helpers/jwt.rs:private-key:9
 src/jwt_bearer/validator.rs:private-key:259
 src/source_auth/middleware.rs:private-key:1366
+tests/bdd_support/dashboard_op.rs:private-key:33
 tests/bdd_support/jwt.rs:private-key:7
+
+# --- Sign-in test fixture: an ID token made for the session tests ---
+# The session tests store an ID token for a made-up user of idp.example.com. No
+# identity provider issued it.
+src/auth/session.rs:jwt:1221
 
 # --- Redaction test fixtures: inputs must look like secrets ---
 # The log redactor tests feed secret-shaped strings through the JWT and PEM
@@ -40,3 +48,16 @@ src/server/websocket.rs:generic-api-key:721
 # a public identifier and this one stands for no key at all.
 tests/surface_bdd/steps/given.rs:generic-api-key:3939
 tests/surface_bdd/steps/given.rs:generic-api-key:3940
+# The trust registry tests name a registry by a did:key, a DID method the
+# gateway cannot vet there. It is a public identifier.
+src/trust_registries/communication.rs:generic-api-key:4861
+src/trust_registries/communication.rs:generic-api-key:4873
+src/trust_registries/transport.rs:generic-api-key:682
+tests/features/surface/trust_registry_admin_did.feature:generic-api-key:20
+www/default/src/components/trust-registry/__tests__/EnterOobUrlStep.test.tsx:generic-api-key:40
+
+# --- Trace context test vectors: trace IDs, not keys ---
+# The vectors carry made-up W3C trace IDs, which are random hex strings.
+tests/fixtures/trace_context/trace-context-vectors.json:generic-api-key:171
+tests/fixtures/trace_context/trace-context-vectors.json:generic-api-key:172
+tests/fixtures/trace_context/trace-context-vectors.json:generic-api-key:173

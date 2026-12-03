@@ -47,7 +47,8 @@ Exit codes: `0` pass, `1` failure, `2` invalid options or precondition not met
 (another run in progress, missing tool, `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS`
 set when Cargo runs, a binary path that is not an executable file, port in use,
 binary that does not admit `2026-07-28`), `3` the pinned suite or reference server could
-not be fetched, `130` interrupted (SIGINT), `143` terminated (SIGTERM).
+not be fetched, `129` hung up (SIGHUP, such as a closed terminal), `130` interrupted (SIGINT),
+`143` terminated (SIGTERM).
 
 ## What a run does
 
@@ -62,7 +63,10 @@ not be fetched, `130` interrupted (SIGINT), `143` terminated (SIGTERM).
    taken after preflight: each step checks its ports again before starting the
    process that listens on them and fails if that process has exited once they
    accept connections. The harness never stops a process it did not start. The
-   previous run's outputs are removed only after every check passes.
+   previous run's outputs are removed only after every check passes. The lock,
+   the port checks, the stopping of started processes, the summary and the exit
+   on a signal live in `scripts/_conformance-harness.sh`, which the A2A
+   conformance harness uses too.
 2. **Pinned dependencies.** `npm ci` here installs the exact suite version in
    `package-lock.json`. The reference server is fetched by commit into
    `target/mcp-conformance/reference/`, verified with `git rev-parse`, and
