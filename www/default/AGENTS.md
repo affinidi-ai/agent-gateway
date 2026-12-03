@@ -975,8 +975,12 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
   the list includes it, and the Metadata Injection menu mounts **Add secret** in one place, so
   the dialog survives the list arriving. While it is open, no key reaches a
   `window` listener, so the page's shortcuts (Cmd/Ctrl+S, undo, the canvas keys) never act
-  behind it, and Cmd/Ctrl+S creates the secret. Without `secrets.edit` the picker says "Ask an
-  administrator to add one." (`<testId>-denied`) in place of **Add secret**. Test ids:
+  behind it, and Cmd/Ctrl+S creates the secret. At the `secrets.secret` limit **Add secret** shows
+  the limit balloon instead of the dialog (`useLimitGuard`, as on the Secrets page), and the limits
+  are read again after a create. Without `secrets.edit` the picker says "Ask an
+  administrator to add one." (`<testId>-denied`) in place of **Add secret**; the Transit Point
+  target picker leaves that out while the list is refused, since its own `-denied` line already
+  says to ask an administrator. Test ids:
   `transit-point-target-auth-secret-add-button`, `transit-point-caller-auth-add-secret-button`,
   `caller-auth-add-secret-button`, `managed-agent-auth-add-secret-button`,
   `managed-agent-response-auth-add-secret-button` and `custom-metadata-add-secret-button`; the
@@ -985,7 +989,14 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
 - **Secret lists.** The pickers above read the secrets store through one hook,
   `components/shared/useSecretList.ts`. Each list is read again when the window regains focus, so
   a secret created in another tab appears without a reload, and after any secret is created in
-  place (`announceSecretsChanged`), so every open picker lists it. A read on focus or after a
+  place (`announceSecretsChanged`), so every open picker lists it. The created secret is added to
+  each open list at once, before that read answers, so the picker that selects it never shows it as
+  not found. The words before **Add secret** in the Caller Context and Managed Agent target
+  pickers come from `_shared/SecretListLead.tsx`: "No secrets configured yet." only for a list
+  that was read and is empty, "Couldn’t load secrets." with **Try again** for a failed read and
+  "You don’t have access to secrets." for a refused one (test ids `caller-auth-secret-` and
+  `managed-agent-target-auth-secret-` with `load-error`, `retry` and `denied`); Caller Context
+  marks a stored secret "(not found)" only once the list was read. A read on focus or after a
   create that fails keeps the list on screen; Refresh and **Try again** report a failure as before.
   A read after a failed or refused one keeps that status until it succeeds, never going back to
   loading, so **Add secret** and an open dialog stay mounted; **Try again** is disabled while it runs.

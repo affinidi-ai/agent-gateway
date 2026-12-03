@@ -3,12 +3,21 @@ import { MemoryRouter } from 'react-router-dom';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import '@testing-library/jest-dom';
 import CallerAuthMethodFields from '../CallerAuthMethodFields';
-import { apiClient } from '../../../../../api';
+import { ApiError, apiClient } from '../../../../../api';
 
-jest.mock('../../../../../api', () => ({
-  apiClient: { get: jest.fn(), post: jest.fn(), fetch: jest.fn() },
-  ApiError: class ApiError extends Error {},
-}));
+jest.mock('../../../../../api', () => {
+  class MockApiError extends Error {
+    readonly status: number;
+    constructor(message: string, status: number) {
+      super(message);
+      this.status = status;
+    }
+  }
+  return {
+    apiClient: { get: jest.fn(), post: jest.fn(), fetch: jest.fn() },
+    ApiError: MockApiError,
+  };
+});
 
 jest.mock('../../../../../context/PermissionsContext', () => ({
   useOptionalPermissions: () => ({ hasPermission: () => true }),
@@ -28,12 +37,12 @@ beforeEach(() => {
   post.mockReset();
 });
 
-function setupFields() {
+function setupFields(config: Record<string, unknown> = {}) {
   const updateField = jest.fn();
   render(
     <MemoryRouter>
       <CallerAuthMethodFields
-        config={{ method_type: 'api_key' }}
+        config={{ method_type: 'api_key', ...config }}
         updateField={updateField}
         updateFields={jest.fn()}
         protocol="mcp"
@@ -65,4 +74,41 @@ test('creates an API key secret in place and picks it for the method', async () 
     expect.objectContaining({ secret_id: 'sales_agent_keys', secret_type: 'ApiKey' })
   );
   expect(post.mock.calls[0][1]).not.toHaveProperty('tenant_id');
+});
+
+test('says the list could not be read, never that no secret exists, and reads it again', async () => {
+  get.mockImplementation((path: string) =>
+    path === '/secrets/'
+      ? Promise.reject(new ApiError('Server error', 500))
+      : Promise.resolve({ data: {} })
+  );
+  setupFields({ api_key_secret_id: 'agent_keys' });
+  expect(await screen.findByTestId('caller-auth-secret-load-error')).toHaveTextContent(
+    'Couldn’t load secrets.'
+  );
+  expect(screen.queryByText(/No secrets configured yet/)).toBeNull();
+  expect(screen.queryByText(/not found/)).toBeNull();
+  expect(screen.getByTestId('caller-auth-add-secret-button')).toBeInTheDocument();
+
+  get.mockImplementation((path: string) =>
+    Promise.resolve({
+      data: path === '/secrets/' ? [{ id: '1', name: 'Agent keys', secret_id: 'agent_keys' }] : {},
+    })
+  );
+  fireEvent.click(screen.getByTestId('caller-auth-secret-retry'));
+  expect(await screen.findByText('Agent keys')).toBeInTheDocument();
+  expect(screen.queryByTestId('caller-auth-secret-load-error')).toBeNull();
+});
+
+test('says the user has no access to secrets when the list is refused', async () => {
+  get.mockImplementation((path: string) =>
+    path === '/secrets/'
+      ? Promise.reject(new ApiError('Forbidden', 403))
+      : Promise.resolve({ data: {} })
+  );
+  setupFields();
+  expect(await screen.findByTestId('caller-auth-secret-denied')).toHaveTextContent(
+    'You don’t have access to secrets.'
+  );
+  expect(screen.queryByText(/No secrets configured yet/)).toBeNull();
 });

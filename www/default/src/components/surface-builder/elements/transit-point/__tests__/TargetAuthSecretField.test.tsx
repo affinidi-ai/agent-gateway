@@ -191,6 +191,17 @@ describe('TargetAuthSecretField', () => {
     expect(screen.getByTestId('transit-point-target-auth-secret-add-button')).toBeInTheDocument();
   });
 
+  it('says only once to ask an administrator when the user may neither view nor add secrets', async () => {
+    mockCanEditSecrets = false;
+    get.mockRejectedValue(new ApiError('Forbidden', 403));
+    setupField();
+    expect(await screen.findByTestId('transit-point-target-auth-secret-denied')).toHaveTextContent(
+      'You don’t have access to secrets. Ask an administrator.'
+    );
+    expect(screen.queryByTestId('transit-point-target-auth-secret-add-button-denied')).toBeNull();
+    expect(screen.getAllByText(/Ask an administrator/)).toHaveLength(1);
+  });
+
   it('shows the save error it is given', async () => {
     get.mockResolvedValue({ data: secrets });
     setupField({ error: 'Pick the secret whose value authenticates this Transit Point.' });
@@ -241,6 +252,43 @@ describe('TargetAuthSecretField', () => {
       });
       await waitFor(() => expect(screen.queryByTestId(dialog)).toBeNull());
       expect(await screen.findByText('Billing token (billing_token)')).toBeInTheDocument();
+    });
+
+    it('lists the created secret at once, never as not found, while the list is read again', async () => {
+      const onChange = jest.fn();
+      get.mockResolvedValue({ data: secrets });
+      function Picker() {
+        const [value, setValue] = React.useState('');
+        return (
+          <SurfaceMetaProvider value={{ tenantId: 'acme' } as unknown as SurfaceMetaValue}>
+            <TargetAuthSecretField
+              value={value}
+              onChange={next => {
+                onChange(next);
+                setValue(next);
+              }}
+            />
+          </SurfaceMetaProvider>
+        );
+      }
+      render(<Picker />);
+      fireEvent.click(await screen.findByTestId('transit-point-target-auth-secret-add-button'));
+      fireEvent.change(await screen.findByTestId(`${dialog}-name`), {
+        target: { value: 'Billing token' },
+      });
+      fireEvent.change(screen.getByTestId(`${dialog}-value`), { target: { value: 'v' } });
+      post.mockResolvedValue({
+        data: { id: '5', name: 'Billing token', secret_id: 'billing_token', tenant_id: 'acme' },
+      });
+      get.mockReturnValue(new Promise(() => undefined));
+      fireEvent.click(screen.getByTestId(`${dialog}-create-button`));
+
+      await waitFor(() =>
+        expect(screen.getByTestId('transit-point-target-auth-secret')).toHaveValue('billing_token')
+      );
+      expect(onChange).toHaveBeenCalledWith('billing_token');
+      expect(screen.getByText('Billing token (billing_token)')).toBeInTheDocument();
+      expect(screen.queryByTestId('transit-point-target-auth-secret-missing')).toBeNull();
     });
 
     it('keeps the dialog open with the gateway message when creation is refused', async () => {

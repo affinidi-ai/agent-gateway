@@ -1,0 +1,44 @@
+import React from 'react';
+import type { SecretListStatus } from '../../../shared/useSecretList';
+
+interface SecretListLeadProps {
+  status: SecretListStatus;
+  /** How many secrets the picker offers. */
+  count: number;
+  onRetry: () => void;
+  /** Prefix of the `-load-error`, `-retry` and `-denied` test ids. */
+  testId: string;
+}
+
+/**
+ * The words in front of **Add secret** under a secret picker: whether no secret exists yet, or
+ * the list could not be read (with Try again) or was refused. A failed or refused list is never
+ * reported as empty.
+ */
+const SecretListLead: React.FC<SecretListLeadProps> = ({ status, count, onRetry, testId }) => {
+  if (status === 'ready') {
+    return <>{count === 0 ? 'No secrets configured yet. ' : 'Don’t see the one you need? '}</>;
+  }
+  if (status === 'failed') {
+    return (
+      <span data-testid={`${testId}-load-error`}>
+        Couldn’t load secrets.{' '}
+        <button
+          type="button"
+          className="btn btn-link p-0 align-baseline border-0"
+          style={{ fontSize: 'inherit' }}
+          onClick={onRetry}
+          data-testid={`${testId}-retry`}
+        >
+          Try again
+        </button>{' '}
+      </span>
+    );
+  }
+  if (status === 'denied') {
+    return <span data-testid={`${testId}-denied`}>You don’t have access to secrets. </span>;
+  }
+  return null;
+};
+
+export default SecretListLead;

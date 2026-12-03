@@ -11,7 +11,11 @@ import { Link } from '../components/shared/Link';
 import { DOCS_URL } from '../config/docs';
 import { useSafeNavigate } from '../hooks/useSafeNavigate';
 import { KNOWN_SECRET_TAGS } from '../utils/secretTags';
-import { DEFAULT_SECRET_TYPES, generateSecretValue as newSecretValue } from '../utils/secretForm';
+import {
+  DEFAULT_SECRET_TYPES,
+  generateSecretValue as newSecretValue,
+  loadSecretTypes,
+} from '../utils/secretForm';
 
 interface Secret {
   id: string;
@@ -33,28 +37,6 @@ interface SecretListItem {
   tags: string[];
   created_at: string;
   updated_at: string;
-}
-
-interface LLMProvider {
-  name: string;
-  enum_value: string;
-  [key: string]: any;
-}
-
-interface GatewayConfig {
-  pipes?: {
-    paths?: Array<{ id: string; name: string; prefix: string }>;
-    llm?: {
-      paths?: Array<{ id: string; name: string; prefix: string }>;
-      providers?: LLMProvider[];
-    };
-    mcp_proxies?: {
-      paths?: Array<{ id: string; name: string; prefix: string }>;
-    };
-  };
-  secrets?: {
-    secret_types?: string[];
-  };
 }
 
 const EditSecretPage: React.FC = () => {
@@ -94,25 +76,16 @@ const EditSecretPage: React.FC = () => {
       formData.secret_type !== (secretData.secret_type || 'General') ||
       formData.tags.join('\n') !== (secretData.tags || []).join('\n'));
 
-  // Fetch gateway configuration to get available secret types
   useEffect(() => {
-    const fetchGatewayConfig = async () => {
-      try {
-        const response = await apiClient.get('/gateway/config');
-        const config: GatewayConfig = response.data;
-
-        if (config.secrets?.secret_types && config.secrets.secret_types.length > 0) {
-          setAvailableSecretTypes(config.secrets.secret_types);
-        }
-      } catch (err) {
-        console.error('Failed to fetch gateway config:', err);
-        // Keep default types if config fetch fails
-      } finally {
-        setConfigLoading(false);
-      }
+    let current = true;
+    loadSecretTypes().then(types => {
+      if (!current) return;
+      setAvailableSecretTypes(types);
+      setConfigLoading(false);
+    });
+    return () => {
+      current = false;
     };
-
-    fetchGatewayConfig();
   }, []);
 
   // Load tags already used across secrets, to offer as click-to-add suggestions

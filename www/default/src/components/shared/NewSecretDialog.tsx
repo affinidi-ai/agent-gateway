@@ -101,7 +101,10 @@ export const NewSecretDialog: React.FC<NewSecretDialogProps> = ({
       });
       const response = await orTimeout(request);
       if (response === TIMED_OUT) {
-        request.then(announceSecretsChanged, () => undefined);
+        request.then(
+          late => announceSecretsChanged(late.data),
+          () => undefined
+        );
         announceSecretsChanged();
         setError(
           'The gateway didn’t answer in time. The secret may have been created, so check the list before you try again.'
@@ -110,7 +113,7 @@ export const NewSecretDialog: React.FC<NewSecretDialogProps> = ({
         return;
       }
       setValue('');
-      announceSecretsChanged();
+      announceSecretsChanged(response.data);
       showToast('success', `Secret "${response.data.name}" created`);
       onCreated(response.data);
       onClose();

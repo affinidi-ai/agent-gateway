@@ -4,7 +4,7 @@ import { SecretOptions, type SecretOption } from '../../../shared/SecretOptions'
 import { useSecretList } from '../../../shared/useSecretList';
 import { splitByTenant } from '../../../../utils/tenantScope';
 import { useSurfaceTenant } from '../../SurfaceMetaContext';
-import AddSecretAction from '../_shared/AddSecretAction';
+import AddSecretAction, { useCanCreateSecrets } from '../_shared/AddSecretAction';
 
 const FIELD_ID = 'transit-point-target-auth-secret';
 const NOTE_STYLE = { fontSize: '10px' };
@@ -32,6 +32,7 @@ const TargetAuthSecretField: React.FC<TargetAuthSecretFieldProps> = ({
 }) => {
   const ownerTenant = useSurfaceTenant();
   const { secrets, status, refreshing, reload } = useSecretList();
+  const canCreate = useCanCreateSecrets();
   const ready = status === 'ready';
   const { offered, outside } = splitByTenant(secrets, ownerTenant);
   const missing = ready && value !== '' && !secrets.some(secret => secret.secret_id === value);
@@ -102,7 +103,7 @@ const TargetAuthSecretField: React.FC<TargetAuthSecretFieldProps> = ({
           {outsideTenantMessage(outsideChoice)}
         </Form.Text>
       )}
-      {status !== 'loading' && (
+      {status !== 'loading' && (status !== 'denied' || canCreate) && (
         <Form.Text className="text-muted d-block" style={NOTE_STYLE}>
           {ready &&
             (offered.length === 0 ? 'No secrets configured yet. ' : 'Don’t see the one you need? ')}

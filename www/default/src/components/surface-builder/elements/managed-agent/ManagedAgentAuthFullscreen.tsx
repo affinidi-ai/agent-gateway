@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { useSecretList } from '../../../shared/useSecretList';
 import type { ConfigPanelProps } from '../types';
 import AddSecretAction, { secretTypeForAuthType } from '../_shared/AddSecretAction';
+import SecretListLead from '../_shared/SecretListLead';
 import TargetAuthProviderSelect from '../_shared/TargetAuthProviderSelect';
 import TargetAuthProblemNotice from '../_shared/TargetAuthProblemNotice';
 import { managedAgentTargetAuthProblems } from './targetAuth';
@@ -32,7 +33,7 @@ const ManagedAgentAuthFullscreen: React.FC<ConfigPanelProps> = ({
 }) => {
   const authType: AuthType = (config.target_auth_type as AuthType) || 'bearer';
   const source = config.target_auth_source === 'provider' ? 'provider' : 'secret';
-  const { secrets, status: secretsStatus } = useSecretList();
+  const { secrets, status: secretsStatus, reload: reloadSecrets } = useSecretList();
   const loadingSecrets = secretsStatus === 'loading';
   const selectedSecretUnlisted =
     !!config.target_auth_secret_id &&
@@ -206,9 +207,12 @@ const ManagedAgentAuthFullscreen: React.FC<ConfigPanelProps> = ({
             </small>
             {!loadingSecrets && (
               <div className="form-text">
-                {secrets.length === 0
-                  ? 'No secrets configured yet. '
-                  : "Don't see the one you need? "}
+                <SecretListLead
+                  status={secretsStatus}
+                  count={secrets.length}
+                  onRetry={reloadSecrets}
+                  testId="managed-agent-target-auth-secret"
+                />
                 <AddSecretAction
                   testId="managed-agent-auth-add-secret-button"
                   secretType={secretTypeForAuthType(authType)}

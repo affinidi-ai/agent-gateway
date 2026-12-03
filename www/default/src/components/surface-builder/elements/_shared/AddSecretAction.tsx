@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { useOptionalPermissions } from '../../../../context/PermissionsContext';
+import { useLimitGuard } from '../../../../hooks/useLimitGuard';
 import { NewSecretDialog } from '../../../shared/NewSecretDialog';
 import { useOptionalSurfaceMeta } from '../../SurfaceMetaContext';
 
@@ -19,14 +20,21 @@ export function secretTypeForAuthType(authType: unknown): string {
   return 'General';
 }
 
+/** Whether the user may create a secret (`secrets.edit`). */
+export function useCanCreateSecrets(): boolean {
+  return useOptionalPermissions()?.hasPermission('secrets.edit') ?? false;
+}
+
 /**
  * **Add secret** for a Surface Builder secret picker: opens `NewSecretDialog` in place, creates
- * the secret in the surface's tenant and hands its id back. Without `secrets.edit` it says who
- * can add one instead.
+ * the secret in the surface's tenant and hands its id back. At the secret limit it shows the
+ * limit balloon instead, as the Secrets page does. Without `secrets.edit` it says who can add
+ * one instead.
  */
 const AddSecretAction: React.FC<AddSecretActionProps> = ({ testId, secretType, onCreated }) => {
-  const canCreate = useOptionalPermissions()?.hasPermission('secrets.edit') ?? false;
+  const canCreate = useCanCreateSecrets();
   const tenantId = useOptionalSurfaceMeta()?.tenantId;
+  const { guard, balloonNode, refreshLimits } = useLimitGuard();
   const [open, setOpen] = useState(false);
 
   if (!canCreate) {
@@ -39,17 +47,21 @@ const AddSecretAction: React.FC<AddSecretActionProps> = ({ testId, secretType, o
         type="button"
         className="btn btn-link p-0 align-baseline border-0"
         style={{ fontSize: 'inherit' }}
-        onClick={() => setOpen(true)}
+        onClick={e => guard('secrets.secret', () => setOpen(true), e)}
         data-testid={testId}
       >
         Add secret
       </button>
+      {balloonNode}
       {open && (
         <NewSecretDialog
           testId={`${testId}-dialog`}
           secretType={secretType}
           tenantId={tenantId}
-          onCreated={secret => onCreated(secret.secret_id)}
+          onCreated={secret => {
+            onCreated(secret.secret_id);
+            refreshLimits();
+          }}
           onClose={() => setOpen(false)}
         />
       )}

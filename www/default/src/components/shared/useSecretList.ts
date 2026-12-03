@@ -10,11 +10,21 @@ export interface SecretListEntry extends SecretOption {
 
 export type SecretListStatus = 'idle' | 'loading' | 'ready' | 'failed' | 'denied';
 
-const listeners = new Set<() => void>();
+const listeners = new Set<(created?: SecretListEntry) => void>();
 
-/** Tells every mounted secret list that the secrets changed, so each one reads them again. */
-export function announceSecretsChanged(): void {
-  listeners.forEach(listener => listener());
+/**
+ * Tells every mounted secret list that the secrets changed, so each one reads them again. A
+ * `created` secret is added to each list at once, so a picker that selects it never shows it as
+ * missing while the list is read.
+ */
+export function announceSecretsChanged(created?: SecretListEntry): void {
+  listeners.forEach(listener => listener(created));
+}
+
+function withCreated(list: SecretListEntry[], created?: SecretListEntry): SecretListEntry[] {
+  if (!created || typeof created.secret_id !== 'string') return list;
+  if (list.some(secret => secret.secret_id === created.secret_id)) return list;
+  return [...list, created];
 }
 
 /**
@@ -78,11 +88,15 @@ export function useSecretList(enabled = true): {
     if (!enabled) return;
     const reloadQuietly = () =>
       setRequest(previous => ({ count: previous.count + 1, quiet: true }));
+    const onChanged = (created?: SecretListEntry) => {
+      if (created) setSecrets(list => withCreated(list, created));
+      reloadQuietly();
+    };
     window.addEventListener('focus', reloadQuietly);
-    listeners.add(reloadQuietly);
+    listeners.add(onChanged);
     return () => {
       window.removeEventListener('focus', reloadQuietly);
-      listeners.delete(reloadQuietly);
+      listeners.delete(onChanged);
     };
   }, [enabled]);
 
