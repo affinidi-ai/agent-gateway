@@ -11,11 +11,12 @@ interface SecretListLeadProps {
 }
 
 /**
- * The words in front of **Add secret** under a secret picker: whether no secret exists yet, or
- * the list could not be read (with Try again) or was refused. A failed or refused list is never
- * reported as empty.
+ * The words in front of **Add secret** under a secret picker: that the list is loading, that no
+ * secret exists yet, or that the list could not be read (with Try again) or was refused. A
+ * failed or refused list is never reported as empty.
  */
 const SecretListLead: React.FC<SecretListLeadProps> = ({ status, count, onRetry, testId }) => {
+  if (status === 'loading') return <>Loading secrets… </>;
   if (status === 'ready') {
     return <>{count === 0 ? 'No secrets configured yet. ' : 'Don’t see the one you need? '}</>;
   }

@@ -21,6 +21,22 @@ export function announceSecretsChanged(created?: SecretListEntry): void {
   listeners.forEach(listener => listener(created));
 }
 
+let sharedRead: Promise<{ data: SecretListEntry[] }> | null = null;
+
+/**
+ * One `GET /secrets/` for every list that starts a read in the same pass, such as all the open
+ * pickers on a window focus. A read started later, such as the one after a create, is a new one.
+ */
+function readSecrets(): Promise<{ data: SecretListEntry[] }> {
+  if (!sharedRead) {
+    sharedRead = apiClient.get<SecretListEntry[]>('/secrets/');
+    Promise.resolve().then(() => {
+      sharedRead = null;
+    });
+  }
+  return sharedRead;
+}
+
 function withCreated(list: SecretListEntry[], created?: SecretListEntry): SecretListEntry[] {
   if (!created || typeof created.secret_id !== 'string') return list;
   if (list.some(secret => secret.secret_id === created.secret_id)) return list;
@@ -58,8 +74,7 @@ export function useSecretList(enabled = true): {
     let current = true;
     setRefreshing(true);
     setStatus(current => (current === 'idle' ? 'loading' : current));
-    apiClient
-      .get<SecretListEntry[]>('/secrets/')
+    readSecrets()
       .then(res => {
         if (!current) return;
         loadedRef.current = true;

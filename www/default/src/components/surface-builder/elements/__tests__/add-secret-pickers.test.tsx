@@ -4,6 +4,7 @@ import '@testing-library/jest-dom';
 import ManagedAgentAuthFullscreen from '../managed-agent/ManagedAgentAuthFullscreen';
 import ResponseAuthSection from '../managed-agent/ResponseAuthSection';
 import TransitCallerSection from '../transit-point/TransitCallerSection';
+import CustomMetadataPanel from '../custom-metadata/CustomMetadataPanel';
 import { SurfaceMetaProvider } from '../../SurfaceMetaContext';
 import { ApiError, apiClient } from '../../../../api';
 
@@ -178,5 +179,109 @@ describe('Add secret on a Transit Point caller API key', () => {
     );
     await waitFor(() => expect(latest.source_auth.secret_id).toBe(secretId));
     expect(latest.source_auth.type).toBe('api_key');
+  });
+});
+
+const secretReads = () => get.mock.calls.filter(([path]) => path === '/secrets/').length;
+
+describe('reading the secret list', () => {
+  it('sends one read for every picker open at once, also on a window focus', async () => {
+    render(
+      <>
+        <ManagedAgentAuthFullscreen
+          node={{ id: 'a', type: 'target', label: 'A', configured: true } as any}
+          config={{ ...targetAuth, target_auth_type: 'bearer' }}
+          updateField={jest.fn()}
+          updateFields={jest.fn()}
+        />
+        <ResponseAuthSection
+          endpoint="https://agent.example.com"
+          value={{ api_key: { header_name: 'X-Agent-Key', secret_id: '' } }}
+          onChange={jest.fn()}
+        />
+      </>
+    );
+    await waitFor(() => expect(secretReads()).toBe(1));
+    fireEvent.focus(window);
+    await waitFor(() => expect(secretReads()).toBe(2));
+  });
+
+  it('offers Add secret while the list is still loading', () => {
+    get.mockReturnValue(new Promise(() => undefined));
+    setupManagedAgent({ ...targetAuth, target_auth_type: 'bearer' });
+    expect(screen.getByText(/Loading secrets…/)).toBeInTheDocument();
+    expect(screen.getByTestId('managed-agent-auth-add-secret-button')).toBeInTheDocument();
+  });
+});
+
+describe('a secret list that cannot be read', () => {
+  beforeEach(() => {
+    get.mockImplementation((path: string) =>
+      path === '/secrets/'
+        ? Promise.reject(new ApiError('Server error', 500))
+        : Promise.resolve({ data: [] })
+    );
+  });
+
+  it('is reported, not called empty, by the Response Authentication picker', async () => {
+    render(
+      <ResponseAuthSection
+        endpoint="https://agent.example.com"
+        value={{ api_key: { header_name: 'X-Agent-Key', secret_id: '' } }}
+        onChange={jest.fn()}
+      />
+    );
+    expect(
+      await screen.findByTestId('managed-agent-response-auth-secret-load-error')
+    ).toHaveTextContent('Couldn’t load secrets.');
+    expect(screen.queryByText(/No secrets configured yet/)).toBeNull();
+  });
+
+  it('is reported, not called empty, by the Transit Point caller key picker', async () => {
+    render(
+      <SurfaceMetaProvider value={{ surfaceId: 'surface-1' } as any}>
+        <TransitCallerSection
+          config={{
+            id: 'tp',
+            require_transit_token: false,
+            source_auth: {
+              type: 'api_key',
+              extraction: { source: 'http_header', field: 'X-API-Key' },
+              secret_id: '',
+            },
+          }}
+          alias="crm"
+          updateField={jest.fn()}
+          updateFields={jest.fn()}
+        />
+      </SurfaceMetaProvider>
+    );
+    expect(
+      await screen.findByTestId('transit-point-caller-auth-secret-load-error')
+    ).toHaveTextContent('Couldn’t load secrets.');
+    expect(screen.getByTestId('transit-point-caller-auth-add-secret-button')).toBeInTheDocument();
+  });
+
+  it('is reported, not called empty, by the Metadata Injection menu', async () => {
+    render(
+      <CustomMetadataPanel
+        {...({
+          node: { id: 'custom-metadata', type: 'custom-metadata', label: 'M', configured: true },
+          config: { entries: [{ key: 'x-key', value: '', target: 'header' }] },
+          updateField: jest.fn(),
+          updateFields: jest.fn(),
+          protocol: 'a2a',
+          allNodes: [],
+        } as any)}
+      />
+    );
+    fireEvent.click(screen.getByTitle('Select secret'));
+    expect(await screen.findByTestId('custom-metadata-secret-load-error')).toHaveTextContent(
+      'Couldn’t load secrets.'
+    );
+    expect(screen.queryByText(/No secrets configured yet/)).toBeNull();
+    get.mockResolvedValue({ data: [{ id: '1', name: 'Partner key', secret_id: 'partner_key' }] });
+    fireEvent.click(screen.getByTestId('custom-metadata-secret-retry'));
+    expect(await screen.findByText('Partner key')).toBeInTheDocument();
   });
 });

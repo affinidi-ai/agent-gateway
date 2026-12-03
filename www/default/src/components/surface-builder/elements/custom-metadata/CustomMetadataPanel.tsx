@@ -6,10 +6,11 @@ import type { ConfigPanelProps } from '../types';
 import { splitByTenant } from '../../../../utils/tenantScope';
 import { useSurfaceTenant } from '../../SurfaceMetaContext';
 import AddSecretAction from '../_shared/AddSecretAction';
+import SecretListLead from '../_shared/SecretListLead';
 
 const CustomMetadataPanel: React.FC<ConfigPanelProps> = ({ config, updateField, node }) => {
   const entries: Array<{ key: string; value: string; target?: string }> = config.entries || [];
-  const { secrets: allSecrets, status: secretsStatus } = useSecretList();
+  const { secrets: allSecrets, status: secretsStatus, reload: reloadSecrets } = useSecretList();
   const secrets = splitByTenant(allSecrets, useSurfaceTenant()).offered;
   const [openSecretsIdx, setOpenSecretsIdx] = useState<number | null>(null);
 
@@ -148,11 +149,12 @@ const CustomMetadataPanel: React.FC<ConfigPanelProps> = ({ config, updateField, 
               )}
               <li>
                 <span className="dropdown-item-text text-muted" style={{ fontSize: '11px' }}>
-                  {secretsStatus === 'loading'
-                    ? 'Loading secrets… '
-                    : secrets.length === 0
-                      ? 'No secrets configured yet. '
-                      : 'Don’t see the one you need? '}
+                  <SecretListLead
+                    status={secretsStatus}
+                    count={secrets.length}
+                    onRetry={reloadSecrets}
+                    testId="custom-metadata-secret"
+                  />
                   {addSecret(idx)}
                 </span>
               </li>

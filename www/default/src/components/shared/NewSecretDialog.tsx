@@ -53,6 +53,8 @@ export const NewSecretDialog: React.FC<NewSecretDialogProps> = ({
   const [value, setValue] = useState('');
   const [reveal, setReveal] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [unanswered, setUnanswered] = useState(false);
+  const [lateCreated, setLateCreated] = useState<string | null>(null);
   const [error, setError] = useState('');
   const formRef = useRef<HTMLFormElement>(null);
 
@@ -84,7 +86,7 @@ export const NewSecretDialog: React.FC<NewSecretDialogProps> = ({
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (saving) return;
+    if (saving || unanswered) return;
     if (!name.trim()) return setError('Enter a name for the secret.');
     if (!effectiveId.trim()) return setError('Enter a secret ID.');
     if (!value.trim()) return setError('Enter the secret value.');
@@ -102,12 +104,20 @@ export const NewSecretDialog: React.FC<NewSecretDialogProps> = ({
       const response = await orTimeout(request);
       if (response === TIMED_OUT) {
         request.then(
-          late => announceSecretsChanged(late.data),
-          () => undefined
+          late => {
+            announceSecretsChanged(late.data);
+            setError('');
+            setLateCreated(late.data.name);
+          },
+          (err: unknown) => {
+            setUnanswered(false);
+            setError(getErrorMessage(err, 'Couldn’t create the secret.'));
+          }
         );
         announceSecretsChanged();
+        setUnanswered(true);
         setError(
-          'The gateway didn’t answer in time. The secret may have been created, so check the list before you try again.'
+          'The gateway didn’t answer in time. The secret may still be created, so Create stays off until it answers. You can close this dialog.'
         );
         setSaving(false);
         return;
@@ -141,6 +151,12 @@ export const NewSecretDialog: React.FC<NewSecretDialogProps> = ({
           {error && (
             <Alert variant="danger" className="py-2 small" data-testid={`${testId}-error`}>
               {error}
+            </Alert>
+          )}
+          {lateCreated !== null && (
+            <Alert variant="success" className="py-2 small" data-testid={`${testId}-created`}>
+              The gateway has now created &quot;{lateCreated}&quot;. Close this dialog and pick it
+              from the list.
             </Alert>
           )}
           <Form.Group className="mb-3" controlId={`${testId}-name`}>
@@ -251,7 +267,7 @@ export const NewSecretDialog: React.FC<NewSecretDialogProps> = ({
           <Button
             type="submit"
             variant="primary"
-            disabled={saving}
+            disabled={saving || unanswered}
             data-testid={`${testId}-create-button`}
           >
             {saving && <Spinner size="sm" className="me-2" aria-hidden="true" />}

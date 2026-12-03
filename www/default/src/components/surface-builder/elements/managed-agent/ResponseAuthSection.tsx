@@ -5,6 +5,7 @@ import { AppButton } from '../../../shared/AppButton';
 import InfoBanner from '../../../shared/InfoBanner';
 import AddResourceLink from '../../../shared/AddResourceLink';
 import AddSecretAction from '../_shared/AddSecretAction';
+import SecretListLead from '../_shared/SecretListLead';
 import { deepLinks } from '../../../../utils/deepLinks';
 import type { CertificateKind, MtlsTrust } from '../../../../types';
 import { useOptionalSurfaceMeta } from '../../SurfaceMetaContext';
@@ -44,7 +45,11 @@ const ResponseAuthSection: React.FC<Props> = ({ endpoint, value, onChange }) => 
   const variant = meta?.activeVariantAlias;
   const method: ResponseAuthMethod = responseAuthMethod(value);
   const https = isHttpsTarget(endpoint);
-  const { secrets } = useApiKeySecrets(method === 'api_key');
+  const {
+    secrets,
+    status: secretsStatus,
+    reload: reloadSecrets,
+  } = useApiKeySecrets(method === 'api_key');
   const {
     certificates,
     loaded: certificatesLoaded,
@@ -193,6 +198,12 @@ const ResponseAuthSection: React.FC<Props> = ({ endpoint, value, onChange }) => 
               ))}
             </Form.Select>
             <Form.Text className="text-muted d-block" style={{ fontSize: '10px' }}>
+              <SecretListLead
+                status={secretsStatus}
+                count={secrets.length}
+                onRetry={reloadSecrets}
+                testId={`${T}-secret`}
+              />
               <AddSecretAction
                 testId={`${T}-add-secret-button`}
                 secretType="ApiKey"

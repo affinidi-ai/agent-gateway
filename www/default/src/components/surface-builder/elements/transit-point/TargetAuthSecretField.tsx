@@ -103,7 +103,7 @@ const TargetAuthSecretField: React.FC<TargetAuthSecretFieldProps> = ({
           {outsideTenantMessage(outsideChoice)}
         </Form.Text>
       )}
-      {status !== 'loading' && (status !== 'denied' || canCreate) && (
+      {(status !== 'denied' || canCreate) && (
         <Form.Text className="text-muted d-block" style={NOTE_STYLE}>
           {ready &&
             (offered.length === 0 ? 'No secrets configured yet. ' : 'Don’t see the one you need? ')}

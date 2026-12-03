@@ -205,21 +205,19 @@ const ManagedAgentAuthFullscreen: React.FC<ConfigPanelProps> = ({
             <small className="form-text text-muted">
               Select a secret containing the credentials for the target endpoint
             </small>
-            {!loadingSecrets && (
-              <div className="form-text">
-                <SecretListLead
-                  status={secretsStatus}
-                  count={secrets.length}
-                  onRetry={reloadSecrets}
-                  testId="managed-agent-target-auth-secret"
-                />
-                <AddSecretAction
-                  testId="managed-agent-auth-add-secret-button"
-                  secretType={secretTypeForAuthType(authType)}
-                  onCreated={secretId => updateField('target_auth_secret_id', secretId)}
-                />
-              </div>
-            )}
+            <div className="form-text">
+              <SecretListLead
+                status={secretsStatus}
+                count={secrets.length}
+                onRetry={reloadSecrets}
+                testId="managed-agent-target-auth-secret"
+              />
+              <AddSecretAction
+                testId="managed-agent-auth-add-secret-button"
+                secretType={secretTypeForAuthType(authType)}
+                onCreated={secretId => updateField('target_auth_secret_id', secretId)}
+              />
+            </div>
           </div>
         )}
 

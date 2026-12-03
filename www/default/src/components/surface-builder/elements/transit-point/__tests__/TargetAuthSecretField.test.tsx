@@ -338,10 +338,57 @@ describe('TargetAuthSecretField', () => {
       }
 
       expect(await screen.findByTestId(`${dialog}-error`)).toHaveTextContent(
-        'The gateway didn’t answer in time. The secret may have been created'
+        'The gateway didn’t answer in time. The secret may still be created'
       );
       expect(screen.getByTestId(`${dialog}-cancel-button`)).not.toBeDisabled();
+      expect(screen.getByTestId(`${dialog}-create-button`)).toBeDisabled();
       expect(get.mock.calls.length).toBeGreaterThan(reads);
+      expect(onChange).not.toHaveBeenCalled();
+    });
+
+    async function timeOut(answer: Promise<unknown>) {
+      fireEvent.change(screen.getByTestId(`${dialog}-name`), { target: { value: 'Slow key' } });
+      fireEvent.change(screen.getByTestId(`${dialog}-value`), { target: { value: 'v' } });
+      post.mockReturnValue(answer);
+      jest.useFakeTimers();
+      try {
+        fireEvent.click(screen.getByTestId(`${dialog}-create-button`));
+        await act(async () => {
+          jest.advanceTimersByTime(CREATE_TIMEOUT_MS);
+        });
+      } finally {
+        jest.useRealTimers();
+      }
+      await screen.findByText(/didn’t answer in time/);
+    }
+
+    it('sends no second create until the first one answers, then allows a retry if it failed', async () => {
+      await openDialog();
+      let fail: (error: Error) => void = () => undefined;
+      await timeOut(new Promise((_, reject) => (fail = reject)));
+      fireEvent.click(screen.getByTestId(`${dialog}-create-button`));
+      fireEvent.keyDown(screen.getByTestId(`${dialog}-name`), { key: 's', metaKey: true });
+      expect(post).toHaveBeenCalledTimes(1);
+
+      await act(async () => fail(new Error('Gateway unavailable')));
+      expect(screen.getByTestId(`${dialog}-error`)).toHaveTextContent('Gateway unavailable');
+      expect(screen.getByTestId(`${dialog}-create-button`)).not.toBeDisabled();
+    });
+
+    it('says when a create that timed out has gone through, and selects nothing', async () => {
+      const onChange = await openDialog();
+      let succeed: (value: unknown) => void = () => undefined;
+      await timeOut(new Promise(resolve => (succeed = resolve)));
+      const created = { id: '7', name: 'Slow key', secret_id: 'slow_key', tenant_id: 'acme' };
+      get.mockResolvedValue({ data: [...secrets, created] });
+      await act(async () => succeed({ data: created }));
+
+      expect(screen.getByTestId(`${dialog}-created`)).toHaveTextContent(
+        'The gateway has now created "Slow key". Close this dialog and pick it from the list.'
+      );
+      expect(screen.queryByTestId(`${dialog}-error`)).toBeNull();
+      expect(screen.getByTestId(`${dialog}-create-button`)).toBeDisabled();
+      expect(screen.getByText('Slow key (slow_key)')).toBeInTheDocument();
       expect(onChange).not.toHaveBeenCalled();
     });
 
@@ -389,7 +436,7 @@ describe('TargetAuthSecretField', () => {
         }
 
         expect(await screen.findByTestId(`${dialog}-error`)).toHaveTextContent(
-          'The gateway didn’t answer in time. The secret may have been created'
+          'The gateway didn’t answer in time. The secret may still be created'
         );
         expect(get.mock.calls.length).toBeGreaterThan(1);
       });

@@ -970,10 +970,13 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
   tenant picker offers the new secret. On success it selects the new `secret_id` in that picker
   (the Metadata Injection menu writes `$SECRET:<secret_id>`); a refused create keeps the dialog
   open with the gateway's message (`<testId>-dialog-error`). After `CREATE_TIMEOUT_MS` (30 s)
-  without an answer the dialog stops waiting, so Cancel works again, says the secret may have been
-  created and rereads the lists. A picker keeps a newly selected `secret_id` selected before
-  the list includes it, and the Metadata Injection menu mounts **Add secret** in one place, so
-  the dialog survives the list arriving. While it is open, no key reaches a
+  without an answer the dialog stops waiting, so Cancel works again, says the secret may still be
+  created and rereads the lists. Create stays off until that request answers, so no second create
+  with the same ID is sent while the first may still succeed: a late failure turns Create on again
+  with its message, and a late success is named in a success alert (`<testId>-dialog-created`)
+  and listed, but not selected. A picker keeps a newly selected `secret_id` selected before
+  the list includes it, and every picker offers **Add secret** while its list loads, mounted in one
+  place, so the dialog survives the list arriving. While it is open, no key reaches a
   `window` listener, so the page's shortcuts (Cmd/Ctrl+S, undo, the canvas keys) never act
   behind it, and Cmd/Ctrl+S creates the secret. At the `secrets.secret` limit **Add secret** shows
   the limit balloon instead of the dialog (`useLimitGuard`, as on the Secrets page), and the limits
@@ -991,11 +994,15 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
   a secret created in another tab appears without a reload, and after any secret is created in
   place (`announceSecretsChanged`), so every open picker lists it. The created secret is added to
   each open list at once, before that read answers, so the picker that selects it never shows it as
-  not found. The words before **Add secret** in the Caller Context and Managed Agent target
-  pickers come from `_shared/SecretListLead.tsx`: "No secrets configured yet." only for a list
-  that was read and is empty, "Couldn’t load secrets." with **Try again** for a failed read and
-  "You don’t have access to secrets." for a refused one (test ids `caller-auth-secret-` and
-  `managed-agent-target-auth-secret-` with `load-error`, `retry` and `denied`); Caller Context
+  not found. Lists that start a read in the same pass, such as every open picker on a window
+  focus, share one `GET /secrets/`; a read started later, such as the one after a create, is a
+  new one. The words before **Add secret** in every picker other than the Transit Point target
+  come from `_shared/SecretListLead.tsx`: "Loading secrets…" while loading, "No secrets
+  configured yet." only for a list that was read and is empty, "Couldn’t load secrets." with
+  **Try again** for a failed read and "You don’t have access to secrets." for a refused one (test
+  id prefixes `caller-auth-secret-`, `managed-agent-target-auth-secret-`,
+  `managed-agent-response-auth-secret-`, `transit-point-caller-auth-secret-` and
+  `custom-metadata-secret-`, with `load-error`, `retry` and `denied`); Caller Context
   marks a stored secret "(not found)" only once the list was read. A read on focus or after a
   create that fails keeps the list on screen; Refresh and **Try again** report a failure as before.
   A read after a failed or refused one keeps that status until it succeeds, never going back to

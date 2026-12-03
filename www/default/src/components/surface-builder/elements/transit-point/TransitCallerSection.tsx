@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, Button, Form, Modal } from 'react-bootstrap';
 import AddResourceLink from '../../../shared/AddResourceLink';
 import AddSecretAction from '../_shared/AddSecretAction';
+import SecretListLead from '../_shared/SecretListLead';
 import { deepLinks } from '../../../../utils/deepLinks';
 import { useOptionalSurfaceMeta } from '../../SurfaceMetaContext';
 import {
@@ -57,7 +58,11 @@ const TransitCallerSection: React.FC<Props> = ({ config, alias, updateField, upd
   const open = isOpenToAnyCaller(config);
   const [confirmingOpen, setConfirmingOpen] = useState(false);
 
-  const { secrets } = useApiKeySecrets(choice === 'api_key');
+  const {
+    secrets,
+    status: secretsStatus,
+    reload: reloadSecrets,
+  } = useApiKeySecrets(choice === 'api_key');
   const strategies = useJwtStrategies(choice === 'jwt_bearer');
   const [audienceInput, setAudienceInput] = useState('');
 
@@ -279,6 +284,12 @@ const TransitCallerSection: React.FC<Props> = ({ config, alias, updateField, upd
                 </Form.Select>
                 <Form.Text className="text-muted d-block" style={{ fontSize: '10px' }}>
                   Every key in this secret is accepted as one caller.{' '}
+                  <SecretListLead
+                    status={secretsStatus}
+                    count={secrets.length}
+                    onRetry={reloadSecrets}
+                    testId="transit-point-caller-auth-secret"
+                  />
                   <AddSecretAction
                     testId="transit-point-caller-auth-add-secret-button"
                     secretType="ApiKey"

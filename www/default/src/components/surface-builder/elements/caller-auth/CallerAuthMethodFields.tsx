@@ -447,21 +447,19 @@ const CallerAuthMethodFields: React.FC<CallerAuthMethodFieldsProps> = ({
               <small className="form-text text-muted">
                 Secret containing comma-separated valid API keys.
               </small>
-              {!loadingApiKeySecrets && (
-                <div className="form-text">
-                  <SecretListLead
-                    status={apiKeySecretsStatus}
-                    count={apiKeySecrets.length}
-                    onRetry={reloadApiKeySecrets}
-                    testId={`${idPrefix}-secret`}
-                  />
-                  <AddSecretAction
-                    testId={`${idPrefix}-add-secret-button`}
-                    secretType="ApiKey"
-                    onCreated={secretId => updateField('api_key_secret_id', secretId)}
-                  />
-                </div>
-              )}
+              <div className="form-text">
+                <SecretListLead
+                  status={apiKeySecretsStatus}
+                  count={apiKeySecrets.length}
+                  onRetry={reloadApiKeySecrets}
+                  testId={`${idPrefix}-secret`}
+                />
+                <AddSecretAction
+                  testId={`${idPrefix}-add-secret-button`}
+                  secretType="ApiKey"
+                  onCreated={secretId => updateField('api_key_secret_id', secretId)}
+                />
+              </div>
             </div>
           )}
 
