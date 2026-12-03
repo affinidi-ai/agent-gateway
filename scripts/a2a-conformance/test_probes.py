@@ -43,6 +43,8 @@ class EntryPointFault(unittest.TestCase):
             'a path under the entry point': modern_card(('JSONRPC', f'{ENTRY_POINT}/rpc')),
             'legacy, a path under the entry point': legacy_card(f'{ENTRY_POINT}/rpc/'),
             'a query': modern_card(('JSONRPC', f'{ENTRY_POINT}?to={TEST_AGENT}')),
+            'dots inside a segment': modern_card(('JSONRPC', f'{ENTRY_POINT}/v1.0/.well-known/..rpc')),
+            'dots in a query': modern_card(('JSONRPC', f'{ENTRY_POINT}?next=/../a2a-full')),
             'host in another case': modern_card(('JSONRPC', 'HTTP://LOCALHOST:18870/conformance/a2a')),
         }
         for name, card in cards.items():
@@ -61,6 +63,11 @@ class EntryPointFault(unittest.TestCase):
             'another host': 'http://localhost:18870/conformance/a2a',
             'a path that only starts the same': 'http://127.0.0.1:18870/conformance/a2a-full',
             'a path under one that only starts the same': f'{ENTRY_POINT}-proxy/rpc',
+            'a path that climbs out': f'{ENTRY_POINT}/../a2a-full',
+            'a path that climbs out at its end': f'{ENTRY_POINT}/rpc/..',
+            'a path that climbs out, encoded': f'{ENTRY_POINT}/%2e%2E/a2a-full',
+            'a path with a dot segment': f'{ENTRY_POINT}/./rpc',
+            'an encoded slash in the path': 'http://127.0.0.1:18870/conformance%2fa2a/rpc',
             'a path above': 'http://127.0.0.1:18870/conformance',
             'the root': 'http://127.0.0.1:18870',
             'another scheme': 'https://127.0.0.1:18870/conformance/a2a',

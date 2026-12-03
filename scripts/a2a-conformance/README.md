@@ -214,7 +214,8 @@ agent card leads. The 1.0 suite sends JSON-RPC to the URL the card gives, not
 to the URL it was started with, and so do more than half of the tests of the
 0.3 suite. So every URL the card fetched from a target gives for JSON-RPC must
 have the target's scheme, host and port, and the target's path or one under it
-(the A2A proxy's card gives `<target>/rpc`), and the card must give one. If
+(the A2A proxy's card gives `<target>/rpc`) with no `.` or `..` segment, which
+a client or server could resolve to another path, and the card must give one. If
 not, the suite is not run on that target and the run fails with
 `the agent card does not lead to <url>`. Without this check a card rewrite
 that left the test agent's own URL in place would send the suite past the

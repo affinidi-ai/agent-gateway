@@ -25,7 +25,7 @@ import json
 import uuid
 
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import grpc
 import httpx
@@ -100,11 +100,15 @@ def interfaces(card: dict) -> list[tuple[str, str]]:
 
 
 def leads_to(url: object, entry_point: str) -> bool:
-    """Whether a call to the URL arrives at the entry point: its scheme, host and port, and its path or one under it."""
+    """Whether a call to the URL arrives at the entry point: its scheme, host and port, and its path or one under it.
+
+    A path with a "." or ".." segment, percent-encoded or not, is refused: a client or a server may resolve it to another path.
+    """
     try:
         there, here = urlsplit(url), urlsplit(entry_point)
         same_address = (there.scheme, there.hostname, there.port) == (here.scheme, here.hostname, here.port)
-        return same_address and f'{there.path.rstrip("/")}/'.startswith(f'{here.path.rstrip("/")}/')
+        dot_segments = {'.', '..'} & set(unquote(there.path).split('/'))
+        return same_address and not dot_segments and f'{there.path.rstrip("/")}/'.startswith(f'{here.path.rstrip("/")}/')
     except (AttributeError, TypeError, ValueError):
         return False
 
