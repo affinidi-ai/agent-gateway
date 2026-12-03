@@ -234,7 +234,7 @@ when the receipt charged another), `PRICE_MISMATCH` (`true` or `false`), `REASON
 was refused, failed or released, as the ledger row keeps it: clipped to 200 characters with
 credential-shaped words redacted), and `SEVERITY` (`info` for
 `paid`, `challenge_issued`, `held`, `authorized` and `voided`, `warning` for `rejected` and `unconfirmed`, `error` for `unavailable`, `capture_failed` and `reconcile_failed`),
-alongside `EVENT_TYPE` and `TIMESTAMP`. A value that is absent is an empty string. No payer
+alongside the variables every event fills. A value that is absent is an empty string. No payer
 identity or credential is included. The governance audit forwarding of a `payment` record carries
 only the fingerprint of its signed credential (`AUDIT_VP_FINGERPRINT`); `AUDIT_VP_JWT` is empty
 for it (see [`OBSERVABILITY.md`](OBSERVABILITY.md#payment-credentials-in-the-audit-trail)).
@@ -252,21 +252,22 @@ template sends a complete message:
 | --- | --- |
 | `email` | `subject` `${EVENT_NAME}`, `body` `${EVENT_SUMMARY}`, `format` `plain` (or `html` when the body is HTML) |
 | `slack` | `text` `*${EVENT_NAME}*` and `${EVENT_SUMMARY}` on the next line |
-| `webhook`, `stream` | `event_type`, `event_name`, `timestamp`, `appliance_id`, `summary` and `data` (`${EVENT_DATA}`) |
+| `webhook`, `stream` | `event_type`, `event_name`, `event_id`, `occurred_at`, `appliance_id`, `summary` and `data` (`${EVENT_DATA}`) |
 
 Every event fills these variables, plus its own:
 
 | Variable | Value |
 | --- | --- |
-| `EVENT_TYPE` | The event id, such as `gateway.created` |
+| `EVENT_TYPE` | The event's type, such as `gateway.created` |
 | `EVENT_NAME` | Its name, such as `Gateway Created` |
 | `EVENT_SUMMARY` | One line on what happened, such as `Gateway edge was created` |
 | `EVENT_DATA` | The event's own variables as a JSON object with lower-case keys; for an audit event, the audit record |
-| `TIMESTAMP` | RFC 3339 |
+| `EVENT_ID` | The event id: the UUID the gateway gives the event when it creates it, the same on every delivery and retry of it. For an audit event, the record's `event_id`; empty for an audit record stored before records had one |
+| `OCCURRED_AT` | When the event happened, RFC 3339, the same on every delivery and retry of it. For an audit event, the record's own `occurred_at`; for `connection_point.connected`, when the connection-setup message was received |
+| `TIMESTAMP` | Deprecated: the same value as `OCCURRED_AT`. Use `OCCURRED_AT` |
 | `APPLIANCE_ID` | The **Appliance ID** set in Settings › System Settings (`appliance_id` in `settings.json`), such as the appliance's id in Agent Watch. It never comes from event values, is never the appliance DID, and is unrelated to any Kafka topic name. Empty while unset. |
 
-The computed variables (`EVENT_TYPE`, `EVENT_NAME`, `EVENT_SUMMARY`, `EVENT_DATA`,
-`APPLIANCE_ID`) are always set by the gateway, never by the code that raised the event. Each
+These variables are always set by the gateway, never by the code that raised the event. Each
 event's own variables, such as `GATEWAY_ID`, `GATEWAY_NAME`, `GATEWAY_DID`,
 `GATEWAY_ROLE` (`Peer` or `Payment`) and `GATEWAY_STATUS` for a gateway event, are listed in the catalog. Gateway and user events, and
 the connection point `created`, `updated` and `deleted` events, also carry `OLD_STATE` and
@@ -280,7 +281,12 @@ Audit events carry the `AUDIT_*` variables listed in
 variant's alias, `_base_` when the base surface served it, `_unknown_` on an unknown-variant
 refusal, or the disabled alias on a disabled-variant refusal. It is empty outside surface requests
 and when the surface's default variant is misconfigured. A template can send it as, for example,
-`"audit_surface_variant": "${AUDIT_SURFACE_VARIANT}"`.
+`"audit_surface_variant": "${AUDIT_SURFACE_VARIANT}"`. `AUDIT_SPAN_ID`, `AUDIT_PARENT_SPAN_ID` and
+`AUDIT_TRACE_SOURCE` carry the record's span, parent span and trace source, so a receiver can
+follow a request across appliances by W3C Trace Context; each is empty when the record has none.
+`audit.request_forwarded` is one record per request an Access Point forwards, and
+`audit.transit_request_forwarded` one per request a Transit Point forwards, over the Fabric too,
+naming no caller.
 
 A user's `OLD_STATE` and `NEW_STATE` carry only `user_id`, `role`, `status`, `is_primary`,
 `created_at`, and `updated_at`
@@ -296,6 +302,25 @@ of `${SECRET}` stays literal. For `webhook` and `stream`, a string that is exact
 `${EVENT_DATA}` or `${AUDIT_RECORD}` is embedded as a JSON value. Everywhere else, including
 `slack` and `email`, and inside other text, these JSON-valued variables are inserted as JSON
 text and escaped like any other value.
+
+A `webhook` or `stream` delivery carries the event's `event_id` and `occurred_at` at its top
+level, set by the gateway after the template is filled
+([`delivery/values.rs`](../src/integrations/delivery/values.rs)): whatever the template wrote
+under those keys is replaced, an event without an id gets no `event_id` key, and a top-level
+`timestamp` key is removed. Keys inside the message, such as a `timestamp` an operator nests in
+their own object, are sent as rendered. An embedded audit record (`record`, `audit_record` or
+`data`) carries the same `event_id` and `occurred_at` and no `timestamp`. A `consent_expired`
+record's `occurred_at` is when the gateway removed the consent; it also carries `expired_at`,
+when the consent ended ([`OBSERVABILITY.md`](OBSERVABILITY.md#governance-audit-forwarding)). A
+webhook's
+signature covers the body as sent. `slack` and `email` messages are sent as rendered. A Kafka
+record carries the message as its payload, keyed by the integration id, and no record header.
+
+`${TIMESTAMP}` is deprecated: it renders the occurrence time, the same value as
+`${OCCURRED_AT}`, so a saved template that uses it keeps working. At startup the gateway logs a
+`warn` (`integrations.template.timestamp_deprecated`) once for each integration whose template
+uses `${TIMESTAMP}` or writes a top-level `timestamp` key, naming the integration id; write
+`${OCCURRED_AT}` instead, or leave the key out.
 
 Values, never the template, are escaped for the transport. Slack messages are sent as mrkdwn,
 with `&`, `<`, and `>` escaped, so caller-supplied text such as a JWT `name` claim cannot
@@ -319,8 +344,18 @@ behind them, from Kafka:
 - an integration joining the two with this template, so `record` is the full audit record:
 
   ```json
-  {"event_type":"${EVENT_TYPE}","timestamp":"${TIMESTAMP}","appliance_id":"${APPLIANCE_ID}","record":"${EVENT_DATA}"}
+  {"event_type":"${EVENT_TYPE}","appliance_id":"${APPLIANCE_ID}","record":"${EVENT_DATA}"}
   ```
+
+  The gateway adds the record's `event_id` and its time as `occurred_at` at the top level, so
+  each message is:
+
+  ```json
+  {"event_type":"audit.policy_decision","appliance_id":"<appliance id>","record":{"event_id":"…","occurred_at":"…","event":{"policy_decision":{…}},…},"event_id":"…","occurred_at":"…"}
+  ```
+
+  A template saved earlier with `"timestamp":"${TIMESTAMP}"` keeps working: the delivered message
+  is the same, without `timestamp`, and the gateway warns about it at startup.
 
 Set the **Appliance ID** to the gateway's appliance id in Agent Watch, and bind the topic in
 Agent Watch with the `integration_json` format for that appliance. Agent Watch counts a record
@@ -418,6 +453,7 @@ Each is announced before the gateway first contacts the mediator and followed by
   "event": "connection_point.created",
   "event_id": "b4a782b8-f640-41cf-81ef-951898ca0a6f",
   "sequence": 1781000000000001,
+  "occurred_at": "2026-10-20T09:54:18.904121+00:00",
   "timestamp": "2026-10-20T09:54:18.904121+00:00",
   "connection_point": {
     "id": "c0ffee00-1111-4222-8333-444455556666",
@@ -433,7 +469,10 @@ Each is announced before the gateway first contacts the mediator and followed by
 }
 ```
 
-`description` is omitted when empty. `created_at` is present on events built from a stored record
+`occurred_at` is when the event happened, set once when the gateway raises it, and the field to
+use. `timestamp` holds the same value and is kept for receivers that read it. Both, like
+`event_id`, are the same on every retry of the event. `description` is omitted when empty.
+`created_at` is present on events built from a stored record
 (`created`, `connected`, `deleted`) and absent on `creation_started` and `creation_failed`, which
 happen before the record exists. `mediator_did` is stored on the Connection Point when it is
 created, so `deleted` still carries it after the mediator record is removed; a record created
@@ -488,7 +527,7 @@ Guarantees, stated plainly:
 - Within a process an event is delivered at least once while retries last; a retried delivery may
   arrive more than once.
 - Events are retried independently, so their delivery order across events is not guaranteed.
-  Receivers must order by `sequence` (or `timestamp`), be idempotent, and tolerate `created` or `connected`
+  Receivers must order by `sequence` (or `occurred_at`), be idempotent, and tolerate `created` or `connected`
   arriving before `creation_started`.
 - `creation_started` is emitted before the first mediator contact but delivered in the
   background, so it can still reach the receiver after the gateway's first call. A mediator listed

@@ -1158,6 +1158,55 @@ async fn the_target_gets_nothing_of_the_callers_but_its_request() {
     assert_eq!(headers["cache-control"], "no-store");
 }
 
+/// A Target bound by external consent is sent the request's trace id in
+/// `X-Gateway-Trace-Id` alone, in its written form, and neither a
+/// `traceparent` nor a `tracestate`, whatever trace headers the caller sent.
+/// The MCP body goes as the caller sent it, `params._meta` trace keys included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_target_bound_by_external_consent_is_sent_the_trace_id_alone() {
+    let fixture = Fixture::new(vec![Answer::status(200)], vec![vendor_result()]).await;
+    fixture
+        .store(&owner_key(), "owner-access")
+        .await;
+    let sent = r#"{"jsonrpc": "2.0", "id": 7, "method": "tools/list", "params": {"_meta": {"traceparent": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01", "tracestate": "congo=t61rcWkgMzE", "progressToken": "progress-1"}}}"#;
+    let (mut parts, _) = mcp_call(Some(KEY)).into_parts();
+    let body = axum::body::Body::from(sent);
+    for (name, value) in [
+        ("traceparent", "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"),
+        ("tracestate", "congo=t61rcWkgMzE"),
+        ("x-gateway-trace-id", "0AF76519-16CD-43DD-8448-EB211C80319C"),
+    ] {
+        parts
+            .headers
+            .insert(name, axum::http::HeaderValue::from_static(value));
+    }
+    let (status, _, body) = fixture
+        .send(axum::http::Request::from_parts(parts, body))
+        .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+
+    let heads = fixture.vendor_heads();
+    assert_eq!(heads.len(), 1);
+    let (line, headers) = &heads[0];
+    let values = |name: &str| -> Vec<&str> {
+        headers
+            .iter()
+            .filter(|(sent, _)| sent == name)
+            .map(|(_, value)| value.as_str())
+            .collect()
+    };
+    assert_eq!(values("x-gateway-trace-id"), ["0af7651916cd43dd8448eb211c80319c"], "{line}: {headers:?}");
+    assert!(values("traceparent").is_empty(), "{line} sent a traceparent: {headers:?}");
+    assert!(values("tracestate").is_empty(), "{line} sent a tracestate: {headers:?}");
+    let bodies: Vec<String> = fixture
+        .vendor
+        .requests()
+        .into_iter()
+        .map(|(_, body)| body)
+        .collect();
+    assert_eq!(bodies, [sent]);
+}
+
 /// Of the caller's headers the vendor is sent only the protocol headers its
 /// requests need: `Content-Type`, `Accept`, MCP's protocol version and
 /// session, and A2A's version and extensions. No other header the caller set
@@ -1881,6 +1930,50 @@ async fn a_caller_without_a_grant_of_a_deactivated_provider_is_not_told_to_conne
         .await;
     assert_eq!(status, axum::http::StatusCode::OK, "{body}");
     assert_eq!(fixture.vendor_saw(), [(Some("Bearer my-access".to_string()), false)]);
+}
+
+/// A grant whose consent ended is never sent to the Target, though the vault
+/// still holds it, no sweep has run and its access token has not expired: the
+/// call is refused `connect_required` with the cause `consent_expired`, and the
+/// grant is removed and audited as an expiry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grant_whose_consent_ended_is_not_sent_though_the_vault_still_holds_it() {
+    let fixture = Fixture::new(vec![Answer::status(200), Answer::status(200)], vec![vendor_result()]).await;
+    let mut ended = crate::delegation_vault::grants::tests::grant(&owner_key(), "owner-access");
+    ended.created_at = chrono::Utc::now() - chrono::Duration::hours(2);
+    ended.consent_expires_at = Some(chrono::Utc::now() - chrono::Duration::hours(1));
+    fixture
+        .vault
+        .store_grant(ended)
+        .await
+        .unwrap();
+
+    let ((status, headers, body), events) = crate::audit::producer::capture(fixture.send(mcp_call(Some(KEY)))).await;
+
+    assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        body["error"]["data"],
+        json!({"reason": "connect_required", "subject": "owner", "cause": "consent_expired"})
+    );
+    assert_eq!(headers["cache-control"], "no-store");
+    assert!(
+        fixture
+            .vendor
+            .requests()
+            .is_empty(),
+        "nothing is sent to the Target"
+    );
+    assert!(
+        !fixture
+            .kept(&owner_key())
+            .await,
+        "the ended grant is removed"
+    );
+    let expiries = events
+        .iter()
+        .filter(|event| matches!(event.event, crate::delegation_vault::audit::DelegationAuditAction::ConsentExpired))
+        .count();
+    assert_eq!(expiries, 1);
 }
 
 /// A Target that authenticates its responses by API key has every answer checked before the

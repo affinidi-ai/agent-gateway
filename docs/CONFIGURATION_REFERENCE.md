@@ -656,6 +656,19 @@ Read when `auth_mode = "saml"`. Ignored otherwise.
 | Roles | `role_mapping` from identity-provider role to gateway role (`administrator`, `poweruser` or `user`), and an optional `default_role` for a role with no mapping |
 | Directory | `graph_api` for Microsoft Entra ID group and profile lookup. With `fetch_avatar`, a sign-in fetches the user's profile photo after it has saved the user, raised its user events and opened the session, and before it answers the browser; each Microsoft Graph call gives up after 30 seconds, and a failure is logged and never refuses the sign-in. |
 
+`idp_cert_path` names a PEM file holding the identity provider's signing certificate. A
+response is accepted only when it is signed with the key of the first certificate in that file.
+A file holding more than one certificate is named in a startup warning, so during a signing
+certificate rotation put the certificate the identity provider signs with first. A key or
+certificate the response carries in `KeyInfo` is never used, and a response without one is
+accepted.
+
+That signature must be the first in the response, sit directly in the `Response` or in its one
+`Assertion`, and have one `Reference` naming that element's `ID`, with only enveloped-signature
+and canonicalization transforms. A response carrying another `Response`, an `Assertion` below
+the top level, or the same `ID` twice is refused, so an element the identity provider signed
+for another purpose, such as an error response, can't be wrapped around a forged assertion.
+
 `role_mapping` decides what an authenticated user may do. A mapping that sends an
 unexpected identity-provider role to `administrator` grants full management access, so
 treat it as a security-relevant setting rather than a convenience.
@@ -1568,7 +1581,9 @@ filtered by `surface_id`, `stage` (`challenge_issued`, `verify_attempt`, `verifi
 `since` and `until` (RFC 3339), and paged with `page` and `page_size` (default 50, at most 500):
 `{events, total, page, page_size, total_pages, truncated, dropped_records}`. An unknown stage or an
 unreadable time is `400`.
-A record leaves with its `vp_fingerprint` only, never `vp_jwt`. It reads only what the log keeps,
+Each record's time is `occurred_at`, also for a row stored under `timestamp` before the field had
+that name ([`OBSERVABILITY.md`](OBSERVABILITY.md#governance-audit-forwarding)); `since` and
+`until` compare it. A record leaves with its `vp_fingerprint` only, never `vp_jwt`. It reads only what the log keeps,
 so it is empty unless the VP Audit Log selects the `payment` event. The read walks the live log and
 the rotated files behind it, filters and pages inside that walk, and stops at the same scan limit
 as `/v1/audit`: `truncated: true` says the read stopped before the end of the history, and

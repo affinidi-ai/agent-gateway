@@ -46,13 +46,6 @@ pub struct SamlService {
     /// SAML configuration
     config: SamlConfig,
 
-    /// SHA-256 thumbprints of the trusted IdP signing cert(s), used to pin
-    /// the certificate embedded in the response signature. `idp_cert_path`
-    /// may hold more than one concatenated PEM certificate — IdPs such as
-    /// Azure AD keep multiple signing certs valid at once during a rotation
-    /// window, so pinning to exactly one would break login mid-rotation.
-    idp_cert_thumbprints: Vec<String>,
-
     /// SP private key for signing requests (if sign_requests = true)
     sp_key: Option<PKey<openssl::pkey::Private>>,
 
@@ -69,8 +62,6 @@ pub struct SamlService {
 impl SamlService {
     /// Create a new SAML service
     pub fn new(config: SamlConfig) -> Result<Self> {
-        // Load IdP certificate(s) - idp_cert_path may hold one or more
-        // concatenated PEM certificates (see idp_cert_thumbprints doc).
         let idp_cert_pem = fs::read_to_string(&config.idp_cert_path)
             .with_context(|| format!("Failed to read IdP certificate from {}", config.idp_cert_path))?;
 
@@ -78,13 +69,13 @@ impl SamlService {
         if idp_certs.is_empty() {
             anyhow::bail!("No IdP certificates found in {}", config.idp_cert_path);
         }
-        let idp_cert_thumbprints: Vec<String> = idp_certs
-            .iter()
-            .map(|cert| {
-                cert_sha256_thumbprint(cert)
-                    .context("Could not compute a SHA-256 thumbprint for an IdP signing certificate")
-            })
-            .collect::<Result<_>>()?;
+        if idp_certs.len() > 1 {
+            warn!(
+                path = %config.idp_cert_path,
+                certificates = idp_certs.len(),
+                "The IdP certificate file holds more than one certificate; SAML sign-in verifies only with the first"
+            );
+        }
 
         // Load SP signing credentials if request signing is enabled
         let (sp_key, sp_cert) = if config.sign_requests {
@@ -115,7 +106,6 @@ impl SamlService {
 
         Ok(Self {
             config,
-            idp_cert_thumbprints,
             sp_key,
             sp_cert,
             pending_requests: PendingRequests::default(),
@@ -345,12 +335,11 @@ impl SamlService {
         // attack — would otherwise let a forged assertion be trusted while
         // the original, genuinely-signed one is what gets verified.
         reject_multiple_assertions(&response_xml)?;
+        check_signature_covers_the_response(&response_xml)?;
 
         // Verify the IdP's XML-DSig signature with the xmlsec1 CLI — which
         // resolves the SAML Assertion `ID` reference that samael 0.0.21
-        // cannot — and pin the signing certificate to the trusted IdP cert
-        // before trusting any content in the response.
-        self.verify_signing_cert_pinned(&response_xml)?;
+        // cannot — before trusting any content in the response.
         verify_xml_signature(response_xml.as_bytes(), &self.config.idp_cert_path)?;
 
         let response: Response = quick_xml::de::from_str(&response_xml).context("Failed to parse SAML response XML")?;
@@ -391,39 +380,6 @@ impl SamlService {
             anyhow::bail!("Assertion is not signed");
         }
         Ok(())
-    }
-
-    /// Ensure the certificate embedded in the response signature is one of
-    /// the trusted IdP signing certs (pinning).
-    fn verify_signing_cert_pinned(
-        &self,
-        xml: &str,
-    ) -> Result<()> {
-        use base64::Engine;
-        let embedded: Vec<String> = extract_cert_b64s(xml)
-            .into_iter()
-            .filter_map(|b64| {
-                base64::engine::general_purpose::STANDARD
-                    .decode(b64.as_bytes())
-                    .ok()
-            })
-            .filter_map(|der| X509::from_der(&der).ok())
-            .filter_map(|cert| cert_sha256_thumbprint(&cert))
-            .collect();
-        if embedded.is_empty() {
-            anyhow::bail!("SAML response has no embedded signing certificate");
-        }
-        if embedded.iter().any(|tp| {
-            self.idp_cert_thumbprints
-                .contains(tp)
-        }) {
-            Ok(())
-        } else {
-            anyhow::bail!(
-                "SAML response signed by an untrusted certificate (got {embedded:?}, trusted {:?})",
-                self.idp_cert_thumbprints
-            )
-        }
     }
 
     /// Validate assertion conditions
@@ -555,6 +511,153 @@ fn reject_multiple_assertions(xml: &str) -> Result<()> {
     Ok(())
 }
 
+const DSIG_NAMESPACE: &[u8] = b"http://www.w3.org/2000/09/xmldsig#";
+
+/// The transforms a signature may use: enveloped-signature and canonicalization, none of which
+/// can leave part of the signed element out.
+const ALLOWED_TRANSFORMS: [&str; 7] = [
+    "http://www.w3.org/2000/09/xmldsig#enveloped-signature",
+    "http://www.w3.org/2001/10/xml-exc-c14n#",
+    "http://www.w3.org/2001/10/xml-exc-c14n#WithComments",
+    "http://www.w3.org/TR/2001/REC-xml-c14n-20010315",
+    "http://www.w3.org/TR/2001/REC-xml-c14n-20010315#WithComments",
+    "http://www.w3.org/2006/12/xml-c14n11",
+    "http://www.w3.org/2006/12/xml-c14n11#WithComments",
+];
+
+/// Refuse a response unless the signature xmlsec1 verifies covers what sign-in reads. xmlsec1
+/// verifies only the first `ds:Signature` in the document, against the element its `Reference`
+/// names, so that signature must sit directly in the root `Response` or in its `Assertion`, and
+/// its one `Reference` must name that element's `ID`, through enveloped-signature and
+/// canonicalization transforms only. A `Response` inside the root, an `Assertion` that is not a
+/// child of the root, or an `ID` given twice is refused too, so that an element the identity
+/// provider signed for another purpose can't be carried in to satisfy xmlsec1.
+fn check_signature_covers_the_response(xml: &str) -> Result<()> {
+    use quick_xml::NsReader;
+    use quick_xml::events::Event;
+    use quick_xml::name::ResolveResult;
+
+    struct Element {
+        local_name: Vec<u8>,
+        id: Option<String>,
+    }
+
+    let mut reader = NsReader::from_str(xml);
+    let mut open: Vec<Element> = Vec::new();
+    let mut ids = std::collections::HashSet::new();
+    let mut signature: Option<(usize, String)> = None;
+    let mut signature_read = false;
+    let mut references = 0usize;
+    loop {
+        let (namespace, event) = reader
+            .read_resolved_event()
+            .context("Failed to scan SAML response for its signature")?;
+        let in_dsig = matches!(namespace, ResolveResult::Bound(ns) if ns.as_ref() == DSIG_NAMESPACE);
+        let (element, empty) = match event {
+            Event::Start(element) => (element, false),
+            Event::Empty(element) => (element, true),
+            Event::End(_) => {
+                open.pop();
+                if matches!(signature, Some((depth, _)) if depth == open.len()) {
+                    signature_read = true;
+                }
+                continue;
+            }
+            Event::Eof => break,
+            _ => continue,
+        };
+
+        let local_name = element
+            .local_name()
+            .as_ref()
+            .to_vec();
+        let (mut id, mut uri, mut algorithm) = (None, None, None);
+        for attribute in element.attributes() {
+            let attribute = attribute.context("Failed to read a SAML response attribute")?;
+            let key = attribute.key.local_name();
+            let value = attribute
+                .decode_and_unescape_value(reader.decoder())
+                .context("Failed to read a SAML response attribute")?
+                .into_owned();
+            match key.as_ref() {
+                b"ID" | b"Id" | b"id" => {
+                    if !ids.insert(value.clone()) {
+                        anyhow::bail!("SAML response gives the same ID to two elements");
+                    }
+                    if key.as_ref() == b"ID" {
+                        id = Some(value);
+                    }
+                }
+                b"URI" => uri = Some(value),
+                b"Algorithm" => algorithm = Some(value),
+                _ => {}
+            }
+        }
+
+        let depth = open.len();
+        match (depth, local_name.as_slice()) {
+            (0, b"Response") | (1, b"Assertion") => {}
+            (0, _) => anyhow::bail!("SAML response is not a Response element"),
+            (_, b"Response") => anyhow::bail!("SAML response carries another Response inside it"),
+            (_, b"Assertion") => anyhow::bail!("SAML response carries its Assertion below the top level"),
+            _ => {}
+        }
+
+        if in_dsig && local_name == b"Signature" && signature.is_none() {
+            let parent = open
+                .last()
+                .context("SAML signature has no parent element")?;
+            if !(depth == 1 || (depth == 2 && parent.local_name == b"Assertion")) {
+                anyhow::bail!("SAML response's first signature is not on the Response or its Assertion");
+            }
+            let parent_id = parent
+                .id
+                .as_deref()
+                .context("SAML signed element has no ID")?;
+            signature = Some((depth, format!("#{parent_id}")));
+        } else if let Some((signature_depth, expected_uri)) = &signature
+            && in_dsig
+            && !signature_read
+            && depth > *signature_depth
+        {
+            match local_name.as_slice() {
+                b"Reference" => {
+                    references += 1;
+                    if uri.as_deref() != Some(expected_uri.as_str()) {
+                        anyhow::bail!("SAML signature does not reference the element it is on");
+                    }
+                }
+                b"Transform"
+                    if !algorithm
+                        .as_deref()
+                        .is_some_and(|algorithm| ALLOWED_TRANSFORMS.contains(&algorithm)) =>
+                {
+                    anyhow::bail!(
+                        "SAML signature uses a transform other than enveloped-signature and canonicalization"
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        open.push(Element { local_name, id });
+        if empty {
+            open.pop();
+            if matches!(signature, Some((depth, _)) if depth == open.len()) {
+                signature_read = true;
+            }
+        }
+    }
+
+    if signature.is_none() {
+        anyhow::bail!("SAML response is not signed");
+    }
+    if references != 1 {
+        anyhow::bail!("SAML signature must hold exactly one Reference, found {references}");
+    }
+    Ok(())
+}
+
 /// Enforce a `Response`'s Status, Destination and InResponseTo. All three
 /// fields are required (fail closed) — a forged response could otherwise
 /// bypass any one check simply by omitting it. Matching InResponseTo
@@ -656,9 +759,17 @@ impl Drop for TempFileGuard {
 }
 
 /// Verify an XML digital signature with the `xmlsec1` CLI, registering the SAML
-/// `ID` attributes so the enveloped Assertion/Response references resolve, and
-/// trusting only the configured IdP certificate. `Ok` means the signature is
-/// cryptographically valid and was produced with the trusted IdP key.
+/// `ID` attributes so the enveloped Assertion/Response references resolve.
+///
+/// The key is the first certificate in `idp_cert_path`, loaded directly.
+/// `--enabled-key-data raw-x509-cert` is an allow-list that leaves out
+/// `key-value` and `x509`, so neither a `KeyValue` nor an `X509Data` the sender
+/// puts in `KeyInfo` is read. Adding either back lets xmlsec1 1.2 verify with a
+/// key carried in the response itself. References are limited to the document
+/// itself. `Ok` means the signature was produced with the configured IdP key.
+///
+/// xmlsec1 1.3 also needs `--lax-key-search` to use that key, and 1.2.37
+/// refuses the option, so it is passed only to 1.3 and later.
 fn verify_xml_signature(
     xml_bytes: &[u8],
     idp_cert_path: &str,
@@ -676,11 +787,19 @@ fn verify_xml_signature(
     std::io::Write::write_all(&mut f, xml_bytes).context("Failed to stage SAML response for verification")?;
     drop(f);
 
-    let output = std::process::Command::new("xmlsec1")
+    let mut command = std::process::Command::new("xmlsec1");
+    command.arg("--verify");
+    if xmlsec1_needs_lax_key_search() {
+        command.arg("--lax-key-search");
+    }
+    let output = command
         .args([
-            "--verify",
-            "--trusted-pem",
+            "--pubkey-cert-pem",
             idp_cert_path,
+            "--enabled-key-data",
+            "raw-x509-cert",
+            "--enabled-reference-uris",
+            "empty,same-doc",
             "--id-attr:ID",
             "urn:oasis:names:tc:SAML:2.0:assertion:Assertion",
             "--id-attr:ID",
@@ -698,39 +817,71 @@ fn verify_xml_signature(
     }
 }
 
-/// SHA-256 thumbprint (`XX:XX:…`) of a certificate.
-fn cert_sha256_thumbprint(cert: &X509) -> Option<String> {
-    cert.digest(openssl::hash::MessageDigest::sha256())
-        .ok()
-        .map(|d| {
-            d.iter()
-                .map(|b| format!("{b:02X}"))
-                .collect::<Vec<_>>()
-                .join(":")
-        })
+/// Whether the installed `xmlsec1` is 1.3 or later.
+fn xmlsec1_needs_lax_key_search() -> bool {
+    static NEEDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    lax_key_search_cached(&NEEDS, || {
+        std::process::Command::new("xmlsec1")
+            .arg("--version")
+            .output()
+            .and_then(version_text)
+    })
 }
 
-/// Extract every base64 `X509Certificate` payload embedded in the XML.
-fn extract_cert_b64s(xml: &str) -> Vec<String> {
-    let marker = "X509Certificate>";
-    let mut out = Vec::new();
-    let mut rest = xml;
-    while let Some(i) = rest.find(marker) {
-        let after = &rest[i + marker.len()..];
-        match after.find('<') {
-            Some(end) => {
-                let candidate: String = after[..end]
-                    .split_whitespace()
-                    .collect();
-                if !candidate.is_empty() {
-                    out.push(candidate);
-                }
-                rest = &after[end..];
-            }
-            None => break,
+/// The version text of an `xmlsec1 --version` run, or an error when it failed.
+fn version_text(output: std::process::Output) -> std::io::Result<String> {
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        Err(std::io::Error::other(format!(
+            "xmlsec1 --version failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )))
+    }
+}
+
+/// Whether `xmlsec1` needs `--lax-key-search`, from `cache` or, when it holds
+/// nothing yet, from `read_version`. A version that was read is kept and logged
+/// once. A read that fails is logged and not kept, so the next sign-in asks
+/// again; until then xmlsec1 is treated as 1.2, which on 1.3 refuses the
+/// response rather than accepting it.
+fn lax_key_search_cached(
+    cache: &std::sync::OnceLock<bool>,
+    read_version: impl FnOnce() -> std::io::Result<String>,
+) -> bool {
+    if let Some(needs) = cache.get() {
+        return *needs;
+    }
+    match read_version() {
+        Ok(version) => {
+            let needs = needs_lax_key_search(&version);
+            info!(version = %version.trim(), lax_key_search = needs, "SAML signature verification uses xmlsec1");
+            *cache.get_or_init(|| needs)
+        }
+        Err(e) => {
+            warn!(error = %e, "Could not read the xmlsec1 version; this SAML sign-in treats it as 1.2");
+            false
         }
     }
-    out
+}
+
+/// Whether `xmlsec1 --version` output, such as `xmlsec1 1.3.13 (openssl)`,
+/// names version 1.3 or later.
+fn needs_lax_key_search(version_output: &str) -> bool {
+    let Some(version) = version_output
+        .split_whitespace()
+        .nth(1)
+    else {
+        return false;
+    };
+    let mut parts = version
+        .split('.')
+        .map(str::parse::<u32>);
+    match (parts.next(), parts.next()) {
+        (Some(Ok(major)), Some(Ok(minor))) => (major, minor) >= (1, 3),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -1007,14 +1158,219 @@ mod tests {
     }
 
     #[test]
-    fn extracts_embedded_certificates() {
-        let xml = "<ds:X509Certificate>AAAB\n  BBBB</ds:X509Certificate><X509Certificate>CCCC</X509Certificate>";
-        assert_eq!(extract_cert_b64s(xml), vec!["AAABBBBB".to_string(), "CCCC".to_string()]);
+    fn xmlsec1_1_3_and_later_get_lax_key_search() {
+        assert!(needs_lax_key_search("xmlsec1 1.3.13 (openssl)"));
+        assert!(needs_lax_key_search("xmlsec1 1.3.0 (openssl)\n"));
+        assert!(needs_lax_key_search("xmlsec1 2.0.1 (openssl)"));
     }
 
     #[test]
-    fn extracts_nothing_when_no_certificate_present() {
-        assert!(extract_cert_b64s("<samlp:Response>no certs</samlp:Response>").is_empty());
+    fn xmlsec1_1_2_and_unreadable_versions_get_no_lax_key_search() {
+        assert!(!needs_lax_key_search("xmlsec1 1.2.37 (openssl)"));
+        assert!(!needs_lax_key_search("xmlsec1 1.2.41 (openssl)"));
+        assert!(!needs_lax_key_search(""));
+        assert!(!needs_lax_key_search("xmlsec1"));
+        assert!(!needs_lax_key_search("xmlsec1 unknown"));
+    }
+
+    #[test]
+    fn a_failed_xmlsec1_version_read_is_asked_again_and_a_read_version_is_kept() {
+        let cache = std::sync::OnceLock::new();
+
+        let failed = lax_key_search_cached(&cache, || Err(std::io::Error::other("spawn failed")));
+        assert!(!failed);
+        assert_eq!(cache.get(), None);
+
+        let read = lax_key_search_cached(&cache, || Ok("xmlsec1 1.3.13 (openssl)\n".to_string()));
+        assert!(read);
+        assert_eq!(cache.get(), Some(&true));
+
+        let kept = lax_key_search_cached(&cache, || panic!("a kept version is not read again"));
+        assert!(kept);
+    }
+
+    #[test]
+    fn an_xmlsec1_version_run_that_fails_is_an_error_not_an_empty_version() {
+        use std::os::unix::process::ExitStatusExt;
+        let run = |code: i32, stdout: &str| std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: b"killed\n".to_vec(),
+        };
+
+        assert_eq!(version_text(run(0, "xmlsec1 1.3.13 (openssl)\n")).unwrap(), "xmlsec1 1.3.13 (openssl)\n");
+        let failed = version_text(run(1, "")).unwrap_err();
+        assert!(
+            failed
+                .to_string()
+                .contains("killed"),
+            "{failed}"
+        );
+    }
+
+    fn signature(
+        uri: &str,
+        transforms: &[&str],
+    ) -> String {
+        let transforms: String = transforms
+            .iter()
+            .map(|algorithm| format!(r#"<ds:Transform Algorithm="{algorithm}"/>"#))
+            .collect();
+        format!(
+            r#"<ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><ds:SignedInfo><ds:Reference URI="{uri}"><ds:Transforms>{transforms}</ds:Transforms></ds:Reference></ds:SignedInfo></ds:Signature>"#
+        )
+    }
+
+    fn enveloped(uri: &str) -> String {
+        signature(
+            uri,
+            &["http://www.w3.org/2000/09/xmldsig#enveloped-signature", "http://www.w3.org/2001/10/xml-exc-c14n#"],
+        )
+    }
+
+    fn response(body: &str) -> String {
+        format!(
+            r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_response"><saml:Issuer>idp</saml:Issuer>{body}</samlp:Response>"#
+        )
+    }
+
+    fn assertion(signature: &str) -> String {
+        format!(
+            r#"<saml:Assertion ID="_assertion"><saml:Issuer>idp</saml:Issuer>{signature}<saml:Subject/></saml:Assertion>"#
+        )
+    }
+
+    #[test]
+    fn a_signature_on_the_assertion_naming_it_covers_the_response() {
+        let xml = response(&assertion(&enveloped("#_assertion")));
+        check_signature_covers_the_response(&xml).unwrap();
+    }
+
+    #[test]
+    fn a_signature_on_the_response_naming_it_covers_the_response() {
+        let xml = response(&format!("{}{}", enveloped("#_response"), assertion(&enveloped("#_assertion"))));
+        check_signature_covers_the_response(&xml).unwrap();
+    }
+
+    #[test]
+    fn a_signed_response_carried_inside_the_response_is_refused() {
+        let inner = r#"<samlp:Response ID="_idp_error">SIG<samlp:Status/></samlp:Response>"#
+            .replace("SIG", &enveloped("#_idp_error"));
+        let xml =
+            response(&format!("<samlp:Extensions>{inner}</samlp:Extensions>{}", assertion(&enveloped("#_assertion"))));
+        let error = check_signature_covers_the_response(&xml).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("another Response"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_first_signature_outside_the_response_and_its_assertion_is_refused() {
+        let signed = format!(r#"<x:Signed xmlns:x="urn:other" ID="_other">{}</x:Signed>"#, enveloped("#_other"));
+        let decoy = r#"<x:Signature xmlns:x="urn:other"/>"#;
+        let xml = response(&format!("<samlp:Extensions>{signed}</samlp:Extensions>{}", assertion(decoy)));
+        let error = check_signature_covers_the_response(&xml).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("first signature is not on the Response"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_signature_naming_another_element_is_refused() {
+        let xml = response(&assertion(&enveloped("#_response")));
+        let error = check_signature_covers_the_response(&xml).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("does not reference the element it is on"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_signature_with_two_references_is_refused() {
+        let two = enveloped("#_assertion")
+            .replace("</ds:SignedInfo>", r##"<ds:Reference URI="#_assertion"/></ds:SignedInfo>"##);
+        let xml = response(&assertion(&two));
+        let error = check_signature_covers_the_response(&xml).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("exactly one Reference, found 2"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_signature_with_an_xpath_transform_is_refused() {
+        let xml = response(&assertion(&signature("#_assertion", &["http://www.w3.org/TR/1999/REC-xpath-19991116"])));
+        let error = check_signature_covers_the_response(&xml).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("transform"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_id_given_twice_is_refused() {
+        let xml = response(&format!(
+            r#"<samlp:Extensions><x:Copy xmlns:x="urn:other" ID="_assertion"/></samlp:Extensions>{}"#,
+            assertion(&enveloped("#_assertion"))
+        ));
+        let error = check_signature_covers_the_response(&xml).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("same ID"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_assertion_below_the_top_level_is_refused() {
+        let xml = response(&format!("<samlp:Extensions>{}</samlp:Extensions>", assertion(&enveloped("#_assertion"))));
+        let error = check_signature_covers_the_response(&xml).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("below the top level"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_response_without_a_signature_is_refused() {
+        let xml = response(&assertion(""));
+        let error = check_signature_covers_the_response(&xml).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("not signed"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_comment_inside_a_name_id_or_attribute_value_does_not_cut_its_text_short() {
+        let name_id: samael::schema::NameID = quick_xml::de::from_str(
+            r#"<saml:NameID xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">victim@example.test<!---->.evil.test</saml:NameID>"#,
+        )
+        .unwrap();
+        let value: samael::attribute::AttributeValue = quick_xml::de::from_str(
+            r#"<saml:AttributeValue xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">victim@example.test<!---->.evil.test</saml:AttributeValue>"#,
+        )
+        .unwrap();
+
+        assert_eq!(name_id.value, "victim@example.test.evil.test");
+        assert_eq!(value.value.as_deref(), Some("victim@example.test.evil.test"));
     }
 
     #[test]

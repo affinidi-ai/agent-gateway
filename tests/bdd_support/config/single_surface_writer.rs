@@ -384,6 +384,9 @@ fn write_single_surface_config_inner(
     if let Some(policy) = &surface_config.response_policy {
         surface_fixture = surface_fixture.with_target_response_policy_definition_id(&policy.id);
     }
+    if let Some(policy) = &surface_config.inbound_policy {
+        surface_fixture = surface_fixture.with_inbound_policy_definition_id(&policy.id);
+    }
     if let Some(cm) = &surface_config.custom_metadata {
         let mut payload = serde_json::Map::new();
         payload.insert(cm.key.clone(), serde_json::Value::String(cm.value.clone()));
@@ -431,16 +434,26 @@ fn write_single_surface_config_inner(
         let outbound_port = outbound_port.expect("outbound_port is required when a Transit Point is configured");
         let transit_target_urls =
             transit_target_urls.expect("transit_target_urls are required when a Transit Point is configured");
-        let points = surface_config
-            .transit_points
-            .iter()
-            .map(|transit_point| {
-                let target_endpoint = transit_target_urls
-                    .get(&transit_point.alias)
-                    .unwrap_or_else(|| panic!("no target URL for Transit Point '{}'", transit_point.alias));
-                transit_point_json(transit_point, target_endpoint, delegation_binding.as_ref())
-            })
-            .collect::<Vec<_>>();
+        let mut points = Vec::new();
+        for transit_point in &surface_config.transit_points {
+            let target_url = transit_target_urls
+                .get(&transit_point.alias)
+                .unwrap_or_else(|| panic!("no target URL for Transit Point '{}'", transit_point.alias));
+            let target_endpoint = match &transit_point.mcp_proxy {
+                Some(proxy) => {
+                    let mut fixture = McpProxyFixture::new(&proxy.proxy_id, target_url);
+                    if let Some(spec) = &proxy.openapi_spec {
+                        fixture = fixture.with_openapi_spec(spec.clone());
+                    }
+                    config_tree
+                        .mcp_proxies
+                        .insert(fixture.proxy_id.clone(), fixture);
+                    format!("proxy://{}", proxy.proxy_id)
+                }
+                None => target_url.clone(),
+            };
+            points.push(transit_point_json(transit_point, &target_endpoint, delegation_binding.as_ref()));
+        }
         let outbound_scheme = if surface_config
             .outbound_client_certificates
             .is_some()
@@ -765,7 +778,12 @@ fn write_single_surface_config_inner(
         );
     }
     if surface_config.signs_in_with_saml {
-        crate::bdd_support::config::sign_in::sign_in_with_saml(base_dir, gateway_port, &surface_config.saml_settings);
+        crate::bdd_support::config::sign_in::sign_in_with_saml(
+            base_dir,
+            gateway_port,
+            &surface_config.saml_settings,
+            surface_config.saml_idp_cert_file_holds_another,
+        );
     }
     if let Some(limit) = surface_config.human_user_limit {
         crate::bdd_support::config::sign_in::limit_human_users(base_dir, limit);
@@ -1593,6 +1611,9 @@ fn policy_fixtures(surface_config: &SurfaceConfigBuilder) -> Vec<PolicyDefinitio
         policies.push(policy.clone());
     }
     if let Some(policy) = &surface_config.response_policy {
+        policies.push(policy.clone());
+    }
+    if let Some(policy) = &surface_config.inbound_policy {
         policies.push(policy.clone());
     }
     if let Some(policy) = &surface_config.mcp_tool_gating_condition_policy {

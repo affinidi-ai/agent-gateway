@@ -19,6 +19,17 @@ Feature: Transit-point level policy enforcement
         And agent "agent-external" is called by path "/example/forward/foo"
 
 
+    Scenario: A gateway caller rule does not judge an outbound call through a Transit Point
+        Given gateway "gateway-1" has surface "alpha" targeting A2A Server agent "agent-managed"
+        And surface "alpha" uses path "/example"
+        And surface "alpha" has direct A2A transit point "tr1" to agent "agent-external"
+        And transit point "tr1" uses path "/example/forward/foo"
+        And gateway "gateway-1" has a caller rule that refuses a request whose path contains "/forward/"
+        When the caller sends A2A request to the surface path "/example/foo" in gateway "gateway-1"
+        Then the response status is 200
+        And agent "agent-external" received the forwarded request
+
+
     Scenario: A2A outbound call to an unallowed path is blocked when a per-transit point policy allows only certain paths
         Given gateway "gateway-1" has surface "alpha" targeting A2A Server agent "agent-managed"
         And surface "alpha" uses path "/example"

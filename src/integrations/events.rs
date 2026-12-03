@@ -27,9 +27,17 @@ pub struct IntegrationEvent {
     pub variables: Vec<&'static str>,
 }
 
-/// Variables every delivery fills, whatever the event.
-pub const COMMON_VARIABLES: &[&str] =
-    &["EVENT_TYPE", "EVENT_NAME", "EVENT_SUMMARY", "EVENT_DATA", "TIMESTAMP", "APPLIANCE_ID"];
+/// Variables every delivery fills, whatever the event. No trigger supplies them.
+pub const COMMON_VARIABLES: &[&str] = &[
+    "EVENT_TYPE",
+    "EVENT_NAME",
+    "EVENT_SUMMARY",
+    "EVENT_DATA",
+    "EVENT_ID",
+    "OCCURRED_AT",
+    "TIMESTAMP",
+    "APPLIANCE_ID",
+];
 
 const fn var(
     name: &'static str,
@@ -48,7 +56,17 @@ const VARIABLES: &[VariableSpec] = &[
         "Event Data",
         "The event's data as JSON. Used as an entire JSON string value (\"data\": \"${EVENT_DATA}\") it is embedded as a JSON object.",
     ),
-    var("TIMESTAMP", "Timestamp", "RFC 3339 time the event occurred"),
+    var(
+        "EVENT_ID",
+        "Event ID",
+        "The id the gateway gave the event when it was created, the same on every delivery of it. Empty for an audit record stored before records had one",
+    ),
+    var("OCCURRED_AT", "Occurred At", "RFC 3339 time the event happened, the same on every delivery of it"),
+    var(
+        "TIMESTAMP",
+        "Timestamp (deprecated)",
+        "Deprecated: the same value as OCCURRED_AT, the RFC 3339 time the event happened. Use OCCURRED_AT. A webhook or stream delivery carries no top-level timestamp key",
+    ),
     var(
         "APPLIANCE_ID",
         "Appliance ID",
@@ -86,9 +104,13 @@ const VARIABLES: &[VariableSpec] = &[
     var("FROM_DID", "Connecting DID", "DID of whoever connected"),
     var("MESSAGE_BODY", "Message Body", "Body of the connection-setup message, as JSON"),
     var("RECEIVED_AT", "Received At", "RFC 3339 time the connection-setup message was received"),
-    var("DATE", "Date", "Delivery date, YYYY-MM-DD"),
-    var("TIME", "Time", "Delivery time, HH:MM:SS"),
-    var("DATETIME", "Date and Time", "Delivery date and time, YYYY-MM-DD HH:MM:SS"),
+    var("DATE", "Date", "UTC date the connection-setup message was received, YYYY-MM-DD"),
+    var("TIME", "Time", "UTC time the connection-setup message was received, HH:MM:SS"),
+    var(
+        "DATETIME",
+        "Date and Time",
+        "UTC date and time the connection-setup message was received, YYYY-MM-DD HH:MM:SS",
+    ),
     var("CORRELATION_ID", "Correlation ID", "ID correlating the payment's requests"),
     var("SURFACE_ID", "Surface ID", "ID of the Agent Surface that took the payment"),
     var("SURFACE_NAME", "Surface Name", "Name of the Agent Surface that took the payment"),
@@ -152,6 +174,21 @@ const VARIABLES: &[VariableSpec] = &[
         "AUDIT_TRACE_ID",
         "Trace ID",
         "Request trace ID that correlates every audit record written for the same request",
+    ),
+    var(
+        "AUDIT_SPAN_ID",
+        "Span ID",
+        "This gateway's span for the request in W3C Trace Context, the same value as the request id. Empty outside a request",
+    ),
+    var(
+        "AUDIT_PARENT_SPAN_ID",
+        "Parent Span ID",
+        "The span the request named as its parent in a traceparent of the same trace. Empty when it named none",
+    ),
+    var(
+        "AUDIT_TRACE_SOURCE",
+        "Trace Source",
+        "Where the request's trace id came from: transit_token, header or minted. Empty outside a traced request",
     ),
     var("AUDIT_SURFACE_ID", "Surface ID", "ID of the Agent Surface the record belongs to"),
     var("AUDIT_SURFACE_NAME", "Surface Name", "Name of the Agent Surface the record belongs to"),
@@ -275,6 +312,9 @@ const AUDIT_VARIABLES: &[&str] = &[
     "AUDIT_RECORD",
     "AUDIT_CATEGORY",
     "AUDIT_TRACE_ID",
+    "AUDIT_SPAN_ID",
+    "AUDIT_PARENT_SPAN_ID",
+    "AUDIT_TRACE_SOURCE",
     "AUDIT_SURFACE_ID",
     "AUDIT_SURFACE_NAME",
     "AUDIT_SURFACE_VARIANT",
@@ -653,10 +693,27 @@ mod tests {
     }
 
     #[test]
+    fn forwarded_requests_are_offered_to_event_sets_in_the_requests_group() {
+        for id in ["audit.request_forwarded", "audit.transit_request_forwarded"] {
+            let event = find_event(id).unwrap_or_else(|| panic!("{id} is in the catalogue"));
+            assert_eq!((event.family, event.group), (AUDIT.id, Some("requests")), "{id}");
+        }
+    }
+
+    #[test]
     fn every_event_offers_the_common_variables() {
         assert_eq!(
             COMMON_VARIABLES,
-            &["EVENT_TYPE", "EVENT_NAME", "EVENT_SUMMARY", "EVENT_DATA", "TIMESTAMP", "APPLIANCE_ID"]
+            &[
+                "EVENT_TYPE",
+                "EVENT_NAME",
+                "EVENT_SUMMARY",
+                "EVENT_DATA",
+                "EVENT_ID",
+                "OCCURRED_AT",
+                "TIMESTAMP",
+                "APPLIANCE_ID"
+            ]
         );
         for event in catalog() {
             for name in COMMON_VARIABLES {
@@ -696,6 +753,35 @@ mod tests {
                 "{} lists a variable twice",
                 event.id
             );
+        }
+    }
+
+    fn described(name: &str) -> (&'static str, &'static str) {
+        variables()
+            .iter()
+            .find(|variable| variable.name == name)
+            .map(|variable| (variable.label, variable.description))
+            .unwrap_or_else(|| panic!("{name} is described"))
+    }
+
+    #[test]
+    fn the_timestamp_variable_is_the_deprecated_alias_of_the_occurrence_time() {
+        let (label, description) = described("TIMESTAMP");
+
+        assert!(
+            label.contains("deprecated")
+                && description.starts_with("Deprecated")
+                && description.contains("OCCURRED_AT"),
+            "{label}: {description}"
+        );
+    }
+
+    #[test]
+    fn a_connections_date_and_time_say_when_its_message_was_received() {
+        for name in ["DATE", "TIME", "DATETIME"] {
+            let (_, description) = described(name);
+
+            assert!(description.contains("connection-setup message was received"), "{name}: {description}");
         }
     }
 

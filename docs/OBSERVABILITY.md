@@ -357,7 +357,85 @@ points recorded before the upgrade keep their old values, so a per-variant serie
 upgrade for one metrics retention window (6 hours by default).
 
 The gateway propagates `X-Gateway-Trace-Id` to a Target where the request path creates that trace
-identifier, allowing gateway and managed-agent logs to be correlated.
+identifier, allowing gateway and managed-agent logs to be correlated. A trace id an Access Point
+starts, and the fresh one a surface with `terminate_trace_id` sends downstream, is 32 lowercase
+hexadecimal digits with no hyphens, the W3C Trace Context form.
+
+An Access Point reads the caller's `traceparent` and `X-Gateway-Trace-Id` and continues the trace
+they name:
+
+| The caller sends | Trace id | `parent_span_id` | `trace_source` |
+| --- | --- | --- | --- |
+| A valid `traceparent` alone, or with an `X-Gateway-Trace-Id` of the same trace | The `traceparent`'s | The `traceparent`'s span | `header` |
+| A valid `X-Gateway-Trace-Id` alone | Its own, written as 32 lowercase hex | None | `header` |
+| Both, valid, naming different traces | The `X-Gateway-Trace-Id`'s, and a warning names both trace ids | None | `header` |
+| Neither | A new one | None | `minted` |
+
+`X-Gateway-Trace-Id` is valid as 32 hexadecimal digits or the hyphenated 8-4-4-4-12 form, in any
+case and not all zero; `traceparent` as W3C Trace Context defines it, with lowercase digits. A
+header that is not valid, or that arrived more than once, is ignored, and no part of it is
+recorded or logged.
+
+The Access Point sends its Managed Agent the trace it continues or starts, never the caller's own
+trace headers: exactly one `traceparent`, naming the trace and the Access Point's span (the
+record's `span_id`), and exactly one `X-Gateway-Trace-Id` with the trace id. The `traceparent`
+keeps the sampled flag of the caller's `traceparent` it continues, and is sampled (flags `01`)
+when the gateway started the trace: no trace header, one that is not valid or arrived more than
+once, a trace continued from `X-Gateway-Trace-Id` alone, which carries no flag, and the fresh
+trace of a surface with `terminate_trace_id`. The gateway exports no span of its own, so an
+agent whose OpenTelemetry sampler is ParentBased samples every request that arrived without a
+caller `traceparent`, and follows the caller's decision otherwise. The agent-pay payment call
+carries the same `traceparent`. The caller's `tracestate` goes on unchanged only when its `traceparent` is continued.
+A surface with `terminate_trace_id` sends the fresh trace in both headers, with no `tracestate`.
+A Target bound by external consent is sent the trace id in `X-Gateway-Trace-Id` alone. A
+`traceparent` in an MCP request's `params._meta` is replaced by the one the Managed Agent is sent
+in the header, and none is added; every other `_meta` key stays as the caller sent it. A Target
+bound by external consent receives `params._meta` as the caller sent it. A traffic mirror is sent
+the body the Target is sent. A request to a `fabric://` Target carries none of the caller's trace
+headers: the Fabric message names the trace id, from which the receiving gateway writes
+`X-Gateway-Trace-Id` for its Managed Agent. Its MCP body goes as the caller sent it.
+
+A traffic mirror's copy is the one place where `X-Gateway-Trace-Id` is not the 32 hex form: it
+carries the request's trace id followed by `-mirror`, so a receiver that follows the trace context
+rules treats it as absent and starts its own trace. `X-Mirrored-Request: true` marks the copy. A request sent
+over a Fabric stream carries its trace id as a hyphenated UUID.
+
+A Fabric receive continues the trace id the Fabric message names, read as `X-Gateway-Trace-Id` is:
+32 hexadecimal digits or the hyphenated 8-4-4-4-12 form, in any case and not all zero, written as
+32 lowercase hex on every record, in the Managed Agent's transit token and in its
+`X-Gateway-Trace-Id`. A message that names no trace id, or one that is not valid, starts a new
+trace, and its records, transit token and header carry that one id; no part of the invalid id is
+recorded or sent on. The records carry the message's trace id, never the trace of the span the
+sending gateway exports, which the message carries beside it. That holds for an MCP Proxy Target
+(`proxy://`) too: its audit records carry the receive's trace id, the message's or the new one. A surface with `terminate_trace_id`
+sends its Managed Agent a fresh 32 hex trace id while its own records keep the one it continued.
+The Managed Agent receives exactly one `X-Gateway-Trace-Id`, the receive's own, and none of the
+`traceparent`, `tracestate` or `X-Gateway-Trace-Id` headers the Fabric message carries, in any
+spelling, so neither the caller nor the sending gateway chooses a trace id it receives in a
+header. An MCP body's `params._meta` reaches it as the message carries it, `traceparent` included.
+
+A Transit Point continues the trace of the transit token it verified, whether or not it requires
+one, with `trace_source` `transit_token`. The managed agent's `traceparent` gives the parent span
+only when it names that trace; a trace header naming another trace is ignored, with no warning.
+Without a verified token it reads `traceparent` and `X-Gateway-Trace-Id` as an Access Point does,
+and starts a new 32 hex trace when neither is valid. A token it refuses gives nothing: its trace id
+reaches no record, header or log line. The trace is resolved once the token was checked for the
+last time, so the records a Transit Point writes before that (a refused caller, a rate limit, a
+refused body) carry the request's `span_id` and no `trace_id`.
+
+What a Transit Point sends its target follows the target's class, never the managed agent's own
+trace headers. A `fabric://` target is a Fabric target: its gateway receives exactly one
+`traceparent`, naming the trace and the Transit Point's span, sampled by the same rule as an
+Access Point's (the agent's flag when its `traceparent` is continued, else sampled), and the
+agent's `tracestate` only
+when the agent's `traceparent` was continued, and the trace id in the Fabric message itself, from
+which it writes `X-Gateway-Trace-Id` for its Managed Agent (the message carries no
+`X-Gateway-Trace-Id` header, so that agent receives one); a `traceparent` in an MCP
+request's `params._meta` is replaced by the one sent in the header, and none is added. Every other
+target, an `http`, `https` or `proxy://` one, is a third party: it is sent no `traceparent`,
+`tracestate` or `X-Gateway-Trace-Id`, and `traceparent` and `tracestate` are removed from an MCP
+request's `params._meta`, the rest of it kept. The Transit Point's own records carry the trace
+whatever the class.
 
 ## Access log
 
@@ -671,7 +749,10 @@ record shown for a policy decision written before the policy version and content
 existed takes them from its trace's signed VP, which is decoded only for the rows the page
 returns; a text search matches the record as it is stored, so searching for a value only that
 decoding fills in — a policy version or content hash on one of those older rows — does not find
-it.
+it. The signed VP is taken only from a record the reader may read, by the rule the page itself
+is read under (a tenant's token reads only its own credential providers' records, never one
+naming no provider), and only from one whose `trace_id` is the row's, so another tenant's record
+of the same trace id fills in nothing.
 
 That second walk is bounded twice over: by the same scan limit as the first, and by 1024 embedded
 policy decisions collected across the whole page, so one trace whose presentation carries an
@@ -756,6 +837,32 @@ none rather than that the log is empty. `/api/admin/payments/audit` carries both
 own counts; it has no dashboard view, so a consumer that shows those counts must present them as
 lower bounds the same way.
 
+**A record's time.** Every audit record carries `occurred_at`, the RFC 3339 time the event
+happened, set when the gateway records it: in the VP Audit Log, in every record that
+`/api/v1/audit`, `/api/v1/delegation-audit` and `/api/admin/payments/audit` answer, and in the
+record delivered to integrations. No record is answered or delivered with `timestamp`. A row
+written before records named it `occurred_at` holds its time under `timestamp` on disk: it is
+read as `occurred_at` and is not rewritten. A line that names its time under both is no record
+the gateway wrote: it is not read and is counted in `dropped_records`. On a `consent_expired`
+record, `occurred_at` is when the gateway removed the consent and `expired_at` when the consent
+ended (see `consent_expired` below). The integrations' drop policy
+(`audit_drop_after_secs`) measures a record's age from `occurred_at`, so an expiry noticed late
+is still delivered.
+
+**Known limit: rolling back.** A gateway build from before `occurred_at` cannot read a record
+written with it:
+
+- Its `/api/v1/audit`, `/api/v1/delegation-audit` and `/api/admin/payments/audit` do not return
+  such rows and count them in `dropped_records`. The rows stay in the VP Audit Log, and the
+  audit APIs return them again once the gateway is upgraded again.
+- Its audit dispatcher cannot read the records the newer build journalled but had not delivered
+  when it stopped. Every sink moves its cursor past them, as past any unreadable journal line
+  (the warning "Audit journal lines could not be read; the sink moved past them" and
+  `agent_gateway_audit_sink_skipped_total{reason="corrupt"}`), so the older build delivers them
+  neither to the VP Audit Log nor to any integration. Upgrading again does not send them: every
+  cursor is saved past them, and the journal segment that holds them is deleted once every
+  cursor has passed it.
+
 **Request events.** Raised at the Access Point on the direct, MCP-proxy and fabric paths, and
 at a Transit Point where an event below says so.
 Reasons are fixed codes; no record carries a credential, token or validator message.
@@ -781,6 +888,35 @@ Reasons are fixed codes; no record carries a credential, token or validator mess
   (`transit_point`) and the caller's identity hash (`user_identity_hash`), and omits the hash for
   a request with no identified caller. A `transit_point_overflow` record names the Transit Point
   and no caller.
+- `request_forwarded`: an Access Point handed a request to an `http`, `https`, gateway-owned
+  MCP Proxy, `a2a-proxy://` or `fabric://` Target, after every check and any payment, just before the send. One per request,
+  written whether or not a policy ran. A session revision request to an MCP Proxy (`proxy://`)
+  Target is recorded once the MCP Proxy accepted it (a known method and tool), over plain HTTP,
+  Streamable HTTP and Legacy SSE alike; one it refuses writes none. `event.request_forwarded.flow` is `access_point`. The
+  record carries the request's `trace_id`, `request_id` and `span_id`, `parent_span_id` when the
+  caller named one, `trace_source`, the surface (`surface_id`, `channel_name`,
+  `surface_variant`, `tenant_id`, `protocol`), `target_endpoint` without user name, password,
+  fragment or query values, the agent DID derived for the request (`agent_identity_did`) and
+  `via_fabric`. Only for a caller source authentication verified, it carries `caller` and
+  `event.request_forwarded.caller_did`, built as on `policy_decision`. It never carries an
+  identity hash, the request body, a header value or a token. A refused request, a Transit
+  Point request and a Fabric receive write none.
+- `transit_request_forwarded`: a Transit Point handed a request to its target, over HTTP, to its
+  `proxy://` MCP Proxy or over the Fabric, after every check, just before the send. A tool call
+  to an MCP Proxy is recorded once it went out to the REST API, after the MCP Proxy's own checks
+  (a known tool, a grant it could prepare, a body that asks for no other HTTP method, Strict
+  egress); `initialize` and `tools/list`, which the MCP Proxy answers itself, once they are
+  answered. One per request, also when a refused grant's refresh sends it again. The record carries the request's
+  `trace_id`, `parent_span_id` and `trace_source` as the Transit Point resolved them (the verified
+  transit token first), `request_id` and `span_id` (the Transit Point's span),
+  `event.transit_request_forwarded.transit_point` (its alias), the surface (`surface_id`,
+  `channel_name`, `surface_variant`, `tenant_id`), the Transit Point's `protocol`,
+  `target_endpoint` without user name, password, fragment or query values, the protected agent's
+  DID (`agent_identity_did`) when the Transit Point resolved one, and `via_fabric` (`true` for a
+  `fabric://` target). It names no caller (no `caller`, no `caller_did`): the original caller is on
+  the Access Point's `request_forwarded` of the same trace. It never carries an identity hash, the
+  request body, a header value or a token. A refused Transit Point request, an Access Point request
+  and a Fabric receive write none.
 - `request_rejected`: the gateway refused the request before or while forwarding it.
   `http_status` is the HTTP status the caller received, on HTTP paths only (the Access Point and
   the Transit Point); it is absent on every Fabric refusal (`via_fabric: true`), where no HTTP
@@ -1034,7 +1170,11 @@ operator limits one (group Delegation); see
   UTC and `source` what found the consent ended: `release` is a request that needed the
   credential, and `sweep` the hourly removal of ended consents, whose record names no surface
   for an agent-keyed token. One removal writes one record, whichever finds the consent ended
-  first. It is recorded wherever `consent_granted` is selected, whether or not it is selected
+  first. The record's `occurred_at` is when the gateway removed the credential, which can be
+  long after the consent ended (the hourly pass, a restart, a standby node), and `expired_at`,
+  RFC 3339, is when the consent ended: the same end the `detail` names, omitted when it is not
+  known. No other record carries `expired_at`, and one stored before it existed has none. It
+  is recorded wherever `consent_granted` is selected, whether or not it is selected
   itself (`RECEIVED_WITH` in `src/audit/catalog.rs`): a selection made before this event
   existed names only `consent_granted`, and a gateway that records the consents given must not
   miss their end. This holds for `audit_events` and for an integration's event set alike.
@@ -1195,7 +1335,10 @@ the `owner`'s, one account for every caller, or the caller's own.
 aggregation or sampling. `auth_failed` and the routing `request_rejected` are recorded before
 the surface rate limit is checked, and `rate_limited` once for every request the limit refuses,
 so an unauthenticated or unroutable client produces one record per request it sends
-(unroutable ones against surface `unknown`). Selecting these events for an Email or Slack
+(unroutable ones against surface `unknown`). `request_forwarded` is one record for every
+request an Access Point forwards, and `transit_request_forwarded` one for every request a Transit
+Point forwards, so a sink that selects them receives as many records as the appliance serves
+requests. Selecting these events for an Email or Slack
 integration sends one message per record. They also count towards the journal size and its
 1 GiB backlog cap (see _Backlog_ below), so a flood can make a slow sink skip records.
 
@@ -1233,7 +1376,11 @@ records as it rotates, and that is not counted here (see _File size_ above).
   when an Access Point request, a Transit Point request or a fabric-received request starts,
   never read from a header or token. Every record of one request shares it, and an Access
   Point request and the Transit Point requests its agent makes each have their own, linked by
-  `trace_id`; a sink counts requests by distinct `request_id`. A record of a surface request also
+  `trace_id`; a sink counts requests by distinct `request_id`. The record carries the same value
+  as `span_id`, the request's span in W3C Trace Context. A record of a request whose entry point
+  read trace headers also gets `trace_source`, where its trace id came from (`transit_token`,
+  `header` or `minted`), and `parent_span_id`, the span the request's `traceparent` named in the
+  same trace, absent when it named none. A record of a surface request also
   gets the request's `surface_variant` (see _Surface variant_ above). That includes the records a
   streamed response writes per event while it is read (SSE on every path) and the payment
   records an x402 or MPP request writes from background tasks. Records a proxied request produces while credential delegation runs are held
@@ -1355,7 +1502,12 @@ release the lock.
 **Payload.** Audit templates may use `EVENT_TYPE` (`audit.<event>`), `EVENT_NAME`,
 `EVENT_SUMMARY` (the event's name, then whichever of the surface, decision, policy, reason and
 caller the record holds), `EVENT_DATA` (the same as `AUDIT_RECORD`), `APPLIANCE_ID`,
-`TIMESTAMP` (the record's own timestamp), `AUDIT_RECORD`, `AUDIT_CATEGORY`, `AUDIT_TRACE_ID`, `AUDIT_SURFACE_ID`, `AUDIT_SURFACE_NAME`,
+`EVENT_ID` (the record's `event_id`; empty for a record stored before records had one),
+`OCCURRED_AT` (the record's own `occurred_at`), `TIMESTAMP` (deprecated, the same value as
+`OCCURRED_AT`), `AUDIT_RECORD`, `AUDIT_CATEGORY`, `AUDIT_TRACE_ID`,
+`AUDIT_SPAN_ID` (the record's `span_id`), `AUDIT_PARENT_SPAN_ID` (its `parent_span_id`, empty
+when the request named none), `AUDIT_TRACE_SOURCE` (its `trace_source`, empty outside a traced
+request), `AUDIT_SURFACE_ID`, `AUDIT_SURFACE_NAME`,
 `AUDIT_SURFACE_VARIANT` (the record's `surface_variant`: the variant's alias, `_base_`,
 `_unknown_` or a refused disabled alias; empty outside surface requests and on a misconfigured
 default), `AUDIT_PROTOCOL`, `AUDIT_AGENT_DID`, `AUDIT_VIA_FABRIC`, `AUDIT_PRINCIPAL`,
@@ -1364,7 +1516,9 @@ default), `AUDIT_PROTOCOL`, `AUDIT_AGENT_DID`, `AUDIT_VIA_FABRIC`, `AUDIT_PRINCI
 `AUDIT_VP_JWT` and `AUDIT_VP_FINGERPRINT`. `AUDIT_VIA_FABRIC` is `true` on a record of a
 request received over Fabric, every `policy_decision` record among them, including the
 `tools/list` filtering record, which then says flow `fabric`. `AUDIT_RECORD` is the full record in the
-`/v1/audit` row shape. A `payment` record never carries its signed credential out of the appliance:
+`/v1/audit` row shape. No variable carries a `policy_decision` record's `stage`; an integration
+tells a [gateway caller rule](POLICY.md#gateway-caller-rule) decision (`stage: "caller"`) from the
+same policy's `allow` decision by reading `stage` in `AUDIT_RECORD`. A `payment` record never carries its signed credential out of the appliance:
 `AUDIT_VP_JWT` is empty and `AUDIT_RECORD` has no `vp_jwt` for it, so integrations get only
 `AUDIT_VP_FINGERPRINT`; the full credential stays in the local VP Audit Log as dispute evidence
 (see [Payment credentials](#payment-credentials-in-the-audit-trail)). The principal variables come from the record's `caller` context:
@@ -1390,12 +1544,18 @@ template sends the default event envelope, whose `data` is the record:
 {
   "event_type": "${EVENT_TYPE}",
   "event_name": "${EVENT_NAME}",
-  "timestamp": "${TIMESTAMP}",
+  "event_id": "${EVENT_ID}",
+  "occurred_at": "${OCCURRED_AT}",
   "appliance_id": "${APPLIANCE_ID}",
   "summary": "${EVENT_SUMMARY}",
   "data": "${EVENT_DATA}"
 }
 ```
+
+Whatever its template, a Stream or Webhook delivery of a record carries the record's `event_id`
+and its time as `occurred_at` at its top level, and no top-level `timestamp` (see
+[`INTEGRATIONS.md`](INTEGRATIONS.md#templates)). The record inside (`data`, `record`) carries the
+same `event_id` and `occurred_at` and no `timestamp`, as the audit APIs answer it.
 
 Kafka producers belong to the endpoint: every integration and test send on one endpoint shares
 it. It is rebuilt when the brokers, security protocol or SASL settings change and dropped

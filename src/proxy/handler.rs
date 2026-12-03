@@ -148,10 +148,11 @@ fn should_forward_ap_request_header_with_mapping(
 
 /// The caller's headers an Access Point's Fabric send carries: those the
 /// Access Point forwards ([`should_forward_ap_request_header_with_mapping`]),
-/// except one named like one of `credential_headers` ([`target_credential_header_names`]),
-/// as a buffered forward's map of upper-cased names and as a framed stream's
-/// headers, with the first Fabric crossing in place of any count the caller
-/// sent.
+/// except one named like one of `credential_headers` ([`target_credential_header_names`])
+/// and a trace header ([`crate::proxy::trace::is_trace_header`]), whose trace
+/// the Fabric message names itself, as a buffered forward's map of upper-cased
+/// names and as a framed stream's headers, with the first Fabric crossing in
+/// place of any count the caller sent.
 fn access_point_fabric_headers(
     headers: &HeaderMap,
     source_auth_headers: &[&str],
@@ -164,6 +165,7 @@ fn access_point_fabric_headers(
         .iter()
         .filter_map(|(k, v)| {
             if is_credential_header(k.as_str(), credential_headers)
+                || crate::proxy::trace::is_trace_header(k.as_str())
                 || !should_forward_ap_request_header_with_mapping(
                     k.as_str(),
                     source_auth_headers,
@@ -1454,6 +1456,37 @@ pub(crate) fn replace_request_header(
     }
 }
 
+/// The trace of `trace` the Access Point's target is sent: its Managed Agent is
+/// a Fabric target, and a Target bound by external consent (`bound_target`)
+/// gets the trace id alone. The caller's `tracestate` (`caller_headers`) passes
+/// on only when `trace` continues the caller's `traceparent`. Gateway does not
+/// export the request's span yet, so the sampled flag follows
+/// [`crate::proxy::trace::SpanExport::Off`].
+fn onward_trace(
+    trace: &crate::proxy::trace::OutgoingTrace,
+    caller_headers: &HeaderMap,
+    bound_target: bool,
+) -> crate::proxy::trace::SentTrace {
+    use crate::proxy::trace::TargetClass;
+    let class = if bound_target {
+        TargetClass::ExternalConsent
+    } else {
+        TargetClass::Fabric
+    };
+    trace.sent_toward(class, crate::proxy::trace::SpanExport::Off, caller_headers)
+}
+
+/// `request` with the trace headers of `onward`, each once.
+fn with_onward_trace_headers(
+    mut request: reqwest::RequestBuilder,
+    onward: &crate::proxy::trace::SentTrace,
+) -> reqwest::RequestBuilder {
+    for (name, value) in onward.headers() {
+        request = request.header(*name, value);
+    }
+    request
+}
+
 /// Load and prepare DID:webvh identity context for a channel request
 #[cfg(feature = "didwebvh")]
 async fn load_did_identity_context(state: &ProxyState) -> Option<crate::identity::didwebvh::SurfaceDidContext> {
@@ -1782,7 +1815,8 @@ struct InboundPayment<'a> {
     identity: Option<&'a crate::source_auth::AuthenticatedIdentity>,
     identity_binding: Option<&'a crate::surface_context::IdentityBindingContext>,
     trace_id: &'a str,
-    egress_trace_id: &'a str,
+    /// The trace the request is sent onward with.
+    onward: &'a crate::proxy::trace::OutgoingTrace,
     source_addr: &'a str,
     start_time: std::time::Instant,
 }
@@ -1813,7 +1847,7 @@ impl InboundPayment<'_> {
                         .map(|binding| binding.agent_did.as_str()),
                 },
                 trace_id: self.trace_id,
-                egress_trace_id: self.egress_trace_id,
+                onward: crate::proxy::trace::PaymentTrace::Onward(self.onward),
                 deadline_ms: None,
                 evidence,
                 fabric: &state.listener_manager,
@@ -2174,22 +2208,18 @@ async fn proxy_charged_request(
     // Start timing the request
     let start_time = std::time::Instant::now();
 
-    // Trace id for this request. A trusted internal forward (fabric G2G / Transit
-    // Point) carries the originating request's id in `X-Gateway-Trace-Id`; reusing
-    // it keeps ONE correlatable trace id across every hop — metrics, audit, the
-    // "This request" filter, and the injected VP `workloadBinding.traceId` — so a
-    // caller → GW1 → TP → GW2 chain shares a single trace end-to-end instead of a
-    // fresh per-hop id. The header is only honoured when it parses as a UUID: an
-    // external caller could set it, but a spoofed value can at worst pollute
-    // correlation (never an authorization decision), and the UUID check blocks
-    // log/field injection. A missing or malformed value mints a fresh id, so the
-    // external entry hop (where callers don't send the header) always starts a new
-    // trace.
-    let trace_id = crate::proxy::trace::continue_or_mint_trace_id(
-        headers
-            .get("X-Gateway-Trace-Id")
-            .and_then(|v| v.to_str().ok()),
-    );
+    // The trace the Access Point entry resolved from the caller's `traceparent`
+    // and `X-Gateway-Trace-Id`, so metrics, audit, the "This request" filter and
+    // the injected VP `workloadBinding.traceId` share one trace id with every
+    // later hop. A spoofed id can at worst pollute correlation, never an
+    // authorization decision.
+    let request_trace = crate::observability::policy_audit::current_request_trace().unwrap_or_else(|| {
+        crate::proxy::trace::RequestTrace::from_request_headers(&headers, crate::proxy::trace::SpanId::mint())
+    });
+    let trace_id = request_trace
+        .trace_id
+        .as_str()
+        .to_string();
 
     // Trace-id termination is an EGRESS firewall: this gateway keeps the incoming
     // `trace_id` for its own VP + audit (so the caller → … → here chain stays
@@ -2197,13 +2227,16 @@ async fn proxy_charged_request(
     // this boundary. `egress_trace_id` is what gets stamped on the onward hop
     // (`X-Gateway-Trace-Id`, the transit token, the fabric message); it equals
     // `trace_id` unless the surface opts into termination.
-    let egress_trace_id = crate::proxy::trace::egress_trace_id(
+    let outgoing_trace = request_trace.onward(
         state
             .surface
             .access_point
             .terminate_trace_id,
-        &trace_id,
     );
+    let egress_trace_id = outgoing_trace
+        .trace_id()
+        .as_str()
+        .to_string();
 
     // Bridge for this gateway's operator on the non-fabric (direct / transit-point)
     // egress: record the own → downstream mapping locally so a terminated trace can
@@ -4090,6 +4123,7 @@ async fn proxy_charged_request(
                     connection_guard: ConnectionGuard::new(None, None),
                     body_bytes: body_bytes.clone(),
                     trace_id: trace_id.clone(),
+                    outgoing_trace: outgoing_trace.clone(),
                     ucp_operation: ucp_operation.clone(),
                     authenticated_identity: authenticated_identity.clone(),
                     source_auth_context: source_auth_context.clone(),
@@ -4362,6 +4396,7 @@ async fn proxy_charged_request(
                 connection_guard,
                 body_bytes,
                 trace_id,
+                outgoing_trace: outgoing_trace.clone(),
                 ucp_operation,
                 authenticated_identity,
                 source_auth_context: source_auth_context.clone(),
@@ -4784,7 +4819,7 @@ async fn proxy_charged_request(
                     source_addr: &source_addr,
                     start_time,
                     trace_id: trace_id.clone(),
-                    egress_trace_id: &egress_trace_id,
+                    onward: &outgoing_trace,
                     authenticated_identity: authenticated_identity.as_ref(),
                     source_auth_failed,
                     policy_input: &policy_input,
@@ -4873,7 +4908,7 @@ async fn proxy_charged_request(
                     source_addr: &source_addr,
                     start_time,
                     trace_id: trace_id.clone(),
-                    egress_trace_id: &egress_trace_id,
+                    onward: &outgoing_trace,
                     authenticated_identity: authenticated_identity.as_ref(),
                     source_auth_failed,
                     policy_input: &policy_input,
@@ -5003,7 +5038,7 @@ async fn proxy_charged_request(
                     source_addr: &source_addr,
                     start_time,
                     trace_id: trace_id.clone(),
-                    egress_trace_id: &egress_trace_id,
+                    onward: &outgoing_trace,
                     authenticated_identity: authenticated_identity.as_ref(),
                     source_auth_failed,
                     policy_input: &policy_input,
@@ -6052,6 +6087,7 @@ async fn proxy_charged_request(
         policy_input.payment = payment_context.clone();
         policy_input.identity_binding = identity_binding.clone();
         policy_input.trust_check_results = trust_check_results.clone();
+        policy_input.normalize_caller_did();
         let input_value = serde_json::to_value(&policy_input).unwrap_or_default();
 
         let inbound_policy_def_id = state
@@ -6563,7 +6599,7 @@ async fn proxy_charged_request(
         identity: authenticated_identity.as_ref(),
         identity_binding: identity_binding.as_ref(),
         trace_id: &trace_id,
-        egress_trace_id: &egress_trace_id,
+        onward: &outgoing_trace,
         source_addr: &source_addr,
         start_time,
     };
@@ -6650,6 +6686,14 @@ async fn proxy_charged_request(
             if let Some(receipt) = &gate_receipt {
                 receipt.commit().await;
             }
+            // Every check has passed: the request is handed to the A2A proxy now.
+            crate::audit::request_events::request_forwarded(crate::audit::request_events::Forwarding {
+                surface: &state.surface,
+                trace_id: &trace_id,
+                agent_identity_did: request_agent_did.as_deref(),
+                identity: authenticated_identity.as_ref(),
+                actor_did: request_agent_did.as_deref(),
+            });
             crate::a2a_proxies::A2aProxyTargetAdapter::dispatch_message_send(
                 &proxy,
                 prepared,
@@ -6870,16 +6914,20 @@ async fn proxy_charged_request(
     // what a Transit Point sends its vendor, no caller-info or DID header, and
     // is asked for an answer the gateway can read as it is sent.
     let bound_target = crate::proxy::target_grant::binds_the_target(&state.surface);
+    let onward = onward_trace(&outgoing_trace, &headers, bound_target);
     let credential_headers = target_credential_header_names(&state.surface);
+    // The caller's trace headers never pass on: the gateway writes its own
+    // ([`with_onward_trace_headers`]).
     let forwards_header = |name: &str| {
-        forwards_target_header(
-            name,
-            bound_target,
-            &source_cred_headers,
-            header_metadata_mapping,
-            forwarded_source_auth_header,
-            &credential_headers,
-        )
+        !crate::proxy::trace::is_trace_header(name)
+            && forwards_target_header(
+                name,
+                bound_target,
+                &source_cred_headers,
+                header_metadata_mapping,
+                forwarded_source_auth_header,
+                &credential_headers,
+            )
     };
 
     // Build upstream request. The forward send uses the per-request pinned,
@@ -6919,8 +6967,7 @@ async fn proxy_charged_request(
         upstream_req = upstream_req.header(reqwest::header::ACCEPT, "text/event-stream, application/json");
     }
 
-    // Inject trace ID as standard header for correlation
-    upstream_req = upstream_req.header("X-Gateway-Trace-Id", egress_trace_id.clone());
+    upstream_req = with_onward_trace_headers(upstream_req, &onward);
 
     // Inject DID:webvh identity into HTTP headers (Header and SignedHeader modes)
     #[cfg(feature = "didwebvh")]
@@ -7101,7 +7148,7 @@ async fn proxy_charged_request(
                             upstream_req = upstream_req.header(key.as_str(), value.as_bytes());
                         }
                     }
-                    upstream_req = upstream_req.header("X-Gateway-Trace-Id", egress_trace_id.clone());
+                    upstream_req = with_onward_trace_headers(upstream_req, &onward);
                 }
                 Err(e) => {
                     warn!(channel = channel_name, error = %e, "Failed to inject DID:webvh identity into MCP _meta, using original body");
@@ -7808,6 +7855,18 @@ async fn proxy_charged_request(
         deferred_audit.flush();
     }
 
+    // The MCP metadata names the traceparent the headers carry: after every
+    // other body rewrite, before the request is paid for, mirrored or sent.
+    if state
+        .surface
+        .channel_protocol()
+        == crate::config::ChannelProtocol::Mcp
+        && let Some(body) = onward.mcp_body(&body_bytes)
+    {
+        body_bytes = body.into();
+        upstream_req = upstream_req.body(body_bytes.clone());
+    }
+
     debug!("🟢 OUTBOUND REQUEST: trace_id={} target={}", trace_id, loggable::url(&target_url));
 
     // Get circuit breaker if configured
@@ -8027,6 +8086,21 @@ async fn proxy_charged_request(
         None
     };
 
+    let record_forwarding = || {
+        crate::audit::request_events::request_forwarded(crate::audit::request_events::Forwarding {
+            surface: &state.surface,
+            trace_id: &trace_id,
+            agent_identity_did: request_agent_did.as_deref(),
+            identity: authenticated_identity.as_ref(),
+            actor_did: request_agent_did.as_deref(),
+        })
+    };
+    // Every check has passed: the request is handed to the target now. An MCP
+    // proxy Target serves it below, and is recorded there.
+    if modern_proxy.is_none() {
+        record_forwarding();
+    }
+
     // Send request and measure request latency (time to get response from upstream)
     let request_latency_start = std::time::Instant::now();
 
@@ -8057,6 +8131,7 @@ async fn proxy_charged_request(
             target_token.as_ref(),
             &state.surface.surface_id,
         );
+        let progress = crate::mcp_proxies::handlers::TransitCallProgress::default();
         let execute = crate::mcp_proxies::handlers::handle_modern_surface_http_request(
             proxy,
             &state.surface,
@@ -8065,6 +8140,7 @@ async fn proxy_charged_request(
             &state.client,
             mcp_versions,
             sent_token.as_ref(),
+            Some(&progress),
         );
         let execute = async {
             let deadline = std::time::Duration::from_secs(
@@ -8102,11 +8178,16 @@ async fn proxy_charged_request(
                         )
                     }
                     crate::policies::CircuitBreakerError::Inner(response) => response,
-                })?
+                })
         } else {
-            execute.await?
+            execute.await
         };
-        let (parts, body) = response.into_parts();
+        // A tool call is recorded as forwarded only once it passed every check
+        // and went out; the MCP proxy answers any other method itself.
+        if request.method != "tools/call" || progress.sent() {
+            record_forwarding();
+        }
+        let (parts, body) = response?.into_parts();
         let response = axum::http::Response::from_parts(parts, reqwest::Body::wrap_stream(body.into_data_stream()));
         Some(reqwest::Response::from(response))
     } else {
@@ -10173,8 +10254,9 @@ async fn multi_channel_proxy_handler_with_mcp_runtime(
     mcp_continuations: Option<Arc<crate::mcp::continuations::config::ContinuationRuntime>>,
 ) -> Response {
     use crate::observability::policy_audit::{RequestScope, in_request, response_in_request};
+    use crate::proxy::trace::{RequestTrace, SpanId};
 
-    let scope = RequestScope::fresh();
+    let scope = RequestScope::traced(RequestTrace::from_request_headers(req.headers(), SpanId::mint()));
     let response = in_request(
         scope.clone(),
         Box::pin(multi_channel_proxy_handler_in_request_scope(addr, state, req, mcp_versions, mcp_continuations)),
@@ -10961,7 +11043,9 @@ fn configured_caller_identity_applies(
 }
 
 /// The input of the gateway caller rule: `input` with the resolved caller promoted into
-/// `input.agent`, and the issuer of the presentation that proved it.
+/// `input.agent`, and the issuer of the presentation that proved it. An `input.agent.did`
+/// that is not the resolved caller carries no issuer, so the rule never sees one
+/// presentation's issuer beside a DID it did not prove.
 pub(crate) fn gateway_caller_rule_input(
     mut input: crate::surface_context::PolicyInput,
     presentation_issuer_did: Option<&str>,
@@ -10971,14 +11055,15 @@ pub(crate) fn gateway_caller_rule_input(
         .extension_identity
         .as_ref()
         .and_then(|identity| identity.did.clone());
-    if let Some(agent) = input.agent.as_mut()
-        && agent
+    if let Some(agent) = input.agent.as_mut() {
+        if agent.did.is_none() || agent.did != caller_did {
+            agent.identity_issuer_did = None;
+        } else if agent
             .identity_issuer_did
             .is_none()
-        && agent.did.is_some()
-        && agent.did == caller_did
-    {
-        agent.identity_issuer_did = presentation_issuer_did.map(str::to_string);
+        {
+            agent.identity_issuer_did = presentation_issuer_did.map(str::to_string);
+        }
     }
     input
 }
@@ -11031,6 +11116,37 @@ mod gateway_caller_rule_input_tests {
 
         let agent = serde_json::to_value(input.agent).unwrap();
         assert_eq!(agent["did"], "did:example:caller");
+        assert_eq!(agent["did_verified"], false);
+        assert!(
+            agent
+                .get("identity_issuer_did")
+                .is_none_or(serde_json::Value::is_null),
+            "{agent}"
+        );
+    }
+
+    #[test]
+    fn a_body_did_other_than_the_proven_caller_carries_no_issuer() {
+        let mut input = input_with_caller("did:example:caller", IdentityVerification::VpUnanchored);
+        input.agent = Some(crate::surface_context::AgentContext {
+            trust_verification: None,
+            source_trust_verification: None,
+            target_trust_verification: None,
+            did: Some("did:example:asserted".to_string()),
+            did_verified: false,
+            did_verification: None,
+            agent_dna: None,
+            trust_registry_did: None,
+            provider_did: None,
+            authority_did: None,
+            identity_issuer_did: Some("did:example:issuer".to_string()),
+            tr_identity_mismatch: false,
+        });
+
+        let input = super::gateway_caller_rule_input(input, Some("did:example:issuer"));
+
+        let agent = serde_json::to_value(input.agent).unwrap();
+        assert_eq!(agent["did"], "did:example:asserted");
         assert_eq!(agent["did_verified"], false);
         assert!(
             agent
@@ -11151,35 +11267,31 @@ pub(crate) async fn enforce_gateway_caller_rule(
     input: &crate::surface_context::PolicyInput,
     event: crate::observability::PolicyDecisionEvent<'_>,
 ) -> Result<(), GatewayCallerRefusal> {
-    let input_value = serde_json::to_value(input).unwrap_or_default();
-    let stage = Some(crate::observability::policy_audit::PolicyStage::Caller);
+    let input_value = match serde_json::to_value(input) {
+        Ok(value) => value,
+        Err(e) => {
+            warn!(error = %e, "Gateway caller rule input could not be serialized (denying request)");
+            record_caller_rule_decision(&event, CallerRuleRecord::error(event.gateway_did));
+            return Err(GatewayCallerRefusal::Gateway);
+        }
+    };
     if let Some(global_pm) = crate::gateways::get_appliance_policy_manager()
         && let Some(gd) =
             global_pm.evaluate_global_caller_rule(crate::policies::global_policy::PLANE_GATEWAY, &input_value)
     {
-        crate::observability::record_policy_decision(crate::observability::PolicyDecisionEvent {
-            scope: crate::observability::PolicyScope::Gateway,
-            stage,
-            allow: gd.allow,
-            error: gd
-                .error
-                .then_some(crate::observability::PolicyEvaluationError::EvaluationError),
-            reason: gd.reason.as_deref(),
-            policy_id: Some(crate::policies::GATEWAY_POLICY_PACKAGE),
-            policy_definition_id: gd.policy_id.as_deref(),
-            policy_name: gd.policy_name.as_deref(),
-            policy_version: gd.version,
-            policy_content_hash: gd.content_hash.as_deref(),
-            surface_id: event.surface_id,
-            surface_name: event.surface_name,
-            trace_id: event.trace_id,
-            http_method: event.http_method,
-            path: event.path,
-            identity: event.identity,
-            actor_did: event.actor_did,
-            flow: event.flow,
-            ..Default::default()
-        });
+        record_caller_rule_decision(
+            &event,
+            CallerRuleRecord {
+                allow: gd.allow,
+                error: gd.error,
+                reason: gd.reason.as_deref(),
+                policy_definition_id: gd.policy_id.as_deref(),
+                policy_name: gd.policy_name.as_deref(),
+                policy_version: gd.version,
+                policy_content_hash: gd.content_hash.as_deref(),
+                gateway_did: event.gateway_did,
+            },
+        );
         if !gd.allow {
             return Err(GatewayCallerRefusal::Appliance);
         }
@@ -11192,14 +11304,10 @@ pub(crate) async fn enforce_gateway_caller_rule(
     };
     let (decision, evidence, error) = match gw_policy_manager.evaluate_caller_rule(&self_gateway_id, input_value) {
         Ok(None) => return Ok(()),
-        Ok(Some((decision, evidence))) => (decision, evidence, None),
+        Ok(Some((decision, evidence))) => (decision, evidence, false),
         Err(e) => {
             warn!(gateway_id = %self_gateway_id, "Gateway caller rule evaluation error (denying request): {}", e);
-            (
-                crate::policies::PolicyDecision { allow: false, reason: None },
-                gw_policy_manager.policy_evidence(&self_gateway_id),
-                Some(crate::observability::PolicyEvaluationError::EvaluationError),
-            )
+            (crate::policies::PolicyDecision { allow: false, reason: None }, e.evidence, true)
         }
     };
     let (policy_definition_id, policy_version, policy_content_hash) = match evidence {
@@ -11209,18 +11317,73 @@ pub(crate) async fn enforce_gateway_caller_rule(
     let policy_name = gw_policy_manager
         .resolve_policy_name(policy_definition_id.as_deref())
         .await;
+    record_caller_rule_decision(
+        &event,
+        CallerRuleRecord {
+            allow: decision.allow,
+            error,
+            reason: decision.reason.as_deref(),
+            policy_definition_id: policy_definition_id.as_deref(),
+            policy_name: policy_name.as_deref(),
+            policy_version,
+            policy_content_hash: policy_content_hash.as_deref(),
+            gateway_did: Some(&self_gateway_id),
+        },
+    );
+    if decision.allow {
+        Ok(())
+    } else {
+        Err(GatewayCallerRefusal::Gateway)
+    }
+}
+
+/// One decision of the gateway caller rule: what decided it and how.
+struct CallerRuleRecord<'a> {
+    allow: bool,
+    error: bool,
+    reason: Option<&'a str>,
+    policy_definition_id: Option<&'a str>,
+    policy_name: Option<&'a str>,
+    policy_version: Option<u32>,
+    policy_content_hash: Option<&'a str>,
+    gateway_did: Option<&'a str>,
+}
+
+impl<'a> CallerRuleRecord<'a> {
+    /// A deny because the caller rule could not be evaluated.
+    fn error(gateway_did: Option<&'a str>) -> Self {
+        Self {
+            allow: false,
+            error: true,
+            reason: None,
+            policy_definition_id: None,
+            policy_name: None,
+            policy_version: None,
+            policy_content_hash: None,
+            gateway_did,
+        }
+    }
+}
+
+/// Record a gateway caller rule decision with the request facts of `event`.
+fn record_caller_rule_decision(
+    event: &crate::observability::PolicyDecisionEvent<'_>,
+    record: CallerRuleRecord<'_>,
+) {
     crate::observability::record_policy_decision(crate::observability::PolicyDecisionEvent {
         scope: crate::observability::PolicyScope::Gateway,
-        stage,
-        allow: decision.allow,
-        error,
-        reason: decision.reason.as_deref(),
+        stage: Some(crate::observability::policy_audit::PolicyStage::Caller),
+        allow: record.allow,
+        error: record
+            .error
+            .then_some(crate::observability::PolicyEvaluationError::EvaluationError),
+        reason: record.reason,
         policy_id: Some(crate::policies::GATEWAY_POLICY_PACKAGE),
-        policy_definition_id: policy_definition_id.as_deref(),
-        policy_name: policy_name.as_deref(),
-        policy_version,
-        policy_content_hash: policy_content_hash.as_deref(),
-        gateway_did: Some(&self_gateway_id),
+        policy_definition_id: record.policy_definition_id,
+        policy_name: record.policy_name,
+        policy_version: record.policy_version,
+        policy_content_hash: record.policy_content_hash,
+        gateway_did: record.gateway_did,
         surface_id: event.surface_id,
         surface_name: event.surface_name,
         trace_id: event.trace_id,
@@ -11231,11 +11394,6 @@ pub(crate) async fn enforce_gateway_caller_rule(
         flow: event.flow,
         ..Default::default()
     });
-    if decision.allow {
-        Ok(())
-    } else {
-        Err(GatewayCallerRefusal::Gateway)
-    }
 }
 
 /// On an inbound identity read from the caller's credential (`from_api_key`,
@@ -11550,6 +11708,9 @@ struct FabricSend<'a> {
     connection_guard: ConnectionGuard,
     body_bytes: axum::body::Bytes,
     trace_id: String,
+    /// The trace sent onward, computed once by the Access Point: the request's
+    /// own, or a fresh one when the surface terminates trace ids.
+    outgoing_trace: crate::proxy::trace::OutgoingTrace,
     ucp_operation: Option<String>,
     authenticated_identity: Option<crate::source_auth::AuthenticatedIdentity>,
     source_auth_context: Option<crate::surface_context::SourceAuthContext>,
@@ -11600,6 +11761,7 @@ async fn handle_fabric_request_inner(
         mut connection_guard,
         body_bytes,
         trace_id,
+        outgoing_trace,
         ucp_operation,
         authenticated_identity,
         source_auth_context,
@@ -11612,6 +11774,10 @@ async fn handle_fabric_request_inner(
         payment,
         agent_context,
     } = request;
+    let egress_trace_id = outgoing_trace
+        .trace_id()
+        .as_str()
+        .to_string();
     let source_auth_failed =
         matches!(source_auth_context, Some(crate::surface_context::SourceAuthContext::Failed { .. }));
     let caller_identified =
@@ -11645,18 +11811,6 @@ async fn handle_fabric_request_inner(
         .as_str();
 
     channel_info!(config_id, "🏭 Handling fabric protocol request");
-
-    // Egress trace id for the fabric hop: keep the incoming `trace_id` for this
-    // gateway's own VP + audit, but forward a fresh id in the fabric message +
-    // caller binding VP when the surface terminates traces, so the downstream
-    // gateway starts a new trace.
-    let egress_trace_id = crate::proxy::trace::egress_trace_id(
-        state
-            .surface
-            .access_point
-            .terminate_trace_id,
-        &trace_id,
-    );
 
     // Bridge for this gateway's operator: when the trace is terminated, record the
     // own → downstream mapping here (stays local; the remote gateway only ever sees
@@ -12712,7 +12866,7 @@ async fn handle_fabric_request_inner(
         identity: authenticated_identity.as_ref(),
         identity_binding: identity_binding.as_ref(),
         trace_id: &trace_id,
-        egress_trace_id: &egress_trace_id,
+        onward: &outgoing_trace,
         source_addr: &source_addr,
         start_time,
     };
@@ -12926,7 +13080,7 @@ async fn handle_fabric_request_inner(
     let identity_hash = identity_result
         .as_ref()
         .map(|r| r.hash.clone());
-    let _request_agent_did = identity_result
+    let request_agent_did = identity_result
         .as_ref()
         .map(|r| r.did.clone());
     let request_user_hash = source_auth_user_hash(authenticated_identity.as_ref(), &state.surface);
@@ -12934,7 +13088,7 @@ async fn handle_fabric_request_inner(
     // Mirror the direct path: stamp the derived agent DID onto the root span
     // as `caller.did` so credential-derived identity (e.g. `from_jwt_claim`)
     // is visible on fabric:// G2G hops too.
-    if let Some(did) = _request_agent_did.as_deref() {
+    if let Some(did) = request_agent_did.as_deref() {
         crate::observability::record_caller_did_on_current_span(did);
     }
 
@@ -13524,6 +13678,16 @@ async fn handle_fabric_request_inner(
             None
         }
     };
+
+    // Every check has passed and any payment is taken: the request goes over
+    // Fabric now.
+    crate::audit::request_events::request_forwarded(crate::audit::request_events::Forwarding {
+        surface: &state.surface,
+        trace_id: &trace_id,
+        agent_identity_did: request_agent_did.as_deref(),
+        identity: authenticated_identity.as_ref(),
+        actor_did: request_agent_did.as_deref(),
+    });
 
     let (modern_upstream, forward_result) = if modern_request.is_some() {
         crate::mcp::modern_http::strip_protocol_session_headers(&mut stream_headers);
@@ -16314,7 +16478,8 @@ struct McpProxyRequest<'a> {
     source_addr: &'a str,
     start_time: std::time::Instant,
     trace_id: String,
-    egress_trace_id: &'a str,
+    /// The trace the request is sent onward with.
+    onward: &'a crate::proxy::trace::OutgoingTrace,
     authenticated_identity: Option<&'a crate::source_auth::AuthenticatedIdentity>,
     source_auth_failed: bool,
     policy_input: &'a crate::surface_context::PolicyInput,
@@ -16361,7 +16526,7 @@ async fn handle_mcp_proxy_request_inner(
         source_addr,
         start_time,
         trace_id,
-        egress_trace_id,
+        onward,
         authenticated_identity,
         source_auth_failed,
         policy_input,
@@ -16643,7 +16808,7 @@ async fn handle_mcp_proxy_request_inner(
                     .identity_binding
                     .as_ref(),
                 trace_id: &trace_id,
-                egress_trace_id,
+                onward,
                 source_addr,
                 start_time,
             };
@@ -16657,6 +16822,8 @@ async fn handle_mcp_proxy_request_inner(
             if let Some(receipt) = receipt_out.as_ref() {
                 receipt.commit().await;
             }
+            let calls_a_tool = prepared.calls_a_tool();
+            let progress = crate::mcp_proxies::handlers::TransitCallProgress::default();
             // Use the MCP proxy request handler with full policy support (timeout, retry, circuit breaker, mirroring)
             let executed = crate::mcp_proxies::handlers::execute_mcp_request(
                 &proxy,
@@ -16666,8 +16833,20 @@ async fn handle_mcp_proxy_request_inner(
                 channel_name,
                 sent_token.as_ref(),
                 &crate::proxy::credential_delegation::SenderDelegatedMeta::NONE,
+                Some(&progress),
             )
             .await;
+            // A tool call is recorded as forwarded only once it passed every
+            // check and went out; the MCP proxy answers any other method itself.
+            if !calls_a_tool || progress.sent() {
+                crate::audit::request_events::request_forwarded(crate::audit::request_events::Forwarding {
+                    surface: &state.surface,
+                    trace_id: &trace_id,
+                    agent_identity_did: None,
+                    identity: authenticated_identity,
+                    actor_did: None,
+                });
+            }
             if let Err(error) = &executed
                 && crate::mcp_proxies::handlers::is_circuit_open_error(error)
             {
@@ -17717,9 +17896,13 @@ mod fabric_send_policy_tests;
 #[cfg(test)]
 pub(crate) mod legacy_sse_fallback_tests;
 #[cfg(test)]
+mod request_forwarded_tests;
+#[cfg(test)]
 mod response_auth_tests;
 #[cfg(test)]
 mod target_auth_audit_tests;
+#[cfg(test)]
+mod trace_tests;
 #[cfg(test)]
 pub(crate) mod variant_routing_tests;
 
@@ -23896,6 +24079,28 @@ allow if {
         }
     }
 
+    /// An Access Point's Fabric send carries none of the caller's trace
+    /// headers, in the buffered or the streamed form: the Fabric message names
+    /// the trace itself.
+    #[test]
+    fn an_access_point_fabric_send_carries_none_of_the_callers_trace_headers() {
+        let mut caller = HeaderMap::new();
+        caller
+            .insert("traceparent", HeaderValue::from_static("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"));
+        caller.insert("tracestate", HeaderValue::from_static("rojo=00f067aa0ba902b7"));
+        caller.insert("x-gateway-trace-id", HeaderValue::from_static("0af76519-16cd-43dd-8448-eb211c80319c"));
+        caller.insert("x-partner-context", HeaderValue::from_static("kept"));
+
+        let (buffered, streamed) = access_point_fabric_headers(&caller, &[], None, &[]);
+
+        for name in ["traceparent", "tracestate", "x-gateway-trace-id"] {
+            assert!(!buffered.contains_key(&name.to_uppercase()), "{name}: {buffered:?}");
+            assert!(streamed.get(name).is_none(), "{name}: {streamed:?}");
+        }
+        assert_eq!(buffered["X-PARTNER-CONTEXT"], "kept");
+        assert_eq!(streamed["x-partner-context"], "kept");
+    }
+
     #[test]
     fn an_access_point_never_forwards_the_callers_cookies() {
         assert!(!forwards_ap_caller_header("Cookie", &[], None, None, &[]));
@@ -26938,7 +27143,8 @@ mod fabric_send_tests {
                 start_time: std::time::Instant::now(),
                 connection_guard: super::ConnectionGuard::new(None, None),
                 body_bytes: axum::body::Bytes::from(body.to_string()),
-                trace_id: "trace-1".to_string(),
+                trace_id: "0af7651916cd43dd8448eb211c80319c".to_string(),
+                outgoing_trace: crate::proxy::trace::request_trace_for("0af7651916cd43dd8448eb211c80319c").outgoing(),
                 ucp_operation: None,
                 authenticated_identity: Some(caller),
                 source_auth_context: None,
@@ -27025,6 +27231,7 @@ mod fabric_send_tests {
                 connection_guard: super::ConnectionGuard::new(None, None),
                 body_bytes: axum::body::Bytes::from(body.to_string()),
                 trace_id: "trace-1".to_string(),
+                outgoing_trace: crate::proxy::trace::request_trace_for("trace-1").outgoing(),
                 ucp_operation: None,
                 authenticated_identity: Some(caller),
                 source_auth_context: None,
@@ -27172,7 +27379,8 @@ mod fabric_send_tests {
                 start_time: std::time::Instant::now(),
                 connection_guard: super::ConnectionGuard::new(None, None),
                 body_bytes: axum::body::Bytes::from(body.to_string()),
-                trace_id: "trace-1".to_string(),
+                trace_id: "0af7651916cd43dd8448eb211c80319c".to_string(),
+                outgoing_trace: crate::proxy::trace::request_trace_for("0af7651916cd43dd8448eb211c80319c").outgoing(),
                 ucp_operation: None,
                 authenticated_identity: Some(caller),
                 source_auth_context: None,
@@ -27213,6 +27421,195 @@ mod fabric_send_tests {
             Some("ada@example.com")
         );
     }
+
+    #[tokio::test]
+    async fn a_fabric_send_records_the_request_it_forwards() {
+        let peer = fabric_peer_answering(200, json!({"jsonrpc": "2.0", "id": "m-1", "result": {}})).await;
+        let caller = crate::source_auth::AuthenticatedIdentity::JwtBearer {
+            strategy_id: None,
+            principal_claim: "sub".to_string(),
+            subject: "user-123".to_string(),
+            claims: json!({"sub": "user-123", "iss": "https://idp.example.com", "email": "ada@example.com"}),
+            verification: Default::default(),
+        };
+
+        let (result, events) = crate::audit::producer::capture(Box::pin(super::handle_fabric_request(
+            peer.state.clone(),
+            super::FabricSend {
+                channel_name: "Fabric A2A",
+                method: axum::http::Method::POST,
+                uri: "https://gateway.example/a2a"
+                    .parse()
+                    .unwrap(),
+                headers: axum::http::HeaderMap::new(),
+                source_addr: "127.0.0.1:12345".to_string(),
+                start_time: std::time::Instant::now(),
+                connection_guard: super::ConnectionGuard::new(None, None),
+                body_bytes: axum::body::Bytes::from(
+                    json!({"jsonrpc": "2.0", "id": "m-1", "method": "message/send"}).to_string(),
+                ),
+                trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".to_string(),
+                outgoing_trace: crate::proxy::trace::request_trace_for("4bf92f3577b34da6a3ce929d0e0e4736").outgoing(),
+                ucp_operation: None,
+                authenticated_identity: Some(caller),
+                source_auth_context: None,
+                payment_context: None,
+                mcp_metadata_context: crate::mcp::meta::McpMetadataContext::default(),
+                mcp_verified_binding: None,
+                mcp_classification: None,
+                subscription_lifetime: None,
+                mcp_continuations: None,
+                payment: None,
+                agent_context: None,
+            },
+        )))
+        .await;
+
+        assert!(result.is_ok(), "the Fabric send is served");
+        let records = super::request_forwarded_tests::forwarded(&events);
+        assert_eq!(records.len(), 1, "one request_forwarded record, got {events:?}");
+        let record = &records[0];
+        assert_eq!(record["event"]["request_forwarded"]["flow"], "access_point");
+        assert_eq!(record["via_fabric"], true);
+        assert_eq!(record["trace_id"], "4bf92f3577b34da6a3ce929d0e0e4736");
+        assert_eq!(record["caller"]["email"], "ada@example.com");
+        assert!(
+            record["target_endpoint"]
+                .as_str()
+                .is_some_and(|target| target.starts_with("fabric://")),
+            "{record}"
+        );
+    }
+
+    /// The `trace_id` of the one message a Fabric send for a request in trace `own` reaches
+    /// `peer` with, and the downstream trace id of each `trace_terminated` record it wrote.
+    async fn fabric_send_trace_ids(
+        peer: &FabricPeer,
+        own: &str,
+    ) -> (String, Vec<String>) {
+        let sent_before = peer
+            .forwards
+            .lock()
+            .unwrap()
+            .len();
+        let (result, events) = crate::audit::producer::capture(Box::pin(super::handle_fabric_request(
+            peer.state.clone(),
+            super::FabricSend {
+                channel_name: "Fabric A2A",
+                method: axum::http::Method::POST,
+                uri: "https://gateway.example/a2a"
+                    .parse()
+                    .unwrap(),
+                headers: axum::http::HeaderMap::new(),
+                source_addr: "127.0.0.1:12345".to_string(),
+                start_time: std::time::Instant::now(),
+                connection_guard: super::ConnectionGuard::new(None, None),
+                body_bytes: axum::body::Bytes::from(
+                    json!({"jsonrpc": "2.0", "id": "m-1", "method": "message/send"}).to_string(),
+                ),
+                trace_id: own.to_string(),
+                outgoing_trace: crate::proxy::trace::request_trace_for(own).onward(
+                    peer.state
+                        .surface
+                        .access_point
+                        .terminate_trace_id,
+                ),
+                ucp_operation: None,
+                authenticated_identity: None,
+                source_auth_context: None,
+                payment_context: None,
+                mcp_metadata_context: crate::mcp::meta::McpMetadataContext::default(),
+                mcp_verified_binding: None,
+                mcp_classification: None,
+                subscription_lifetime: None,
+                mcp_continuations: None,
+                payment: None,
+                agent_context: None,
+            },
+        )))
+        .await;
+        let status = match result {
+            Ok(response) | Err(response) => response.status(),
+        };
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let sent: Vec<String> = peer
+            .forwards
+            .lock()
+            .unwrap()
+            .iter()
+            .skip(sent_before)
+            .map(|body| {
+                body["trace_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(sent.len(), 1, "one message per request: {sent:?}");
+        let terminated = events
+            .iter()
+            .filter_map(|event| match &event.event {
+                crate::delegation_vault::audit::DelegationAuditAction::TraceTerminated {
+                    own_trace_id,
+                    downstream_trace_id,
+                    ..
+                } => {
+                    assert_eq!(own_trace_id, own);
+                    assert_eq!(event.trace_id.as_deref(), Some(own));
+                    Some(downstream_trace_id.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        (sent[0].clone(), terminated)
+    }
+
+    #[tokio::test]
+    async fn an_access_points_fabric_send_carries_its_trace_id() {
+        let own = "0af7651916cd43dd8448eb211c80319c";
+        let mut peer = fabric_peer_answering(200, json!({"jsonrpc": "2.0", "id": "m-1", "result": {}})).await;
+
+        let (sent, terminated) = fabric_send_trace_ids(&peer, own).await;
+        assert_eq!(sent, own);
+        assert!(terminated.is_empty(), "{terminated:?}");
+
+        let mut surface = (*peer.state.surface).clone();
+        surface
+            .access_point
+            .terminate_trace_id = true;
+        peer.state.surface = Arc::new(surface);
+        let (sent, terminated) = fabric_send_trace_ids(&peer, own).await;
+        assert_ne!(sent, own, "a terminating surface sends a fresh trace id");
+        assert_eq!(terminated, std::slice::from_ref(&sent));
+
+        let sent_as_uuid = uuid::Uuid::parse_str(&sent).unwrap();
+        let open = crate::proxy::fabric_stream::wire::StreamFrame {
+            stream_id: uuid::Uuid::new_v4(),
+            payload: crate::proxy::fabric_stream::wire::FramePayload::Open {
+                request: crate::proxy::fabric_stream::wire::OpenRequest {
+                    capability_nonce: uuid::Uuid::new_v4(),
+                    channel_id: "remote-surface".to_string(),
+                    variant_alias: None,
+                    path: "/a2a".to_string(),
+                    headers: Default::default(),
+                    body_bytes: 0,
+                    response_window_bytes: 64 * 1024,
+                    deadline_ms: 1,
+                    trace_id: sent_as_uuid,
+                },
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&open).unwrap()["payload"]["request"]["trace_id"],
+            json!(
+                sent_as_uuid
+                    .hyphenated()
+                    .to_string()
+            ),
+            "a stream Open writes the trace id hyphenated"
+        );
+    }
+
     /// The status a Fabric send answers for `path` on a surface whose Target authentication
     /// uses a secret that does not exist, with fallback `passthrough`.
     async fn fabric_send_status_with_passthrough_target_auth(path: &str) -> axum::http::StatusCode {
@@ -27241,7 +27638,8 @@ mod fabric_send_tests {
                 body_bytes: axum::body::Bytes::from(
                     json!({"jsonrpc": "2.0", "id": "m-1", "method": "message/send"}).to_string(),
                 ),
-                trace_id: "trace-1".to_string(),
+                trace_id: "0af7651916cd43dd8448eb211c80319c".to_string(),
+                outgoing_trace: crate::proxy::trace::request_trace_for("0af7651916cd43dd8448eb211c80319c").outgoing(),
                 ucp_operation: None,
                 authenticated_identity: None,
                 source_auth_context: None,
@@ -27336,6 +27734,7 @@ mod fabric_send_tests {
                 connection_guard: super::ConnectionGuard::new(None, None),
                 body_bytes: axum::body::Bytes::from(body.to_string()),
                 trace_id: "trace-1".to_string(),
+                outgoing_trace: crate::proxy::trace::request_trace_for("trace-1").outgoing(),
                 ucp_operation: None,
                 authenticated_identity: None,
                 source_auth_context: None,
@@ -27396,7 +27795,8 @@ mod fabric_send_tests {
                 start_time: std::time::Instant::now(),
                 connection_guard: super::ConnectionGuard::new(None, None),
                 body_bytes: axum::body::Bytes::from(body.to_string()),
-                trace_id: "trace-1".to_string(),
+                trace_id: "0af7651916cd43dd8448eb211c80319c".to_string(),
+                outgoing_trace: crate::proxy::trace::request_trace_for("0af7651916cd43dd8448eb211c80319c").outgoing(),
                 ucp_operation: None,
                 authenticated_identity: None,
                 source_auth_context: None,
@@ -27507,7 +27907,8 @@ mod fabric_send_tests {
                 start_time: std::time::Instant::now(),
                 connection_guard: super::ConnectionGuard::new(None, None),
                 body_bytes: axum::body::Bytes::from(body.to_string()),
-                trace_id: "trace-1".to_string(),
+                trace_id: "0af7651916cd43dd8448eb211c80319c".to_string(),
+                outgoing_trace: crate::proxy::trace::request_trace_for("0af7651916cd43dd8448eb211c80319c").outgoing(),
                 ucp_operation: None,
                 authenticated_identity: None,
                 source_auth_context: None,
@@ -28309,32 +28710,7 @@ mod fabric_send_tests {
             "name": "paid_tool", "arguments": {"q": 1, "payment_signature": SECRET},
             "_meta": {"org.paymentauth/credential": SECRET}
         }});
-        #[derive(Clone, Default)]
-        struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for Logs {
-            fn write(
-                &mut self,
-                bytes: &[u8],
-            ) -> std::io::Result<usize> {
-                self.0
-                    .lock()
-                    .unwrap()
-                    .extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logs {
-            type Writer = Logs;
-
-            fn make_writer(&'a self) -> Logs {
-                self.clone()
-            }
-        }
-        let logs = Logs::default();
+        let logs = crate::observability::log_redact::CapturedLogs::default();
         let logging = tracing::subscriber::set_default(
             tracing_subscriber::fmt()
                 .with_writer(logs.clone())
@@ -28345,8 +28721,7 @@ mod fabric_send_tests {
         drop(logging);
         assert_eq!(status, axum::http::StatusCode::OK, "{body}");
         assert_eq!(gate.calls(), 1);
-        let logged = String::from_utf8_lossy(&logs.0.lock().unwrap()).to_string();
-        assert!(!logged.contains(SECRET), "a credential was logged");
+        assert!(!logs.text().contains(SECRET), "a credential was logged");
         let forwards = peer.forwards.lock().unwrap();
         assert!(
             !forwards
@@ -28442,7 +28817,8 @@ mod fabric_send_tests {
                 start_time: std::time::Instant::now(),
                 connection_guard: super::ConnectionGuard::new(None, None),
                 body_bytes: axum::body::Bytes::from(body.to_string()),
-                trace_id: "trace-1".to_string(),
+                trace_id: "0af7651916cd43dd8448eb211c80319c".to_string(),
+                outgoing_trace: crate::proxy::trace::request_trace_for("0af7651916cd43dd8448eb211c80319c").outgoing(),
                 ucp_operation: None,
                 authenticated_identity: None,
                 source_auth_context: None,
@@ -28621,7 +28997,9 @@ mod fabric_send_tests {
                     start_time: std::time::Instant::now(),
                     connection_guard: super::ConnectionGuard::new(None, None),
                     body_bytes: axum::body::Bytes::from(body.to_string()),
-                    trace_id: "trace-1".to_string(),
+                    trace_id: "0af7651916cd43dd8448eb211c80319c".to_string(),
+                    outgoing_trace: crate::proxy::trace::request_trace_for("0af7651916cd43dd8448eb211c80319c")
+                        .outgoing(),
                     ucp_operation: None,
                     authenticated_identity: (!case.key_failed).then(|| key.clone()),
                     source_auth_context: Some(if case.key_failed {

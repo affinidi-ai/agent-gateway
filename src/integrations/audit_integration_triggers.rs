@@ -11,7 +11,7 @@ use crate::delegation_vault::audit::{
     AuditCallerContext, DelegationAuditAction, DelegationAuditEvent, action_category,
 };
 use crate::integrations::delivery::dispatch::{AuditReceiver, current_routes, deliver};
-use crate::integrations::delivery::values::event_values;
+use crate::integrations::delivery::values::{Occurrence, event_values};
 use crate::integrations::events::find_event;
 
 /// The catalog event of an audit record: `audit.<category>`, e.g. `audit.policy_decision`.
@@ -73,10 +73,12 @@ pub fn audit_variables(event: &DelegationAuditEvent) -> HashMap<String, String> 
 
     HashMap::from([
         ("EVENT_TYPE".to_string(), audit_event_type(event)),
-        ("TIMESTAMP".to_string(), event.timestamp.clone()),
         ("AUDIT_RECORD".to_string(), serde_json::to_string(event).unwrap_or_default()),
         ("AUDIT_CATEGORY".to_string(), action_category(&event.event).to_string()),
         ("AUDIT_TRACE_ID".to_string(), text(&event.trace_id)),
+        ("AUDIT_SPAN_ID".to_string(), text(&event.span_id)),
+        ("AUDIT_PARENT_SPAN_ID".to_string(), text(&event.parent_span_id)),
+        ("AUDIT_TRACE_SOURCE".to_string(), text(&event.trace_source)),
         ("AUDIT_SURFACE_ID".to_string(), text(&event.surface_id)),
         ("AUDIT_SURFACE_NAME".to_string(), text(&event.channel_name)),
         ("AUDIT_SURFACE_VARIANT".to_string(), text(&event.surface_variant)),
@@ -139,13 +141,21 @@ impl AuditDelivery {
         &self.values
     }
 
+    /// The record's values, as the event it records: its id and the time it was recorded.
     pub(crate) fn from_event(event: &DelegationAuditEvent) -> Self {
-        let variables = audit_variables(event);
+        let occurrence = Occurrence::recorded(event.event_id.clone(), event.occurred_at.clone());
+        let mut variables = audit_variables(event);
         let values = match find_event(&audit_event_type(event)) {
-            Some(catalog_event) => {
-                event_values(catalog_event, variables, crate::storage::settings_store::global_appliance_id_override())
+            Some(catalog_event) => event_values(
+                catalog_event,
+                &occurrence,
+                variables,
+                crate::storage::settings_store::global_appliance_id_override(),
+            ),
+            None => {
+                occurrence.fill(&mut variables);
+                variables
             }
-            None => variables,
         };
         Self { values }
     }
@@ -231,6 +241,7 @@ mod tests {
                 policy_content_hash: Some("sha256:abc".to_string()),
                 removed_tools: None,
                 stage: None,
+                gateway_did: None,
             },
             None,
             None,
@@ -311,12 +322,32 @@ mod tests {
     }
 
     #[test]
+    fn a_delivery_carries_the_records_id_and_time() {
+        let event = policy_decision("deny");
+
+        let delivery = AuditDelivery::from_event(&event);
+
+        let value = |name: &str| {
+            delivery
+                .values()
+                .get(name)
+                .cloned()
+        };
+        assert_eq!(
+            (value("EVENT_ID"), value("OCCURRED_AT"), value("TIMESTAMP")),
+            (event.event_id.clone(), Some(event.occurred_at.clone()), Some(event.occurred_at.clone()))
+        );
+        let record: serde_json::Value = serde_json::from_str(&delivery.values()["AUDIT_RECORD"]).unwrap();
+        assert_eq!(record, serde_json::to_value(&event).unwrap(), "the record is the VP Audit Log row");
+    }
+
+    #[test]
     fn audit_variables_describe_a_policy_decision() {
         let event = policy_decision("deny");
         let variables = audit_variables(&event);
 
         assert_eq!(variables["EVENT_TYPE"], "audit.policy_decision");
-        assert_eq!(variables["TIMESTAMP"], event.timestamp);
+        assert_eq!(variables.get("TIMESTAMP"), None, "the delivery fills the record's time");
         assert_eq!(variables["AUDIT_CATEGORY"], "policy_decision");
         assert_eq!(variables["AUDIT_TRACE_ID"], "trace-1");
         assert_eq!(variables["AUDIT_SURFACE_ID"], "surface-1");
@@ -507,6 +538,27 @@ mod tests {
     }
 
     #[test]
+    fn audit_variables_carry_span_parent_and_trace_source() {
+        let mut event = policy_decision("allow");
+        event.span_id = Some("53995c3f42cd8ad8".to_string());
+        event.parent_span_id = Some("00f067aa0ba902b7".to_string());
+        event.trace_source = Some("header".to_string());
+        let variables = audit_variables(&event);
+        let variable = |name: &str| {
+            variables
+                .get(name)
+                .map(String::as_str)
+        };
+
+        assert_eq!(
+            (variable("AUDIT_SPAN_ID"), variable("AUDIT_PARENT_SPAN_ID"), variable("AUDIT_TRACE_SOURCE")),
+            (Some("53995c3f42cd8ad8"), Some("00f067aa0ba902b7"), Some("header"))
+        );
+        let untraced = audit_variables(&policy_decision("allow"));
+        assert_eq!(untraced["AUDIT_PARENT_SPAN_ID"], "", "a record without a parent span sets it empty");
+    }
+
+    #[test]
     fn every_audit_variable_is_offered_to_audit_templates() {
         let produced: HashSet<String> = audit_variables(&policy_decision("deny"))
             .into_keys()
@@ -560,6 +612,8 @@ mod tests {
             | DelegationAuditAction::ConnectorCall { .. }
             | DelegationAuditAction::RateLimited { .. }
             | DelegationAuditAction::RequestRejected { .. }
+            | DelegationAuditAction::RequestForwarded { .. }
+            | DelegationAuditAction::TransitRequestForwarded { .. }
             | DelegationAuditAction::IdentityBindingFailed { .. }
             | DelegationAuditAction::IdentityBindingVerified { .. }
             | DelegationAuditAction::DelegationFailed { .. }
@@ -666,6 +720,13 @@ mod tests {
                 rpc_error_code: None,
                 requested_variant: None,
                 target_auth: None,
+            },
+            DelegationAuditAction::RequestForwarded {
+                flow: "access_point".to_string(),
+                caller_did: None,
+            },
+            DelegationAuditAction::TransitRequestForwarded {
+                transit_point: "tools".to_string(),
             },
             DelegationAuditAction::IdentityBindingFailed {
                 outcome: IdentityBindingFailure::Absent,

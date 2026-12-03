@@ -1,0 +1,50 @@
+branch: test/g2g-remote-mediator
+changes:
+  added: []
+  changed:
+    - timestamp: '2026-11-27T10:00:00Z'
+      title: Run the gateway-to-gateway suite against an already-deployed mediator
+      description: >-
+        The gateway-to-gateway suite started its own mediator per scenario, so
+        it could only ever report on a mediator running next to the tests.
+        Setting G2G_REMOTE_MEDIATOR_URLS to one or more deployed mediators now
+        runs the same scenarios against those instead, which is what checking a
+        release against a hosted mediator needs. Scenarios that drive the
+        mediator itself rather than merely using it are tagged
+        @managed-mediator and are left out of such a run, so a remote result
+        never claims coverage it does not have. Scenarios that need a second
+        mediator are tagged @multi-mediator on the scenario rather than the
+        whole feature, so a single-URL run still covers the rest of it.
+    - timestamp: '2026-12-01T11:00:00Z'
+      title: Read a mediator's DID from a path-hosted address as well as the host root
+      description: >-
+        The suite looked for a deployed mediator's DID log under
+        /.well-known/ unconditionally, so a mediator served from a URL path
+        failed to resolve and the run stopped saying it published neither
+        did.jsonl nor did.json. A mediator with a path in its URL is now read
+        at that path instead.
+  fixed:
+    - timestamp: '2026-12-01T12:00:00Z'
+      title: Stop a run whose mediator variable names no mediator
+      description: >-
+        Setting G2G_REMOTE_MEDIATOR_URLS to a value holding no URL, such as a
+        lone comma, silently put the run back on a mediator started beside the
+        tests. The suite then passed, and that pass could be read as evidence
+        about the deployed mediator the operator meant to name. Such a value
+        now stops the run and says what to set; a local run means leaving the
+        variable unset.
+    - timestamp: '2026-12-01T11:00:00Z'
+      title: Keep the fabric timeout scenarios meaningful against a deployed mediator
+      description: >-
+        Two MCP scenarios and a Legacy SSE one proved that a peer which does
+        not answer in time is reported as an unreachable Target, using a fixed
+        8-second Target delay. That delay is longer than the 5-second fabric
+        timeout used against a mediator on loopback but shorter than the
+        60-second one used against a deployed mediator, so on a deployed run
+        the route was no longer treated as answering too late and the
+        scenarios failed on a readiness probe that could never succeed. The
+        delay is now derived from the configured timeout, so the scenarios
+        test what they describe whichever mediator the run uses.
+  removed: []
+  security: []
+  breaking: []
