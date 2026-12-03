@@ -2,13 +2,34 @@
  * DID Formatting Utility Tests
  */
 
-import { formatDID, formatDateTime, topAndTail } from '../stringUtils';
+import { formatDID, formatDateTime, timeAgo, topAndTail } from '../stringUtils';
 
 describe('formatDateTime', () => {
   it('places the year before a single time separator', () => {
     const formatted = formatDateTime(new Date(2026, 8, 9, 15, 45), true);
 
     expect(formatted).toBe('September 9, 2026 at 15:45');
+  });
+});
+
+describe('timeAgo', () => {
+  it('shows a dash for an undefined date', () => {
+    expect(timeAgo(undefined)).toBe('-');
+  });
+
+  it('shows a dash for a null date', () => {
+    expect(timeAgo(null)).toBe('-');
+  });
+
+  it('reports an unparseable date as invalid', () => {
+    expect(timeAgo('not a date')).toBe('Invalid date');
+  });
+
+  it('shows a recent date as a relative time', () => {
+    const fiveMinutesAgo = new Date(Date.now() - 5 * 60 * 1000);
+
+    expect(timeAgo(fiveMinutesAgo)).toBe('5 minutes ago');
+    expect(timeAgo(fiveMinutesAgo.toISOString())).toBe('5 minutes ago');
   });
 });
 

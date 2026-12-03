@@ -129,7 +129,13 @@ export function formatTime(date: Date | string): string {
  * timeAgo(new Date(Date.now() - 1000 * 60 * 60 * 24 * 2))
  * // Returns: "February 4, 2026 at 10:30" (formatted date)
  */
-export function timeAgo(date: Date | string, numericDates: boolean = true): string {
+export function timeAgo(
+  date: Date | string | undefined | null,
+  numericDates: boolean = true
+): string {
+  if (date == null) {
+    return '-';
+  }
   const dateObj = typeof date === 'string' ? new Date(date) : date;
 
   // Check if date is valid

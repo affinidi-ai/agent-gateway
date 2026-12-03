@@ -311,12 +311,18 @@ pub async fn a2a_request_with_invalid_api_key_and_own_identity_proof(
     gw_index: usize,
     surface_name: String,
 ) {
-    use crate::bdd_support::json_rpc::{AGENT_IDENTITY_BINDING_EXTENSION_URI, AGENT_IDENTITY_CREDENTIAL_EXTENSION_URI};
+    use crate::bdd_support::json_rpc::{
+        AGENT_IDENTITY_BINDING_EXTENSION_URI, AGENT_IDENTITY_CREDENTIAL_EXTENSION_URI, AGENT_IDENTITY_EXTENSION_URI,
+    };
     world.start().await;
     let mut body = build_a2a_request_body();
-    body["params"]["message"]["extensions"] =
-        serde_json::json!([AGENT_IDENTITY_BINDING_EXTENSION_URI, AGENT_IDENTITY_CREDENTIAL_EXTENSION_URI]);
+    body["params"]["message"]["extensions"] = serde_json::json!([
+        AGENT_IDENTITY_EXTENSION_URI,
+        AGENT_IDENTITY_BINDING_EXTENSION_URI,
+        AGENT_IDENTITY_CREDENTIAL_EXTENSION_URI
+    ]);
     body["params"]["message"]["metadata"] = serde_json::json!({
+        AGENT_IDENTITY_EXTENSION_URI: {"did": "did:web:asserted.example"},
         AGENT_IDENTITY_BINDING_EXTENSION_URI: {"verifiablePresentation": "caller-made-presentation"},
         AGENT_IDENTITY_CREDENTIAL_EXTENSION_URI: {"did": "did:web:asserted.example", "verifiablePresentation": "caller-made-presentation"}
     });
