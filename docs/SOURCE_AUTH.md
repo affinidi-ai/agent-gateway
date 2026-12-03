@@ -1909,7 +1909,8 @@ network request signs a new presentation for each attempt.
 At an Access Point whose Target is reached over HTTP (an `http`, `https` or `proxy://` Target),
 the claim is made before anything is signed for the Target, so a presentation already used is
 refused without signing one; a `fabric://` Target makes the claim just before the charge and signs
-the peer's presentation only after it. The claim is released, so a paid resend with the same presentation is
+the peer's presentation only after the charge, so a refused or replayed request costs no signature.
+The claim is released, so a paid resend with the same presentation is
 accepted, when the request ends in a `402`, `429` or `503` that took no money, when its payment
 is revoked, and when nothing was sent to the Target: the identity binding presentation could not
 be added to an MCP request, the payment continuation could not be recorded, the request could not

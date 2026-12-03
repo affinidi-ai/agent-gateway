@@ -188,7 +188,9 @@ changes:
         Point or a Transit Point), and
         `invalid_grant` ("VP subject_token was already used") at the token exchange. At an Access
         Point with an `http`, `https` or `proxy://` Target the presentation is claimed before
-        anything is signed for the Target. A caller over
+        anything is signed for the Target; on a `fabric://` Target it is claimed just before the
+        charge and the peer's presentation is signed after the charge, so a refused or replayed
+        request costs no signature. A caller over
         its limit gets 429 at an Access Point and on a Fabric request and
         `temporarily_unavailable` (429) at the token exchange; a gateway that cannot record
         presentations answers 503, or `temporarily_unavailable` (503). These 429 and 503 refusals
