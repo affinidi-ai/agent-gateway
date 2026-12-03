@@ -5689,7 +5689,7 @@ mod pause_tests {
             .await
             .unwrap();
         let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
             .await
             .unwrap();
         (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
@@ -5790,7 +5790,7 @@ mod pause_tests {
             .unwrap();
         let status = response.status();
         let body = String::from_utf8(
-            axum::body::to_bytes(response.into_body(), usize::MAX)
+            axum::body::to_bytes(response.into_body(), 1024 * 1024)
                 .await
                 .unwrap()
                 .to_vec(),
@@ -6098,7 +6098,7 @@ mod pause_tests {
                     .await
                     .unwrap();
                 let status = response.status();
-                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
                     .await
                     .unwrap();
                 assert_eq!(status, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(&bytes));

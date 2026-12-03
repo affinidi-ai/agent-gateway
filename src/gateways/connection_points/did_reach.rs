@@ -199,7 +199,7 @@ mod tests {
         let refused = check_did_method_reach(&ConnectionPointDidMethod::Web, "localhost:8451", &[HOSTED]).unwrap_err();
         let response = refused.into_response();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
             .await
             .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();

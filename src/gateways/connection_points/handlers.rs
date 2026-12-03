@@ -2319,14 +2319,14 @@ mod tests {
 
         let served = log(cp_id).await;
         assert_eq!(served.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(served.into_body(), usize::MAX)
+        let body = axum::body::to_bytes(served.into_body(), 1024 * 1024)
             .await
             .unwrap();
         assert_eq!(body.as_ref(), b"{\"inside\":true}\n");
 
         let refused = log("../outside").await;
         assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
-        let body = axum::body::to_bytes(refused.into_body(), usize::MAX)
+        let body = axum::body::to_bytes(refused.into_body(), 1024 * 1024)
             .await
             .unwrap();
         let problem: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -3408,7 +3408,7 @@ mod tests {
             .await
             .unwrap();
         let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
             .await
             .unwrap();
         let body = serde_json::from_slice(&bytes)
@@ -3752,7 +3752,7 @@ mod tests {
             .await
             .unwrap();
         let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
             .await
             .unwrap();
         (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))

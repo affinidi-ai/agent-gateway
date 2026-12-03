@@ -3571,7 +3571,7 @@ mod oidc_route_tests {
             .await
             .unwrap();
         let status = response.status();
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
             .await
             .unwrap();
         (status, String::from_utf8(body.to_vec()).unwrap())
