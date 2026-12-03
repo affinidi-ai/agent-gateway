@@ -24205,6 +24205,41 @@ allow if {
             assert!(statuses == [200, 409] || statuses == [409, 200], "{first:?}; {second:?}");
             assert_eq!(gate.calls(), hops, "neither continuation round reaches agent-pay");
             assert_eq!(calls.lock().await.len(), forwarded + 1, "the continuation is forwarded once");
+
+            let mut over_long = (*runtime).clone();
+            over_long.config.ttl_secs = crate::mcp::continuations::MAX_TTL_SECS + 1;
+            let over_long = Arc::new(over_long);
+            message["id"] = json!(70);
+            for field in ["requestState", "inputResponses"] {
+                message["params"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(field);
+            }
+            let (hops, forwarded) = (gate.calls(), calls.lock().await.len());
+            for attempt in ["first", "retried"] {
+                let (status, refused) = decode_response(
+                    Box::pin(super::proxy_handler_with_mcp_runtime(
+                        address,
+                        state.clone(),
+                        paid_request(&message, Some("continuation-unavailable")),
+                        versions,
+                        Some(over_long.clone()),
+                    ))
+                    .await
+                    .unwrap_or_else(|response| response),
+                )
+                .await;
+                assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{attempt}: {refused}");
+                let refused = refused.to_string();
+                assert!(refused.contains("Payment continuation unavailable"), "{attempt}: {refused}");
+                assert!(
+                    !refused.contains("payment_already_used"),
+                    "{attempt}: the payment credential is given back: {refused}"
+                );
+            }
+            assert_eq!(gate.calls(), hops + 2, "each attempt is charged because its claim is released");
+            assert_eq!(calls.lock().await.len(), forwarded, "a call whose continuation cannot be kept is not sent");
         }
         Arc::make_mut(&mut state.surface)
             .target

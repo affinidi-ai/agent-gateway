@@ -127,13 +127,13 @@ changes:
       description: >-
         A gateway whose `issuer_config.json` set `is_vp_challenge_required` to `true` refused every
         agent Verifiable Presentation, since it never issued a challenge to present. The gateway
-        no longer reads the setting and keeps no `vp_challenges` store. It accepts a presentation
-        that passes the receiver (`domain`), lifetime, proof format and replay checks. A
-        presentation that carries a `challenge` is refused, because no challenge it names was
-        issued by this gateway. A leftover `is_vp_challenge_required` in `issuer_config.json` is
-        ignored and can be deleted, as can a leftover `vp_challenges` folder. Migration: to keep
-        refusing agent presentations, refuse them in a surface or gateway policy before
-        upgrading.
+        no longer acts on the setting and keeps no `vp_challenges` store. It accepts a
+        presentation that passes the receiver (`domain`), lifetime, proof format and replay
+        checks. A presentation that carries a `challenge` is refused, because no challenge it
+        names was issued by this gateway. A leftover `is_vp_challenge_required` of `true` in
+        `issuer_config.json` is ignored with a warning at startup and can be deleted, as can a
+        leftover `vp_challenges` folder. Migration: to keep refusing agent presentations,
+        refuse them in a surface or gateway policy before upgrading.
     - timestamp: '2026-11-30T19:00:00Z'
       title: Refuse agent presentations signed in a format with no fixed signature encoding
       description: >-

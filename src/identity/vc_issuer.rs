@@ -216,6 +216,13 @@ pub(crate) fn gateway_did_document(
     }))
 }
 
+fn stored_challenge_setting_is_true(stored: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(stored)
+        .ok()
+        .and_then(|value| value["is_vp_challenge_required"].as_bool())
+        .unwrap_or(false)
+}
+
 /// Read an issuer key file, transparently decrypting the whole-file `.enc`
 /// sibling when encryption at rest is active. Delegates to the shared
 /// secret-file helper so issuer keys and every other DID key store share one
@@ -1550,6 +1557,12 @@ impl VCIssuer {
         let (key, proxy_did, is_new_config) = if let Some(content) = read_issuer_file(&config_path).await? {
             // Load existing config
             let saved: SavedIssuerConfig = serde_json::from_str(&content)?;
+            if stored_challenge_setting_is_true(&content) {
+                warn!(
+                    "{} sets is_vp_challenge_required; the gateway ignores the setting and it can be removed",
+                    config_path.display()
+                );
+            }
 
             (serde_json::from_value(saved.signing_key)?, saved.proxy_did, false)
         } else {
@@ -5879,6 +5892,16 @@ mod tests {
         .expect("an issuer_config.json written before the setting was removed must still load");
 
         assert_eq!(saved.proxy_did, "did:web:gateway.example.com");
+    }
+
+    #[test]
+    fn only_a_stored_true_challenge_setting_is_reported() {
+        assert!(stored_challenge_setting_is_true(r#"{"is_vp_challenge_required": true}"#));
+        assert!(!stored_challenge_setting_is_true(r#"{"is_vp_challenge_required": false}"#));
+        assert!(!stored_challenge_setting_is_true(r#"{"proxy_did": "did:web:example.com"}"#));
+        assert!(!stored_challenge_setting_is_true(r#"{"is_vp_challenge_required": "true"}"#));
+        assert!(!stored_challenge_setting_is_true(r#"{"is_vp_challenge_required": 1}"#));
+        assert!(!stored_challenge_setting_is_true("not json"));
     }
 
     #[tokio::test]
