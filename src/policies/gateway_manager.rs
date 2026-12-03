@@ -4,6 +4,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use tracing::{debug, info, warn};
 
+/// The reason recorded for a deny whose policy sets no `deny_reason`. It names the
+/// decision for the audit only; callers never see it as a reason.
+const UNSET_DENY_REASON: &str = "Request blocked by gateway policy";
+
 /// Gateway policy manager that handles OPA policies at the gateway level.
 ///
 /// - For the **self** gateway: policy is enforced on all inbound traffic.
@@ -343,12 +347,20 @@ impl GatewayPolicyManager {
                             crate::policies::PolicyDecision {
                                 allow: false,
                                 reason: Some("Gateway policy is enabled but failed to compile".to_string()),
+                                authored_reason: None,
                             },
                             None,
                         ));
                     }
                     debug!(gateway_id = %gateway_id, "No gateway policy configured, allowing request");
-                    return Ok((crate::policies::PolicyDecision { allow: true, reason: None }, None));
+                    return Ok((
+                        crate::policies::PolicyDecision {
+                            allow: true,
+                            reason: None,
+                            authored_reason: None,
+                        },
+                        None,
+                    ));
                 }
             }
         };
@@ -405,6 +417,7 @@ impl GatewayPolicyManager {
                                 "Gateway policy produced no `allow` decision; it must declare `package {}` and define `allow` (e.g. `default allow = false`)",
                                 super::GATEWAY_POLICY_PACKAGE
                             )),
+                            authored_reason: None,
                         },
                         Some((policy_definition_id.clone(), *version, hash.clone())),
                     ));
@@ -421,16 +434,27 @@ impl GatewayPolicyManager {
                             .ok()
                             .map(|s| s.to_string())
                     })
-                    .or_else(|| Some("Request blocked by gateway policy".to_string()));
+                    .unwrap_or_else(|| UNSET_DENY_REASON.to_string());
                 return Ok((
-                    crate::policies::PolicyDecision { allow: false, reason },
+                    crate::policies::PolicyDecision {
+                        allow: false,
+                        reason: Some(reason),
+                        authored_reason: None,
+                    },
                     Some((policy_definition_id.clone(), *version, hash.clone())),
                 ));
             }
         }
 
         // Every member allowed.
-        Ok((crate::policies::PolicyDecision { allow: true, reason: None }, first_evidence))
+        Ok((
+            crate::policies::PolicyDecision {
+                allow: true,
+                reason: None,
+                authored_reason: None,
+            },
+            first_evidence,
+        ))
     }
 
     /// Evaluate the gateway-level policy set, returning just the decision.
@@ -552,14 +576,23 @@ impl GatewayPolicyManager {
                         crate::policies::PolicyDecision {
                             allow: false,
                             reason: Some(reason),
+                            authored_reason: None,
                         },
                         Some(evidence),
                     )));
                 }
             }
         }
-        Ok(first_defining
-            .map(|evidence| (crate::policies::PolicyDecision { allow: true, reason: None }, Some(evidence))))
+        Ok(first_defining.map(|evidence| {
+            (
+                crate::policies::PolicyDecision {
+                    allow: true,
+                    reason: None,
+                    authored_reason: None,
+                },
+                Some(evidence),
+            )
+        }))
     }
 
     /// Returns true when the gateway's policy is config-enabled (enforced),
@@ -737,6 +770,58 @@ mod tests {
             .evaluate_policy_decision("gw-blank", serde_json::json!({}))
             .unwrap();
         assert!(!decision.allow);
+    }
+
+    async fn denial_of(policy: &str) -> crate::policies::PolicyDecision {
+        let manager = GatewayPolicyManager::new();
+        let gateway = create_test_gateway(
+            "gw-reason",
+            GatewayType::SelfGateway,
+            Some(GatewayOpaPolicyConfig {
+                enabled: true,
+                policy: policy.to_string(),
+                ..Default::default()
+            }),
+        );
+        let _ = manager
+            .update_gateway_policy(&gateway)
+            .await;
+        let decision = manager
+            .evaluate_policy_decision("gw-reason", serde_json::json!({}))
+            .unwrap();
+        assert!(!decision.allow, "{policy}");
+        decision
+    }
+
+    #[tokio::test]
+    async fn a_gateway_denial_carries_its_reason_and_no_authored_reason() {
+        for (case, policy, reason) in [
+            (
+                "a deny_reason",
+                "package gateway.policy\ndefault allow = false\ndeny_reason := \"partner not admitted\"",
+                "partner not admitted",
+            ),
+            (
+                "a deny_reason equal to the default text",
+                "package gateway.policy\ndefault allow = false\ndeny_reason := \"Request blocked by gateway policy\"",
+                UNSET_DENY_REASON,
+            ),
+            ("no deny_reason", "package gateway.policy\ndefault allow = false", UNSET_DENY_REASON),
+            (
+                "no allow",
+                "package gateway.policy\nother := 1",
+                "Gateway policy produced no `allow` decision; it must declare `package gateway.policy` and define `allow` (e.g. `default allow = false`)",
+            ),
+            (
+                "a policy that does not compile",
+                "package gateway.policy\nallow if {",
+                "Gateway policy is enabled but failed to compile",
+            ),
+        ] {
+            let decision = denial_of(policy).await;
+            assert_eq!(decision.reason.as_deref(), Some(reason), "{case}");
+            assert_eq!(decision.authored_reason, None, "{case}");
+        }
     }
 
     #[tokio::test]

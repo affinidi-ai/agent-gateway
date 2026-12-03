@@ -195,12 +195,7 @@ pub fn build_tools_call_policy_denied_envelope(
         .and_then(|n| n.as_str())
         .unwrap_or("<unknown>")
         .to_string();
-    let message = match deny_reason {
-        Some(reason) if !reason.is_empty() => {
-            format!("Tool '{}' is not allowed by policy: {}", tool_name, reason)
-        }
-        _ => format!("Tool '{}' is not allowed by policy", tool_name),
-    };
+    let message = policy_refusal_message(&format!("Tool '{tool_name}' is not allowed by policy"), deny_reason);
     serde_json::json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -226,6 +221,80 @@ pub fn build_tools_call_policy_denied_response(
         .as_str()
         .unwrap_or("Tool is not allowed by policy");
     create_mcp_error_response(id, -32001, message, None)
+}
+
+/// The MCP answer to a policy refusal of `body_bytes` on an MCP surface: for a
+/// `tools/call`, with or without `"jsonrpc": "2.0"`, `200` with the tool policy
+/// error ([`build_tools_call_policy_denied_envelope`]); for any other method of
+/// a single JSON-RPC request, `403` with a `-32001` error carrying `message` and
+/// the policy's `deny_reason`. A single JSON-RPC request's answer carries its
+/// id as [`json_rpc_request_id`] reads it; a notification, `tools/call`
+/// included, gets `403` and an error with no id, as an HTTP transport answers a
+/// notification it does not accept. Any other answer carries an id that is not
+/// a string or integer as `null`. `None` for any other body.
+pub fn policy_refusal_answer(
+    body_bytes: &[u8],
+    message: &str,
+    deny_reason: Option<&str>,
+) -> Option<(StatusCode, JsonValue)> {
+    let id = json_rpc_request_id(body_bytes);
+    if is_tools_call_request(body_bytes) {
+        let mut envelope = build_tools_call_policy_denied_envelope(body_bytes, deny_reason);
+        match id {
+            Some(Some(id)) => envelope["id"] = id,
+            Some(None) => {
+                if let Some(envelope) = envelope.as_object_mut() {
+                    envelope.remove("id");
+                }
+                return Some((StatusCode::FORBIDDEN, envelope));
+            }
+            None => {
+                if !request_validation::is_valid_request_id(&envelope["id"]) {
+                    envelope["id"] = JsonValue::Null;
+                }
+            }
+        }
+        return Some((StatusCode::OK, envelope));
+    }
+    let id = id?;
+    let message = policy_refusal_message(message, deny_reason);
+    Some((StatusCode::FORBIDDEN, errors::create_mcp_error_envelope(id, -32001, &message, None)))
+}
+
+/// A refusal's `message`, with the policy's `deny_reason` after it when it gave one.
+pub fn policy_refusal_message(
+    message: &str,
+    deny_reason: Option<&str>,
+) -> String {
+    match deny_reason {
+        Some(reason) if !reason.is_empty() => format!("{message}: {reason}"),
+        _ => message.to_string(),
+    }
+}
+
+/// The id an answer to `body_bytes` carries when it is a single JSON-RPC
+/// request: `Some(None)` for a notification, `Some(Some(null))` for an id that
+/// is not a string or integer, `None` for anything else (a batch, a response,
+/// not JSON).
+pub fn json_rpc_request_id(body_bytes: &[u8]) -> Option<Option<JsonValue>> {
+    let request: JsonValue = serde_json::from_slice(body_bytes).ok()?;
+    let request = request.as_object()?;
+    (request
+        .get("jsonrpc")
+        .and_then(JsonValue::as_str)
+        == Some("2.0")
+        && request
+            .get("method")
+            .is_some_and(JsonValue::is_string))
+    .then(|| {
+        request.get("id").map(|id| {
+            if request_validation::is_valid_request_id(id) {
+                id.clone()
+            } else {
+                JsonValue::Null
+            }
+        })
+    })
 }
 
 /// Best-effort check: returns `true` when the request body parses as a
@@ -296,6 +365,104 @@ mod tests {
     fn is_tools_call_request_false_for_other_methods() {
         let b = body(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
         assert!(!is_tools_call_request(&b));
+    }
+
+    #[test]
+    fn a_policy_refusal_of_an_mcp_method_is_a_403_error_under_the_request_id() {
+        let list = body(json!({"jsonrpc": "2.0", "id": "req-1", "method": "tools/list"}));
+        for (reason, message) in [
+            (Some("not a partner"), "Request blocked by gateway policy: not a partner"),
+            (Some(""), "Request blocked by gateway policy"),
+            (None, "Request blocked by gateway policy"),
+        ] {
+            assert_eq!(
+                policy_refusal_answer(&list, "Request blocked by gateway policy", reason),
+                Some((
+                    StatusCode::FORBIDDEN,
+                    json!({"jsonrpc": "2.0", "id": "req-1", "error": {"code": -32001, "message": message}})
+                )),
+                "{reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_policy_refusal_of_a_tool_call_is_the_tool_policy_error() {
+        let call = body(json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "read"}}));
+        assert_eq!(
+            policy_refusal_answer(&call, "Request blocked by gateway policy", Some("not a partner")),
+            Some((StatusCode::OK, build_tools_call_policy_denied_envelope(&call, Some("not a partner"))))
+        );
+    }
+
+    #[test]
+    fn a_policy_refusal_of_a_tool_call_answers_the_id_a_403_would() {
+        let message = "Tool 'read' is not allowed by policy";
+        let call = |fields: JsonValue| {
+            let mut request = json!({"method": "tools/call", "params": {"name": "read"}});
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(
+                    fields
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                );
+            body(request)
+        };
+        let ok = StatusCode::OK;
+        for (case, request, expected_status, id) in [
+            ("an invalid id", call(json!({"jsonrpc": "2.0", "id": {"a": 1}})), ok, Some(JsonValue::Null)),
+            ("a notification", call(json!({"jsonrpc": "2.0"})), StatusCode::FORBIDDEN, None),
+            ("a legacy body without jsonrpc", call(json!({"id": 7})), ok, Some(json!(7))),
+            ("a legacy body with a string id", call(json!({"id": "req-1"})), ok, Some(json!("req-1"))),
+            ("a legacy body with an invalid id", call(json!({"id": {"a": 1}})), ok, Some(JsonValue::Null)),
+            ("a legacy body with a fractional id", call(json!({"id": 1.5})), ok, Some(JsonValue::Null)),
+            ("a legacy body without an id", call(json!({})), ok, Some(JsonValue::Null)),
+        ] {
+            let refusal = policy_refusal_answer(&request, "Request blocked by gateway policy", None);
+            let (status, envelope) = refusal.expect(case);
+            assert_eq!(status, expected_status, "{case}");
+            assert_eq!(envelope.get("id").cloned(), id, "{case}");
+            assert_eq!(envelope["error"], json!({"code": -32001, "message": message}), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_policy_refusal_of_a_notification_has_no_id() {
+        let notification = body(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        let (status, envelope) =
+            policy_refusal_answer(&notification, "Request blocked by gateway policy", None).unwrap();
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(envelope.get("id").is_none(), "{envelope}");
+    }
+
+    #[test]
+    fn a_policy_refusal_of_a_request_with_an_invalid_id_answers_a_null_id() {
+        for id in [json!({"a": 1}), json!([1]), json!(true), json!(1.5), JsonValue::Null] {
+            let request = body(json!({"jsonrpc": "2.0", "id": id, "method": "tools/list"}));
+            assert_eq!(
+                policy_refusal_answer(&request, "Request blocked by gateway policy", None),
+                Some((
+                    StatusCode::FORBIDDEN,
+                    json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32001, "message": "Request blocked by gateway policy"}})
+                )),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_policy_refusal_outside_a_single_json_rpc_request_has_no_mcp_answer() {
+        for request in [
+            body(json!([{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}])),
+            body(json!({"jsonrpc": "2.0", "id": 1, "result": {}})),
+            body(json!({"id": 1, "method": "tools/list"})),
+            b"not json".to_vec(),
+        ] {
+            assert_eq!(policy_refusal_answer(&request, "Request blocked by gateway policy", None), None);
+        }
     }
 
     #[test]

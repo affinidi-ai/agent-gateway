@@ -10115,6 +10115,7 @@ async fn proxy_charged_request(
                 Ok(crate::mcp::modern_sse::ProcessedResponse {
                     message: serde_json::from_slice(&body).map_err(|_| SseReadError::InvalidMessage)?,
                     headers: Some(headers),
+                    refused: None,
                 })
             },
             move |message| async move {
@@ -11327,7 +11328,15 @@ pub(crate) async fn enforce_gateway_caller_rule(
         Ok(Some((decision, evidence))) => (decision, evidence, false),
         Err(e) => {
             warn!(gateway_id = %self_gateway_id, "Gateway caller rule evaluation error (denying request): {}", e);
-            (crate::policies::PolicyDecision { allow: false, reason: None }, e.evidence, true)
+            (
+                crate::policies::PolicyDecision {
+                    allow: false,
+                    reason: None,
+                    authored_reason: None,
+                },
+                e.evidence,
+                true,
+            )
         }
     };
     let (policy_definition_id, policy_version, policy_content_hash) = match evidence {
@@ -15667,6 +15676,7 @@ async fn handle_fabric_request_inner(
                 Ok(crate::mcp::modern_sse::ProcessedResponse {
                     message,
                     headers: Some(headers),
+                    refused: None,
                 })
             },
             move |message| async move {

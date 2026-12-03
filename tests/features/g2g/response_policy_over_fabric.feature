@@ -152,6 +152,8 @@ Feature: Surface response policies over Fabric
     And surface "alpha" has a response policy that denies every response
     When the caller asks gateway 1 MCP surface "charlie" for available tools
     Then the response status is 403
+    And the MCP response is a JSON-RPC error with code -32001
+    And the MCP response id matches the request id
     And the response says "response_policy_denied"
     And MCP server "bravo" received the forwarded MCP request
     And the VP Audit Log of gateway 2 records a response policy "deny" on the Fabric request
@@ -178,10 +180,14 @@ Feature: Surface response policies over Fabric
     And the VP Audit Log of gateway 2 keeps every audit event
     And surface "alpha" has a response policy that denies every response
     When the caller asks gateway 1 MCP surface "charlie" for available tools using protocol version "2026-07-28"
-    Then the response status is 502
+    Then the response status is 403
+    And the MCP response is a JSON-RPC error with code -32001
+    And the MCP response id matches the request id
+    And the response says "response_policy_denied"
     And the caller receives no result from MCP server "bravo"
     And MCP server "bravo" received the forwarded MCP request
     And the VP Audit Log of gateway 2 records a response policy "deny" on the Fabric request
+    And the metrics of gateway 2 count a failed exchange on surface "alpha"
 
   Scenario: A response policy lets a modern MCP answer through to a Fabric caller
     Given a fabric with 2 gateways
@@ -194,6 +200,7 @@ Feature: Surface response policies over Fabric
     Then the response status is 200
     And the MCP response tool catalog includes a tool named "echo"
     And the VP Audit Log of gateway 2 records a response policy "allow" on the Fabric request
+    And the metrics of gateway 2 count no failed exchange on surface "alpha"
 
   Scenario: MCP tool gating hides a tool from an MCP Proxy's tool list sent over Fabric
     Given a fabric with 2 gateways

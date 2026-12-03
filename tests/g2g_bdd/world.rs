@@ -393,6 +393,9 @@ pub struct G2gWorld {
     /// action, keyed by gateway index; a failed read is kept for the Then that
     /// needs it, so scenarios that never check forwards are unaffected.
     pub fabric_forward_baseline: HashMap<usize, Result<usize, String>>,
+    /// Each surface's metric totals before the caller's action, keyed by
+    /// `(gw_index, surface_id)`; a surface whose metrics could not be read is left out.
+    pub surface_metrics_baseline: HashMap<(usize, String), crate::bdd_support::admin_client::SurfaceMetricTotals>,
     /// Each gateway's Self gateway DID, read once the topology has started.
     pub self_gateway_dids: HashMap<usize, String>,
     /// Ping outcomes keyed by `(from_gw, to_gw)`.
@@ -473,6 +476,7 @@ impl G2gWorld {
             concurrent_requests: Vec::new(),
             concurrent_responses: Vec::new(),
             fabric_forward_baseline: HashMap::new(),
+            surface_metrics_baseline: HashMap::new(),
             self_gateway_dids: HashMap::new(),
             ping_results: HashMap::new(),
             remote_gateway_records: HashMap::new(),
@@ -905,12 +909,30 @@ impl G2gWorld {
         }
     }
 
-    pub async fn remember_fabric_forward_baseline(&mut self) {
+    pub async fn remember_fabric_baselines(&mut self) {
         let Some(harness) = self.harness.as_ref() else {
             self.fabric_forward_baseline
                 .clear();
+            self.surface_metrics_baseline
+                .clear();
             return;
         };
+        let mut metrics = HashMap::new();
+        for (gateway_index, surface_id) in self
+            .topology
+            .surface_names
+            .values()
+        {
+            if let Ok(totals) = harness
+                .gw(*gateway_index)
+                .admin
+                .surface_metric_totals(surface_id)
+                .await
+            {
+                metrics.insert((*gateway_index, surface_id.clone()), totals);
+            }
+        }
+        self.surface_metrics_baseline = metrics;
         let mut counts = HashMap::new();
         for gateway_index in 1..=self
             .topology

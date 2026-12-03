@@ -1686,6 +1686,25 @@ pub async fn actor_did_not_receive_forwarded_message(
     );
 }
 
+/// A surface policy reads the Target's agent card before it decides, so a refused
+/// request leaves that read on the server; only a forwarded MCP request counts.
+#[then(regex = r#"^MCP server "([^"]+)" did not receive a forwarded MCP request$"#)]
+pub async fn mcp_server_did_not_receive_forwarded_request(
+    world: &mut G2gWorld,
+    target_name: String,
+) {
+    world
+        .topology
+        .actors
+        .expect_target_kind(&target_name, TargetActorKind::McpServer);
+    let messages = forwarded_messages_for(world, &target_name).await;
+    assert!(
+        messages.is_empty(),
+        "MCP server '{target_name}' should not receive a forwarded MCP request (agent card reads excluded), got {}: {messages:?}",
+        messages.len()
+    );
+}
+
 #[then(regex = r"^the ping from gateway (\d+) to gateway (\d+) succeeds$")]
 pub async fn ping_succeeds(
     world: &mut G2gWorld,
@@ -2265,6 +2284,59 @@ pub async fn each_mcp_response_matches_request(world: &mut G2gWorld) {
         .collect();
 
     assert_eq!(actual_ids, expected_ids, "response ids should exactly match request ids");
+}
+
+/// Waits for gateway `gw_index` to record the exchange of the caller's action on
+/// `surface_name`, counted from the totals taken just before that action, then checks
+/// whether its metrics count it as failed.
+#[then(regex = r#"^the metrics of gateway (\d+) count (a|no) failed exchange on surface "([^"]+)"$"#)]
+pub async fn surface_metrics_count_failures(
+    world: &mut G2gWorld,
+    gw_index: usize,
+    quantity: String,
+    surface_name: String,
+) {
+    let (_, surface_id) = world.surface(&surface_name);
+    let before = world
+        .surface_metrics_baseline
+        .get(&(gw_index, surface_id.clone()))
+        .copied()
+        .unwrap_or_else(|| {
+            panic!("gateway {gw_index} metrics of surface '{surface_name}' were not read before the caller's action")
+        });
+    let admin = world
+        .harness()
+        .gw(gw_index)
+        .admin
+        .clone();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let after = loop {
+        let totals = admin
+            .surface_metric_totals(&surface_id)
+            .await
+            .unwrap_or_else(|error| panic!("gateway {gw_index} metrics of surface '{surface_name}': {error:#}"));
+        if totals.count > before.count || tokio::time::Instant::now() >= deadline {
+            break totals;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    assert!(
+        after.count > before.count,
+        "gateway {gw_index} recorded no exchange on surface '{surface_name}' after the action ({before:?})"
+    );
+    let failed = after
+        .failed
+        .saturating_sub(before.failed);
+    match quantity.as_str() {
+        "a" => assert!(
+            failed > 0,
+            "gateway {gw_index} should count the exchange on surface '{surface_name}' as failed: {before:?} then {after:?}"
+        ),
+        _ => assert_eq!(
+            failed, 0,
+            "gateway {gw_index} should count no failed exchange on surface '{surface_name}': {before:?} then {after:?}"
+        ),
+    }
 }
 
 #[then(expr = "the response content type is {string}")]
