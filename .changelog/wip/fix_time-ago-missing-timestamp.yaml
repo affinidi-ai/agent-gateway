@@ -1,0 +1,14 @@
+branch: fix/time-ago-missing-timestamp
+changes:
+  added: []
+  changed: []
+  fixed:
+    - timestamp: '2026-12-03T00:00:00Z'
+      title: Show a dash instead of crashing when a relative time has no date
+      description: >-
+        The dashboard's relative time ("5 minutes ago") now shows a dash when it is given no
+        date, as the full date beside it already does, instead of throwing and blanking the page
+        that shows it. A date that can't be read still shows "Invalid date".
+  removed: []
+  security: []
+  breaking: []
