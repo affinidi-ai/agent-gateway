@@ -1,5 +1,5 @@
 import React from 'react';
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import '@testing-library/jest-dom';
 import ManagedAgentAuthFullscreen from '../managed-agent/ManagedAgentAuthFullscreen';
 import { apiClient } from '../../../../api';
@@ -51,6 +51,13 @@ describe('Managed Agent Target authentication editor', () => {
       target: { value: 'read write' },
     });
     expect(updateField).toHaveBeenCalledWith('target_auth_scopes', 'read write');
+  });
+
+  it('keeps a picked secret selected while the list does not include it yet', async () => {
+    renderPanel({ ...base, target_auth_source: 'secret', target_auth_secret_id: 'billing_token' });
+    const select = screen.getByTestId('managed-agent-target-auth-secret');
+    await waitFor(() => expect(select).not.toBeDisabled());
+    expect(select).toHaveValue('billing_token');
   });
 
   it('offers no Scopes for a static secret', () => {

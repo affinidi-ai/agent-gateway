@@ -34,6 +34,9 @@ const ManagedAgentAuthFullscreen: React.FC<ConfigPanelProps> = ({
   const source = config.target_auth_source === 'provider' ? 'provider' : 'secret';
   const { secrets, status: secretsStatus } = useSecretList();
   const loadingSecrets = secretsStatus === 'loading';
+  const selectedSecretUnlisted =
+    !!config.target_auth_secret_id &&
+    !secrets.some(s => s.secret_id === config.target_auth_secret_id);
   const accessPointChecksCallers = useOptionalSurfaceMeta()?.accessPointChecksCallers;
   const { errors, advisories, notes } = managedAgentTargetAuthProblems(config, {
     accessPointChecksCallers,
@@ -183,6 +186,9 @@ const ManagedAgentAuthFullscreen: React.FC<ConfigPanelProps> = ({
                   {s.name} ({s.secret_id})
                 </option>
               ))}
+              {selectedSecretUnlisted && (
+                <option value={config.target_auth_secret_id}>{config.target_auth_secret_id}</option>
+              )}
             </select>
             <div role="alert">
               {errors.target_auth_secret_id && (

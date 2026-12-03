@@ -1,7 +1,8 @@
 import React from 'react';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import '@testing-library/jest-dom';
 import TargetAuthSecretField from '../TargetAuthSecretField';
+import { CREATE_TIMEOUT_MS } from '../../../../shared/NewSecretDialog';
 import { SurfaceMetaProvider, type SurfaceMetaValue } from '../../../SurfaceMetaContext';
 import { ApiError, apiClient } from '../../../../../api';
 
@@ -167,6 +168,7 @@ describe('TargetAuthSecretField', () => {
     );
     expect(screen.queryByTestId('transit-point-target-auth-secret-refresh')).toBeNull();
     expect(screen.queryByText(/No secrets configured yet/)).toBeNull();
+    expect(screen.getByTestId('transit-point-target-auth-secret-add-button')).toBeInTheDocument();
     get.mockResolvedValueOnce({ data: secrets });
     fireEvent.click(screen.getByTestId('transit-point-target-auth-secret-retry'));
     expect(
@@ -186,6 +188,7 @@ describe('TargetAuthSecretField', () => {
     );
     expect(screen.queryByTestId('transit-point-target-auth-secret-refresh')).toBeNull();
     expect(screen.queryByTestId('transit-point-target-auth-secret-retry')).toBeNull();
+    expect(screen.getByTestId('transit-point-target-auth-secret-add-button')).toBeInTheDocument();
   });
 
   it('shows the save error it is given', async () => {
@@ -251,6 +254,46 @@ describe('TargetAuthSecretField', () => {
         "A secret with secret_id 'wide_key' already exists"
       );
       expect(screen.getByTestId(dialog)).toBeInTheDocument();
+      expect(onChange).not.toHaveBeenCalled();
+    });
+
+    it('keeps the line breaks of a value pasted while it is shown', async () => {
+      await openDialog();
+      fireEvent.change(screen.getByTestId(`${dialog}-name`), { target: { value: 'Partner CA' } });
+      fireEvent.click(screen.getByTestId(`${dialog}-reveal-checkbox`));
+      const pem = '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----';
+      expect(screen.getByTestId(`${dialog}-value`).tagName).toBe('TEXTAREA');
+      fireEvent.change(screen.getByTestId(`${dialog}-value`), { target: { value: pem } });
+      post.mockResolvedValue({ data: { id: '6', name: 'Partner CA', secret_id: 'partner_ca' } });
+      fireEvent.click(screen.getByTestId(`${dialog}-create-button`));
+
+      await waitFor(() =>
+        expect(post).toHaveBeenCalledWith('/secrets/new', expect.objectContaining({ value: pem }))
+      );
+    });
+
+    it('lets the user leave when the gateway does not answer, and rereads the list', async () => {
+      const onChange = await openDialog();
+      fireEvent.change(screen.getByTestId(`${dialog}-name`), { target: { value: 'Slow key' } });
+      fireEvent.change(screen.getByTestId(`${dialog}-value`), { target: { value: 'v' } });
+      post.mockReturnValue(new Promise(() => undefined));
+      const reads = get.mock.calls.length;
+      jest.useFakeTimers();
+      try {
+        fireEvent.click(screen.getByTestId(`${dialog}-create-button`));
+        expect(screen.getByTestId(`${dialog}-cancel-button`)).toBeDisabled();
+        await act(async () => {
+          jest.advanceTimersByTime(CREATE_TIMEOUT_MS);
+        });
+      } finally {
+        jest.useRealTimers();
+      }
+
+      expect(await screen.findByTestId(`${dialog}-error`)).toHaveTextContent(
+        'The gateway didn’t answer in time. The secret may have been created'
+      );
+      expect(screen.getByTestId(`${dialog}-cancel-button`)).not.toBeDisabled();
+      expect(get.mock.calls.length).toBeGreaterThan(reads);
       expect(onChange).not.toHaveBeenCalled();
     });
 

@@ -17,9 +17,20 @@ interface NewSecretDialogProps {
   onClose: () => void;
 }
 
+export const CREATE_TIMEOUT_MS = 30000;
+const TIMED_OUT = Symbol('timed out');
+
 function initialType(types: string[], preferred?: string): string {
   if (preferred && types.includes(preferred)) return preferred;
   return types.includes('General') ? 'General' : types[0];
+}
+
+function orTimeout<T>(request: Promise<T>): Promise<T | typeof TIMED_OUT> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<typeof TIMED_OUT>(resolve => {
+    timer = setTimeout(() => resolve(TIMED_OUT), CREATE_TIMEOUT_MS);
+  });
+  return Promise.race([request, timeout]).finally(() => clearTimeout(timer));
 }
 
 /**
@@ -80,7 +91,7 @@ export const NewSecretDialog: React.FC<NewSecretDialogProps> = ({
     setSaving(true);
     setError('');
     try {
-      const response = await apiClient.post<SecretListEntry>('/secrets/new', {
+      const request = apiClient.post<SecretListEntry>('/secrets/new', {
         name: name.trim(),
         secret_id: effectiveId.trim(),
         value,
@@ -88,6 +99,16 @@ export const NewSecretDialog: React.FC<NewSecretDialogProps> = ({
         tags: [],
         ...(typeof tenantId === 'string' ? { tenant_id: tenantId } : {}),
       });
+      const response = await orTimeout(request);
+      if (response === TIMED_OUT) {
+        request.then(announceSecretsChanged, () => undefined);
+        announceSecretsChanged();
+        setError(
+          'The gateway didn’t answer in time. The secret may have been created, so check the list before you try again.'
+        );
+        setSaving(false);
+        return;
+      }
       setValue('');
       announceSecretsChanged();
       showToast('success', `Secret "${response.data.name}" created`);
@@ -168,16 +189,30 @@ export const NewSecretDialog: React.FC<NewSecretDialogProps> = ({
             <Form.Label className="fw-bold">
               Value <span className="text-danger">*</span>
             </Form.Label>
-            <div className="d-flex gap-2">
-              <Form.Control
-                type={reveal ? 'text' : 'password'}
-                autoComplete="new-password"
-                spellCheck={false}
-                value={value}
-                onChange={e => setValue(e.target.value)}
-                placeholder="API key, password, token, etc."
-                data-testid={`${testId}-value`}
-              />
+            <div className="d-flex gap-2 align-items-start">
+              {reveal ? (
+                <Form.Control
+                  as="textarea"
+                  rows={4}
+                  className="font-monospace"
+                  spellCheck={false}
+                  value={value}
+                  onChange={e => setValue(e.target.value)}
+                  placeholder="API key, password, token, certificate, etc."
+                  data-testid={`${testId}-value`}
+                />
+              ) : (
+                <Form.Control
+                  type="password"
+                  autoComplete="new-password"
+                  className="font-monospace"
+                  spellCheck={false}
+                  value={value}
+                  onChange={e => setValue(e.target.value)}
+                  placeholder="API key, password, token, etc."
+                  data-testid={`${testId}-value`}
+                />
+              )}
               <Button
                 variant="outline-secondary"
                 onClick={() => setValue(generateSecretValue())}
@@ -194,6 +229,11 @@ export const NewSecretDialog: React.FC<NewSecretDialogProps> = ({
               onChange={e => setReveal(e.target.checked)}
               data-testid={`${testId}-reveal-checkbox`}
             />
+            {!reveal && (
+              <Form.Text className="text-muted">
+                To paste a value with line breaks, such as a certificate, show the value first.
+              </Form.Text>
+            )}
           </Form.Group>
         </Modal.Body>
         <Modal.Footer>

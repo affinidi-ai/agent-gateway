@@ -102,9 +102,10 @@ const TargetAuthSecretField: React.FC<TargetAuthSecretFieldProps> = ({
           {outsideTenantMessage(outsideChoice)}
         </Form.Text>
       )}
-      {ready && (
+      {status !== 'loading' && (
         <Form.Text className="text-muted d-block" style={NOTE_STYLE}>
-          {offered.length === 0 ? 'No secrets configured yet. ' : 'Don’t see the one you need? '}
+          {ready &&
+            (offered.length === 0 ? 'No secrets configured yet. ' : 'Don’t see the one you need? ')}
           <AddSecretAction
             testId={`${FIELD_ID}-add-button`}
             secretType={secretType}

@@ -942,8 +942,9 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
   selected as `<secret_id> (not found)` with a warning; an out-of-tenant one keeps its
   `outOfTenantLabel` and is explained in full below the field. A list that can't load says
   "Couldn't load secrets." with **Try again**, or, when the request is refused (403), "You don't
-  have access to secrets. Ask an administrator."; both keep the stored value and show no refresh
-  button. The element's `validate` blocks Save while no secret is picked
+  have access to secrets. Ask an administrator."; both keep the stored value, show no refresh
+  button and still offer **Add secret**, since creating a secret needs a different permission
+  from listing them. The element's `validate` blocks Save while no secret is picked
   (`targetAuthSecretProblem`, field `auth_secret`), since an empty secret would otherwise drop
   target authentication. Test ids: `transit-point-target-auth-secret`, with `-refresh`,
   `-add-button`, `-error`, `-missing`, `-outside-tenant`, `-load-error`, `-retry` and `-denied`.
@@ -955,11 +956,16 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
   and the Metadata Injection secret menu. The dialog asks for Name, Secret ID (derived from the
   name with `toSecretId` until edited), Type (the gateway's `secrets.secret_types`, preset per
   picker: `ApiKey` for API key secrets, `Token` for a Bearer header, otherwise `General`) and
-  Value (hidden unless **Show the value you entered** is checked, with **Generate**), and sends
+  Value (hidden unless **Show the value you entered** is checked, with **Generate**; shown, it is
+  a textarea, so a pasted certificate keeps its line breaks, which a password input drops), and sends
   `POST /secrets/new` with the surface's `tenant_id` when the surface belongs to a tenant, so a
   tenant picker offers the new secret. On success it selects the new `secret_id` in that picker
   (the Metadata Injection menu writes `$SECRET:<secret_id>`); a refused create keeps the dialog
-  open with the gateway's message (`<testId>-dialog-error`). While it is open, no key reaches a
+  open with the gateway's message (`<testId>-dialog-error`). After `CREATE_TIMEOUT_MS` (30 s)
+  without an answer the dialog stops waiting, so Cancel works again, says the secret may have been
+  created and rereads the lists. A picker keeps a newly selected `secret_id` selected before
+  the list includes it, and the Metadata Injection menu mounts **Add secret** in one place, so
+  the dialog survives the list arriving. While it is open, no key reaches a
   `window` listener, so the page's shortcuts (Cmd/Ctrl+S, undo, the canvas keys) never act
   behind it, and Cmd/Ctrl+S creates the secret. Without `secrets.edit` the picker says "Ask an
   administrator to add one." (`<testId>-denied`) in place of **Add secret**. Test ids:

@@ -9,7 +9,7 @@ import AddSecretAction from '../_shared/AddSecretAction';
 
 const CustomMetadataPanel: React.FC<ConfigPanelProps> = ({ config, updateField, node }) => {
   const entries: Array<{ key: string; value: string; target?: string }> = config.entries || [];
-  const { secrets: allSecrets } = useSecretList();
+  const { secrets: allSecrets, status: secretsStatus } = useSecretList();
   const secrets = splitByTenant(allSecrets, useSurfaceTenant()).offered;
   const [openSecretsIdx, setOpenSecretsIdx] = useState<number | null>(null);
 
@@ -120,13 +120,7 @@ const CustomMetadataPanel: React.FC<ConfigPanelProps> = ({ config, updateField, 
                 overflowY: 'auto',
               }}
             >
-              {secrets.length === 0 ? (
-                <li>
-                  <span className="dropdown-item-text text-muted" style={{ fontSize: '12px' }}>
-                    No secrets configured yet. {addSecret(idx)}
-                  </span>
-                </li>
-              ) : (
+              {secrets.length > 0 && (
                 <>
                   {secrets.map(secret => (
                     <li key={secret.id}>
@@ -150,13 +144,18 @@ const CustomMetadataPanel: React.FC<ConfigPanelProps> = ({ config, updateField, 
                   <li>
                     <hr className="dropdown-divider" />
                   </li>
-                  <li>
-                    <span className="dropdown-item-text text-muted" style={{ fontSize: '11px' }}>
-                      Don&apos;t see the one you need? {addSecret(idx)}
-                    </span>
-                  </li>
                 </>
               )}
+              <li>
+                <span className="dropdown-item-text text-muted" style={{ fontSize: '11px' }}>
+                  {secretsStatus === 'loading'
+                    ? 'Loading secrets… '
+                    : secrets.length === 0
+                      ? 'No secrets configured yet. '
+                      : 'Don’t see the one you need? '}
+                  {addSecret(idx)}
+                </span>
+              </li>
             </ul>
           )}
           {entry.value?.startsWith('$SECRET:') && (
