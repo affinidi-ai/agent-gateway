@@ -1,0 +1,33 @@
+branch: feat/nested-caller-claim-paths
+changes:
+  added:
+    - timestamp: '2026-12-02T12:00:00Z'
+      title: Bind nested caller claims in a Workload Binding by dot path
+      description: >-
+        A Workload Binding's caller field allowlist (`caller_context_fields`) now accepts a dot
+        path such as `realm_access.roles`, so a claim nested in the caller's token can be carried
+        to the transit token, the workload-binding VP and Transit Point policy, under the path as
+        written (`input.transit.caller.fields["realm_access.roles"]`). A top-level claim whose name
+        is the whole entry is taken first, so namespaced claims such as
+        `https://example.com/roles` can be bound too; arrays are copied whole, not indexed. A
+        release before this one reads each entry only as a whole top-level claim name: it leaves a
+        path into nested claims out of the transit token and policy input, binds no caller context
+        into the workload-binding VP of a binding that lists a dotted entry, and refuses any save
+        of such a surface until the dotted entry is removed.
+  changed: []
+  fixed: []
+  removed: []
+  security: []
+  breaking:
+    - timestamp: '2026-12-02T12:00:00Z'
+      title: Refuse over-long or space-padded Workload Binding caller fields on save
+      description: >-
+        A save of a Workload Binding caller field allowlist (`caller_context_fields`) now refuses
+        a field longer than 128 characters and whitespace around a field or one of its path
+        segments (` sub`, `realm_access. roles`), and quotes only the first 128 characters of a
+        refused field. A space-padded field was stored as sent and never matched the claim it
+        named. A surface already stored with such a field keeps serving as before, but an API
+        save of it, even of an unrelated setting and even while the binding is disabled, answers
+        `400` until the field is corrected, so API, IaC and Terraform clients that resend the
+        stored list must correct it first; a dashboard save trims whitespace around a field
+        itself.

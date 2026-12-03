@@ -21,8 +21,45 @@ gateway deny is final. Using the wrong package name fails closed.
 There are exactly two policy planes — **Gateway** (appliance-to-appliance) and
 **Agent Surface**. Legacy `package channel.policy` is auto-migrated to
 `surface.policy` at boot. Deny reason: `data.surface.policy.deny_reason` /
-`data.gateway.policy.deny_reason`. A Transit Point's own policy and a Fabric receive refusal
-send their deny reason to the caller, so it must not include data from `input`.
+`data.gateway.policy.deny_reason`. A Transit Point's own policy and a surface policy refusing a
+request reached over Fabric send their deny reason to the caller, so it must not include `input`
+data the caller should not see. A gateway policy's `deny_reason` never reaches a caller, on the
+direct path or over Fabric; it is recorded in the audit only. A gateway policy may also define
+`data.gateway.policy.caller_deny`, evaluated once the caller's identity is resolved; see
+[Gateway caller rule](#gateway-caller-rule).
+
+On Fabric receive, a gateway-level (appliance-wide or per-gateway) or surface policy that refuses
+a single JSON-RPC request on an MCP surface answers it with an MCP error under the request's id,
+which the sending gateway relays to its caller on the legacy and modern (`2026-07-28`) paths
+alike. A `tools/call`, with or without `"jsonrpc": "2.0"`, gets the tool policy error (`200`,
+`-32001`, `Tool '<name>' is not allowed by policy`); any other method gets `403` with `-32001`
+and `Request blocked by appliance-wide policy`, `Request blocked by gateway policy` or `Agent
+trust policy denied the request`. An id that is not a string or an integer is answered as
+`null` (a `2026-07-28` request with such an id is refused at admission, before policy). A JSON-RPC
+notification, a `tools/call` included, gets `403` and an error with no id, as an HTTP transport
+answers a notification it does not accept. On a surface with MCP tool policies, a `tools/call`
+notification that gateway policy and the caller rule allow is refused before the surface policy
+runs, with `400` and a `-32600` error with no id, since a tool call needs an id to be checked and
+answered; any other notification passes the tool policies, as on direct requests, and reaches the
+surface policy and, once allowed, the Target. These notification answers reach only a peer
+that sends a notification over Fabric. This gateway's own callers never see them: a notification
+sent over HTTP to an MCP surface with a `fabric://` Target, at any protocol revision, is answered
+`204` by the sending gateway and never crosses Fabric, and one sent on a Legacy SSE session is
+forwarded but gets no session message, only the `202` the session answers every notification
+with. A `tools/call` without `"jsonrpc": "2.0"` and
+without an id is not a notification and gets `null`. A surface policy's message is followed by
+`: <deny_reason>` when the policy itself sets one; a surface policy that sets none, defines no
+`allow` or has no engine loaded adds nothing, though the gateway still records its own reason for
+the decision. A gateway-level refusal (appliance-wide or per-gateway, the [gateway caller
+rule](#gateway-caller-rule) included) adds no reason, as on direct requests. The appliance-wide
+Agent Surface plane adds no reason over Fabric, while a direct `tools/call` it refuses carries
+the plane's text after the tool error. The gateway records its own text and a gateway policy's
+`deny_reason` in the audit only. A policy that could not be evaluated adds nothing. Any other request refused by
+policy on Fabric receive (any request on an A2A or AP2 surface, a `tools/call` included, or an MCP
+object that is neither a JSON-RPC request nor a `tools/call`) gets a `403` with the message
+alone, except that a surface policy's `403` also carries its deny reason. An MCP batch or a body
+that is not JSON never reaches policy: admission refuses it first (`422` `batch_not_supported`
+for a legacy batch).
 
 A surface's own policy is skipped only for a public discovery read: a `GET` or `HEAD` of a path
 ending in `/agent-card.json`, `/agent.json`, `/.well-known/agent-card`, `/.well-known/ucp` or
@@ -323,7 +360,9 @@ every plane's global assignments (`global_policies/global.json`). `GET
 `src/trust_registry_verification/` runs TRQP queries per-leg, with results at
 `input.trust_check_results.{caller|target|managed_agent}`. The stage never denies — OPA decides.
 Discovery paths bypass the caller-leg check. See the source for error codes and
-template syntax.
+template syntax. A query goes over the connection of the trust registry it names by id, and
+only when that registry is the surface's tenant's own or an appliance-wide one; a query naming
+another tenant's registry answers as `TRUST_REGISTRY_UNREACHABLE`.
 
 ![Trust Check flow: inbound request, extract metadata, TRQP query, trust registry, then OPA policy decides](assets/diagrams/trust-check-flow.png)
 
@@ -758,34 +797,43 @@ absent on both legs; match such a DID by `did`. Both carry how the DID was estab
 | `input.extension_identity.verified`, `input.agent.did_verified` | `true` / `false` | Boolean projection: everything but `unverified` is verified. |
 
 `input.agent.trust_verification` is `true` when every Trust Registry recognition query for
-`input.agent.did` passed, `false` when one did not, and absent without Trust Registry data. On
+`input.agent.did` passed, `false` when one did not, and absent without Trust Registry data. The
+queries go to the registry the trust-registry extension names, among the surface's tenant's
+registries, else an appliance-wide one, else over a temporary connection; never over another
+tenant's registry connection. On
 the caller leg, `input.agent.did` and the Trust Registry fields beside it come from the request
 body's trust-registry extension, so a policy that requires the caller to be recognised also
 requires `input.agent.did_verified == true`: the recognised DID is then the caller identity the
 gateway established.
 
-On a direct request to a surface whose inbound identity is `from_api_key`, the
-caller is the API key it presents (see
-[`SOURCE_AUTH.md`](SOURCE_AUTH.md#from_api_key-on-the-inbound-slot)). Fabric
-receive does not read this mode; the request body sets the caller there (see
-[`FABRIC.md`](FABRIC.md)). On a direct request:
+On a direct request to a surface whose inbound identity is read from the caller's credential
+(`from_api_key` or `from_jwt_claim`), the caller is that credential: the API key it presents
+(see [`SOURCE_AUTH.md`](SOURCE_AUTH.md#from_api_key-on-the-inbound-slot)) or the token it
+presents (see [`SOURCE_AUTH.md`](SOURCE_AUTH.md#from_jwt_claim)). The identity credential the
+caller puts in its request is dropped before anything reads it; an identity binding presentation
+an upstream gateway injected stays, as `input.identity_binding`, and a body the gateway cannot
+read is forwarded unchanged. Fabric receive does not read these
+modes; the request body sets the caller there (see [`FABRIC.md`](FABRIC.md)). On a direct
+request:
 
 - `input.extension_identity` and `input.agent.did`, `did_verified` and
-  `did_verification` are the key's DID, replacing any DID or identity
-  presentation in the request body.
-- When the body does not assert the key's own DID, including when it names no DID,
+  `did_verification` are the credential's DID, replacing any DID the request body asserts.
+- When the body does not assert the credential's own DID, including when it names no DID,
   the trust-registry claims it made are dropped: `provider_did`, `trust_registry_did`,
   `authority_did`, `identity_issuer_did`, `agent_dna` and the trust verifications. A Trust Check
   preset that reads `input.agent.provider_did` therefore denies unless the body
-  asserts the key's own DID.
+  asserts the credential's own DID.
 - With no caller identity, such as after a failed key, `input.agent.did` is absent and
   those trust-registry claims are always dropped.
-- Gateway-plane policy, including its global policy, runs before the key resolves, so it
-  sees no `input.agent.did` and none of those claims on these surfaces.
-- On a `fabric://` target only `access_point.inbound_policy` sees the key's DID, in
+- Gateway-plane `allow`, including its global policy, and the MCP Proxy policies run before
+  the credential's DID resolves, so they see no `input.agent.did` and none of those claims on
+  these surfaces. The [gateway caller rule](#gateway-caller-rule) runs after them and sees the
+  credential's DID.
+- On a `fabric://` target only `access_point.inbound_policy` sees the credential's DID, in
   `input.extension_identity` (and `input.agent` when the Access Point has a Trust Check).
-  `target.policy` keeps its existing input, the target agent's card and the request body, so
-  a per-caller rule there matches `input.source_auth.key_name`.
+  `target.policy` keeps its existing input, the target agent's card and the request body
+  without the caller's identity credential, so a per-caller rule there matches
+  `input.source_auth.key_name` or the token's claims.
 - A key that also identifies a Managed Agent gives its callers the Managed Agent's DID; see
   [One key in both roles](SOURCE_AUTH.md#one-key-in-both-roles) for the surface policy that
   refuses it.
@@ -801,7 +849,9 @@ by `input.source_auth.method`; see
 A DID copied from the request body or an agent card into `input.agent.did` that
 differs from `extension_identity.did`, or when there is none, carries
 `did_verified: false` and no `did_verification`; one equal to it takes the
-extension's verification. A presentation that fails verification, or a bare
+extension's verification. A DID that differs from `extension_identity.did` also carries no
+`identity_issuer_did`, in every policy input and Trust Check, so no input pairs one
+presentation's issuer with a DID the presentation did not prove. A presentation that fails verification, or a bare
 `did` claim, never becomes `extension_identity`. The request carries at most a
 payload-derived identity from a raw `agent-identity/v1` extension, and only when
 no presentation was rejected (a bare `did` claim, or on the fabric path a
@@ -811,6 +861,97 @@ identity (`unverified` or `source_auth`). A rule such as
 The same rule denies every request on the direct A2A path, which never produces
 `vp`; a rule for that path accepts `vp_unanchored` together with a check on
 `input.agent.identity_issuer_did`.
+
+## Gateway caller rule
+
+A gateway policy, the gateway's own or an appliance-wide one, may define a **gateway caller
+rule**: `caller_deny`, a set of reasons to refuse the caller. It lets one gateway policy refuse
+unverified callers of every surface, on direct inbound requests, on the sending gateway of a
+`fabric://` Target and on Fabric receive, instead of each surface policy repeating the rule. It
+does not run on every path: direct requests of an MCP session revision to a `proxy://` MCP
+Target (its Legacy SSE `GET /sse` and `POST /mcp/messages`, and Streamable HTTP requests), MCP
+Streamable HTTP `GET` and `DELETE` streams, the Legacy SSE `GET /sse` session open on a
+`fabric://` MCP Target and Transit Points are not judged by it (see [the table
+below](#caller-identity-each-gateway-check-sees)), so a surface on one of those paths still needs
+its own rule. A `2026-07-28` request to a `proxy://` MCP Target, and any request to one over
+Fabric, is judged by it. STS token issuance is outside its scope: it checks only the gateway's
+`allow`.
+
+Accepted risk: three requests the gateway answers itself, never forwarding them, are not judged
+by it either: the MCP client's answer to a gateway prompt (a JSON-RPC response with no `method`,
+see [MCP_METADATA.md](MCP_METADATA.md)), the agent-pay case poll, which answers only for the
+caller's own case, and a protocol handler's direct answer on the forward path, which for a
+`did://` Target is a fixed placeholder that does not name the Target.
+
+`caller_deny` is a reserved rule name in a gateway policy: a policy that already defines a
+`caller_deny` set for its own use refuses every request that set gives a reason for. The gateway
+logs, at `INFO`, each gateway or appliance-wide gateway policy that defines `caller_deny` when it
+loads, naming the policy, so such a policy shows up before it can refuse anything. The line
+names the reserved rule only; whether the policy enforces it depends on where it applies (the
+policy of this gateway itself, not of a remote gateway, or an appliance-wide assignment that is
+not monitor-only).
+
+```rego
+package gateway.policy
+
+default allow := true
+
+caller_deny contains "caller identity not proven" if {
+    not input.extension_identity.verified
+}
+
+caller_deny contains "credential issuer not trusted" if {
+    not input.agent.identity_issuer_did in {"did:web:partner-a.example"}
+}
+```
+
+`allow` is evaluated where it always is, before the gateway checks the caller's identity.
+`caller_deny` is evaluated once the caller's identity is resolved, before the caller-leg Trust
+Check, the Access Point policy, the appliance-wide surface policy and the surface policy. Its
+input is the gateway input on that path plus the caller the gateway resolved:
+`input.extension_identity` and `input.agent` with `did`, `did_verified`, `did_verification` and
+`identity_issuer_did` (see [Caller identity verification in policy
+input](#caller-identity-verification-in-policy-input)). It has no `input.trust_check_results`.
+`identity_issuer_did` is set only when `input.agent.did` is the caller the gateway resolved, so
+a rule never sees one presentation's issuer beside a DID the request body asserts; a rule that
+admits callers by `input.agent.did` should still require `input.agent.did_verified`.
+
+| `caller_deny` | Result |
+| --- | --- |
+| Not defined by the policy | The policy does not use the caller rule. Nothing is evaluated or recorded for it. |
+| An empty set | Allow. |
+| One or more reasons | Deny. The audit record's reason is the reasons, sorted and joined with `", "`. |
+| Not a set of strings, or an evaluation error | Deny (fail closed). |
+
+A policy that defines `caller_deny` still defines `allow`. Across the gateway's own set and the
+appliance-wide set, one member's reason denies the request; an appliance-wide member that is
+monitor-only logs the deny it would make, with its reason, or its evaluation error, and does not
+block. A caller-rule deny is final: no
+surface policy runs. The caller gets the same answer as for a gateway deny: `403` with the
+detail `Request blocked by gateway policy`, or `Request blocked by appliance-wide policy` when an
+appliance-wide caller rule refused it, never the reasons. On Fabric receive the sending gateway
+gets the same refusal as for a gateway deny on that path (an MCP error on an MCP surface), with
+no reason. A public discovery read skips the caller rule, as it skips surface policy; an
+appliance-wide gateway `allow` still judges it.
+
+Caller-rule decisions are recorded like gateway decisions, with scope `gateway`, plus
+`stage: "caller"` on the `policy_decision` record and `policy_stage` on the `policy_audit`
+event. The Capture view shows them in the `gateway caller rule` slot, or `appliance gateway
+caller rule`. `POST /v1/policy-definitions/{id}/simulate` returns a gateway policy's
+caller-rule result as `caller_rule` (`allow` and `reason`), beside its `allow`.
+
+### Caller identity each gateway check sees
+
+| Path | Gateway `allow` (before the caller is resolved) | Gateway caller rule (after the caller is resolved) | Surface policy |
+| --- | --- | --- | --- |
+| Direct inbound, including `a2a-proxy://` Targets and `2026-07-28` requests to `proxy://` MCP Targets | `input.source_auth` and `input.agent` built from the request body, with no `input.extension_identity` | The resolved caller, after MCP tool policies | The resolved caller, and the caller-leg `input.trust_check_results` |
+| MCP Streamable HTTP `GET` and `DELETE` | As direct inbound | Not evaluated | Not evaluated |
+| MCP session-revision requests to `proxy://` MCP Targets, including Legacy SSE `GET /sse` and `POST /mcp/messages` | As direct inbound | Not evaluated: these requests leave before the caller's identity is resolved | `input.source_auth` and `input.agent` from the request's `_meta`, with no `input.extension_identity` |
+| Legacy SSE `GET /sse` on a `fabric://` MCP Target | As direct inbound | Not evaluated: it only opens the session; each message posted to it is judged as a Fabric send | Not evaluated |
+| Fabric send (a `fabric://` Target) | As direct inbound | The resolved caller, after MCP tool policies, before the Access Point policy and before anything crosses Fabric. Its `input.agent` has only `did`, `did_verified`, `did_verification` and `identity_issuer_did` | The Access Point policy sees the resolved caller in `input.extension_identity`; the Target's request policy keeps the target agent's card and the request body |
+| Fabric receive, including `proxy://` MCP Targets | `input.source_auth`, no `input.agent` or `input.extension_identity` | The caller this gateway extracted, before MCP tool policies and surface policy: `vp` with the connection issuer in `input.agent.identity_issuer_did` when a connection issuer presented it. Its `input.agent` has only `did`, `did_verified`, `did_verification` and `identity_issuer_did`. It has `input.a2a` but no `input.identity_binding`, which is verified later, for surface policy | The caller resolved on this gateway, the only path that produces `vp` |
+| Outbound (Transit Point) | The managed agent in `input.extension_identity`, the end user in `input.transit` (see [Caller in Transit Point policy input](#caller-in-transit-point-policy-input)) | Not evaluated; `allow` already sees the resolved identity | As the gateway's `allow` |
+| Requests the gateway answers itself (an MCP prompt answer, an agent-pay case poll, a protocol handler's direct answer) | Not evaluated for the prompt answer and the case poll; evaluated for the protocol handler's answer | Not evaluated (accepted risk; nothing is forwarded) | Not evaluated |
 
 ## Caller in Transit Point policy input
 
@@ -875,6 +1016,79 @@ the payload, a static DID or a stored key or certificate (all `unverified`), and
 Transit Point traffic it used to allow. Scope such a rule to the inbound legs by testing that
 `input.transit` is absent.
 
+The surface's response policy (`target.response_policy`, or the served variant's) runs on every
+answer from an HTTP, MCP Proxy or `a2a-proxy://` Target, including one an MCP Target gives
+through a Legacy SSE session, whether the request came in directly or over Fabric. A surface
+whose Target is `fabric://` runs its own response policy on the answer the peer gateway sends
+back, so that answer meets the response policies of both surfaces: the receiving surface's on
+the peer and the sending surface's here. When the receiving surface's response policy refuses
+the answer to a single JSON-RPC request on an MCP surface reached over Fabric, the peer gets
+`403` with a `-32001` error under the request's id (no id for a notification), message `Response
+blocked` and `data.code` `response_policy_denied`, which the sending gateway relays on the legacy
+and modern paths alike. A modern result the Target answered as an event stream has already sent
+its status, so its refusal ends the stream instead, and an MCP Proxy Target keeps its own refusal
+(below). Any other refused answer gets the `403` `response_policy_denied` body. On an
+`a2a-proxy://` Target it checks a successful answer only; the proxy's own JSON-RPC errors pass
+unchecked. On a modern MCP response it checks
+the complete result only; notifications sent before it, JSON-RPC errors, `input_required` and
+other result types are not checked. A direct legacy MCP answer the Target streams as an event
+stream, other than a `tools/list` answer, is passed through to the caller unchecked; over Fabric
+the same answer is buffered and checked. An A2A answer framed as an event stream is checked event by
+event, each event's JSON as `input.response.body`, directly and over Fabric, and refused when
+any event is denied or an event's data is not a JSON object. A direct stream records decisions
+as described under [Policy decision audit logging](#policy-decision-audit-logging). Over Fabric,
+and on the answer a surface with a `fabric://` Target gets back, any whole answer framed as an
+event stream is first cut down to the lines the caller receives (its `data` and `event` fields
+and the blank lines between events; comments, `id`, `retry` and any other line are dropped, as a
+direct A2A stream drops them), then checked event by event, and gets one decision: the first deny, `unreadable_event_stream`
+(naming the policy, its version and hash) for an event that is not a JSON object, or one allow.
+A stream with no data event whose lines are only comments, `id`, `retry`, `event` and blank lines
+(keep-alives) has nothing to check, gets no decision and reaches the caller with no data. A stream
+with no data event that held any other line, such as a JSON body labelled as an event stream, is
+refused as `unreadable_event_stream`. The answer
+is cut down only on a surface with a response policy; without one it is relayed as received. In
+practice this reaches A2A answers: Fabric receive turns an MCP event stream into JSON before the
+policy sees it. A direct answer that reaches the
+response policy whole is checked whole. On an HTTP Target, directly, over Fabric and on the
+`fabric://` send side, the policy sees the answer after MCP tool gating and after the surface's
+response custom metadata is added, and before the gateway adds a payment receipt. On a `tools/list` answer the
+policy sees the list after MCP tool gating has removed the tools the caller may not see,
+directly and over Fabric, on every Target kind. Responses the gateway makes itself are not
+checked, nor is the public agent card, nor an empty answer from a Legacy SSE session (the answer
+to a notification), nor the empty `202` a peer gateway sends back to a surface with a
+`fabric://` Target for a notification. A direct request for a well-known card path is always
+answered with the card the gateway builds; over Fabric only a `GET` or `HEAD` of a well-known
+card path (the path without its query), or a `GET` of the surface's configured card location
+that is sent to the card URL, skips the policy. Any other method to a card path, and a
+configured card location sent to an ordinary Target route, are checked. Other discovery
+documents and an extended agent card are checked. A surface with a `fabric://` Target checks
+every body of a buffered answer the peer gateway sends back that it relays to the caller: the
+answer, a `402` payment challenge, and, on an MCP surface, a JSON-RPC body the peer marks with an
+`error` field. On a modern MCP response it checks the complete result only, as on every other
+path.
+For any other answer marked with an `error` field the sending gateway writes its own JSON error,
+which carries the peer's `error` text (and on an A2A surface the peer's status), and checks that.
+Some of the peer gateway's own refusals carry the mark, such as its policy, Fabric admission and
+egress refusals; others, such as its rate limit (`429`) and its payment challenge (`402`), do
+not, and reach the policy as they come. Either way the sending surface's response policy checks
+them, as error answers (`input.response.is_error`, true for a status of `400` or above and for a
+JSON body with a non-null `error`, such as a JSON-RPC error sent with `200`, on every path), so
+a policy that denies by default refuses them with its own `403`. Such a policy should allow the answers its callers need, for example by
+`input.response.status_code`, to keep a peer's payment challenge (`402`), its retry hint
+(`429`) or a payment it holds for review (a `202` that carries a body). A refusal by the sending surface does not void a payment the receiving surface already
+captured for the answer. A denied answer is refused with `403 response_policy_denied`,
+or, on an MCP Proxy Target, with a JSON-RPC `-32000` error that carries the deny reason. A
+denied modern MCP result ends its stream when the Target answered with an event stream, and is
+refused with `502` when it answered with a single JSON response, except on Fabric receive, where
+that JSON answer gets the `403` MCP error above. Without a policy manager to evaluate it with, a buffered answer goes back unchecked, logged at error level and recorded as an
+`error` decision (`no_policy_manager`); unlike every other `error` decision, this one means the
+answer was delivered. On a request received over Fabric `input.caller.did` is
+set only when a presentation from one of the peer's connection issuers carried it, and
+`input.caller.identity_source` is `fabric-presentation` or `fabric-asserted`, so a policy
+written for direct callers may refuse Fabric callers. The decision is recorded with flow
+`fabric` and `via_fabric: true`, as every policy decision made on a request received over
+Fabric is.
+
 A Transit Point's response policy gets `input.transit`, `input.extension_identity` while the
 managed agent has an identity, and `input.source_auth` when the Transit Point authenticated a
 client, beside its `input.response`, `input.caller` and
@@ -896,11 +1110,11 @@ keep the rule in the Transit Point's own `response_policy`.
 | | `unverified` | A valid transit token names a caller DID but carries no verified principal: the DID was asserted or derived from request fields on the Access Point. |
 | | `fabric_peer` | The call carries a valid transit token this gateway issued for a request a paired gateway sent over Fabric (see [`SOURCE_AUTH.md`](SOURCE_AUTH.md#transit-token)). The peer gateway is verified, and named in `fabric`. The caller it sent the request for is verified only when the receiving surface's own `source_auth` or resource token verified a credential on that request with caller authentication that tells a partner's users apart (see [`CREDENTIAL_DELEGATION.md`](CREDENTIAL_DELEGATION.md#the-caller-on-a-transit-point)): then `verified` is `true` and `user_identity_hash` names that caller. An API key or other shared credential leaves it unverified. Whatever the peer says about its caller never verifies it. A rule on `verification == "transit_token"` never matches it. |
 | | `anonymous` | The call carries no valid transit token: none on a Transit Point that does not require one, or one there that does not verify (see [`SOURCE_AUTH.md`](SOURCE_AUTH.md#transit-token)). A Transit Point that does not require a token still verifies one the agent sends, so a valid token is reported as above. There it names the caller to policy and to the Transit Point's [per-caller rate limit](SOURCE_AUTH.md#per-caller-rate-limit-on-a-transit-point) only: delegated credentials, Workload Binding and stream expiry still treat the call as carrying no token. A discovery read with a valid transit token is not anonymous; policy sees the named caller and can enforce rules on it. A client the Transit Point authenticated does not change this. |
-| `input.transit.caller.identity_source` | `gateway-computed`, `self-presented`, `verified-presentation` | How the Access Point established the caller DID. Absent when the token has none. |
+| `input.transit.caller.identity_source` | `gateway-computed`, `self-presented` | The Access Point's own label for the caller: `self-presented` whenever its inbound identity resolved a DID or the caller brought Agent DNA, otherwise `gateway-computed` (always `gateway-computed` on a gateway built without the `didwebvh` feature). It is not the `x-caller-identity-source` header the Target gets, which says how that DID was established (see [`SOURCE_AUTH.md`](SOURCE_AUTH.md#the-caller-did-a-target-is-told)). Absent when the token has none. |
 | | `fabric-presentation`, `fabric-asserted` | For a `fabric_peer` caller: the DID came from a presentation one of the connection's issuers signed, or from anything else the peer sent (or the request names no DID). |
 | `input.transit.caller.user_identity_hash` | lowercase hex SHA-256 | The caller's [identity hash](CREDENTIAL_DELEGATION.md#the-callers-identity-hash) the Access Point computed: the source-auth method, its issuer, the surface's tenant and the principal (for a JWT the value of its strategy's [`principal_claim`](SOURCE_AUTH.md#which-claim-names-a-jwt-caller), `sub` by default, with the claim's name when it is not `sub`; the API key name, DID or mTLS principal). The same subject verified by another method, issuer or tenant has another hash. For a `fabric_peer` caller it is the caller the receiving surface verified on the Fabric request, the same value for the same credential as on its Access Point. Present only when `verified`, and absent for a JWT without a non-empty string in its strategy's principal claim. |
 | `input.transit.caller.did` | DID | The caller DID an Access Point's transit token carries. Always asserted, even when `verified` is `true`: `verified` is about the principal behind `user_identity_hash`, not this DID. Never present for a `fabric_peer` caller, whose DID is in `fabric.caller_did`. Absent when the token has none. |
-| `input.transit.caller.fields` | object | The caller claims this Transit Point allowlists, verbatim: its enabled `workload_binding.caller_context_fields` with `caller_source: transit_token`, taken from the caller's verified JWT claims on the Access Point, or, for a `fabric_peer` caller, on the receiving surface. The token carries the claims every Transit Point of the surface allowlists, but each Transit Point's policy sees only its own. Absent unless the caller is `verified` and the Transit Point allowlists a claim the token carries. |
+| `input.transit.caller.fields` | object | The caller claims this Transit Point allowlists, verbatim: its enabled `workload_binding.caller_context_fields` with `caller_source: transit_token`, taken from the caller's verified JWT claims on the Access Point, or, for a `fabric_peer` caller, on the receiving surface. Each is keyed by its entry as written, so a claim path is read as `input.transit.caller.fields["realm_access.roles"]` (see [`SOURCE_AUTH.md`](SOURCE_AUTH.md#workload-binding-caller-claims)). The token carries the claims every Transit Point of the surface allowlists, but each Transit Point's policy sees only its own. Absent unless the caller is `verified` and the Transit Point allowlists a claim the token carries. |
 | `input.transit.caller.fabric` | object | Present for a `fabric_peer` caller, whose transit token was issued for a request that arrived over Fabric: `peer_gateway_id` (the sending gateway's Remote gateway record), `peer_issuer_did` (its issuer DID, once pairing established it), `hops` (the Fabric crossings the request made) and `caller_did`. The Fabric handshake verified the peer. `caller_did` is present only when a presentation from one of the connection's issuers carried it (`fabric-presentation`), and is still the peer's word, never verified, even beside `verified: true`: any paired gateway can vouch for any DID. To admit a DID one partner vouches for, match it together with `identity_source == "fabric-presentation"` and `fabric.peer_issuer_did`. |
 | `input.transit.client.verification` | `resource_token` | The Transit Point verified the client's resource-server token (`mcp_http.authorization`) on this request. `input.source_auth` carries the same identity with its claims. |
 | | `source_auth` | The Transit Point's own `source_auth` verified the client's API key, JWT or client certificate on this request (see [`SOURCE_AUTH.md`](SOURCE_AUTH.md#transit-point-source-authentication)). `input.source_auth` carries the same identity, with a JWT's claims. |
@@ -1066,6 +1280,35 @@ Every name of the gateway's own host (`localhost`, a `.localhost` name, a loopba
 address) counts as one host, listed as `loopback`, so a trust agent at `127.0.0.1:3000` is also
 refused as `localhost:3000` or `[::1]:3000`. Another host name that resolves to the same address
 is not compared. `GET /v1/vta/status` lists the reserved origins under `reserved_origins`.
+
+### Trust registry mediators
+
+A trust registry added by admin DID names its mediator by DID (`mediator_did`) and itself by DID
+(`registry_did`), and the DIDComm messaging SDK resolves both DIDs and connects to the mediator's
+endpoints itself, so the gateway cannot pin those connections. It vets them instead, when the
+registry is added and each time its connection is built (`vet_admin_did_route` in
+[`src/trust_registries/communication.rs`](../src/trust_registries/communication.rs)):
+
+- Both DIDs must be a `did:web` (its document fetched through the Strict guard) or a `did:peer`.
+- The mediator's document must list a DIDComm endpoint, and every endpoint must be `http`,
+  `https`, `ws` or `wss` with a host the Strict policy allows at every address it resolves to
+  (`egress::vet_strict`).
+- Each DIDComm endpoint the registry's document lists must be the mediator DID, or an address the
+  same check allows, so routing a message to the registry never makes the SDK resolve another DID.
+
+A refused add answers `400` with a fixed message for the field (`mediator_did` or
+`registry_did`) that never names the address; the reason is logged. The connection is built with
+both vetted documents cached, so the SDK does not fetch either document itself; once its cache
+expires it resolves them again under the `[did_cache]` host policy, which reaches public hosts
+only unless `allow_private_hosts` is set. A DNS answer that changes between the check and the
+connection is not covered: the SDK opens its HTTP and WebSocket connections to the mediator
+itself, with its own DNS lookup and no way to take the vetted addresses, as it does for every
+mediator it reaches (Fabric and connection-point registries too). Closing that needs the SDK to
+connect through a resolver such as `affinidi-net-guard`'s `GuardedResolver`. Until then the check
+refuses a mediator that lists an internal address, and a rebinding attack needs a DNS name the
+attacker controls and a user allowed to add trust registries. `AG_ALLOW_LOCAL_OOB` lifts the
+address checks for local development, as it does for OOB invitation URLs; never set it in
+production.
 
 ### Other pinned egress sinks
 
@@ -1509,21 +1752,27 @@ Every OPA evaluation emits a structured `tracing` event via
 `DEBUG`. Fields: `policy_scope`, `policy_flow`, `policy_decision`, `policy_id`,
 `policy_definition_id`, `deny_reason`, `surface_id`, `gateway_did`, `actor_did`,
 `caller_*`, `http_method`, `http_path`, `trace_id`, `policy_version`,
-`policy_content_hash`. See `src/observability/policy_audit.rs`.
+`policy_content_hash`, and `policy_stage` (`caller` for a [gateway caller
+rule](#gateway-caller-rule) decision, absent otherwise). See
+`src/observability/policy_audit.rs`.
 
 `policy_decision` is `allow`, `deny`, or `error`. `error` means the policy could not decide
-and the request was denied (fail closed); `deny_reason` is then `evaluation_error` (the Rego
+and the request was denied (fail closed), except a response policy's `no_policy_manager` on a
+buffered answer, which was delivered unchecked (see the response policy paragraph under
+[Caller in Transit Point policy input](#caller-in-transit-point-policy-input)); `deny_reason` is then `evaluation_error` (the Rego
 raised an error), `no_policy_manager` (no policy engine is available) or
 `policy_not_compiled` (OPA is enabled for the surface but no compiled policy is loaded). These
-are recorded on the gateway, access-point inbound, surface and MCP tool policies on the direct,
-Fabric and MCP-proxy paths, on the transit-point gateway, surface and per-transit-point policies,
+are recorded on the gateway, gateway caller rule, access-point inbound, surface and MCP tool
+policies on the direct, Fabric and MCP-proxy paths, on the transit-point gateway, surface and per-transit-point policies,
 and on response policies, and logged at `WARN`. The engine's error text stays in that log line;
 it is not put in the audit record or the response to the caller.
 
 Response policies record every outcome: `allow` when the response is passed on, `deny` when it is
-blocked, and `error` when the policy could not decide. On an A2A event stream the policy is
+blocked, and `error` when the policy could not decide. On a direct A2A event stream the policy is
 evaluated on every event, and the stream records one `allow` (on its first event) plus the `deny`
-or `error` that ends it; see [Event streams](PROTOCOLS.md#event-streams).
+or `error` that ends it; see [Event streams](PROTOCOLS.md#event-streams). A buffered event-stream
+answer, over Fabric or on a `fabric://` Target, records one decision, or none when it carries no
+data event.
 
 MCP tool gating that takes tools out of a `tools/list` response is recorded as one decision with
 scope `mcp_tool_list` and decision `allow` (the list itself was served). `removed_tools` lists the
@@ -1544,3 +1793,5 @@ Every decision record names its surface and its policy:
 - `request_id` identifies the gateway request the decision belongs to; one request yields a
   decision per policy layer, all with the same `request_id` (see
   [`OBSERVABILITY.md`](OBSERVABILITY.md)).
+- `gateway_did` names the gateway that decided, when the decision knows it, such as a gateway or
+  appliance-wide caller rule decision on Fabric receive; it is absent otherwise.

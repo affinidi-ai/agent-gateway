@@ -36,6 +36,9 @@ pub use crate::bdd_support::config::single_surface_fixture::{
 
 use tempfile::TempDir;
 
+/// The collaborator key of the server a surface mirrors its requests to.
+pub const MIRROR_COLLABORATOR_KEY: &str = "mirror";
+
 #[derive(Debug, Clone, Default)]
 pub struct TargetObservations {
     pub requests: Vec<ReceivedRequest>,
@@ -123,6 +126,8 @@ pub struct SurfaceWorld {
     pub trust_agent_connections: HashMap<String, String>,
     /// Issuer ids the gateway assigned, by the name a scenario gave them.
     pub issuers: HashMap<String, String>,
+    /// The id the gateway assigned the trust registry a scenario added.
+    pub trust_registry_id: Option<String>,
     /// The mock trust agent a scenario about the control key rotation configures the gateway against.
     pub trust_agent: Option<crate::bdd_support::trust_agent::MockTrustAgent>,
     pub custom_trust_agent: Option<crate::bdd_support::custom_trust_agent::CustomTrustAgent>,
@@ -192,6 +197,10 @@ pub struct SurfaceWorld {
     pub transit_token: Option<String>,
     /// The ids of the credential providers the operator created, by `provider_id` slug.
     pub credential_provider_ids: HashMap<String, String>,
+    /// The id of the credential provider each tenant owns, by tenant.
+    pub tenant_credential_provider_ids: HashMap<String, String>,
+    /// The policy version each tenant's recorded policy decision ran, by tenant.
+    pub tenant_policy_versions: HashMap<String, u32>,
     /// A surface the operator is about to save through the admin API.
     pub surface_draft: Option<serde_json::Value>,
     /// A client presenting the personal access token an operator minted in the scenario.
@@ -202,6 +211,11 @@ pub struct SurfaceWorld {
     pub api_keys: HashMap<String, (String, String)>,
     /// The Redis stream an integration delivers sign-in events to.
     pub sign_in_stream: Option<RedisStreamStandIn>,
+    /// The OpenID provider dashboard users sign in at.
+    pub dashboard_op: Option<crate::bdd_support::dashboard_op::DashboardOp>,
+    /// The dashboard session each human user's OpenID Connect or SAML sign-in handed over, by
+    /// username.
+    pub dashboard_sessions: HashMap<String, String>,
     /// The caller that signs the presentations the scenario sends.
     pub presentation_signer: Option<PresentationSigner>,
     /// The passkeys console users registered in the scenario, by username.
@@ -261,6 +275,7 @@ impl SurfaceWorld {
             surface_under_test_id: None,
             trust_agent_connections: HashMap::new(),
             issuers: HashMap::new(),
+            trust_registry_id: None,
             trust_agent: None,
             custom_trust_agent: None,
             signing_trust_agent: None,
@@ -319,11 +334,15 @@ impl SurfaceWorld {
             consent_confirmation_callback: None,
             transit_token: None,
             credential_provider_ids: HashMap::new(),
+            tenant_credential_provider_ids: HashMap::new(),
+            tenant_policy_versions: HashMap::new(),
             surface_draft: None,
             personal_access_token_client: None,
             surface_agent_id: None,
             api_keys: HashMap::new(),
             sign_in_stream: None,
+            dashboard_op: None,
+            dashboard_sessions: HashMap::new(),
             presentation_signer: None,
             passkeys: HashMap::new(),
             started_sign_in: None,
@@ -624,7 +643,8 @@ pub struct ScenarioInfra {
     pub replacement_mock: Option<MockServer>,
     /// The token endpoint of the Target's credential provider.
     pub target_token_endpoint: Option<MockServer>,
-    /// Destinations of the second and later Transit Points, by collaborator key.
+    /// Destinations of the second and later Transit Points, and the mirror server, by
+    /// collaborator key.
     pub transit_point_mocks: HashMap<String, MockServer>,
     pub affinidi_well: Option<MockServer>,
     pub _jwks_server: Option<JwksServer>,

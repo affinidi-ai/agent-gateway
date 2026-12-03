@@ -23,6 +23,8 @@ import {
   TrustRecorderState,
   TrustRecorderStatus,
   TrustRegistry,
+  TrustRegistryRecordsListing,
+  CreateTrustRegistryRequest,
   SurfacePaymentPolicy,
   UpdateAccessTokenRequest,
   UserSettingsOverrides,
@@ -194,6 +196,9 @@ export type AgentCardResponse =
 class SessionManager {
   private static readonly YES_VALUE = '1';
   private static readonly SESSION_EXPIRED_KEY = 'session_expired';
+  private leaving = false;
+  private signingOut = false;
+  private expiring = false;
 
   didSessionExpire(): boolean {
     return sessionStorage.getItem(SessionManager.SESSION_EXPIRED_KEY) === SessionManager.YES_VALUE;
@@ -241,18 +246,50 @@ class SessionManager {
     sessionStorage.setItem('session_token', sessionToken);
   }
 
-  async logout(logoutAction: () => void = () => {}): Promise<void> {
-    logoutAction();
+  /**
+   * End the dashboard session. Resolves to the identity provider's sign-out address when the
+   * server gives one (OpenID Connect sign-in), which only an explicit sign-out opens: see
+   * {@link signOut}.
+   */
+  async logout(): Promise<string | undefined> {
+    let endSessionUrl: string | undefined;
     try {
-      await fetch('/api/auth/logout', {
+      const response = await fetch('/api/auth/logout', {
         method: 'POST',
         headers: this.getAuthHeaders(),
       });
+      if (response.ok) {
+        endSessionUrl = providerSignOutAddress(await response.json().catch(() => null));
+      }
     } catch (error) {
       console.error('Logout failed:', error);
     }
 
     sessionStorage.removeItem('session_token');
+    return endSessionUrl;
+  }
+
+  /**
+   * Sign out at the person's request: end the session and, when the identity provider has a
+   * sign-out address, go there so they are signed out of the provider too. Resolves to true when
+   * the browser is leaving for it. From the start {@link expireSession} does nothing, so a
+   * request that the ending session fails meanwhile neither reloads nor reports it expired, until
+   * a sign-out that stays in the dashboard resolves to false. A page restored from the
+   * back-forward cache after leaving is reloaded, so it shows the sign-in page.
+   */
+  async signOut(): Promise<boolean> {
+    this.signingOut = true;
+    const endSessionUrl = await this.logout();
+    if (!endSessionUrl) {
+      this.signingOut = false;
+      return false;
+    }
+    this.leaving = true;
+    window.addEventListener('pageshow', event => {
+      if (event.persisted) window.location.reload();
+    });
+    window.location.assign(endSessionUrl);
+    return true;
   }
 
   /** Drop a token the server no longer recognises, without telling the server. */
@@ -260,9 +297,49 @@ class SessionManager {
     sessionStorage.removeItem('session_token');
   }
 
+  /**
+   * End a session that timed out: report it expired, end it with one `logout()` and reload. Runs
+   * once: a second call while it is under way does nothing. When a sign-out started meanwhile, it
+   * does not reload, and a later expiry may run again.
+   */
   expireSession(): void {
+    if (this.leaving || this.signingOut || this.expiring) return;
+    this.expiring = true;
     this.setSessionExpiredError();
-    this.logout().finally(() => window.location.reload());
+    this.logout().finally(() => {
+      if (!this.leaving && !this.signingOut) {
+        window.location.reload();
+      } else {
+        this.expiring = false;
+      }
+    });
+  }
+
+  /**
+   * The server has already ended this session (the dashboard WebSocket was closed for it): report
+   * it expired, forget the token and reload, so the dashboard checks again who is signed in. It
+   * sends no logout request: in a tab that relies on the shared session cookie, that request would
+   * name, and end, a newer session the person opened in another window. Runs once, and does nothing
+   * while a sign-out is under way or an expiry already is.
+   */
+  sessionEnded(): void {
+    if (this.leaving || this.signingOut || this.expiring) return;
+    this.expiring = true;
+    this.setSessionExpiredError();
+    this.forgetSessionToken();
+    window.location.reload();
+  }
+}
+
+/** The `end_session_url` of a sign-out answer, when it is an `http(s)` address, as parsed. */
+function providerSignOutAddress(answer: unknown): string | undefined {
+  const url = (answer as { end_session_url?: unknown } | null)?.end_session_url;
+  if (typeof url !== 'string') return undefined;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.href : undefined;
+  } catch {
+    return undefined;
   }
 }
 
@@ -868,16 +945,40 @@ class APIClient {
     return this.request<TrustRegistry[]>('/trust-registries');
   }
 
-  async reconnectTrustRegistry(id: string): Promise<void> {
-    await this.request<void>(`/trust-registries/${id}/reconnect`, {
+  async getTrustRegistry(id: string): Promise<TrustRegistry> {
+    return this.request<TrustRegistry>(`/trust-registries/${encodeURIComponent(id)}`);
+  }
+
+  async createTrustRegistry(body: CreateTrustRegistryRequest): Promise<TrustRegistry> {
+    return this.request<TrustRegistry>('/trust-registries', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  async deleteTrustRegistry(id: string): Promise<void> {
+    await this.request<void>(`/trust-registries/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async reconnectTrustRegistry(id: string): Promise<TrustRegistry> {
+    return this.request<TrustRegistry>(`/trust-registries/${encodeURIComponent(id)}/reconnect`, {
       method: 'POST',
     });
   }
 
-  async listTrustRegistryRecords(id: string): Promise<{ round_trip_ms: number }> {
-    return this.request<{ round_trip_ms: number }>(`/trust-registries/${id}/list-records`, {
+  async checkTrustRegistryAccess(id: string): Promise<TrustRegistry> {
+    return this.request<TrustRegistry>(`/trust-registries/${encodeURIComponent(id)}/check-access`, {
       method: 'POST',
     });
+  }
+
+  async listTrustRegistryRecords(id: string): Promise<TrustRegistryRecordsListing> {
+    return this.request<TrustRegistryRecordsListing>(
+      `/trust-registries/${encodeURIComponent(id)}/list-records`,
+      { method: 'POST' }
+    );
   }
 
   // Issuers

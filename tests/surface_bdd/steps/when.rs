@@ -7,6 +7,7 @@ use crate::bdd_support::config;
 use crate::bdd_support::config::single_surface_fixture::IdentityProviderEndpoints;
 use crate::bdd_support::config::single_surface_writer::JwksFiles;
 use crate::bdd_support::debug::log_to_file;
+use crate::bdd_support::forwarded_requests::{the_last_access_point_request, trace_headers_of, transit_token_of};
 use crate::bdd_support::gateway_process::{GatewayProcess, SURFACE_TEST_AUTH_TOKEN as TEST_AUTH_TOKEN};
 use crate::bdd_support::http::collect_headers;
 use crate::bdd_support::json_rpc::{
@@ -16,12 +17,12 @@ use crate::bdd_support::json_rpc::{
     build_mcp_tool_call_without_meta, build_modern_mcp_list_tools_body, modern_mcp_request_headers,
 };
 use crate::bdd_support::jwt::{self, JwksServer};
-use crate::bdd_support::mock_server::MockServer;
+use crate::bdd_support::mock_server::{MockServer, ReceivedRequest};
 use crate::bdd_support::oidc::OidcProvider;
 use crate::bdd_support::temp::{TempDirGuard, create_project_temp_dir};
 use crate::world::{
-    JwtSourceAuthConfig, RecordedResponse, ScenarioInfra, SurfaceSourceAuthConfig, SurfaceWorld, TargetObservations,
-    debug_line, mcp_identity_schema_with_field,
+    JwtSourceAuthConfig, MIRROR_COLLABORATOR_KEY, RecordedResponse, ScenarioInfra, SurfaceSourceAuthConfig,
+    SurfaceWorld, TargetObservations, debug_line, mcp_identity_schema_with_field,
 };
 
 /// The identity hash pepper of a gateway whose callers can sign in at their identity provider.
@@ -293,6 +294,22 @@ async fn start_gateway_if_needed(world: &mut SurfaceWorld) {
             transit_point_mocks.insert(collaborator_key, mock);
         }
     }
+    if world
+        .collaborators
+        .contains_key(MIRROR_COLLABORATOR_KEY)
+    {
+        let mirror = MockServer::start(
+            world
+                .collaborator_target(MIRROR_COLLABORATOR_KEY)
+                .configured_response
+                .clone(),
+        )
+        .await;
+        world
+            .surface_config
+            .mirror_endpoint = Some(mirror.url());
+        transit_point_mocks.insert(MIRROR_COLLABORATOR_KEY.to_string(), mirror);
+    }
     for collaborator_key in &world.plain_http_collaborators {
         let url = collaborator_urls
             .get(collaborator_key)
@@ -480,8 +497,33 @@ async fn start_gateway_if_needed(world: &mut SurfaceWorld) {
     {
         egress_allowlist.push(mock.url());
     }
+    // A Transit Point's MCP proxy sends every tool call through Strict egress,
+    // which refuses its loopback REST API fixture unless the allow-list names it.
+    for transit_point in &world
+        .surface_config
+        .transit_points
+    {
+        if transit_point
+            .mcp_proxy
+            .is_some()
+            && let Some(target_url) = transit_target_urls.get(&transit_point.alias)
+        {
+            egress_allowlist.push(
+                url::Url::parse(target_url)
+                    .expect("a Transit Point target URL is a URL")
+                    .origin()
+                    .ascii_serialization(),
+            );
+        }
+    }
     if let Some(files) = &jwks_files {
         egress_allowlist.push(files.issuer.clone());
+    }
+    if let Some(issuer) = &world
+        .surface_config
+        .signs_in_with_oidc
+    {
+        egress_allowlist.push(issuer.clone());
     }
     if !egress_allowlist.is_empty() {
         gateway_env.insert("AG_BDD_EGRESS_ALLOWLIST".to_string(), egress_allowlist.join(","));
@@ -1050,10 +1092,11 @@ async fn caller_fetches_agent_card_for_surface(
     let content_type = headers
         .get("content-type")
         .cloned();
-    let body = response
-        .json()
+    let text = response
+        .text()
         .await
-        .expect("agent card response should be JSON");
+        .expect("read agent card response");
+    let body = serde_json::from_str(&text).expect("agent card response should be JSON");
     record_caller_response(
         world,
         RecordedHttpResponse {
@@ -1061,6 +1104,7 @@ async fn caller_fetches_agent_card_for_surface(
             headers,
             body,
             content_type,
+            text,
         },
     );
     record_mock_observation(world).await;
@@ -1630,6 +1674,81 @@ async fn operator_sets_transit_point_listen_path(
 ) {
     let response = send_transit_point_listen_path(world, &transit_point, &new_path).await;
     record_admin_response(world, response);
+}
+
+/// The surface saved with a new variant `variant` whose copy of
+/// `transit_point` sets `listen_path`, whatever the appliance answered.
+#[when(expr = "the operator adds variant {string} in which Transit Point {string} has listen_path {string}")]
+async fn operator_adds_variant_with_transit_point_listen_path(
+    world: &mut SurfaceWorld,
+    variant: String,
+    transit_point: String,
+    listen_path: String,
+) {
+    let response = send_variant_with_transit_point_listen_path(world, &variant, &transit_point, &listen_path).await;
+    record_admin_response(world, response);
+}
+
+/// [`operator_adds_variant_with_transit_point_listen_path`] as a precondition:
+/// the save must succeed.
+#[given(expr = "the operator has added variant {string} in which Transit Point {string} has listen_path {string}")]
+async fn operator_has_added_variant_with_transit_point_listen_path(
+    world: &mut SurfaceWorld,
+    variant: String,
+    transit_point: String,
+    listen_path: String,
+) {
+    let response = send_variant_with_transit_point_listen_path(world, &variant, &transit_point, &listen_path).await;
+    assert_eq!(response.status, 200, "add variant {variant}: {response:?}");
+}
+
+/// The surface saved with a new variant `variant` whose copy of
+/// `transit_point` sets `listen_path`, whatever the appliance answered.
+async fn send_variant_with_transit_point_listen_path(
+    world: &mut SurfaceWorld,
+    variant: &str,
+    transit_point: &str,
+    listen_path: &str,
+) -> crate::world::RecordedResponse {
+    ensure_admin_session(world).await;
+    let surface_id = get_tracked_surface_id(world, "adding a variant with a Transit Point listen_path");
+    let client = world
+        .admin_client
+        .as_ref()
+        .expect("admin client must exist");
+    let current = client
+        .get_surface_recorded(&surface_id)
+        .await
+        .unwrap_or_else(|error| panic!("fetch surface before adding a variant: {error}"));
+    assert_eq!(
+        current.status, 200,
+        "fetch surface before adding a variant should succeed, got status {} body {}",
+        current.status, current.body
+    );
+
+    let mut payload = current.body;
+    let mut point = payload["transit"]["points"]
+        .as_array()
+        .and_then(|points| {
+            points
+                .iter()
+                .find(|point| point["alias"] == transit_point)
+        })
+        .cloned()
+        .unwrap_or_else(|| panic!("surface '{}' has no Transit Point aliased '{}'", surface_id, transit_point));
+    point["listen_path"] = serde_json::json!(listen_path);
+    payload["variants"] = serde_json::json!([{
+        "id": format!("variant-{variant}"),
+        "alias": variant,
+        "name": variant,
+        "enabled": true,
+        "overrides": { "transit": { "points": [point] } }
+    }]);
+
+    client
+        .update_surface_recorded(&surface_id, &payload)
+        .await
+        .unwrap_or_else(|error| panic!("add a variant through admin API: {error}"))
 }
 
 #[when(expr = "the operator saves Transit Point {string} with no way to authenticate its callers")]
@@ -2632,10 +2751,13 @@ async fn request_with_tampered_token(world: &mut SurfaceWorld) {
 #[when("the caller sends a request to the surface with a valid token")]
 async fn request_with_valid_token(world: &mut SurfaceWorld) {
     ensure_gateway_running(world).await;
-    let issuer = get_jwt_source_auth_issuer(world);
-    let audience = caller_token_audience(world);
-    let token = create_valid_jwt_for_issuer_with_audience(issuer, audience);
+    let token = valid_caller_token(world);
     send_request_with_bearer_token(world, token).await;
+}
+
+/// A JWT the surface's JWT Bearer source authentication accepts.
+pub(crate) fn valid_caller_token(world: &SurfaceWorld) -> String {
+    create_valid_jwt_for_issuer_with_audience(get_jwt_source_auth_issuer(world), caller_token_audience(world))
 }
 
 #[when(expr = "the caller sends a request to the surface with a valid token and header {string} set to {string}")]
@@ -2743,6 +2865,12 @@ pub(crate) fn build_valid_api_key_source_auth_header(world: &SurfaceWorld) -> (S
     api_key_source_auth(world)
 }
 
+pub(crate) fn build_valid_token_source_auth_header(world: &SurfaceWorld) -> (String, String) {
+    let token =
+        create_valid_jwt_for_issuer_with_audience(get_jwt_source_auth_issuer(world), caller_token_audience(world));
+    ("Authorization".to_string(), format!("Bearer {token}"))
+}
+
 #[when("the caller sends a request to the surface with an invalid API key")]
 async fn request_with_invalid_api_key(world: &mut SurfaceWorld) {
     let header = build_api_key_source_auth_header(world, "bdd-invalid-api-key".to_string());
@@ -2799,6 +2927,17 @@ async fn caller_asks_mcp_surface_with_valid_api_key_and_own_identity_proof(world
     let mut body = build_mcp_list_tools_body_with_id(serde_json::json!("mcp-tools-list-alpha"));
     body["params"]["_meta"] = serde_json::json!({
         AGENT_IDENTITY_BINDING_URI: {"verifiablePresentation": "caller-made-presentation"}
+    });
+    send_json_request_and_record(world, body, vec![header]).await;
+}
+
+#[when("the caller asks the MCP surface for available tools with a valid token and an identity credential of its own")]
+async fn caller_asks_mcp_surface_with_valid_token_and_own_identity_credential(world: &mut SurfaceWorld) {
+    ensure_gateway_running(world).await;
+    let header = build_valid_token_source_auth_header(world);
+    let mut body = build_mcp_list_tools_body_with_id(serde_json::json!("mcp-tools-list-alpha"));
+    body["params"]["_meta"] = serde_json::json!({
+        AGENT_IDENTITY_CREDENTIAL_URI: {"did": "did:web:asserted.example", "verifiablePresentation": "caller-made-presentation"}
     });
     send_json_request_and_record(world, body, vec![header]).await;
 }
@@ -2948,6 +3087,20 @@ async fn caller_sends_method_request_to_route_path(
     }
     let method = reqwest::Method::from_bytes(method.as_bytes()).expect("step method must be a valid HTTP method");
     request_path_and_record(world, method, &full_path, vec![]).await;
+}
+
+#[when(expr = "the caller sends a {word} request to the surface route path {string} with a valid token")]
+async fn caller_sends_method_request_to_route_path_with_valid_token(
+    world: &mut SurfaceWorld,
+    method: String,
+    path: String,
+) {
+    let full_path = format!("{}{}", world.surface_config.route, path);
+    let method = reqwest::Method::from_bytes(method.as_bytes()).expect("step method must be a valid HTTP method");
+    ensure_gateway_running(world).await;
+    let token = valid_caller_token(world);
+    request_path_and_record(world, method, &full_path, vec![("authorization".to_string(), format!("Bearer {token}"))])
+        .await;
 }
 
 async fn request_path_and_record(
@@ -3225,26 +3378,45 @@ async fn send_mcp_request_through_transit_point_path(
     send_mcp_request_through_transit_point_path_with_headers(world, agent_name, path, body, Vec::new()).await;
 }
 
-/// The transit token the Access Point hands the managed agent: the caller
-/// sends a request to the surface, and the copy the managed agent receives
-/// carries it.
+/// Every request the managed agent received so far; none before the gateway
+/// starts.
+async fn managed_agent_requests(world: &SurfaceWorld) -> Vec<ReceivedRequest> {
+    match world.infra.as_ref() {
+        Some(infra) => infra.mock.requests().await,
+        None => Vec::new(),
+    }
+}
+
+/// The transit token the Access Point gave the managed agent with the last
+/// request it forwarded to it in this scenario. When it forwarded none yet,
+/// the caller first sends a request to the surface.
 pub(crate) async fn transit_token_from_the_access_point(world: &mut SurfaceWorld) -> String {
-    send_request_and_record(world, Vec::new()).await;
-    let forwarded = world
-        .infra
-        .as_ref()
-        .expect("scenario infra must exist")
-        .mock
-        .last_request()
-        .await
-        .expect("the managed agent must receive the caller's request");
-    forwarded
-        .headers
-        .get("x-transit-token")
-        .cloned()
-        .unwrap_or_else(|| {
-            panic!("the Access Point must hand the managed agent a transit token: {:?}", forwarded.headers)
-        })
+    if the_last_access_point_request(&managed_agent_requests(world).await).is_none() {
+        send_request_and_record(world, Vec::new()).await;
+    }
+    let requests = managed_agent_requests(world).await;
+    let forwarded = the_last_access_point_request(&requests).unwrap_or_else(|| {
+        panic!("the Access Point must hand the managed agent a transit token, the managed agent received {requests:?}")
+    });
+    transit_token_of(forwarded)
+}
+
+/// The transit token the Access Point hands the managed agent for a caller's
+/// request sent with `headers`.
+pub(crate) async fn transit_token_from_the_access_point_with_headers(
+    world: &mut SurfaceWorld,
+    headers: Vec<(String, String)>,
+) -> String {
+    send_request_and_record(world, headers).await;
+    let requests = managed_agent_requests(world).await;
+    let forwarded = the_last_access_point_request(&requests).unwrap_or_else(|| {
+        let answer = world
+            .caller_response
+            .as_ref()
+            .map(|response| format!("status {} body {}", response.status, response.body));
+        panic!("the Access Point must hand the managed agent a transit token; the Access Point answered {answer:?}")
+    });
+    transit_token_of(forwarded)
 }
 
 /// The claims a transit token carries.
@@ -3303,7 +3475,7 @@ pub(crate) fn reissued_transit_token(
 
 /// The headers a managed agent's Transit Point call carries: its transit token,
 /// and `extra`.
-fn with_transit_token(
+pub(crate) fn with_transit_token(
     world: &SurfaceWorld,
     extra: Vec<(String, String)>,
 ) -> Vec<(String, String)> {
@@ -3325,6 +3497,40 @@ async fn managed_agent_asks_for_tools_through_transit_point_with_its_token(
     ask_for_tools_through_transit_point_with_its_token(world, &agent_name, &transit_point).await;
 }
 
+/// Repeats the request every 100 ms while the Transit Point answers 401, for up to 10 seconds, and
+/// leaves the first other answer in `world.caller_response`.
+#[when(
+    expr = "managed agent {string} asks for available tools through Transit Point {string} with its transit token until it is no longer refused"
+)]
+async fn managed_agent_asks_for_tools_through_transit_point_with_its_token_until_no_longer_refused(
+    world: &mut SurfaceWorld,
+    agent_name: String,
+    transit_point: String,
+) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        tokio::time::timeout_at(
+            deadline,
+            ask_for_tools_through_transit_point_with_its_token(world, &agent_name, &transit_point),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("Transit Point {transit_point:?} must answer within 10 seconds"));
+        let status = world
+            .caller_response
+            .as_ref()
+            .expect("the Transit Point must answer")
+            .status;
+        if status != 401 {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Transit Point {transit_point:?} must stop refusing the transit token within 10 seconds; last status {status}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
 /// Managed agent `agent_name` asks for available tools through
 /// `transit_point` with the transit token it holds.
 pub(crate) async fn ask_for_tools_through_transit_point_with_its_token(
@@ -3332,8 +3538,48 @@ pub(crate) async fn ask_for_tools_through_transit_point_with_its_token(
     agent_name: &str,
     transit_point: &str,
 ) {
+    ask_for_tools_through_transit_point_with_its_token_and_headers(world, agent_name, transit_point, Vec::new()).await;
+}
+
+#[when(
+    expr = "managed agent {string} asks for available tools through Transit Point {string} with its transit token and the trace headers it received"
+)]
+async fn managed_agent_asks_for_tools_through_transit_point_with_its_token_and_the_trace_headers_it_received(
+    world: &mut SurfaceWorld,
+    agent_name: String,
+    transit_point: String,
+) {
+    let requests = managed_agent_requests(world).await;
+    let received = the_last_access_point_request(&requests)
+        .map(trace_headers_of)
+        .unwrap_or_else(|| {
+            panic!("managed agent '{agent_name}' must have received a request from the Access Point: {requests:?}")
+        });
+    ask_for_tools_through_transit_point_with_its_token_and_headers(world, &agent_name, &transit_point, received).await;
+}
+
+#[when(
+    expr = "managed agent {string} asks for available tools through Transit Point {string} with its transit token and no trace header"
+)]
+async fn managed_agent_asks_for_tools_through_transit_point_with_its_token_and_no_trace_header(
+    world: &mut SurfaceWorld,
+    agent_name: String,
+    transit_point: String,
+) {
+    ask_for_tools_through_transit_point_with_its_token_and_headers(world, &agent_name, &transit_point, Vec::new())
+        .await;
+}
+
+/// Managed agent `agent_name` asks for available tools through
+/// `transit_point` with the transit token it holds and `headers`.
+async fn ask_for_tools_through_transit_point_with_its_token_and_headers(
+    world: &mut SurfaceWorld,
+    agent_name: &str,
+    transit_point: &str,
+    headers: Vec<(String, String)>,
+) {
     let body = build_mcp_list_tools_body_with_id(serde_json::json!("mcp-tools-list-alpha"));
-    let headers = with_transit_token(world, Vec::new());
+    let headers = with_transit_token(world, headers);
     let path = transit_point_path(world, transit_point);
     send_mcp_request_through_transit_point_path_with_headers(world, agent_name, &path, body, headers).await;
 }
@@ -3798,6 +4044,29 @@ async fn managed_agent_invokes_mcp_tool_through_transit_point(
     send_mcp_request_through_transit_point(world, &agent_name, &transit_point, body).await;
 }
 
+#[when(expr = "managed agent {string} calls an unknown tool through Transit Point {string}")]
+async fn managed_agent_calls_an_unknown_tool_through_transit_point(
+    world: &mut SurfaceWorld,
+    agent_name: String,
+    transit_point: String,
+) {
+    let body = build_mcp_tool_call_body("make_coffee", serde_json::json!({}));
+    send_mcp_request_through_transit_point(world, &agent_name, &transit_point, body).await;
+}
+
+/// The managed agent calls `tool_name` with the arguments the scenario's
+/// weather tools take, for city "Paris".
+#[when(expr = "managed agent {string} calls MCP tool {string} through Transit Point {string}")]
+async fn managed_agent_calls_mcp_tool_through_transit_point(
+    world: &mut SurfaceWorld,
+    agent_name: String,
+    tool_name: String,
+    transit_point: String,
+) {
+    let body = build_mcp_tool_call_body(&tool_name, serde_json::json!({ "city": "Paris" }));
+    send_mcp_request_through_transit_point(world, &agent_name, &transit_point, body).await;
+}
+
 #[when("the caller asks the MCP surface for available tools without a token")]
 async fn caller_asks_mcp_surface_for_available_tools_without_token(world: &mut SurfaceWorld) {
     ask_mcp_surface_for_available_tools_with_headers(world, vec![]).await;
@@ -3918,6 +4187,18 @@ async fn caller_asks_mcp_surface_at_path_for_available_tools(
     send_json_request_to_path_and_record(world, &path, body, vec![]).await;
 }
 
+#[when(expr = "the caller asks the MCP surface at path {string} for available tools using protocol version {string}")]
+async fn caller_asks_mcp_surface_at_path_using_protocol_version(
+    world: &mut SurfaceWorld,
+    path: String,
+    protocol_version: String,
+) {
+    let protocol_version = McpVersion::from(protocol_version.as_str());
+    let body = build_modern_mcp_list_tools_body(serde_json::json!("modern-mcp-tools-list"), &protocol_version, true);
+    let headers = modern_mcp_request_headers(&protocol_version, "tools/list");
+    send_json_request_to_path_and_record(world, &path, body, headers).await;
+}
+
 #[when(
     expr = "the caller asks the MCP surface at path {string} for available tools with a valid alternate variant API key"
 )]
@@ -3939,6 +4220,18 @@ async fn caller_asks_mcp_surface_at_path_for_available_tools_with_alternate_api_
 
 #[when(expr = "the caller invokes MCP tool {string}")]
 async fn mcp_tool_call_sent(
+    world: &mut SurfaceWorld,
+    tool_name: String,
+) {
+    let body = build_mcp_tool_call_body(&tool_name, serde_json::json!({}));
+    send_json_request_and_record(world, body, vec![]).await;
+}
+
+/// The caller invokes `tool_name` without its arguments, which the MCP proxy
+/// refuses before it sends anything to its REST API: the scenario's tools
+/// all take a required argument.
+#[when(expr = "the caller's invocation of MCP tool {string} is rejected")]
+async fn mcp_tool_call_rejected(
     world: &mut SurfaceWorld,
     tool_name: String,
 ) {
@@ -3987,7 +4280,30 @@ async fn mcp_tool_call_with_city_argument_using_protocol_version(
     city: String,
     protocol_version: String,
 ) {
-    let protocol_version = McpVersion::from(protocol_version.as_str());
+    let (body, headers) = mcp_tool_call_with_city_at_version(tool_name, city, &protocol_version);
+    send_json_request_and_record(world, body, headers).await;
+}
+
+#[when(
+    expr = "the caller invokes the MCP tool {string} for city {string} using protocol version {string} with a valid API key"
+)]
+async fn mcp_tool_call_with_city_argument_using_protocol_version_and_valid_api_key(
+    world: &mut SurfaceWorld,
+    tool_name: String,
+    city: String,
+    protocol_version: String,
+) {
+    let (body, mut headers) = mcp_tool_call_with_city_at_version(tool_name, city, &protocol_version);
+    headers.push(build_valid_api_key_source_auth_header(world));
+    send_json_request_and_record(world, body, headers).await;
+}
+
+fn mcp_tool_call_with_city_at_version(
+    tool_name: String,
+    city: String,
+    protocol_version: &str,
+) -> (serde_json::Value, Vec<(String, String)>) {
+    let protocol_version = McpVersion::from(protocol_version);
     let mut body = crate::bdd_support::json_rpc::build_modern_mcp_tool_call_body(
         serde_json::json!("bdd-modern-call"),
         &tool_name,
@@ -3996,7 +4312,7 @@ async fn mcp_tool_call_with_city_argument_using_protocol_version(
     body["params"]["arguments"] = serde_json::json!({ "city": city });
     let mut headers = modern_mcp_request_headers(&protocol_version, "tools/call");
     headers.push(("Mcp-Name".to_string(), tool_name));
-    send_json_request_and_record(world, body, headers).await;
+    (body, headers)
 }
 
 #[when(expr = "the caller invokes the MCP tool {string} for city {string} once without and once with a valid API key")]
@@ -4023,6 +4339,19 @@ async fn mcp_tool_call_with_city_argument_over_legacy_sse(
 ) {
     let body = build_mcp_tool_call_body(&tool_name, serde_json::json!({ "city": city }));
     send_over_legacy_sse_session_and_record(world, vec![body]).await;
+}
+
+#[when(
+    expr = "the caller sends an MCP notification and then invokes the MCP tool {string} for city {string} over Legacy SSE"
+)]
+async fn mcp_notification_then_tool_call_over_legacy_sse(
+    world: &mut SurfaceWorld,
+    tool_name: String,
+    city: String,
+) {
+    let notification = build_mcp_initialized_notification_body();
+    let call = build_mcp_tool_call_body(&tool_name, serde_json::json!({ "city": city }));
+    send_over_legacy_sse_session_and_record(world, vec![notification, call]).await;
 }
 
 #[when(expr = "the caller invokes the MCP tool {string} for city {string} over Streamable HTTP")]

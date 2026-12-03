@@ -1,7 +1,7 @@
 use cucumber::{given, when};
 use serde_json::{Value, json};
 
-use crate::bdd_support::presentation_signer::PresentationSigner;
+use crate::bdd_support::presentation_signer::{PresentationSigner, ProofTimes};
 use crate::steps::when::send_json_request_and_record;
 use crate::world::{RequestPolicyFixture, SurfaceWorld};
 
@@ -69,9 +69,36 @@ deny_reason := "the request carries no verified caller identity" if not allow
     ));
 }
 
+#[given("the Access Point has a policy that admits only credentials the caller issued itself")]
+fn access_point_admits_only_caller_issued_credentials(world: &mut SurfaceWorld) {
+    let issuer = serde_json::to_string(presentation_signer(world).did()).expect("a DID serializes");
+    let rego = format!(
+        r#"package surface.policy
+
+default allow := false
+
+allow if input.agent.identity_issuer_did == {issuer}
+
+deny_reason := "credential issuer not trusted" if not allow
+"#
+    );
+    world
+        .surface_config
+        .inbound_policy = Some(RequestPolicyFixture::new(
+        format!("bdd-inbound-issuer-policy-{}", uuid::Uuid::new_v4()),
+        "BDD inbound issuer policy",
+        rego,
+    ));
+}
+
 #[given("the caller's DID document lists its key for authentication only")]
 async fn caller_lists_key_for_authentication_only(world: &mut SurfaceWorld) {
     world.presentation_signer = Some(PresentationSigner::publish(&["authentication"]).await);
+}
+
+#[given("the caller's DID document lists its key for assertions and authentication")]
+async fn caller_lists_key_for_assertions_and_authentication(world: &mut SurfaceWorld) {
+    world.presentation_signer = Some(PresentationSigner::publish(&["authentication", "assertionMethod"]).await);
 }
 
 #[given("the caller has since listed its key for assertions in its DID document")]
@@ -109,6 +136,19 @@ async fn caller_sends_presentation_of_own_credential(world: &mut SurfaceWorld) {
     send_presentation(world, presentation, vec![]).await;
 }
 
+#[when(
+    expr = "the caller sends a request with a presentation of a credential it issued itself, asserting DID {string}"
+)]
+async fn caller_sends_presentation_of_own_credential_asserting_did(
+    world: &mut SurfaceWorld,
+    asserted_did: String,
+) {
+    let presentation = presentation_signer(world)
+        .present_own_credential()
+        .await;
+    send_json_request_and_record(world, message_with_presentation(&asserted_did, &presentation), vec![]).await;
+}
+
 #[given("the caller's DID document lists its key for assertions")]
 async fn caller_lists_key_for_assertions_from_the_start(world: &mut SurfaceWorld) {
     world.presentation_signer = Some(PresentationSigner::publish(&["authentication", "assertionMethod"]).await);
@@ -123,4 +163,41 @@ async fn caller_with_api_key_sends_presentation_of_own_credential(world: &mut Su
         .present_own_credential()
         .await;
     send_presentation(world, presentation, vec![header]).await;
+}
+
+#[when(
+    "the caller sends a request to the surface with a valid token and a presentation of a credential it issued itself"
+)]
+async fn caller_with_token_sends_presentation_of_own_credential(world: &mut SurfaceWorld) {
+    let header = crate::steps::when::build_valid_token_source_auth_header(world);
+    let presentation = presentation_signer(world)
+        .present_own_credential()
+        .await;
+    send_presentation(world, presentation, vec![header]).await;
+}
+
+#[when(
+    expr = "the caller sends a request with a presentation of a credential it issued itself that expires in {int} minutes"
+)]
+async fn caller_sends_presentation_expiring_in(
+    world: &mut SurfaceWorld,
+    minutes: i64,
+) {
+    let presentation = presentation_signer(world)
+        .present_own_credential_with(ProofTimes::ExpiresIn(chrono::Duration::minutes(minutes)))
+        .await;
+    send_presentation(world, presentation, vec![]).await;
+}
+
+#[when(
+    expr = "the caller sends a request with a presentation of a credential it issued itself, created {int} minutes ahead and without an expiry"
+)]
+async fn caller_sends_presentation_created_ahead(
+    world: &mut SurfaceWorld,
+    minutes: i64,
+) {
+    let presentation = presentation_signer(world)
+        .present_own_credential_with(ProofTimes::CreatedInWithoutExpiry(chrono::Duration::minutes(minutes)))
+        .await;
+    send_presentation(world, presentation, vec![]).await;
 }

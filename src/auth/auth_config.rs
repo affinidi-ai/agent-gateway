@@ -13,6 +13,19 @@ pub enum AuthMode {
     Passkey,
     /// SAML 2.0 authentication
     Saml,
+    /// OpenID Connect sign-in with one OpenID provider
+    Oidc,
+}
+
+impl AuthMode {
+    /// The mode's name in `config.toml` and on `/v1/auth/mode`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AuthMode::Passkey => "passkey",
+            AuthMode::Saml => "saml",
+            AuthMode::Oidc => "oidc",
+        }
+    }
 }
 
 /// SAML authentication configuration
@@ -153,6 +166,10 @@ pub fn default_saml_config_path() -> String {
     "config/saml.json".to_string()
 }
 
+pub fn default_oidc_config_path() -> String {
+    "config/oidc.json".to_string()
+}
+
 #[allow(dead_code)]
 pub fn default_session_timeout_minutes() -> u64 {
     20
@@ -258,7 +275,12 @@ impl SamlConfig {
     /// Warnings about a role setup that is valid but admits more or fewer sign-ins than intended.
     pub fn role_warnings(&self) -> Vec<&'static str> {
         let mut warnings = Vec::new();
-        if self.default_role.as_deref() == Some("administrator") {
+        if self
+            .default_role
+            .as_deref()
+            .and_then(crate::auth::types::UserRole::from_config_name)
+            == Some(crate::auth::types::UserRole::Administrator)
+        {
             warnings.push(
                 "SAML default_role is administrator: every sign-in whose role has no role_mapping entry becomes an administrator",
             );

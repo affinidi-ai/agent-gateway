@@ -875,6 +875,12 @@ body.sidebar-toggled .sidebar .sidebar-brand-text {
   border: 1px solid rgba(239, 68, 68, 0.22);
 }
 
+.hero-status-icon.info {
+  color: var(--accent-blue-text);
+  background: linear-gradient(135deg, rgba(74, 144, 226, 0.18), rgba(74, 144, 226, 0.05));
+  border: 1px solid rgba(74, 144, 226, 0.22);
+}
+
 .text-center .fa-3x:not(.hero-status-icon),
 .text-center .fa-4x:not(.hero-status-icon) {
   filter: drop-shadow(0 14px 24px rgba(15, 23, 42, 0.12));
@@ -2669,6 +2675,12 @@ body.dark-theme .hero-status-icon.danger {
   color: var(--danger-text);
   background: linear-gradient(135deg, rgba(239, 68, 68, 0.22), rgba(15, 23, 42, 0.32));
   border-color: rgba(239, 68, 68, 0.2);
+}
+
+body.dark-theme .hero-status-icon.info {
+  color: var(--accent-blue-text);
+  background: linear-gradient(135deg, rgba(74, 144, 226, 0.22), rgba(15, 23, 42, 0.32));
+  border-color: rgba(74, 144, 226, 0.2);
 }
 
 body.dark-theme .text-center .fa-3x:not(.hero-status-icon),

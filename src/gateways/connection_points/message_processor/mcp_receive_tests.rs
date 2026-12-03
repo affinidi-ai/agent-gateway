@@ -3,6 +3,9 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use super::fabric_transit_tests::{
+    PEER_TRACE_ID, RecordedTrace, SURFACE_ID, forward_request, forward_response, named_trace, receiver,
+};
 use super::{ProcessingResult, build_fabric_gating_input, process_forward_request};
 use crate::component_tests::helpers::MockServer;
 use crate::config::agent_surface::AgentSurface;
@@ -249,6 +252,125 @@ async fn modern_fabric_response_reuses_final_processing_in_json_and_sse() {
                 assert_eq!(body["id"], "stream");
             }
             assert_eq!(called.load(Ordering::SeqCst), 1);
+        }
+    }
+}
+
+/// A refusal of a complete modern result (the response policy) reaches the peer as
+/// its 403 and JSON-RPC error when the Target answered JSON, and any other changed
+/// status is rejected; an event stream has already sent its status, so the refusal
+/// ends the stream instead.
+#[tokio::test]
+async fn modern_fabric_response_passes_a_refusal_of_a_json_result() {
+    use crate::mcp::request_validation::{LegacySessionEvidence, McpRequestClassification, validate_mcp_post};
+
+    let request_headers = super::fabric_mcp_headers(
+        json!({
+            "mcp-protocol-version": MCP_MODERN_VERSION, "mcp-method": "tools/list",
+        })
+        .as_object(),
+    )
+    .unwrap();
+    let request_body = json!({"jsonrpc": "2.0", "id": "stream", "method": "tools/list", "params": {"_meta": {
+        "io.modelcontextprotocol/protocolVersion": MCP_MODERN_VERSION,
+        "io.modelcontextprotocol/clientCapabilities": {}
+    }}});
+    let classification = validate_mcp_post(
+        &request_headers,
+        &serde_json::to_vec(&request_body).unwrap(),
+        LegacySessionEvidence::Absent,
+        crate::mcp::request_validation::MODERN_CAPABLE_POLICY,
+    )
+    .unwrap();
+    let McpRequestClassification::Modern(request) = classification else { panic!("expected modern fixture") };
+    let message = json!({"jsonrpc": "2.0", "id": "stream", "result": {
+        "resultType": "complete", "tools": [], "ttlMs": 0, "cacheScope": "private",
+    }});
+    let refusal = json!({"jsonrpc": "2.0", "id": "stream", "error": {
+        "code": -32001, "message": "Response blocked", "data": {"code": "response_policy_denied"},
+    }});
+    for (case, sse, refusal_status, refusal_body, sse_result_expected) in [
+        ("a JSON answer refused", false, 403, refusal.clone(), false),
+        ("an event stream refused", true, 403, refusal.clone(), false),
+        ("an event stream kept", true, 200, message.clone(), true),
+        ("a JSON answer given a server error", false, 502, refusal.clone(), false),
+        ("a JSON answer given another client error", false, 400, refusal.clone(), false),
+        ("a JSON answer refused with a result", false, 403, message.clone(), false),
+    ] {
+        let (content_type, wire_body) = if sse {
+            ("text/event-stream", format!("data: {message}\n\n"))
+        } else {
+            ("application/json", message.to_string())
+        };
+        let upstream = reqwest::Response::from(
+            axum::http::Response::builder()
+                .header("content-type", content_type)
+                .body(reqwest::Body::from(wire_body))
+                .unwrap(),
+        );
+        let headers = upstream.headers().clone();
+        let processing_headers =
+            std::collections::HashMap::from([("content-type".to_string(), vec!["application/json".to_string()])]);
+        let refusal_body = refusal_body.to_string();
+        let response = super::process_modern_fabric_response(
+            upstream,
+            headers,
+            (*request).clone(),
+            crate::mcp::modern_sse::SseLimits::from(&crate::config::McpHttpConfig::default()),
+            processing_headers,
+            crate::mcp::modern::ForwardingSupport::for_endpoint(
+                false,
+                crate::mcp::request_validation::McpPathKind::FabricReceive,
+            ),
+            None,
+            move |_, _| async move {
+                ProcessingResult::RequiresResponse {
+                    response_type: MessageType::ForwardResponse.to_string(),
+                    response_body: json!({
+                        "status": refusal_status,
+                        "body": refusal_body,
+                        "headers": {"content-type": "application/json"},
+                    }),
+                }
+            },
+        )
+        .await;
+        if case == "a JSON answer refused" {
+            let response = response.expect(case);
+            assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN, "{case}");
+            let bytes = axum::body::to_bytes(response.into_body(), 8192)
+                .await
+                .unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), refusal, "{case}");
+        } else if sse {
+            use http_body_util::BodyExt;
+            let mut body = response
+                .expect(case)
+                .into_body();
+            let mut result_frames = 0;
+            let mut ended_in_error = false;
+            while let Some(frame) = body.frame().await {
+                match frame {
+                    Ok(frame) => {
+                        if let Some(data) = frame.data_ref() {
+                            result_frames += usize::from(String::from_utf8_lossy(data).contains("\"result\""));
+                        }
+                    }
+                    Err(_) => {
+                        ended_in_error = true;
+                        break;
+                    }
+                }
+            }
+            if sse_result_expected {
+                assert!(!ended_in_error, "{case}");
+                assert_eq!(result_frames, 1, "{case}");
+            } else {
+                assert!(ended_in_error, "{case}");
+                assert_eq!(result_frames, 0, "{case}");
+            }
+        } else {
+            assert!(response.is_err(), "{case}");
         }
     }
 }
@@ -1487,6 +1609,369 @@ async fn fabric_consent_flow() {
     assert_eq!(pending.0, 200, "{:?}", pending.1);
     assert_eq!(pending.1["result"]["resultType"], "input_required");
     assert!(calls.lock().await.is_empty());
+    {
+        use crate::audit::request_events::{RejectionReason, RejectionStage};
+        use crate::delegation_vault::audit::DelegationAuditAction;
+        let (mut message, stream) = make_request(&body, &surface, &sender_did, &bearer);
+        message.message_body["path"] = json!("/%2e%2e/admin");
+        let (result, events) = crate::audit::producer::capture(Box::pin(
+            super::process_forward_request_with_mcp_runtime(&message, Some(stream), versions, Some(runtime.clone())),
+        ))
+        .await;
+        let refused = decode(result).await;
+        assert_eq!(refused.0, 400, "{:?}", refused.1);
+        assert_ne!(refused.1["result"]["resultType"], "input_required", "{:?}", refused.1);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(
+                    event.event,
+                    DelegationAuditAction::RequestRejected {
+                        stage: RejectionStage::Forward,
+                        reason: RejectionReason::TargetPathRefused,
+                        ..
+                    }
+                ))
+                .count(),
+            1,
+            "{events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(
+                    event.event,
+                    DelegationAuditAction::ConsentRequired
+                        | DelegationAuditAction::ElicitationSent
+                        | DelegationAuditAction::TokenInjected
+                        | DelegationAuditAction::TokenNotFound
+                        | DelegationAuditAction::TokenRefreshed
+                )),
+            "{events:?}"
+        );
+        assert!(calls.lock().await.is_empty(), "the Target is not called");
+    }
+    {
+        use crate::audit::request_events::{RejectionReason, RejectionStage};
+        use crate::delegation_vault::audit::DelegationAuditAction;
+        use crate::mcp_proxies::filesystem::McpProxyStore;
+        let proxies = Arc::new(
+            crate::mcp_proxies::FileSystemMcpProxyStore::new(
+                directory
+                    .path()
+                    .join("proxies"),
+            )
+            .await
+            .unwrap(),
+        );
+        let proxy = crate::mcp_proxies::types::McpProxy::new(
+            "Items".into(),
+            String::new(),
+            format!("http://{target_address}/base"),
+            json!({"openapi": "3.0.0", "info": {"title": "Items", "version": "1.0"}, "paths": {
+                "/items/{id}": {"get": {"operationId": "getItem",
+                    "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+                    "responses": {"200": {"description": "OK"}}}}
+            }})
+            .to_string(),
+            "/mcp".into(),
+            "/items-base".into(),
+        );
+        proxies
+            .create(&proxy)
+            .await
+            .unwrap();
+        let mut broken = proxy.clone();
+        broken.id = uuid::Uuid::new_v4().to_string();
+        broken.endpoint_path = "/items-broken".into();
+        broken.openapi_spec = "openapi: [not, a, spec".into();
+        proxies
+            .create(&broken)
+            .await
+            .unwrap();
+        super::init_mcp_proxy_store(proxies).await;
+        {
+            let mut proxied = surface.clone();
+            proxied.target.endpoint = format!("proxy://{}", broken.id);
+            let body = json!({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {
+                "name": "getItem", "arguments": {"id": "1"}, "_meta": body["params"]["_meta"].clone()
+            }});
+            let (message, mut stream) = make_request(&body, &proxied, &sender_did, &bearer);
+            stream
+                .headers
+                .insert("mcp-name", axum::http::HeaderValue::from_static("getItem"));
+            let (result, events) =
+                crate::audit::producer::capture(Box::pin(super::process_forward_request_with_mcp_runtime(
+                    &message,
+                    Some(stream),
+                    versions,
+                    Some(runtime.clone()),
+                )))
+                .await;
+            let unavailable = decode(result).await;
+            assert_eq!(unavailable.0, 503, "{:?}", unavailable.1);
+            assert!(
+                unavailable
+                    .1
+                    .to_string()
+                    .contains("MCP tool catalog is unavailable"),
+                "{:?}",
+                unavailable.1
+            );
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(
+                        event.event,
+                        DelegationAuditAction::ConsentRequired | DelegationAuditAction::ElicitationSent
+                    )),
+                "{events:?}"
+            );
+        }
+        {
+            let mut proxied = surface.clone();
+            proxied.target.endpoint = "proxy://missing-proxy".to_string();
+            let body = json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {
+                "name": "getItem", "arguments": {"id": "1"}, "_meta": body["params"]["_meta"].clone()
+            }});
+            let (message, mut stream) = make_request(&body, &proxied, &sender_did, &bearer);
+            stream
+                .headers
+                .insert("mcp-name", axum::http::HeaderValue::from_static("getItem"));
+            let (result, events) =
+                crate::audit::producer::capture(Box::pin(super::process_forward_request_with_mcp_runtime(
+                    &message,
+                    Some(stream),
+                    versions,
+                    Some(runtime.clone()),
+                )))
+                .await;
+            let missing = decode(result).await;
+            assert_ne!(missing.1["result"]["resultType"], "input_required", "{:?}", missing.1);
+            assert_eq!(missing.0, 404, "{:?}", missing.1);
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(
+                        event.event,
+                        DelegationAuditAction::ConsentRequired | DelegationAuditAction::ElicitationSent
+                    )),
+                "a proxy that cannot be loaded starts no consent: {events:?}"
+            );
+        }
+        {
+            let mut unbound = surface.clone();
+            unbound.target.endpoint = format!("proxy://{}", proxy.id);
+            unbound
+                .outbound_credentials
+                .clear();
+            assert!(
+                unbound
+                    .target_auth()
+                    .is_none()
+            );
+            let stream_call = |id: &str| {
+                let body = json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {
+                    "name": "getItem", "arguments": {"id": id}, "_meta": body["params"]["_meta"].clone()
+                }});
+                let (message, mut stream) = make_request(&body, &unbound, &sender_did, &bearer);
+                stream
+                    .headers
+                    .insert("mcp-name", axum::http::HeaderValue::from_static("getItem"));
+                (message, stream)
+            };
+            let (message, stream) = stream_call("../admin");
+            let (result, events) =
+                crate::audit::producer::capture(Box::pin(super::process_forward_request_with_mcp_runtime(
+                    &message,
+                    Some(stream),
+                    versions,
+                    Some(runtime.clone()),
+                )))
+                .await;
+            let refused = decode(result).await;
+            assert_eq!(refused.0, 400, "{:?}", refused.1);
+            assert!(
+                refused
+                    .1
+                    .to_string()
+                    .contains("target_path_refused"),
+                "{:?}",
+                refused.1
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(
+                        event.event,
+                        DelegationAuditAction::RequestRejected {
+                            stage: RejectionStage::Forward,
+                            reason: RejectionReason::TargetPathRefused,
+                            ..
+                        }
+                    ))
+                    .count(),
+                1,
+                "a stream that may carry a sender's credential is held to the base path: {events:?}"
+            );
+            assert!(calls.lock().await.is_empty(), "the Target is not called");
+            let (message, stream) = stream_call("1");
+            let served = decode(
+                Box::pin(super::process_forward_request_with_mcp_runtime(
+                    &message,
+                    Some(stream),
+                    versions,
+                    Some(runtime.clone()),
+                ))
+                .await,
+            )
+            .await;
+            assert_eq!(served.0, 200, "a call under the base path is served: {:?}", served.1);
+            assert!(
+                !served
+                    .1
+                    .to_string()
+                    .contains("target_path_refused"),
+                "{:?}",
+                served.1
+            );
+            calls.lock().await.clear();
+
+            let mut url_target = unbound.clone();
+            url_target.target.endpoint = format!("http://{target_address}/base");
+            assert!(
+                url_target
+                    .target_auth()
+                    .is_none()
+            );
+            let (mut message, stream) = make_request(&body, &url_target, &sender_did, &bearer);
+            message.message_body["path"] = json!("/%2e%2e/%2e%2e/admin");
+            let (result, events) =
+                crate::audit::producer::capture(Box::pin(super::process_forward_request_with_mcp_runtime(
+                    &message,
+                    Some(stream),
+                    versions,
+                    Some(runtime.clone()),
+                )))
+                .await;
+            let refused = decode(result).await;
+            assert_eq!(refused.0, 400, "{:?}", refused.1);
+            assert!(
+                refused
+                    .1
+                    .to_string()
+                    .contains("target_path_refused"),
+                "{:?}",
+                refused.1
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(
+                        event.event,
+                        DelegationAuditAction::RequestRejected {
+                            stage: RejectionStage::Forward,
+                            reason: RejectionReason::TargetPathRefused,
+                            ..
+                        }
+                    ))
+                    .count(),
+                1,
+                "a stream to a URL Target is held to the base path: {events:?}"
+            );
+            assert!(calls.lock().await.is_empty(), "the Target is not called");
+            let (message, stream) = make_request(&body, &url_target, &sender_did, &bearer);
+            let served = decode(
+                Box::pin(super::process_forward_request_with_mcp_runtime(
+                    &message,
+                    Some(stream),
+                    versions,
+                    Some(runtime.clone()),
+                ))
+                .await,
+            )
+            .await;
+            assert_eq!(served.0, 200, "a request under the base path is served: {:?}", served.1);
+            assert!(
+                !served
+                    .1
+                    .to_string()
+                    .contains("target_path_refused"),
+                "{:?}",
+                served.1
+            );
+            assert_eq!(calls.lock().await.len(), 1, "the in-base request reaches the Target");
+            calls.lock().await.clear();
+        }
+        let mut proxied = surface.clone();
+        proxied.target.endpoint = format!("proxy://{}", proxy.id);
+        let call = |id: &str| {
+            let body = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
+                "name": "getItem", "arguments": {"id": id}, "_meta": body["params"]["_meta"].clone()
+            }});
+            let (message, mut stream) = make_request(&body, &proxied, &sender_did, &bearer);
+            stream
+                .headers
+                .insert("mcp-name", axum::http::HeaderValue::from_static("getItem"));
+            (message, stream)
+        };
+        for climbing in ["../admin", ".."] {
+            let (message, stream) = call(climbing);
+            let (result, events) =
+                crate::audit::producer::capture(Box::pin(super::process_forward_request_with_mcp_runtime(
+                    &message,
+                    Some(stream),
+                    versions,
+                    Some(runtime.clone()),
+                )))
+                .await;
+            let refused = decode(result).await;
+            assert_eq!(refused.0, 400, "{climbing}: {:?}", refused.1);
+            assert_ne!(refused.1["result"]["resultType"], "input_required", "{climbing}: {:?}", refused.1);
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(
+                        event.event,
+                        DelegationAuditAction::RequestRejected {
+                            stage: RejectionStage::Forward,
+                            reason: RejectionReason::TargetPathRefused,
+                            ..
+                        }
+                    ))
+                    .count(),
+                1,
+                "{climbing}: {events:?}"
+            );
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(
+                        event.event,
+                        DelegationAuditAction::ConsentRequired
+                            | DelegationAuditAction::ElicitationSent
+                            | DelegationAuditAction::TokenInjected
+                            | DelegationAuditAction::TokenNotFound
+                            | DelegationAuditAction::TokenRefreshed
+                    )),
+                "{climbing}: {events:?}"
+            );
+        }
+        let (message, stream) = call("1");
+        let pending = decode(
+            Box::pin(super::process_forward_request_with_mcp_runtime(
+                &message,
+                Some(stream),
+                versions,
+                Some(runtime.clone()),
+            ))
+            .await,
+        )
+        .await;
+        assert_eq!(pending.0, 200, "{:?}", pending.1);
+        assert_eq!(pending.1["result"]["resultType"], "input_required");
+        assert!(calls.lock().await.is_empty(), "the Target is not called");
+    }
     {
         let send = |body: Value, token: Option<String>, runtime: Arc<ContinuationRuntime>| {
             let token = token.unwrap_or_else(|| bearer.clone());
@@ -3085,34 +3570,6 @@ async fn closed_access_point_fabric_flow() {
     }
 }
 
-#[derive(Clone, Default)]
-pub(super) struct CapturedLogs(pub(super) std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for CapturedLogs {
-    fn write(
-        &mut self,
-        buf: &[u8],
-    ) -> std::io::Result<usize> {
-        self.0
-            .lock()
-            .unwrap()
-            .extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
-    type Writer = Self;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
-    }
-}
-
 #[tokio::test]
 async fn fabric_receive_logs_forwarded_header_names_without_values() {
     use tracing::instrument::WithSubscriber;
@@ -3203,7 +3660,7 @@ async fn fabric_receive_logs_forwarded_header_names_without_values() {
     )
     .with_context("agent_surface_storage_path", json!(storage_path));
 
-    let logs = CapturedLogs::default();
+    let logs = crate::observability::log_redact::CapturedLogs::default();
     let subscriber = tracing_subscriber::fmt()
         .with_writer(logs.clone())
         .with_ansi(false)
@@ -3219,7 +3676,7 @@ async fn fabric_receive_logs_forwarded_header_names_without_values() {
         .borrow()
         .clone()
         .expect("request reached the Target");
-    let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    let logs = logs.text();
     for (name, value) in credentials {
         assert_eq!(forwarded.headers[name], value, "{name} was not forwarded");
         assert!(logs.contains(&format!("Header: {name}\n")), "header name {name} was not logged:\n{logs}");
@@ -4579,6 +5036,98 @@ async fn unresolvable_mcp_proxy_credential_flow() {
             "detail": "Target authentication failed", "reason": "target_auth_misconfigured"}),
         "{response_body}"
     );
+}
+
+/// The trace one receive of an MCP `tools/call` at a `proxy://` surface carried on its VP
+/// Audit Log records. The peer's forward-request is `named` and then dispatched as the
+/// listener dispatches it. The surface's Target credential names a missing secret and falls
+/// back to passthrough, so the receive records that failure and still calls the MCP proxy.
+async fn mcp_proxy_receive_trace(named: impl FnOnce(ReceivedMessage) -> ReceivedMessage) -> RecordedTrace {
+    use std::sync::Arc;
+
+    use crate::mcp_proxies::filesystem::McpProxyStore;
+    use crate::proxy::handler::target_auth_tests::{BackendAnswer, echo_tool_call, mcp_proxy_answering};
+
+    let root = tempfile::tempdir().unwrap();
+    let (proxy, mut surface, _backend) =
+        mcp_proxy_answering(BackendAnswer::new(std::sync::Mutex::new((200, None)))).await;
+    surface.surface_id = SURFACE_ID.to_string();
+    surface.target.auth = Some(
+        serde_json::from_value(json!({
+            "method": {"static_secret": {"secret_id": "missing", "header_name": "x-target-key"}},
+            "fallback": "passthrough"
+        }))
+        .unwrap(),
+    );
+    let _receiver = receiver(root.path(), &surface).await;
+    let proxies = Arc::new(
+        crate::mcp_proxies::FileSystemMcpProxyStore::new(root.path().join("proxies"))
+            .await
+            .unwrap(),
+    );
+    proxies
+        .create(&proxy)
+        .await
+        .unwrap();
+    super::init_mcp_proxy_store(proxies).await;
+
+    let mut message =
+        forward_request(root.path(), json!({"content-type": "application/json"}), echo_tool_call(false).1)
+            .with_context("secrets_storage_path", json!(root.path().join("secrets")));
+    message.message_body["path"] = json!("/mcp");
+    let (_, events) = crate::audit::producer::capture(forward_response(&named(message))).await;
+    RecordedTrace::of(&events)
+}
+
+/// The records of an MCP Proxy Target's Fabric receive carry the trace id the message names,
+/// never the trace of the span the sending gateway exports, which the message carries beside it.
+#[test]
+fn an_mcp_proxy_receive_records_the_trace_the_message_names_not_the_senders_exported_span() {
+    run_in_own_process(|| async {
+        mcp_proxy_receive_trace(|mut message| {
+            message.message_body["otel_context"] =
+                json!({"trace_id": "0af7651916cd43dd8448eb211c80319c", "span_id": "b7ad6b7169203331", "trace_flags": 1});
+            message
+        })
+        .await
+        .assert_carried(PEER_TRACE_ID, "an exported span named beside the trace id");
+    });
+}
+
+/// The records of an MCP Proxy Target's Fabric receive carry a trace id the message names in
+/// the hyphenated form in its written form.
+#[test]
+fn an_mcp_proxy_receive_records_a_hyphenated_trace_id_in_its_written_form() {
+    run_in_own_process(|| async {
+        let sent = "4bf92f35-77b3-4da6-a3ce-929d0e0e4736";
+        mcp_proxy_receive_trace(|message| named_trace(message, Some(sent)))
+            .await
+            .assert_carried(PEER_TRACE_ID, sent);
+    });
+}
+
+/// An MCP Proxy Target's Fabric receive of a message whose trace id is not valid starts its
+/// own trace: one new trace id in the written form on every record, and the text the peer
+/// sent on none.
+#[test]
+fn an_mcp_proxy_receive_starts_its_own_trace_for_a_trace_id_that_is_not_valid() {
+    run_in_own_process(|| async {
+        let sent = "trace-from-the-peer";
+        mcp_proxy_receive_trace(|message| named_trace(message, Some(sent)))
+            .await
+            .assert_fresh(Some(sent), sent);
+    });
+}
+
+/// An MCP Proxy Target's Fabric receive of a message that names no trace id starts its own
+/// trace, on every record.
+#[test]
+fn an_mcp_proxy_receive_starts_its_own_trace_when_the_peer_names_none() {
+    run_in_own_process(|| async {
+        mcp_proxy_receive_trace(|message| named_trace(message, None))
+            .await
+            .assert_fresh(None, "no trace id named");
+    });
 }
 
 /// Saves `surfaces` to a surface store under `root` and returns its storage path.

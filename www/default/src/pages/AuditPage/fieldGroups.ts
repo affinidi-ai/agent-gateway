@@ -1,19 +1,26 @@
 import {
   callerDidOf,
   changedPartsLabel,
+  eventTypeName,
   fieldStr,
   flowLabel,
+  formatTimestamp,
   modeLabel,
   planeLabel,
   policyChange,
   policyChangeTitle,
+  requestForwarded,
   requestRejected,
   scopeLabel,
+  secretForceDelete,
   slotLabel,
   surfaceIdOf,
+  targetAuthChange,
+  targetAuthMethodLabel,
   targetHref,
   targetLabel,
   traceTerminated,
+  transitRequestForwarded,
 } from './auditHelpers';
 import { actorLabel, trustErrorClause, type UserNameResolver } from './eventNarrative';
 import { surfaceVariantLabel } from '../../utils/surfaceVariant';
@@ -22,6 +29,8 @@ import type {
   PolicyChangeData,
   PolicyChangeEvent,
   PolicyDecisionData,
+  SecretForceDeleteData,
+  TargetAuthChangeData,
   TrustCheckData,
 } from './types';
 
@@ -41,8 +50,8 @@ export interface FieldGroup {
 
 /**
  * Flattens an audit entry into ordered, grouped key/value rows for the "Details"
- * list. Deliberately omits fields the panel already shows elsewhere (timestamp,
- * event type, trace id, VP fingerprint) to avoid duplication. Pure and
+ * list. Deliberately omits fields the panel already shows elsewhere (occurrence
+ * time, event type, trace id, VP fingerprint) to avoid duplication. Pure and
  * order-stable so the list reads the same every render.
  */
 export function fieldGroups(
@@ -87,6 +96,11 @@ export function fieldGroups(
   if (change)
     return [{ label: 'Identity', items: identity }, ...changeGroups(entry, change, add, userName)];
 
+  const authChange = targetAuthChange(entry);
+  if (authChange) return authChangeGroups(entry, authChange, add, userName);
+  const forced = secretForceDelete(entry);
+  if (forced) return secretDeleteGroups(entry, forced, add, userName);
+
   const routing: FieldItem[] = [];
   if (surfaceName) {
     routing.push({
@@ -96,6 +110,11 @@ export function fieldGroups(
     });
   }
   add(routing, 'Variant', surfaceVariantLabel(fieldStr(entry.surface_variant)));
+  const forwarded = requestForwarded(entry);
+  if (forwarded) add(routing, 'Flow', flowLabel(forwarded.flow));
+  add(routing, 'Transit Point', fieldStr(transitRequestForwarded(entry)?.transit_point), {
+    mono: true,
+  });
   add(routing, 'Target', fieldStr(entry.target_endpoint), { mono: true });
   add(routing, 'Protocol', fieldStr(entry.protocol));
   add(routing, 'MCP tool', fieldStr(entry.mcp_tool_name), { mono: true });
@@ -112,6 +131,9 @@ export function fieldGroups(
   }
   add(credentials, 'Token ID', fieldStr(entry.token_id), { mono: true });
   if (scopes.length) add(credentials, 'Scopes', scopes.join(', '));
+  const consentEnd =
+    eventTypeName(entry) === 'consent_expired' ? fieldStr(entry.expired_at) : undefined;
+  if (consentEnd) add(credentials, 'Consent ended', formatTimestamp(consentEnd));
 
   const policy: FieldItem[] = [];
   if (pd) {
@@ -124,6 +146,7 @@ export function fieldGroups(
     );
     add(policy, 'Policy SHA', fieldStr(pd.policy_content_hash), { mono: true });
     add(policy, 'Scope', pd.scope === 'gateway' ? 'Gateway (all surfaces)' : scopeLabel(pd.scope));
+    if (pd.stage === 'caller') add(policy, 'Rule', 'Caller rule');
     if (pd.flow) add(policy, 'Flow', flowLabel(pd.flow));
     add(policy, 'Decision', pd.decision);
     add(policy, 'Deny reason', fieldStr(pd.deny_reason));
@@ -263,5 +286,94 @@ function changeGroups(
     { label: 'Policy', items: policy },
     { label: 'Where', items: where },
     { label: 'Refusal', items: refusal },
+  ];
+}
+
+const FIELD_LABEL: Record<string, string> = {
+  secret_id: 'secret',
+  provider_id: 'provider',
+};
+
+/** The Change, Where and Authentication groups of a Target authentication change record. */
+function authChangeGroups(
+  entry: AuditEntry,
+  change: TargetAuthChangeData,
+  add: AddField,
+  userName?: UserNameResolver
+): FieldGroup[] {
+  const what: FieldItem[] = [];
+  add(what, 'Action', 'Target authentication changed');
+  add(what, 'Actor', actorLabel(change.actor, userName));
+  add(what, 'Request', fieldStr(entry.request_id), { mono: true });
+
+  const where: FieldItem[] = [];
+  const surfaceId = surfaceIdOf(entry);
+  const surfaceName = fieldStr(entry.channel_name) ?? surfaceId ?? undefined;
+  if (surfaceName) {
+    where.push({
+      term: 'Agent surface',
+      value: surfaceName,
+      href: surfaceId ? `/surfaces/${encodeURIComponent(surfaceId)}` : undefined,
+    });
+  }
+  add(where, 'Variant', surfaceVariantLabel(fieldStr(change.surface_variant)));
+  add(where, 'Leg', change.leg === 'transit_point' ? 'Transit Point' : 'Target');
+  add(where, 'Transit point', fieldStr(change.transit_point), { mono: true });
+
+  const auth: FieldItem[] = [];
+  add(
+    auth,
+    'Method',
+    transition(targetAuthMethodLabel(change.previous_method), targetAuthMethodLabel(change.method))
+  );
+  const providerId = fieldStr(change.provider_id) ?? fieldStr(change.previous_provider_id);
+  const previousProvider = fieldStr(change.previous_provider_id);
+  const nextProvider = fieldStr(change.provider_id);
+  add(
+    auth,
+    'Provider',
+    previousProvider && !nextProvider
+      ? `${previousProvider} → none`
+      : transition(previousProvider, nextProvider),
+    {
+      mono: true,
+      ...(providerId ? { href: `/credential-providers/${encodeURIComponent(providerId)}` } : {}),
+    }
+  );
+  add(
+    auth,
+    'Changed',
+    change.changed?.map(part => FIELD_LABEL[part] ?? part.replace(/_/g, ' ')).join(', ')
+  );
+
+  return [
+    { label: 'Change', items: what },
+    { label: 'Where', items: where },
+    { label: 'Authentication', items: auth },
+  ];
+}
+
+/** The Change and Records still using it groups of a forced secret delete record. */
+function secretDeleteGroups(
+  entry: AuditEntry,
+  forced: SecretForceDeleteData,
+  add: AddField,
+  userName?: UserNameResolver
+): FieldGroup[] {
+  const what: FieldItem[] = [];
+  add(what, 'Action', 'Secret force-deleted');
+  add(what, 'Actor', actorLabel(forced.actor, userName));
+  add(what, 'Secret', fieldStr(forced.secret_id), { mono: true });
+  add(what, 'Request', fieldStr(entry.request_id), { mono: true });
+
+  const referrers: FieldItem[] = (forced.referrers ?? []).map(referrer => ({
+    term: referrer.kind.replace(/_/g, ' '),
+    value: referrer.id,
+    mono: true,
+  }));
+
+  return [
+    { label: 'Change', items: what },
+    { label: 'Records still using it', items: referrers },
   ];
 }

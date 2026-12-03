@@ -69,7 +69,12 @@ VP (`urn:affinidi:params:oauth:token-type:vp`).
   this gateway (`validate_id_jag`), and a token-exchange subject token's `aud`
   is checked against the client's `allowed_subject_audiences` (opt-in, see
   below). A VP is
-  verified via `VCIssuer::verify_agent_presentation_full` (`VcIssuerVpVerifier`)
+  verified via `VCIssuer::verify_agent_presentation_full` (`VcIssuerVpVerifier`),
+  which refuses, with `invalid_grant`, a proof that outlives the 5 minute VP
+  lifetime (including a `created`-to-`expires` span over 7 minutes or a
+  `created` more than 2 minutes ahead) and one whose `domain` is
+  `urn:affinidi:audit-only` (see
+  [Who an identity presentation is for](SOURCE_AUTH.md#who-an-identity-presentation-is-for)),
   and the exchanged token's subject becomes the cryptographically-proven
   credential-subject DID. Each proof in the VP must be signed with a key its
   signer's DID document lists under the proof's purpose (`assertionMethod` for a
@@ -233,8 +238,9 @@ uses on its caller leg (`StsClient.trust_check_list`, validated on the admin API
 via the shared `validate_trust_check_list` — unique ids and per-element
 `validate()`). Immediately **before** the policy gate, the list
 is evaluated over TRQP via `run_trust_check_stage` (caller leg, over a
-`TrqpListenerClient`) and the verdict is merged into the OPA input at
-`input.trust_check_results.caller[]`, so the gateway policy can allow/deny on a
+`TrqpListenerClient` scoped to the client's tenant, so a check naming another
+tenant's trust registry answers as unreachable) and the verdict is merged into
+the OPA input at `input.trust_check_results.caller[]`, so the gateway policy can allow/deny on a
 recognition/authorization result. Element template strings resolve against the
 issuance input (`{{ input.sts.* }}`). Like the proxy pipeline, the stage never
 denies — OPA decides. The checker is a port (`StsTrustChecker`); production wraps

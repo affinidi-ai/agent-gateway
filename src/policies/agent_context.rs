@@ -11,7 +11,7 @@
 use tracing::{debug, info, warn};
 
 use crate::config::{AFFINIDI_AGENT_IDENTITY_CREDENTIAL_EXTENSION, ChannelProtocol, TRUST_REGISTRY_EXTENSION};
-use crate::trust_registries::communication::TrustRegistryListenerManager;
+use crate::trust_registries::communication::{RegistryAddress, TrustRegistryListenerManager};
 use crate::trust_registries::types::TrqpQueryRequest;
 
 use crate::surface_context::AgentContext;
@@ -98,9 +98,11 @@ pub async fn build_agent_context(
     body_json: Option<&serde_json::Value>,
     agent_card: Option<&serde_json::Value>,
     tr_manager: Option<&TrustRegistryListenerManager>,
+    tenant_id: Option<&str>,
     enforce_identity_match: bool,
 ) -> AgentContext {
-    build_agent_context_with(&A2aExtensionSource, body_json, agent_card, tr_manager, enforce_identity_match).await
+    build_agent_context_with(&A2aExtensionSource, body_json, agent_card, tr_manager, tenant_id, enforce_identity_match)
+        .await
 }
 
 /// Protocol-aware variant of [`build_agent_context`]. Selects where source-mode
@@ -112,6 +114,7 @@ pub async fn build_agent_context_for_protocol(
     body_json: Option<&serde_json::Value>,
     agent_card: Option<&serde_json::Value>,
     tr_manager: Option<&TrustRegistryListenerManager>,
+    tenant_id: Option<&str>,
     enforce_identity_match: bool,
 ) -> AgentContext {
     build_agent_context_with(
@@ -119,16 +122,21 @@ pub async fn build_agent_context_for_protocol(
         body_json,
         agent_card,
         tr_manager,
+        tenant_id,
         enforce_identity_match,
     )
     .await
 }
 
+/// `tenant_id` is the tenant of the surface the request is for: the trust
+/// registry queries go only over a registry of that tenant or an
+/// appliance-wide one.
 async fn build_agent_context_with(
     extractor: &dyn ExtensionMetadataSource,
     body_json: Option<&serde_json::Value>,
     agent_card: Option<&serde_json::Value>,
     tr_manager: Option<&TrustRegistryListenerManager>,
+    tenant_id: Option<&str>,
     enforce_identity_match: bool,
 ) -> AgentContext {
     let mut ctx = AgentContext {
@@ -245,8 +253,14 @@ async fn build_agent_context_with(
                 agent_did, registry_did, issuer_did, authority_did
             );
             ctx.trust_verification = Some(
-                perform_trust_verification(agent_did, registry_did, issuer_did, authority_did.as_deref(), manager)
-                    .await,
+                perform_trust_verification(
+                    agent_did,
+                    RegistryAddress::Did { did: registry_did, tenant_id },
+                    issuer_did,
+                    authority_did.as_deref(),
+                    manager,
+                )
+                .await,
             );
         }
         (None, _, _) => debug!("build_agent_context: TRUST_REGISTRY_EXTENSION not present, skipping TR queries"),
@@ -264,7 +278,7 @@ async fn build_agent_context_with(
 /// Returns `false` if any query fails or returns `recognized == false`.
 async fn perform_trust_verification(
     agent_did: &str,
-    registry_did: &str,
+    registry: RegistryAddress<'_>,
     issuer_did: &str,
     authority_did: Option<&str>,
     manager: &TrustRegistryListenerManager,
@@ -277,11 +291,11 @@ async fn perform_trust_verification(
         resource: "ownedAgent".to_string(),
     };
     debug!(
-        "[AgentPolicy Q1] Querying: authority_id={} entity_id={} action=is resource=ownedAgent registry={}",
-        issuer_did, agent_did, registry_did
+        "[AgentPolicy Q1] Querying: authority_id={} entity_id={} action=is resource=ownedAgent {}",
+        issuer_did, agent_did, registry
     );
     match manager
-        .query_recognition(registry_did, &q1)
+        .query_recognition(registry, &q1)
         .await
     {
         Ok(Some(resp)) if resp.recognized => {
@@ -311,11 +325,11 @@ async fn perform_trust_verification(
         resource: "agents".to_string(),
     };
     debug!(
-        "[AgentPolicy Q2] Querying: authority_id={} entity_id={} action=register resource=agents registry={}",
-        authority_did, issuer_did, registry_did
+        "[AgentPolicy Q2] Querying: authority_id={} entity_id={} action=register resource=agents {}",
+        authority_did, issuer_did, registry
     );
     match manager
-        .query_recognition(registry_did, &q2)
+        .query_recognition(registry, &q2)
         .await
     {
         Ok(Some(resp)) if resp.recognized => {
@@ -344,11 +358,11 @@ async fn perform_trust_verification(
         resource: q3_resource.to_string(),
     };
     debug!(
-        "[AgentPolicy Q3] Querying: authority_id={} entity_id={} action=is resource={} registry={}",
-        authority_did, issuer_did, q3_resource, registry_did
+        "[AgentPolicy Q3] Querying: authority_id={} entity_id={} action=is resource={} {}",
+        authority_did, issuer_did, q3_resource, registry
     );
     match manager
-        .query_recognition(registry_did, &q3)
+        .query_recognition(registry, &q3)
         .await
     {
         Ok(Some(resp)) if resp.recognized => {
@@ -706,7 +720,8 @@ mod tests {
                 MCP_TRUST_REGISTRY_KEY: {"agent_did": "did:example:declared", "trust_registry_did": "did:example:registry", "provider_did": "did:example:provider"}
             }}});
             let context =
-                super::build_agent_context_for_protocol(ChannelProtocol::Mcp, Some(&body), None, None, true).await;
+                super::build_agent_context_for_protocol(ChannelProtocol::Mcp, Some(&body), None, None, None, true)
+                    .await;
             assert_eq!(context.did.as_deref(), Some("did:example:declared"));
             assert_eq!(
                 context
@@ -718,7 +733,7 @@ mod tests {
         }
         let body = json!({"params": {"_meta": null}, "_meta": {MCP_AGENT_IDENTITY_CREDENTIAL_KEY: {"did": "did:example:spoofed"}}});
         assert!(
-            super::build_agent_context_for_protocol(ChannelProtocol::Mcp, Some(&body), None, None, false)
+            super::build_agent_context_for_protocol(ChannelProtocol::Mcp, Some(&body), None, None, None, false)
                 .await
                 .did
                 .is_none()
@@ -1040,7 +1055,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_build_agent_context_no_data() {
-        let ctx = build_agent_context(None, None, None, true).await;
+        let ctx = build_agent_context(None, None, None, None, true).await;
         assert!(
             ctx.trust_verification
                 .is_none()
@@ -1069,7 +1084,7 @@ mod tests {
                 }
             }
         });
-        let ctx = build_agent_context(Some(&msg), None, None, false).await;
+        let ctx = build_agent_context(Some(&msg), None, None, None, false).await;
         assert_eq!(ctx.trust_registry_did, Some("did:web:registry.example".to_string()));
         assert_eq!(ctx.provider_did, Some("did:web:provider.example".to_string()));
         assert_eq!(ctx.authority_did, Some("did:webvh:abc123:authority.example".to_string()));
@@ -1088,7 +1103,7 @@ mod tests {
                 }
             }
         });
-        let ctx = build_agent_context(Some(&msg), None, None, false).await;
+        let ctx = build_agent_context(Some(&msg), None, None, None, false).await;
         assert_eq!(ctx.trust_registry_did, Some("did:web:registry.example".to_string()));
         assert!(ctx.authority_did.is_none());
     }
@@ -1115,7 +1130,7 @@ mod tests {
                 }
             }
         });
-        let ctx = build_agent_context_for_protocol(ChannelProtocol::Mcp, Some(&body), None, None, false).await;
+        let ctx = build_agent_context_for_protocol(ChannelProtocol::Mcp, Some(&body), None, None, None, false).await;
         assert_eq!(ctx.trust_registry_did, Some("did:web:registry.mcp".to_string()));
         assert_eq!(ctx.provider_did, Some("did:web:provider.mcp".to_string()));
         assert_eq!(ctx.authority_did, Some("did:web:authority.mcp".to_string()));
@@ -1137,7 +1152,7 @@ mod tests {
                 }
             }
         });
-        let ctx = build_agent_context_for_protocol(ChannelProtocol::Mcp, Some(&body), None, None, false).await;
+        let ctx = build_agent_context_for_protocol(ChannelProtocol::Mcp, Some(&body), None, None, None, false).await;
         assert_eq!(ctx.provider_did, Some("did:web:provider.mcp".to_string()));
     }
 
@@ -1150,7 +1165,7 @@ mod tests {
             "method": "tools/call",
             "params": { "name": "search", "arguments": {} }
         });
-        let ctx = build_agent_context_for_protocol(ChannelProtocol::Mcp, Some(&body), None, None, false).await;
+        let ctx = build_agent_context_for_protocol(ChannelProtocol::Mcp, Some(&body), None, None, None, false).await;
         assert!(ctx.provider_did.is_none());
         assert!(
             ctx.trust_registry_did
@@ -1171,7 +1186,7 @@ mod tests {
                 AFFINIDI_AGENT_IDENTITY_CREDENTIAL_EXTENSION: { "did": "did:web:mcp-agent.example" }
             }
         });
-        let ctx = build_agent_context_for_protocol(ChannelProtocol::Mcp, Some(&body), None, None, false).await;
+        let ctx = build_agent_context_for_protocol(ChannelProtocol::Mcp, Some(&body), None, None, None, false).await;
         assert_eq!(ctx.did, Some("did:web:mcp-agent.example".to_string()));
     }
 
@@ -1186,7 +1201,7 @@ mod tests {
                 }
             }
         });
-        let ctx = build_agent_context(Some(&body), None, None, false).await;
+        let ctx = build_agent_context(Some(&body), None, None, None, false).await;
         assert_eq!(ctx.did.as_deref(), Some("did:web:claimed"));
         assert!(!ctx.did_verified, "a DID read from body metadata is caller-asserted");
 
@@ -1197,7 +1212,7 @@ mod tests {
                 ]
             }
         });
-        let ctx = build_agent_context(None, Some(&card), None, false).await;
+        let ctx = build_agent_context(None, Some(&card), None, None, false).await;
         assert_eq!(ctx.did.as_deref(), Some("did:web:card"));
         assert!(!ctx.did_verified, "a DID read from an agent card is target-asserted");
     }
@@ -1214,7 +1229,7 @@ mod tests {
                 }]
             }
         });
-        let ctx = build_agent_context(None, Some(&card), None, true).await;
+        let ctx = build_agent_context(None, Some(&card), None, None, true).await;
         assert_eq!(ctx.did, Some("did:web:payments.example.com".to_string()));
         assert!(
             ctx.trust_verification
@@ -1270,7 +1285,7 @@ mod tests {
                 }]
             }
         });
-        let ctx = build_agent_context(None, Some(&card), None, true).await;
+        let ctx = build_agent_context(None, Some(&card), None, None, true).await;
         assert_eq!(ctx.did, Some("did:web:payments.example.com".to_string()));
         assert_eq!(
             ctx.agent_dna
@@ -1296,7 +1311,7 @@ mod tests {
                 }
             }
         });
-        let ctx = build_agent_context(Some(&body), None, None, false).await;
+        let ctx = build_agent_context(Some(&body), None, None, None, false).await;
         assert_eq!(ctx.did, Some("did:web:source-agent.example.com".to_string()));
         assert!(
             ctx.trust_verification
@@ -1326,7 +1341,7 @@ mod tests {
                 ]
             }
         });
-        let ctx = build_agent_context(None, Some(&card), None, true).await;
+        let ctx = build_agent_context(None, Some(&card), None, None, true).await;
         assert!(
             ctx.trust_verification
                 .is_none()
@@ -1349,7 +1364,7 @@ mod tests {
         async fn build_agent_context_is_infallible_on_garbage_inputs() {
             let body = json!("not-an-object");
             let card = json!(42);
-            let ctx = build_agent_context(Some(&body), Some(&card), None, true).await;
+            let ctx = build_agent_context(Some(&body), Some(&card), None, None, true).await;
             assert!(ctx.did.is_none());
             assert!(
                 ctx.trust_verification
@@ -1379,7 +1394,7 @@ mod tests {
                     "message": { "kind": "message", "metadata": metadata }
                 }
             });
-            let ctx = build_agent_context(Some(&body), None, None, false).await;
+            let ctx = build_agent_context(Some(&body), None, None, None, false).await;
             assert_eq!(ctx.did, Some("did:web:sender".to_string()));
             assert!(
                 ctx.trust_verification
@@ -1406,7 +1421,7 @@ mod tests {
                     }]
                 }
             });
-            let ctx = build_agent_context(None, Some(&card), None, true).await;
+            let ctx = build_agent_context(None, Some(&card), None, None, true).await;
             assert!(
                 ctx.trust_verification
                     .is_none()
@@ -1440,7 +1455,7 @@ mod tests {
                     ]
                 }
             });
-            let ctx = build_agent_context(None, Some(&card), None, true).await;
+            let ctx = build_agent_context(None, Some(&card), None, None, true).await;
             assert!(
                 ctx.trust_verification
                     .is_none()
@@ -1456,12 +1471,12 @@ mod tests {
         #[allow(dead_code)]
         async fn _perform_trust_verification_signature_is_pinned(
             agent_did: &str,
-            registry_did: &str,
+            registry: RegistryAddress<'_>,
             issuer_did: &str,
             authority_did: Option<&str>,
             manager: &TrustRegistryListenerManager,
         ) -> bool {
-            perform_trust_verification(agent_did, registry_did, issuer_did, authority_did, manager).await
+            perform_trust_verification(agent_did, registry, issuer_did, authority_did, manager).await
         }
     }
 
@@ -1482,7 +1497,7 @@ mod tests {
         // caller flag opts in, a mismatch still discards TR data. Production
         // caller-leg call sites pass `false` today and get the exemption
         // asserted by the companion test below.
-        let ctx = build_agent_context(Some(&msg), None, None, true).await;
+        let ctx = build_agent_context(Some(&msg), None, None, None, true).await;
         assert_eq!(ctx.did, None, "ctx.did must be cleared on mismatch");
         assert_eq!(ctx.trust_verification, Some(false), "trust_verification must be false on mismatch");
         assert!(ctx.tr_identity_mismatch, "tr_identity_mismatch must be set");
@@ -1511,7 +1526,7 @@ mod tests {
                 }
             }
         });
-        let ctx = build_agent_context(Some(&msg), None, None, false).await;
+        let ctx = build_agent_context(Some(&msg), None, None, None, false).await;
         assert!(!ctx.tr_identity_mismatch, "caller leg must not flag mismatch");
         assert_eq!(ctx.trust_verification, None, "caller leg must not set trust_verification on identity gap");
         assert_eq!(ctx.trust_registry_did, Some("did:web:registry".to_string()));
@@ -1531,7 +1546,7 @@ mod tests {
                 }
             }
         });
-        let ctx = build_agent_context(Some(&msg), None, None, true).await;
+        let ctx = build_agent_context(Some(&msg), None, None, None, true).await;
         assert!(!ctx.tr_identity_mismatch, "no mismatch when DIDs match");
         assert_eq!(ctx.trust_registry_did, Some("did:web:registry".to_string()));
         assert_eq!(ctx.provider_did, Some("did:web:provider".to_string()));
@@ -1562,7 +1577,7 @@ mod tests {
                 ]
             }
         });
-        let ctx = build_agent_context(None, Some(&card), None, true).await;
+        let ctx = build_agent_context(None, Some(&card), None, None, true).await;
         assert_eq!(ctx.did, None, "ctx.did must be cleared on card mismatch");
         assert_eq!(ctx.trust_verification, Some(false));
         assert!(ctx.tr_identity_mismatch);

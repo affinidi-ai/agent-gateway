@@ -108,6 +108,12 @@ always stays. The Payments page needs only `payments.view`, so the payment ledge
 x402/MPP history stay readable with the flag off. See _Feature flags_ in
 [`www/default/AGENTS.md`](www/default/AGENTS.md#feature-flags).
 
+The connect wizards' details step (`components/gateway-add-via-oob/EnterDetailsStep.tsx`, shared by
+Connect via OOB and Connect Payment Gateway) shows an optional **Mediator for this connection**
+picker only to users with `mediators.view`. The gateway API accepts `acceptor_mediator_id` from any
+caller who may connect a gateway, so the gating is a dashboard choice; see _Feature flags_ in
+[`www/default/AGENTS.md`](www/default/AGENTS.md#feature-flags).
+
 The Surface Builder's Payment manifest preview shows each payment method with the logo agent-pay
 sent beside the manifest, served by `GET /v1/gateways/payment-logos/{sha256}`, or a generic icon;
 see _Payment_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#surface-builder) and
@@ -158,9 +164,20 @@ whose route is under none of the offered prefixes keeps **Surface Prefix** and *
 unresolved and marked after a save attempt, rather than being relabelled under a prefix its path
 does not start with, and a Transit Point whose Listen Path the gateway would refuse blocks Save. A
 Transit Point with no Listen Path at all is neither marked nor blocked, since it answers at its
-derived `/outbound` route. See _Surface Builder_ in
+derived `/outbound` route. A base Transit Point's Listen Path edit is carried into every variant
+copy that held the old path, a variant path its base point does not hold blocks Save, judged on
+the base point's listener, clearing a stored Listen Path saves with a toast that says which URL
+stops answering (or still answers), and a variant view's Custom Path says its route is built from
+the base path. See _Surface Builder_ in
 [`www/default/AGENTS.md`](www/default/AGENTS.md#surface-builder) and _Transit Point listen paths_
 in [`docs/CONFIGURATION_REFERENCE.md`](docs/CONFIGURATION_REFERENCE.md#transit-point-listen-paths).
+
+The Surface Builder's Workload Binding caller field allowlist takes claim names or dot paths into
+nested claims (`realm_access.roles`) and refuses blank, duplicate and over-long fields, whitespace
+around a path segment and paths with an empty segment, as the gateway's save does; see _Surface
+Builder_ in
+[`www/default/AGENTS.md`](www/default/AGENTS.md#surface-builder) and
+[`docs/SOURCE_AUTH.md`](docs/SOURCE_AUTH.md#workload-binding-caller-claims).
 
 The Surface Builder palette offers the A2A Transit Point only on A2A and AP2 surfaces and the MCP
 Transit Point only on MCP surfaces; existing Transit Points stay editable; see _Surface Builder_ in
@@ -224,6 +241,35 @@ with the gateway's own key; the connect wizard's Complete step points to **Setti
 Gateway signing** for changing the default later. See _Key Management tab_ in
 [`www/default/AGENTS.md`](www/default/AGENTS.md#key-management-tab).
 
+The login page shows, in OIDC mode, one button reading "Sign in with {label}" (the provider name
+from `GET /api/v1/auth/mode`) that starts the sign-in at `/api/oidc/login`, as the SAML button does
+at `/api/saml/login`; see _Login page_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#login-page).
+
+An explicit sign-out (the topbar's **Sign Out**, the Terms page's **Sign out**) goes through
+`App` once: it takes the dashboard down first, then follows the `end_session_url` an OIDC
+sign-out answers with, when it is an `http(s)` address, so the person is signed out at the
+provider too; a session that times out never does. A dashboard WebSocket closed with `1008`,
+`4401` or `1002` (the gateway closes an ended session's socket with `1008`) returns to sign-in
+without a logout request and never reconnects; any other close checks `/api/auth/check` and
+reconnects. The login page shows only "You have signed
+out." when reached with `?signed_out=1` and removes the marker and the provider's `state` from
+the address; see _Login page_ and _Signing out_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#signing-out).
+
+The Add Trust Registry wizard asks for a **Connection Method** right after Name and
+Description: the OOB URL of the registry's connection point, or **Admin DID** with the registry's
+DID and its mediator's DID, then the DID Method. The UI calls the DID the gateway creates for an
+admin DID registry "this gateway's admin DID" (label **Gateway admin DID**). A create that fails
+after storing the registry offers **Retry** (reconnects that registry, never a second create),
+**Open registry** and **Back to details** (deletes it first). The Complete step says it is waiting
+for the registry's operator until the registry is Connected. The shared `AdminDidSetup` panel prints
+the DID once and asks the operator to append it to `ADMIN_DIDS`, with `ADMIN_AUTHORITIES` and
+mediator examples. The registry page shows **Check access** right after that panel, with its
+result beside the button in a `role="status"` region (success, warning for not listed yet, danger
+for a failure), and List records reports the record count. A new issuer's Authority DID for an
+admin DID registry starts as that registry's admin DID, with a warning for another one; see _Add
+Trust Registry wizard and registry page_ in
+[`www/default/AGENTS.md`](www/default/AGENTS.md#add-trust-registry-wizard-and-registry-page).
+
 The CLI consent page (`/cli-consent`) is shown outside the dashboard shell and reuses the login card styles from `www/default/src/pages/LoginPage.module.css`; see _CLI consent page_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#cli-consent-page).
 
 The endpoint editor picks a Kafka endpoint's security protocol (`plaintext`, `ssl`,
@@ -235,8 +281,10 @@ The Target authentication fallback select on the Managed Agent and on a Transit 
 its reject option **Reject request**, with no status; see _Target authentication fallback_ in
 [`www/default/AGENTS.md`](www/default/AGENTS.md#target-authentication-fallback).
 
-The credential provider editor's **Client authentication** select (JWT Bearer) keeps its
-explanation behind `FieldHelp`; see _Credential provider editor_ in
+The credential provider editor's **Client authentication** select keeps its explanation behind
+`FieldHelp`. JWT Bearer offers Not sent, Client ID only, HTTP Basic and Form body; Client
+Credentials and Authorization Code (without an `issuer`) offer Form body (default) and HTTP Basic;
+see _Credential provider editor_ in
 [`www/default/AGENTS.md`](www/default/AGENTS.md#credential-provider-editor).
 
 The credential provider editor and list warn when a provider's token requests send `resource`
@@ -262,6 +310,20 @@ built on the shared `ConfirmPopover` with focus on **Cancel**, and deletes only 
 **Delete**; **Cancel** deletes nothing. The delete button needs `surfaces.delete`, and no page
 shortcut (Cmd/Ctrl+S, the canvas keys) acts while the popover is open. See _Surface delete_ and
 _Confirm popover_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#surface-delete).
+
+Deleting a user keeps an OIDC or SAML user's record disabled under their provider account, and
+`DELETE /v1/users/{user_id}` answers `{"outcome": "removed" | "disabled"}`. The shared
+`DeleteButton` shows a visible `confirmNotice` during its confirm step (a `role="status"` region
+that stays mounted), which the Users list and Edit User page pass only for a user whose
+`sign_in_method` is `oidc` or `saml`, naming that method; success messages follow the outcome
+and name the method too, and all of this wording lives in
+`utils/userDelete.ts`. The user API's `deleted` marks a kept record; only `PUT /v1/users/{user_id}`
+with `"status": "approved"` and `"restore": true` brings one back, an approval without it answers
+`409` (`user_deleted`), and the Edit User page sends `restore` only for a record it loaded with
+`deleted` and saves as Approved, and shows deleted wording only while `deleted` is `true`. See
+_User delete_ in
+[`www/default/AGENTS.md`](www/default/AGENTS.md#user-delete) and
+[`docs/CONFIGURATION_REFERENCE.md`](docs/CONFIGURATION_REFERENCE.md#deleting-an-oidc-or-saml-user).
 
 The credential provider editor shows a **Consent confirmation** switch and its login client
 (ID and secret, both picked from the secrets store), endpoints, strategy (only the provider's
@@ -310,7 +372,9 @@ Audit Log filtered to the delegation categories, the audited ones
 call, such as a token injected or refreshed, is in its log (nowhere while
 `[logging] delegation_events` is `false`) and has no category, which the **About the Audit Log**
 panel says. The Audit Log
-shows a caller's Principal beside Subject when its strategy names a claim other than `sub`; see
+shows a caller's Principal beside Subject when its strategy names a claim other than `sub`, and
+a `consent_expired` record's **Consent ended** (its `expired_at`) beside its time, which is when
+the gateway removed the consent; see
 _Credential delegation audit_ in
 [`www/default/AGENTS.md`](www/default/AGENTS.md#credential-delegation-audit).
 
@@ -356,6 +420,10 @@ A Transit Point's static-secret target authentication picks its secret from a te
 with a refresh button beside it, and Save is blocked while no secret is picked; see _Surface
 Builder_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#surface-builder).
 
+The Managed Agent and Transit Point editors open a stored Target header as the same type, read
+by one rule (`storedHeaderKind`) as the gateway reads it; see _One reading of a stored header_
+under _Surface Builder_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#surface-builder).
+
 A Trust Check on a Managed Agent → Transit Point arrow belongs to that Transit Point and saves
 to `transit.points[i].trust_check_list`, and each query's **Checks** select picks the destination
 agent or this surface's managed agent (on MCP Transit Points only the managed agent); the
@@ -399,8 +467,9 @@ A Trust Check query that lists several authorities (`query.authority_ids`) keeps
 multi-select of the Issuers and Authorities registers; see _Authority lists_ under _Trust Check_ in
 [`www/default/AGENTS.md`](www/default/AGENTS.md#trust-check).
 
-The Audit Log names the surface variant of each request record and describes `request_rejected`
-records, and the Metrics page badges configured variant aliases only; see _Audit page: surface
+The Audit Log names the surface variant of each request record and describes `request_rejected`,
+`request_forwarded` and `transit_request_forwarded` records, and the Metrics page badges
+configured variant aliases only; see _Audit page: surface
 variants and refusals_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#audit-page-surface-variants-and-refusals).
 
 An audit response says what a read did not return in two fields: `truncated` (it stopped before
@@ -550,8 +619,30 @@ a row differs and loads its input in Test (dry-run). Templates are the built-in 
 ships with the dashboard only; nothing saves, stores or shares a template; see
 _Policy templates_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#policy-templates).
 
+The policy editor's Rules view labels a `caller_deny` rule of a Gateway policy (the gateway
+caller rule) **Caller rule**, never "Used by allow" or "Not used by allow", and a rule only it
+reads **Used by caller rule**, which Remove refuses like a rule `allow` reads; its summary adds
+that the caller rule refuses a caller it gives a reason for; the Gateway template **Proven callers only** is built on
+it, and a template example counts a request the caller rule refuses as denied; the Test (dry-run) panel shows the caller
+rule's own ALLOW or DENY and reason under `allow` when the simulate response carries
+`caller_rule`; and the Audit Log names a gateway decision with `stage: "caller"` as the caller
+rule's, with a Rule row "Caller rule". See _Policy definition editor_ and the Audit page in
+[`www/default/AGENTS.md`](www/default/AGENTS.md#policy-definition-editor) and
+[`docs/POLICY.md`](docs/POLICY.md#gateway-caller-rule).
+
 The Dashboard shows the metrics **Delete** button only to users with `settings.edit`; see
 _Maintenance actions_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#maintenance-actions).
+
+A surface save's warnings are listed once, in full, in the save toast, laid out as the "Changes
+discarded." undo toast with a countdown bar and closing after 10 seconds unless **Keep open**
+is pressed, which keeps it, with later toasts shown below it, until it is closed, the next save
+shows its toast, or the surface page leaves that surface (a create with only the dashboard's own
+warnings returns to the surface list, where a kept toast stays until closed or the next save);
+there is no save-warnings banner, and a save without warnings shows the same layout for 3
+seconds. Every toast closes with the same × button at the end of its row, its message
+wrapping so the button stays reachable, and the countdown toasts are announced to screen readers
+through live regions that stay in the page; see _Toasts_ and _Surface Builder_ in
+[`www/default/AGENTS.md`](www/default/AGENTS.md#toasts).
 
 Keep `AGENTS.md` and any local `AGENTS.md` in sync in the same change when UI patterns evolve. Instruction drift is a blocker.
 
@@ -698,6 +789,8 @@ directly.
 | Frontend unit tests                                     | `make npm-test`                                    |
 | Playwright UI tests                                     | `make ui-test`                                     |
 | Lint everything (fmt check, Clippy, ESLint, ShellCheck) | `make lint`                                        |
+| CI's format, lint and dependency checks, no tests       | `make ci-happy-quick`                              |
+| Blocking CI jobs as CI runs them, side by side          | `make ci-happy-full` (alias `make ci-happy`)       |
 | Format Rust and frontend                                | `make fmt`                                         |
 | Local CI preflight                                      | `make ci`                                          |
 | MCP conformance                                         | `make mcp-conformance`                             |

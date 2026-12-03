@@ -262,6 +262,7 @@ pub(crate) const ROUTE_SCOPES: &[RouteScope] = &[
     ("DELETE", "/v1/trust-registries/{id}", &[TrustRegistriesDelete]),
     ("POST", "/v1/trust-registries/{id}/list-records", &[TrustRegistriesView]),
     ("POST", "/v1/trust-registries/{id}/reconnect", &[TrustRegistriesEdit]),
+    ("POST", "/v1/trust-registries/{id}/check-access", &[TrustRegistriesEdit]),
 
     // STS clients and JWT verification strategies
     ("POST", "/v1/sts/clients", &[StsClientsEdit]),

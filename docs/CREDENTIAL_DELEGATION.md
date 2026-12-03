@@ -48,6 +48,40 @@ already lacks one is refused every update until the update names it. On a token 
 is still http and not listed in `insecure_token_endpoints`, naming a missing client secret
 reference is refused as well (see [https token endpoints](#https-token-endpoints)).
 
+An `api_key` provider stores no `token_endpoint`, `client_id_secret_ref` or
+`client_secret_secret_ref`, since it reads only its API key and sends nothing to a token
+endpoint. A create or update of one drops any it is sent, after the endpoint's URL checks, and
+a retype to `api_key` drops the stored ones, so a retype back to an OAuth type must send them
+again.
+
+### Client secret authentication
+
+`client_authentication` says how an `oauth2_client_credentials` provider, or an
+`oauth2_authorization_code` provider without an `issuer`, sends its client ID and secret with
+each token request: the Client Credentials grant, the code exchange (legacy and `2026-07-28`
+consent) and every refresh.
+
+| `client_authentication` | The gateway sends |
+| --- | --- |
+| unset (default) | `client_id` and `client_secret` in the form body, as before the setting existed |
+| `client_secret_post` | The same: `client_id` and `client_secret` in the form body |
+| `client_secret_basic` | HTTP Basic: the client ID and secret, each form-urlencoded, joined by `:` and base64-encoded (RFC 6749 section 2.3.1), and no client field in the form body |
+
+RFC 6749 section 2.3.1 requires servers to support HTTP Basic, and some accept nothing else: a
+token endpoint that answers 401 `invalid_client` to a provider that works elsewhere usually wants
+`client_secret_basic`. `none` is refused on these types with 400 `client_authentication none is
+only for oauth2_jwt_bearer providers`, since they always send a client secret. An update that
+omits `client_authentication` keeps the stored value, an empty string clears it, and an update
+that changes `provider_type` and omits it drops the stored value. A provider with an `issuer`
+names its method in `token_endpoint_auth_method` instead (see
+[External consent providers](#external-consent-providers)), and the other types refuse the field
+with 400 `client_authentication is only for oauth2_jwt_bearer providers and for
+oauth2_client_credentials and oauth2_authorization_code providers without an issuer`. A stored
+provider without the field keeps sending its client ID and secret in the form body; a gateway
+without the setting ignores it, and its next save of that provider drops it. The consent
+confirmation login client (see [Consent confirmation](#consent-confirmation)) always sends its
+client ID and secret in the form body.
+
 An update is refused with `400` when the provider's service token would read a secret (its API
 key, client ID and secret, signing key or certificate) that is the Response authentication
 `api_key.secret_id` of a surface, or of a variant as it resolves, that sends the provider to its
@@ -201,7 +235,10 @@ turning on a `client_authentication` that sends one or, on an `oauth2_client_cre
 hold, and cannot change its type to an OAuth type: a retype must meet the rule like a new
 provider. Setting `client_authentication` to `none`, clearing it, or switching between
 `client_secret_basic` and `client_secret_post` is still saved. Listing the endpoint in
-`insecure_token_endpoints` allows the change on purpose.
+`insecure_token_endpoints` allows the change on purpose. A retype to `api_key` keeps no token
+endpoint or client ([Credential providers](#credential-providers)), and a legacy binding's
+request that read the provider before the retype still refreshes through the provider it
+checked ([Delegation vault](#delegation-vault)).
 
 A provider sends a client secret when it holds a `client_secret_secret_ref` and its type sends
 it: an `oauth2_client_credentials` or `oauth2_authorization_code` provider always does, an
@@ -211,6 +248,13 @@ the saved provider, not which secret the reference names. A stored http provider
 reference at another secret of its tenant, which is a rotation and is saved, and a secret's
 value can already change through the secrets API without any check by a provider, so pinning the
 reference would not pin what the endpoint receives.
+
+Every token request of a provider without an `issuer` (the legacy code exchange and refresh,
+the verified and `2026-07-28` refresh, and each service token grant) sends a client secret only
+for a provider that sends one by the definition above; an external consent provider's
+`token_endpoint_auth_method` decides its own. Handed any other provider, it is refused before the secret is read, so
+no request sends the secret of a provider whose type does not send one, even one handed a
+provider of another type than the request was made for.
 
 `oauth2_client_credentials` and `oauth2_authorization_code` providers without an `issuer` need
 the reference, so an update that clears it is refused on any endpoint (see
@@ -263,14 +307,14 @@ record that misses a required one.
 | Field | `oauth2_jwt_bearer` | `oauth2_client_credentials_jwt_auth` |
 | --- | --- | --- |
 | `jwt_signing_key_secret_ref` | Required: a PEM private key (PKCS#1 or PKCS#8 for RSA, PKCS#8 for EC), or a Google service account JSON key file, whose `private_key` is used | Required |
-| `jwt_signing_algorithm` | `RS256` (default) or `ES256` | `PS256` (default) or `RS256` |
+| `jwt_signing_algorithm` | `RS256` (default) or `ES256` | `PS256` (default), `RS256` or `ES256`. Entra accepts only the RSA algorithms; `ES256` needs an EC P-256 key |
 | `jwt_issuer` | Required: the `iss` claim, a service account's `client_email` | Not used: `iss` and `sub` are the client ID |
 | `jwt_subject` | Required: the `sub` claim, the account the token is issued for (with domain-wide delegation, the user to act as; without it, a Google service account's own `client_email`, the same value as `jwt_issuer`). Create, update and `validate` refuse a blank one with 400 `jwt_subject is required for this provider type`. A provider stored without it still signs its grant without `sub`, but every update of it through the provider update endpoint, a signing key rotation included, must name one | Not used |
 | `jwt_certificate_secret_ref` | Not used | Optional: the PEM certificate, whose SHA-256 thumbprint goes in the `x5t#S256` header. Entra needs it; issuers that find the key by `kid`, such as Ory, do not |
-| `client_authentication` | Optional: how the grant's client identifies itself. `none` is a public client: `client_id` in the form body. `client_secret_basic` is HTTP Basic with the client ID and secret, each form-urlencoded (RFC 6749 section 2.3.1). `client_secret_post` puts `client_id` and `client_secret` in the form body. Unset sends no client identity and leaves the client references unread. An update that omits it keeps the stored value, and an empty string clears it. An update that changes `provider_type` away from `oauth2_jwt_bearer` and omits it drops the stored value | Refused with 400 `client_authentication is only for oauth2_jwt_bearer providers`, as on every type but this one |
+| `client_authentication` | Optional: how the grant's client identifies itself. `none` is a public client: `client_id` in the form body. `client_secret_basic` is HTTP Basic with the client ID and secret, each form-urlencoded (RFC 6749 section 2.3.1). `client_secret_post` puts `client_id` and `client_secret` in the form body. Unset sends no client identity and leaves the client references unread. An update that omits it keeps the stored value, and an empty string clears it. An update that changes `provider_type` and omits it drops the stored value | Refused with 400 `client_authentication is only for oauth2_jwt_bearer providers and for oauth2_client_credentials and oauth2_authorization_code providers without an issuer`; see [Client secret authentication](#client-secret-authentication) for those types |
 | `client_id_secret_ref` | Required with a `client_authentication` (400 `client_id_secret_ref is required for this client_authentication`), and sent as `client_id` or inside the Basic credentials; not used without one. An empty string clears it, which the dashboard sends while Not sent is chosen, so a cleared provider holds no reference that would block deleting the secret | Required, sent as `client_id` |
 | `client_secret_secret_ref` | Required with `client_secret_basic` and `client_secret_post` (400 `client_secret_secret_ref is required for this client_authentication`), refused with `none` (400 `client_secret_secret_ref is not allowed with client_authentication none`); not used without a `client_authentication`. An update that omits it keeps the stored reference, so an update that switches a stored provider from a secret method to `none` must also send an empty string to clear it, as the dashboard does | Refused, so a misconfiguration cannot fall back to a client secret |
-| `jwt_audience` | Optional `aud`; the token endpoint when unset | The same |
+| `jwt_audience` | Optional `aud`; the token endpoint when unset. See [Assertion audience](#assertion-audience) | The same |
 | `jwt_key_id` | Optional `kid` header. It overrides the `private_key_id` of a JSON key file, which is the default `kid` | Optional `kid` header, such as the `kid` of the key in an Ory client's JWKS. The dashboard warns when neither it nor a certificate is set, since the server may then not find the key |
 
 Create and update resolve the referenced key and certificate after checking the caller may
@@ -287,7 +331,7 @@ and an unreachable one answers `"reachable": false` with the fixed error `token_
 not be reached`; the detail is only logged. It takes no client references, so it does not check
 a `client_authentication`; create and update do. JWK keys are not
 accepted. The provider API never returns the key or certificate; the list leaves out
-their references and the client references too, and shows a JWT Bearer provider's
+their references and the client references too, and shows a provider's
 `client_authentication`.
 
 RFC 7523 makes client authentication optional in a JWT Bearer grant, and servers differ. A Google
@@ -302,6 +346,19 @@ also names its scopes in the `scope` form field, which servers such as Hydra gra
 without it Hydra issues an empty scope, and the gateway refuses a token whose scopes differ
 from those requested. A provider that sets no client authentication sends its scopes only in the assertion's
 `scope` claim, as before.
+
+#### Assertion audience
+
+A provider without `jwt_audience` addresses its assertion to its token endpoint. Google, Entra
+and Ory Hydra accept that. An authorization server that follows RFC 7523bis
+(`draft-ietf-oauth-rfc7523bis`) wants its issuer identifier as the only audience and refuses the
+token endpoint, usually with 400 `invalid_grant` or 401 `invalid_client`: set `jwt_audience` to
+the `issuer` of its RFC 8414 metadata (`/.well-known/oauth-authorization-server`). The
+dashboard's Audience help says the same. The default stays the token endpoint, so a provider that
+works today keeps its audience; the gateway does not know the issuer of a provider without an
+`issuer`, which only an external consent provider has. An external consent provider whose client
+uses `private_key_jwt` always addresses its assertion to its issuer and refuses `jwt_audience`
+(see [External consent providers](#external-consent-providers)).
 
 #### Ory Hydra
 
@@ -362,7 +419,9 @@ that needs one: legacy and `2026-07-28` delegation bindings, and target authenti
   metadata).
 - An issued token is cached in the delegation vault and renewed half its lifetime before its
   `expires_at`, but at most 5 minutes and at least 60 seconds before (a one-hour token is
-  renewed 5 minutes early, a 100-second one 60 seconds early). One request renews it while the
+  renewed 5 minutes early, a 100-second one 60 seconds early). The lifetime is that token's own,
+  from when the provider issued it, so a renewed token, which keeps the vault row and its
+  `created_at`, is renewed on the same schedule as the first one. One request renews it while the
   others keep using the cached token. When the renewal fails at the token endpoint
   (`TokenRequestFailed`, `TokenRequestRejected`, `ScopeMismatch`) or is held back by the retry
   backoff, the cached token
@@ -500,7 +559,7 @@ authorization server, whose grants another system obtains through the browser wi
 | `revocation_endpoint` | The RFC 7009 endpoint, exactly when the issuer's metadata names one |
 | `client_id` | Required, a plain value: a client id is not a secret. `client_id_secret_ref` is refused |
 | `token_endpoint_auth_method` | `none`, `client_secret_basic`, `client_secret_post` or `private_key_jwt`. `client_secret_secret_ref` is required for `client_secret_basic` and `client_secret_post` and refused for the others |
-| `jwt_signing_key_secret_ref`, `jwt_certificate_secret_ref`, `jwt_key_id`, `jwt_signing_algorithm` | Only with `private_key_jwt`, the [signed-JWT settings](#providers-that-sign-a-jwt) of an `oauth2_client_credentials_jwt_auth` provider: the signing key is required and the algorithm is `PS256` (the default) or `RS256`. The key and certificate are checked when the provider is created. `jwt_audience` is refused, since the assertion is always addressed to the issuer, and so are `jwt_issuer` and `jwt_subject`, since the client is the issuer and subject of its assertion. Without `private_key_jwt` all are refused |
+| `jwt_signing_key_secret_ref`, `jwt_certificate_secret_ref`, `jwt_key_id`, `jwt_signing_algorithm` | Only with `private_key_jwt`, the [signed-JWT settings](#providers-that-sign-a-jwt) of an `oauth2_client_credentials_jwt_auth` provider: the signing key is required and the algorithm is `PS256` (the default), `RS256` or `ES256`. The key and certificate are checked when the provider is created. `jwt_audience` is refused, since the assertion is always addressed to the issuer, and so are `jwt_issuer` and `jwt_subject`, since the client is the issuer and subject of its assertion. Without `private_key_jwt` all are refused |
 | `callback_url` | Required, `https`: the redirect URI the other system registered |
 | `resource` | Required, a canonical public `https` URI (RFC 8707): the protected resource the grants are for, written as the URL parser prints it (lower-case host, no default port, no query or fragment), or as a bare host such as `https://mcp.slack.com`, the form MCP servers publish. It is stored and sent exactly as written: `https://mcp.slack.com` and `https://mcp.slack.com/` are different values. Its origin is the only one a Transit Point sends the provider's grants to ([External consent on a Transit Point](#external-consent-on-a-transit-point)), and it must be permitted for the issuer (below). The API returns it as `resource_origin`, so a client can show the person where the grant will go |
 | `allow_unadvertised_pkce` | Optional, `false` by default. `true` admits an issuer whose metadata does not list `code_challenge_methods_supported`; see below |
@@ -761,7 +820,8 @@ this request. It then adds the `target_auth` header, and then the `bearer_header
 name. On a `2026-07-28` MCP request, the credentials prepared for `outbound_credentials` are
 applied last in the same way. So the managed agent can neither supply nor replace a
 credential, and a delegated credential under the same name as `target_auth` replaces it;
-give them different names to send both.
+give them different names to send both. A delegated credential goes only under the Transit
+Point's target base path, as `target_auth` does (see [Target base path](#target-base-path)).
 
 A credential header value that is not ASCII is sent to an HTTP target byte for byte. A Fabric
 target can carry only text header values, so a Transit Point refuses a Fabric request whose
@@ -816,7 +876,9 @@ surface with only those sends the request on without delegated credentials. Such
 uses delegated credentials on legacy MCP, A2A and HTTP requests. The agent half of the key is the Transit Point's
 [managed identity](SOURCE_AUTH.md#managed-identity), else the caller DID the transit token
 carries, so a `source_auth` caller without a transit token needs a managed identity for the
-Transit Point.
+Transit Point. On a `from_jwt_claim` Access Point that DID is the one the token derives, never a
+presentation the caller sent; see
+[Grants keyed by a presented identity](#grants-keyed-by-a-presented-identity).
 
 A transit token the gateway issued for a request that arrived over Fabric (see
 [`SOURCE_AUTH.md`](SOURCE_AUTH.md#transit-token)) keys a grant only on a Transit Point that
@@ -910,9 +972,14 @@ partner's users apart, by the same rule as a Transit Point's switch (see
 Target whose endpoint is an `http://` or `https://` URL exactly as written (a lower-case scheme
 with nothing before it), the only URL Fabric receive dials through a client pinned to the address
 it vetted. On any other Target the view behaves as with the switch off: a `fabric://` or other
-non-HTTP Target refuses a per-user binding with `delegation_not_enabled_for_partners`, and a
-legacy request to a `proxy://` or `a2a-proxy://` Target is forwarded before any binding applies,
-so Fabric receive sends it no delegated credential at all. The served view is checked on
+non-HTTP Target refuses a per-user binding with `delegation_not_enabled_for_partners`; a legacy
+request to a `proxy://` Target, and a request to an A2A or AP2 surface's `a2a-proxy://` Target, is
+handed to the MCP or A2A proxy before any binding applies, so Fabric receive sends it no
+delegated credential at all; an `a2a-proxy://` Target on any other surface is not handed to
+the A2A proxy on Fabric receive (`dispatches_to_a2a_proxy` is false) and is treated as the other non-HTTP Targets above. A released
+grant goes only under the Target base path: a partner's request whose path climbs out is refused
+with `400 target_path_refused` before any grant is read, ahead of the refusals above (see
+[Target base path](#target-base-path)). The served view is checked on
 every request, so turning the switch off refuses the next partner request. A view that releases
 its grants this way keeps each person's grant per person and surface: the agent half of the key is
 the surface's id, on legacy direct calls too, whatever agent a request names, and the user half is
@@ -1052,7 +1119,8 @@ the token.
 With `fallback: reject`, a request whose Target credential cannot be obtained is refused with a
 status that says what kind of failure it is, the generic detail "Target authentication failed"
 and a fixed `reason`: a top-level field of the problem JSON, or `error.data.reason` in the
-JSON-RPC error of an MCP Transit Point. The cause itself reaches only the VP Audit Log.
+JSON-RPC `-32603` error, echoing the request `id`, of an MCP surface or MCP Transit Point. The
+cause itself reaches only the VP Audit Log.
 
 | Status | `reason` | When |
 | --- | --- | --- |
@@ -1065,7 +1133,7 @@ error.
 
 This holds on the direct path, a `proxy://` MCP Target, the Fabric send leg, Fabric receive
 (whose ForwardResponse carries the status and reason, which the sending gateway passes on; an
-MCP surface puts the reason in `error.data.reason`), a Transit Point
+MCP surface answers it as a JSON-RPC error with the reason in `error.data.reason`), a Transit Point
 and the agent card fetch. A Transit Point credential that cannot be sent as a header is refused
 with `500 target_auth_misconfigured` whatever the `fallback`. A request that would carry the
 credential outside the Target's base path is refused whatever the `fallback`, with `400
@@ -1194,10 +1262,12 @@ Transit Point. The [agent card preview](PROTOCOLS.md#agent-card-preview) reports
 cannot be obtained is recorded in the VP Audit Log as a `request_rejected` record with reason
 `target_auth_failed` (see [`OBSERVABILITY.md`](OBSERVABILITY.md#governance-audit-forwarding)), and
 so is a request refused for leaving the Target base path, with outcome `rejected` whatever the
-`fallback`. An
+`fallback` (a request carrying only a delegated credential is recorded as `target_path_refused`). An
 `a2a-proxy://` Target sends its A2A proxy's Direct Line credential rather than `target.auth`:
-that credential follows `target_source_auth` (withheld with a warning, the request goes on
-without it and no audit record is written), on the direct path and Fabric receive alike, and
+that credential follows `target_source_auth` (withheld, the request goes on
+without it, no audit record is written, and the one warning per request is "Withholding the A2A
+proxy backend credential", naming the rule; the Direct Line runtime logs that it sends no
+credential at debug only), on the direct path and Fabric receive alike, and
 `target_https` does not apply to it because it goes to the proxy's own Direct Line endpoint. A
 caller whose authentication failed, including one that carries credentials for more than one
 `caller_authentication` method (`ambiguous_credentials`), and a public discovery read, never get
@@ -1533,7 +1603,7 @@ API, the grants report and their removal take `"hop": "target"`.
 | No custom metadata | No enabled `target.custom_metadata`, which would send the vendor values of the gateway's, secrets-store references among them, in `_meta` or `X-Gateway-*` headers beside the grant |
 | No payment | No enabled `target.payment_policy`, x402 or MPP, local or delegated. A payment is settled before the surface's policy and before the grant is released, and the release can still be refused (no grant, a refused refresh, a Fabric caller); settling it later would hide it from the policies that read it |
 | `target.endpoint` | A public `https` URL with the origin of the provider's `resource`, as a Transit Point's `target_endpoint`; never `fabric://`, `proxy://` or `a2a-proxy://`. On an A2A or AP2 Access Point, whose requests carry the grant at or under the endpoint path, not the root of its origin (`/` or no path), where that would be every path of the vendor's: the A2A operation paths (`/tasks`, `/v1/...`) are ones a vendor's other APIs use too |
-| One place | The binding is held in the surface's `outbound_credentials` or in one variant's `overrides.outbound_credentials`, never in two: its grants are kept under one hop and used under one place's settings. A variant created from one that holds it does not copy it, and is created disabled, with a `Warning` header (`299`) saying so, since it keeps the copied Target and would send it requests without the grant. While the binding is served, every save that leaves an enabled view sending requests to its Target's origin without the binding or a credential of its own (`target.auth`, another binding, or `forward_header` on every caller authentication method) answers with a `Warning` header (`299`) naming it, since that view sends the vendor its callers' own headers and no grant: enabling such a copy, a variant with `outbound_credentials: []`, or the surface's own route beside a variant that holds the binding, unless a `default_variant_id` serves the base route instead. The dashboard shows it in the save-warnings banner. A variant that keeps the surface's `outbound_credentials` serves the surface's binding, and is checked with its own Target, Access Point and Transit Points. For an `owner` binding, whose every caller acts as the owner, such a variant keeps what of the surface's chooses those callers: its caller authentication, `access_point.inbound_policy`, `access_point.trust_check_list` and `target.policy`. One of its own, or one a `complete` override clears, is refused, enabled or not, since which is wider cannot be told. A save adds a `Warning` header (`299`) for an enabled variant that keeps the binding while it overrides its Access Point or Target otherwise, since its callers then use the Target's grants under the variant's own tool gating and response policy, and, for a `caller` binding, its own caller authentication and policies |
+| One place | The binding is held in the surface's `outbound_credentials` or in one variant's `overrides.outbound_credentials`, never in two: its grants are kept under one hop and used under one place's settings. A variant created from one that holds it does not copy it, and is created disabled, with a `Warning` header (`299`) saying so, since it keeps the copied Target and would send it requests without the grant. While the binding is served, every save that leaves an enabled view sending requests to its Target's origin without the binding or a credential of its own (`target.auth`, another binding, or `forward_header` on every caller authentication method) answers with a `Warning` header (`299`) naming it, since that view sends the vendor its callers' own headers and no grant: enabling such a copy, a variant with `outbound_credentials: []`, or the surface's own route beside a variant that holds the binding, unless a `default_variant_id` serves the base route instead. The dashboard shows it in the save toast. A variant that keeps the surface's `outbound_credentials` serves the surface's binding, and is checked with its own Target, Access Point and Transit Points. For an `owner` binding, whose every caller acts as the owner, such a variant keeps what of the surface's chooses those callers: its caller authentication, `access_point.inbound_policy`, `access_point.trust_check_list` and `target.policy`. One of its own, or one a `complete` override clears, is refused, enabled or not, since which is wider cannot be told. A save adds a `Warning` header (`299`) for an enabled variant that keeps the binding while it overrides its Access Point or Target otherwise, since its callers then use the Target's grants under the variant's own tool gating and response policy, and, for a `caller` binding, its own caller authentication and policies |
 
 A save that breaks a rule, or the rules every binding with external consent keeps (encryption
 at rest, the identity hash pepper, a permitted resource and issuer), is refused with `400` on
@@ -1620,6 +1690,102 @@ returned, never followed. A request whose path climbs out, such as `{route}/%2e%
 `rejected`. This covers the direct path, Fabric send and receive, Transit Points and MCP proxy
 tool calls; the rules and each path's answer are in
 [Target Credential Scope](PROTOCOLS.md#target-credential-scope).
+
+A delegated credential (an `outbound_credentials` or `transit_credentials` binding, legacy or
+`2026-07-28`, a person's grant or a service grant, in a header or `_meta`) is held to the same
+rule on every leg that attaches one: the direct path, Fabric send (`2026-07-28` MCP), Fabric
+receive (including a grant released to a partner's request), and Transit Points over HTTP and
+Fabric. A request that would carry one outside the Target base path gets the same
+`400 target_path_refused` as for the Target credential. On the direct path, Fabric receive and Fabric send that happens before
+any grant is read, token requested or consent started, for legacy and `2026-07-28` requests
+alike on the direct path and Fabric receive, and for `2026-07-28` requests on a Fabric send
+whose Target has `fabric_delegated_credentials` on: the request would carry one when a binding
+applies to it, that is a binding for every request, or a binding scoped to tools when the
+request is a `tools/call` of one of them. On a Transit Point it also happens before any grant
+is read, token requested or consent started, legacy or `2026-07-28`, internal or external
+consent, when a binding for every request or the Transit Point's `consent_mode: external`
+binding applies (a binding scoped to tools never applies on a Transit Point) and the request is
+not a discovery read, on a destination that does not withhold delegated credentials; through
+a `proxy://` MCP Proxy the tool call is checked against the REST URL its path arguments build.
+The refusal counts as a failed call in the connection metrics and task activity, and the
+forward step refuses again any request a credential was attached to, in a header or `_meta`. A
+request that carries no delegated credential, such as a `2026-07-28` `tools/list` against a
+binding scoped to tools, is not refused for its path. It is recorded as a `request_rejected` record at `forward` with reason
+`target_path_refused`, or as `target_auth_failed` when the leg also has a Target credential. On
+Fabric receive a discovery read (the agent card) is not counted as carrying a delegated
+credential of the receiving surface's bindings, since that leg injects none into it, but one
+whose sending gateway names a delegated `_meta` field or header (`delegated_meta_fields`,
+`delegated_header_names`, or a list of either it cannot read whole; see
+[Delegated credentials over Fabric](FABRIC.md#delegated-credentials-over-fabric)) is, so a card
+read carrying a credential a Transit Point put in it is refused at a card location outside the
+base path; the direct path counts every request a binding applies to. The configured agent card location outside the base path takes only the Target
+credential, never a delegated one: the direct path serves the card read itself, a Transit
+Point sends a discovery read no delegated credential, and Fabric receive clears every delegated
+credential from the gateway's own card fetch, so a request routed there for another path, such
+as a direct `GET {route}/.well-known/not-a-card`, a Transit Point
+`GET {listen path}/x/.well-known/agent-card.json` or a partner's `GET /%2e%2e/card`, is refused
+with `400 target_path_refused` when a binding applies to it. A tool call to an MCP proxy Target
+is checked against the REST URL its path arguments build under the proxy's `base_url` before
+anything is resolved: a `2026-07-28` call on the direct path and Fabric receive, by the REST
+client's rule (a `.` or `..` segment, or a URL outside a base path that is not the root, as for
+`../admin`), before any grant is read, token requested or consent started; and a legacy call
+with a Target credential, or through a Transit Point's MCP Proxy with its external-consent
+grant, by the same rule the proxy applies to a call carrying a credential (each path argument
+put into the tool's path as it is and the URL resolved against the proxy's base directory, as
+for `/admin` or `//admin`), before that credential is resolved or the grant read. It gets the
+same `400 target_path_refused` and audit record; the proxy's and the REST client's own checks
+stay as a second guard. A proxy whose spec cannot be parsed is refused there too, before any
+credential is resolved, as its call would be: `503` "MCP tool catalog is unavailable" for a
+`2026-07-28` call, the proxy's own error for a legacy call, and `503` on a Transit Point. So is
+a proxy that cannot be loaded (none with that id, or one the surface's tenant may not
+reference, or a store that cannot be read), with the answer its dispatch gives: a `2026-07-28`
+call on the direct path or Fabric receive gets no consent prompt and no grant read for a
+request that could never be served. Every leg loads the proxy it checks in one way, scoped to
+the surface's tenant. Each
+proxy's spec is parsed once and kept while its id, base URL and spec stay the same, so the
+check and the call it guards share one parse; requests that find it unparsed wait for one parse
+of that proxy's spec, while other proxies' lookups go on. On Fabric receive a `2026-07-28` MCP
+request arrives over a Fabric stream, which does not say what its sender injected, so every request
+a stream carries is held as carrying a delegated credential for this check whatever the Target and
+the receiving surface's own bindings, as an unreadable `delegated_meta_fields` list is: an HTTP(S)
+Target's request URL is held to the Target base path, and an MCP proxy's tool call to the REST URL
+its path arguments build, both refused with `400 target_path_refused` and recorded before the Target
+is called. The stream format is unchanged (see
+[Delegated credentials over Fabric](FABRIC.md#delegated-credentials-over-fabric)). When a legacy MCP
+Target refuses the plain POST and the request falls back to Legacy SSE, on the direct path or
+Fabric receive, the session endpoint the Target advertises is known only after the first
+attempt, so it is checked as soon as it is advertised, before the session is initialized and
+after the credential was resolved: a request whose body carries a `_meta` field a delegated
+credential goes into (a field of a binding of the receiving surface, or on Fabric receive one
+the sending gateway names in `delegated_meta_fields`, see
+[Delegated credentials over Fabric](FABRIC.md#delegated-credentials-over-fabric)) is posted
+only to a session endpoint under the Target base path, and is otherwise refused with
+`400 target_path_refused` and a `target_path_refused` record at `forward`, with nothing posted
+to it, not even the session's `initialize`. The fallback sends no header of the request, so
+neither the Target credential nor a delegated credential in a header reaches the session
+endpoint. Many Legacy SSE servers advertise a root endpoint such as `/messages?sessionId=...`;
+on a Target such as `https://host/mcp`, a fallback request carrying a `_meta` delegated
+credential is then refused, so set the Target endpoint to the base path both share, such as
+`https://host`. A Target bound by
+external consent keeps its stricter admission check (400).
+
+A surface's traffic mirror (`target.networking.mirror`) never receives the Target credential, a
+delegated credential this gateway injects, or one a sending gateway names as delegated over
+Fabric, on the direct path, on Fabric send or from an MCP proxy Target. The mirrored copy carries
+the caller's headers without the caller's own credentials or any header named like a credential
+header. On the direct path, including a legacy `proxy://` tool call, on Fabric send, and on a
+legacy `proxy://` tool call received over Fabric, its body has none of the `_meta` fields delegated credentials
+go into, even when the caller set them: the fields of the surface's own bindings, and on Fabric
+receive those the sending gateway names in `delegated_meta_fields`, the empty name included, or
+the whole `_meta` when that list cannot be read whole (see
+[Delegated credentials over Fabric](FABRIC.md#delegated-credentials-over-fabric)). Custom
+metadata, DID identity and the identity binding VP stay in the body. On Fabric send the copy is
+taken before the gateway adds any credential to the body, and a value the caller set in a field
+of the surface's own bindings is left out too. Fabric receive otherwise, and Transit Points, send
+no traffic mirror. A request from another gateway's Transit Point that reaches this surface over
+HTTP is an ordinary caller's request here: a credential that gateway put into a `_meta` field
+the surface has no binding for is part of the caller's own metadata, which the gateway cannot
+tell from any other, and is mirrored with it.
 
 ## Caller keys
 
@@ -1902,7 +2068,10 @@ it, including A2A through header injection. A Transit Point on a surface without
 `transit_credentials`, never another Transit Point's, whatever its destination. The surface's
 Target uses only `outbound_credentials`, never a Transit Point's `transit_credentials`. Consent, refresh
 and revocation stay on the sending gateway. See
-[Delegated credentials over Fabric](FABRIC.md#delegated-credentials-over-fabric).
+[Delegated credentials over Fabric](FABRIC.md#delegated-credentials-over-fabric). A delegated
+credential sent over Fabric is held to the Target base path on the sending leg, since the
+receiving gateway forwards a header it does not own unchanged (see
+[Target base path](#target-base-path)).
 
 A grant by binding never crosses Fabric: a Target or Transit Point bound by external consent must
 be a public `https` URL, and a surface whose Target is bound by external consent refuses every
@@ -2244,8 +2413,9 @@ refused instead:
      sealed `nonce`. A token that fails is refused with `consent_identity_missing` and logged
      as a `WARN` with a coarse `cause` (`token`, `issuer`, `audience`, `expired`, `claims`,
      `nonce`, `iat` or `malformed`, or `no_id_token` for an answer without one) and no claim
-     value. A JWKS that cannot be fetched refuses
-     the request with `credentials_unavailable` instead (`cause` `jwks_unavailable`);
+     value. A JWKS that cannot be fetched, or that was fetched again too recently to look for
+     a key the ID token names and it lacks, refuses the request with `credentials_unavailable`
+     instead (`cause` `jwks_unavailable`);
    - the identity hash recomputed from the ID token is the sealed one. The value is the
      ID-token claim's, and it is hashed under the strategy's claim name, as the caller's access
      token was.
@@ -2588,7 +2758,10 @@ event existed still receives it: the agent, the caller's identity hash (or `owne
 surface, the scopes, the token or grant id, and in `detail`
 `consent_granted_at:<time>,consent_expired_at:<time>,source:<source>`, where `source` is
 `release` for a request that needed the credential and `sweep` for the hourly removal, which
-names no surface for an agent-keyed token. A request served by a
+names no surface for an agent-keyed token. The record's `occurred_at` is when the gateway removed
+the credential, and its `expired_at`, RFC 3339, when the consent ended, omitted when that is not
+known: the hourly pass, a restart or a standby node can remove a consent long after it ended. A
+request served by a
 binding that only finds the consent too old audits nothing: it logs its usual `consent_required`.
 For a grant by binding the vendor revocation that follows is recorded as its own
 `token_revoked`, whose `detail` ends `,consent_expired`, so it reads as the outcome of the
@@ -2716,6 +2889,12 @@ A lookup has four outcomes.
 | Expired, with a refresh token | Refreshes it through the provider's token endpoint |
 | Expired, no refresh token | Treats it as missing and applies the consent mode |
 | Not found | Applies the consent mode |
+
+A legacy binding refreshes with the provider it read before the lookup, the one whose type,
+tenant and issuer it checked; it does not read the provider again. When the provider is changed
+meanwhile, for example retyped to `api_key` with another token endpoint, that endpoint receives
+neither the client secret nor the refresh token, and the new settings apply from the next
+request.
 
 For a service token, one within 60 seconds of expiry counts as expired and is replaced by a
 fresh one, since no user is involved. It is renewed up to 5 minutes before that and, while the
@@ -3428,6 +3607,23 @@ curl -X DELETE "$GATEWAY/api/v1/delegation-vault/by-user/$OLD_HASH" -H "Authoriz
 When the subjects are not known, list the vault and revoke by `id` every entry, other than
 service tokens (under `__client_credentials__`), whose `created_at` is before the upgrade. Do this after every
 instance runs the new release, as an instance still on the old one writes the old hash.
+
+### Grants keyed by a presented identity
+
+Earlier releases identified a token caller on a `from_jwt_claim` surface by an identity
+presentation or credential it put in its request, when it sent one, instead of by its token. The
+agent half of a grant such a caller consented to is that presentation's DID, on the Access Point
+and, through the transit token, on a Transit Point. The caller is now always the DID its token
+derives (see [`SOURCE_AUTH.md`](SOURCE_AUTH.md#from_jwt_claim)), so those grants are never found
+again: the caller is asked to consent once more, and the old entry stays in the vault, with its
+refresh token, until it is revoked. A [deactivated](#deactivating-a-provider) provider takes no
+new consent, so such a caller has no delegated credentials for it until the provider is
+activated again. Callers that never sent their own presentation, and `from_api_key` surfaces,
+which already identified the caller by its key, are not affected.
+
+After every instance runs the new release, list the vault and revoke by `id` the entries whose
+agent DID is a presentation holder's rather than one a `from_jwt_claim` surface derives, or every
+entry of those surfaces' providers created before the upgrade when they cannot be told apart.
 
 Credential providers have their own management routes in
 [`src/credential_providers/router.rs`](../src/credential_providers/router.rs), gated on

@@ -1,0 +1,59 @@
+branch: fix/caller-did-from-identity-element
+changes:
+  added: []
+  changed:
+    - timestamp: '2026-12-01T10:00:00Z'
+      title: Label x-caller-identity-source by how the gateway established the caller DID
+      description: >-
+        x-caller-identity-source now says how the gateway established the DID in x-caller-did.
+        A DID the inbound identity resolved from the caller's credential or fields is
+        gateway-computed (before, self-presented), a DID the request only asserts or one from
+        a presentation no trust anchor vouches for is self-presented (before, gateway-computed
+        for an asserted DID), and a caller the gateway did not identify stays anonymous and
+        gateway-computed. Targets do not receive verified-presentation today, since only Fabric
+        receive verifies an anchored presentation and it sets no caller-info headers. A Target
+        that branched on the old values should be checked against the table in
+        docs/SOURCE_AUTH.md. The transit token and response policy input keep their own label.
+    - timestamp: '2026-12-01T10:00:00Z'
+      title: Identify a caller by its token or key, never by a presentation it sends
+      description: >-
+        On a surface whose inbound identity is from_jwt_claim or from_api_key, the identity
+        credential a caller puts in its request is dropped before anything reads it, so the
+        caller is always the DID its token or key derives. An identity binding presentation an
+        upstream gateway injected stays (input.identity_binding), and a body the gateway cannot
+        read is forwarded unchanged. For a token caller that also sends its own credential this
+        moves, from the credential holder to the token's DID, the transit token subject and the
+        Workload Binding userIdentity.id, input.agent.did and input.extension_identity in
+        request and response policy, the audit actor, the delegation vault entries keyed by the
+        caller DID, and the identity sent to the Target or over Fabric, where the caller's own
+        credential no longer travels. On every from_jwt_claim surface, as already on
+        from_api_key, input.agent drops the trust-registry, provider and Agent DNA claims the
+        body makes for a DID other than the token's, and gateway policy and MCP Proxy policies
+        see no input.agent.did.
+  fixed:
+    - timestamp: '2026-11-27T16:00:00Z'
+      title: Tell the Target the caller DID the surface's inbound identity resolved
+      description: >-
+        A Target now receives the DID the surface's inbound identity resolved for the caller
+        in x-caller-did, with or without a policy on the surface, instead of anonymous. The
+        Managed Agent's own DID is never put in x-caller-did as the caller's, and
+        x-caller-dna-uai is sent only beside the DID its Agent DNA came with.
+  removed: []
+  security: []
+  breaking:
+    - timestamp: '2026-12-01T12:00:00Z'
+      title: Re-consent and check policies after the from_jwt_claim identity change
+      description: >-
+        Because a from_jwt_claim caller is now always identified by its token, three things that
+        worked before can stop after the upgrade. Delegated credentials a token caller consented
+        to while sending its own identity credential are keyed by that credential's DID and are
+        no longer found, so the caller is asked to consent again, which a deactivated provider
+        cannot take; see Grants keyed by a presented identity in docs/CREDENTIAL_DELEGATION.md.
+        A Trust Check reading input.agent.provider_did on a from_jwt_claim surface denies unless
+        the body asserts the token's own DID, and gateway policy, the appliance-wide policy and
+        MCP Proxy policies there no longer see the DID and trust-registry claims the body
+        asserts in input.agent, so a rule that read them must be changed. A stored from_jwt_claim
+        surface without JWT Bearer
+        caller authentication, which a save refuses, now refuses a request carrying a
+        presentation or x-identity fields with 500 as it already refused every other verified
+        caller, instead of serving it under that identity.

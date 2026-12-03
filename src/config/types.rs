@@ -1120,7 +1120,7 @@ pub fn find_unresolved_outbound_transit_points(
 ///
 /// The v1 Transit Point-scoped shape sources caller context from a single
 /// [`CallerContextSource`] and copies an operator-configured allowlist of
-/// top-level caller claim names (`caller_context_fields`) verbatim into the
+/// caller claim names and paths (`caller_context_fields`) verbatim into the
 /// transit token / workload-binding VP. `agent_fields` optionally filters the
 /// agent extension fields included in the binding.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1140,11 +1140,12 @@ pub struct WorkloadBindingConfig {
     #[serde(default)]
     pub caller_source: CallerContextSource,
 
-    /// Operator-configured allowlist of top-level caller claim names copied
-    /// verbatim (output name == source name) from the selected caller-context
-    /// source into the transit token and the workload-binding VP. Nested path
-    /// extraction and aliasing are intentionally out of scope in v1; the
-    /// selected claim value may be any JSON value.
+    /// Operator-configured allowlist of caller claims copied verbatim from the
+    /// selected caller-context source into the transit token and the
+    /// workload-binding VP, each under the entry as written. An entry names a
+    /// top-level claim, or a dot path (`realm_access.roles`) into nested
+    /// objects when no top-level claim has the whole entry as its name. The
+    /// selected claim value may be any JSON value; aliasing is not supported.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub caller_context_fields: Vec<String>,
 
@@ -1192,35 +1193,62 @@ pub enum WorkloadBindingValidationError {
     /// A `caller_context_fields` entry appeared more than once.
     #[error("caller_context_fields contains duplicate claim name '{name}'")]
     Duplicate { name: String },
-    /// A `caller_context_fields` entry used nested-path (`a.b`) syntax, which
-    /// is out of scope in v1 (top-level claim names only).
-    #[error(
-        "caller_context_fields entry '{name}' uses nested path syntax; only top-level claim names are supported in v1"
-    )]
-    Nested { name: String },
+    /// A `caller_context_fields` claim path has an empty segment (`a..b`,
+    /// `.a`, `a.`).
+    #[error("caller_context_fields entry '{name}' has an empty path segment")]
+    EmptySegment { name: String },
+    /// A `caller_context_fields` entry is longer than
+    /// [`MAX_CALLER_CONTEXT_FIELD_LEN`] characters; `name` holds its first
+    /// [`MAX_CALLER_CONTEXT_FIELD_LEN`] characters only.
+    #[error("caller_context_fields entry '{name}…' is longer than {MAX_CALLER_CONTEXT_FIELD_LEN} characters")]
+    TooLong { name: String },
+    /// A `caller_context_fields` entry has whitespace at the start or end of
+    /// the entry or of one of its path segments, which no claim name matches.
+    #[error("caller_context_fields entry '{name}' has whitespace around a path segment")]
+    Whitespace { name: String },
 }
 
+/// The longest `caller_context_fields` entry a save accepts, in characters.
+pub const MAX_CALLER_CONTEXT_FIELD_LEN: usize = 128;
+
 impl WorkloadBindingConfig {
-    /// Validate the Transit Point-scoped caller allowlist: reject blank claim
-    /// names, duplicate claim names, and nested-path syntax. The output field
-    /// name always equals the source claim name in v1, so there is nothing to
-    /// validate for aliasing (aliasing objects are rejected at deserialization
-    /// because `caller_context_fields` is a plain string list).
+    /// Validate the Transit Point-scoped caller allowlist: reject blank,
+    /// duplicate and over-long entries, whitespace around a path segment, and
+    /// claim paths with an empty segment.
+    /// The output field name always equals the configured entry, so there is
+    /// nothing to validate for aliasing (aliasing objects are rejected at
+    /// deserialization because `caller_context_fields` is a plain string list).
     pub fn validate(&self) -> Result<(), WorkloadBindingValidationError> {
         let mut seen = std::collections::HashSet::with_capacity(
             self.caller_context_fields
                 .len(),
         );
         for name in &self.caller_context_fields {
-            let trimmed = name.trim();
-            if trimmed.is_empty() {
+            if name.trim().is_empty() {
                 return Err(WorkloadBindingValidationError::Blank);
             }
-            if trimmed.contains('.') {
-                return Err(WorkloadBindingValidationError::Nested { name: name.clone() });
+            if name.chars().count() > MAX_CALLER_CONTEXT_FIELD_LEN {
+                return Err(WorkloadBindingValidationError::TooLong {
+                    name: name
+                        .chars()
+                        .take(MAX_CALLER_CONTEXT_FIELD_LEN)
+                        .collect(),
+                });
             }
-            if !seen.insert(trimmed.to_string()) {
-                return Err(WorkloadBindingValidationError::Duplicate { name: trimmed.to_string() });
+            if name
+                .split('.')
+                .any(|segment| segment.trim() != segment)
+            {
+                return Err(WorkloadBindingValidationError::Whitespace { name: name.clone() });
+            }
+            if name
+                .split('.')
+                .any(str::is_empty)
+            {
+                return Err(WorkloadBindingValidationError::EmptySegment { name: name.clone() });
+            }
+            if !seen.insert(name.as_str()) {
+                return Err(WorkloadBindingValidationError::Duplicate { name: name.clone() });
             }
         }
         Ok(())
@@ -1311,6 +1339,22 @@ impl OutboundCredentialBinding {
     /// path serves.
     pub fn is_external(&self) -> bool {
         self.consent_mode == ConsentMode::External
+    }
+
+    /// Whether the binding applies to a request calling `tool`: every request, or only a
+    /// call of one of its tools.
+    pub fn applies_to_tool(
+        &self,
+        tool: Option<&str>,
+    ) -> bool {
+        match &self.required_for {
+            CredentialRequirement::All => true,
+            CredentialRequirement::Tools(tools) => tool.is_some_and(|tool| {
+                tools
+                    .iter()
+                    .any(|named| named == tool)
+            }),
+        }
     }
 }
 
@@ -2912,6 +2956,10 @@ pub struct ConfigFilePaths {
     #[serde(default = "crate::auth::auth_config::default_saml_config_path")]
     pub saml: String,
 
+    /// OpenID Connect sign-in configuration file path (the OpenID provider, client and role mapping)
+    #[serde(default = "crate::auth::auth_config::default_oidc_config_path")]
+    pub oidc: String,
+
     /// x402 payment configuration file path - defines blockchain networks, recipients, and payment settings
     #[serde(default = "default_payment_policy_path")]
     pub x402: String,
@@ -2939,6 +2987,7 @@ impl Default for ConfigFilePaths {
             rbac: default_rbac_config_path(),
             limits: default_limits_config_path(),
             saml: crate::auth::auth_config::default_saml_config_path(),
+            oidc: crate::auth::auth_config::default_oidc_config_path(),
             x402: default_payment_policy_path(),
             x402_proxy: default_x402_proxy_config_path(),
             test_endpoints: default_test_endpoints_config_path(),
@@ -3289,9 +3338,14 @@ pub struct BootstrapConfig {
     #[serde(default = "default_true")]
     pub websocket_require_auth: bool,
 
-    /// Session timeout in minutes (applies to both passkey and SAML)
+    /// Session timeout in minutes (applies in every authentication mode: passkey, SAML and OIDC)
     #[serde(default = "default_session_timeout_minutes")]
     pub session_timeout_minutes: u64,
+
+    /// Longest a dashboard session lasts after sign-in, in minutes, however active it stays
+    /// (1 to 1440, default 720)
+    #[serde(default = "default_session_max_lifetime_minutes")]
+    pub session_max_lifetime_minutes: u64,
 
     /// WebSocket broadcast channel buffer size (default: 500)
     #[serde(default = "default_websocket_broadcast_buffer")]
@@ -3305,7 +3359,7 @@ pub struct BootstrapConfig {
     #[serde(default = "default_metrics_cache_ttl")]
     pub metrics_cache_ttl_seconds_legacy: u64,
 
-    /// Authentication mode (passkey or saml)
+    /// Authentication mode (passkey, saml or oidc)
     #[serde(default)]
     pub auth_mode: crate::auth::auth_config::AuthMode,
 
@@ -3595,6 +3649,10 @@ fn default_x402_proxy_config_path() -> String {
 #[allow(dead_code)]
 fn default_session_timeout_minutes() -> u64 {
     20 // 20 minutes
+}
+
+fn default_session_max_lifetime_minutes() -> u64 {
+    crate::auth::session::DEFAULT_SESSION_LIFETIME_MINUTES
 }
 
 fn default_websocket_broadcast_buffer() -> usize {
@@ -4631,12 +4689,90 @@ mod workload_binding_config_tests {
     }
 
     #[test]
-    fn workload_binding_rejects_nested_path_syntax() {
-        let wb: WorkloadBindingConfig = serde_json::from_value(json!({
-            "caller_context_fields": ["profile.email"]
-        }))
-        .unwrap();
-        assert_eq!(wb.validate().unwrap_err(), WorkloadBindingValidationError::Nested { name: "profile.email".into() });
+    fn workload_binding_accepts_claim_paths_and_dotted_claim_names() {
+        let long_dotted_name = format!("https://tenant.eu.auth.example.com/{}", "a.".repeat(40) + "roles");
+        assert!(
+            long_dotted_name
+                .chars()
+                .count()
+                <= 128
+        );
+        let wb = WorkloadBindingConfig {
+            caller_context_fields: vec!["realm_access.roles".into(), "profile.email".into(), long_dotted_name],
+            ..Default::default()
+        };
+        assert_eq!(wb.validate(), Ok(()));
+    }
+
+    #[test]
+    fn workload_binding_rejects_a_claim_path_with_an_empty_segment() {
+        for entry in ["realm_access..roles", ".roles", "realm_access.", "."] {
+            let wb = WorkloadBindingConfig {
+                caller_context_fields: vec![entry.into()],
+                ..Default::default()
+            };
+            assert_eq!(
+                wb.validate(),
+                Err(WorkloadBindingValidationError::EmptySegment { name: entry.into() }),
+                "{entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn workload_binding_rejects_a_claim_entry_over_128_characters() {
+        let at_limit = "a".repeat(128);
+        let over_limit = "a".repeat(129);
+        let ok = WorkloadBindingConfig {
+            caller_context_fields: vec![at_limit],
+            ..Default::default()
+        };
+        assert_eq!(ok.validate(), Ok(()));
+        let refused = WorkloadBindingConfig {
+            caller_context_fields: vec![over_limit],
+            ..Default::default()
+        };
+        assert_eq!(refused.validate(), Err(WorkloadBindingValidationError::TooLong { name: "a".repeat(128) }));
+    }
+
+    #[test]
+    fn workload_binding_names_an_over_long_entry_by_its_first_128_characters_only() {
+        let wb = WorkloadBindingConfig {
+            caller_context_fields: vec![format!("{}{}", "a".repeat(128), "b".repeat(10_000))],
+            ..Default::default()
+        };
+        let message = wb
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            message,
+            format!("caller_context_fields entry '{}…' is longer than 128 characters", "a".repeat(128))
+        );
+    }
+
+    #[test]
+    fn workload_binding_rejects_whitespace_around_a_claim_path_segment() {
+        for entry in ["realm_access. roles", "realm_access .roles", " sub", "sub ", "realm_access.roles\t"] {
+            let wb = WorkloadBindingConfig {
+                caller_context_fields: vec![entry.into()],
+                ..Default::default()
+            };
+            assert_eq!(
+                wb.validate(),
+                Err(WorkloadBindingValidationError::Whitespace { name: entry.into() }),
+                "{entry:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn workload_binding_accepts_whitespace_inside_a_claim_name() {
+        let wb = WorkloadBindingConfig {
+            caller_context_fields: vec!["display name".into(), "realm_access.custom role".into()],
+            ..Default::default()
+        };
+        assert_eq!(wb.validate(), Ok(()));
     }
 
     #[test]
@@ -5081,6 +5217,27 @@ mod target_auth_method_tests {
         let secret: TargetAuthMethod =
             serde_json::from_value(json!({"static_secret": {"secret_id": "s", "header_name": "x-key"}})).unwrap();
         assert_eq!(secret.header_name(), Some("x-key"));
+    }
+}
+
+#[cfg(test)]
+mod outbound_credential_binding_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn binding(required_for: serde_json::Value) -> OutboundCredentialBinding {
+        serde_json::from_value(json!({"credential_provider_id": "maps", "required_for": required_for})).unwrap()
+    }
+
+    #[test]
+    fn a_binding_applies_to_every_request_or_only_to_its_tools() {
+        let all = binding(json!("all"));
+        assert!(all.applies_to_tool(None));
+        assert!(all.applies_to_tool(Some("x")));
+        let tools = binding(json!({"tools": ["a"]}));
+        assert!(tools.applies_to_tool(Some("a")));
+        assert!(!tools.applies_to_tool(Some("b")));
+        assert!(!tools.applies_to_tool(None));
     }
 }
 

@@ -716,11 +716,19 @@ fn adopt_session_only_refusal(
 pub struct ProcessedResponse {
     pub message: serde_json::Value,
     pub headers: Option<axum::http::HeaderMap>,
+    /// The client error status of a refusal that replaced the complete result
+    /// with a JSON-RPC error answering the request. Only a single JSON answer
+    /// can take it: an event stream has already sent its status.
+    pub refused: Option<axum::http::StatusCode>,
 }
 
 impl From<serde_json::Value> for ProcessedResponse {
     fn from(message: serde_json::Value) -> Self {
-        Self { message, headers: None }
+        Self {
+            message,
+            headers: None,
+            refused: None,
+        }
     }
 }
 
@@ -1009,6 +1017,9 @@ where
                 let processed: ProcessedResponse = rewrite_complete(message)
                     .await?
                     .into();
+                if processed.refused.is_some() {
+                    return Err(SseReadError::ResponseRejected);
+                }
                 if let Some(headers) = processed.headers {
                     let mut updated = axum::response::Response::new(axum::body::Body::empty());
                     copy_response_headers(&mut updated, &headers);
@@ -1049,13 +1060,20 @@ where
         return Err(SseReadError::UnsupportedContentType);
     }
     let mut processed_headers = None;
+    let mut refused = None;
     if validate_response(&request, &message, ResultSource::ModernServer)? == Some("complete") {
         let processed: ProcessedResponse = rewrite_complete(message)
             .await?
             .into();
         message = processed.message;
         processed_headers = processed.headers;
-        if validate_response(&request, &message, ResultSource::ModernServer)? != Some("complete") {
+        refused = processed.refused;
+        let rewritten = validate_response(&request, &message, ResultSource::ModernServer)?;
+        let accepted = match refused {
+            Some(refusal) => refusal.is_client_error() && rewritten.is_none(),
+            None => rewritten == Some("complete"),
+        };
+        if !accepted {
             return Err(SseReadError::Response(super::modern::ModernResponseError::NotComplete));
         }
     }
@@ -1069,7 +1087,7 @@ where
         return Err(SseReadError::EventTooLarge);
     }
     let mut response = bytes.into_response();
-    *response.status_mut() = status;
+    *response.status_mut() = refused.unwrap_or(status);
     response
         .headers_mut()
         .insert(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/json"));
@@ -2404,6 +2422,7 @@ mod tests {
                         Ok(ProcessedResponse {
                             message,
                             headers: Some(processed_headers),
+                            refused: None,
                         })
                     },
                 )
@@ -2468,6 +2487,7 @@ mod tests {
                     Ok(ProcessedResponse {
                         message,
                         headers: Some(headers),
+                        refused: None,
                     })
                 },
             )

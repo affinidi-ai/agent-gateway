@@ -15,6 +15,8 @@ export interface PolicyDecisionData {
   policy_version?: number | null;
   /** `sha256:<hex>` content hash of the exact Rego enforced (attestation) — matches the SHA shown on the Policies list. */
   policy_content_hash?: string | null;
+  /** `caller` for a decision of the gateway caller rule (`caller_deny`); absent for the policy's own `allow`. */
+  stage?: string | null;
 }
 
 export interface TrustCheckData {
@@ -58,6 +60,20 @@ export interface RequestRejectedData {
     /** On `refused_by_target` only: the status the Target refused the credential with. */
     upstream_status?: number | null;
   } | null;
+}
+
+/** An Access Point request handed to its target. */
+export interface RequestForwardedData {
+  /** `access_point`. */
+  flow: string;
+  /** The caller's DID, only when source authentication verified the caller. */
+  caller_did?: string | null;
+}
+
+/** A Transit Point request handed to its target. It names no caller. */
+export interface TransitRequestForwardedData {
+  /** The Transit Point's alias. */
+  transit_point: string;
 }
 
 export interface TraceTerminatedData {
@@ -130,12 +146,51 @@ export interface PolicyChangeData {
   reason?: string | null;
 }
 
+/** How a leg of a surface obtains the credential it sends. */
+export type TargetAuthMethodKind =
+  | 'none'
+  | 'static_secret'
+  | 'credential_provider'
+  | 'credential_lookup';
+
+/** A `target_auth_changed` record: one leg of a surface whose Target authentication changed. */
+export interface TargetAuthChangeData {
+  actor: PolicyChangeActor;
+  /** The variant's alias, or `_base_` for the base surface. */
+  surface_variant?: string | null;
+  variant_id?: string | null;
+  /** `target` or `transit_point`. */
+  leg: string;
+  transit_point_id?: string | null;
+  /** The Transit Point's alias. */
+  transit_point?: string | null;
+  previous_method: TargetAuthMethodKind;
+  method: TargetAuthMethodKind;
+  previous_provider_id?: string | null;
+  provider_id?: string | null;
+  /** The parts a change replaced, by name; absent when the setting was added or removed. */
+  changed?: string[];
+}
+
+/** A `secret_force_deleted` record. Never carries the secret's value. */
+export interface SecretForceDeleteData {
+  actor: PolicyChangeActor;
+  secret_id: string;
+  force?: boolean;
+  /** The records that still used the secret, by kind and id. */
+  referrers?: { kind: string; id: string }[];
+}
+
 export type AuditEventField =
   | string
   | { policy_decision: PolicyDecisionData }
   | { trust_check: TrustCheckData }
   | { trace_terminated: TraceTerminatedData }
   | { request_rejected: RequestRejectedData }
+  | { request_forwarded: RequestForwardedData }
+  | { transit_request_forwarded: TransitRequestForwardedData }
+  | { target_auth_changed: TargetAuthChangeData }
+  | { secret_force_deleted: SecretForceDeleteData }
   | Partial<Record<PolicyChangeEvent, PolicyChangeData>>
   | Record<string, unknown>;
 
@@ -153,7 +208,8 @@ export interface AuditCaller {
 
 export interface AuditEntry {
   id?: string;
-  timestamp: string;
+  /** When the event happened, RFC 3339. */
+  occurred_at: string;
   /** Raw event field — a string for unit variants, object for struct variants */
   event: AuditEventField;
   caller?: AuditCaller;
@@ -183,6 +239,11 @@ export interface AuditEntry {
   trace_id?: string | null;
   /** SHA-256 fingerprint of the VP JWT — populated on vp_injected */
   vp_fingerprint?: string | null;
+  /**
+   * On consent_expired only: when the consent ended, RFC 3339. `occurred_at` is when the gateway
+   * removed it. Absent when the end is not known and on records stored before it existed.
+   */
+  expired_at?: string | null;
   [key: string]: unknown;
 }
 

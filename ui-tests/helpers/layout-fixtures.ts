@@ -635,6 +635,7 @@ const trustRegistries: TrustRegistry[] = [
         id: FIXTURE_ID.trustRegistry,
         name: `${LONG_NAME} Trust Registry`,
         description: LONG_DESCRIPTION,
+        transport: 'connection_point',
         oob_url: `https://registry.${DOMAIN}/oob/invitations/procurement-trust-network-0001`,
         registry_did: `did:web:registry.${DOMAIN}:ecosystems:procurement-trust-network`,
         connection_status: 'connected',
@@ -705,7 +706,7 @@ function auditEntry(i: number): AuditEntry {
     const allow = i % 3 !== 0;
     return {
         id: `layout-audit-${i}`,
-        timestamp: iso(i),
+        occurred_at: iso(i),
         event: {
             policy_decision: {
                 scope: i % 2 === 0 ? 'gateway' : 'surface',

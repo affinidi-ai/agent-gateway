@@ -1268,7 +1268,7 @@ async fn handle_token_exchange(
     }
     if let Some(results) = state
         .trust_checker
-        .evaluate(&client_id, &policy_input, &record.trust_check_list)
+        .evaluate(&client_id, record.tenant_id.as_deref(), &policy_input, &record.trust_check_list)
         .await
     {
         policy_input["trust_check_results"] = results;
@@ -1532,7 +1532,7 @@ async fn handle_jwt_bearer(
     }
     if let Some(results) = state
         .trust_checker
-        .evaluate(&client_id, &policy_input, &record.trust_check_list)
+        .evaluate(&client_id, record.tenant_id.as_deref(), &policy_input, &record.trust_check_list)
         .await
     {
         policy_input["trust_check_results"] = results;
@@ -3433,6 +3433,7 @@ mod tests {
         async fn evaluate(
             &self,
             _subject_id: &str,
+            _tenant_id: Option<&str>,
             _input: &Value,
             list: &[crate::trust_registry_verification::TrustCheckElement],
         ) -> Option<Value> {

@@ -4,7 +4,7 @@ use axum::{
     Extension,
     extract::{
         Query, State,
-        ws::{Message, WebSocket, WebSocketUpgrade},
+        ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code},
     },
     http::{
         HeaderMap, StatusCode,
@@ -175,7 +175,7 @@ impl Drop for WsSubscription {
     }
 }
 
-/// Why a listen was refused or ended: the connection's session has ended.
+/// Why a listen was refused or ended, and a connection closed: the connection's session has ended.
 const SESSION_ENDED: &str = "your dashboard session has ended; sign in again";
 
 /// Why a listen was refused: the connection has no dashboard sign-in.
@@ -340,15 +340,30 @@ fn admits(
 /// The user and session a connection serves and the guard that decides what
 /// it may read. Its permissions are checked when it connects and again on
 /// each keep-alive ping, so a role change or an ended session reaches an open
-/// socket.
+/// socket. Without a guard it may read nothing that needs a permission.
 struct WsCaller {
-    guard: crate::auth_manager::middleware::RbacGuard,
+    guard: Option<crate::auth_manager::middleware::RbacGuard>,
     user_id: String,
     sessions: Arc<crate::auth::SessionManager>,
     session_token: String,
 }
 
 impl WsCaller {
+    /// Whether the session `caller` connected with has ended: signed out, expired, past its
+    /// lifetime, or ended by the identity provider or an administrator. A connection without a
+    /// session never ends this way.
+    async fn session_ended(caller: Option<&Self>) -> bool {
+        match caller {
+            Some(caller) => {
+                !caller
+                    .sessions
+                    .is_live(&caller.session_token)
+                    .await
+            }
+            None => false,
+        }
+    }
+
     /// Whether `caller` may receive log lines: its session is still live and
     /// its user holds `logs.view`. A connection without a known user or an
     /// RBAC guard may not.
@@ -406,14 +421,16 @@ impl WsCaller {
             && caller.holds(features).await
     }
 
-    /// Whether this caller's user holds every one of `features`.
+    /// Whether this caller's user holds every one of `features`; never without a guard.
     async fn holds(
         &self,
         features: &[crate::rbac::Feature],
     ) -> bool {
+        let Some(guard) = &self.guard else {
+            return false;
+        };
         for feature in features {
-            if !self
-                .guard
+            if !guard
                 .allows(&self.user_id, None, feature)
                 .await
             {
@@ -605,6 +622,15 @@ async fn recheck_at_keep_alive(
     stopped
 }
 
+/// The frame that closes a connection whose session has ended: `1008` (policy violation), which
+/// the dashboard answers by returning to sign-in instead of reconnecting, with [`SESSION_ENDED`].
+fn session_ended_close() -> Message {
+    Message::Close(Some(CloseFrame {
+        code: close_code::POLICY,
+        reason: SESSION_ENDED.into(),
+    }))
+}
+
 /// Send `message` to the client. Returns false when the connection should end: the
 /// client is gone, or it has not read the message within [`SEND_TIMEOUT`].
 async fn deliver<S>(
@@ -740,8 +766,8 @@ pub async fn ws_handler_authenticated(
 
     info!("WebSocket connection authenticated for user_id: {} via {}", user_id, session_token.source.as_str());
 
-    let caller = rbac_guard.map(|Extension(guard)| WsCaller {
-        guard,
+    let caller = Some(WsCaller {
+        guard: rbac_guard.map(|Extension(guard)| guard),
         user_id: user_id.clone(),
         sessions: session_mgr.clone(),
         session_token: session_token.token.clone(),
@@ -890,10 +916,35 @@ enum Outgoing {
     Capture(QueuedCapture),
 }
 
+/// End a connection whose session has ended: stop every listen, recorded as ended with the
+/// session, tell the client which stopped, then close it with [`session_ended_close`]. The
+/// captures still queued are never sent, since the connection ends.
+async fn close_for_ended_session<S>(
+    sender: &mut S,
+    subscription: &RwLock<WsSubscription>,
+    caller: Option<&WsCaller>,
+) where
+    S: futures::Sink<Message> + Unpin,
+{
+    info!(user_id = user_of(caller), "Closing a dashboard WebSocket: its session has ended");
+    let stopped =
+        stop_policy_input(subscription, caller, crate::delegation_vault::audit::PolicyInputCaptureStop::SessionEnded)
+            .await;
+    for surface_id in stopped {
+        let answer = policy_input_listen_answer(&surface_id, false, Some(SESSION_ENDED));
+        if !deliver(sender, Message::Text(answer.into())).await {
+            return;
+        }
+    }
+    deliver(sender, session_ended_close()).await;
+}
+
 /// Send the connection's broadcast updates, answers and policy input captures to the
-/// client, and at each `ping_interval` tick recheck its access, send one
-/// `refresh_dashboard` if it fell behind the update channel since the last tick, and
-/// ping it. Returns when the client is gone or stops reading, or the update channel closes.
+/// client, and at each `ping_interval` tick check its session first, closing a connection whose
+/// session has ended ([`close_for_ended_session`]); otherwise recheck its access, send one
+/// `refresh_dashboard` if it fell behind the update channel since the last tick, and ping it.
+/// Returns when the client is gone or stops reading, the update channel closes, or its session
+/// has ended.
 async fn send_loop<S>(
     mut sender: S,
     mut rx: broadcast::Receiver<WsUpdate>,
@@ -914,6 +965,10 @@ async fn send_loop<S>(
             // other queues share the rest fairly, so a busy broadcast starves none.
             biased;
             _ = ping_interval.tick() => {
+                if WsCaller::session_ended(caller).await {
+                    close_for_ended_session(&mut sender, send_sub, caller).await;
+                    break;
+                }
                 logs_allowed = WsCaller::logs_allowed(caller).await;
                 let stopped = recheck_at_keep_alive(send_sub, caller, &mut capture_rx).await;
                 for answer in stopped {
@@ -1219,6 +1274,7 @@ mod tests {
             created_at: Utc::now(),
             expires_at: Utc::now() + chrono::Duration::minutes(5),
             terms_gate,
+            oidc: None,
         }
     }
 
@@ -1672,6 +1728,8 @@ mod tests {
 
             caller
                 .guard
+                .as_ref()
+                .unwrap()
                 .storage
                 .save_user(&user_data(role, status))
                 .await
@@ -1880,6 +1938,8 @@ mod tests {
             super::listen_to_policy_input(&subscription, Some(&admin), listen_message("ws-ended-role"), true).await;
             admin
                 .guard
+                .as_ref()
+                .unwrap()
                 .storage
                 .save_user(&user_data(UserRole::User, UserStatus::Approved))
                 .await
@@ -2001,7 +2061,8 @@ mod tests {
         drop((updates_tx, answers_tx));
     }
 
-    /// What `sent` received, in order: each text message as JSON, and each ping as `"ping"`.
+    /// What `sent` received, in order: each text message as JSON, each ping as `"ping"`, and a
+    /// close frame as its code and reason.
     fn sent_messages(mut sent: futures::channel::mpsc::Receiver<axum::extract::ws::Message>) -> Vec<serde_json::Value> {
         use axum::extract::ws::Message;
 
@@ -2010,10 +2071,18 @@ mod tests {
             messages.push(match message {
                 Message::Text(text) => serde_json::from_str(text.as_str()).unwrap(),
                 Message::Ping(_) => serde_json::json!("ping"),
+                Message::Close(Some(frame)) => {
+                    serde_json::json!({ "close": frame.code, "reason": frame.reason.as_str() })
+                }
                 other => panic!("unexpected message {other:?}"),
             });
         }
         messages
+    }
+
+    /// The close frame of a connection whose session has ended, as [`sent_messages`] gives it.
+    fn closed_for_ended_session() -> serde_json::Value {
+        serde_json::json!({ "close": 1008, "reason": super::SESSION_ENDED })
     }
 
     /// Run the send loop over `captures` until it has nothing left to send, with no
@@ -2124,8 +2193,137 @@ mod tests {
             assert_eq!(sent.len(), 2, "run {run}: {sent:?}");
             assert_eq!(sent[0]["surface_id"], surface_id.as_str());
             assert_eq!(sent[0]["error"], super::SESSION_ENDED);
-            assert_eq!(sent[1], "ping");
+            assert_eq!(sent[1], closed_for_ended_session(), "run {run}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_ended_sessions_listens_are_reported_stopped_before_the_connection_closes() {
+        use crate::audit::producer::capture;
+
+        let dir = TempDir::new().unwrap();
+        let caller =
+            caller_for(guard_with_user(&dir, crate::auth::types::UserRole::Administrator).await, "user-1").await;
+        let (captures_tx, captures) = tokio::sync::mpsc::channel(8);
+        let subscription = tokio::sync::RwLock::new(super::WsSubscription::new(captures_tx).for_user("user-1"));
+        for surface_id in ["ws-ended-b", "ws-ended-a"] {
+            super::listen_to_policy_input(&subscription, Some(&caller), listen_message(surface_id), true).await;
+        }
+        capture_on("ws-ended-a", true);
+        caller
+            .sessions
+            .remove_sessions_for_user("user-1")
+            .await;
+        let (_updates_tx, updates) = tokio::sync::broadcast::channel::<super::WsUpdate>(1);
+        let (_answers_tx, answers) = tokio::sync::mpsc::channel(1);
+        let (sink, sent) = futures::channel::mpsc::channel(8);
+        let ping_interval = tokio::time::interval(super::KEEP_ALIVE_INTERVAL);
+
+        let ((), records) =
+            capture(super::send_loop(sink, updates, answers, captures, &subscription, Some(&caller), ping_interval))
+                .await;
+
+        let sent = sent_messages(sent);
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        for (at, surface_id) in [(0, "ws-ended-a"), (1, "ws-ended-b")] {
+            assert_eq!(sent[at]["surface_id"], surface_id);
+            assert_eq!(sent[at]["listening"], false);
+            assert_eq!(sent[at]["error"], super::SESSION_ENDED);
+        }
+        assert_eq!(sent[2], closed_for_ended_session(), "the close comes last, and no capture is sent");
+        assert_eq!(
+            capture_records(&records),
+            [
+                record("policy_input_capture_stopped", "ws-ended-a", Some("session_ended")),
+                record("policy_input_capture_stopped", "ws-ended-b", Some("session_ended")),
+            ]
+        );
+        assert!(
+            subscription
+                .read()
+                .await
+                .policy_input
+                .is_empty()
+        );
+    }
+
+    /// Run the send loop of `caller` while `meanwhile` runs, for at most `run_for`, sending one
+    /// broadcast update after a second. Returns whether the loop ended by itself and what it sent.
+    async fn sent_to_caller_over(
+        caller: &super::WsCaller,
+        meanwhile: impl std::future::Future<Output = ()>,
+        run_for: std::time::Duration,
+    ) -> (bool, Vec<serde_json::Value>) {
+        let (captures_tx, captures) = tokio::sync::mpsc::channel(1);
+        let subscription = tokio::sync::RwLock::new(super::WsSubscription::new(captures_tx));
+        let (updates_tx, updates) = tokio::sync::broadcast::channel(8);
+        let (_answers_tx, answers) = tokio::sync::mpsc::channel(1);
+        let (sink, sent) = futures::channel::mpsc::channel(64);
+        let ping_interval = tokio::time::interval(super::KEEP_ALIVE_INTERVAL);
+        let looping = super::send_loop(sink, updates, answers, captures, &subscription, Some(caller), ping_interval);
+        let updating = async {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            updates_tx
+                .send(channel_expired())
+                .unwrap();
+            meanwhile.await;
+        };
+        let (_, ran) = tokio::join!(updating, tokio::time::timeout(run_for, looping));
+        (ran.is_ok(), sent_messages(sent))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_whose_session_has_ended_is_closed_at_the_next_keep_alive_with_or_without_a_guard() {
+        use crate::auth::types::UserRole;
+
+        for guarded in [true, false] {
+            let dir = TempDir::new().unwrap();
+            let mut caller = caller_for(guard_with_user(&dir, UserRole::Administrator).await, "user-1").await;
+            if !guarded {
+                caller.guard = None;
+            }
+            let ending = async {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                caller
+                    .sessions
+                    .remove_sessions_for_user("user-1")
+                    .await;
+            };
+
+            let (ended, sent) = sent_to_caller_over(&caller, ending, super::KEEP_ALIVE_INTERVAL * 3).await;
+
+            assert!(ended, "guarded {guarded}: the connection is closed, not left open");
+            assert_eq!(sent.len(), 3, "guarded {guarded}: {sent:?}");
+            assert_eq!(
+                (&sent[0], &sent[1]["type"]),
+                (&serde_json::json!("ping"), &serde_json::json!("channel_expired"))
+            );
+            assert_eq!(sent[2], closed_for_ended_session(), "guarded {guarded}: closed at the next keep-alive");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_whose_session_is_live_stays_open_at_every_keep_alive() {
+        let dir = TempDir::new().unwrap();
+        let caller = caller_for(guard_with_user(&dir, crate::auth::types::UserRole::User).await, "user-1").await;
+
+        let (ended, sent) =
+            sent_to_caller_over(&caller, async {}, super::KEEP_ALIVE_INTERVAL * 2 + std::time::Duration::from_secs(1))
+                .await;
+
+        assert!(!ended);
+        assert_eq!(sent.len(), 4, "{sent:?}");
+        assert_eq!(sent[1]["type"], "channel_expired");
+        for at in [0, 2, 3] {
+            assert_eq!(sent[at], "ping", "{sent:?}");
+        }
+        assert!(
+            caller
+                .sessions
+                .is_live(&caller.session_token)
+                .await,
+            "checking a session does not end it"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -2481,6 +2679,8 @@ mod tests {
             updated_at: now,
             last_logged_in: None,
             saml_id: None,
+            oidc: None,
+            deleted_at: None,
         }
     }
 
@@ -2493,7 +2693,7 @@ mod tests {
             .create_session("user".to_string(), user_id.to_string())
             .await;
         super::WsCaller {
-            guard,
+            guard: Some(guard),
             user_id: user_id.to_string(),
             sessions,
             session_token,
@@ -2511,7 +2711,14 @@ mod tests {
         let user = caller_for(guard_with_user(&dir, crate::auth::types::UserRole::User).await, "user-1").await;
         assert!(!super::WsCaller::logs_allowed(Some(&user)).await);
 
-        let unknown = caller_for(power_user.guard.clone(), "someone-else").await;
+        let unknown = caller_for(
+            power_user
+                .guard
+                .clone()
+                .unwrap(),
+            "someone-else",
+        )
+        .await;
         assert!(!super::WsCaller::logs_allowed(Some(&unknown)).await);
         assert!(!super::WsCaller::logs_allowed(None).await);
     }
@@ -2527,6 +2734,8 @@ mod tests {
 
             caller
                 .guard
+                .as_ref()
+                .unwrap()
                 .storage
                 .save_user(&user_data(role, status))
                 .await

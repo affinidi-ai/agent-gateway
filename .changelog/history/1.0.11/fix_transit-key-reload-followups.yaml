@@ -1,0 +1,25 @@
+branch: fix/transit-key-reload-followups
+changes:
+  added: []
+  changed: []
+  fixed:
+    - timestamp: '2026-12-01T12:30:00Z'
+      title: Refuse a secret file that cannot be checked instead of regenerating it
+      description: >-
+        With encryption at rest disabled, a secret file whose presence cannot be checked because of
+        an I/O error, such as an unreadable directory, is now refused with an error instead of being treated as missing and
+        regenerated. Previously the secret file reader used a path existence check, which reports
+        false when it hits an error.
+    - timestamp: '2026-12-01T14:30:00Z'
+      title: Keep the stored DIDComm key until its key file on disk matches it
+      description: >-
+        Moving a legacy did:webvh trust registry's DIDComm key from the secrets store to disk now
+        restores only the key files that are missing, or empty as an interrupted creation leaves
+        them, from the identity and its stored DIDComm key, and never overwrites a key file with
+        content. A key file that cannot be read, such as one stored only encrypted while encryption
+        at rest is disabled, or a DIDComm key on disk that does not match the stored one, fails that
+        registry's migration and keeps the DIDComm key in the secrets store, instead of overwriting
+        the key file or deleting the only copy of the key.
+  removed: []
+  security: []
+  breaking: []

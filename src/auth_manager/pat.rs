@@ -20,6 +20,14 @@ pub trait PatAuthenticator: Send + Sync {
         &self,
         token: &str,
     ) -> Option<PatPrincipal>;
+
+    /// Revoke every active access token bound to `user_id` and every one whose secret that user
+    /// last received (they created it and nobody rotated it, or they rotated it last), with the
+    /// tokens delegated from them, and return how many were revoked.
+    async fn revoke_for_user(
+        &self,
+        user_id: &str,
+    ) -> std::io::Result<usize>;
 }
 
 #[derive(Clone)]
@@ -157,7 +165,7 @@ fn is_handler_enforced_nested_action(
             | (ResourceKind::Mediators, ["trust-ping"])
             | (ResourceKind::Issuers, ["register-trust-registry"])
             | (ResourceKind::Integrations, ["trigger"])
-            | (ResourceKind::TrustRegistries, ["list-records" | "reconnect"])
+            | (ResourceKind::TrustRegistries, ["list-records" | "reconnect" | "check-access"])
     )
 }
 
@@ -262,6 +270,13 @@ mod tests {
         );
         assert_eq!(
             classify_resource_path("/v1/trust-registries/id/reconnect"),
+            PathScope::EnforceId {
+                kind: ResourceKind::TrustRegistries,
+                id: "id".into(),
+            }
+        );
+        assert_eq!(
+            classify_resource_path("/v1/trust-registries/id/check-access"),
             PathScope::EnforceId {
                 kind: ResourceKind::TrustRegistries,
                 id: "id".into(),

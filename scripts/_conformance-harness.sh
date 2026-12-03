@@ -1,8 +1,9 @@
 # shellcheck shell=bash
 # Sourced by scripts/a2a-conformance/run.sh and scripts/mcp-conformance/run.sh,
-# with the harness name and the name of the environment variable that moves
-# its ports: the run lock, the processes a run starts and stops, its ports, its
-# output folder, its summary and how it ends on a signal.
+# with the harness name, the name of the environment variable that moves its
+# ports and, optionally, the word for a successful result (PASS when left out):
+# the run lock, the processes a run starts and stops, its ports, its output
+# folder, its summary and how it ends on a signal.
 #
 # The sourcing script sets REPO and WORK (the folder its runs write to) first,
 # sets RUN, LOGS and RESULTS (this run's outputs) before it calls
@@ -16,6 +17,7 @@
 
 HARNESS_NAME="$1"
 PORT_BASE_NAME="$2"
+SUCCESS_RESULT="${3:-PASS}"
 LOCK="${WORK}/.lock"
 LOCK_CLEARING="${WORK}/.lock-clearing"
 
@@ -137,7 +139,7 @@ write_summary() {
     printf '%s\n' "${SUMMARY[@]+"${SUMMARY[@]}"}"
     echo
     case "$1" in
-        0) echo "RESULT: PASS (exit 0)" ;;
+        0) echo "RESULT: ${SUCCESS_RESULT} (exit 0)" ;;
         2) echo "RESULT: PRECONDITION NOT MET (exit 2)" ;;
         3) echo "RESULT: DEPENDENCY FETCH FAILED (exit 3)" ;;
         *) echo "RESULT: FAIL (exit $1)" ;;

@@ -125,23 +125,40 @@ catalog, where existing integrations name them, but are never raised. Only
 
 A passkey registration that creates an account raises `user.created` (registering a username that
 already has an account creates nothing and raises nothing), and an administrator's approval `user.approved`. A
-SAML sign-in that creates the user raises `user.created`; SAML users are approved on creation,
-so no `user.approved` follows. A later SAML sign-in that changes the user's role, status, or
-primary flag raises `user.updated`. Every SAML sign-in then raises `user.login`, in that order
-([`saml/user_provisioning.rs`](../src/auth/saml/user_provisioning.rs)).
+SAML or OIDC sign-in that creates the user raises `user.created`; such users are approved on
+creation, so no `user.approved` follows. A later sign-in that changes the user's role, status, or
+primary flag raises `user.updated`. Both are raised as soon as the sign-in has saved the user, so
+a sign-in whose session then cannot be opened, for example because the Terms status cannot be
+read, still raises them, and the retry, which finds nothing more to change, does not raise them
+again. Every SAML or OIDC sign-in that completes, opening its session, then raises `user.login`,
+in that order ([`sign_in_events.rs`](../src/auth/sign_in_events.rs)).
+
+`user.deleted` is raised once a delete has succeeded, and only by the call that changed the
+record: a user who signs in with a passkey is removed, and one who signs in through OIDC or SAML is
+kept as a disabled record (see
+[Deleting an OIDC or SAML user](CONFIGURATION_REFERENCE.md#deleting-an-oidc-or-saml-user)), so
+deleting a kept record again raises nothing. `OLD_STATE` and the `USER_*` variables describe the
+user as they were before the delete. `user.approved` is also raised, once, without the welcome
+notification and beside `user.updated`, when an administrator restores a deleted user's kept
+record, also one they had set to awaiting approval first, so an integration that offboarded the
+person on `user.deleted` sees them return; `USERNAME` is then the user id and `USER_EMAIL` is
+empty until the user's next sign-in.
 
 ### Sign-in events
 
-A console sign-in raises `user.login`, with `LOGIN_METHOD` set to `passkey` or `saml`. A failed one
-raises `user.login_failed` ([`user_integration_triggers.rs`](../src/integrations/user_integration_triggers.rs)):
+A console sign-in raises `user.login`, with `LOGIN_METHOD` set to `passkey`, `saml` or `oidc`. A
+failed one raises `user.login_failed` ([`user_integration_triggers.rs`](../src/integrations/user_integration_triggers.rs)):
 a passkey sign-in whose credential does not verify, and a SAML response the gateway rejects at the
 Assertion Consumer Service (bad or missing signature, untrusted certificate, wrong destination or
 audience, an unknown, used or expired AuthnRequest, expired conditions), and a verified SAML
-sign-in refused because its identity-provider role maps to no gateway role or its user ID or username
-attribute carries conflicting values. A passkey sign-in whose
-challenge is unknown or expired has nothing to verify and raises nothing, and neither does any other
-failure after verification, such as reaching the user limit, a provisioning error or opening the
-session.
+sign-in refused because its identity-provider role maps to no gateway role, its user ID or username
+attribute carries conflicting values, or its user is not approved. An OIDC sign-in raises it when the provider refuses the code
+or the ID token does not verify, and when a verified sign-in is refused by `required_claims`, by
+`role_mapping` or because the user is not approved. A passkey sign-in whose
+challenge is unknown or expired has nothing to verify and raises nothing, and neither does an OIDC
+callback with an unknown `state` or without its binding cookie, one the provider declined, or any
+other failure after verification, such as reaching the user limit, other users holding every
+username the account could have, a provisioning error or opening the session.
 
 `user.login_failed` carries the user variables of `user.login`, `LOGIN_METHOD`, and
 `FAILURE_REASON`:
@@ -152,11 +169,15 @@ session.
 | `not_approved` | The account exists but is not approved. A browser rarely sends this sign-in: the challenge for such an account names decoy credentials, not its passkeys, so the browser finds no passkey to use |
 | `unknown_user` | No account has the username the sign-in named, or the account was deleted before the sign-in finished |
 | `saml_rejected` | The SAML response was rejected |
-| `role_not_mapped` | The SAML response was valid, but none of the identity-provider role values has a `role_mapping` entry and `saml.json` sets no `default_role` |
+| `role_not_mapped` | The SAML response was valid, but none of the identity-provider role values has a `role_mapping` entry and `saml.json` sets no `default_role`; or the OIDC ID token was valid, but no value of its role claim is mapped and `oidc.json` `role_mapping.unmapped` is `deny` |
 | `ambiguous_attribute` | The SAML response was valid, but its user ID or username attribute carried more than one distinct value, so it named no single user |
+| `oidc_rejected` | The OpenID provider refused the authorization code (`invalid_grant`), or the ID token it issued did not verify |
+| `claim_not_allowed` | The OIDC ID token was valid, but it did not meet a `required_claims` entry of `oidc.json`: the account is not in the tenant the gateway is bound to |
 
 `USER_ID`, `USERNAME`, `USER_EMAIL`, `USER_ROLE`, `USER_STATUS` and `NEW_STATE` are set only when the
-account exists, from the account as stored. For `unknown_user`, `saml_rejected`, `role_not_mapped` and `ambiguous_attribute` they are absent:
+account exists, from the account as stored, and an OIDC or SAML `not_approved` names the account
+the provider's subject belongs to, a deleted user's kept record included. For `unknown_user`, `saml_rejected`, `role_not_mapped`,
+`ambiguous_attribute`, `oidc_rejected` and `claim_not_allowed` they are absent:
 a template placeholder for them is empty and `EVENT_DATA` leaves them out, so neither the username a
 caller typed nor anything in a rejected SAML response leaves the appliance. With the default
 `webhook` or `stream` template, `data` holds `login_method`, `failure_reason` and, for an existing
@@ -213,7 +234,7 @@ when the receipt charged another), `PRICE_MISMATCH` (`true` or `false`), `REASON
 was refused, failed or released, as the ledger row keeps it: clipped to 200 characters with
 credential-shaped words redacted), and `SEVERITY` (`info` for
 `paid`, `challenge_issued`, `held`, `authorized` and `voided`, `warning` for `rejected` and `unconfirmed`, `error` for `unavailable`, `capture_failed` and `reconcile_failed`),
-alongside `EVENT_TYPE` and `TIMESTAMP`. A value that is absent is an empty string. No payer
+alongside the variables every event fills. A value that is absent is an empty string. No payer
 identity or credential is included. The governance audit forwarding of a `payment` record carries
 only the fingerprint of its signed credential (`AUDIT_VP_FINGERPRINT`); `AUDIT_VP_JWT` is empty
 for it (see [`OBSERVABILITY.md`](OBSERVABILITY.md#payment-credentials-in-the-audit-trail)).
@@ -231,21 +252,22 @@ template sends a complete message:
 | --- | --- |
 | `email` | `subject` `${EVENT_NAME}`, `body` `${EVENT_SUMMARY}`, `format` `plain` (or `html` when the body is HTML) |
 | `slack` | `text` `*${EVENT_NAME}*` and `${EVENT_SUMMARY}` on the next line |
-| `webhook`, `stream` | `event_type`, `event_name`, `timestamp`, `appliance_id`, `summary` and `data` (`${EVENT_DATA}`) |
+| `webhook`, `stream` | `event_type`, `event_name`, `event_id`, `occurred_at`, `appliance_id`, `summary` and `data` (`${EVENT_DATA}`) |
 
 Every event fills these variables, plus its own:
 
 | Variable | Value |
 | --- | --- |
-| `EVENT_TYPE` | The event id, such as `gateway.created` |
+| `EVENT_TYPE` | The event's type, such as `gateway.created` |
 | `EVENT_NAME` | Its name, such as `Gateway Created` |
 | `EVENT_SUMMARY` | One line on what happened, such as `Gateway edge was created` |
 | `EVENT_DATA` | The event's own variables as a JSON object with lower-case keys; for an audit event, the audit record |
-| `TIMESTAMP` | RFC 3339 |
+| `EVENT_ID` | The event id: the UUID the gateway gives the event when it creates it, the same on every delivery and retry of it. For an audit event, the record's `event_id`; empty for an audit record stored before records had one |
+| `OCCURRED_AT` | When the event happened, RFC 3339, the same on every delivery and retry of it. For an audit event, the record's own `occurred_at`; for `connection_point.connected`, when the connection-setup message was received |
+| `TIMESTAMP` | Deprecated: the same value as `OCCURRED_AT`. Use `OCCURRED_AT` |
 | `APPLIANCE_ID` | The **Appliance ID** set in Settings › System Settings (`appliance_id` in `settings.json`), such as the appliance's id in Agent Watch. It never comes from event values, is never the appliance DID, and is unrelated to any Kafka topic name. Empty while unset. |
 
-The computed variables (`EVENT_TYPE`, `EVENT_NAME`, `EVENT_SUMMARY`, `EVENT_DATA`,
-`APPLIANCE_ID`) are always set by the gateway, never by the code that raised the event. Each
+These variables are always set by the gateway, never by the code that raised the event. Each
 event's own variables, such as `GATEWAY_ID`, `GATEWAY_NAME`, `GATEWAY_DID`,
 `GATEWAY_ROLE` (`Peer` or `Payment`) and `GATEWAY_STATUS` for a gateway event, are listed in the catalog. Gateway and user events, and
 the connection point `created`, `updated` and `deleted` events, also carry `OLD_STATE` and
@@ -259,7 +281,12 @@ Audit events carry the `AUDIT_*` variables listed in
 variant's alias, `_base_` when the base surface served it, `_unknown_` on an unknown-variant
 refusal, or the disabled alias on a disabled-variant refusal. It is empty outside surface requests
 and when the surface's default variant is misconfigured. A template can send it as, for example,
-`"audit_surface_variant": "${AUDIT_SURFACE_VARIANT}"`.
+`"audit_surface_variant": "${AUDIT_SURFACE_VARIANT}"`. `AUDIT_SPAN_ID`, `AUDIT_PARENT_SPAN_ID` and
+`AUDIT_TRACE_SOURCE` carry the record's span, parent span and trace source, so a receiver can
+follow a request across appliances by W3C Trace Context; each is empty when the record has none.
+`audit.request_forwarded` is one record per request an Access Point forwards, and
+`audit.transit_request_forwarded` one per request a Transit Point forwards, over the Fabric too,
+naming no caller.
 
 A user's `OLD_STATE` and `NEW_STATE` carry only `user_id`, `role`, `status`, `is_primary`,
 `created_at`, and `updated_at`
@@ -275,6 +302,25 @@ of `${SECRET}` stays literal. For `webhook` and `stream`, a string that is exact
 `${EVENT_DATA}` or `${AUDIT_RECORD}` is embedded as a JSON value. Everywhere else, including
 `slack` and `email`, and inside other text, these JSON-valued variables are inserted as JSON
 text and escaped like any other value.
+
+A `webhook` or `stream` delivery carries the event's `event_id` and `occurred_at` at its top
+level, set by the gateway after the template is filled
+([`delivery/values.rs`](../src/integrations/delivery/values.rs)): whatever the template wrote
+under those keys is replaced, an event without an id gets no `event_id` key, and a top-level
+`timestamp` key is removed. Keys inside the message, such as a `timestamp` an operator nests in
+their own object, are sent as rendered. An embedded audit record (`record`, `audit_record` or
+`data`) carries the same `event_id` and `occurred_at` and no `timestamp`. A `consent_expired`
+record's `occurred_at` is when the gateway removed the consent; it also carries `expired_at`,
+when the consent ended ([`OBSERVABILITY.md`](OBSERVABILITY.md#governance-audit-forwarding)). A
+webhook's
+signature covers the body as sent. `slack` and `email` messages are sent as rendered. A Kafka
+record carries the message as its payload, keyed by the integration id, and no record header.
+
+`${TIMESTAMP}` is deprecated: it renders the occurrence time, the same value as
+`${OCCURRED_AT}`, so a saved template that uses it keeps working. At startup the gateway logs a
+`warn` (`integrations.template.timestamp_deprecated`) once for each integration whose template
+uses `${TIMESTAMP}` or writes a top-level `timestamp` key, naming the integration id; write
+`${OCCURRED_AT}` instead, or leave the key out.
 
 Values, never the template, are escaped for the transport. Slack messages are sent as mrkdwn,
 with `&`, `<`, and `>` escaped, so caller-supplied text such as a JWT `name` claim cannot
@@ -298,8 +344,18 @@ behind them, from Kafka:
 - an integration joining the two with this template, so `record` is the full audit record:
 
   ```json
-  {"event_type":"${EVENT_TYPE}","timestamp":"${TIMESTAMP}","appliance_id":"${APPLIANCE_ID}","record":"${EVENT_DATA}"}
+  {"event_type":"${EVENT_TYPE}","appliance_id":"${APPLIANCE_ID}","record":"${EVENT_DATA}"}
   ```
+
+  The gateway adds the record's `event_id` and its time as `occurred_at` at the top level, so
+  each message is:
+
+  ```json
+  {"event_type":"audit.policy_decision","appliance_id":"<appliance id>","record":{"event_id":"…","occurred_at":"…","event":{"policy_decision":{…}},…},"event_id":"…","occurred_at":"…"}
+  ```
+
+  A template saved earlier with `"timestamp":"${TIMESTAMP}"` keeps working: the delivered message
+  is the same, without `timestamp`, and the gateway warns about it at startup.
 
 Set the **Appliance ID** to the gateway's appliance id in Agent Watch, and bind the topic in
 Agent Watch with the `integration_json` format for that appliance. Agent Watch counts a record
@@ -382,7 +438,7 @@ addresses are blocked, the resolved address is pinned and redirects are not foll
 - with a [pause for mediator access](FABRIC.md#pausing-for-mediator-access), every DID at the pause: the Connection Point and the permanent DID it reserves, or an acceptor's temporary and permanent DIDs. The reserved permanent DID gets `creation_started` at the pause and its `created` when the pairing stores it; when the record that reserved it is deleted before the pairing, it gets `creation_failed` (never after its `created`). The dashboard always asks for the pause, so every Connection Point it creates reserves and announces its permanent DID at creation, whatever the mediator's mode;
 - the DID the gateway generates for a stored Trust Registry, with `id` the Trust Registry id and empty `gateway_id` and `mediator_id`. It is announced when the registry is added and `deleted` when the registry is deleted.
 
-Each is announced before the gateway first contacts the mediator and followed by `created` or `creation_failed`; a Trust Registry deleted before its record naming the DID is saved reports `creation_failed`. Reconnecting a Trust Registry rebuilds its connection from its stored keys and keeps its DID, so it sends nothing; only a registry that never finished connecting accepts its OOB invitation again, and its new DID is announced as on creation. The first-call repeat for these DIDs needs the directory to list the mediator already: while it has not answered yet, a refused first call fails at once, unlike a Connection Point on a provided mediator. The deletion of a Connection Point record, whether the pairing is deleted, the temporary Connection Point is cleaned up or it expires, sends `deleted`. Not announced are Connection Points stored before `mediator_did` was recorded (there is no backfill, so deleting one sends nothing), the ephemeral DID the gateway makes to query a public Trust Registry it has no stored entry for, and any DID after a restart that interrupts its creation or deletion.
+Each is announced before the gateway first contacts the mediator and followed by `created` or `creation_failed`; a Trust Registry deleted before its record naming the DID is saved reports `creation_failed`. Reconnecting a Trust Registry rebuilds its connection from its stored keys and keeps its DID, so it sends nothing; only a registry that never got a DID is set up again, accepting its OOB invitation or, for an admin DID registry, creating a new DID, and its new DID is announced as on creation. An admin DID registry whose mediator refused its new DID keeps that DID, which is reported `created` when the Failed record naming it is saved, and later reconnects reuse it. The first-call repeat for these DIDs needs the directory to list the mediator already: while it has not answered yet, a refused first call fails at once, unlike a Connection Point on a provided mediator. The deletion of a Connection Point record, whether the pairing is deleted, the temporary Connection Point is cleaned up or it expires, sends `deleted`. Not announced are Connection Points stored before `mediator_did` was recorded (there is no backfill, so deleting one sends nothing), the ephemeral DID the gateway makes to query a public Trust Registry it has no stored entry for, and any DID after a restart that interrupts its creation or deletion.
 
 | `event` | Fires |
 | --- | --- |
@@ -397,6 +453,7 @@ Each is announced before the gateway first contacts the mediator and followed by
   "event": "connection_point.created",
   "event_id": "b4a782b8-f640-41cf-81ef-951898ca0a6f",
   "sequence": 1781000000000001,
+  "occurred_at": "2026-10-20T09:54:18.904121+00:00",
   "timestamp": "2026-10-20T09:54:18.904121+00:00",
   "connection_point": {
     "id": "c0ffee00-1111-4222-8333-444455556666",
@@ -412,7 +469,10 @@ Each is announced before the gateway first contacts the mediator and followed by
 }
 ```
 
-`description` is omitted when empty. `created_at` is present on events built from a stored record
+`occurred_at` is when the event happened, set once when the gateway raises it, and the field to
+use. `timestamp` holds the same value and is kept for receivers that read it. Both, like
+`event_id`, are the same on every retry of the event. `description` is omitted when empty.
+`created_at` is present on events built from a stored record
 (`created`, `connected`, `deleted`) and absent on `creation_started` and `creation_failed`, which
 happen before the record exists. `mediator_did` is stored on the Connection Point when it is
 created, so `deleted` still carries it after the mediator record is removed; a record created
@@ -467,7 +527,7 @@ Guarantees, stated plainly:
 - Within a process an event is delivered at least once while retries last; a retried delivery may
   arrive more than once.
 - Events are retried independently, so their delivery order across events is not guaranteed.
-  Receivers must order by `sequence` (or `timestamp`), be idempotent, and tolerate `created` or `connected`
+  Receivers must order by `sequence` (or `occurred_at`), be idempotent, and tolerate `created` or `connected`
   arriving before `creation_started`.
 - `creation_started` is emitted before the first mediator contact but delivered in the
   background, so it can still reach the receiver after the gateway's first call. A mediator listed

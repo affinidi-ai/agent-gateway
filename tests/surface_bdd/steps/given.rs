@@ -26,10 +26,10 @@ use crate::bdd_support::policies::{
 };
 use crate::world::{
     ApiKeyProviderSourceAuthConfig, ApiKeySourceAuthConfig, CallerKeyFixture, CredentialProviderKind,
-    DelegatedCredentialInjection, JwtSourceAuthConfig, RequestPolicyFixture, SurfaceCredentialDelegationConfig,
-    SurfaceSourceAuthConfig, SurfaceTargetAuthConfig, SurfaceTransitPointConfig, SurfaceWorld,
-    TransitPointHeaderMetadataMappingRow, TransitPointManagedIdentityConfig, mcp_identity_schema_with_field,
-    select_identity_schema_field,
+    DelegatedCredentialInjection, JwtSourceAuthConfig, MIRROR_COLLABORATOR_KEY, RequestPolicyFixture,
+    SurfaceCredentialDelegationConfig, SurfaceSourceAuthConfig, SurfaceTargetAuthConfig, SurfaceTransitPointConfig,
+    SurfaceWorld, TransitPointHeaderMetadataMappingRow, TransitPointManagedIdentityConfig,
+    mcp_identity_schema_with_field, select_identity_schema_field,
 };
 use tracing::log::Level;
 
@@ -1024,6 +1024,17 @@ fn transit_point_routes_to_mcp_server(
     add_transit_point(world, &transit_point, "mcp", &server_name, TargetActorKind::McpServer, None);
 }
 
+#[given(expr = "Transit Point {string} routes to an MCP proxy endpoint backed by REST API {string}")]
+fn transit_point_routes_to_mcp_proxy(
+    world: &mut SurfaceWorld,
+    transit_point: String,
+    rest_api_name: String,
+) {
+    add_transit_point(world, &transit_point, "mcp", &rest_api_name, TargetActorKind::RestApi, None);
+    transit_point_config_mut(world, &transit_point).mcp_proxy =
+        Some(McpProxyTargetFixture::new(&rest_api_name).with_openapi_spec(WEATHER_OPENAPI_SPEC));
+}
+
 fn add_transit_point(
     world: &mut SurfaceWorld,
     alias: &str,
@@ -1340,6 +1351,81 @@ async fn managed_agent_holds_a_transit_token_for_another_surface(
         &token,
         serde_json::json!({ "surface_id": surface_id }),
     ));
+}
+
+#[given("the gateway's transit token key file has been replaced with a new key")]
+fn transit_token_key_file_replaced(world: &mut SurfaceWorld) {
+    let replacement = serde_json::json!({
+        "kid": format!("replaced-{}", hex::encode(rand::random::<[u8; 8]>())),
+        "key": hex::encode(rand::random::<[u8; 32]>()),
+    });
+    replace_transit_token_key_file(world, &replacement.to_string());
+}
+
+#[given("the gateway's transit token key file has been replaced with damaged content")]
+fn transit_token_key_file_damaged(world: &mut SurfaceWorld) {
+    replace_transit_token_key_file(world, "not a transit token key");
+}
+
+/// Replaces the gateway's transit token key file with `content`, staged as an owner-only file
+/// beside it and renamed over it, as an operator replaces the key.
+fn replace_transit_token_key_file(
+    world: &SurfaceWorld,
+    content: &str,
+) {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let vc_keys = world
+        .infra
+        .as_ref()
+        .expect("scenario infra must exist")
+        ._temp_dir
+        .path()
+        .join("_storage/vc_keys");
+    let key_file = vc_keys.join("transit_token_key.json");
+    let staged = vc_keys.join("transit_token_key.json.new");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&staged)
+        .expect("stage the replacement transit token key");
+    file.write_all(content.as_bytes())
+        .expect("write the replacement transit token key");
+    file.sync_all()
+        .expect("flush the replacement transit token key");
+    std::fs::rename(&staged, &key_file).expect("replace the transit token key file");
+}
+
+#[given(expr = "managed agent {string} holds its transit token signed again with the key on disk")]
+fn managed_agent_holds_its_transit_token_signed_again(
+    world: &mut SurfaceWorld,
+    agent_name: String,
+) {
+    world
+        .actors
+        .expect_target_kind(&agent_name, TargetActorKind::ManagedAgent);
+    let token = world
+        .transit_token
+        .clone()
+        .expect("the managed agent must hold a transit token");
+    world.transit_token = Some(crate::steps::when::reissued_transit_token(world, &token, serde_json::json!({})));
+}
+
+#[given(expr = "Transit Point {string} has refused managed agent {string}'s transit token")]
+async fn transit_point_has_refused_the_transit_token(
+    world: &mut SurfaceWorld,
+    transit_point: String,
+    agent_name: String,
+) {
+    crate::steps::when::ask_for_tools_through_transit_point_with_its_token(world, &agent_name, &transit_point).await;
+    let status = world
+        .caller_response
+        .as_ref()
+        .expect("the Transit Point must answer")
+        .status;
+    assert_eq!(status, 401, "Transit Point {transit_point:?} must refuse the transit token first");
 }
 
 #[given(expr = "managed agent {string} holds a transit token whose signature was altered")]
@@ -2470,6 +2556,33 @@ fn a2a_proxy_is_disabled(
         .a2a_proxy_target = Some(proxy.with_disabled());
 }
 
+#[given(regex = r#"^surface "([^"]+)" has a response policy that (allows|denies) every response$"#)]
+fn surface_has_every_response_policy(
+    world: &mut SurfaceWorld,
+    surface_name: String,
+    decision: String,
+) {
+    assert_eq!(
+        world
+            .surface_config
+            .surface_name
+            .as_deref(),
+        Some(surface_name.as_str()),
+        "the response policy must be set on the configured surface"
+    );
+    let rego = match decision.as_str() {
+        "allows" => "package surface.policy\n\ndefault allow := true\n",
+        _ => "package surface.policy\n\ndefault allow := false\n",
+    };
+    world
+        .surface_config
+        .response_policy = Some(RequestPolicyFixture::new(
+        format!("bdd-{decision}-every-response"),
+        "BDD response policy",
+        rego.to_string(),
+    ));
+}
+
 #[given(expr = "non-A2A managed agent {string} does not answer before the proxy timeout")]
 fn non_a2a_managed_agent_does_not_answer_before_proxy_timeout(
     world: &mut SurfaceWorld,
@@ -3278,8 +3391,29 @@ fn target_credential_provider_authenticates_its_client(
     world: &mut SurfaceWorld,
     wording: String,
 ) {
-    jwt_bearer_target_auth_provider(world).client_authentication =
-        Some(TargetAuthClientAuthentication::from_wording(&wording));
+    let provider = target_auth_provider(world);
+    assert_ne!(
+        provider.grant,
+        TargetAuthProviderGrant::AuthorizationCode,
+        "a JWT Bearer or client credentials provider sets the client authentication of its token requests"
+    );
+    provider.client_authentication = Some(TargetAuthClientAuthentication::from_wording(&wording));
+}
+
+#[given(expr = "OAuth provider {string} authenticates its client with {string}")]
+fn oauth_provider_authenticates_its_client(
+    world: &mut SurfaceWorld,
+    provider: String,
+    wording: String,
+) {
+    assert_eq!(
+        delegation_config_mut(world).provider_id,
+        provider,
+        "the client authentication is set only on the surface's own OAuth provider"
+    );
+    world
+        .surface_config
+        .oauth_client_authentication = Some(TargetAuthClientAuthentication::from_wording(&wording));
 }
 
 #[given("the credential provider is refusing token requests")]
@@ -3432,6 +3566,16 @@ fn surface_has_mcp_inbound_identity(world: &mut SurfaceWorld) {
         .mcp_inbound_identity = true;
 }
 
+#[given(expr = "the surface gives its managed agent the static DID {string}")]
+fn surface_gives_managed_agent_static_did(
+    world: &mut SurfaceWorld,
+    did: String,
+) {
+    world
+        .surface_config
+        .protected_static_did = Some(did);
+}
+
 #[given("the surface has an explicit inbound identity slot for MCP with strip raw metadata enabled")]
 fn surface_has_mcp_inbound_identity_strip_raw(world: &mut SurfaceWorld) {
     world
@@ -3492,6 +3636,23 @@ fn role_is_granted(
         .surface_config
         .rbac_permissions
         .push((feature, role));
+}
+
+#[given("rbac.json is not valid JSON")]
+fn rbac_json_is_not_valid_json(world: &mut SurfaceWorld) {
+    world
+        .surface_config
+        .rbac_file_text = Some("{ not json".to_string());
+    world
+        .surface_config
+        .keeps_gateway_log = true;
+}
+
+#[given("there is no rbac.json")]
+fn there_is_no_rbac_json(world: &mut SurfaceWorld) {
+    world
+        .surface_config
+        .keeps_gateway_log = true;
 }
 
 #[given(expr = "operator {string} has the {string} role")]
@@ -3564,19 +3725,24 @@ async fn vp_audit_log_keeps_every_audit_event(world: &mut SurfaceWorld) {
     }
 }
 
-#[given(expr = "the VP Audit Log keeps only audit event {string}")]
-async fn vp_audit_log_keeps_only_audit_event(
+/// `events` is a comma-separated list of audit event names.
+#[given(expr = "the VP Audit Log keeps only audit events {string}")]
+async fn vp_audit_log_keeps_only_audit_events(
     world: &mut SurfaceWorld,
-    event: String,
+    events: String,
 ) {
+    let names: Vec<&str> = events
+        .split(',')
+        .map(str::trim)
+        .collect();
     crate::steps::when::ensure_admin_session(world).await;
     world
         .admin_client
         .as_ref()
         .expect("admin client must exist")
-        .keep_only_audit_events(&[event.as_str()])
+        .keep_only_audit_events(&names)
         .await
-        .unwrap_or_else(|error| panic!("the VP Audit Log must keep only {event}: {error:#}"));
+        .unwrap_or_else(|error| panic!("the VP Audit Log must keep only {names:?}: {error:#}"));
 }
 
 /// The live VP Audit Log of the running gateway: beside its logs when the
@@ -3777,6 +3943,19 @@ fn named_mcp_surface_targeting_mock(
         .actors
         .record_surface_id(&surface_name, "bdd-surface");
     configure_mcp_surface_protocol(world);
+}
+
+#[given(expr = "MCP server {string} is unreachable")]
+fn mcp_server_is_unreachable(
+    world: &mut SurfaceWorld,
+    server_name: String,
+) {
+    world
+        .actors
+        .expect_target_kind(&server_name, TargetActorKind::McpServer);
+    world
+        .surface_config
+        .override_target_url = Some("http://127.0.0.1:1".to_string());
 }
 
 #[given(expr = "REST API {string} exposes a Weather OpenAPI")]
@@ -4324,12 +4503,26 @@ fn surface_injects_delegated_credentials_as_header(
 }
 
 #[given(expr = "the surface injects delegated credentials from OAuth provider {string} into MCP metadata key {string}")]
+#[given(
+    expr = "the surface injects delegated credentials from API-key provider {string} into MCP metadata key {string}"
+)]
 fn surface_injects_delegated_credentials_into_meta(
     world: &mut SurfaceWorld,
     _provider: String,
     field: String,
 ) {
     delegation_config_mut(world).inject_as = DelegatedCredentialInjection::Meta { field };
+}
+
+#[given(expr = "the surface mirrors every request to MCP server {string}")]
+fn surface_mirrors_every_request_to_mcp_server(
+    world: &mut SurfaceWorld,
+    server_name: String,
+) {
+    world
+        .actors
+        .register_target_with_key(&server_name, TargetActorKind::McpServer, MIRROR_COLLABORATOR_KEY);
+    world.register_collaborator(MIRROR_COLLABORATOR_KEY, &server_name, TargetActorKind::McpServer);
 }
 
 #[given(expr = "the surface admits {int} request(s) per minute")]

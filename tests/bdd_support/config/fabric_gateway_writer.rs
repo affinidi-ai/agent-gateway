@@ -12,9 +12,10 @@ use std::path::Path;
 use crate::bdd_support::config::DEFAULT_HEADER_METADATA_EXTENSION_URI;
 use crate::bdd_support::config::agent_surface::AgentSurfaceFixture;
 use crate::bdd_support::config::config_tree::{
-    GatewayBootstrapFixture, PolicyDefinitionFixture, SecretFixture, write_gateway_config_tree,
+    CredentialProviderFixture, GatewayBootstrapFixture, PolicyDefinitionFixture, SecretFixture,
+    write_gateway_config_tree,
 };
-use crate::bdd_support::config::fabric_surface_fixture::{SourceAuthSpec, SurfaceSpec};
+use crate::bdd_support::config::fabric_surface_fixture::{ServiceCredentialSpec, SourceAuthSpec, SurfaceSpec};
 use crate::bdd_support::config::gateway_bootstrap::GatewayBootstrapSurface;
 use crate::bdd_support::config::modern_consent;
 use crate::bdd_support::config::policy_definitions::{
@@ -25,6 +26,32 @@ use crate::bdd_support::config::source_auth::api_key_source_auth_method_json;
 use crate::bdd_support::config::target_auth::{
     TARGET_AUTH_PROVIDER_ID, credential_provider_target_auth_json, static_secret_target_auth_json,
 };
+
+const A2A_PROXY_DIRECT_LINE_SECRET_VALUE: &str = "g2g-bdd-direct-line-secret-value";
+
+/// The issuer of the JWTs callers present to an Access Point with `caller_jwt_audience`.
+pub const CALLER_JWT_ISSUER: &str = "https://callers.g2g-bdd.example";
+
+const CALLER_JWT_STRATEGY_ID: &str = "g2g-bdd-callers";
+
+/// The verification strategy for [`CALLER_JWT_ISSUER`], holding the shared BDD key.
+fn write_caller_jwt_strategy(base_dir: &Path) {
+    let strategies_dir = base_dir.join("_storage/jwt_verification_strategies");
+    std::fs::create_dir_all(&strategies_dir).unwrap();
+    let strategy = serde_json::json!({
+        "id": CALLER_JWT_STRATEGY_ID,
+        "name": "g2g BDD callers",
+        "expected_issuer": CALLER_JWT_ISSUER,
+        "jwks_source": { "type": "static", "jwks": [crate::bdd_support::jwt::public_jwk()] },
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+    });
+    std::fs::write(
+        strategies_dir.join(format!("{CALLER_JWT_STRATEGY_ID}.json")),
+        serde_json::to_string_pretty(&strategy).unwrap(),
+    )
+    .unwrap();
+}
 
 /// Write the full config tree for one gateway listening on `gateway_port` and
 /// exposing `surfaces`.
@@ -67,15 +94,35 @@ pub fn write_fabric_gateway_config(
                 .mcp_proxies
                 .insert(proxy.proxy_id.clone(), proxy.clone());
         }
+        if let Some(proxy) = &surface.a2a_proxy {
+            config_tree
+                .a2a_proxies
+                .insert(proxy.proxy_id.clone(), proxy.clone());
+        }
         if let Some(provider) = &surface.target_auth_provider {
             let replaced = config_tree
                 .credential_providers
                 .insert(TARGET_AUTH_PROVIDER_ID.to_string(), target_auth_provider_fixture(provider));
             assert!(replaced.is_none(), "only one surface per gateway may authenticate with the credential provider");
         }
+        if let Some(service) = &surface.service_credential {
+            config_tree
+                .credential_providers
+                .insert(service.provider_id.clone(), service_credential_provider_fixture(service));
+        }
     }
 
     write_gateway_config_tree(base_dir, &config_tree, true);
+    if surfaces
+        .iter()
+        .any(|surface| {
+            surface
+                .caller_jwt_audience
+                .is_some()
+        })
+    {
+        write_caller_jwt_strategy(base_dir);
+    }
 }
 
 /// Deterministic policy-definition id derived from the surface id.
@@ -118,7 +165,46 @@ fn secret_fixtures(surface: &SurfaceSpec) -> Vec<SecretFixture> {
     if let Some(provider) = &surface.target_auth_provider {
         secrets.extend(target_auth_provider_secrets(provider));
     }
+    if let Some(service) = &surface.service_credential {
+        secrets.push(SecretFixture::new(service_credential_secret_id(service), SERVICE_CREDENTIAL_VALUE));
+    }
+    if let Some(proxy) = &surface.a2a_proxy {
+        secrets.push(SecretFixture::new(&proxy.secret_id, A2A_PROXY_DIRECT_LINE_SECRET_VALUE));
+    }
     secrets
+}
+
+/// The API key a service credential provider sends to the Target.
+pub const SERVICE_CREDENTIAL_VALUE: &str = "bdd-service-api-key";
+
+fn service_credential_secret_id(service: &ServiceCredentialSpec) -> String {
+    format!("{}-api-key", service.provider_id)
+}
+
+fn service_credential_provider_fixture(service: &ServiceCredentialSpec) -> CredentialProviderFixture {
+    let now = chrono::Utc::now();
+    CredentialProviderFixture {
+        id: service.provider_id.clone(),
+        tenant_id: None,
+        name: service.provider_id.clone(),
+        provider_id: service.provider_id.clone(),
+        provider_type: "api_key".to_string(),
+        authorization_endpoint: None,
+        token_endpoint: None,
+        client_id_secret_ref: None,
+        client_secret_secret_ref: None,
+        default_scopes: Vec::new(),
+        callback_path: String::new(),
+        callback_url: None,
+        token_refresh_enabled: false,
+        api_key_secret_ref: Some(service_credential_secret_id(service)),
+        authorization_response_issuer: None,
+        max_consent_age_secs: None,
+        jwt_settings: None,
+        consent_confirmation: None,
+        created_at: now,
+        updated_at: now,
+    }
 }
 
 fn policy_fixtures(surface: &SurfaceSpec) -> Vec<PolicyDefinitionFixture> {
@@ -175,6 +261,13 @@ fn build_surface_fixture(
         let SourceAuthSpec::ApiKey { header_name, secret_id, .. } = source_auth;
         fixture = fixture.with_caller_auth_method(api_key_source_auth_method_json(header_name, secret_id));
     }
+    if let Some(audience) = &surface.caller_jwt_audience {
+        fixture = fixture.with_caller_auth_method(serde_json::json!({
+            "type": "jwt_bearer",
+            "jwt_verification_strategy_id": CALLER_JWT_STRATEGY_ID,
+            "audiences": [audience],
+        }));
+    }
     if surface.legacy_access_point {
         fixture = fixture.with_legacy_access_point();
     }
@@ -215,6 +308,9 @@ fn build_surface_fixture(
     if let Some(proxy) = &surface.mcp_proxy {
         fixture = fixture.with_mcp_proxy_id(proxy.proxy_id.clone());
     }
+    if let Some(proxy) = &surface.a2a_proxy {
+        fixture = fixture.with_a2a_proxy_id(proxy.proxy_id.clone());
+    }
     if surface.protocol == "mcp" {
         // An MCP endpoint checks Origin, so it accepts the gateway's own
         // origin under both loopback names callers use.
@@ -235,6 +331,15 @@ fn build_surface_fixture(
                 "inbound",
                 serde_json::json!({ "type": "static", "did": modern_consent::CALLER_AGENT_DID }),
             );
+    }
+    if let Some(service) = &surface.service_credential {
+        fixture = fixture.with_outbound_credential(serde_json::json!({
+            "credential_provider_id": service.provider_id,
+            "scopes": [],
+            "required_for": "all",
+            "consent_mode": "on_demand",
+            "inject_as": { "type": "custom_header", "name": service.header_name, "format": "{value}" },
+        }));
     }
     if let Some(target_auth) = &surface.target_auth {
         fixture = fixture.with_target_auth(static_secret_target_auth_json(
@@ -278,6 +383,22 @@ fn build_surface_fixture(
                 // into its outbound request when its own inject_vp is on.
                 if surface.managed_identity {
                     point["identity_injection"] = serde_json::json!({ "inject_vp": true });
+                }
+                if !tp
+                    .bound_caller_claims
+                    .is_empty()
+                {
+                    point["workload_binding"] = serde_json::json!({
+                        "enabled": true,
+                        "caller_source": "transit_token",
+                        "caller_context_fields": tp.bound_caller_claims,
+                    });
+                    if surface.managed_identity {
+                        point["managed_identity"] =
+                            crate::bdd_support::config::managed_identity::transit_point_managed_identity_json(
+                                &crate::bdd_support::config::managed_identity::default_identity_payload_schema(),
+                            );
+                    }
                 }
                 // Pin a `fabric://` Transit Point to the gateway's outbound
                 // listener, as the dashboard persists it.

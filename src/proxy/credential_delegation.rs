@@ -888,168 +888,127 @@ pub async fn resolve_delegation_credentials(
                     "Delegation token expired — attempting refresh"
                 );
 
-                // Load provider to get token endpoint
-                match provider_store
-                    .get(&binding.credential_provider_id)
-                    .await
+                match oauth::refresh_access_token(
+                    &provider,
+                    token
+                        .refresh_token
+                        .as_deref()
+                        .unwrap_or_default(),
+                    secrets_store,
+                )
+                .await
                 {
-                    Ok(Some(provider)) => {
-                        match oauth::refresh_access_token(
-                            &provider,
-                            token
-                                .refresh_token
-                                .as_deref()
-                                .unwrap_or_default(),
-                            secrets_store,
-                        )
-                        .await
-                        {
-                            Ok(oauth::RefreshedToken {
-                                response: refreshed,
-                                insecure_endpoint,
-                            }) => {
-                                token.access_token = refreshed.access_token.clone();
-                                if let Some(rt) = &refreshed.refresh_token {
-                                    token.refresh_token = Some(rt.clone());
-                                }
-                                if let Some(exp) = refreshed.expires_in {
-                                    token.expires_at = Some(chrono::Utc::now() + chrono::Duration::seconds(exp));
-                                }
-                                token = match vault_store
-                                    .update(token)
-                                    .await
-                                {
-                                    Ok(stored) => stored,
-                                    Err(error) => {
-                                        results.push(refreshed_token_rejected(
-                                            binding,
-                                            &provider,
-                                            &error,
-                                            surface_variant,
-                                        ));
-                                        continue;
-                                    }
-                                };
-                                if let Err(e) = vault_store
-                                    .mark_used(&token.id)
-                                    .await
-                                {
-                                    warn!(
-                                        target: "credential_delegation",
-                                        surface_variant,
-                                        token_id = %token.id,
-                                        error = %e,
-                                        "Failed to mark refreshed token as used"
-                                    );
-                                }
-
-                                info!(
-                                    target: "credential_delegation",
-                                    surface_variant,
-                                    surface_id = %channel_id,
-                                    provider_id = %binding.credential_provider_id,
-                                    "Token refreshed successfully"
-                                );
-
-                                let refresh_detail = if insecure_endpoint {
-                                    INSECURE_TOKEN_ENDPOINT_DETAIL
-                                } else {
-                                    ""
-                                };
-
-                                // Logged: token refreshed
-                                audit::emit("token_refreshed", || {
-                                    let mut evt = audit::audit_event(
-                                        DelegationAuditAction::TokenRefreshed,
-                                        Some(agent_did),
-                                        Some(user_identity_hash),
-                                        Some(&binding.credential_provider_id),
-                                        Some(channel_id),
-                                    );
-                                    evt.token_id = Some(token.id.clone());
-                                    evt.via_fabric = via_fabric;
-                                    enrich_audit_event(&mut evt, audit_ctx, binding, Some(&provider.name));
-                                    evt
-                                });
-
-                                audit::emit("token_injected", || {
-                                    let mut evt = audit::audit_event(
-                                        DelegationAuditAction::TokenInjected,
-                                        Some(agent_did),
-                                        Some(user_identity_hash),
-                                        Some(&binding.credential_provider_id),
-                                        Some(channel_id),
-                                    );
-                                    evt.token_id = Some(token.id.clone());
-                                    evt.via_fabric = via_fabric;
-                                    evt.detail = Some(format!("after_refresh{refresh_detail}"));
-                                    enrich_audit_event(&mut evt, audit_ctx, binding, Some(&provider.name));
-                                    evt
-                                });
-
-                                let headers = build_injection_headers(&binding.inject_as, &token.access_token);
-                                results.push(DelegationResolution::new(
-                                    binding,
-                                    Some(&provider.name),
-                                    DelegationActionOutcome::TokenRefreshed,
-                                    None,
-                                    DelegationLookupResult::Inject(headers),
-                                ));
-                            }
-                            Err(e) => {
-                                warn!(
-                                    target: "credential_delegation",
-                                    surface_variant,
-                                    surface_id = %channel_id,
-                                    provider_id = %binding.credential_provider_id,
-                                    error = %e,
-                                    "Token refresh failed — requesting new consent"
-                                );
-                                // Logged: refresh failed
-                                audit::emit("refresh_failed", || {
-                                    let mut evt = audit::audit_event(
-                                        DelegationAuditAction::RefreshFailed,
-                                        Some(agent_did),
-                                        Some(user_identity_hash),
-                                        Some(&binding.credential_provider_id),
-                                        Some(channel_id),
-                                    );
-                                    evt.via_fabric = via_fabric;
-                                    evt.detail = Some(e.to_string());
-                                    enrich_audit_event(&mut evt, audit_ctx, binding, Some(&provider.name));
-                                    evt
-                                });
-                                // Fall through to consent_required
-                                let cr = build_consent_required(
-                                    binding,
-                                    user_identity_hash,
-                                    agent_did,
-                                    channel_id,
-                                    consent_caller,
-                                    provider_store,
-                                    secrets_store,
-                                    gateway_base_url,
-                                    surface_variant,
-                                    ask,
-                                )
-                                .await;
-                                results.push(DelegationResolution::new(
-                                    binding,
-                                    Some(&provider.name),
-                                    DelegationActionOutcome::RefreshFailed,
-                                    Some(e.to_string()),
-                                    cr,
-                                ));
-                            }
+                    Ok(oauth::RefreshedToken {
+                        response: refreshed,
+                        insecure_endpoint,
+                    }) => {
+                        token.access_token = refreshed.access_token.clone();
+                        if let Some(rt) = &refreshed.refresh_token {
+                            token.refresh_token = Some(rt.clone());
                         }
+                        if let Some(exp) = refreshed.expires_in {
+                            token.expires_at = Some(chrono::Utc::now() + chrono::Duration::seconds(exp));
+                        }
+                        token = match vault_store
+                            .update(token)
+                            .await
+                        {
+                            Ok(stored) => stored,
+                            Err(error) => {
+                                results.push(refreshed_token_rejected(binding, &provider, &error, surface_variant));
+                                continue;
+                            }
+                        };
+                        if let Err(e) = vault_store
+                            .mark_used(&token.id)
+                            .await
+                        {
+                            warn!(
+                                target: "credential_delegation",
+                                surface_variant,
+                                token_id = %token.id,
+                                error = %e,
+                                "Failed to mark refreshed token as used"
+                            );
+                        }
+
+                        info!(
+                            target: "credential_delegation",
+                            surface_variant,
+                            surface_id = %channel_id,
+                            provider_id = %binding.credential_provider_id,
+                            "Token refreshed successfully"
+                        );
+
+                        let refresh_detail = if insecure_endpoint {
+                            INSECURE_TOKEN_ENDPOINT_DETAIL
+                        } else {
+                            ""
+                        };
+
+                        // Logged: token refreshed
+                        audit::emit("token_refreshed", || {
+                            let mut evt = audit::audit_event(
+                                DelegationAuditAction::TokenRefreshed,
+                                Some(agent_did),
+                                Some(user_identity_hash),
+                                Some(&binding.credential_provider_id),
+                                Some(channel_id),
+                            );
+                            evt.token_id = Some(token.id.clone());
+                            evt.via_fabric = via_fabric;
+                            enrich_audit_event(&mut evt, audit_ctx, binding, Some(&provider.name));
+                            evt
+                        });
+
+                        audit::emit("token_injected", || {
+                            let mut evt = audit::audit_event(
+                                DelegationAuditAction::TokenInjected,
+                                Some(agent_did),
+                                Some(user_identity_hash),
+                                Some(&binding.credential_provider_id),
+                                Some(channel_id),
+                            );
+                            evt.token_id = Some(token.id.clone());
+                            evt.via_fabric = via_fabric;
+                            evt.detail = Some(format!("after_refresh{refresh_detail}"));
+                            enrich_audit_event(&mut evt, audit_ctx, binding, Some(&provider.name));
+                            evt
+                        });
+
+                        let headers = build_injection_headers(&binding.inject_as, &token.access_token);
+                        results.push(DelegationResolution::new(
+                            binding,
+                            Some(&provider.name),
+                            DelegationActionOutcome::TokenRefreshed,
+                            None,
+                            DelegationLookupResult::Inject(headers),
+                        ));
                     }
-                    _ => {
+                    Err(e) => {
                         warn!(
                             target: "credential_delegation",
                             surface_variant,
+                            surface_id = %channel_id,
                             provider_id = %binding.credential_provider_id,
-                            "Cannot refresh — credential provider not found"
+                            error = %e,
+                            "Token refresh failed — requesting new consent"
                         );
+                        // Logged: refresh failed
+                        audit::emit("refresh_failed", || {
+                            let mut evt = audit::audit_event(
+                                DelegationAuditAction::RefreshFailed,
+                                Some(agent_did),
+                                Some(user_identity_hash),
+                                Some(&binding.credential_provider_id),
+                                Some(channel_id),
+                            );
+                            evt.via_fabric = via_fabric;
+                            evt.detail = Some(e.to_string());
+                            enrich_audit_event(&mut evt, audit_ctx, binding, Some(&provider.name));
+                            evt
+                        });
+                        // Fall through to consent_required
                         let cr = build_consent_required(
                             binding,
                             user_identity_hash,
@@ -1067,7 +1026,7 @@ pub async fn resolve_delegation_credentials(
                             binding,
                             Some(&provider.name),
                             DelegationActionOutcome::RefreshFailed,
-                            Some("provider_missing_for_refresh".to_string()),
+                            Some(e.to_string()),
                             cr,
                         ));
                     }
@@ -1324,6 +1283,167 @@ pub fn inject_delegated_credential_into_mcp_meta(
     let metadata = crate::mcp::meta::metadata_mut(&mut json_body, context, crate::mcp::meta::McpMetaTarget::Params)?;
     metadata.insert(field.to_string(), serde_json::Value::String(access_token.to_string()));
     Ok(serde_json::to_vec(&json_body)?)
+}
+
+/// `body` without the `_meta` `fields` a delegated credential is injected into, for a copy
+/// of the request that must carry no credential, such as a mirrored one. A body that is not
+/// JSON, or has none of the fields, is returned unchanged.
+pub fn without_delegated_credentials_in_mcp_meta(
+    body: &bytes::Bytes,
+    fields: &[&str],
+) -> bytes::Bytes {
+    if fields.is_empty() {
+        return body.clone();
+    }
+    let Ok(mut json_body) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return body.clone();
+    };
+    let original = json_body.clone();
+    for field in fields {
+        crate::mcp::meta::remove_metadata_key(&mut json_body, field);
+    }
+    if json_body == original {
+        body.clone()
+    } else {
+        bytes::Bytes::from(json_body.to_string())
+    }
+}
+
+/// `body` without any `_meta` object, for a copy of a request whose delegated `_meta` fields
+/// are not known. A body that is not JSON, or has no `_meta`, is returned unchanged.
+fn without_mcp_meta(body: &bytes::Bytes) -> bytes::Bytes {
+    let Ok(mut json_body) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return body.clone();
+    };
+    let mut removed = false;
+    for path in ["", "/params", "/result"] {
+        if let Some(container) = json_body
+            .pointer_mut(path)
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            removed |= container
+                .remove("_meta")
+                .is_some();
+        }
+    }
+    if removed {
+        bytes::Bytes::from(json_body.to_string())
+    } else {
+        body.clone()
+    }
+}
+
+/// The body a surface's traffic mirror is sent for `body`: without the `_meta` field of any
+/// delegated credential binding of the Access Point Target that injects into `_meta`, whoever
+/// set it, nor any `_meta` field `sender` holds as carrying a delegated credential
+/// ([`sender_delegated_meta_fields`]); without any `_meta` at all when it holds every one.
+pub fn mirror_body(
+    surface: &crate::config::agent_surface::AgentSurface,
+    body: &bytes::Bytes,
+    sender: &SenderDelegatedMeta,
+) -> bytes::Bytes {
+    let sender_fields = match sender {
+        SenderDelegatedMeta::Every => return without_mcp_meta(body),
+        SenderDelegatedMeta::Fields(fields) => fields,
+    };
+    let fields: Vec<&str> = surface
+        .agent_keyed_outbound_credentials()
+        .filter_map(|binding| match &binding.inject_as {
+            crate::config::types::CredentialInjection::Meta { field } => Some(field.as_str()),
+            _ => None,
+        })
+        .chain(
+            sender_fields
+                .iter()
+                .map(String::as_str),
+        )
+        .collect();
+    without_delegated_credentials_in_mcp_meta(body, &fields)
+}
+
+/// Whether `body` carries a `_meta` field a delegated credential goes into: one a binding of the
+/// Access Point Target injects into, whoever set it, or one `sender` holds as carrying one.
+pub fn carries_delegated_meta_field(
+    surface: &crate::config::agent_surface::AgentSurface,
+    body: &bytes::Bytes,
+    sender: &SenderDelegatedMeta,
+) -> bool {
+    mirror_body(surface, body, sender) != *body
+}
+
+/// The top-level `forward-request` field a sending gateway lists, in a Fabric request, the
+/// `_meta` fields it put a delegated credential into.
+pub const DELEGATED_META_FIELDS: &str = "delegated_meta_fields";
+
+/// The most `_meta` fields [`sender_delegated_meta_fields`] reads from one request; a longer
+/// list is held as naming every field. A sender names one field per binding that injected
+/// into `_meta`, so a real list is far shorter.
+const MAX_SENDER_DELEGATED_META_FIELDS: usize = 256;
+
+/// The `_meta` fields a sending gateway put a delegated credential into, as a receiving
+/// gateway reads them ([`sender_delegated_meta_fields`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SenderDelegatedMeta {
+    /// Exactly these fields, the empty name among them when the sender named it.
+    Fields(Vec<String>),
+    /// The sender's list could not be read whole, so every `_meta` field is held as carrying a
+    /// delegated credential.
+    Every,
+}
+
+impl SenderDelegatedMeta {
+    /// No field: the sender named none, or the request came from no sending gateway.
+    pub const NONE: Self = Self::Fields(Vec::new());
+}
+
+/// The `_meta` fields a sending gateway says, in a received Fabric `forward-request` body, it
+/// put a delegated credential into ([`DELEGATED_META_FIELDS`]): every name, the empty one
+/// included, or none when the field is absent. A list that cannot be read whole (not an
+/// array, an entry that is not a string, or more than [`MAX_SENDER_DELEGATED_META_FIELDS`]
+/// entries) is held as [`SenderDelegatedMeta::Every`], never cut short.
+pub fn sender_delegated_meta_fields(forward_request: &serde_json::Value) -> SenderDelegatedMeta {
+    sender_named(forward_request, DELEGATED_META_FIELDS)
+}
+
+/// The top-level `forward-request` field a sending gateway lists, in a Fabric request, the
+/// headers it put a delegated credential in.
+pub const DELEGATED_HEADER_NAMES: &str = "delegated_header_names";
+
+/// Whether a sending gateway says, in a received Fabric `forward-request` body, it put a
+/// delegated credential into the request: it names a `_meta` field
+/// ([`DELEGATED_META_FIELDS`]) or a header ([`DELEGATED_HEADER_NAMES`]), or lists either in a
+/// way that cannot be read whole, read as [`sender_delegated_meta_fields`] reads its list.
+pub fn sender_named_delegated_credential(forward_request: &serde_json::Value) -> bool {
+    [DELEGATED_META_FIELDS, DELEGATED_HEADER_NAMES]
+        .into_iter()
+        .any(|key| sender_named(forward_request, key) != SenderDelegatedMeta::NONE)
+}
+
+/// The names a sending gateway lists under `key`: every name, or [`SenderDelegatedMeta::Every`]
+/// for a list that is not an array, has an entry that is not a string, or has more than
+/// [`MAX_SENDER_DELEGATED_META_FIELDS`] entries.
+fn sender_named(
+    forward_request: &serde_json::Value,
+    key: &str,
+) -> SenderDelegatedMeta {
+    let Some(named) = forward_request.get(key) else {
+        return SenderDelegatedMeta::NONE;
+    };
+    let Some(entries) = named
+        .as_array()
+        .filter(|entries| entries.len() <= MAX_SENDER_DELEGATED_META_FIELDS)
+    else {
+        return SenderDelegatedMeta::Every;
+    };
+    entries
+        .iter()
+        .map(|entry| {
+            entry
+                .as_str()
+                .map(str::to_string)
+        })
+        .collect::<Option<Vec<_>>>()
+        .map_or(SenderDelegatedMeta::Every, SenderDelegatedMeta::Fields)
 }
 
 /// Why a binding with no stored credential is refused without asking for
@@ -2071,6 +2191,112 @@ mod tests {
     }
 
     #[test]
+    fn without_delegated_credentials_in_mcp_meta_removes_only_the_credential_fields() {
+        let body = bytes::Bytes::from_static(
+            br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"schedule_meeting","_meta":{"calendar":"bdd-token","maps":"bdd-maps-token","region":"eu"}}}"#,
+        );
+
+        let stripped = super::without_delegated_credentials_in_mcp_meta(&body, &["calendar", "maps"]);
+        let parsed: serde_json::Value = serde_json::from_slice(&stripped).expect("valid JSON");
+
+        assert_eq!(parsed["params"]["_meta"], serde_json::json!({ "region": "eu" }));
+        assert_eq!(parsed["params"]["name"].as_str(), Some("schedule_meeting"));
+    }
+
+    #[test]
+    fn sender_delegated_meta_fields_reads_every_named_field_the_empty_name_included() {
+        use super::SenderDelegatedMeta;
+        use serde_json::json;
+        assert_eq!(
+            super::sender_delegated_meta_fields(&json!({"delegated_meta_fields": ["calendar", "", "maps"]})),
+            SenderDelegatedMeta::Fields(vec!["calendar".into(), String::new(), "maps".into()])
+        );
+        for none in [json!({}), json!({"delegated_meta_fields": []})] {
+            assert_eq!(super::sender_delegated_meta_fields(&none), SenderDelegatedMeta::NONE, "{none}");
+        }
+        let bound: Vec<String> = (0..super::MAX_SENDER_DELEGATED_META_FIELDS)
+            .map(|index| format!("field-{index}"))
+            .collect();
+        assert_eq!(
+            super::sender_delegated_meta_fields(&json!({ "delegated_meta_fields": bound.clone() })),
+            SenderDelegatedMeta::Fields(bound)
+        );
+    }
+
+    #[test]
+    fn sender_delegated_meta_fields_holds_every_field_when_the_list_cannot_be_read_whole() {
+        use super::SenderDelegatedMeta;
+        use serde_json::json;
+        let over: Vec<String> = (0..=super::MAX_SENDER_DELEGATED_META_FIELDS)
+            .map(|index| format!("field-{index}"))
+            .collect();
+        for unreadable in [
+            json!({ "delegated_meta_fields": over }),
+            json!({"delegated_meta_fields": ["calendar", 7]}),
+            json!({"delegated_meta_fields": ["calendar", null]}),
+            json!({"delegated_meta_fields": "calendar"}),
+            json!({"delegated_meta_fields": {}}),
+            json!({"delegated_meta_fields": null}),
+        ] {
+            assert_eq!(super::sender_delegated_meta_fields(&unreadable), SenderDelegatedMeta::Every, "{unreadable}");
+        }
+    }
+
+    #[test]
+    fn a_sender_names_a_delegated_credential_by_a_meta_field_a_header_or_an_unreadable_list() {
+        use serde_json::json;
+        let over: Vec<String> = (0..=super::MAX_SENDER_DELEGATED_META_FIELDS)
+            .map(|index| format!("x-header-{index}"))
+            .collect();
+        for named in [
+            json!({"delegated_meta_fields": ["calendar"]}),
+            json!({"delegated_header_names": ["x-partner-grant"]}),
+            json!({"delegated_header_names": [""]}),
+            json!({"delegated_header_names": "x-partner-grant"}),
+            json!({"delegated_header_names": ["x-partner-grant", 7]}),
+            json!({ "delegated_header_names": over }),
+            json!({"delegated_meta_fields": null}),
+        ] {
+            assert!(super::sender_named_delegated_credential(&named), "{named}");
+        }
+        for none in [json!({}), json!({"delegated_meta_fields": [], "delegated_header_names": []})] {
+            assert!(!super::sender_named_delegated_credential(&none), "{none}");
+        }
+    }
+
+    #[test]
+    fn a_mirror_body_drops_the_empty_named_field_and_every_field_when_held_whole() {
+        use super::SenderDelegatedMeta;
+        let surface = crate::config::agent_surface::AgentSurface::default();
+        let body = bytes::Bytes::from_static(br#"{"params": {"name": "t", "_meta": {"": "grant", "trace": "kept"}}}"#);
+
+        let named = super::mirror_body(&surface, &body, &SenderDelegatedMeta::Fields(vec![String::new()]));
+        let named: serde_json::Value = serde_json::from_slice(&named).expect("valid JSON");
+        assert_eq!(named["params"]["_meta"], serde_json::json!({ "trace": "kept" }));
+
+        let every = super::mirror_body(&surface, &body, &SenderDelegatedMeta::Every);
+        let every: serde_json::Value = serde_json::from_slice(&every).expect("valid JSON");
+        assert_eq!(every["params"], serde_json::json!({ "name": "t" }));
+
+        assert!(super::carries_delegated_meta_field(&surface, &body, &SenderDelegatedMeta::Every));
+        let without_meta = bytes::Bytes::from_static(br#"{"params": {"name": "t"}}"#);
+        assert!(!super::carries_delegated_meta_field(&surface, &without_meta, &SenderDelegatedMeta::Every));
+        assert!(!super::carries_delegated_meta_field(&surface, &body, &SenderDelegatedMeta::NONE));
+    }
+
+    #[test]
+    fn without_delegated_credentials_in_mcp_meta_leaves_a_body_without_them_unchanged() {
+        let body = bytes::Bytes::from_static(br#"{"params": {"_meta": {"region": "eu"}}}"#);
+        assert_eq!(super::without_delegated_credentials_in_mcp_meta(&body, &["calendar"]), body);
+
+        let not_json = bytes::Bytes::from_static(b"calendar=bdd-token");
+        assert_eq!(super::without_delegated_credentials_in_mcp_meta(&not_json, &["calendar"]), not_json);
+
+        let with_credential = bytes::Bytes::from_static(br#"{"params": {"_meta": {"calendar": "bdd-token"}}}"#);
+        assert_eq!(super::without_delegated_credentials_in_mcp_meta(&with_credential, &[]), with_credential);
+    }
+
+    #[test]
     fn meta_injection_builds_typed_metadata_target() {
         let injections =
             super::build_injection_headers(&CredentialInjection::Meta { field: "calendar".to_string() }, "bdd-token");
@@ -2568,6 +2794,7 @@ mod tests {
         token.user_identity_hash = "__client_credentials__".to_string();
         token.access_token = "cached-service-token".to_string();
         token.created_at = now - Duration::seconds(3400);
+        token.consent_granted_at = token.created_at;
         token.expires_at = Some(now + Duration::seconds(200));
         let vault: Arc<dyn DelegationVaultStorage> = MockVaultStore::new(VaultLookupResult::Found(token));
         let directory = tempfile::tempdir().unwrap();
@@ -2833,10 +3060,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_refused_refresh_logs_only_the_oauth_error_code_and_audits_nothing() {
-        let logs = crate::component_tests::helpers::formatted_logs::FormattedLogs::capture();
-        let directory = tempfile::tempdir().unwrap();
+    /// A secrets store in `directory` holding the `CLIENT_ID` and `CLIENT_SECRET` of
+    /// `make_credential_provider`.
+    async fn client_secrets(directory: &tempfile::TempDir) -> Arc<dyn SecretsStore> {
         let secrets: Arc<dyn SecretsStore> = Arc::new(
             crate::secrets::FilesystemSecretsStore::new_async(
                 directory
@@ -2861,15 +3087,21 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let app = axum::Router::new().fallback(axum::routing::post(|| async {
-            (
-                axum::http::StatusCode::BAD_REQUEST,
-                axum::Json(serde_json::json!({
-                    "error": "invalid_grant",
-                    "error_description": "description-marker",
-                    "error_uri": "https://idp.example/uri-marker"
-                })),
-            )
+        secrets
+    }
+
+    /// A loopback http token endpoint that answers every request with `status` and `body`,
+    /// with the number of requests it received. It serves until the returned set is dropped.
+    async fn loopback_token_endpoint(
+        status: axum::http::StatusCode,
+        body: serde_json::Value,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>, tokio::task::JoinSet<()>) {
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = requests.clone();
+        let app = axum::Router::new().fallback(axum::routing::post(move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let body = body.clone();
+            async move { (status, axum::Json(body)) }
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -2881,6 +3113,148 @@ mod tests {
                 .await
                 .unwrap();
         });
+        (token_endpoint, requests, server)
+    }
+
+    /// A provider store that answers the first read with `checked` and every later one with
+    /// `retyped`: what a request sees when its provider is retyped while it is resolved.
+    struct RetypedAfterFirstRead {
+        checked: CredentialProvider,
+        retyped: CredentialProvider,
+        read: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl CredentialProviderStorage for RetypedAfterFirstRead {
+        async fn get_checked(
+            &self,
+            id: &str,
+        ) -> Result<Option<CredentialProvider>> {
+            self.get(id).await
+        }
+        async fn create(
+            &self,
+            provider: CredentialProvider,
+        ) -> Result<CredentialProvider> {
+            Ok(provider)
+        }
+        async fn get(
+            &self,
+            _id: &str,
+        ) -> Result<Option<CredentialProvider>> {
+            let read_before = self
+                .read
+                .swap(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(Some(if read_before {
+                self.retyped.clone()
+            } else {
+                self.checked.clone()
+            }))
+        }
+        async fn list(&self) -> Result<Vec<CredentialProvider>> {
+            Ok(vec![self.retyped.clone()])
+        }
+        async fn update(
+            &self,
+            provider: CredentialProvider,
+        ) -> Result<CredentialProvider> {
+            Ok(provider)
+        }
+        async fn delete(
+            &self,
+            _id: &str,
+        ) -> Result<bool> {
+            Ok(true)
+        }
+        async fn find_by_provider_id(
+            &self,
+            _tenant_id: Option<&str>,
+            _provider_id: &str,
+        ) -> Result<Option<CredentialProvider>> {
+            Ok(None)
+        }
+    }
+
+    /// A provider retyped to `api_key` while a request refreshes its expired grant, with an http
+    /// token endpoint and the client references still stored: the refresh goes to the token
+    /// endpoint of the authorization code provider the request checked, and the retyped
+    /// provider's endpoint receives neither the client secret nor the refresh token.
+    #[tokio::test]
+    async fn a_provider_retyped_during_a_refresh_never_receives_the_refresh() {
+        let directory = tempfile::tempdir().unwrap();
+        let secrets = client_secrets(&directory).await;
+        let issued =
+            serde_json::json!({"access_token": "refreshed-access", "token_type": "Bearer", "expires_in": 3600});
+        let (checked_endpoint, checked_requests, _checked_server) =
+            loopback_token_endpoint(axum::http::StatusCode::OK, issued.clone()).await;
+        let (retyped_endpoint, retyped_requests, _retyped_server) =
+            loopback_token_endpoint(axum::http::StatusCode::OK, issued).await;
+        let mut checked = make_credential_provider("cp-1", CredentialProviderType::OAuth2AuthorizationCode);
+        checked.token_endpoint = Some(checked_endpoint.clone());
+        let mut retyped = checked.clone();
+        retyped.provider_type = CredentialProviderType::ApiKey;
+        retyped.api_key_secret_ref = Some("CLIENT_SECRET".into());
+        retyped.token_endpoint = Some(retyped_endpoint.clone());
+        let providers: Arc<dyn CredentialProviderStorage> = Arc::new(RetypedAfterFirstRead {
+            checked,
+            retyped,
+            read: std::sync::atomic::AtomicBool::new(false),
+        });
+        let vault: Arc<dyn DelegationVaultStorage> =
+            MockVaultStore::new(VaultLookupResult::ExpiredRefreshable(make_token(true, true)));
+        let egress = oauth::TokenEgress {
+            timeout: std::time::Duration::from_secs(5),
+            exact_allowlist: Some(format!("{checked_endpoint},{retyped_endpoint}")),
+            policy: Default::default(),
+        };
+
+        let results = egress
+            .scope(resolve_delegation_credentials(
+                &[make_binding("cp-1")],
+                "sha256:user1",
+                "did:web:agent.example",
+                "ch-1",
+                crate::tenancy::SurfaceTenancy::configured(None),
+                None,
+                &vault,
+                &providers,
+                &secrets,
+                "https://gw.example.com",
+                false,
+                access_point(None, None),
+                None,
+                None,
+            ))
+            .await;
+
+        assert_eq!(
+            retyped_requests.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the retyped provider's token endpoint received the refresh"
+        );
+        assert_eq!(checked_requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].action.outcome, DelegationActionOutcome::TokenRefreshed);
+        let DelegationLookupResult::Inject(headers) = &results[0].result else {
+            panic!("the refreshed token is injected: {:?}", results[0].action);
+        };
+        assert_eq!(headers, &build_injection_headers(&CredentialInjection::BearerHeader, "refreshed-access"));
+    }
+
+    #[tokio::test]
+    async fn a_refused_refresh_logs_only_the_oauth_error_code_and_audits_nothing() {
+        let logs = crate::component_tests::helpers::formatted_logs::FormattedLogs::capture();
+        let directory = tempfile::tempdir().unwrap();
+        let secrets = client_secrets(&directory).await;
+        let (token_endpoint, _, _server) = loopback_token_endpoint(
+            axum::http::StatusCode::BAD_REQUEST,
+            serde_json::json!({
+                "error": "invalid_grant",
+                "error_description": "description-marker",
+                "error_uri": "https://idp.example/uri-marker"
+            }),
+        )
+        .await;
         let mut provider = make_credential_provider("cp-1", CredentialProviderType::OAuth2AuthorizationCode);
         provider.token_endpoint = Some(token_endpoint.clone());
         let providers: Arc<dyn CredentialProviderStorage> = MockProviderStore::with_stored(provider);

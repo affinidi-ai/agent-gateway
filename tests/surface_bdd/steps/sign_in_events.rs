@@ -9,11 +9,12 @@ use crate::bdd_support::admin_client::{AdminApiClient, recorded_response};
 use crate::bdd_support::gateway_process::SURFACE_TEST_AUTH_TOKEN;
 use crate::bdd_support::passkey::SoftPasskey;
 use crate::bdd_support::redis_stream::RedisStreamStandIn;
-use crate::bdd_support::saml_idp::AssertionLayout;
+use crate::bdd_support::saml_idp::{AssertionLayout, Signer};
 use crate::bdd_support::sign_in_events::{
     ACCOUNT_DATA_FIELDS, APPLIANCE_ID, ENVELOPE_FIELDS, EVENT_TOPIC, NO_ACCOUNT_DATA_FIELDS, RECORD_FIELDS,
     RECORD_TOPIC, STATE_FIELDS, golden, golden_path, keys, names, normalise, updates_golden, write_golden,
 };
+use crate::steps::sign_in_browser::gateway_port;
 use crate::steps::then::gateway_log;
 use crate::steps::when::{ensure_admin_session, ensure_gateway_running};
 use crate::world::{StartedSignIn, SurfaceWorld};
@@ -29,14 +30,6 @@ const EXACTLY_ONCE_WAIT: Duration = Duration::from_secs(2);
 /// How long a sign-in that raises nothing is watched for an event. A raised event reaches the
 /// stream in milliseconds.
 const NO_EVENT_WAIT: Duration = Duration::from_secs(3);
-
-fn gateway_port(world: &SurfaceWorld) -> u16 {
-    world
-        .infra
-        .as_ref()
-        .expect("the gateway runs")
-        .gateway_port
-}
 
 pub(crate) fn passkey_for(world: &SurfaceWorld) -> SoftPasskey {
     SoftPasskey::new("localhost", &format!("http://localhost:{}", gateway_port(world)))
@@ -142,6 +135,16 @@ fn saml_json_sets(
         .keeps_gateway_log = true;
 }
 
+#[given("the identity provider certificate file also holds a certificate of another key")]
+fn saml_idp_cert_file_holds_another(world: &mut SurfaceWorld) {
+    world
+        .surface_config
+        .saml_idp_cert_file_holds_another = true;
+    world
+        .surface_config
+        .keeps_gateway_log = true;
+}
+
 #[given(expr = "saml.json maps the identity provider role {string} to {string}")]
 fn saml_json_maps_role(
     world: &mut SurfaceWorld,
@@ -155,6 +158,16 @@ fn saml_json_maps_role(
     world
         .surface_config
         .keeps_gateway_log = true;
+}
+
+#[given(expr = "config.toml sets the dashboard session lifetime to {int} minutes")]
+fn config_sets_session_lifetime(
+    world: &mut SurfaceWorld,
+    minutes: u64,
+) {
+    world
+        .surface_config
+        .session_max_lifetime_minutes = Some(minutes);
 }
 
 #[when("the gateway tries to start")]
@@ -448,11 +461,69 @@ async fn sign_in_with_saml_user_id_only_in_a_second_statement(
     sign_in_with_saml_layout(world, subject, "gw-all".to_string(), AssertionLayout::UserIdOnlyInSecondStatement).await;
 }
 
+#[when(expr = "{string} signs in with SAML through a response that carries no signing certificate")]
+async fn sign_in_with_saml_without_key_info(
+    world: &mut SurfaceWorld,
+    subject: String,
+) {
+    sign_in_with_saml_signer(
+        world,
+        subject,
+        "gw-all".to_string(),
+        AssertionLayout::SameStatement,
+        Signer::IdentityProviderWithoutKeyInfo,
+    )
+    .await;
+}
+
+#[when(
+    expr = "{string} signs in with SAML carrying the identity provider roles {string} through a response signed with a key it carries itself"
+)]
+async fn sign_in_with_saml_signed_by_an_embedded_key(
+    world: &mut SurfaceWorld,
+    subject: String,
+    roles: String,
+) {
+    sign_in_with_saml_signer(world, subject, roles, AssertionLayout::SameStatement, Signer::EmbeddedKey).await;
+}
+
+#[when(
+    expr = "{string} signs in with SAML carrying the identity provider roles {string} through a response signed with a certificate it carries itself"
+)]
+async fn sign_in_with_saml_signed_by_an_embedded_certificate(
+    world: &mut SurfaceWorld,
+    subject: String,
+    roles: String,
+) {
+    sign_in_with_saml_signer(world, subject, roles, AssertionLayout::SameStatement, Signer::EmbeddedCertificate).await;
+}
+
+#[when(
+    expr = "{string} signs in with SAML carrying the identity provider roles {string} through a response that wraps a signed error response around an unsigned assertion"
+)]
+async fn sign_in_with_saml_wrapping_a_signed_error_response(
+    world: &mut SurfaceWorld,
+    subject: String,
+    roles: String,
+) {
+    sign_in_with_saml_signer(world, subject, roles, AssertionLayout::SameStatement, Signer::WrappedErrorResponse).await;
+}
+
 async fn sign_in_with_saml_layout(
     world: &mut SurfaceWorld,
     subject: String,
     roles: String,
     layout: AssertionLayout,
+) {
+    sign_in_with_saml_signer(world, subject, roles, layout, Signer::IdentityProvider).await;
+}
+
+async fn sign_in_with_saml_signer(
+    world: &mut SurfaceWorld,
+    subject: String,
+    roles: String,
+    layout: AssertionLayout,
+    signer: Signer,
 ) {
     ensure_gateway_running(world).await;
     let roles: Vec<String> = roles
@@ -465,9 +536,20 @@ async fn sign_in_with_saml_layout(
         .infra
         .as_ref()
         .expect("the gateway runs");
-    let answer =
-        crate::bdd_support::saml_idp::sign_in(infra._temp_dir.path(), infra.gateway_port, &subject, &roles, layout)
-            .await;
+    let answer = crate::bdd_support::saml_idp::sign_in(
+        infra._temp_dir.path(),
+        infra.gateway_port,
+        &subject,
+        &roles,
+        layout,
+        signer,
+    )
+    .await;
+    if let Some(session) = crate::bdd_support::http::handed_off_session(&answer.body) {
+        world
+            .dashboard_sessions
+            .insert(subject, session);
+    }
     world.caller_response = Some(crate::bdd_support::admin_client::RecordedResponse {
         status: answer.status,
         headers: if answer.set_cookies.is_empty() {
@@ -601,15 +683,19 @@ fn sign_in_event(world: &SurfaceWorld) -> &Value {
         .expect("a sign-in event found on the stream")
 }
 
-/// Asserts the envelope fields every streamed payload carries: an RFC 3339 `timestamp` and the
-/// gateway's Appliance ID.
+/// Asserts the envelope fields every streamed payload carries: the event's id, a UUID, its RFC
+/// 3339 occurrence time, and the gateway's Appliance ID.
 fn assert_envelope_values(payload: &Value) {
-    let timestamp = payload["timestamp"]
+    let event_id = payload["event_id"]
         .as_str()
-        .unwrap_or_else(|| panic!("expected a timestamp; the payload is {payload}"));
+        .unwrap_or_else(|| panic!("expected an event_id; the payload is {payload}"));
+    assert!(uuid::Uuid::parse_str(event_id).is_ok(), "expected a UUID event_id; it is {event_id:?}");
+    let occurred_at = payload["occurred_at"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected an occurred_at; the payload is {payload}"));
     assert!(
-        chrono::DateTime::parse_from_rfc3339(timestamp).is_ok(),
-        "expected an RFC 3339 timestamp; it is {timestamp:?}"
+        chrono::DateTime::parse_from_rfc3339(occurred_at).is_ok(),
+        "expected an RFC 3339 occurred_at; it is {occurred_at:?}"
     );
     assert_eq!(payload["appliance_id"], APPLIANCE_ID, "expected the Appliance ID; the payload is {payload}");
 }
@@ -670,27 +756,29 @@ fn the_gateway_issues_no_session_cookie(world: &mut SurfaceWorld) {
     );
 }
 
-fn stored_users(world: &SurfaceWorld) -> Vec<Value> {
-    let base = world
+/// The human users the gateway stored, read from its user directory; none before the first is
+/// stored. A missing storage root or a user directory that cannot be read fails the step, so a
+/// moved storage path never reads as no users.
+pub(crate) fn stored_users(world: &SurfaceWorld) -> Vec<Value> {
+    let storage_root = world
         .infra
         .as_ref()
         .expect("the gateway runs")
         ._temp_dir
         .path()
-        .to_path_buf();
-    let users_dir = ["_storage/passkeys"]
-        .iter()
-        .map(|relative| base.join(relative))
-        .find(|dir| dir.is_dir())
-        .unwrap_or_else(|| panic!("no stored users directory under {base:?}"));
-    let stored: Vec<Value> = std::fs::read_dir(&users_dir)
-        .expect("read the users directory")
+        .join("_storage");
+    assert!(storage_root.is_dir(), "the gateway's storage root {} is missing", storage_root.display());
+    let users_dir = storage_root.join("passkeys");
+    let entries = match std::fs::read_dir(&users_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => panic!("the user directory {} cannot be read: {error}", users_dir.display()),
+    };
+    entries
         .filter_map(Result::ok)
         .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
         .filter_map(|text| serde_json::from_str(&text).ok())
-        .collect();
-    assert!(!stored.is_empty(), "the first user's account is stored in {users_dir:?}");
-    stored
+        .collect()
 }
 
 #[then("only the first human user is stored")]
@@ -807,7 +895,7 @@ fn record_matches_golden(
     assert_envelope_values(record);
     let golden = golden(&name);
     let normalised = normalise(record);
-    for field in ["event_type", "timestamp", "appliance_id"] {
+    for field in ["event_type", "event_id", "occurred_at", "appliance_id"] {
         assert_eq!(normalised[field], golden[field], "{field} of {record} against {name}");
     }
     assert_eq!(normalised["record"], golden["data"], "the record of {record} against the data of {name}");

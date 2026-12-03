@@ -224,7 +224,9 @@ request body sets the caller there.
 
 A stored surface whose inbound `from_jwt_claim` or `from_api_key` identity has no method of its
 kind, which a save refuses, refuses its verified callers as earlier releases did (`500`) rather
-than serving them without an identity. A caller whose credential failed is handled as before:
+than serving them without an identity. Earlier releases made one exception, a request whose body
+carried an identity presentation or `x-identity` fields, which they served under that identity;
+it is refused too now. A caller whose credential failed is handled as before:
 refused with `401` beside `from_jwt_claim`, and passed to policy with no identity beside
 `from_api_key` on a public Access Point.
 
@@ -303,6 +305,31 @@ the route called. A request whose token header
 carries more than one value in the method's `token_scheme` fails, whatever the values, on an
 Access Point, a Transit Point and over Fabric. A value in another scheme, such as an MPP
 `Payment` credential beside the `Bearer` token, does not count.
+
+A remote key set is cached per strategy for its `Cache-Control: max-age` (24 hours without
+one), never for less than a minute, even with `max-age=0`, and never for more than 24 hours, so a
+signing key the provider withdraws stops being trusted within a day however long a `max-age` it
+sends. A token naming a `kid` the cached keys lack fetches the keys again, at most once a minute
+for each strategy, counted from the last such fetch that completed: a rotated key is found by the
+first token that names it, but tokens with made-up `kid` values cannot make every request fetch
+from the key server, even when they arrive together or the fetch fails. A fetch runs apart from
+the request that started it, so a caller that disconnects neither cuts it short nor escapes that
+limit: the fetch completes, counts, and answers the tokens waiting for it. A token naming a key published within that minute is refused as an invalid
+credential (`401`) until the minute has passed. This is an accepted risk: it happens only when a
+provider signs with a key within a minute of publishing it, ends by itself, and does not affect a
+provider that publishes keys ahead of use, as OpenID Connect key rollover recommends. The OIDC
+dashboard sign-in answers `503` in the same case instead, since the browser retries. One fetch runs at a time for each strategy, so tokens
+that arrive together while its keys are missing or expired share it. A fetch that fails is not
+tried again for a minute:
+meanwhile every token checked against that strategy gets the same failure at once, except that
+cached keys that have expired, or expire within that minute, are still used until a minute past
+the later of the failure and their expiry, once, so failed fetches around the time they expire do
+not refuse every caller. These rules hold
+for every check
+against a remote key set: JWT bearer callers, token exchange, consent confirmation (where a key
+the keys lack within the minute counts as keys unavailable), and the OIDC dashboard sign-in and
+its back-channel logout, which fetch the provider's keys
+([`oidc.json`](CONFIGURATION_REFERENCE.md#oidcjson)).
 
 An Access Point `jwt_bearer` method must name at least one audience, unless the Access Point
 publishes protected resource metadata; the admin API refuses a save without one with `400`, on
@@ -1003,6 +1030,30 @@ a Transit Point that trusts the Access Point's issuer for the same subjects reac
 those users consented to, while a JWT from another issuer, or an API key secret named like a
 JWT subject, is another caller with grants of its own.
 
+#### Workload Binding caller claims
+
+Each `caller_context_fields` entry names one claim to bind. A claim whose name is the whole
+entry is taken first, so a namespaced claim such as `https://example.com/roles` is selected by its
+name, and a literal top-level claim named `realm_access.roles` wins over the nested value at that
+path; bind the parent claim (`realm_access`) where the two must be told apart. Otherwise a dot path
+such as `realm_access.roles` walks into nested objects; arrays are not indexed, so a path may end
+at an array, copied whole, but not pass through one. The value, of any JSON type, is carried under
+the entry exactly as written (`fields["realm_access.roles"]`), and an entry that finds nothing is
+left out rather than sent empty. The path is walked only in the caller's own claims: a Transit
+Point reads the transit token's fields by the entry exactly, for its policy input and its
+workload-binding VP alike. A save refuses a blank or duplicate entry, one longer than 128
+characters (the refusal quotes its first 128), whitespace around the entry or one of its path
+segments (`realm_access. roles`), and a path with an empty segment (`a..b`, `.a`, `a.`).
+Earlier releases stored an over-long or space-padded entry as sent: a surface that holds one
+keeps serving as before, but an API save of it, even of an unrelated setting and even while the
+binding is disabled, is refused until the entry is corrected. A dashboard save trims whitespace
+around the entry itself.
+A release before claim paths reads each entry only as a whole top-level claim name: it leaves a
+path into nested claims out of the transit token and Transit Point policy input, binds no caller
+context at all into the workload-binding VP of a binding whose list holds a dotted entry, and
+refuses any save of a surface whose list holds a dotted entry, in the API and the dashboard, until
+the entry is removed.
+
 ### Reachable from other hosts
 
 A Transit Point is reachable from other hosts when its outbound listener binds an address
@@ -1200,9 +1251,59 @@ also agree on encryption at rest: when one creates the plaintext key and another
 encrypted one at the same time, the one that finds the other's file beside its own removes its
 own and fails to start with an error saying so. The directory is synced after the key file is
 created. A portable backup carries the key only when `vc_keys` is under `_storage`, so a
-gateway restored from it accepts the tokens the original issued. To replace the key, stop
-every instance, delete both `transit_token_key.json` and `transit_token_key.json.enc`, and
-start them again; every token issued before is refused.
+gateway restored from it accepts the tokens the original issued.
+
+The gateway reads the key file again, without a restart, on `POST /v1/config/reload` (after
+the surfaces are reloaded), when a Standby becomes Active (before it reports ready), and when a
+Transit Point request carries a token whose `kid` names another key a key file could hold (1 to
+64 letters, digits, `-` or `_`); a token naming any other `kid` starts no read. That read
+replaces the current key only when the file holds the `kid` the token named; a file with any
+other key, including the current `kid` with another secret, keeps the current key until a
+configuration reload or a promotion, and the read logs that at `info`. On a Transit Point that
+requires a transit token that request is still refused; on one that does not
+(`require_transit_token: false`) the token is ignored and the request is served without its
+caller context, as for any token that does not verify. The read runs in the background: one at
+a time, given up after 10 seconds, and no sooner than 30 seconds after the last read that found
+a key, 5 seconds after one that did not, or 5 seconds after one was given up. A token naming the
+`kid` the last read found in the file starts a read without that wait, unless a read is still
+running, so tokens naming other keys cannot keep an instance on its old key. A reload or a
+promotion waits at most 10 seconds for the read and then goes on. A read that was given up keeps
+running until the storage answers, and until then no other read starts: every reload in that
+time keeps the current key. When the key could not be read, or the read was given up or is
+still stuck, a `POST /v1/config/reload` that otherwise succeeds still answers `200` and its
+`warning` says "The transit token signing key was not reloaded; the current key stays in use",
+after any other warning. A read
+never creates, removes, rewrites, encrypts or restricts the key file; that happens only at
+startup, as above. A key read from a file readable beyond its owner, or from the plaintext file
+while encryption at rest is on, is still used, and the read logs a warning naming the file. With
+encryption at rest on it reads `transit_token_key.json.enc` when it exists and the plaintext
+file otherwise; with it off it reads the plaintext file, and finding only the `.enc` file is a
+failure. A file that is missing, empty, unreadable or damaged, or a read that is given up, keeps
+the current key and logs a warning, and the gateway keeps
+serving. A file whose `kid` or secret differs from the current key replaces it, logged as a
+warning naming both `kid`s and whether the `kid` changed, never the secret, and every token
+signed with the previous key is refused from then on, so a managed agent holding one is refused
+until it is issued a new token. The gateway accepts one key at a time. A file with the current
+`kid` and secret changes nothing. A file that keeps the current `kid` with another secret is
+applied only by `POST /v1/config/reload` or a promotion: a token signed with it names the
+current `kid`, so it starts no read and fails its signature check, and a read a token naming
+another `kid` starts leaves it unapplied. With encryption at rest off,
+replace the key by writing a complete new owner-only file in the `vc_keys` directory the
+instances share under a name that starts with `transit_token_key.json`, such as
+`transit_token_key.json.new` (the support export, `.atgx`, leaves out every file with that
+prefix; a staged file left in `vc_keys` goes into a portable backup when `vc_keys` is under
+`_storage`), a JSON object with only `kid` (1 to 64 letters, digits, `-` or `_`) and `key` (64
+hexadecimal characters), renaming it to `transit_token_key.json`, then calling
+`POST /v1/config/reload` on every instance that issues or accepts transit tokens. An instance
+that is not called reads a key with a new `kid` when it is promoted or when a token naming that
+`kid` reaches it, and until then keeps signing with the previous `kid`: the instances that
+already hold the new key refuse those tokens, and their own read on that `kid` finds the new
+key again and changes nothing. A replacement that keeps the `kid` reaches an instance that is
+not called only when it is reloaded or promoted; until then it signs with the previous secret
+under the same `kid`, and the other instances refuse those tokens on their signature. With
+encryption at rest on, a read keeps reading
+`transit_token_key.json.enc`, so replace the key by stopping every instance, deleting both
+`transit_token_key.json` and `transit_token_key.json.enc`, and starting them again.
 
 #### Transit token lifetime
 
@@ -1587,6 +1688,67 @@ identity presentation reports `vp` or `vp_unanchored` regardless of the configur
 on a direct request to an inbound `from_api_key` surface, where the key's DID replaces it; see
 [`POLICY.md`](POLICY.md#caller-identity-verification-in-policy-input).
 
+### Who an identity presentation is for
+
+An identity presentation the gateway signs for a known recipient names it in the proof's
+`domain`, so a copy taken from a peer or the audit log cannot be presented over Fabric to another
+gateway:
+
+| Presentation | `domain` |
+| ------------ | -------- |
+| Sent over Fabric to a paired gateway, by an Access Point or a `fabric://` Transit Point | The peer's DID, as its Remote gateway record holds it |
+| On an answer sent back over Fabric | The calling gateway's Connection Point DID the request came from |
+| Sent to an `http` or `https` Target, by an Access Point or a Transit Point | The Target's origin (`scheme://host[:port]`) |
+| Minted only for the audit log (`consent_required`, `consent_granted`, and a direct request's presentation the surface does not inject) | `urn:affinidi:audit-only`, which no gateway accepts |
+| On a public agent card, in a direct answer, or to any other Target | None |
+
+Every verifier refuses a presentation whose `domain` is `urn:affinidi:audit-only`. Over Fabric,
+where the gateway knows the recipient, a presentation's `domain` must name the Connection Point
+DID the request was received on (for an answer, the one the request was sent from). On a direct
+request, at the STS token endpoint, and on a fetched agent card the gateway has no recipient DID
+to compare, so it accepts any other `domain`. A presentation with no `domain`, from a gateway or
+client that sets none, is still accepted. A refused presentation is refused with the fixed error
+`VP is not addressed to this gateway` and logged with up to four of its domains (128 characters
+each) and the recipient DID; the request is then treated as one whose presentation failed, and
+an answer to an Access Point with a managed identity whose Target is `fabric://` is refused with
+`502` and recorded as an `invalid` identity binding (answers to a Transit Point over Fabric, and
+to an Access Point without a managed identity, are not checked). A refused answer to a modern MCP
+request sent as `text/event-stream` has already sent its `200`, so its stream ends early instead
+and only the VP Audit Log records the refusal.
+
+A presentation's proof may expire at most 5 minutes after it is verified, plus 2 minutes of
+clock skew. A proof with both `created` and `expires` may span at most 5 minutes plus 2 minutes
+of clock skew between them. No proof may be created more than 2 minutes ahead of the gateway's
+clock. A proof with `expires` but no `created` is bounded only by its `expires`, so it is accepted
+in the last 7 minutes before it expires. The gateway mints its own presentations with `created`
+and a 5 minute lifetime.
+
+A paired gateway may relay a presentation another gateway issued, which names that other
+gateway's recipient. Over Fabric such a presentation is accepted when its issuer is one the
+operator trusts for the connection (`trusted_issuer_dids`) and not the peer's own issuer, unless
+the connection's `require_addressed_presentations` is `true`; see
+[`FABRIC.md`](FABRIC.md#peer-issuer-dids). With `require_addressed_presentations` on, such a
+relayed presentation must name this gateway and one with no `domain` is refused. A presentation
+the peer itself issued must name this gateway when it names anyone, and
+`urn:affinidi:audit-only` is never accepted. Without an attested peer issuer, no issuer counts as
+relayed, so every presentation must be addressed to this gateway when it names a recipient; with
+`require_addressed_presentations` on, one from a `trusted_issuer_dids` issuer with no `domain` is
+still refused.
+
+Accepted risk: binding is partial. A presentation with no `domain` is accepted everywhere, and
+the gateway itself mints such presentations on public agent cards and direct answers, so a copy
+of one can be presented to any gateway within its lifetime. Direct paths and the STS token
+endpoint accept any `domain` but the audit-only one, so a copy a Target received can be
+presented to them, and so can the copy the audit log keeps of a presentation injected into a
+request to an `http` or `https` Target, which is bound to that Target. The audit log keeps that
+Target-bound copy even when a surface that injects finds no place for it in the request, such as
+an A2A `tasks/get` with no message. A request to a Target that is not `http` or `https` (for
+example `proxy://`) carries a presentation with no `domain`. With
+`require_addressed_presentations` off, the default, a Fabric connection
+admits a presentation from an issuer trusted for it that is addressed to another gateway. There
+is no replay cache: any presentation can be presented again to its own audience until it
+expires.
+
 ### A missing identity on the public agent card
 
 On the protected slot, `payload_extraction` refuses a response that carries no identity with
@@ -1647,11 +1809,15 @@ Per-key caller identity therefore needs an API Key Provider.
 - On one node, revoking, rotating and deleting a key are serialized. A rotation re-reads only
   that key's record from disk and refuses a key another node revoked before the rotation
   started.
-- On a direct request, the key's DID replaces any identity the request body asserts, such as
-  an identity presentation or a credential extension. [`POLICY.md`](POLICY.md#caller-identity-verification-in-policy-input)
+- The identity credential the caller puts in its request is dropped before anything reads it,
+  so it reaches neither policy, the Target nor a peer gateway, and on a direct request the key's
+  DID replaces any DID the request body asserts. An identity binding presentation an upstream
+  gateway injected stays, as `input.identity_binding`. A body the gateway cannot read is
+  forwarded unchanged. [`POLICY.md`](POLICY.md#caller-identity-verification-in-policy-input)
   describes what that does to `input.agent`. On a `fabric://` target only
   `access_point.inbound_policy` sees the key's DID; `target.policy` keeps the target agent's
-  card and the request body, so a per-caller rule there matches `input.source_auth.key_name`.
+  card and the request body without those proofs, so a per-caller rule there matches
+  `input.source_auth.key_name`.
 - The Transit token `sub`, the Workload Binding `userIdentity.id`, and the Transit Point OAuth
   grants looked up by that `sub` are therefore per presented key.
 - A write drops a stored inbound `api_key_id` from the surface and every variant, and the
@@ -2171,7 +2337,13 @@ Requires a `jwt_bearer` source auth method on the same surface, so the token is 
 verified before the DID is derived. On a direct or fabric-routed Access Point, a caller whose
 credential is missing or invalid, for any method, is refused with `401` before the target is
 called; a caller verified by another method, such as an API key, is served with no identity (see
-[Several methods on one Access Point](#several-methods-on-one-access-point)). On a Transit
+[Several methods on one Access Point](#several-methods-on-one-access-point)). A token caller's
+DID is the one its token's claim derives, never one the request body asserts: as on
+`from_api_key`, the identity credential the caller puts in its request is dropped before anything
+reads it, so it reaches neither policy, the Target nor a peer gateway. An identity binding
+presentation an upstream gateway injected stays: it never names the caller, and policy reads it
+as `input.identity_binding`. A body the gateway cannot read is forwarded unchanged, credential
+included, since nothing on the gateway reads an identity from it. On a Transit
 Point's own identity it requires the Transit Point's `source_auth` to be `jwt_bearer` instead,
 and reads the token the Transit Point verified; see
 [Transit Point identity from its caller](#transit-point-identity-from-its-caller).
@@ -2184,6 +2356,54 @@ and reads the token the Transit Point verified; see
 One stable `did:webvh` is minted per distinct claim value. Token rotation keeps the DID
 stable, and a shared identity-hash pepper keeps it identical across every gateway in the
 fabric.
+
+### The caller DID a Target is told
+
+On a request an Access Point forwards to a URL Target, the gateway sets `x-caller-did` and
+`x-caller-identity-source`, and drops any copy the caller sent. `x-caller-did` is the first of:
+
+1. The DID the inbound identity resolved for this caller (`from_jwt_claim`, `from_api_key`,
+   `x-identity` fields or an identity presentation), with or without a policy on the surface.
+   A surface with no inbound identity that resolves a `static`, `from_mtls` or `from_api_key`
+   Managed Agent identity for the request never puts that DID in `x-caller-did`; the transit
+   token, the audit record and policy input still carry it, as they did before.
+2. A DID the request asserts, such as a trust-registry agent DID, read only when the surface
+   has a request policy or a caller-leg Trust Check. A caller that gets no inbound identity
+   asserts none.
+3. `anonymous`.
+
+| `x-caller-identity-source` | When |
+| --- | --- |
+| `verified-presentation` | The inbound identity came from an identity presentation that verified and whose issuer is a trust anchor (`vp`). Only Fabric receive verifies such a presentation, and it sets no caller-info headers, so a Target does not receive this value today. |
+| `gateway-computed` | The gateway derived the DID from the caller's credential or fields (`source_auth` or `unverified`), or the caller is `anonymous`. It does not mean the caller authenticated as that DID: `from_jwt_claim` and an API Key Provider key bind it to a credential the gateway verified (`source_auth`), while `x-identity` fields, a plain API Key shared by every holder of the secret and an identity configured on the surface itself, such as `static`, do not (`unverified`). |
+| `self-presented` | The DID is one the request asserts, or comes from a presentation no trust anchor vouches for (`vp_unanchored`). Such a presentation is not bound to the request, so it may be a copy of another caller's (see [Who an identity presentation is for](#who-an-identity-presentation-is-for)). A direct request's presentation is always `vp_unanchored`. |
+
+`x-caller-dna-uai` is the UAI of the Agent DNA in `input.agent`, sent only beside the DID that
+DNA came with (`input.agent.did`), never beside another; a gateway built without the `didwebvh`
+feature never sends it. A Target
+bound by a target grant gets none of these headers. The `identity_source` in the transit token and in
+response policy input is computed apart from them: `self-presented` whenever the inbound
+identity resolved a DID or the caller brought Agent DNA, otherwise `gateway-computed`; a gateway
+built without the `didwebvh` feature always labels them `gateway-computed`.
+
+No caller-info headers are set on an MCP Proxy (`proxy://`) Target, on a request Fabric receive
+forwards to its Target, or on an MCP request that protocol-native DID injection rebuilds; a
+Target behind one of those gets no `x-caller-did`.
+
+Earlier releases set these headers differently; a Target that branched on them should be
+checked against this table (the before column is for the default build with the `didwebvh`
+feature; without it every earlier label was `gateway-computed`):
+
+| Caller | `x-caller-did`, `x-caller-identity-source` before | Now |
+| --- | --- | --- |
+| Inbound identity resolved, surface without a request policy or caller-leg Trust Check | `anonymous`, `self-presented` | The resolved DID, labelled as above |
+| Managed Agent identity resolved on a surface with no inbound identity, without a policy | `anonymous`, `self-presented` | `anonymous`, `gateway-computed` |
+| Managed Agent identity resolved on a surface with no inbound identity, with a policy | A DID the body asserted or `anonymous`, `self-presented` | A DID the body asserted, `self-presented`, else `anonymous`, `gateway-computed` |
+| `from_api_key` caller, surface with a policy | The key's DID, `self-presented` | The key's DID, `gateway-computed` |
+| `from_jwt_claim` or `x-identity` caller, surface with a policy | A DID the body asserted or `anonymous`, `self-presented` | The resolved DID, `gateway-computed` |
+| Caller presenting its own presentation, surface with a policy | The body's DID, `self-presented` | The presentation's DID, `self-presented` |
+| DID only asserted, surface with a policy | The asserted DID, `gateway-computed` | The asserted DID, `self-presented` |
+| No identity | `anonymous`, `gateway-computed` | Unchanged |
 
 ### Identity hash pepper
 
@@ -2554,12 +2774,19 @@ that fails this check gets no reference field, but its records are still written
 external DIDs keep working.
 
 Each publish sends `create-reference-field`. On the problem-report code
-`e.p.msg.conflict` it sends `update-reference-field`, and on a second conflict it
+`e.p.msg.conflict` (or `registry/record/put:alreadyExists`) it sends
+`update-reference-field`, and on a second conflict it
 resends the update once. Any other error is logged and retried on the next trigger.
 A reference field is shared by every writer for its type and id, so gateways that
 publish different names for the same Authority overwrite each other, and the last write
 wins. Fields are not create-only, so renaming an Authority or Issuer updates the name
 in every registry that already holds it.
+Each field goes to the registry its DID names for the tenant of the Issuer (for an Authority's
+field, of each Issuer using it) or of the surface: that tenant's registry, else an
+appliance-wide one, else a temporary connection, never another tenant's registry.
+A registry reached by admin DID has no reference fields: the publish is skipped there
+without sending anything, and the skip is not cached, so a registry added again under the
+same DID through its connection point gets its fields.
 Successful publishes are cached per registry, field type, and id, so an unchanged name
 is not re-sent. Publishing runs in the background and never delays or fails an HTTP
 response, record creation, forwarding, or a TRQP query.

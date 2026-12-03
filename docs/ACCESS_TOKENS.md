@@ -61,12 +61,29 @@ operators should ship the `audit` target off the appliance
 (see [`OBSERVABILITY.md`](OBSERVABILITY.md#access-token-rotation-events)). `rotated_by`,
 `rotated_at`, and `rotation_generation` are returned to anyone with `access_tokens.view`.
 
+A token authenticates only while its owner is approved. Deleting a user
+(`DELETE /api/v1/users/{id}`) revokes every token bound to them and every token for another
+owner, such as a service account, whose secret they last received, with the tokens delegated
+from those. That is the person who created the token, or who rotated it if it was rotated: a
+token someone else rotated keeps working, and one the deleted person rotated is revoked. A
+service account's token the deleted person holds stops working, so another administrator
+creates or rotates one. When the tokens cannot be revoked the delete answers `500` and changes
+nothing. The tokens are revoked before the user record is written, so a deleted user never keeps
+a working token: a delete that fails after revoking them, because the user record cannot be
+written, answers `500` and leaves the tokens revoked and the user in place, and retrying the
+delete completes it. Restoring the kept record of a deleted OIDC or SAML user revokes any token still
+bound to them and ends their earlier sessions, so none comes back (see
+[Deleting an OIDC or SAML user](CONFIGURATION_REFERENCE.md#deleting-an-oidc-or-saml-user)).
+
 Operator advice:
 
 - Keep `access_tokens.edit` administrator-only. A lower role granted it can rotate its own
   tokens but not another user's.
 - On a suspected leak, revoke the parent token instead of rotating it. Revoke cascades to
   descendants, while rotation does not touch them.
+- Before deleting a person, have an administrator rotate the service account tokens whose
+  secret that person created or last rotated, and hand the new secrets to the services, since
+  the delete revokes those tokens.
 
 ## Feature scopes
 
@@ -216,7 +233,7 @@ already `"off"`; it may choose any other level. See
 | --- | --- | --- |
 | Policy definitions, Agent Surfaces, MCP Proxies, A2A Proxies | Yes | No, including surface `PATCH` and variant writes |
 | `/v1/policy-assignments` | Yes | No |
-| JWT verification strategies, Secrets, Certificates, Credential Providers, STS clients, Mediators, Authorities, Issuers, Trust Registries, Surface Templates | Yes | No, `403` on update and delete, issuer trust-registry registration retry, and trust registry reconnect |
+| JWT verification strategies, Secrets, Certificates, Credential Providers, STS clients, Mediators, Authorities, Issuers, Trust Registries, Surface Templates | Yes | No, `403` on update and delete, issuer trust-registry registration retry, and trust registry reconnect and access check |
 | API keys of a global Agent Surface | List and read | No, `403` on create, revoke, rotate, and delete |
 | Appliance-wide Gateway records (peer gateways) | Yes | No, `403` on update, exposure, policy, delete, issuer, and `POST /v1/gateways/{id}/approve` |
 | Integrations, their endpoints and event sets (`/v1/integrations`) | No, `403` | No, `403`; integrations describe the whole appliance, so a tenant or resource-scoped PAT can neither read nor change them, and none can be given a tenant owner |
@@ -312,12 +329,17 @@ by an earlier release names the provider's `provider_id` slug instead and is sho
 appliance-wide callers, as is the `delegation_failed` of a refused consent, which names the provider
 by its slug. A provider's slug never decides who reads a record, since two tenants can each have a
 provider with the same slug. A line of the log that does not parse as a record names no provider, so
-`dropped_records` counts it only for an appliance-wide caller. Only such a caller is told the size of
+`dropped_records` counts it only for an appliance-wide caller. The policy version and content hash
+a policy decision row stored without them takes from its trace's signed VP come only from a record
+the caller reads by the same rule, never from another tenant's record that names the same trace
+id. Only an appliance-wide caller is told the size of
 the whole history, `history_bytes` and `soft_cap_bytes`; other callers read `0` for both. A PAT
 scoped by required headers alone, or by a resource pattern without a tenant, reads no record. While
 the credential providers cannot be read, a tenant PAT gets `500` from `/api/v1/delegation-audit` and
 an empty page marked `truncated` from `/v1/audit`. A record follows its provider's current tenant,
-as a vault token does.
+as a vault token does. Each record is answered with its time as `occurred_at`, never `timestamp`,
+whichever name it was stored under
+([`OBSERVABILITY.md`](OBSERVABILITY.md#governance-audit-forwarding)).
 
 ### Ownership of child records
 
@@ -445,8 +467,12 @@ Resource-scoped PAT routing is fail-closed for unknown nested tenant-resource
 paths: only an audited allowlist of handler-enforced actions may proceed. The surface
 `agent-card` and `agent-card/refresh` actions are on it and check the surface id against the PAT
 pattern. Mediator
-trust-ping, Issuer Trust Registry retry, and Trust Registry record-list/reconnect
-enforce owning-record tenancy plus canonical scope; Trust Registry
+trust-ping, Issuer Trust Registry retry, and Trust Registry record-list/reconnect/check-access
+enforce owning-record tenancy plus canonical scope, and record-list and check-access then talk
+over that registry's own connection, never another one serving the same registry DID; an
+Issuer's records go only to a registry of its own tenant, else an appliance-wide one, and so do a
+surface's recognition queries, Trust Checks, Trust Recorder writes and published names, by the
+surface's tenant, and an STS client's Trust Checks, by the client's; Trust Registry
 list/get/action routes also carry explicit feature guards. Tenant-ownership
 impact reads filter the root and every graph edge by tenant/scope, and
 resource-scoped PATs cannot reassign ownership. A surface that signs through the appliance's own
@@ -526,7 +552,7 @@ interface:
 ### CLI browser login
 
 The `fabric` CLI does not use a management token. It signs in through the dashboard:
-`/api/auth/cli/authorize` sends the browser through the normal passkey or SAML sign-in to a
+`/api/auth/cli/authorize` sends the browser through the normal passkey, SAML or OIDC sign-in to a
 consent page, `/api/auth/cli/consent` issues a single-use code once the signed-in, approved
 user allows it, and the CLI redeems that code with its PKCE verifier at
 `/api/auth/cli/exchange`. What the CLI receives is the browser's own dashboard session. It

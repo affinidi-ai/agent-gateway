@@ -325,8 +325,10 @@ impl PolicyInput {
     /// carries `extension_identity.verified` / `verification` into
     /// `agent.did_verified` / `did_verification`; a payload-asserted
     /// `agent.did` equal to the resolved extension DID is marked verified when
-    /// the extension identity is. No-op when `agent.did` is already set to a
-    /// different DID or `extension_identity.did` is missing. On inbound
+    /// the extension identity is. No-op when `extension_identity.did` is missing.
+    /// When `agent.did` is already set to a different DID it is kept, without
+    /// `identity_issuer_did`, so no input pairs one presentation's issuer with a
+    /// DID it did not prove. On inbound
     /// `from_api_key` surfaces the direct path binds `agent.did` to the
     /// presented key's DID with [`AgentContext::bind_caller_did`] first.
     pub fn normalize_caller_did(&mut self) {
@@ -342,7 +344,11 @@ impl PolicyInput {
             return;
         };
         match self.agent.as_mut() {
-            Some(agent) if agent.tr_identity_mismatch => {}
+            Some(agent) if agent.tr_identity_mismatch => {
+                if agent.did.as_deref() != Some(ext_did.as_str()) {
+                    agent.identity_issuer_did = None;
+                }
+            }
             Some(agent) if agent.did.is_none() => {
                 agent.did = Some(ext_did);
                 agent.did_verified = verification.is_verified();
@@ -352,7 +358,7 @@ impl PolicyInput {
                 agent.did_verified = verification.is_verified();
                 agent.did_verification = Some(verification);
             }
-            Some(_) => {}
+            Some(agent) => agent.identity_issuer_did = None,
             None => {
                 self.agent = Some(AgentContext {
                     trust_verification: None,
@@ -481,6 +487,20 @@ impl A2aContext {
             method_canonical,
             message,
         }
+    }
+
+    /// The context of an A2A JSON-RPC request body.
+    pub fn from_request_body(body: &serde_json::Value) -> Self {
+        let method = body
+            .get("method")
+            .and_then(|m| m.as_str())
+            .map(str::to_string);
+        let message = body
+            .get("params")
+            .and_then(|p| p.get("message"))
+            .or_else(|| body.get("message"))
+            .cloned();
+        Self::new(method, message)
     }
 }
 
@@ -1258,6 +1278,54 @@ mod tests {
             Some("did:webvh:from-payload"),
             "payload-asserted DID must win over the gateway-derived fallback"
         );
+    }
+
+    fn input_with_issuer_beside(
+        agent_did: Option<&str>,
+        tr_identity_mismatch: bool,
+    ) -> PolicyInput {
+        let mut input = make_input();
+        input.extension_identity = Some(ExtensionIdentityContext {
+            did: Some("did:webvh:from-ext".into()),
+            identity_hash: None,
+            verification: IdentityVerification::VpUnanchored,
+        });
+        let mut agent = agent_with_did("did:webvh:unused");
+        agent.did = agent_did.map(str::to_string);
+        agent.identity_issuer_did = Some("did:web:issuer.example".into());
+        agent.tr_identity_mismatch = tr_identity_mismatch;
+        input.agent = Some(agent);
+        input
+    }
+
+    fn issuer_after_normalizing(mut input: PolicyInput) -> Option<String> {
+        input.normalize_caller_did();
+        input
+            .agent
+            .and_then(|agent| agent.identity_issuer_did)
+    }
+
+    #[test]
+    fn a_payload_asserted_did_carries_no_presentation_issuer() {
+        let issuer = issuer_after_normalizing(input_with_issuer_beside(Some("did:webvh:from-payload"), false));
+
+        assert_eq!(issuer, None);
+    }
+
+    #[test]
+    fn a_did_contradicting_the_trust_registry_claim_carries_no_presentation_issuer() {
+        let issuer = issuer_after_normalizing(input_with_issuer_beside(None, true));
+
+        assert_eq!(issuer, None);
+    }
+
+    #[test]
+    fn the_resolved_caller_keeps_its_presentation_issuer() {
+        for agent_did in [None, Some("did:webvh:from-ext")] {
+            let issuer = issuer_after_normalizing(input_with_issuer_beside(agent_did, false));
+
+            assert_eq!(issuer.as_deref(), Some("did:web:issuer.example"), "{agent_did:?}");
+        }
     }
 
     #[test]

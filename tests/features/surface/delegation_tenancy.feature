@@ -3,7 +3,9 @@ Feature: Tenant reads of delegation vault tokens and audit records
   of their credential provider. A tenant's access token reads only its own
   tenant's, in the Credential Delegation Audit Log, the VP Audit Log and the
   delegation vault, and another tenant's vault token, or one of an
-  appliance-wide provider, answers like a missing one. An access token scoped
+  appliance-wide provider, answers like a missing one. The signed evidence of
+  another tenant's record never fills in a record a tenant reads, though both
+  name the same trace. An access token scoped
   by required headers alone reads none, and neither it nor a tenant's access
   token revokes any. An administrator, and an appliance-wide access token,
   reads every tenant's.
@@ -25,6 +27,12 @@ Feature: Tenant reads of delegation vault tokens and audit records
     When a token of tenant "tenant-a" reads the VP Audit Log
     Then the audit read response status is 200
     And the audit read shows only the consent granted for credential provider "calendar-a"
+
+  Scenario: The Audit Log never shows another tenant's policy evidence for a shared trace id
+    Given tenant "tenant-a" and tenant "tenant-b" each have a policy decision recorded under the same trace id
+    When a token of tenant "tenant-a" reads the VP Audit Log
+    Then the policy decision shows the policy version tenant "tenant-a" ran
+    And no record of tenant "tenant-b" contributes to the page
 
   Scenario: An access token scoped by required headers alone reads no record in the Credential Delegation Audit Log
     When an access token scoped by required headers alone reads the Credential Delegation Audit Log

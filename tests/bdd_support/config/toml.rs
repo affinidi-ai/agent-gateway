@@ -2,6 +2,9 @@ use std::path::Path;
 
 use crate::bdd_support::config::config_tree::G2G_BDD_GATEWAY_LOG_LEVEL_ENV;
 
+/// How long a test gateway waits for a peer gateway's answer over Fabric.
+pub const FABRIC_GATEWAY_TIMEOUT_MS: u64 = 5000;
+
 pub fn write_config_toml(
     config_dir: &Path,
     storage_dir: &Path,
@@ -10,6 +13,7 @@ pub fn write_config_toml(
     let log_level = std::env::var(G2G_BDD_GATEWAY_LOG_LEVEL_ENV).unwrap_or_else(|_| "error".to_string());
     // Backup key is required at startup; a deterministic literal hex test key.
     let backup_key = "00".repeat(32);
+    let (fabric_timeout_ms, message_expires_seconds) = crate::bdd_support::mediator::fabric_timeout_settings();
     let config_toml = format!(
         r#"channel_config_source = "local"
 secrets_backend = "filesystem"
@@ -21,8 +25,8 @@ metrics_cache_ttl_seconds = 1
 backup_encryption_key = "{backup_key}"
 
 [a2a]
-fabric_gateway_timeout_ms = 5000
-message_expires_seconds = 15
+fabric_gateway_timeout_ms = {fabric_timeout_ms}
+message_expires_seconds = {message_expires_seconds}
 
 [config_files]
 gateway = "{gateway_json_path}"

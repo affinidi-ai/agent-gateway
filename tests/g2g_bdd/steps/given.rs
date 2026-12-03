@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::bdd_support::actors::TargetActorKind;
 use crate::bdd_support::admin_client::ExternalMediatorBlob;
 use crate::bdd_support::config::fabric_surface_fixture::{
-    McpProxySpec, McpToolPolicySpec, SourceAuthSpec, SurfaceSpec, TargetAuthSpec,
+    A2aProxySpec, McpProxySpec, McpToolPolicySpec, ServiceCredentialSpec, SourceAuthSpec, SurfaceSpec, TargetAuthSpec,
     TransitPointHeaderMetadataMappingRowSpec, TransitPointSpec,
 };
 use crate::bdd_support::config::modern_consent::ModernConsentFixture;
@@ -20,14 +20,15 @@ use crate::bdd_support::json_rpc::{
     build_target_ok_response,
 };
 use crate::bdd_support::mcp_consent::{ConsentRequest, complete_consent, open_consent_callback_with_tampered_state};
-use crate::bdd_support::mediator::Mediator as _;
 use crate::bdd_support::oidc::{OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_ISSUER, OidcProvider};
 use crate::bdd_support::policies::{
-    build_gateway_deny_all_policy, build_gateway_deny_unverified_source_auth_policy, build_mcp_tool_allow_policy,
-    build_surface_deny_target_trust_check_errors_policy, build_surface_identity_binding_issuer_policy,
-    build_surface_require_agent_did_policy, build_transit_point_partner_policy,
+    build_gateway_connection_presentation_caller_rule_policy, build_gateway_deny_all_policy,
+    build_gateway_deny_unverified_source_auth_policy, build_gateway_verified_caller_rule_policy,
+    build_mcp_tool_allow_policy, build_surface_deny_target_trust_check_errors_policy,
+    build_surface_identity_binding_issuer_policy, build_surface_require_agent_did_policy,
+    build_transit_point_partner_policy,
 };
-use crate::world::{FabricLink, G2gWorld, McpCaller, TransitPointFabricLink};
+use crate::world::{FabricLink, G2gWorld, McpCaller, TransitPointLink, trust_issuer_on_connection};
 
 fn set_target_response(
     world: &mut G2gWorld,
@@ -174,21 +175,6 @@ pub async fn gateway_admits_only_legacy_mcp_over_fabric(
         .fabric_receive_only = Some(McpVersion::Legacy);
 }
 
-#[given(regex = r"^mediator federation is enabled on gateway (\d+)$")]
-pub async fn mediator_federation_is_enabled_on_gateway(
-    world: &mut G2gWorld,
-    gw_index: usize,
-) {
-    world.topology.gateway_count = world
-        .topology
-        .gateway_count
-        .max(gw_index);
-    world
-        .topology
-        .mediator_federation_gateways
-        .insert(gw_index);
-}
-
 #[given(regex = r#"^gateway (\d+) uses mediator "([^"]+)"$"#)]
 pub async fn gateway_uses_mediator(
     world: &mut G2gWorld,
@@ -315,6 +301,33 @@ pub async fn gateway_has_delayed_mcp_echo_server(
         .bind_target_to_surface(&target_name, gw_index, &surface_id);
 }
 
+/// A Target that answers later than the gateway is willing to wait, whatever
+/// that wait is configured to be. A literal delay cannot express this: the
+/// fabric timeout is 5s against a mediator on loopback and 60s against a
+/// deployed one, so a number chosen for one is wrong for the other.
+#[given(
+    regex = r#"^gateway (\d+) has an MCP surface "([^"]+)" targeting MCP server "([^"]+)" that answers after the fabric timeout$"#
+)]
+pub async fn gateway_has_mcp_server_slower_than_the_fabric_timeout(
+    world: &mut G2gWorld,
+    gw_index: usize,
+    surface_name: String,
+    target_name: String,
+) {
+    let beyond_timeout_ms = crate::bdd_support::mediator::fabric_timeout_settings()
+        .0
+        .saturating_add(3_000);
+    gateway_has_delayed_mcp_echo_server(
+        world,
+        gw_index,
+        surface_name,
+        target_name,
+        beyond_timeout_ms,
+        beyond_timeout_ms,
+    )
+    .await;
+}
+
 #[given(expr = "gateway {int} exposes MCP surface {string} backed by REST API {string} through an MCP proxy endpoint")]
 pub async fn gateway_has_surface_backed_by_mcp_proxy(
     world: &mut G2gWorld,
@@ -351,6 +364,67 @@ pub async fn gateway_has_surface_backed_by_mcp_proxy(
         .topology
         .actors
         .bind_target_to_surface(&target_name, gw_index, &surface_id);
+}
+
+#[given(
+    expr = "gateway {int} exposes A2A surface {string} backed by non-A2A managed agent {string} through an A2A proxy endpoint"
+)]
+pub async fn gateway_has_surface_backed_by_a2a_proxy(
+    world: &mut G2gWorld,
+    gw_index: usize,
+    surface_name: String,
+    agent_name: String,
+) {
+    let surface_id = surface_name.clone();
+    let route = format!("/{surface_id}");
+    let proxy_id = format!("{surface_id}-a2a-proxy");
+    world
+        .topology
+        .actors
+        .register_target_with_key(&agent_name, TargetActorKind::ManagedAgent, &surface_id);
+    world
+        .topology
+        .actors
+        .register_surface_with_target(&surface_name, "a2a", Some(&route), Some(&agent_name));
+
+    let mut spec = SurfaceSpec::new(&surface_id, &route, "a2a", &format!("a2a-proxy://{proxy_id}"));
+    spec.a2a_proxy = Some(A2aProxySpec::new(
+        &proxy_id,
+        &proxy_id,
+        format!("{proxy_id}-direct-line-secret"),
+        "http://placeholder.invalid",
+    ));
+    world
+        .topology
+        .plan_mut(gw_index)
+        .surfaces
+        .push(spec);
+
+    world
+        .topology
+        .surface_names
+        .insert(surface_name, (gw_index, surface_id.clone()));
+    world
+        .topology
+        .actors
+        .bind_target_to_surface(&agent_name, gw_index, &surface_id);
+}
+
+#[given(expr = "the MCP proxy of surface {string} offers the weather tools")]
+pub fn mcp_proxy_offers_the_weather_tools(
+    world: &mut G2gWorld,
+    surface_name: String,
+) {
+    let (gw_index, surface_id) = world.surface(&surface_name);
+    let spec = world
+        .topology
+        .plan_mut(gw_index)
+        .surfaces
+        .iter_mut()
+        .find(|spec| spec.surface_id == surface_id)
+        .and_then(|spec| spec.mcp_proxy.as_mut())
+        .unwrap_or_else(|| panic!("surface '{surface_id}' has no MCP proxy"));
+    spec.openapi_spec = Some(crate::bdd_support::config::mcp_proxy::WEATHER_OPENAPI_SPEC.to_string());
 }
 
 /// The reference server the MCP conformance harness serves; `run.sh` passes
@@ -411,7 +485,7 @@ fn surface_spec_mut<'a>(
         .unwrap_or_else(|| panic!("surface '{surface_name}' not found in gateway {gw_index} plan"))
 }
 
-fn transit_point_spec_mut<'a>(
+pub(crate) fn transit_point_spec_mut<'a>(
     world: &'a mut G2gWorld,
     transit_point: &str,
 ) -> &'a mut TransitPointSpec {
@@ -450,12 +524,45 @@ pub async fn surface_has_a2a_transit_point_over_fabric(
     world
         .topology
         .transit_point_fabric_links
-        .push(TransitPointFabricLink {
+        .push(TransitPointLink {
             from_gw,
             from_surface: from_surface_id,
             transit_point,
             to_gw: peer_gw,
             to_surface: peer_surface_id,
+        });
+}
+
+#[given(expr = "surface {string} has A2A Transit Point {string} to managed agent {string}")]
+pub async fn surface_has_a2a_transit_point_to_managed_agent(
+    world: &mut G2gWorld,
+    surface_name: String,
+    transit_point: String,
+    agent_name: String,
+) {
+    world
+        .topology
+        .actors
+        .expect_target_kind(&agent_name, TargetActorKind::ManagedAgent);
+    let (from_gw, from_surface_id) = world.surface(&surface_name);
+    let (agent_gw, agent_surface_id) = world.target(&agent_name);
+    assert_eq!(
+        agent_gw, from_gw,
+        "managed agent '{agent_name}' must be behind gateway {from_gw}, the gateway of surface '{surface_name}'"
+    );
+    let target_endpoint = format!("{}{agent_surface_id}", crate::harness::multi_gateway::DIRECT_TRANSIT_TARGET_PREFIX);
+    surface_spec_mut(world, &surface_name)
+        .transit_points
+        .push(TransitPointSpec::new(&transit_point, "a2a", target_endpoint));
+    world
+        .topology
+        .transit_point_direct_links
+        .push(TransitPointLink {
+            from_gw,
+            from_surface: from_surface_id,
+            transit_point,
+            to_gw: from_gw,
+            to_surface: agent_surface_id,
         });
 }
 
@@ -666,6 +773,43 @@ pub async fn gateway_rejects_all_fabric_callers(
         .insert(gw_index, build_gateway_deny_all_policy());
 }
 
+#[given(expr = "gateway {int} has a caller rule that refuses a caller without a verified identity")]
+pub async fn gateway_caller_rule_refuses_unverified_callers(
+    world: &mut G2gWorld,
+    gw_index: usize,
+) {
+    world
+        .topology
+        .gateway_policies
+        .insert(gw_index, build_gateway_verified_caller_rule_policy());
+}
+
+#[given(
+    expr = "gateway {int} has a caller rule that admits only callers verified by a presentation from a connection issuer"
+)]
+pub async fn gateway_caller_rule_admits_only_connection_presentations(
+    world: &mut G2gWorld,
+    gw_index: usize,
+) {
+    world
+        .topology
+        .gateway_policies
+        .insert(gw_index, build_gateway_connection_presentation_caller_rule_policy());
+}
+
+#[given(expr = "gateway {int} has a Gateway-level policy that rejects all fabric callers with reason {string}")]
+pub async fn gateway_rejects_all_fabric_callers_with_reason(
+    world: &mut G2gWorld,
+    gw_index: usize,
+    reason: String,
+) {
+    let reason = serde_json::to_string(&reason).expect("reason should serialize");
+    world
+        .topology
+        .gateway_policies
+        .insert(gw_index, format!("{}deny_reason := {reason}\n", build_gateway_deny_all_policy()));
+}
+
 #[given(regex = r"^gateway (\d+) has a Gateway-level policy that denies unverified callers$")]
 pub async fn gateway_denies_unverified_callers(
     world: &mut G2gWorld,
@@ -713,12 +857,41 @@ pub async fn surface_requires_api_key(
     });
 }
 
+#[given(regex = r#"^surface "([^"]+)" requires "JWT Bearer" source authentication$"#)]
+pub async fn surface_requires_jwt_bearer(
+    world: &mut G2gWorld,
+    surface_name: String,
+) {
+    let (_, surface_id) = world.surface(&surface_name);
+    surface_spec_mut(world, &surface_name).caller_jwt_audience = Some(format!("https://{surface_id}.g2g-bdd.example"));
+}
+
 #[given(expr = "surface {string} is stored as a legacy surface")]
 fn surface_is_stored_as_a_legacy_surface(
     world: &mut G2gWorld,
     surface_name: String,
 ) {
     surface_spec_mut(world, &surface_name).legacy_access_point = true;
+}
+
+#[given(expr = "surface {string} targets base path {string} on its Target")]
+fn surface_targets_base_path(
+    world: &mut G2gWorld,
+    surface_name: String,
+    base_path: String,
+) {
+    surface_spec_mut(world, &surface_name).target_base_path = Some(base_path);
+}
+
+#[given(expr = "surface {string} sends a service credential from API-key provider {string} as header {string}")]
+fn surface_sends_service_credential(
+    world: &mut G2gWorld,
+    surface_name: String,
+    provider_id: String,
+    header_name: String,
+) {
+    surface_spec_mut(world, &surface_name).service_credential =
+        Some(ServiceCredentialSpec { provider_id, header_name });
 }
 
 #[given(expr = "surface {string} fetches its agent card from path {string}")]
@@ -754,6 +927,32 @@ async fn operator_has_closed_the_access_point(
         .update_surface(&surface_id, &surface)
         .await
         .expect("close the Access Point");
+}
+
+/// Saves the one surface of the gateway through its admin API with
+/// `access_point.terminate_trace_id: true`: it sends its managed agent a fresh
+/// trace id in place of the one it continues.
+#[given(expr = "the surface on gateway {int} terminates the trace id")]
+async fn the_surface_on_gateway_terminates_the_trace_id(
+    world: &mut G2gWorld,
+    gw_index: usize,
+) {
+    let surface_name = crate::steps::when::only_surface_of(world, gw_index);
+    let (_, surface_id) = world.surface(&surface_name);
+    world.start().await;
+    let admin = &world
+        .harness()
+        .gw(gw_index)
+        .admin;
+    let mut surface = admin
+        .get_surface(&surface_id)
+        .await
+        .expect("read surface");
+    surface["access_point"]["terminate_trace_id"] = serde_json::json!(true);
+    admin
+        .update_surface(&surface_id, &surface)
+        .await
+        .expect("terminate the surface's trace id");
 }
 
 #[given(expr = "surface {string} derives the inbound identity from the API key the caller presents")]
@@ -994,22 +1193,81 @@ pub async fn gateway_trusts_issuer_on_connection(
         .self_gateway_did(issuer_gw)
         .await
         .unwrap_or_else(|error| panic!("{error:#}"));
+    trust_issuer_on_connection(world.harness(), gw_index, &issuer_did, connection_gw).await;
+}
+
+#[given(
+    expr = "gateway {int} trusts the issuer of the identity presentation of MCP server {string} on its connection with gateway {int}"
+)]
+pub async fn gateway_trusts_mcp_server_presentation_issuer_on_connection(
+    world: &mut G2gWorld,
+    gw_index: usize,
+    server_name: String,
+    connection_gw: usize,
+) {
+    trust_target_presentation_issuer_on_connection(world, gw_index, &server_name, connection_gw).await;
+}
+
+#[given(
+    expr = "gateway {int} trusts the issuer of the identity presentation of managed agent {string} on its connection with gateway {int}"
+)]
+pub async fn gateway_trusts_managed_agent_presentation_issuer_on_connection(
+    world: &mut G2gWorld,
+    gw_index: usize,
+    agent_name: String,
+    connection_gw: usize,
+) {
+    trust_target_presentation_issuer_on_connection(world, gw_index, &agent_name, connection_gw).await;
+}
+
+/// Trusts the DID that signed the identity presentation the Target
+/// `target_name` answers with on `gw_index`'s connection with `connection_gw`.
+/// Before the gateways start, the trust is applied by
+/// [`G2gWorld::start`] ahead of the fabric route probes, which the Target
+/// answers with that presentation.
+async fn trust_target_presentation_issuer_on_connection(
+    world: &mut G2gWorld,
+    gw_index: usize,
+    target_name: &str,
+    connection_gw: usize,
+) {
+    let issuer_did = world
+        .target_presentation_signers
+        .get(target_name)
+        .unwrap_or_else(|| panic!("Target '{target_name}' answers with no identity presentation"))
+        .did()
+        .to_string();
+    match world.harness.as_ref() {
+        Some(harness) => trust_issuer_on_connection(harness, gw_index, &issuer_did, connection_gw).await,
+        None => world
+            .topology
+            .connection_trusted_issuers
+            .push((gw_index, issuer_did, connection_gw)),
+    }
+}
+
+#[given(expr = "gateway {int} requires presentations addressed to it on its connection with gateway {int}")]
+pub async fn gateway_requires_addressed_presentations_on_connection(
+    world: &mut G2gWorld,
+    gw_index: usize,
+    connection_gw: usize,
+) {
+    world.start().await;
     let remote_id = remote_record_id(world, gw_index, connection_gw);
     let updated = world
         .harness()
         .gw(gw_index)
         .admin
-        .add_trusted_issuer_did(&remote_id, &issuer_did)
+        .require_addressed_presentations(&remote_id, true)
         .await
         .unwrap_or_else(|error| {
-            panic!("trust gateway {issuer_gw}'s DID on gateway {gw_index}'s connection with gateway {connection_gw}: {error:#}")
+            panic!(
+                "require addressed presentations on gateway {gw_index}'s connection with gateway {connection_gw}: {error:#}"
+            )
         });
     assert!(
-        updated
-            .trusted_issuer_dids
-            .contains(&issuer_did),
-        "gateway {gw_index}'s record for gateway {connection_gw} should list {issuer_did} as a trusted issuer, got {:?}",
-        updated.trusted_issuer_dids
+        updated.require_addressed_presentations,
+        "gateway {gw_index}'s record for gateway {connection_gw} should require addressed presentations, got {updated:?}"
     );
 }
 
@@ -1144,6 +1402,114 @@ pub fn managed_agent_response_contains_agent_identity_extension(
     );
 }
 
+/// The MCP server's tool result carries its `agent-identity/v1` payload in
+/// `result.metadata`, where the answering gateway reads a Target's identity on
+/// any answer.
+#[given(expr = "MCP server {string} response contains the agent-identity extension")]
+pub fn mcp_server_response_contains_agent_identity_extension(
+    world: &mut G2gWorld,
+    server_name: String,
+) {
+    use crate::bdd_support::json_rpc::AGENT_IDENTITY_EXTENSION_URI as AGENT_IDENTITY_URI;
+    world
+        .topology
+        .actors
+        .expect_target_kind(&server_name, TargetActorKind::McpServer);
+    let mut response = build_mcp_tools_call_response();
+    response["result"]["metadata"] = serde_json::json!({
+        AGENT_IDENTITY_URI: {
+            "softwareInfo": { "name": "mcp-server", "version": "2.0" },
+            "cloudProvider": "local"
+        }
+    });
+    set_target_response(world, &server_name, response);
+}
+
+/// The canonical MCP `_meta` key of an agent identity credential.
+const MCP_AGENT_IDENTITY_CREDENTIAL_KEY: &str = "io.affinidi.fabric/agent-identity-credential";
+
+/// A Connection Point DID no gateway of the scenario holds.
+const ANOTHER_CONNECTION_POINT_DID: &str = "did:example:another-connection-point";
+
+/// The MCP server answers with a presentation of a credential it issued
+/// itself, signed with a DID the harness publishes and addressed to
+/// [`ANOTHER_CONNECTION_POINT_DID`]. No gateway signs it, so the surface in
+/// front of the server must not have managed identity, which would replace it.
+#[given(expr = "MCP server {string} response contains an identity presentation addressed to another Connection Point")]
+pub async fn mcp_server_response_contains_presentation_addressed_elsewhere(
+    world: &mut G2gWorld,
+    server_name: String,
+) {
+    world
+        .topology
+        .actors
+        .expect_target_kind(&server_name, TargetActorKind::McpServer);
+    let (signer, credential) = own_credential_addressed_to_another_connection_point().await;
+    let mut response = build_mcp_tools_call_response();
+    response["result"]["_meta"] = serde_json::json!({ MCP_AGENT_IDENTITY_CREDENTIAL_KEY: credential });
+    set_target_response(world, &server_name, response);
+    world
+        .target_presentation_signers
+        .insert(server_name, signer);
+}
+
+/// The A2A counterpart of
+/// [`mcp_server_response_contains_presentation_addressed_elsewhere`]: the
+/// managed agent's message carries the credential extension, where the calling
+/// gateway reads an A2A answer's identity. The surface in front of the agent
+/// must not have managed identity, which would replace it.
+#[given(
+    expr = "managed agent {string} response contains an identity presentation addressed to another Connection Point"
+)]
+pub async fn managed_agent_response_contains_presentation_addressed_elsewhere(
+    world: &mut G2gWorld,
+    agent_name: String,
+) {
+    use crate::bdd_support::json_rpc::AGENT_IDENTITY_CREDENTIAL_EXTENSION_URI as CREDENTIAL_URI;
+    world
+        .topology
+        .actors
+        .expect_target_kind(&agent_name, TargetActorKind::ManagedAgent);
+    let (signer, credential) = own_credential_addressed_to_another_connection_point().await;
+    set_target_response(
+        world,
+        &agent_name,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "kind": "message",
+                "messageId": "msg-001",
+                "role": "agent",
+                "parts": [{ "kind": "text", "text": "agent output" }],
+                "extensions": [CREDENTIAL_URI],
+                "metadata": { CREDENTIAL_URI: credential }
+            }
+        }),
+    );
+    world
+        .target_presentation_signers
+        .insert(agent_name, signer);
+}
+
+/// A signer the harness publishes, and the identity credential (`did` and
+/// `verifiablePresentation`) of a credential it issued itself, presented to
+/// [`ANOTHER_CONNECTION_POINT_DID`].
+async fn own_credential_addressed_to_another_connection_point()
+-> (crate::bdd_support::presentation_signer::PresentationSigner, Value) {
+    let signer =
+        crate::bdd_support::presentation_signer::PresentationSigner::publish(&["authentication", "assertionMethod"])
+            .await;
+    let presentation = signer
+        .present_own_credential_addressed_to(ANOTHER_CONNECTION_POINT_DID)
+        .await;
+    let credential = serde_json::json!({
+        "did": signer.did(),
+        "verifiablePresentation": presentation.to_string(),
+    });
+    (signer, credential)
+}
+
 fn remote_record_id(
     world: &G2gWorld,
     gw_index: usize,
@@ -1173,6 +1539,59 @@ pub fn managed_agent_compresses_its_replies(
         .plan_mut(gw_index)
         .mock_gzip
         .insert(surface_id, stream);
+}
+
+#[given(expr = "managed agent {string} answers with an event stream whose last event names a secret")]
+pub fn managed_agent_answers_with_an_event_stream_naming_a_secret(
+    world: &mut G2gWorld,
+    agent_name: String,
+) {
+    let (gw_index, surface_id) = world.target(&agent_name);
+    let plan = world
+        .topology
+        .plan_mut(gw_index);
+    plan.mock_responses.insert(
+        surface_id.clone(),
+        serde_json::json!([
+            {"jsonrpc": "2.0", "result": {"kind": "status-update", "status": {"state": "working"}}},
+            {"jsonrpc": "2.0", "result": {"kind": "message", "secret": "s3cr3t"}}
+        ]),
+    );
+    plan.mock_gzip
+        .insert(surface_id, crate::bdd_support::mock_server::MockStream::Events);
+}
+
+#[given(expr = "managed agent {string} answers with an event stream carrying the comment {string}")]
+pub fn managed_agent_answers_with_an_event_stream_carrying_a_comment(
+    world: &mut G2gWorld,
+    agent_name: String,
+    comment: String,
+) {
+    let (gw_index, surface_id) = world.target(&agent_name);
+    let plan = world
+        .topology
+        .plan_mut(gw_index);
+    plan.mock_responses.insert(
+        surface_id.clone(),
+        serde_json::json!([
+            format!(": {comment}"),
+            {"jsonrpc": "2.0", "result": {"kind": "message", "note": "delivered"}}
+        ]),
+    );
+    plan.mock_gzip
+        .insert(surface_id, crate::bdd_support::mock_server::MockStream::Events);
+}
+
+#[given(expr = "managed agent {string} answers naming a secret")]
+pub fn managed_agent_answers_naming_a_secret(
+    world: &mut G2gWorld,
+    agent_name: String,
+) {
+    set_target_response(
+        world,
+        &agent_name,
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {"kind": "message", "secret": "s3cr3t"}}),
+    );
 }
 
 #[given(expr = "managed agent {string} serves an agent card")]
@@ -1291,6 +1710,17 @@ async fn surface_has_deny_all_request_policy(
     attach_request_policy(world, &surface_name, "deny-all", "default allow := false").await;
 }
 
+#[given(expr = "surface {string} has a request policy that denies all requests with reason {string}")]
+async fn surface_has_deny_all_request_policy_with_reason(
+    world: &mut G2gWorld,
+    surface_name: String,
+    reason: String,
+) {
+    let reason = serde_json::to_string(&reason).expect("reason should serialize");
+    let rule = format!("default allow := false\n\ndeny_reason := {reason}");
+    attach_request_policy(world, &surface_name, "deny-all-with-reason", &rule).await;
+}
+
 #[given(expr = "surface {string} has a request policy that allows all requests")]
 async fn surface_has_allow_all_request_policy(
     world: &mut G2gWorld,
@@ -1299,9 +1729,82 @@ async fn surface_has_allow_all_request_policy(
     attach_request_policy(world, &surface_name, "allow-all", "default allow := true").await;
 }
 
+#[given(regex = r#"^surface "([^"]+)" has a response policy that (allows|denies) every response$"#)]
+async fn surface_has_every_response_policy(
+    world: &mut G2gWorld,
+    surface_name: String,
+    decision: String,
+) {
+    let (label, rule) = match decision.as_str() {
+        "allows" => ("allow-every-response", "default allow := true"),
+        _ => ("deny-every-response", "default allow := false"),
+    };
+    attach_surface_policy(world, &surface_name, "response_policy", label, rule).await;
+}
+
+#[given(regex = r#"^surface "([^"]+)" has a response policy that denies a tool list naming tool "([^"]+)"$"#)]
+async fn surface_has_tool_list_response_policy(
+    world: &mut G2gWorld,
+    surface_name: String,
+    tool: String,
+) {
+    let tool_literal = serde_json::to_string(&tool).expect("tool name should serialize");
+    let rule = format!(
+        "default allow := true\n\nallow := false if {{\n    input.response.body.result.tools[_].name == {tool_literal}\n}}"
+    );
+    attach_surface_policy(world, &surface_name, "response_policy", "deny-tool-list", &rule).await;
+}
+
+#[given(expr = "surface {string} has a response policy that denies an answer naming a secret")]
+async fn surface_has_secret_response_policy(
+    world: &mut G2gWorld,
+    surface_name: String,
+) {
+    let rule = "default allow := true\n\nallow := false if {\n    input.response.body.result.secret\n}";
+    attach_surface_policy(world, &surface_name, "response_policy", "deny-secret", rule).await;
+}
+
+#[given(regex = r#"^surface "([^"]+)" lists only MCP tool "([^"]+)"$"#)]
+async fn surface_lists_only_mcp_tool(
+    world: &mut G2gWorld,
+    surface_name: String,
+    tool: String,
+) {
+    world.start().await;
+    let (gw_index, surface_id) = world.surface(&surface_name);
+    world
+        .harness()
+        .gw(gw_index)
+        .admin
+        .patch_surface(
+            &surface_id,
+            &serde_json::json!({ "target": { "mcp_tool_gating": {
+                "default_effect": "deny",
+                "gates": [{
+                    "id": "g2g-gate-allow",
+                    "action": { "effect": "allow", "patterns": [format!("^{tool}$")] }
+                }]
+            } } }),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("set the MCP tool gating of surface '{surface_id}': {error:#}"));
+}
+
 async fn attach_request_policy(
     world: &mut G2gWorld,
     surface_name: &str,
+    label: &str,
+    rule: &str,
+) {
+    attach_surface_policy(world, surface_name, "policy", label, rule).await;
+}
+
+/// Creates a surface policy definition with `rule` and attaches it to the
+/// Target's `slot` (`policy` or `response_policy`) of `surface_name`.
+async fn attach_surface_policy(
+    world: &mut G2gWorld,
+    surface_name: &str,
+    slot: &str,
     label: &str,
     rule: &str,
 ) {
@@ -1323,7 +1826,7 @@ async fn attach_request_policy(
     admin
         .patch_surface(
             &surface_id,
-            &serde_json::json!({ "target": { "policy": { "policy_definition_id": policy_definition_id } } }),
+            &serde_json::json!({ "target": { slot: { "policy_definition_id": policy_definition_id } } }),
         )
         .await
         .unwrap_or_else(|error| panic!("attach {label} policy to surface '{surface_id}': {error:#}"));
@@ -1526,6 +2029,7 @@ pub async fn managed_agent_has_obtained_identity_presentation(
     world.sent_body = None;
     world.response_status = None;
     world.response_body = None;
+    world.response_text = None;
 }
 
 /// The mediator is both disabled and unregistered (no gateway identity on it),
@@ -1669,9 +2173,14 @@ pub async fn gateway_has_been_refused_on_the_invitation_again(
 #[given(expr = "the mediator has lost every account it held")]
 pub async fn mediator_lost_every_account(world: &mut G2gWorld) {
     world.start().await;
-    world
-        .harness()
-        .mediator()
+    let harness = world.harness();
+    let Some(mediator) = harness.managed_mediator() else {
+        panic!(
+            "this scenario flushes the mediator's store, which only a mediator the harness started can do; \
+             it is tagged @managed-mediator and should not have been selected for a remote run"
+        );
+    };
+    mediator
         .flush_store()
         .await
         .unwrap_or_else(|error| panic!("{error:#}"));

@@ -7,7 +7,7 @@
 //! `surface_bdd` (config accrues in Givens, the gateway starts in the When)
 //! while supporting the multi-gateway fabric topology.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 use cucumber::World;
 use serde_json::Value;
@@ -24,6 +24,7 @@ use crate::bdd_support::json_rpc::{
 use crate::bdd_support::mcp_consent::{ConsentRequest, exchange_identity_token};
 use crate::bdd_support::oidc::OidcProvider;
 use crate::bdd_support::policies::build_gateway_source_did_allow_policy;
+use crate::bdd_support::presentation_signer::PresentationSigner;
 use crate::harness::multi_gateway::{FabricRouteReadyProbe, GatewayPlan, MultiGatewayHarness};
 
 const AGENTS_PATH: &str = "/v1/agents";
@@ -44,8 +45,12 @@ pub struct FabricLink {
     pub exposed: bool,
 }
 
+/// A Transit Point of `from_gw`'s `from_surface` and what it reaches: over
+/// Fabric, `to_gw`'s `to_surface`; directly, the managed agent behind
+/// `to_surface` on the same gateway. `to_gw == from_gw` means a direct,
+/// same-gateway link.
 #[derive(Debug, Clone)]
-pub struct TransitPointFabricLink {
+pub struct TransitPointLink {
     pub from_gw: usize,
     pub from_surface: String,
     pub transit_point: String,
@@ -67,16 +72,15 @@ pub struct TopologyBuilder {
     pub gateway_count: usize,
     pub plans: HashMap<usize, GatewayPlan>,
     pub fabric_links: Vec<FabricLink>,
-    pub transit_point_fabric_links: Vec<TransitPointFabricLink>,
+    pub transit_point_fabric_links: Vec<TransitPointLink>,
+    /// Transit Points that reach a managed agent of their own gateway directly.
+    pub transit_point_direct_links: Vec<TransitPointLink>,
     pub gateway_policies: HashMap<usize, String>,
     /// gw_index -> the own mediator alias declared by `gateway N uses
     /// mediator "M"`. Gateways with no entry share one default mediator;
     /// gateways naming distinct aliases each get their own independent
     /// `ScenarioDockerMediator`.
     pub gateway_mediator_alias: HashMap<usize, String>,
-    /// Gateways that turn on the `mediator_federation` feature flag after boot,
-    /// before any pairing.
-    pub mediator_federation_gateways: HashSet<usize>,
     /// gw_index -> the only peer gw_index it accepts fabric calls from. The
     /// rego is authored after federation (it needs the peer's DID), so this is
     /// kept separate from the static `gateway_policies`.
@@ -93,6 +97,11 @@ pub struct TopologyBuilder {
     pub fabric_delegated_credentials: Vec<(usize, String)>,
     /// Transit Points given a target-leg Trust Check once the fabric routes are ready.
     pub transit_point_trust_checks: Vec<String>,
+    /// `(gw_index, issuer_did, connection_gw)`: `gw_index` trusts `issuer_did`
+    /// on its connection with `connection_gw`. Applied after federation and
+    /// before the fabric route probes, whose answers may carry a presentation
+    /// from that issuer.
+    pub connection_trusted_issuers: Vec<(usize, String, usize)>,
     /// Gateways pair through the pause for mediator access.
     pub pause_for_mediator_access: bool,
     /// With the pause, each gateway restarts while it is paused.
@@ -225,13 +234,9 @@ fn expected_probe_status(
     }
 }
 
-fn fabric_route_probe_stage(
-    topology: &TopologyBuilder,
-    link: &FabricLink,
-) -> Option<FabricRouteProbeStage> {
-    let target = surface_spec(topology, link.to_gw, &link.to_surface);
-
-    let target_credential_unavailable = target
+/// Whether `surface` refuses every request because its Target credential cannot be obtained.
+fn target_credential_unavailable(surface: &SurfaceSpec) -> bool {
+    surface
         .target_auth
         .as_ref()
         .is_some_and(|target_auth| {
@@ -240,11 +245,20 @@ fn fabric_route_probe_stage(
                 .is_none()
                 && target_auth.fallback == "reject"
         })
-        || target
+        || surface
             .target_auth_provider
             .as_ref()
-            .is_some_and(|provider| provider.token_status != 200 && provider.fallback == "reject");
-    if target_credential_unavailable {
+            .is_some_and(|provider| provider.token_status != 200 && provider.fallback == "reject")
+}
+
+fn fabric_route_probe_stage(
+    topology: &TopologyBuilder,
+    link: &FabricLink,
+) -> Option<FabricRouteProbeStage> {
+    let target = surface_spec(topology, link.to_gw, &link.to_surface);
+    let sender = surface_spec(topology, link.from_gw, &link.from_surface);
+
+    if target_credential_unavailable(target) || target_credential_unavailable(sender) {
         return None;
     }
 
@@ -263,29 +277,42 @@ fn fabric_route_probe_stage(
         .gateway_allow_only
         .get(&link.to_gw)
     {
-        Some(allowed_from) if *allowed_from == link.from_gw => Some(FabricRouteProbeStage::AfterPolicies),
-        Some(_) => None,
-        None => Some(FabricRouteProbeStage::AfterPolicies),
+        Some(allowed_from) if *allowed_from != link.from_gw => None,
+        _ if topology
+            .gateway_policies
+            .contains_key(&link.from_gw) =>
+        {
+            Some(FabricRouteProbeStage::BeforeBlockingPolicies)
+        }
+        _ => Some(FabricRouteProbeStage::AfterPolicies),
     }
 }
 
 /// A route that never answers `200`, so no probe can show it ready: the target's mock
-/// answers another status, the sending surface's Target credential goes in the header the
+/// answers another status or later than the sending gateway waits, the sending surface's Target credential goes in the header the
 /// receiving surface checks with a value it does not accept, or the receiving surface
-/// authenticates its Target's responses, which the mock proves only once the scenario says so.
+/// authenticates its Target's responses, which the mock proves only once the scenario says so,
+/// or the receiving surface sends a service credential, which needs a caller it verified.
 fn route_refuses_by_design(
     topology: &TopologyBuilder,
     link: &FabricLink,
     target: &SurfaceSpec,
 ) -> bool {
-    let mock_refuses = topology
+    let plan = topology
         .plans
-        .get(&link.to_gw)
+        .get(&link.to_gw);
+    let mock_refuses = plan
         .and_then(|plan| {
             plan.mock_statuses
                 .get(&link.to_surface)
         })
         .is_some_and(|status| *status != 200);
+    let mock_answers_too_late = plan
+        .and_then(|plan| {
+            plan.mock_response_delays
+                .get(&link.to_surface)
+        })
+        .is_some_and(|(min_delay_ms, _)| *min_delay_ms >= crate::bdd_support::mediator::fabric_timeout_settings().0);
     let source = surface_spec(topology, link.from_gw, &link.from_surface);
     let credential_refused = match (&source.target_auth, &target.source_auth) {
         (Some(target_auth), Some(SourceAuthSpec::ApiKey { header_name, valid_key, .. })) => {
@@ -299,7 +326,13 @@ fn route_refuses_by_design(
         }
         _ => false,
     };
-    mock_refuses || credential_refused || target.response_auth.is_some()
+    mock_refuses
+        || mock_answers_too_late
+        || credential_refused
+        || target.response_auth.is_some()
+        || target
+            .service_credential
+            .is_some()
 }
 
 fn surface_spec<'a>(
@@ -346,6 +379,9 @@ pub struct G2gWorld {
     pub sent_body: Option<Value>,
     pub response_status: Option<u16>,
     pub response_body: Option<Value>,
+    /// The last surface response body as received, for steps that record it;
+    /// `response_body` keeps only the first JSON event of an event stream.
+    pub response_text: Option<String>,
     pub response_content_type: Option<String>,
     /// Headers of the last surface response, for steps that record them.
     pub response_headers: HashMap<String, String>,
@@ -357,6 +393,9 @@ pub struct G2gWorld {
     /// action, keyed by gateway index; a failed read is kept for the Then that
     /// needs it, so scenarios that never check forwards are unaffected.
     pub fabric_forward_baseline: HashMap<usize, Result<usize, String>>,
+    /// Each surface's metric totals before the caller's action, keyed by
+    /// `(gw_index, surface_id)`; a surface whose metrics could not be read is left out.
+    pub surface_metrics_baseline: HashMap<(usize, String), crate::bdd_support::admin_client::SurfaceMetricTotals>,
     /// Each gateway's Self gateway DID, read once the topology has started.
     pub self_gateway_dids: HashMap<usize, String>,
     /// Ping outcomes keyed by `(from_gw, to_gw)`.
@@ -369,6 +408,9 @@ pub struct G2gWorld {
     /// Identity proofs a managed agent obtained from an earlier forwarded
     /// request, keyed by the managed agent that now presents them.
     pub obtained_identity_proofs: HashMap<String, IdentityBindingProof>,
+    /// The DIDs that sign the identity presentations a Target answers with,
+    /// keyed by the Target; each serves its DID log while the scenario runs.
+    pub target_presentation_signers: HashMap<String, PresentationSigner>,
     /// Outcome of the last MCP conformance suite run.
     pub conformance_run: Option<ConformanceRun>,
     /// Requests sent over one Legacy SSE session, each with the SSE reply
@@ -427,17 +469,20 @@ impl G2gWorld {
             sent_body: None,
             response_status: None,
             response_body: None,
+            response_text: None,
             response_content_type: None,
             response_headers: HashMap::new(),
             response_elapsed: None,
             concurrent_requests: Vec::new(),
             concurrent_responses: Vec::new(),
             fabric_forward_baseline: HashMap::new(),
+            surface_metrics_baseline: HashMap::new(),
             self_gateway_dids: HashMap::new(),
             ping_results: HashMap::new(),
             remote_gateway_records: HashMap::new(),
             issuer_request_result: None,
             obtained_identity_proofs: HashMap::new(),
+            target_presentation_signers: HashMap::new(),
             conformance_run: None,
             legacy_sse_exchange: Vec::new(),
             named_mediators: HashMap::new(),
@@ -484,17 +529,6 @@ impl G2gWorld {
         let mut harness = MultiGatewayHarness::spawn(plans, mediator_aliases)
             .await
             .expect("spawn multi-gateway harness");
-        for gw_index in &self
-            .topology
-            .mediator_federation_gateways
-        {
-            harness
-                .gw(*gw_index)
-                .admin
-                .set_feature_flags(&[("mediator_federation", true)])
-                .await
-                .expect("enable mediator federation");
-        }
         let federation_pairs = self
             .topology
             .federation_pairs(count);
@@ -508,6 +542,13 @@ impl G2gWorld {
             .federate_pairs(&federation_pairs)
             .await
             .expect("federate declared gateway pairs");
+
+        for (gw_index, issuer_did, connection_gw) in &self
+            .topology
+            .connection_trusted_issuers
+        {
+            trust_issuer_on_connection(&harness, *gw_index, issuer_did, *connection_gw).await;
+        }
 
         for (gw_index, surface_id, origin_gw) in &self
             .topology
@@ -739,29 +780,37 @@ impl G2gWorld {
             .expect("harness not started; an action step must call G2gWorld::start first")
     }
 
-    /// The Fabric link declared for a Transit Point alias.
+    /// Every Transit Point link, over Fabric or direct.
+    fn transit_point_links(&self) -> impl Iterator<Item = &TransitPointLink> {
+        self.topology
+            .transit_point_fabric_links
+            .iter()
+            .chain(
+                self.topology
+                    .transit_point_direct_links
+                    .iter(),
+            )
+    }
+
+    /// The link declared for a Transit Point alias.
     pub fn transit_point_link(
         &self,
         transit_point: &str,
-    ) -> &TransitPointFabricLink {
-        self.topology
-            .transit_point_fabric_links
-            .iter()
+    ) -> &TransitPointLink {
+        self.transit_point_links()
             .find(|link| link.transit_point == transit_point)
-            .unwrap_or_else(|| panic!("Transit Point '{transit_point}' is not configured over Fabric"))
+            .unwrap_or_else(|| panic!("Transit Point '{transit_point}' is not configured"))
     }
 
-    /// The Transit Point through which a managed agent's surface reaches the Fabric.
+    /// The Transit Point a managed agent's surface calls out through.
     pub fn transit_point_of_managed_agent(
         &self,
         agent_name: &str,
-    ) -> &TransitPointFabricLink {
+    ) -> &TransitPointLink {
         let (gw_index, surface_id) = self.target(agent_name);
-        self.topology
-            .transit_point_fabric_links
-            .iter()
+        self.transit_point_links()
             .find(|link| link.from_gw == gw_index && link.from_surface == surface_id)
-            .unwrap_or_else(|| panic!("managed agent '{agent_name}' has no Transit Point over Fabric"))
+            .unwrap_or_else(|| panic!("managed agent '{agent_name}' has no Transit Point"))
     }
 
     pub fn surface_spec(
@@ -860,12 +909,30 @@ impl G2gWorld {
         }
     }
 
-    pub async fn remember_fabric_forward_baseline(&mut self) {
+    pub async fn remember_fabric_baselines(&mut self) {
         let Some(harness) = self.harness.as_ref() else {
             self.fabric_forward_baseline
                 .clear();
+            self.surface_metrics_baseline
+                .clear();
             return;
         };
+        let mut metrics = HashMap::new();
+        for (gateway_index, surface_id) in self
+            .topology
+            .surface_names
+            .values()
+        {
+            if let Ok(totals) = harness
+                .gw(*gateway_index)
+                .admin
+                .surface_metric_totals(surface_id)
+                .await
+            {
+                metrics.insert((*gateway_index, surface_id.clone()), totals);
+            }
+        }
+        self.surface_metrics_baseline = metrics;
         let mut counts = HashMap::new();
         for gateway_index in 1..=self
             .topology
@@ -920,13 +987,43 @@ fn agent_of_surface<'a>(
         .as_str()
 }
 
+/// Adds `issuer_did` to the issuers `gw_index` trusts on its connection with
+/// `connection_gw`.
+pub async fn trust_issuer_on_connection(
+    harness: &MultiGatewayHarness,
+    gw_index: usize,
+    issuer_did: &str,
+    connection_gw: usize,
+) {
+    let remote_id = harness
+        .remote_id(gw_index, connection_gw)
+        .unwrap_or_else(|| panic!("gateway {gw_index} holds no Remote record for gateway {connection_gw}"))
+        .to_string();
+    let updated = harness
+        .gw(gw_index)
+        .admin
+        .add_trusted_issuer_did(&remote_id, issuer_did)
+        .await
+        .unwrap_or_else(|error| {
+            panic!("trust {issuer_did} on gateway {gw_index}'s connection with gateway {connection_gw}: {error:#}")
+        });
+    assert!(
+        updated
+            .trusted_issuer_dids
+            .iter()
+            .any(|trusted| trusted == issuer_did),
+        "gateway {gw_index}'s record for gateway {connection_gw} should list {issuer_did} as a trusted issuer, got {:?}",
+        updated.trusted_issuer_dids
+    );
+}
+
 /// Gives a Transit Point a target-leg Trust Check naming a trust registry stored
 /// through the admin API. The registry never connects, so only the stages before
 /// its query run. The partner's managed agent then forgets the requests it has
 /// served, so a later agent card fetch is the Trust Check's own.
 async fn add_target_trust_check(
     harness: &MultiGatewayHarness,
-    link: &TransitPointFabricLink,
+    link: &TransitPointLink,
     transit_point: &str,
 ) {
     let admin = &harness.gw(link.from_gw).admin;

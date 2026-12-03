@@ -385,6 +385,19 @@ impl AdminApiClient {
         description: &str,
         policy: &str,
     ) -> Result<RecordedResponse> {
+        self.create_policy_definition_of_type_recorded(id, name, description, "agent_surface", policy)
+            .await
+    }
+
+    /// Create a policy definition of `policy_type` (`agent_surface` or `gateway`).
+    pub async fn create_policy_definition_of_type_recorded(
+        &self,
+        id: &str,
+        name: &str,
+        description: &str,
+        policy_type: &str,
+        policy: &str,
+    ) -> Result<RecordedResponse> {
         self.send_recorded_json(
             Method::POST,
             "/v1/policy-definitions",
@@ -392,7 +405,7 @@ impl AdminApiClient {
                 id: id.to_string(),
                 name: name.to_string(),
                 description: description.to_string(),
-                policy_type: "agent_surface".to_string(),
+                policy_type: policy_type.to_string(),
                 policy: policy.to_string(),
                 enabled: true,
                 created_at: chrono::Utc::now().to_rfc3339(),
@@ -693,6 +706,13 @@ pub struct ExternalMediatorBlob {
     pub did_document: Option<Value>,
 }
 
+/// A surface's recorded connections and how many of them failed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SurfaceMetricTotals {
+    pub count: u64,
+    pub failed: u64,
+}
+
 #[derive(Clone)]
 pub struct GatewayAdminClient {
     client: AdminApiClient,
@@ -867,6 +887,21 @@ impl GatewayAdminClient {
             Method::POST,
             &format!("/v1/gateways/{gateway_id}/trusted-issuers"),
             Some(&serde_json::json!({ "issuer_did": issuer_did })),
+        )
+        .await
+    }
+
+    /// Set whether a Remote gateway's connection requires identity
+    /// presentations addressed to this gateway (`PUT /v1/gateways/{id}`).
+    pub async fn require_addressed_presentations(
+        &self,
+        gateway_id: &str,
+        require: bool,
+    ) -> Result<GatewayRecord> {
+        self.send_json(
+            Method::PUT,
+            &format!("/v1/gateways/{gateway_id}"),
+            Some(&serde_json::json!({ "require_addressed_presentations": require })),
         )
         .await
     }
@@ -1410,6 +1445,34 @@ impl GatewayAdminClient {
             .await
     }
 
+    /// The surface's recorded connections and how many of them failed, summed over the
+    /// time series the dashboard reads.
+    pub async fn surface_metric_totals(
+        &self,
+        surface_id: &str,
+    ) -> Result<SurfaceMetricTotals> {
+        let metrics: Value = self
+            .send_json::<(), _>(Method::GET, &format!("/v1/dashboard/surface/{surface_id}/metrics"), None)
+            .await?;
+        let points = metrics["time_series"]
+            .as_array()
+            .with_context(|| format!("surface {surface_id} metrics have no time_series array: {metrics}"))?;
+        let sum = |field: &str| {
+            points
+                .iter()
+                .map(|point| {
+                    point[field]
+                        .as_u64()
+                        .with_context(|| format!("surface {surface_id} metrics point has no numeric {field}: {point}"))
+                })
+                .sum::<Result<u64>>()
+        };
+        Ok(SurfaceMetricTotals {
+            count: sum("count")?,
+            failed: sum("failed")?,
+        })
+    }
+
     /// Replace a surface's config. The handler refreshes the resolved-surface
     /// cache the request pipeline reads from, so changes (e.g. a new
     /// `target.endpoint`) take effect immediately — unlike the per-surface
@@ -1566,6 +1629,9 @@ pub struct GatewayRecord {
     /// Issuer DIDs an operator trusts for presentations arriving over this connection.
     #[serde(default)]
     pub trusted_issuer_dids: Vec<String>,
+    /// Whether this connection refuses relayed presentations addressed to another recipient.
+    #[serde(default)]
+    pub require_addressed_presentations: bool,
     /// Surfaces exposed to a Remote record in `list` mode.
     #[serde(default, rename = "exposed_channels")]
     pub exposed_surfaces: Vec<String>,

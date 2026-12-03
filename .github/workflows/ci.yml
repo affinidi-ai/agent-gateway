@@ -114,6 +114,22 @@ jobs:
       - name: Validate local links and documented Make targets
         run: python3 .github/scripts/check_docs.py
 
+  local-tooling:
+    name: Local tooling tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Test the runner behind make local and make ci-happy-*
+        env:
+          LOCAL_LOG_DIR: tmp/outer-run
+          LOCAL_DEPTH: '1'
+          ALLOW_FAIL: 'a b'
+        run: bash scripts/local/test-parallel.sh
+
+      - name: Test the stale build artifact prune behind make clean-stale
+        run: bash scripts/local/test-clean-stale.sh
+
   gherkin:
     name: BDD Gherkin lint
     runs-on: ubuntu-latest
@@ -182,9 +198,44 @@ jobs:
     # Owned here rather than via pipeline-rust/test.yaml: that workflow runs a
     # bare `cargo test`, which builds six copies of this 260k-LOC crate at once
     # (the bin, the bin under cfg(test), and four BDD binaries) and is
-    # OOM-killed. Scoping to the single bin target is what keeps it in memory.
+    # OOM-killed. Scoping to the single bin target and adding swap is what keeps
+    # it in memory.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - &add-swap
+        name: Add swap space
+        run: |
+          if ! df -h /mnt; then
+            echo "::warning::Could not read the free space on /mnt; keeping the runner's existing swap."
+            exit 0
+          fi
+          avail_kib=$(df --output=avail -k /mnt | tail -n 1 | tr -d ' ')
+          case "${avail_kib}" in
+            '' | *[!0-9]*)
+              echo "::warning::Could not read the free space on /mnt; keeping the runner's existing swap."
+              exit 0
+              ;;
+          esac
+          if [ -f /mnt/swapfile ]; then avail_kib=$(( avail_kib + $(stat -c %s /mnt/swapfile) / 1024 )); fi
+          avail_gib=$(( avail_kib / 1024 / 1024 ))
+          size_gib=$(( avail_gib - 2 ))
+          if [ "${size_gib}" -gt 16 ]; then size_gib=16; fi
+          if [ "${size_gib}" -lt 1 ]; then
+            echo "::warning::Only ${avail_gib} GiB available on /mnt; keeping the runner's existing swap."
+            exit 0
+          fi
+          if [ "${size_gib}" -lt 16 ]; then
+            echo "::warning::Only ${avail_gib} GiB available on /mnt; replacing the runner's swap with ${size_gib} GiB instead of 16 GiB."
+          fi
+          sudo swapoff -a
+          sudo rm -f /mnt/swapfile
+          sudo fallocate -l "${size_gib}G" /mnt/swapfile
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
+          free -h
 
       - name: Install system dependencies
         run: |
@@ -192,7 +243,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake libclang-dev libcurl4-openssl-dev libdbus-1-dev \
             libsasl2-dev libsasl2-modules libssl-dev libxml2-dev libxmlsec1-dev \
-            pkg-config protobuf-compiler xmlsec1
+            pkg-config protobuf-compiler time xmlsec1
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # v1
@@ -213,7 +264,9 @@ jobs:
       # Compiling and running are separate steps so an OOM is attributable to
       # the build rather than to a test.
       - name: Build test binary
-        run: cargo test --bin agent-gateway --all-features --no-run
+        run: |
+          /usr/bin/time -f 'Peak memory of the largest build process: %M KB' \
+            cargo test --bin agent-gateway --all-features --no-run
 
       - name: Run unit and component tests
         run: cargo test --bin agent-gateway --all-features --no-fail-fast
@@ -224,14 +277,19 @@ jobs:
     needs: changes
     # Always runs on push to main; on pull requests, only for Rust changes.
     if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
+    timeout-minutes: 90
     env:
       # The required line-coverage floor for this service.
       COVERAGE_THRESHOLD: "37"
-      # With the default four jobs the runner was shut down part way through the
-      # instrumented build (exit 143), most likely out of memory.
+      # The instrumented build of the single bin target is one rustc process
+      # that outgrows the runner's memory (exit 143). Fewer jobs, no debuginfo
+      # (coverage mapping does not use it) and extra swap keep it alive.
       CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - *add-swap
 
       - name: Install system dependencies
         run: |
@@ -239,7 +297,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake libclang-dev libcurl4-openssl-dev libdbus-1-dev \
             libsasl2-dev libsasl2-modules libssl-dev libxml2-dev libxmlsec1-dev \
-            pkg-config protobuf-compiler xmlsec1
+            pkg-config protobuf-compiler time xmlsec1
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # v1
@@ -267,7 +325,8 @@ jobs:
         run: |
           set +e
           set -o pipefail
-          cargo llvm-cov --bin agent-gateway --all-features --summary-only \
+          /usr/bin/time -f 'Peak memory of the largest build or test process: %M KB' \
+            cargo llvm-cov --bin agent-gateway --all-features --summary-only \
             --fail-under-lines "${COVERAGE_THRESHOLD}" 2>&1 | tee coverage.txt
           status=$?
           {
@@ -335,8 +394,22 @@ jobs:
       # pulls its own images; running them sequentially (the Makefile default is
       # 8) keeps this job under the public registry's pull rate limit.
       G2G_BDD_PARALLELISM: "1"
-      MEDIATOR_VERSION: v0.33.1
+      MEDIATOR_VERSION: v0.33.2
       VALKEY_VERSION: 8.1.4
+      # Every gateway-to-gateway scenario must run: the mediator-to-mediator relay
+      # scenarios need public https URLs, so a missing ASP_PAT fails the job
+      # instead of skipping them. Pull requests from forks and from Dependabot
+      # cannot read the repository secret, so they skip those two scenarios with a
+      # warning instead of failing. The PR author, not github.actor, names Dependabot:
+      # a maintainer who re-runs the job becomes the actor, but the secret stays withheld. The 'false' (not an empty string) matters: an
+      # empty string is falsy in an expression, so `cond && '' || '1'` would
+      # always give '1'.
+      G2G_REQUIRE_PUBLIC_MEDIATORS: ${{ (github.event.pull_request.head.repo.fork || github.event.pull_request.user.login == 'dependabot[bot]') && 'false' || '1' }}
+      # A cancelled run can leave its tunnels behind, and each run's start removes
+      # CI-created tunnels older than this. It must exceed the 50-minute job
+      # timeout, so a tunnel this old cannot belong to a run that is still going;
+      # 1 hour leaves a margin for queueing and setup.
+      G2G_TUNNEL_STALE_HOURS: "1"
       # Preserve per-gateway temp dirs so gateway.log survives for the artifact.
       BDD_KEEP_TEMP_DIRS: "1"
       # Info-level gateway logs, so a failed scenario's log shows what each
@@ -393,9 +466,26 @@ jobs:
       # The harness starts a DIDComm mediator per scenario from the public
       # image in scripts/g2g-mediator.sh, which needs no registry credentials.
       # The runner's own Docker daemon is used directly, so no port bridging is
-      # required.
+      # required. make gw-e2e runs the relay scenarios first, through
+      # scripts/g2g-tunnels.sh: it creates two short-lived proxy tunnels with the
+      # ASP_PAT access token (tunnels.manage, at most 3 months old), gives those
+      # scenarios public https mediator URLs, and deletes the tunnels when that
+      # pass ends. Everything else then runs with no tunnels. The secret is
+      # unavailable to pull requests from forks.
       - name: Run gateway-to-gateway BDD scenarios
+        env:
+          ASP_PAT: ${{ secrets.ASP_PAT }}
         run: make gw-e2e
+
+      # Tunnels exist only while the few relay scenarios run, and the script
+      # deletes them when that pass ends. This also frees them when the run was
+      # cancelled or the script was killed, instead of waiting for the next
+      # run's sweep, so concurrent runs do not exhaust the tunnel quota.
+      - name: Delete this run's tunnels
+        if: always()
+        env:
+          ASP_PAT: ${{ secrets.ASP_PAT }}
+        run: scripts/g2g-tunnels.sh cleanup-run
 
       - name: Upload gateway logs
         if: failure()

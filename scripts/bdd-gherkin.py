@@ -27,7 +27,7 @@ TABLE_ROW_RE = re.compile(r"^\s*\|(.+)\|\s*$")
 ATTR_START_RE = re.compile(r"^\s*#\[(given|when|then)\b", re.IGNORECASE)
 FN_RE = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)")
 TERM_WARNING_CATEGORIES_PATH = Path("scripts/bdd-gherkin-term-warnings.json")
-KNOWN_TAGS = {"@wip", "@known-bug", "@trust-registry"}
+KNOWN_TAGS = {"@wip", "@known-bug", "@public-mediators", "@trust-registry", "@managed-mediator", "@multi-mediator"}
 KNOWN_TAG_PREFIXES = ("@contract:", "@topology:")
 PLACEHOLDER_RE = re.compile(r"<([^>]+)>")
 

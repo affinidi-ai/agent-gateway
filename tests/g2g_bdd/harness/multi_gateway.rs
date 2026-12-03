@@ -30,7 +30,10 @@ use crate::bdd_support::json_rpc::McpVersion;
 use crate::bdd_support::mock_server::{MockResponse, MockServer};
 use crate::bdd_support::temp::{TempDirGuard, create_project_temp_dir};
 
-use crate::bdd_support::mediator::{Mediator, MediatorCrossBridge, ScenarioDockerMediator, bridge_mediator_pairs};
+use crate::bdd_support::mediator::{
+    Mediator, MediatorCrossBridge, RemoteMediator, ScenarioDockerMediator, bridge_mediator_pairs,
+    configured_mediator_tunnels, remote_mediator_env, remote_mediator_urls,
+};
 
 const FEDERATION_SECRET: &str = "g2g-bdd-secret";
 const FEDERATION_TIMEOUT: Duration = Duration::from_secs(60);
@@ -39,6 +42,10 @@ const FABRIC_ROUTE_READY_TIMEOUT_ENV: &str = "G2G_BDD_FABRIC_ROUTE_READY_TIMEOUT
 const FABRIC_ROUTE_READY_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
 const CHANNEL_RELOAD_SETTLE: Duration = Duration::from_millis(300);
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
+/// The `target_endpoint` of a Transit Point that reaches the managed agent
+/// behind surface `<id>` of the same gateway directly, until boot replaces it
+/// with that agent's URL.
+pub const DIRECT_TRANSIT_TARGET_PREFIX: &str = "managed-agent-of-surface://";
 
 /// Prometheus counter each gateway exposes for received fabric (gateway-to-gateway)
 /// forward requests. Scraped to observe receipt without parsing gateway logs.
@@ -162,6 +169,34 @@ pub struct FabricRouteReadyProbe {
     pub expected_status: u16,
 }
 
+/// One scenario's mediator, whichever transport provided it.
+///
+/// An enum rather than `Box<dyn Mediator>` because a handful of steps drive
+/// the mediator itself, which only the Docker transport can do; keeping the
+/// concrete type reachable lets those steps fail with a clear reason instead
+/// of silently passing against a mediator nobody restarted.
+#[derive(Debug)]
+pub enum HarnessMediator {
+    Docker(ScenarioDockerMediator),
+    Remote(RemoteMediator),
+}
+
+impl HarnessMediator {
+    pub fn as_mediator(&self) -> &dyn Mediator {
+        match self {
+            Self::Docker(mediator) => mediator,
+            Self::Remote(mediator) => mediator,
+        }
+    }
+
+    pub fn as_docker(&self) -> Option<&ScenarioDockerMediator> {
+        match self {
+            Self::Docker(mediator) => Some(mediator),
+            Self::Remote(_) => None,
+        }
+    }
+}
+
 /// Owns N gateway nodes plus the scenario mediator(s) and the directional
 /// federation views built by `federate_pairs`.
 #[derive(Debug)]
@@ -171,7 +206,7 @@ pub struct MultiGatewayHarness {
     /// One entry per distinct mediator alias requested by the scenario
     /// (`gateway N uses mediator "M"`); a scenario that never declares an
     /// alias gets exactly one entry here, shared by every gateway.
-    mediators: Vec<ScenarioDockerMediator>,
+    mediators: Vec<HarnessMediator>,
     /// Cross-mediator relay sidecars (only when gateways use different mediators;
     /// empty when there is a single shared mediator). Held here purely for
     /// their `Drop` cleanup — see [`bridge_mediator_pairs`].
@@ -184,7 +219,15 @@ pub struct MultiGatewayHarness {
     pub restart_while_paused: bool,
     /// gw_index -> the roles of the DIDs its pause waited for, in order.
     pub mediator_access_pauses: HashMap<usize, Vec<String>>,
+    /// Held while this scenario's mediators use the shared tunnels; declared
+    /// last so it is released only after the mediators are torn down.
+    _tunnel_lock: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
+
+/// Each tunnel forwards to one fixed host port, so one scenario at a time may
+/// run its mediators on them.
+static TUNNEL_LOCK: std::sync::LazyLock<std::sync::Arc<tokio::sync::Mutex<()>>> =
+    std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Mutex::new(())));
 
 impl MultiGatewayHarness {
     /// Boot one gateway per plan. Mocks are started first so surface targets
@@ -207,8 +250,41 @@ impl MultiGatewayHarness {
             bail!("mediator_aliases must have exactly one entry per gateway plan");
         }
 
+        // Mediators that must relay to each other need public https URLs (see
+        // `MediatorTunnel`), so when tunnels are configured every mediator of a
+        // multi-mediator scenario takes the next one, in start order.
+        let tunnels = configured_mediator_tunnels().map_err(anyhow::Error::msg)?;
+        let distinct_mediators = mediator_aliases
+            .iter()
+            .map(|alias| {
+                alias
+                    .as_deref()
+                    .unwrap_or("__default__")
+            })
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        let use_tunnels = distinct_mediators > 1 && !tunnels.is_empty();
+        if use_tunnels && tunnels.len() < distinct_mediators {
+            bail!(
+                "this scenario starts {distinct_mediators} mediators but G2G_BDD_MEDIATOR_TUNNELS lists {}",
+                tunnels.len()
+            );
+        }
+
+        // Declared before the mediators so it drops after them.
+        let tunnel_lock = if use_tunnels {
+            Some(
+                std::sync::Arc::clone(&TUNNEL_LOCK)
+                    .lock_owned()
+                    .await,
+            )
+        } else {
+            None
+        };
+
         let mut alias_to_index: HashMap<String, usize> = HashMap::new();
-        let mut mediators: Vec<ScenarioDockerMediator> = Vec::new();
+        let remote_urls = remote_mediator_urls();
+        let mut mediators: Vec<HarnessMediator> = Vec::new();
         let mut node_mediator_index: Vec<usize> = Vec::with_capacity(plans.len());
         for alias in &mediator_aliases {
             let key = alias
@@ -222,10 +298,28 @@ impl MultiGatewayHarness {
                 // A second (or later) distinct alias always reserves its own
                 // free port so it never collides with an already-running
                 // mediator in this same test process.
-                let mediator = if mediators.is_empty() {
-                    ScenarioDockerMediator::start().await?
-                } else {
-                    ScenarioDockerMediator::start_with_free_port().await?
+                let mediator = match &remote_urls {
+                    Some(urls) => {
+                        let url = urls
+                            .get(mediators.len())
+                            .with_context(|| {
+                                format!(
+                                    "this scenario needs {} mediators but {} names {}; add the missing URL(s)",
+                                    mediators.len() + 1,
+                                    remote_mediator_env(),
+                                    urls.len()
+                                )
+                            })?;
+                        HarnessMediator::Remote(RemoteMediator::connect(url).await?)
+                    }
+                    // Tunnels exist for mediator-to-mediator relay between
+                    // containers this harness started, so they never apply to a
+                    // deployed mediator, which is already publicly addressable.
+                    None if use_tunnels => HarnessMediator::Docker(
+                        ScenarioDockerMediator::start_on_tunnel(&tunnels[mediators.len()]).await?,
+                    ),
+                    None if mediators.is_empty() => HarnessMediator::Docker(ScenarioDockerMediator::start().await?),
+                    None => HarnessMediator::Docker(ScenarioDockerMediator::start_with_free_port().await?),
                 };
                 let index = mediators.len();
                 mediators.push(mediator);
@@ -242,7 +336,7 @@ impl MultiGatewayHarness {
         // flows; a no-op when there is a single shared mediator.
         let mediator_refs: Vec<&dyn Mediator> = mediators
             .iter()
-            .map(|mediator| mediator as &dyn Mediator)
+            .map(HarnessMediator::as_mediator)
             .collect();
         let mediator_cross_bridges = bridge_mediator_pairs(&mediator_refs)
             .await
@@ -262,7 +356,7 @@ impl MultiGatewayHarness {
             let node = spawn_node(
                 &format!("g2g-gw{index}"),
                 plan,
-                &mediators[mediator_index],
+                mediators[mediator_index].as_mediator(),
                 index,
                 mediator_index,
                 egress_allowlist.as_deref(),
@@ -280,24 +374,34 @@ impl MultiGatewayHarness {
             pause_for_mediator_access: false,
             restart_while_paused: false,
             mediator_access_pauses: HashMap::new(),
+            _tunnel_lock: tunnel_lock,
         })
     }
 
     /// The default/shared mediator for this scenario — the first one created.
     /// Scenarios that never assign per-gateway mediator aliases have exactly
     /// one mediator, so this is simply *the* mediator.
-    pub fn mediator(&self) -> &ScenarioDockerMediator {
-        &self.mediators[0]
+    pub fn mediator(&self) -> &dyn Mediator {
+        self.mediators[0].as_mediator()
+    }
+
+    /// The shared mediator when this harness started it, and `None` when the
+    /// run is against a deployed one. A step that drives the mediator itself,
+    /// such as flushing its store, asks for this and says so when it is
+    /// absent, rather than pretending the run covered it.
+    pub fn managed_mediator(&self) -> Option<&ScenarioDockerMediator> {
+        self.mediators[0].as_docker()
     }
 
     /// The mediator a gateway registered against.
     pub fn mediator_of(
         &self,
         one_based_index: usize,
-    ) -> &ScenarioDockerMediator {
-        &self.mediators[self
+    ) -> &dyn Mediator {
+        self.mediators[self
             .gw(one_based_index)
             .mediator_index]
+            .as_mediator()
     }
 
     /// 1-indexed accessor.
@@ -1125,8 +1229,16 @@ async fn spawn_node(
         })
         .unwrap_or_default();
     let mut surfaces = plan.surfaces.clone();
+    let mut extra_env: HashMap<String, String> = HashMap::new();
     for surface in surfaces.iter_mut() {
-        if let Some(response) = plan
+        if let Some(proxy) = &mut surface.a2a_proxy {
+            let mock = MockServer::start_direct_line(direct_line_reply_text(&surface.surface_id)).await;
+            proxy.base_url = format!("{}/v3/directline", mock.url());
+            // The A2A proxy dial refuses loopback backends unless the gateway's
+            // dev/test hatch is on.
+            extra_env.insert("AG_ALLOW_LOCAL_A2A_PROXY".to_string(), "true".to_string());
+            mocks.insert(surface.surface_id.clone(), mock);
+        } else if let Some(response) = plan
             .mock_responses
             .get(&surface.surface_id)
         {
@@ -1136,6 +1248,15 @@ async fn spawn_node(
                 .get(&surface.surface_id)
             {
                 response.stream = *stream;
+                if matches!(
+                    stream,
+                    crate::bdd_support::mock_server::MockStream::Sse
+                        | crate::bdd_support::mock_server::MockStream::Events
+                ) {
+                    response
+                        .headers
+                        .insert("content-type".to_string(), "text/event-stream".to_string());
+                }
             }
             if let Some(status) = plan
                 .mock_statuses
@@ -1160,9 +1281,40 @@ async fn spawn_node(
                     egress_allowlist.push(mock.url());
                 }
                 // Plain surfaces forward directly to the mock URL.
-                None => surface.target_endpoint = mock.url(),
+                None => {
+                    surface.target_endpoint = format!(
+                        "{}{}",
+                        mock.url(),
+                        surface
+                            .target_base_path
+                            .as_deref()
+                            .unwrap_or_default()
+                    )
+                }
             }
             mocks.insert(surface.surface_id.clone(), mock);
+        }
+    }
+    // A Transit Point that reaches a managed agent of this gateway directly
+    // names the agent's surface until its mock is listening.
+    for transit_point in surfaces
+        .iter_mut()
+        .flat_map(|surface| {
+            surface
+                .transit_points
+                .iter_mut()
+        })
+    {
+        if let Some(target_surface) = transit_point
+            .target_endpoint
+            .strip_prefix(DIRECT_TRANSIT_TARGET_PREFIX)
+        {
+            let url = mocks
+                .get(target_surface)
+                .with_context(|| format!("no managed agent behind surface '{target_surface}' on gateway {index}"))?
+                .url();
+            egress_allowlist.push(url.clone());
+            transit_point.target_endpoint = url;
         }
     }
     let mut oauth_endpoints = Vec::new();
@@ -1208,7 +1360,6 @@ async fn spawn_node(
     if let Some(reservation) = &mut outbound_port_reservation {
         reservation.release_listener();
     }
-    let mut extra_env: HashMap<String, String> = HashMap::new();
     if !egress_allowlist.is_empty() {
         extra_env.insert("AG_BDD_EGRESS_ALLOWLIST".to_string(), egress_allowlist.join(","));
     }
@@ -1411,6 +1562,11 @@ fn mediator_http_endpoint(doc: &Value) -> Option<String> {
         }
     }
     None
+}
+
+/// The text the non-A2A managed agent behind an A2A proxy surface replies with.
+pub(crate) fn direct_line_reply_text(surface_id: &str) -> String {
+    serde_json::json!({ "agent": surface_id }).to_string()
 }
 
 pub(crate) fn fabric_route_ready_timeout() -> Duration {

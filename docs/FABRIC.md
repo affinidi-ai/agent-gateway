@@ -56,8 +56,9 @@ Forward responses are correlated to pending requests by message ID. Resolving th
 The listener deletes a message from the mediator only after processing it, so every in-flight
 fabric request stays queued at the mediator until it is answered. A mediator from v0.27 caps the
 messages one sender may have queued for one recipient at `[limits] queued_send_messages_per_peer`
-(default `50`, and not settable by environment variable in v0.33.1). A forward over the cap is
-refused with `e.p.limits.queue.peer`, and the caller sees a fabric timeout (`504`). Size the cap
+(default `50`, and not settable by environment variable in v0.33.2). A forward over the cap is
+refused with `e.p.limits.queue.peer`, and the caller sees a fabric timeout (`504`; on an MCP surface the JSON-RPC
+`target_unreachable` error, see [`MCP_METADATA.md`](MCP_METADATA.md)). Size the cap
 for the concurrent requests expected between two gateways, below the recipient's
 `queued_receive_messages_soft` (default `200`). The E2E mediators (`scripts/g2g-mediator.sh`) and
 the local mediator (`make mediator-up`) run with `150`. `scripts/mediator/user-data-v2.sh` sets the
@@ -146,8 +147,7 @@ Connection Point left to derive a status from, the gateway list keeps showing it
 
 The handshake always runs on the inviter's mediator. The acceptor's permanent connection point uses
 the inviter's mediator too, unless `connect-via-oob` names one of the acceptor's own mediators in
-`acceptor_mediator_id`. The field is refused with `400` unless the experimental `mediator_federation`
-feature flag is on (it is off by default). That mediator must be within the caller's tenant and token
+`acceptor_mediator_id`. That mediator must be within the caller's tenant and token
 scope, referenceable by the new gateway's tenant (as for connection points), Active, and registered
 (`our_did` / `our_secrets`), otherwise the request fails with `400`
 before any outbound call. If the pending connection is lost before `connection-accepted` arrives, the
@@ -160,7 +160,7 @@ recovery and its listener read that record by id, never a mediator found by DID.
 `pack_and_send_message` chooses each send's route from the recipient's DID: when its
 `DIDCommMessaging` service endpoint names a mediator other than the sender's own, the send is wrapped
 in a `routing/2.0/forward` addressed to the sender's mediator, which relays it. Otherwise it is sent
-directly. The route does not depend on the feature flag. Fabric stream frames always send
+directly. Fabric stream frames always send
 directly. Delegated `agent_pay` payment requests are ordinary fabric forwards and are routed like
 any other send.
 
@@ -205,6 +205,31 @@ The attestation names only the sender's gateway-wide issuer. A sender surface or
 through its own trust agent issues credentials under that trust agent context's DID, which the
 receiver accepts only once its operator adds that DID to the connection's `trusted_issuer_dids`
 (see [`TRUST_AGENT_SIGNING.md`](TRUST_AGENT_SIGNING.md#issuer-dids)).
+
+A presentation sent over Fabric names its recipient in its proof's `domain`, and the receiving
+gateway refuses one that names another (see
+[`SOURCE_AUTH.md`](SOURCE_AUTH.md#who-an-identity-presentation-is-for)). A presentation from a
+`trusted_issuer_dids` issuer that the peer relays names another recipient, and is accepted
+anyway while the record's `require_addressed_presentations` is `false` (the default). Set it to
+`true` with `PUT /v1/gateways/{id}` (`gateways.edit`, Remote gateways only; the self gateway
+answers `400`) to refuse such relays on this connection, including relayed presentations that
+name no recipient. Turn it on only after the gateways of every `trusted_issuer_dids` issuer run a
+release that addresses its presentations, since older gateways mint them with no `domain`.
+Without an attested peer issuer, no issuer counts as relayed, so every presentation must be
+addressed to this gateway when it names a recipient: on a connection whose record holds
+hand-trusted issuers but no `issuer_did`, a relayed presentation addressed elsewhere is refused.
+The answer path does not run the issuer exchange for a hand-trusted issuer, so attest the peer
+with `POST /v1/gateways/{id}/issuer`, or restart the listener, which runs the exchange at start; a
+request this gateway receives from the peer also runs it. A peer too old to answer the exchange
+needs an upgrade first; until then, relayed presentations addressed elsewhere stay refused on
+that connection. The setting is API-only: the Edit Gateway page does not show it, and a
+dashboard save keeps the stored value.
+
+Accepted risk: a presentation with no `domain` is still accepted, and the gateway mints such
+presentations on public agent cards and direct answers; with `require_addressed_presentations`
+off, a trusted issuer's presentation addressed to another gateway is admitted; and with no replay
+cache, any presentation can be presented again to its own recipient until it expires. See
+[`SOURCE_AUTH.md`](SOURCE_AUTH.md#who-an-identity-presentation-is-for).
 
 Earlier builds had a per-surface allowlist, `AgentSurface.trusted_binding_issuers`, which accepted
 a presentation from any peer that forwarded it. The field no longer exists. A stored surface that
@@ -282,9 +307,19 @@ outcome `invalid`. One whose issuer is not one of the connection's issuers, incl
 cannot be established, also refuses the answer with `502`: the answering agent's DID is not
 stored, and the VP Audit Log records `identity_binding_failed` with outcome `untrusted`. A verified
 one records `identity_binding_verified` and the received presentation (`vp_injected`, detail
-`response_path_fabric_received`), both with `via_fabric: true` and the request's trace id. Answers
-to a Transit Point over Fabric, to MCP requests over Fabric, and agent cards fetched over Fabric
-are not checked.
+`response_path_fabric_received`), both with `via_fabric: true` and the request's trace id. On an
+A2A answer the calling gateway reads the presentation from the status message; on an MCP answer,
+from the credential in `result._meta`, the top-level `_meta` or `params._meta` (where canonical
+metadata output moves a top-level `_meta` when the answer has `params`)
+(`io.affinidi.fabric/agent-identity-credential`, or its historical extension URI key); a `did`
+beside that presentation must name its verified holder, or the answer is refused as `invalid`. An answer to
+a modern MCP request, which travels on a framed Fabric stream, is checked the same way, message by
+message, for each `complete` result; an interim result (`input_required` or `task`) is passed on
+unchecked and supplies no identity, since the paired gateway adds a presentation only to a
+`complete` one. A modern answer sent as `text/event-stream` has its `200` and headers on the
+wire before the check runs, so a refused one is not answered with `502`: its stream ends early,
+and only the VP Audit Log record shows the refusal. Answers to a Transit Point over Fabric and
+agent cards fetched over Fabric are not checked.
 
 Accepted risk: an answer that carries no presentation is not checked. A paired gateway signs one
 only when its surface has a managed identity and it has a VC issuer, so an answer from any other
@@ -332,10 +367,12 @@ either. On that path no audit record is written, and a presentation it cannot ve
 because no verifier is configured counts as rejected. A surface-configured
 `inbound_identity`, meaning `static`, `from_mtls`, `from_api_key`, or `from_jwt_claim`,
 still applies, except on public discovery paths where none is resolved. An inbound
-`from_api_key` replaces even a verified presentation with the presented key's DID. On a Fabric
-send it does so for `access_point.inbound_policy` only; `target.policy` keeps the target agent's
-card and the request body (see
-[`POLICY.md`](POLICY.md#caller-identity-verification-in-policy-input)).
+`from_api_key` or `from_jwt_claim` replaces even a verified presentation with the DID the
+presented key or token derives, and the caller's own identity credential is dropped from the
+request before the Fabric send, so the peer never receives it; an identity binding an upstream
+gateway injected stays. On a Fabric send the credential's DID reaches `access_point.inbound_policy`
+only; `target.policy` keeps the target agent's card and the request body without the caller's
+credential (see [`POLICY.md`](POLICY.md#caller-identity-verification-in-policy-input)).
 
 The fabric receive path does not read an inbound `from_api_key`: there the presentation or
 the identity extension in the request body sets the caller.
@@ -623,8 +660,10 @@ request received by the destination gateway:
 6. Build policy input containing the authenticated sending Gateway and any source-auth result. An
    identity presentation is attributed to the caller only when its issuer is one of the sending
    connection's issuers (see [Peer issuer DIDs](#peer-issuer-dids)).
-7. Run Gateway policy, caller identity extraction, MCP per-tool policy, Trust Check, surface
-   policy, and MCP tool gating in that order where configured.
+7. Run Gateway policy, caller identity extraction, the [gateway caller
+   rule](POLICY.md#gateway-caller-rule), MCP per-tool policy, Trust Check, surface policy, and MCP
+   tool gating in that order where configured. The sending gateway of a `fabric://` Target runs
+   its own gateway caller rule on its caller before the request crosses Fabric.
 8. Take the payment of a chargeable request through agent-pay, last, once every refusal that does
    not depend on payment has been made. Then forward to the local surface Target. When the surface
    has Transit Points and the Target is an HTTP or HTTPS URL, the request carries a transit token
@@ -645,11 +684,21 @@ request received by the destination gateway:
    The sending gateway also sends `Accept-Encoding: identity` on every buffered forward and card
    read, from an Access Point's `fabric://` Target and from a Transit Point alike, so a receiving
    gateway without this check still gets an uncompressed answer.
-9. Apply response processing, including MCP tool-list filtering when configured, before packaging
-   the DIDComm response.
+9. Apply response processing, including MCP tool-list filtering when configured, then the response
+   policy of the surface variant serving the request, before packaging the DIDComm response (see
+   [`POLICY.md`](POLICY.md)). An answer the response policy refuses is not delivered, so the
+   payment agent-pay holds for it is voided rather than captured.
 
 The sending and receiving gateways enforce their own policies independently. For MCP surfaces, tool
-gating on each side composes: a tool hidden or denied by either surface remains unavailable.
+gating on each side composes: a tool hidden or denied by either surface remains unavailable. The
+same holds for response policies: the answer meets the receiving surface's, then the sending
+surface's. The receiving surface settles a payment it took on its own delivery, so a refusal by
+the sending surface's response policy does not void a payment the receiving surface already
+captured. The sending surface checks every body of a buffered answer it relays, including the
+peer's `402`s and its answers marked with an `error` field, and the error it writes itself with
+the peer's `error` text; on a modern MCP response it checks the complete result only, as on every
+other path. A policy that denies by default must allow the peer answers its callers need, such
+as a `402` payment challenge or a `429`. See [`POLICY.md`](POLICY.md).
 
 Fabric finds the destination surface by id, never by its Access Point route, but a surface reached
 only over Fabric, or used only for its Transit Points, still needs a route a surface prefix serves:
@@ -805,7 +854,27 @@ every protocol: modern MCP requests, legacy MCP `_meta` injection, and header in
 request, including A2A. The receiving gateway, and its Target, can use that access token until it
 expires. When the receiving gateway forwards the request to its Target it logs the name of each
 forwarded header, never its value, so a delegated credential stays out of the logs whatever header
-carries it.
+carries it. A Transit Point's legacy `forward-request` names, in `delegated_meta_fields`, the
+`_meta` fields its delegated credentials went into, every one of them and the empty name `""`
+among them; the receiving gateway posts such a request only to a Legacy SSE session endpoint
+under its Target base path and leaves those fields out of its traffic mirror, as it does for its
+own bindings' fields (see [Target base path](CREDENTIAL_DELEGATION.md#target-base-path)). A list
+the receiving gateway cannot read whole (not an array, an entry that is not a string, or more
+than 256 entries) is never cut short: every `_meta` field of the request is then held as
+carrying a delegated credential, so the Legacy SSE session endpoint is checked and the mirror
+gets no `_meta` at all. It also names, in `delegated_header_names`, the headers its delegated
+credentials went in, read by the same rules. A request whose sender names any `_meta` field or
+header, or lists either in a way the receiving gateway cannot read whole, is held to the Target
+base path whatever path it reads: a card read routed to a configured agent card location outside
+the base path is refused with `400 target_path_refused`, though a card read without them is
+served from that location. A `2026-07-28` MCP call crosses Fabric as a framed stream, whose `Open`
+names neither list, so the receiving gateway cannot see what its sender injected: every request it
+carries is held as carrying a delegated credential for the base path check, as an unreadable list
+is. An HTTP(S) Target's request URL, or the REST URL a tool call to an MCP proxy (`proxy://`) Target
+builds from its path arguments, outside the base path is refused with `400 target_path_refused` and
+recorded before the Target is called. The stream format is unchanged. That rule applies to that
+check only, not to the traffic mirror, the Legacy SSE fallback or a card read. A sender that does
+not name them is held only to the receiving surface's own bindings.
 
 The setting applies to one route only. Another `fabric://` Target or Transit Point on the same
 gateway sends no delegated credential unless it opts in too. A Transit Point on a surface without
@@ -948,7 +1017,10 @@ request back and forth without end. A hop count bounds them.
   recorded as a `request_rejected` audit event (stage `forward`, reason
   `fabric_chain_too_long`).
 - The trace continues along the chain: a receiving gateway continues the trace id the sender
-  named, on a buffered forward-request and a framed stream alike, so its audit records carry it;
+  named, on a buffered forward-request and a framed stream alike, in the 32 lowercase hex form,
+  so its audit records carry it, an MCP Proxy Target's (`proxy://`) included, and starts a new
+  trace when the sender named none or one that
+  is not valid (see [`OBSERVABILITY.md`](OBSERVABILITY.md));
   its onward trace id rides in the
   token, and the Transit Point sends it on the next hop, so caller to A to C to B is one trace
   unless a surface sets `terminate_trace_id`. The hop count crosses a terminated trace too.

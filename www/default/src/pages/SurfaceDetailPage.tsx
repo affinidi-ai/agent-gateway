@@ -1,8 +1,7 @@
 import React, { useEffect, useState, useCallback, useRef, useReducer, useMemo } from 'react';
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import { AgentSurface, apiClient } from '../api';
-import { showToast } from '../utils/toaster';
-import SaveWarningsBanner from '../components/surface-builder/SaveWarningsBanner';
+import { closeKeptToast, showToast } from '../utils/toaster';
 import { usePermissions } from '../context/PermissionsContext';
 import { usePageTitle } from '../context/PageTitleContext';
 import { useApp } from '../context/AppContext';
@@ -10,6 +9,8 @@ import { CanvasNode, getIncompleteReason } from '../components/surface-builder/S
 import {
   registry,
   validateSurfacePayload,
+  variantListenPathProblem,
+  clearedListenPathWarnings,
   buildCanvasBlob,
 } from '../components/surface-builder/elements';
 import {
@@ -47,6 +48,7 @@ import {
 import {
   useVariantSnapshots,
   BASE_VARIANT_ID,
+  propagateBaseListenPaths,
 } from '../components/surface-builder/variants/useVariantSnapshots';
 import {
   resolveVariant,
@@ -143,8 +145,8 @@ const SurfaceDetailPage: React.FC = () => {
   const [deleting, setDeleting] = useState(false);
   const [deleteAnchor, setDeleteAnchor] = useState<HTMLElement | null>(null);
   const [error, setError] = useState<string | null>(null);
-  // `Warning` headers of the last save but the Access Point's, shown in the
-  // banner and on the Transit Points they name.
+  // `Warning` headers of the last save but the Access Point's, shown on the
+  // Transit Points they name; the save toast lists them all.
   // A create that drew warnings sends them here in the route state. They are
   // kept with the surface they are about, since this page stays mounted when
   // the route moves to another surface.
@@ -168,6 +170,9 @@ const SurfaceDetailPage: React.FC = () => {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+  // A kept save-warnings toast belongs to this surface, so it closes when the
+  // page leaves it, for another surface or another page.
+  useEffect(() => closeKeptToast, [surfaceId]);
   const [hasAttemptedSave, setHasAttemptedSave] = useState(false);
   const surfacePolicyLoadState = useSurfacePolicyDefinitions();
   const surfacePolicyIds =
@@ -881,18 +886,19 @@ const SurfaceDetailPage: React.FC = () => {
    * against the base surface, or against nothing, therefore reads an untouched legacy
    * value as newly introduced and blocks a save that never touched it. `null` when the
    * view is not stored at all, such as a variant added in this session, where everything
-   * it carries really is new.
+   * it carries really is new. `of` reads the view from another surface, such as the
+   * one a save returns.
    */
-  const storedViewFor = (variantId: string): unknown => {
-    if (!surface) return null;
-    if (variantId === BASE_VARIANT_ID) return surface;
-    const variants: unknown = (surface as unknown as { variants?: unknown }).variants;
+  const storedViewFor = (variantId: string, of: AgentSurface | null = surface): unknown => {
+    if (!of) return null;
+    if (variantId === BASE_VARIANT_ID) return of;
+    const variants: unknown = (of as unknown as { variants?: unknown }).variants;
     const stored = Array.isArray(variants)
       ? (variants as Array<{ id?: unknown; overrides?: SurfaceOverrides }>).find(
           v => String(v?.id) === variantId
         )
       : undefined;
-    return stored ? resolveVariant(surface, stored.overrides) : null;
+    return stored ? resolveVariant(of, stored.overrides) : null;
   };
 
   /**
@@ -976,8 +982,16 @@ const SurfaceDetailPage: React.FC = () => {
       // Against the stored view the canvas is showing, which is a variant whenever one is
       // active, not the base surface underneath it.
       const activeId = variantSnapshots.activeVariantId ?? BASE_VARIANT_ID;
+      // A variant view may repeat a path its base point keeps, which the gateway exempts
+      // even in a variant added in this session, so each is also read against the base as
+      // stored and as this save sends it.
+      const baseDraft =
+        activeId === BASE_VARIANT_ID ? draftPayload : getVariantSnapshot(BASE_VARIANT_ID);
+      const baseFor = (vid: string) =>
+        vid === BASE_VARIANT_ID || !surface ? undefined : { stored: surface, draft: baseDraft };
       const issues = validateSurfacePayload(draftPayload, {
         stored: surface ? storedViewFor(activeId) : undefined,
+        base: baseFor(activeId),
       });
       const firstError = issues.find(i => i.severity === 'error');
       if (firstError) {
@@ -990,9 +1004,22 @@ const SurfaceDetailPage: React.FC = () => {
       // returns the last resolved payload for each id; for the active
       // variant we already used the live `draftPayload` above.
       const ids: string[] = [BASE_VARIANT_ID, ...variantSnapshots.variants.map(v => v.id)];
+      // Each inactive snapshot as the save will send it. A base Listen Path edit on the
+      // live canvas reaches the variants that held the old path only in
+      // `buildVariantsWireSlice`, so it is carried in here first: checked before it, a
+      // variant's stale copy of a path the base is repairing would block a save that
+      // never sends it. With a variant active, switching away from the base already did.
+      const snapshotsAsSaved: Record<string, unknown> =
+        activeId === BASE_VARIANT_ID
+          ? propagateBaseListenPaths(
+              Object.fromEntries(ids.map(id => [id, getVariantSnapshot(id)])),
+              getVariantSnapshot(BASE_VARIANT_ID),
+              draftPayload
+            )
+          : Object.fromEntries(ids.map(id => [id, getVariantSnapshot(id)]));
       for (const vid of ids) {
         if (vid === activeId) continue;
-        const snap = getVariantSnapshot(vid);
+        const snap = snapshotsAsSaved[vid];
         if (!snap) continue;
         const label =
           vid === BASE_VARIANT_ID
@@ -1057,8 +1084,15 @@ const SurfaceDetailPage: React.FC = () => {
           // structural validator anyway.
         }
         // Each snapshot against its own stored view, so a legacy value this save never
-        // touched stays exempt, as it is for the gateway.
-        const variantIssues = validateSurfacePayload(snap, { stored: storedViewFor(vid) });
+        // touched stays exempt, as it is for the gateway. The status is the one this save
+        // sends, which a snapshot taken before it changed does not hold.
+        const variantIssues = validateSurfacePayload(
+          { ...(snap as object), status },
+          {
+            stored: storedViewFor(vid),
+            base: baseFor(vid),
+          }
+        );
         const variantErr = variantIssues.find(i => i.severity === 'error');
         if (variantErr) {
           return {
@@ -1363,6 +1397,22 @@ const SurfaceDetailPage: React.FC = () => {
           payload = activePayload;
         }
       }
+      // Read on the wire payload, once a base Listen Path edit has been carried into the
+      // variants that held the old path, which the per-view checks above run before. With a
+      // named variant active the wire base is the base snapshot, so the status this save
+      // sends is read in.
+      const unservedVariantPath = variantListenPathProblem({ ...payload, status }, surface);
+      if (unservedVariantPath) {
+        const { message, variantId, alias } = unservedVariantPath;
+        const snapshot = variantId ? getVariantSnapshot(variantId) : undefined;
+        const node = snapshot
+          ? nodesFromSurface(snapshot as AgentSurface).find(
+              n => registry.isTransitPointType(n.type) && n.config?.alias === alias
+            )
+          : undefined;
+        showBlockingToast({ message, variantId, nodeId: node?.id });
+        return;
+      }
       payload.surface_id = surfaceId;
       payload.name = name;
       payload.description = description;
@@ -1391,6 +1441,25 @@ const SurfaceDetailPage: React.FC = () => {
         }
       );
       const serverWarnings = [...headerWarnings, ...saveWarningMessages(bodyWarnings)];
+      // Each view as saved against the same view as it was stored, so a Listen Path the
+      // save cleared is told after it, as the pre-save check cannot show a warning.
+      // A variant view is also read against the base as saved, whose path its route is built from.
+      const storedVariants =
+        (surface as unknown as { variants?: Array<{ id?: unknown; alias?: unknown }> } | null)
+          ?.variants ?? [];
+      const changeWarnings = [
+        ...clearedListenPathWarnings(updated, storedViewFor(BASE_VARIANT_ID)),
+        ...storedVariants.flatMap(v =>
+          clearedListenPathWarnings(
+            storedViewFor(String(v?.id), updated),
+            storedViewFor(String(v?.id)),
+            {
+              view: updated,
+              variant: typeof v?.alias === 'string' ? v.alias : undefined,
+            }
+          )
+        ),
+      ];
       setSavedWarnings({ surfaceId, warnings: shownSaveWarnings(serverWarnings) });
       setSurface(updated);
       setSaveCount(count => count + 1);
@@ -1484,6 +1553,7 @@ const SurfaceDetailPage: React.FC = () => {
       // transit points without being prevented from saving.
       showSurfaceSaveToast(`Agent Surface "${updated.name}" saved`, updated, {
         headerWarnings: serverWarnings,
+        changeWarnings,
       });
     } catch (err: any) {
       setError(err.message || 'Failed to save surface');
@@ -1789,7 +1859,7 @@ const SurfaceDetailPage: React.FC = () => {
         canEdit={canEdit}
         builder={builder}
         topBanner={
-          error || refusingRequests || (saveWarnings && saveWarnings.length > 0) ? (
+          error || refusingRequests ? (
             <>
               {refusingRequests && (
                 <div
@@ -1811,7 +1881,6 @@ const SurfaceDetailPage: React.FC = () => {
                   {error}
                 </div>
               )}
-              <SaveWarningsBanner warnings={saveWarnings} />
             </>
           ) : null
         }

@@ -19,7 +19,61 @@ fn surface_stored_on_route(
     world
         .surface_config
         .stored_surfaces_on_routes
-        .push(StoredSurfaceFixture { id, route, status });
+        .push(StoredSurfaceFixture {
+            id,
+            route,
+            status,
+            transit_point: None,
+            tenant_id: None,
+        });
+}
+
+/// An active surface stored before the gateway starts, so its `listen_path`
+/// passes no save gate: the way a clash the gate now refuses is held.
+#[given(expr = "a surface {string} is stored on route {string} with Transit Point {string} listening on {string}")]
+fn surface_stored_with_transit_point(
+    world: &mut SurfaceWorld,
+    id: String,
+    route: String,
+    alias: String,
+    listen_path: String,
+) {
+    store_surface_with_transit_point(world, id, route, alias, listen_path, None);
+}
+
+/// [`surface_stored_with_transit_point`], owned by `tenant`.
+#[given(
+    expr = "a surface {string} of tenant {string} is stored on route {string} with Transit Point {string} listening on {string}"
+)]
+fn tenant_surface_stored_with_transit_point(
+    world: &mut SurfaceWorld,
+    id: String,
+    tenant: String,
+    route: String,
+    alias: String,
+    listen_path: String,
+) {
+    store_surface_with_transit_point(world, id, route, alias, listen_path, Some(tenant));
+}
+
+fn store_surface_with_transit_point(
+    world: &mut SurfaceWorld,
+    id: String,
+    route: String,
+    alias: String,
+    listen_path: String,
+    tenant_id: Option<String>,
+) {
+    world
+        .surface_config
+        .stored_surfaces_on_routes
+        .push(StoredSurfaceFixture {
+            id,
+            route,
+            status: "active".to_string(),
+            transit_point: Some((alias, listen_path)),
+            tenant_id,
+        });
 }
 
 async fn stored_surface(
@@ -78,6 +132,35 @@ async fn operator_has_reloaded_while_surfaces_unreadable(world: &mut SurfaceWorl
         .await;
     std::fs::set_permissions(&surfaces_dir, readable).unwrap();
     world.admin_response = Some(reload.expect("reload the configuration"));
+}
+
+#[given("the operator has reloaded the configuration")]
+async fn operator_has_reloaded_the_configuration(world: &mut SurfaceWorld) {
+    ensure_admin_session(world).await;
+    let reload = world
+        .admin_client
+        .as_ref()
+        .expect("the operator must be signed in")
+        .send_recorded_json::<()>(reqwest::Method::POST, "/v1/config/reload", None)
+        .await
+        .expect("reload the configuration");
+    assert_eq!(reload.status, 200, "{reload:?}");
+    world.admin_response = Some(reload);
+}
+
+#[then("the configuration reload warned that the transit token signing key was not reloaded")]
+fn configuration_reload_warned_key_not_reloaded(world: &mut SurfaceWorld) {
+    let reload = world
+        .admin_response
+        .as_ref()
+        .expect("the operator must have reloaded the configuration");
+    let warning = reload.body["warning"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        warning.contains("The transit token signing key was not reloaded; the current key stays in use"),
+        "{reload:?}"
+    );
 }
 
 #[when(expr = "the operator changes the description of surface {string}")]

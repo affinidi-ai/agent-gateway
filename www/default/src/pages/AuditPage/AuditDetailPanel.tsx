@@ -11,7 +11,7 @@ interface AuditDetailPanelProps {
   filteredEntries: AuditEntry[];
   onTitleClick: () => void;
   onQuickFilter: (term: string, cat?: string) => void;
-  /** Names the users policy changes were made by. */
+  /** Names the users changes were made by. */
   userName?: UserNameResolver;
 }
 
@@ -75,7 +75,7 @@ const AuditDetailPanel: React.FC<AuditDetailPanelProps> = ({
                 )}
               </div>
               <h2 className={`audit-drawer-title audit-item-title--${tone}`}>{narrative.title}</h2>
-              <div className="audit-drawer-sub text-muted">{timeAgo(entry.timestamp)}</div>
+              <div className="audit-drawer-sub text-muted">{timeAgo(entry.occurred_at)}</div>
             </div>
           </div>
           <div className="audit-drawer-filters" data-testid="audit-detail-filters">

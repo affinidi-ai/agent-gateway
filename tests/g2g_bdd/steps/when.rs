@@ -16,7 +16,6 @@ use crate::bdd_support::json_rpc::{
     build_modern_mcp_list_tools_body, modern_mcp_request_headers,
 };
 use crate::bdd_support::mcp_consent::build_consent_capable_tool_call_body;
-use crate::bdd_support::mediator::Mediator as _;
 use crate::world::{ConcurrentResponse, ConformanceRun, G2gWorld};
 
 const CONCURRENT_MCP_TIMEOUT: Duration = Duration::from_secs(90);
@@ -37,7 +36,7 @@ pub(crate) async fn send_a2a_request_through_transit_point(
         .expect_target_kind(agent_name, crate::bdd_support::actors::TargetActorKind::ManagedAgent);
     world.start().await;
     world
-        .remember_fabric_forward_baseline()
+        .remember_fabric_baselines()
         .await;
 
     let link = world
@@ -78,6 +77,7 @@ pub(crate) async fn send_a2a_request_through_transit_point(
     world.response_status = Some(response.status);
     world.response_content_type = response.content_type;
     world.response_body = Some(response.body);
+    world.response_text = Some(response.text);
 }
 
 #[when(
@@ -259,6 +259,48 @@ pub async fn a2a_request_sent_to_surface(
     send_rpc(world, gw_index, &surface_name, build_a2a_request_body(), &[]).await;
 }
 
+/// The trace the caller names in [`a2a_request_with_trace_headers`], in its
+/// written form.
+pub(crate) const CALLER_TRACE_ID: &str = "0af7651916cd43dd8448eb211c80319c";
+/// The `traceparent` the caller sends, naming [`CALLER_TRACE_ID`].
+pub(crate) const CALLER_TRACEPARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+/// The `tracestate` the caller sends.
+pub(crate) const CALLER_TRACESTATE: &str = "rojo=00f067aa0ba902b7";
+
+/// The name of the one surface `gw_index` serves.
+pub(crate) fn only_surface_of(
+    world: &G2gWorld,
+    gw_index: usize,
+) -> String {
+    let names: Vec<&String> = world
+        .topology
+        .surface_names
+        .iter()
+        .filter(|(_, (gateway, _))| *gateway == gw_index)
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(names.len(), 1, "gateway {gw_index} must serve exactly one surface, it serves {names:?}");
+    names[0].clone()
+}
+
+/// An A2A message to the surface of gateway `gw_index`, naming the caller's
+/// trace in a hyphenated `X-Gateway-Trace-Id` and a `traceparent` of the same
+/// trace, with the caller's `tracestate`.
+#[when(expr = "the caller sends a request to gateway {int} with X-Gateway-Trace-Id, traceparent and tracestate set")]
+pub async fn a2a_request_with_trace_headers(
+    world: &mut G2gWorld,
+    gw_index: usize,
+) {
+    world.start().await;
+    let surface_name = only_surface_of(world, gw_index);
+    let headers = [
+        ("x-gateway-trace-id".to_string(), "0af76519-16cd-43dd-8448-eb211c80319c".to_string()),
+        ("traceparent".to_string(), CALLER_TRACEPARENT.to_string()),
+        ("tracestate".to_string(), CALLER_TRACESTATE.to_string()),
+    ];
+    send_rpc(world, gw_index, &surface_name, build_a2a_request_body(), &headers).await;
+}
+
 /// An A2A message with an invalid API key, carrying an identity binding VP and
 /// an identity credential of the caller's own making.
 #[when(
@@ -334,6 +376,7 @@ async fn fetch_agent_card(
         .await
         .unwrap_or_default();
     world.response_body = Some(parse_json_or_sse_body(&raw, content_type.as_deref()));
+    world.response_text = Some(raw);
     world.response_status = Some(status);
     world.response_content_type = content_type;
 }
@@ -386,6 +429,35 @@ async fn method_request_sent_to_surface_path_with_headers(
     send_method_request_to_surface_path(world, &method, gw_index, &surface_name, &path, headers, None).await;
 }
 
+/// The path is sent as written, so a dot segment such as `%2e%2e` reaches the
+/// gateway rather than being resolved by the HTTP client first.
+#[when(
+    expr = "the caller sends a POST request with an A2A message body to gateway {int} surface {string} raw path {string}"
+)]
+async fn a2a_request_sent_to_surface_raw_path(
+    world: &mut G2gWorld,
+    gw_index: usize,
+    surface_name: String,
+    path: String,
+) {
+    world.start().await;
+    let (_gw, surface_id) = world.surface(&surface_name);
+    let port = world
+        .harness()
+        .gw(gw_index)
+        .port;
+    let body = build_a2a_request_body();
+    let response =
+        crate::bdd_support::caller::post_raw_path(port, &format!("/{surface_id}{path}"), &body.to_string(), &[])
+            .await
+            .expect("caller request must succeed at the transport layer");
+    world.sent_body = Some(body);
+    world.response_status = Some(response.status);
+    world.response_content_type = response.content_type;
+    world.response_headers = response.headers;
+    world.response_body = Some(response.body);
+}
+
 async fn send_method_request_to_surface_path(
     world: &mut G2gWorld,
     method: &str,
@@ -426,9 +498,10 @@ async fn send_method_request_to_surface_path(
         .await
         .unwrap_or_default();
     world.response_body = Some(match parse_json_or_sse_body(&raw, content_type.as_deref()) {
-        Value::Null if !raw.is_empty() => Value::String(raw),
+        Value::Null if !raw.is_empty() => Value::String(raw.clone()),
         parsed => parsed,
     });
+    world.response_text = Some(raw);
     world.response_status = Some(status);
     world.response_content_type = content_type;
 }
@@ -697,6 +770,7 @@ pub(crate) async fn accept_pending_oob(
         .map(str::to_string);
     world.response_status = Some(response.status);
     world.response_body = Some(response.body);
+    world.response_text = None;
 }
 
 #[when(regex = r"^the gateways pair$")]
@@ -722,6 +796,7 @@ pub async fn gateway_deletes_the_gateway_it_accepted_last(
         .expect("delete request completes at the transport layer");
     world.response_status = Some(deleted.status);
     world.response_body = Some(deleted.body);
+    world.response_text = None;
 }
 
 #[when(regex = r"^gateway (\d+) accepts the invitation again$")]
@@ -805,7 +880,6 @@ pub async fn mcp_list_tools_accepting_an_event_stream(
 
 /// Two `tools/list` calls, with distinct ids, over one session of the deprecated HTTP+SSE
 /// transport (`GET {route}/sse`, then POSTs to the announced session URL).
-/// Each request is recorded with the SSE `message` event reply it got, if any.
 #[when(
     expr = "the caller asks gateway {int} MCP surface {string} for available tools twice over one Legacy SSE session"
 )]
@@ -814,11 +888,42 @@ pub async fn mcp_list_tools_twice_over_legacy_sse(
     gw_index: usize,
     surface_name: String,
 ) {
+    // Distinct ids, as a real client sends, so the target sees two requests.
+    let bodies = ["legacy-sse-1", "legacy-sse-2"].map(|id| {
+        let mut body = build_mcp_list_tools_body();
+        body["id"] = Value::from(id);
+        body
+    });
+    send_over_one_legacy_sse_session(world, gw_index, &surface_name, bodies.to_vec()).await;
+}
+
+/// A notification, then a `tools/list` call, over one Legacy SSE session. The reply read
+/// after the call is the first `message` event of the session.
+#[when(
+    expr = "the caller sends an MCP notification and then asks gateway {int} MCP surface {string} for available tools over one Legacy SSE session"
+)]
+pub async fn mcp_notification_then_list_tools_over_legacy_sse(
+    world: &mut G2gWorld,
+    gw_index: usize,
+    surface_name: String,
+) {
+    let bodies = vec![build_mcp_initialized_notification_body(), build_mcp_list_tools_body()];
+    send_over_one_legacy_sse_session(world, gw_index, &surface_name, bodies).await;
+}
+
+/// Sends `bodies` in order over one Legacy SSE session and records each with the SSE
+/// `message` event reply it got, if any; a notification gets none.
+async fn send_over_one_legacy_sse_session(
+    world: &mut G2gWorld,
+    gw_index: usize,
+    surface_name: &str,
+    bodies: Vec<Value>,
+) {
     world.start().await;
     world
-        .remember_fabric_forward_baseline()
+        .remember_fabric_baselines()
         .await;
-    let (_, surface_id) = world.surface(&surface_name);
+    let (_, surface_id) = world.surface(surface_name);
     let route = world
         .surface_spec(gw_index, &surface_id)
         .route
@@ -827,12 +932,6 @@ pub async fn mcp_list_tools_twice_over_legacy_sse(
         .harness()
         .gw(gw_index)
         .port;
-    // Distinct ids, as a real client sends, so the target sees two requests.
-    let bodies = ["legacy-sse-1", "legacy-sse-2"].map(|id| {
-        let mut body = build_mcp_list_tools_body();
-        body["id"] = Value::from(id);
-        body
-    });
     world.sent_body = bodies.last().cloned();
     let exchange =
         crate::bdd_support::sse_client::legacy_sse_session(&format!("http://127.0.0.1:{port}"), &route, &bodies)
@@ -854,10 +953,16 @@ pub async fn mcp_list_tools_twice_over_legacy_sse(
         .replies
         .last()
         .cloned();
+    world.response_text = None;
     let mut replies = exchange.replies.into_iter();
     world.legacy_sse_exchange = bodies
         .into_iter()
-        .map(|request| (request, replies.next()))
+        .map(|request| {
+            let reply = request
+                .get("id")
+                .and_then(|_| replies.next());
+            (request, reply)
+        })
         .collect();
 }
 
@@ -983,7 +1088,7 @@ pub async fn concurrent_mcp_echo_calls_sent_to_surface(
         .concurrent_responses
         .clear();
     world
-        .remember_fabric_forward_baseline()
+        .remember_fabric_baselines()
         .await;
 
     let calls = bodies
@@ -1034,7 +1139,7 @@ pub(crate) async fn send_rpc(
     let (_gw, surface_id) = world.surface(surface_name);
     let retry_transient_timeout = world.expects_allow_only_denial(gw_index, &surface_id);
     world
-        .remember_fabric_forward_baseline()
+        .remember_fabric_baselines()
         .await;
     let port = world
         .harness()
@@ -1068,6 +1173,7 @@ pub(crate) async fn send_rpc(
     world.response_headers = response.headers;
     world.response_content_type = response.content_type;
     world.response_body = Some(response.body);
+    world.response_text = Some(response.text);
 }
 
 async fn send_raw_rpc_body(
@@ -1096,7 +1202,7 @@ async fn send_raw_string(
 ) {
     let (_gw, surface_id) = world.surface(surface_name);
     world
-        .remember_fabric_forward_baseline()
+        .remember_fabric_baselines()
         .await;
     let port = world
         .harness()
@@ -1126,6 +1232,7 @@ async fn send_raw_string(
     world.response_status = Some(status);
     world.response_content_type = content_type;
     world.response_body = Some(body);
+    world.response_text = Some(raw);
 }
 
 fn conformance_setting(name: &str) -> String {

@@ -3,11 +3,16 @@ import {
   POLICY_CHANGE_EVENTS,
   type AuditEntry,
   type EmbeddedDecision,
+  type PolicyChangeActor,
   type PolicyChangeData,
   type PolicyChangeEvent,
   type PolicyDecisionData,
+  type RequestForwardedData,
   type RequestRejectedData,
+  type SecretForceDeleteData,
+  type TargetAuthChangeData,
   type TraceTerminatedData,
+  type TransitRequestForwardedData,
   type TrustCheckData,
   type WorkloadIntent,
 } from './types';
@@ -25,6 +30,8 @@ export const CATEGORY_OPTIONS = [
   { value: 'consent_limited', label: 'Consent Limited', lowFrequency: true },
   { value: 'token_revoked', label: 'Token Revoked', lowFrequency: true },
   { value: 'user_tokens_revoked', label: 'User Tokens Revoked', lowFrequency: true },
+  { value: 'target_auth_changed', label: 'Target Authentication Changed', lowFrequency: true },
+  { value: 'secret_force_deleted', label: 'Secret Force-Deleted', lowFrequency: true },
   { value: 'policy_created', label: 'Policy Created', lowFrequency: true },
   { value: 'policy_updated', label: 'Policy Updated', lowFrequency: true },
   { value: 'policy_deleted', label: 'Policy Deleted', lowFrequency: true },
@@ -223,6 +230,10 @@ export function categoryLabel(name: string): string {
       return 'Identity Binding Verified';
     case 'identity_binding_failed':
       return 'Identity Binding Failed';
+    case 'target_auth_changed':
+      return 'Target Authentication Changed';
+    case 'secret_force_deleted':
+      return 'Secret Force-Deleted';
     case 'policy_created':
     case 'policy_updated':
     case 'policy_deleted':
@@ -312,6 +323,67 @@ export function requestRejected(entry: AuditEntry): RequestRejectedData | null {
   return null;
 }
 
+/** Extracts the RequestForwarded payload if present, else null */
+export function requestForwarded(entry: AuditEntry): RequestForwardedData | null {
+  if (
+    typeof entry.event === 'object' &&
+    entry.event !== null &&
+    'request_forwarded' in entry.event
+  ) {
+    return (entry.event as { request_forwarded: RequestForwardedData }).request_forwarded;
+  }
+  return null;
+}
+
+/** Extracts the TransitRequestForwarded payload if present, else null */
+export function transitRequestForwarded(entry: AuditEntry): TransitRequestForwardedData | null {
+  if (
+    typeof entry.event === 'object' &&
+    entry.event !== null &&
+    'transit_request_forwarded' in entry.event
+  ) {
+    return (entry.event as { transit_request_forwarded: TransitRequestForwardedData })
+      .transit_request_forwarded;
+  }
+  return null;
+}
+
+/** Extracts the TargetAuthChange payload if present, else null */
+export function targetAuthChange(entry: AuditEntry): TargetAuthChangeData | null {
+  if (
+    typeof entry.event === 'object' &&
+    entry.event !== null &&
+    'target_auth_changed' in entry.event
+  ) {
+    return (entry.event as { target_auth_changed: TargetAuthChangeData }).target_auth_changed;
+  }
+  return null;
+}
+
+/** Extracts the SecretForceDelete payload if present, else null */
+export function secretForceDelete(entry: AuditEntry): SecretForceDeleteData | null {
+  if (
+    typeof entry.event === 'object' &&
+    entry.event !== null &&
+    'secret_force_deleted' in entry.event
+  ) {
+    return (entry.event as { secret_force_deleted: SecretForceDeleteData }).secret_force_deleted;
+  }
+  return null;
+}
+
+const TARGET_AUTH_METHOD_LABEL: Record<string, string> = {
+  none: 'no authentication',
+  static_secret: 'a static secret',
+  credential_provider: 'a credential provider',
+  credential_lookup: 'a credential lookup',
+};
+
+/** A Target authentication method as a phrase, e.g. "a static secret"; unknown kinds as recorded. */
+export function targetAuthMethodLabel(method: string): string {
+  return TARGET_AUTH_METHOD_LABEL[method] ?? method.replace(/_/g, ' ');
+}
+
 /** Extracts a policy change event's name and body if present, else null */
 export function policyChange(
   entry: AuditEntry
@@ -328,6 +400,16 @@ export function policyChange(
     }
   }
   return null;
+}
+
+/** Who made the change an entry records: a policy change, a Target authentication change or a forced secret delete. */
+export function changeActor(entry: AuditEntry): PolicyChangeActor | null {
+  return (
+    policyChange(entry)?.change.actor ??
+    targetAuthChange(entry)?.actor ??
+    secretForceDelete(entry)?.actor ??
+    null
+  );
 }
 
 /** Sentence-case name of a policy change, e.g. "Policy attached". */
@@ -450,7 +532,12 @@ export function extractEmbeddedDecisions(entry: AuditEntry): EmbeddedDecision[] 
 /** The effective caller DID for an entry, across every identity mode. */
 export function callerDidOf(entry: AuditEntry): string | null {
   const pd = policyDecision(entry);
-  return pd?.caller_did ?? (entry.caller?.did as string | undefined) ?? null;
+  return (
+    pd?.caller_did ??
+    requestForwarded(entry)?.caller_did ??
+    (entry.caller?.did as string | undefined) ??
+    null
+  );
 }
 
 /** The surface id an entry refers to, from the policy decision or the entry itself. */

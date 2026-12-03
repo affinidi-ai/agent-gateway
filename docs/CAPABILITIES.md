@@ -188,7 +188,7 @@ both A2A and MCP surfaces and can be enabled on its own.
 | Timeouts | Three levels: overall request, connect (DNS and TCP handshake), and idle (the gap between data frames). A slow or unresponsive backend cannot hang a request indefinitely. |
 | Retries | Exponential backoff with configurable attempts, initial delay, maximum delay, and multiplier. You choose which status codes are retriable, typically 502, 503, and 504. |
 | Circuit breaker | Starts closed. After a configured run of consecutive failures it opens, and requests fail immediately without reaching the backend. After a timeout it goes half-open and lets a few test requests through; success closes it, failure reopens it. |
-| Traffic mirroring | Sends a percentage of production traffic to a shadow endpoint, fire-and-forget or waiting for the reply, with its own timeout. Mirrored requests carry an `X-Mirrored-Request` header. The mirror endpoint is held to the Target's cloud-metadata guard; see [`POLICY.md`](POLICY.md#other-pinned-egress-sinks). |
+| Traffic mirroring | Sends a percentage of production traffic to a shadow endpoint, fire-and-forget or waiting for the reply, with its own timeout. Mirrored requests carry an `X-Mirrored-Request` header and never the Target credential or a delegated credential. The mirror endpoint is held to the Target's cloud-metadata guard; see [`POLICY.md`](POLICY.md#other-pinned-egress-sinks). |
 | Variants | A named alternate configuration of a surface, reachable at its own route alias, so a change can run beside the live version without a separate surface record. Variants are selected by alias, not by traffic share. |
 
 The circuit breaker wraps the retry logic, which protects both the gateway and a failing
@@ -288,10 +288,92 @@ queries over HTTPS and DIDComm.
 | Trust Check | Runs registry queries for the caller or the target on each request and hands the results to policy. It never denies on its own; the policy decides. |
 | Trust Recorder | Writes an agent's record into a registry when it is seen, so recognition builds up without manual enrolment |
 
-A registry connection moves from Connecting to Awaiting approval to Connected only on setup
-messages sent by that registry's own DID, and never moves back. A rejection from the registry
-or its mediator marks the connection Failed, and it stays Failed until an operator reconnects it.
-Messages about the connection from any other sender are ignored.
+The gateway reaches a registry in one of two ways, its `transport`, chosen when the registry is
+added (`POST /v1/trust-registries`) and kept for its lifetime:
+
+| Transport | What the operator gives | How it connects | How writes are sent |
+| --- | --- | --- | --- |
+| `connection_point` (default) | `oob_url`, the registry's out-of-band invitation | Accepts the invitation under a new per-registry DID and sends the registry a setup message | The registry's admin DIDComm messages |
+| `admin_did` | `registry_did` and `mediator_did` | Creates a new per-registry DID and connects to the registry's mediator with it, with no setup message | Trust Tasks (`registry/record/put/0.3`, `registry/record/delete/0.2`, `registry/record/query/0.3`) in the Trust Tasks DIDComm envelope, signed by the per-registry DID's `#key-1` with an `eddsa-jcs-2022` Data Integrity proof |
+
+A request carries only the fields of its transport; any other field, a missing one, or a value
+that is not a DID is refused with `400` before anything is stored. TRQP queries are the same on
+both transports.
+
+A `connection_point` connection moves from Connecting to Awaiting approval to Connected only on
+setup messages sent by that registry's own DID, and never moves back. A rejection from the
+registry or its mediator marks the connection Failed, and it stays Failed until an operator
+reconnects it. Messages about the connection from any other sender are ignored. An `admin_did`
+connection ignores setup messages: only an access check moves it to Connected.
+
+An `admin_did` registry's `registry_did` and `mediator_did` must each be a `did:web` or
+`did:peer`; a `did:web` with a port (`did:web:registry.example%3A8443`) is read from that
+port. The mediator's document must list a DIDComm endpoint, and every endpoint it lists
+must be an address the strict egress policy allows; each DIDComm endpoint the registry's
+document lists must be the mediator DID or such an address (see
+[`POLICY.md`](POLICY.md#trust-registry-mediators)). Otherwise the request is refused with `400`
+(`mediator_did: …` or `registry_did: …`) and nothing is stored. The checks run again whenever
+the connection is built.
+
+An `admin_did` connection is Awaiting approval once its DID exists. That DID, the registry's
+`our_did`, is **the gateway's admin DID** for the registry. The registry accepts it only after
+its operator appends it to the registry's `ADMIN_DIDS`, keeping the DIDs already listed, adds the
+authorities the gateway records under other than that DID to `ADMIN_AUTHORITIES` (a JSON object
+of admin DID to authority DIDs, such as `{"<admin DID>":["did:web:authority.example"]}`), and
+restarts the registry, which reads both only at startup. Without an `ADMIN_AUTHORITIES` entry
+the registry accepts records only with the admin DID itself as their authority. If the
+registry's mediator admits only the DIDs it allows, its administrator admits the admin DID too.
+
+When the mediator refuses the new admin DID, or cannot be reached, the create answers `502` with
+`{"error": "Trust registry connection failed", "trust_registry_id": "<id>"}` and the registry is
+stored Failed with its `our_did` kept, so the DID can be given to the mediator's administrator.
+**Reconnect** (`POST /v1/trust-registries/{id}/reconnect`) then builds the connection from the
+stored keys under the same DID and leaves the registry Awaiting approval; it makes a new DID only
+for a registry that never got one. Every create that fails after storing the registry answers
+with its id in the same body (a `500` when the connected registry could not be saved), so a
+client retries by reconnecting it rather than adding another; only a Standby node's `503`, which
+leaves the registry to the Active node, does not.
+
+`POST /v1/trust-registries/{id}/check-access` (`trust_registries.edit`) asks the registry, over
+that registry's own connection, for one record under the admin DID, signed by it, and stores the
+answer: Connected when the registry answers, Awaiting approval when it refuses with
+`permissionDenied`. Connected therefore means the registry lists the admin DID. A check without
+a verdict keeps the stored status and answers `409` when the connection is Failed or signs as
+another DID, so it must be reconnected first; `502` naming the code when the registry refused for
+another reason; `504` when it did not answer; and `502` when it could not be reached. The
+registry's own message is logged, never returned. A `connection_point` registry gets `409`, and
+so does one with no DID yet, which **Reconnect** sets up.
+
+`POST /v1/trust-registries/{id}/list-records` lists the records over that registry's own
+connection: every record through a connection point, and those under the admin DID by admin
+DID, read 200 to a page up to 20 pages. One listing keeps at most 4,000 records, also from a
+connection point that answers with every record at once, and takes at most 30 seconds, including
+sending each request. `truncated` is `true` when the registry holds more than one listing reads.
+A listing that fails answers `502` with a generic message.
+
+A stored registry is addressed by its id. Check access, record listing, the Trust Recorder and
+Trust Check go to the registry they name by id, over its own connection. The Trust Recorder and
+Trust Check (on a surface or an STS client) use only a registry of the surface's or client's
+tenant, or an appliance-wide one: a Trust Recorder entry naming another tenant's registry is
+skipped as `registry_not_found`, and a Trust Check query to one answers as unreachable. An
+Issuer's records go to the registry its `trust_registry_did` names among the Issuer's tenant's
+registries, else an appliance-wide one, never another tenant's. A record the registry already
+holds counts as written, so retrying a registration that stopped after its first record writes
+the rest. Everything else addressed by a
+registry DID, a policy's recognition queries and the names published as reference fields,
+follows the same rule for the tenant of the surface, Issuer or Authority it is for, and goes
+over a temporary connection under a throwaway DID when no registry qualifies. Of several
+registries a tenant holds under one DID, a Connected one is used first. A stored registry's
+connection and a temporary one to the same registry DID live side by side, so one tenant's
+registry never answers for another. Over an admin DID connection only a TRQP query is sent this
+way, since every other request on it is signed as the DID of the tenant that added it, so a
+tenant that holds the same registry through both transports has every other request sent over
+its connection point. A registry reached by admin DID has no reference fields, so no names are
+published to it.
+
+An Issuer whose records were written through another tenant's registry before this rule keeps
+them there: deleting the Issuer finds no registry of its own tenant to remove them from, logs a
+warning and still deletes it, so the registry's operator removes those records.
 
 See [`POLICY.md`](POLICY.md#trust-check) and
 [`SOURCE_AUTH.md`](SOURCE_AUTH.md#trust-recorder).
@@ -372,7 +454,7 @@ See [Surface payment policy](CONFIGURATION_REFERENCE.md#surface-payment-policy).
 | --- | --- |
 | Metrics to several backends | Local JSON files feed the dashboard, while Prometheus, AWS CloudWatch, and OpenTelemetry collectors receive the same metrics for long-term analysis. All can be active at once. |
 | Connection tracking | Every request is recorded with its timestamp, surface, source, destination, status, latency, trace ID, direction, and the agent's identity hash, and kept for the metrics retention window, six hours by default. For lasting evidence, use the audit log. |
-| Request correlation | Every request gets a trace ID, carried as an `X-Gateway-Trace-Id` header and attached to the request's log entries. |
+| Request correlation | Every request gets a trace ID, carried as an `X-Gateway-Trace-Id` header and attached to the request's log entries. A trace ID an Access Point starts is 32 lowercase hexadecimal digits, the W3C Trace Context form. |
 | Policy decision audit | Every policy evaluation records which policy version decided and why. |
 | Live dashboard | A WebSocket stream updates the dashboard as traffic flows. |
 | Payload capture | Start a capture session on a surface to see four stages side by side: the request as the client sent it, as the gateway forwarded it, the response as the target returned it, and as the gateway returned it. |
@@ -440,7 +522,16 @@ After onboarding, payload capture lets you watch the traffic at every stage. See
 ## Managing the gateway
 
 Everything is managed from a web dashboard, signed into with a passkey or, for enterprise
-deployments, SAML single sign-on. A SAML sign-in must return from the identity provider within
+deployments, single sign-on through SAML or an OpenID Connect provider. An OIDC sign-in uses the
+authorization code flow with PKCE, verifies the ID token's signature against the provider's keys,
+admits only accounts that meet the tenant binding `oidc.json` sets (unless it sets
+`allow_any_account`), is always throttled per client (`login_throttle` sets the limits), and creates each human user at their
+first sign-in with the role their role claim maps to, set again at every sign-in
+([`oidc.json`](CONFIGURATION_REFERENCE.md#oidcjson)). The provider's portal can link people
+straight in (third-party-initiated login), signing out at the provider ends their dashboard
+sessions (back-channel logout), and signing out of the dashboard signs them out at the provider
+too (RP-initiated logout) ([Signing out of OIDC](CONFIGURATION_REFERENCE.md#signing-out-of-oidc)).
+A SAML sign-in must return from the identity provider within
 five minutes and is accepted once. The gateway holds at most 100,000 unfinished SAML sign-ins;
 past that, `/api/saml/login` answers 503 until older ones expire. An optional per-client-IP
 limit on `/api/saml/login` is off by default: set `login_throttle.enabled` to `true` in
@@ -448,7 +539,7 @@ limit on `/api/saml/login` is off by default: set `login_throttle.enabled` to `t
 `Retry-After` past that. With SAML sign-in, signing out leaves the identity provider session
 in place ([`saml.json`](CONFIGURATION_REFERENCE.md#samljson)).
 
-The SAML login and CLI login limits count by client IP, taken from the TCP connection.
+The SAML, OIDC and CLI login limits count by client IP, taken from the TCP connection.
 `X-Forwarded-For` is only read when the connection comes from an address in
 `client_ip.trusted_proxies` (`gateway.json`), and then from the right, skipping trusted hops.
 Every listed proxy must append the address it saw to `X-Forwarded-For`, or overwrite the
@@ -456,8 +547,9 @@ header. A proxy that passes the client's own `X-Forwarded-For` through unchanged
 nginx, or an ALB in `preserve` mode) lets each client choose the address it is counted under.
 RFC 7239 `Forwarded` is read only when a request has no `X-Forwarded-For`, so listed proxies
 must write `X-Forwarded-For`. A gateway behind a load balancer or reverse proxy must list it
-there before enabling a login limit; otherwise every user is counted as the balancer's address
-and shares one limit, and the gateway logs a warning at startup. This list is separate from
+there before enabling a login limit, and in OIDC mode, whose sign-in limit is always on, before
+anyone signs in; otherwise every user is counted as the balancer's address and shares one limit,
+and the gateway logs a warning at startup. This list is separate from
 `tls.client_auth.trusted_proxies`, which only gates forwarded client certificates.
 
 An IPv4 address counts on its own, and an IPv6 address counts by its /64 prefix, so one host
@@ -472,7 +564,7 @@ table is rescanned for expired IPs at most once a second. The STS token endpoint
 its own address rule, see [`STS.md`](STS.md#token-endpoint-throttle).
 
 The `fabric` CLI signs in through the browser. It opens `/api/auth/cli/authorize` with a
-loopback port and a PKCE challenge. After the dashboard sign-in (passkey or SAML) the browser
+loopback port and a PKCE challenge. After the dashboard sign-in (passkey, SAML or OIDC) the browser
 shows a confirmation page that names the signed-in user and the loopback port. Only when the
 user chooses Allow does the dashboard request a short-lived, single-use code and return it to
 `127.0.0.1`. Cancel issues no code and sends the browser to the CLI's callback with
@@ -486,7 +578,8 @@ characters as defined in RFC 7636. The consent page and its API must be served f
 origin: the consent request is accepted only when `Sec-Fetch-Site` is `same-origin`, or when
 `Origin` equals `Host` for clients that do not send it. The user must also be approved. After
 sign-in, the browser returns only to the dashboard root, the CLI authorize path, or the new
-access token form (`/access-tokens/new`) with its preset query, which only fills in the form. For SAML the
+access token form (`/access-tokens/new`) with its preset query, which only fills in the form. An OIDC
+sign-in keeps the return target with the sign-in's `state` on the gateway for ten minutes. For SAML the
 gateway keeps that return target for five minutes and sends only a one-time 32 character key as
 `RelayState`, within the 80 byte limit of the HTTP-Redirect binding. The assertion consumer
 service uses the key once and checks the target again; an unknown, expired or reused key lands
@@ -506,7 +599,7 @@ verifier. The wire contract a CLI must follow is in
 
 Known limitations: the login hands the CLI the browser's own session, so signing out in either
 place ends both: the browser signing out, or the CLI calling `/api/auth/logout`. The code store
-and the SAML return targets are in memory, so the login works with one gateway instance. With
+and the SAML and OIDC return targets are in memory, so the login works with one gateway instance. With
 more than one replica, an exchange that reaches a different instance than the consent gets
 `invalid_grant`, and session stickiness does not help, because the CLI's exchange request
 carries no browser cookie.

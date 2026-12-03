@@ -172,6 +172,7 @@ pub async fn approve_gateway<
         )
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        let _shut_down_client = client.shut_down_on_drop();
 
         client
             .register_profile()

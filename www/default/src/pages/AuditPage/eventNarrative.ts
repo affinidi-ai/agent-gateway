@@ -3,21 +3,33 @@ import {
   categoryLabel,
   changedPartsLabel,
   eventTypeName,
+  fieldStr,
   flowLabel,
   modeLabel,
   policyChange,
   policyChangeTitle,
   policyDecision,
   isTargetAuthPassthrough,
+  requestForwarded,
   requestRejected,
   scopeLabel,
+  secretForceDelete,
   slotLabel,
   surfaceIdOf,
+  targetAuthChange,
+  targetAuthMethodLabel,
   targetLabel,
   traceTerminated,
+  transitRequestForwarded,
   trustCheck,
 } from './auditHelpers';
-import type { AuditEntry, PolicyChangeActor, PolicyChangeData, PolicyChangeEvent } from './types';
+import type {
+  AuditEntry,
+  PolicyChangeActor,
+  PolicyChangeData,
+  PolicyChangeEvent,
+  TargetAuthChangeData,
+} from './types';
 import { isBaseSurfaceVariant, surfaceVariantPhrase } from '../../utils/surfaceVariant';
 import { formatDateTime } from '../../utils/stringUtils';
 
@@ -98,6 +110,7 @@ export function eventTone(entry: AuditEntry): EventTone {
   const rejected = requestRejected(entry);
   if (rejected) return isTargetAuthPassthrough(rejected) ? 'warn' : 'deny';
   const name = eventTypeName(entry);
+  if (name === 'secret_force_deleted') return 'warn';
   if (name === 'consent_required' || name === 'consent_expired' || name === 'consent_limited')
     return 'warn';
   if (DENY_EVENTS.has(name)) return 'deny';
@@ -222,6 +235,17 @@ function describePolicyChange(
   }
 }
 
+/**
+ * Where a forwarded request went, as its record names it, e.g.
+ * "https://agent.example/mcp over Fabric, on variant beta".
+ */
+function forwardedTo(entry: AuditEntry): string {
+  const variantPhrase = surfaceVariantPhrase(entry.surface_variant);
+  return `${fieldStr(entry.target_endpoint) ?? 'its target'}${entry.via_fabric ? ' over Fabric' : ''}${
+    variantPhrase ? `, ${variantPhrase}` : ''
+  }`;
+}
+
 /** A surface slot as the policy a surface holds, e.g. "its inbound policy". */
 function surfaceSlotPhrase(change: PolicyChangeData, slot: string): string {
   if (change.slot === 'transit_point' && change.transit_point) {
@@ -235,6 +259,44 @@ function surfaceSlotPhrase(change: PolicyChangeData, slot: string): string {
     return `the condition of MCP tool gate ${change.gate}${point}`;
   }
   return `its ${slot}`;
+}
+
+/** The leg a Target authentication change names, e.g. "the Target of Orders, on variant beta". */
+function targetAuthLeg(change: TargetAuthChangeData, surface?: string): string {
+  const leg =
+    change.leg === 'transit_point'
+      ? `Transit Point ${change.transit_point ?? change.transit_point_id ?? ''}`.trim()
+      : 'the Target';
+  const variantPhrase = isBaseSurfaceVariant(change.surface_variant)
+    ? undefined
+    : surfaceVariantPhrase(change.surface_variant);
+  return `${leg}${surface ? ` of ${surface}` : ''}${variantPhrase ? `, ${variantPhrase}` : ''}`;
+}
+
+function describeTargetAuthChange(
+  change: TargetAuthChangeData,
+  surface: string | undefined,
+  userName?: UserNameResolver
+): EventNarrative {
+  const leg = targetAuthLeg(change, surface);
+  const provider = change.provider_id ? ` (provider ${change.provider_id})` : '';
+  let summary: string;
+  if (change.previous_method === 'none' && change.method !== 'none') {
+    summary = `Target authentication was added to ${leg}: it now uses ${targetAuthMethodLabel(change.method)}${provider}.`;
+  } else if (change.method === 'none' && change.previous_method !== 'none') {
+    summary = `Target authentication was removed from ${leg}: it no longer sends a credential.`;
+  } else if (change.previous_method !== change.method) {
+    summary = `Target authentication of ${leg} changed from ${targetAuthMethodLabel(change.previous_method)} to ${targetAuthMethodLabel(change.method)}${provider}.`;
+  } else {
+    const parts = changedPartsLabel(change.changed);
+    summary = `Target authentication of ${leg} changed${parts ? `: ${parts}` : ''}.`;
+  }
+  return {
+    title: 'Target authentication changed',
+    tone: 'neutral',
+    summary,
+    detail: `By ${actorLabel(change.actor, userName)}.`,
+  };
 }
 
 /**
@@ -267,9 +329,11 @@ export function describeEntry(entry: AuditEntry, userName?: UserNameResolver): E
     const variantPhrase = surfaceVariantPhrase(entry.surface_variant);
     // A gateway policy is the same for every surface and variant: name where it applied, never
     // as a policy of that variant.
+    const gatewayPolicy =
+      pd.stage === 'caller' ? 'Caller rule of gateway-wide policy' : 'Gateway-wide policy';
     const summary =
       pd.scope === 'gateway'
-        ? `Gateway-wide policy “${policyName}”${flow}${surface ? `, applied to ${surface}` : ''}${
+        ? `${gatewayPolicy} “${policyName}”${flow}${surface ? `, applied to ${surface}` : ''}${
             variantPhrase ? `, ${variantPhrase.replace(/^on variant /, 'variant ')}` : ''
           }.`
         : `${scopeLabel(pd.scope)} policy “${policyName}”${flow}${variantPhrase ? `, ${variantPhrase}` : ''}.`;
@@ -356,6 +420,23 @@ export function describeEntry(entry: AuditEntry, userName?: UserNameResolver): E
     };
   }
 
+  const authChange = targetAuthChange(entry);
+  if (authChange) return describeTargetAuthChange(authChange, surface, userName);
+
+  const forced = secretForceDelete(entry);
+  if (forced) {
+    const count = forced.referrers?.length ?? 0;
+    return {
+      title: 'Secret force-deleted',
+      tone,
+      summary:
+        count > 0
+          ? `Secret ${forced.secret_id} was deleted while ${count} ${count === 1 ? 'record' : 'records'} still used it.`
+          : `Secret ${forced.secret_id} was deleted with force.`,
+      detail: `By ${actorLabel(forced.actor, userName)}.`,
+    };
+  }
+
   const tt = traceTerminated(entry);
   if (tt) {
     const leg = `${flowLabel(tt.flow)} leg`;
@@ -366,6 +447,28 @@ export function describeEntry(entry: AuditEntry, userName?: UserNameResolver): E
         surface ? ` to ${surface}` : ''
       }.`,
       detail: `own ${tt.own_trace_id} → downstream ${tt.downstream_trace_id}`,
+    };
+  }
+
+  if (requestForwarded(entry)) {
+    return {
+      title: 'Request forwarded',
+      tone,
+      summary: `The Access Point${surface ? ` of ${surface}` : ''} forwarded the request to ${forwardedTo(entry)}.`,
+      detail: caller
+        ? `Caller ${caller}${entry.protocol ? ` (${entry.protocol})` : ''}.`
+        : 'No verified caller.',
+    };
+  }
+
+  const transitForwarded = transitRequestForwarded(entry);
+  if (transitForwarded) {
+    return {
+      title: 'Transit request forwarded',
+      tone,
+      summary: `Transit Point ${transitForwarded.transit_point}${surface ? ` of ${surface}` : ''} forwarded the request to ${forwardedTo(entry)}.`,
+      detail:
+        'The original caller is on the Access Point’s Request Forwarded record of the same trace.',
     };
   }
 

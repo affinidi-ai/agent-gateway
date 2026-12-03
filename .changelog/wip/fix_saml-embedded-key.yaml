@@ -1,0 +1,34 @@
+branch: fix/saml-embedded-key
+changes:
+  added: []
+  changed:
+    - timestamp: '2026-12-02T09:00:00Z'
+      title: Warn at startup when the SAML IdP certificate file holds several certificates
+      description: >-
+        SAML sign-in verifies only with the first certificate in idp_cert_path, so a response signed
+        with any later one is refused. The gateway now names such a file in a startup warning, so an
+        operator rotating signing certificates sees why sign-in fails and can put the one the
+        identity provider signs with first.
+  fixed: []
+  removed: []
+  security:
+    - timestamp: '2026-12-01T13:00:00Z'
+      title: ⭐ Refuse SAML responses signed with a key the response carries itself
+      description: >-
+        SAML sign-in verified a response with any key the sender embedded in its KeyInfo, so an
+        unauthenticated caller could sign in as any user or as a new administrator. The gateway now
+        verifies only with the key of the configured identity provider certificate and ignores keys
+        and certificates in the response, which also lets a genuine response without a signing
+        certificate in KeyInfo sign in. Operators of SAML gateways should review the users created
+        or promoted through SAML before upgrading, administrators first, against their user.login
+        events and identity provider sign-in records.
+    - timestamp: '2026-12-02T12:00:00Z'
+      title: ⭐ Refuse SAML responses that wrap a signed element around a forged assertion
+      description: >-
+        SAML sign-in checked that some signature in the response verified with the identity
+        provider's key, but not that it covered the assertion used for sign-in. A caller holding
+        any response the identity provider signed without an assertion, such as an error response,
+        could carry it inside a forged response and sign in as any user. The gateway now accepts
+        only a first signature that sits on the Response or its Assertion and references that
+        element, and refuses nested responses, misplaced assertions and repeated IDs.
+  breaking: []

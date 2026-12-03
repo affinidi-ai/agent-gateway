@@ -434,7 +434,7 @@ fn decode_json_or_jwt(value: &Value) -> Value {
     }
 }
 
-fn first_credential_subject_from_identity_proof(proof: &Value) -> Value {
+pub(crate) fn first_credential_subject_from_identity_proof(proof: &Value) -> Value {
     let vp = proof
         .get("verifiablePresentation")
         .unwrap_or_else(|| panic!("identity proof should contain verifiablePresentation, got: {proof}"));
@@ -491,6 +491,75 @@ fn first_credential_issuer_from_identity_proof(proof: &Value) -> String {
         .and_then(Value::as_str)
         .unwrap_or_else(|| panic!("identity credential should name its issuer, got: {decoded_credential}"));
     issuer.to_string()
+}
+
+/// The audiences an identity presentation names in its proof's `domain`.
+fn presentation_domains(presentation: &Value) -> Vec<String> {
+    match decode_json_or_jwt(presentation).pointer("/proof/domain") {
+        Some(Value::String(domain)) => vec![domain.clone()],
+        Some(Value::Array(domains)) => domains
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Assert that `domains` names gateway `gw`: the DID another gateway of the
+/// fabric holds for it and sends to.
+fn assert_addressed_to_gateway(
+    world: &G2gWorld,
+    what: &str,
+    domains: &[String],
+    gw: usize,
+) {
+    let addresses: Vec<String> = (1..=world.topology.gateway_count)
+        .filter(|index| *index != gw)
+        .filter_map(|index| {
+            world
+                .harness()
+                .remote_peer_did(index, gw)
+                .map(str::to_string)
+        })
+        .collect();
+    assert!(
+        domains
+            .iter()
+            .any(|domain| addresses.contains(domain)),
+        "{what} should be addressed to gateway {gw} (one of {addresses:?}), got domain {domains:?}"
+    );
+}
+
+#[then(
+    expr = "managed agent {string} received the forwarded request carrying an identity presentation addressed to gateway {int}"
+)]
+pub async fn managed_agent_received_forwarded_request_with_presentation_addressed_to_gateway(
+    world: &mut G2gWorld,
+    target_name: String,
+    gw: usize,
+) {
+    world
+        .topology
+        .actors
+        .expect_target_kind(&target_name, TargetActorKind::ManagedAgent);
+    let messages = forwarded_messages_for(world, &target_name).await;
+    let body = messages
+        .last()
+        .unwrap_or_else(|| panic!("managed agent '{target_name}' should receive a forwarded message, got none"))
+        .json_body();
+    let proof = crate::bdd_support::json_rpc::IdentityBindingProof::from_forwarded_a2a_body(&body)
+        .unwrap_or_else(|| panic!("managed agent '{target_name}' should receive an identity proof, got body: {body}"));
+    let presentation = proof
+        .proof
+        .get("verifiablePresentation")
+        .unwrap_or_else(|| panic!("identity proof should contain verifiablePresentation, got: {}", proof.proof));
+    assert_addressed_to_gateway(
+        world,
+        &format!("the identity presentation managed agent '{target_name}' received"),
+        &presentation_domains(presentation),
+        gw,
+    );
 }
 
 fn identity_field_value_from_subject<'a>(
@@ -659,6 +728,41 @@ async fn vp_audit_log_records_presentation_received_on_answer(
     );
 }
 
+#[then(
+    expr = "the VP Audit Log of gateway {int} records the identity presentation received on the answer addressed to gateway {int}"
+)]
+async fn vp_audit_log_records_presentation_received_on_answer_addressed_to_gateway(
+    world: &mut G2gWorld,
+    gateway: usize,
+    addressed_gw: usize,
+) {
+    let (found, events) = world
+        .harness()
+        .gw(gateway)
+        .admin
+        .wait_for_audit_event(is_presentation_received_on_answer)
+        .await
+        .unwrap_or_else(|error| panic!("the VP Audit Log of gateway {gateway} must be readable: {error:#}"));
+    let event = events
+        .iter()
+        .find(|event| is_presentation_received_on_answer(event))
+        .filter(|_| found)
+        .unwrap_or_else(|| {
+            panic!(
+                "expected gateway {gateway} to record the identity presentation received on the answer, got {events:?}"
+            )
+        });
+    let presentation = event
+        .get("vp_jwt")
+        .unwrap_or_else(|| panic!("the received presentation record should carry the presentation, got {event}"));
+    assert_addressed_to_gateway(
+        world,
+        &format!("the identity presentation gateway {gateway} received on the answer"),
+        &presentation_domains(presentation),
+        addressed_gw,
+    );
+}
+
 #[then(expr = "the VP Audit Log of gateway {int} records no identity presentation received on the answer")]
 async fn vp_audit_log_records_no_presentation_received_on_answer(
     world: &mut G2gWorld,
@@ -775,12 +879,112 @@ async fn vp_audit_log_records_fabric_policy_decision_under_request_trace_id(
     );
 }
 
-/// The audit outcome for a failed identity binding, as the step names it.
-fn audited_identity_binding_failure(reason: &str) -> &'static str {
+fn is_fabric_response_decision(
+    event: &Value,
+    decision: &str,
+) -> bool {
+    let recorded = &event["event"]["policy_decision"];
+    recorded["scope"] == "response"
+        && recorded["flow"] == "fabric"
+        && recorded["decision"] == decision
+        && event["via_fabric"] == true
+}
+
+/// The VP Audit Log of `gateway` once it holds its response policy `decision`
+/// on a Fabric request.
+async fn audit_with_fabric_response_decision(
+    world: &mut G2gWorld,
+    gateway: usize,
+    decision: &str,
+) -> Vec<Value> {
+    let (found, events) = world
+        .harness()
+        .gw(gateway)
+        .admin
+        .wait_for_audit_event(|event| is_fabric_response_decision(event, decision))
+        .await
+        .unwrap_or_else(|error| panic!("the VP Audit Log of gateway {gateway} must be readable: {error:#}"));
+    assert!(
+        found,
+        "expected gateway {gateway} to record a response policy {decision} on the Fabric request, got {events:?}"
+    );
+    events
+}
+
+#[then(regex = r#"^the VP Audit Log of gateway (\d+) records a response policy "(allow|deny)" on the Fabric request$"#)]
+async fn vp_audit_log_records_fabric_response_decision(
+    world: &mut G2gWorld,
+    gateway: usize,
+    decision: String,
+) {
+    audit_with_fabric_response_decision(world, gateway, &decision).await;
+}
+
+#[then(
+    regex = r#"^the VP Audit Log of gateway (\d+) records a response policy "(allow|deny)" on the Fabric request under the trace id of its request policy decision$"#
+)]
+async fn vp_audit_log_records_fabric_response_decision_under_request_trace(
+    world: &mut G2gWorld,
+    gateway: usize,
+    decision: String,
+) {
+    let events = audit_with_fabric_response_decision(world, gateway, &decision).await;
+    let request_trace = events
+        .iter()
+        .find(|event| {
+            let recorded = &event["event"]["policy_decision"];
+            recorded["scope"] == "surface" && recorded["flow"] == "fabric"
+        })
+        .and_then(|event| event["trace_id"].as_str())
+        .unwrap_or_else(|| panic!("gateway {gateway} should record its request policy decision: {events:?}"));
+    let response = events
+        .iter()
+        .find(|event| is_fabric_response_decision(event, &decision))
+        .unwrap();
+    assert_eq!(
+        response["trace_id"].as_str(),
+        Some(request_trace),
+        "the response policy decision should carry the trace id of the request policy decision, got {response}"
+    );
+}
+
+#[then(regex = r#"^the VP Audit Log of gateway (\d+) records a response policy "(allow|deny)" on surface "([^"]+)"$"#)]
+async fn vp_audit_log_records_response_decision_on_surface(
+    world: &mut G2gWorld,
+    gateway: usize,
+    decision: String,
+    surface_name: String,
+) {
+    let (_, surface_id) = world.surface(&surface_name);
+    let (found, events) = world
+        .harness()
+        .gw(gateway)
+        .admin
+        .wait_for_audit_event(|event| {
+            let recorded = &event["event"]["policy_decision"];
+            recorded["scope"] == "response"
+                && recorded["decision"] == decision.as_str()
+                && event["surface_id"] == surface_id.as_str()
+        })
+        .await
+        .unwrap_or_else(|error| panic!("the VP Audit Log of gateway {gateway} must be readable: {error:#}"));
+    assert!(
+        found,
+        "expected gateway {gateway} to record a response policy {decision} on surface '{surface_id}', got {events:?}"
+    );
+}
+
+/// The audit outcome for a failed identity binding, as the step names it, and
+/// the text its `error_detail` must contain when the outcome alone does not
+/// say which check refused it.
+fn audited_identity_binding_failure(reason: &str) -> (&'static str, Option<&'static str>) {
     match reason {
-        "no identity presentation was sent" => "absent",
-        "its identity presentation failed verification" => "invalid",
-        "its issuer is not trusted on that connection" => "untrusted",
+        "no identity presentation was sent" => ("absent", None),
+        "its identity presentation failed verification" => ("invalid", None),
+        "its identity presentation is addressed to another Connection Point" => {
+            ("invalid", Some("VP is not addressed to this gateway"))
+        }
+        "its issuer is not trusted on that connection" => ("untrusted", None),
         other => panic!("no audited outcome for the identity binding failure '{other}'"),
     }
 }
@@ -791,12 +995,20 @@ async fn vp_audit_log_of_gateway_records_failed_identity_binding(
     gateway: usize,
     reason: String,
 ) {
-    let outcome = audited_identity_binding_failure(&reason);
+    let (outcome, detail) = audited_identity_binding_failure(&reason);
     let (found, events) = world
         .harness()
         .gw(gateway)
         .admin
-        .wait_for_audit_event(|event| event["event"]["identity_binding_failed"]["outcome"] == outcome)
+        .wait_for_audit_event(|event| {
+            let failed = &event["event"]["identity_binding_failed"];
+            failed["outcome"] == outcome
+                && detail.is_none_or(|detail| {
+                    failed["error_detail"]
+                        .as_str()
+                        .is_some_and(|recorded| recorded.contains(detail))
+                })
+        })
         .await
         .unwrap_or_else(|error| panic!("the VP Audit Log of gateway {gateway} must be readable: {error:#}"));
     assert!(found, "expected gateway {gateway} to record a failed identity binding because {reason}, got {events:?}");
@@ -861,6 +1073,33 @@ async fn vp_audit_log_records_fabric_request_refused_for_unauthenticated_target_
     assert!(
         found,
         "expected gateway {gateway} to record a Fabric request to surface '{surface_id}' refused for an unauthenticated Target response, got {events:?}"
+    );
+}
+
+#[then(
+    expr = "the VP Audit Log of gateway {int} records that a Fabric request to surface {string} was refused with reason {string}"
+)]
+async fn vp_audit_log_records_fabric_request_refused_with_reason(
+    world: &mut G2gWorld,
+    gateway: usize,
+    surface_name: String,
+    reason: String,
+) {
+    let (_, surface_id) = world.surface(&surface_name);
+    let (found, events) = world
+        .harness()
+        .gw(gateway)
+        .admin
+        .wait_for_audit_event(|event| {
+            event["event"]["request_rejected"]["reason"] == reason.as_str()
+                && event["via_fabric"] == true
+                && event["surface_id"] == surface_id.as_str()
+        })
+        .await
+        .unwrap_or_else(|error| panic!("the VP Audit Log of gateway {gateway} must be readable: {error:#}"));
+    assert!(
+        found,
+        "expected gateway {gateway} to record a Fabric request to surface '{surface_id}' refused with reason {reason}, got {events:?}"
     );
 }
 
@@ -1149,7 +1388,7 @@ fn is_discovery_request(request: &crate::bdd_support::mock_server::ReceivedReque
         .contains(".well-known/agent")
 }
 
-async fn forwarded_messages_for(
+pub(crate) async fn forwarded_messages_for(
     world: &G2gWorld,
     target_name: &str,
 ) -> Vec<crate::bdd_support::mock_server::ReceivedRequest> {
@@ -1223,6 +1462,105 @@ pub async fn managed_agent_received_the_same_trace_id(
     let received = trace_id(forwarded_messages_for(world, &agent_name).await);
     assert!(received.is_some(), "managed agent '{agent_name}' received no trace id");
     assert_eq!(received, trace_id(forwarded_messages_for(world, &other_agent).await));
+}
+
+/// The last request managed agent `agent_name` received.
+async fn last_forwarded_message(
+    world: &G2gWorld,
+    agent_name: &str,
+) -> crate::bdd_support::mock_server::ReceivedRequest {
+    forwarded_messages_for(world, agent_name)
+        .await
+        .pop()
+        .unwrap_or_else(|| panic!("managed agent '{agent_name}' received no request"))
+}
+
+/// Every value of `name` the request carried.
+fn received_values<'a>(
+    request: &'a crate::bdd_support::mock_server::ReceivedRequest,
+    name: &str,
+) -> Vec<&'a str> {
+    request
+        .header_values
+        .get(name)
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+        .collect()
+}
+
+#[then(expr = "managed agent {string} received exactly one X-Gateway-Trace-Id")]
+pub async fn managed_agent_received_exactly_one_gateway_trace_id(
+    world: &mut G2gWorld,
+    agent_name: String,
+) {
+    let request = last_forwarded_message(world, &agent_name).await;
+    let values = received_values(&request, "x-gateway-trace-id");
+    assert_eq!(values.len(), 1, "managed agent '{agent_name}' received X-Gateway-Trace-Id {values:?}");
+}
+
+#[then(expr = "managed agent {string} received the trace id in its 32 hex form")]
+pub async fn managed_agent_received_the_trace_id_in_its_32_hex_form(
+    world: &mut G2gWorld,
+    agent_name: String,
+) {
+    let request = last_forwarded_message(world, &agent_name).await;
+    assert_eq!(
+        received_values(&request, "x-gateway-trace-id"),
+        [crate::steps::when::CALLER_TRACE_ID],
+        "managed agent '{agent_name}' received another X-Gateway-Trace-Id"
+    );
+}
+
+#[then(expr = "managed agent {string} did not receive the caller's traceparent or tracestate")]
+pub async fn managed_agent_did_not_receive_the_callers_traceparent_or_tracestate(
+    world: &mut G2gWorld,
+    agent_name: String,
+) {
+    let request = last_forwarded_message(world, &agent_name).await;
+    let traceparents = received_values(&request, "traceparent");
+    assert!(
+        !traceparents.contains(&crate::steps::when::CALLER_TRACEPARENT),
+        "managed agent '{agent_name}' received the caller's traceparent: {traceparents:?}"
+    );
+    let tracestates = received_values(&request, "tracestate");
+    assert!(
+        tracestates
+            .iter()
+            .all(|tracestate| !tracestate.contains(crate::steps::when::CALLER_TRACESTATE)),
+        "managed agent '{agent_name}' received the caller's tracestate: {tracestates:?}"
+    );
+}
+
+#[then(expr = "managed agent {string} did not receive the caller's trace id")]
+pub async fn managed_agent_did_not_receive_the_callers_trace_id(
+    world: &mut G2gWorld,
+    agent_name: String,
+) {
+    let request = last_forwarded_message(world, &agent_name).await;
+    let caller_trace = &crate::steps::when::CALLER_TRACE_ID[..12];
+    let hyphenated = "0af76519-16cd";
+    let carried: Vec<(&String, &String)> = request
+        .header_values
+        .iter()
+        .flat_map(|(name, values)| {
+            values
+                .iter()
+                .map(move |value| (name, value))
+        })
+        .filter(|(_, value)| value.contains(caller_trace) || value.contains(hyphenated))
+        .collect();
+    assert!(carried.is_empty(), "managed agent '{agent_name}' received the caller's trace id in {carried:?}");
+    assert!(
+        !request
+            .raw_body
+            .contains(caller_trace)
+            && !request
+                .raw_body
+                .contains(hyphenated),
+        "managed agent '{agent_name}' received the caller's trace id in its body: {}",
+        request.raw_body
+    );
 }
 
 #[then(expr = "the relay was refused with status {int} after {int} Transit Point calls crossed Fabric")]
@@ -1322,6 +1660,17 @@ pub async fn actor_received_one_forwarded_message(
     );
 }
 
+#[then(expr = "non-A2A managed agent {string} received text {string}")]
+pub async fn non_a2a_managed_agent_received_text(
+    world: &mut G2gWorld,
+    agent_name: String,
+    expected_text: String,
+) {
+    let (_, _, mock) = mock_for(world, &agent_name);
+    let requests = mock.requests().await;
+    crate::bdd_support::assertions::assert_direct_line_activity_text(&requests, &agent_name, &expected_text);
+}
+
 #[then(regex = r#"^managed agent "([^"]+)" did not receive a forwarded message$"#)]
 pub async fn actor_did_not_receive_forwarded_message(
     world: &mut G2gWorld,
@@ -1334,6 +1683,25 @@ pub async fn actor_did_not_receive_forwarded_message(
         messages.len(),
         world.response_status,
         world.response_body
+    );
+}
+
+/// A surface policy reads the Target's agent card before it decides, so a refused
+/// request leaves that read on the server; only a forwarded MCP request counts.
+#[then(regex = r#"^MCP server "([^"]+)" did not receive a forwarded MCP request$"#)]
+pub async fn mcp_server_did_not_receive_forwarded_request(
+    world: &mut G2gWorld,
+    target_name: String,
+) {
+    world
+        .topology
+        .actors
+        .expect_target_kind(&target_name, TargetActorKind::McpServer);
+    let messages = forwarded_messages_for(world, &target_name).await;
+    assert!(
+        messages.is_empty(),
+        "MCP server '{target_name}' should not receive a forwarded MCP request (agent card reads excluded), got {}: {messages:?}",
+        messages.len()
     );
 }
 
@@ -1649,21 +2017,55 @@ pub async fn response_says(
     world: &mut G2gWorld,
     expected: String,
 ) {
-    let body = world
-        .response_body
-        .as_ref()
-        .expect("a When must record the response body before this Then");
-    let text = match body {
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
-    };
-    assert!(text.contains(&expected), "response body {text:?} does not contain {expected:?}");
+    let text = response_as_received(world);
+    assert!(text.contains(&expected), "response {text:?} does not contain {expected:?}");
 }
 
 #[then(expr = "the response does not say {string}")]
 pub async fn response_does_not_say(
     world: &mut G2gWorld,
     unexpected: String,
+) {
+    let text = response_as_received(world);
+    assert!(!text.contains(&unexpected), "response {text:?} contains {unexpected:?}");
+}
+
+/// The response body as the step that sent the request decoded it, followed by
+/// the body text exactly as it arrived when that step kept it, so a line the
+/// decoding drops, such as an event-stream comment, is still read.
+fn response_as_received(world: &G2gWorld) -> String {
+    let body = world
+        .response_body
+        .as_ref()
+        .expect("a When must record the response body before this Then");
+    let decoded = match body {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    match world.response_text.as_deref() {
+        Some(received) => format!("{decoded}\n{received}"),
+        None => decoded,
+    }
+}
+
+#[then(expr = "the A2A response result contains text from non-A2A managed agent {string}")]
+pub async fn a2a_response_result_contains_text_from_non_a2a_managed_agent(
+    world: &mut G2gWorld,
+    agent_name: String,
+) {
+    let (_, surface_id) = world.target(&agent_name);
+    let reply = crate::harness::multi_gateway::direct_line_reply_text(&surface_id);
+    crate::bdd_support::assertions::assert_a2a_result_text_from_non_a2a_managed_agent(
+        response_body(world),
+        &agent_name,
+        &reply,
+    );
+}
+
+#[then(expr = "the caller receives no result from MCP server {string}")]
+pub async fn caller_receives_no_mcp_result(
+    world: &mut G2gWorld,
+    server: String,
 ) {
     let body = world
         .response_body
@@ -1673,7 +2075,10 @@ pub async fn response_does_not_say(
         Value::String(text) => text.clone(),
         other => other.to_string(),
     };
-    assert!(!text.contains(&unexpected), "response body {text:?} contains {unexpected:?}");
+    assert!(
+        !text.contains("\"result\""),
+        "the caller should receive no result from MCP server {server:?}, got {text:?}"
+    );
 }
 
 /// The `detail` of the problem the caller was answered with, compared whole, so a
@@ -1759,6 +2164,21 @@ pub async fn vp_audit_log_records_target_credential_refused_by_target(
         .await
         .unwrap_or_else(|error| panic!("read the VP Audit Log of gateway {gateway}: {error:#}"));
     assert!(found, "gateway {gateway} recorded no Target credential refused by the target: {events:?}");
+}
+
+#[then(expr = "the VP Audit Log of gateway {int} records no response policy decision")]
+pub async fn vp_audit_log_records_no_response_policy_decision(
+    world: &mut G2gWorld,
+    gateway: usize,
+) {
+    let (found, events) = world
+        .harness()
+        .gw(gateway)
+        .admin
+        .wait_for_audit_event(|event| event["event"]["policy_decision"]["scope"] == "response")
+        .await
+        .unwrap_or_else(|error| panic!("read the VP Audit Log of gateway {gateway}: {error:#}"));
+    assert!(!found, "gateway {gateway} recorded a response policy decision: {events:?}");
 }
 
 #[then(expr = "the VP Audit Log of gateway {int} records no Target credential refused by the target")]
@@ -1864,6 +2284,59 @@ pub async fn each_mcp_response_matches_request(world: &mut G2gWorld) {
         .collect();
 
     assert_eq!(actual_ids, expected_ids, "response ids should exactly match request ids");
+}
+
+/// Waits for gateway `gw_index` to record the exchange of the caller's action on
+/// `surface_name`, counted from the totals taken just before that action, then checks
+/// whether its metrics count it as failed.
+#[then(regex = r#"^the metrics of gateway (\d+) count (a|no) failed exchange on surface "([^"]+)"$"#)]
+pub async fn surface_metrics_count_failures(
+    world: &mut G2gWorld,
+    gw_index: usize,
+    quantity: String,
+    surface_name: String,
+) {
+    let (_, surface_id) = world.surface(&surface_name);
+    let before = world
+        .surface_metrics_baseline
+        .get(&(gw_index, surface_id.clone()))
+        .copied()
+        .unwrap_or_else(|| {
+            panic!("gateway {gw_index} metrics of surface '{surface_name}' were not read before the caller's action")
+        });
+    let admin = world
+        .harness()
+        .gw(gw_index)
+        .admin
+        .clone();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let after = loop {
+        let totals = admin
+            .surface_metric_totals(&surface_id)
+            .await
+            .unwrap_or_else(|error| panic!("gateway {gw_index} metrics of surface '{surface_name}': {error:#}"));
+        if totals.count > before.count || tokio::time::Instant::now() >= deadline {
+            break totals;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    assert!(
+        after.count > before.count,
+        "gateway {gw_index} recorded no exchange on surface '{surface_name}' after the action ({before:?})"
+    );
+    let failed = after
+        .failed
+        .saturating_sub(before.failed);
+    match quantity.as_str() {
+        "a" => assert!(
+            failed > 0,
+            "gateway {gw_index} should count the exchange on surface '{surface_name}' as failed: {before:?} then {after:?}"
+        ),
+        _ => assert_eq!(
+            failed, 0,
+            "gateway {gw_index} should count no failed exchange on surface '{surface_name}': {before:?} then {after:?}"
+        ),
+    }
 }
 
 #[then(expr = "the response content type is {string}")]

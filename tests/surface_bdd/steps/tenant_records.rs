@@ -175,6 +175,11 @@ async fn own_credential_provider(
         .as_str()
         .expect("a created provider has an id")
         .to_string();
+    if let Some(tenant) = tenant {
+        world
+            .tenant_credential_provider_ids
+            .insert(tenant.to_string(), id.clone());
+    }
     world
         .credential_provider_ids
         .insert(provider.to_string(), id);
@@ -261,6 +266,82 @@ fn audit_log_holds_consents_granted_and_a_revoke(world: &mut SurfaceWorld) {
         .iter()
         .map(|record| format!("{record}\n"))
         .collect();
+    let directory = storage(world).join("audit");
+    std::fs::create_dir_all(&directory).expect("the audit log directory");
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(directory.join("delegation-audit.jsonl"))
+        .and_then(|mut log| log.write_all(lines.as_bytes()))
+        .expect("appending to the VP Audit Log");
+}
+
+/// The trace id the policy decisions of two tenants share.
+const SHARED_TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+
+fn unsigned_jwt(payload: &Value) -> String {
+    use base64::Engine;
+    let encode = |text: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text);
+    format!("{}.{}.signature", encode(r#"{"alg":"none"}"#), encode(&payload.to_string()))
+}
+
+/// The content hash of the policy revision `version`.
+fn policy_content_hash(version: u32) -> String {
+    format!("sha256:revision-{version}")
+}
+
+/// A policy decision of the credential provider `provider_id` under
+/// [`SHARED_TRACE_ID`] whose row lacks its policy version, and the
+/// `vp_injected` record of the same provider and trace whose signed VP says
+/// the decision ran policy revision `version`.
+fn policy_decision_with_signed_evidence(
+    provider_id: &str,
+    version: u32,
+    timestamp: &str,
+) -> [Value; 2] {
+    let decision = json!({
+        "scope": "surface", "flow": "access_point", "policy_id": "surface.policy",
+        "policy_definition_id": "surface-def-1", "decision": "allow", "surface_id": "surface-1",
+    });
+    let mut embedded = decision.clone();
+    embedded["policy_version"] = json!(version);
+    embedded["policy_content_hash"] = json!(policy_content_hash(version));
+    let credential = unsigned_jwt(&json!({"credentialSubject": {"workloadBinding": {"policyDecisions": [embedded]}}}));
+    [
+        json!({
+            "timestamp": timestamp, "event": "vp_injected", "provider_id": provider_id,
+            "trace_id": SHARED_TRACE_ID, "vp_jwt": unsigned_jwt(&json!({"vp": {"verifiableCredential": [credential]}})),
+        }),
+        json!({
+            "timestamp": timestamp, "event": {"policy_decision": decision}, "provider_id": provider_id,
+            "trace_id": SHARED_TRACE_ID,
+        }),
+    ]
+}
+
+/// The gateway rereads its VP Audit Log on every read. The second tenant's
+/// records are the newest, so a read meets its signed VP first.
+#[given(expr = "tenant {string} and tenant {string} each have a policy decision recorded under the same trace id")]
+fn tenants_have_policy_decisions_under_the_same_trace_id(
+    world: &mut SurfaceWorld,
+    first: String,
+    second: String,
+) {
+    let timestamp = chrono::Utc::now().to_rfc3339();
+    let mut lines = String::new();
+    for (tenant, version) in [(first, 4), (second, 9)] {
+        let provider_id = world
+            .tenant_credential_provider_ids
+            .get(&tenant)
+            .unwrap_or_else(|| panic!("tenant {tenant} must own a credential provider"))
+            .clone();
+        for record in policy_decision_with_signed_evidence(&provider_id, version, &timestamp) {
+            lines.push_str(&format!("{record}\n"));
+        }
+        world
+            .tenant_policy_versions
+            .insert(tenant, version);
+    }
     let directory = storage(world).join("audit");
     std::fs::create_dir_all(&directory).expect("the audit log directory");
     std::fs::OpenOptions::new()
@@ -613,6 +694,54 @@ fn audit_read_shows_consent_granted_for(
         "a record of another provider: {page}"
     );
     assert_eq!(page["total"], json!(events.len()), "{page}");
+}
+
+/// The policy decisions the audit read shows.
+fn shown_policy_decisions(world: &SurfaceWorld) -> Vec<&Value> {
+    let (_, events) = audit_page(world);
+    events
+        .iter()
+        .filter_map(|event| event["event"].get("policy_decision"))
+        .collect()
+}
+
+#[then(expr = "the policy decision shows the policy version tenant {string} ran")]
+fn policy_decision_shows_the_policy_version_the_tenant_ran(
+    world: &mut SurfaceWorld,
+    tenant: String,
+) {
+    let version = world.tenant_policy_versions[&tenant];
+    let (page, _) = audit_page(world);
+    let decisions = shown_policy_decisions(world);
+    assert_eq!(decisions.len(), 1, "one policy decision: {page}");
+    assert_eq!(
+        (&decisions[0]["policy_version"], &decisions[0]["policy_content_hash"]),
+        (&json!(version), &json!(policy_content_hash(version))),
+        "{page}"
+    );
+}
+
+#[then(expr = "no record of tenant {string} contributes to the page")]
+fn no_record_of_the_tenant_contributes_to_the_page(
+    world: &mut SurfaceWorld,
+    tenant: String,
+) {
+    let provider_id = json!(world.tenant_credential_provider_ids[&tenant]);
+    let version = world.tenant_policy_versions[&tenant];
+    let (page, events) = audit_page(world);
+    assert!(
+        events
+            .iter()
+            .all(|event| event["provider_id"] != provider_id),
+        "a record of tenant {tenant}: {page}"
+    );
+    assert!(
+        shown_policy_decisions(world)
+            .iter()
+            .all(|decision| decision["policy_version"] != json!(version)
+                && decision["policy_content_hash"] != json!(policy_content_hash(version))),
+        "a policy decision shows tenant {tenant}'s evidence: {page}"
+    );
 }
 
 #[then("the audit read shows no record")]

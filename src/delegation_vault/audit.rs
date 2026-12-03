@@ -175,8 +175,11 @@ pub struct DelegationAuditEvent {
     /// delivered again. Absent on records stored before it existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_id: Option<String>,
-    /// ISO-8601 timestamp
-    pub timestamp: String,
+    /// When the event happened, RFC 3339. A record stored before this field
+    /// had its name holds it under `timestamp`, read here and never rewritten;
+    /// a line holding both names is not read as a record.
+    #[serde(alias = "timestamp")]
+    pub occurred_at: String,
     /// The type of audit event
     pub event: DelegationAuditAction,
     /// Agent endpoint used as vault namespace key (equals target_endpoint)
@@ -245,12 +248,29 @@ pub struct DelegationAuditEvent {
     /// each have their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    /// This gateway's span for the request, in W3C Trace Context: the same
+    /// value as `request_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span_id: Option<String>,
+    /// The span the request named as its parent in a `traceparent` of the
+    /// same trace. Absent when it named none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_span_id: Option<String>,
+    /// Where the request's trace id came from: `transit_token`, `header` or
+    /// `minted`. Absent outside a traced request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_source: Option<String>,
     /// The variant of the surface `surface_id` names that served the request:
     /// the variant's alias, `_base_` when the base surface served it, or
     /// `_unknown_` when the URL named a variant the surface doesn't have.
     /// Absent outside surface requests and on a misconfigured default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface_variant: Option<String>,
+    /// On `consent_expired` only: when the consent ended, RFC 3339. The
+    /// record's `occurred_at` is when the gateway removed it. Absent when the
+    /// end is not known and on records stored before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expired_at: Option<chrono::DateTime<Utc>>,
     /// Additional context
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
@@ -780,6 +800,13 @@ pub enum DelegationAuditAction {
         /// sees (scope `mcp_tool_list`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         removed_tools: Option<Vec<String>>,
+        /// `caller` for a decision of the gateway caller rule (`caller_deny`);
+        /// absent for the scope's own `allow`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stage: Option<String>,
+        /// Identifier (or DID) of the gateway that made the decision, when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gateway_did: Option<String>,
     },
     /// TRQP trust-check outcome. `authority_id` / `entity_id` are
     /// `Option<String>` and omitted from the JSONL on the target-leg
@@ -875,6 +902,21 @@ pub enum DelegationAuditAction {
         /// without the credential, and the token endpoint's OAuth `error` code.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target_auth: Option<TargetAuthRejection>,
+    },
+    /// An Access Point request was handed to its target. The record names the
+    /// caller only when the request was authenticated.
+    RequestForwarded {
+        /// `access_point`.
+        flow: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_did: Option<String>,
+    },
+    /// A Transit Point request was handed to its target. The record names no
+    /// caller: the original caller is on the Access Point's record of the
+    /// same trace.
+    TransitRequestForwarded {
+        /// The Transit Point's alias.
+        transit_point: String,
     },
     IdentityBindingFailed {
         outcome: IdentityBindingFailure,
@@ -1008,6 +1050,8 @@ impl DelegationAuditAction {
                 | Self::AuthFailed { .. }
                 | Self::RateLimited { .. }
                 | Self::RequestRejected { .. }
+                | Self::RequestForwarded { .. }
+                | Self::TransitRequestForwarded { .. }
                 | Self::IdentityBindingFailed { .. }
                 | Self::IdentityBindingVerified { .. }
                 | Self::RequestFailed { .. }
@@ -1445,7 +1489,7 @@ pub fn audit_event(
 ) -> DelegationAuditEvent {
     DelegationAuditEvent {
         event_id: new_event_id(),
-        timestamp: Utc::now().to_rfc3339(),
+        occurred_at: Utc::now().to_rfc3339(),
         event: action,
         agent_did: agent_did.map(String::from),
         agent_identity_did: None,
@@ -1466,7 +1510,11 @@ pub fn audit_event(
         vp_fingerprint: None,
         trace_id: None,
         request_id: None,
+        span_id: None,
+        parent_span_id: None,
+        trace_source: None,
         surface_variant: None,
+        expired_at: None,
         detail: None,
         tenant_id: None,
     }
@@ -1956,6 +2004,8 @@ pub fn action_category(action: &DelegationAuditAction) -> &'static str {
         DelegationAuditAction::ConnectorCall { .. } => "connector_call",
         DelegationAuditAction::RateLimited { .. } => "rate_limited",
         DelegationAuditAction::RequestRejected { .. } => "request_rejected",
+        DelegationAuditAction::RequestForwarded { .. } => "request_forwarded",
+        DelegationAuditAction::TransitRequestForwarded { .. } => "transit_request_forwarded",
         DelegationAuditAction::IdentityBindingFailed { .. } => "identity_binding_failed",
         DelegationAuditAction::IdentityBindingVerified { .. } => "identity_binding_verified",
         DelegationAuditAction::DelegationFailed { .. } => "delegation_failed",
@@ -2373,7 +2423,7 @@ fn read_audit_window(
         Vec::from(last_page.split_off(from))
     };
 
-    enrich_page_from_signed_vps(path, &mut events, scan_bytes)?;
+    enrich_page_from_signed_vps(path, &mut events, scan_bytes, prepared.reader)?;
 
     // The size of the history describes every tenant's records, so only an
     // appliance-wide caller is told it, and the cap it is shown against.
@@ -2420,6 +2470,8 @@ struct TraceVpCarrier {
     trace_id: Option<String>,
     #[serde(default)]
     vp_jwt: Option<String>,
+    #[serde(default)]
+    provider_id: Option<String>,
 }
 
 /// Fills in the policy version and content hash of the page's policy decisions
@@ -2435,10 +2487,15 @@ struct TraceVpCarrier {
 /// trace's signed presentation is written in the same request as its decision.
 /// A page whose rows are old is the case that costs a second walk, and it costs
 /// it only while such rows are on the page.
+///
+/// A record's VP is evidence only for a caller `reader` lets read that record,
+/// by the rule the page itself is read under, so a trace id another tenant's
+/// record shares fills in nothing.
 fn enrich_page_from_signed_vps(
     path: &Path,
     events: &mut [DelegationAuditEvent],
     scan_bytes: u64,
+    reader: &VaultReadScope,
 ) -> anyhow::Result<()> {
     let traces = traces_needing_evidence(events);
     if traces.is_empty() {
@@ -2465,6 +2522,9 @@ fn enrich_page_from_signed_vps(
         let Ok(carrier) = serde_json::from_str::<TraceVpCarrier>(line.trim()) else {
             continue;
         };
+        if !reader.reads(carrier.provider_id.as_deref()) {
+            continue;
+        }
         let (Some(trace_id), Some(vp_jwt)) = (carrier.trace_id, carrier.vp_jwt) else {
             continue;
         };
@@ -2661,10 +2721,12 @@ pub fn audit_policy_decision(
     policy_content_hash: Option<&str>,
     caller: Option<AuditCallerContext>,
     removed_tools: Option<&[String]>,
+    stage: Option<&str>,
+    gateway_did: Option<&str>,
 ) {
     emit("policy_decision", || DelegationAuditEvent {
         event_id: new_event_id(),
-        timestamp: Utc::now().to_rfc3339(),
+        occurred_at: Utc::now().to_rfc3339(),
         event: DelegationAuditAction::PolicyDecision {
             scope: scope.to_string(),
             flow: flow.to_string(),
@@ -2684,6 +2746,10 @@ pub fn audit_policy_decision(
             policy_version,
             policy_content_hash: policy_content_hash.map(str::to_string),
             removed_tools: removed_tools.map(<[String]>::to_vec),
+            stage: stage.map(str::to_string),
+            gateway_did: gateway_did
+                .filter(|g| !g.is_empty())
+                .map(str::to_string),
         },
         agent_did: None,
         agent_identity_did: None,
@@ -2697,14 +2763,18 @@ pub fn audit_policy_decision(
         scopes: None,
         token_id: None,
         inject_as: None,
-        via_fabric: false,
+        via_fabric: flow == crate::observability::PolicyFlow::Fabric.as_str(),
         caller,
         mcp_tool_name: None,
         vp_jwt: None,
         vp_fingerprint: None,
         trace_id: trace_id.map(str::to_string),
         request_id: None,
+        span_id: None,
+        parent_span_id: None,
+        trace_source: None,
         surface_variant: None,
+        expired_at: None,
         detail: None,
         tenant_id: None,
     });
@@ -2729,7 +2799,7 @@ pub fn audit_trust_check(
 ) {
     emit("trust_check", || DelegationAuditEvent {
         event_id: new_event_id(),
-        timestamp: Utc::now().to_rfc3339(),
+        occurred_at: Utc::now().to_rfc3339(),
         event: DelegationAuditAction::TrustCheck {
             leg: leg.to_string(),
             authority_id: authority_id.map(str::to_string),
@@ -2757,7 +2827,11 @@ pub fn audit_trust_check(
         vp_fingerprint: None,
         trace_id: trace_id.map(str::to_string),
         request_id: None,
+        span_id: None,
+        parent_span_id: None,
+        trace_source: None,
         surface_variant: None,
+        expired_at: None,
         detail: None,
         tenant_id: None,
     });
@@ -2778,7 +2852,7 @@ pub fn audit_trace_terminated(
 ) {
     emit("trace_terminated", || DelegationAuditEvent {
         event_id: new_event_id(),
-        timestamp: Utc::now().to_rfc3339(),
+        occurred_at: Utc::now().to_rfc3339(),
         event: DelegationAuditAction::TraceTerminated {
             own_trace_id: own_trace_id.to_string(),
             downstream_trace_id: downstream_trace_id.to_string(),
@@ -2803,7 +2877,11 @@ pub fn audit_trace_terminated(
         vp_fingerprint: None,
         trace_id: Some(own_trace_id.to_string()),
         request_id: None,
+        span_id: None,
+        parent_span_id: None,
+        trace_source: None,
         surface_variant: None,
+        expired_at: None,
         detail: Some(format!("downstream_trace_id={downstream_trace_id}")),
         tenant_id: None,
     });
@@ -2854,6 +2932,8 @@ mod tests {
                 policy_version: None,
                 policy_content_hash: None,
                 removed_tools: None,
+                stage: None,
+                gateway_did: None,
             },
             None,
             None,
@@ -3187,6 +3267,67 @@ mod tests {
         );
         let appliance = read(&VaultReadScope::Appliance);
         assert_eq!((appliance.total, appliance.history_bytes, appliance.soft_cap_bytes), (2, measured, 4096));
+    }
+
+    /// `line` as a record of the credential provider `provider`, or of none.
+    fn of_provider(
+        line: &str,
+        provider: Option<&str>,
+    ) -> String {
+        let mut event: DelegationAuditEvent = serde_json::from_str(line.trim()).unwrap();
+        event.provider_id = provider.map(str::to_string);
+        format!("{}\n", serde_json::to_string(&event).unwrap())
+    }
+
+    /// The policy version a read as `scope` shows on the policy decision of
+    /// `decided_by` under `trace-1`, whose stored row lacks it, when the signed
+    /// VP of that trace is a record of `carried_by`.
+    fn enriched_version(
+        decided_by: Option<&str>,
+        carried_by: Option<&str>,
+        scope: &VaultReadScope,
+    ) -> Option<u32> {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = written(
+            &dir,
+            &format!(
+                "{}{}",
+                of_provider(&vp_evidence_line("trace-1"), carried_by),
+                of_provider(&policy_decision_line("trace-1"), decided_by)
+            ),
+        );
+        let page = scoped_read(&path, &OwnedAuditLogFilter::default(), scope);
+        let decisions: Vec<Option<u32>> = page
+            .events
+            .iter()
+            .filter_map(|event| match &event.event {
+                DelegationAuditAction::PolicyDecision { policy_version, .. } => Some(*policy_version),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(decisions.len(), 1, "the page shows the reader's policy decision: {:?}", page.events);
+        decisions[0]
+    }
+
+    /// The signed VP of another tenant's record never fills in a policy
+    /// decision on a tenant's page, though it names the same trace.
+    #[test]
+    fn another_tenants_signed_vp_never_enriches_a_tenants_page() {
+        assert_eq!(enriched_version(Some("cp-a"), Some("cp-b"), &tenant_a()), None);
+    }
+
+    #[test]
+    fn a_signed_vp_the_reader_may_read_enriches_its_page() {
+        assert_eq!(enriched_version(Some("cp-a"), Some("cp-a"), &tenant_a()), Some(4));
+        assert_eq!(enriched_version(Some("cp-a"), Some("cp-b"), &VaultReadScope::Appliance), Some(4));
+    }
+
+    /// A signed VP whose record names no credential provider is read as the
+    /// audit window reads such a record: by an appliance-wide caller only.
+    #[test]
+    fn a_signed_vp_naming_no_provider_enriches_only_an_appliance_wide_page() {
+        assert_eq!(enriched_version(Some("cp-a"), None, &tenant_a()), None);
+        assert_eq!(enriched_version(None, None, &VaultReadScope::Appliance), Some(4));
     }
 
     #[test]
@@ -3742,7 +3883,7 @@ mod tests {
     fn test_trace_terminated_event_correlates_to_own_trace() {
         let event = DelegationAuditEvent {
             event_id: None,
-            timestamp: Utc::now().to_rfc3339(),
+            occurred_at: Utc::now().to_rfc3339(),
             event: DelegationAuditAction::TraceTerminated {
                 own_trace_id: "own-123".to_string(),
                 downstream_trace_id: "down-456".to_string(),
@@ -3767,7 +3908,11 @@ mod tests {
             vp_fingerprint: None,
             trace_id: Some("own-123".to_string()),
             request_id: None,
+            span_id: None,
+            parent_span_id: None,
+            trace_source: None,
             surface_variant: None,
+            expired_at: None,
             detail: Some("downstream_trace_id=down-456".to_string()),
             tenant_id: None,
         };
@@ -4049,6 +4194,8 @@ mod tests {
                 policy_version: None,
                 policy_content_hash: None,
                 removed_tools: None,
+                stage: None,
+                gateway_did: None,
             }
             .is_vp_audit()
         );
@@ -4262,6 +4409,57 @@ mod tests {
     }
 
     #[test]
+    fn a_record_is_written_with_occurred_at_and_no_timestamp() {
+        let event = audit_event(DelegationAuditAction::ConsentGranted, None, None, None, None);
+
+        let written = serde_json::to_value(&event).unwrap();
+
+        assert_eq!(
+            (written.get("occurred_at"), written.get("timestamp")),
+            (Some(&serde_json::json!(event.occurred_at)), None),
+            "{written}"
+        );
+    }
+
+    #[test]
+    fn a_stored_expiry_keeps_when_its_consent_ended() {
+        use crate::delegation_vault::test_support::{EXPIRY_ROW, EXPIRY_ROW_END};
+        let read: DelegationAuditEvent = serde_json::from_str(EXPIRY_ROW).unwrap();
+
+        let answered = serde_json::to_value(&read).unwrap();
+
+        assert_eq!(
+            (answered.get("occurred_at"), answered.get("expired_at")),
+            (Some(&serde_json::json!("2026-11-24T10:00:00+00:00")), Some(&serde_json::json!(EXPIRY_ROW_END))),
+            "{answered}"
+        );
+    }
+
+    #[test]
+    fn only_an_expiry_whose_end_is_known_names_expired_at() {
+        use crate::delegation_vault::test_support::OLD_EXPIRY_ROW;
+        let old: DelegationAuditEvent = serde_json::from_str(OLD_EXPIRY_ROW).expect("an expiry stored without its end");
+        let unknown_end = audit_event(DelegationAuditAction::ConsentExpired, None, None, Some("cp-1"), None);
+        let granted = audit_event(DelegationAuditAction::ConsentGranted, None, None, Some("cp-1"), None);
+
+        for (case, record) in [("stored without it", old), ("end unknown", unknown_end), ("another kind", granted)] {
+            let written = serde_json::to_value(&record).unwrap();
+            assert_eq!(written.get("expired_at"), None, "{case}: {written}");
+        }
+    }
+
+    #[test]
+    fn a_stored_record_is_read_under_either_name_of_its_time_and_refused_under_both() {
+        use crate::delegation_vault::test_support::{OLD_ROW, OLD_ROW_TIME, ROW_WITH_BOTH_TIMES};
+        let new_row = OLD_ROW.replace("\"timestamp\"", "\"occurred_at\"");
+        let read = |line: &str| serde_json::from_str::<DelegationAuditEvent>(line).map(|event| event.occurred_at);
+
+        assert_eq!(read(OLD_ROW).unwrap(), OLD_ROW_TIME, "a record stored before the rename");
+        assert_eq!(read(&new_row).unwrap(), OLD_ROW_TIME, "a record stored since");
+        assert!(read(ROW_WITH_BOTH_TIMES).is_err(), "a line naming its time twice is no record the gateway wrote");
+    }
+
+    #[test]
     fn the_category_tally_counts_every_record_the_walk_sees() {
         let dir = tempfile::TempDir::new().unwrap();
         let consent = audit_event(DelegationAuditAction::ConsentGranted, None, None, None, None);
@@ -4320,7 +4518,7 @@ mod tests {
         let mut events = vec![
             DelegationAuditEvent {
                 event_id: None,
-                timestamp: "2026-08-18T00:00:00Z".to_string(),
+                occurred_at: "2026-08-18T00:00:00Z".to_string(),
                 event: DelegationAuditAction::VpInjected,
                 agent_did: None,
                 agent_identity_did: None,
@@ -4341,13 +4539,17 @@ mod tests {
                 vp_fingerprint: None,
                 trace_id: Some("trace-1".to_string()),
                 request_id: None,
+                span_id: None,
+                parent_span_id: None,
+                trace_source: None,
                 surface_variant: None,
+                expired_at: None,
                 detail: None,
                 tenant_id: None,
             },
             DelegationAuditEvent {
                 event_id: None,
-                timestamp: "2026-08-18T00:00:01Z".to_string(),
+                occurred_at: "2026-08-18T00:00:01Z".to_string(),
                 event: DelegationAuditAction::PolicyDecision {
                     scope: "surface".to_string(),
                     flow: "fabric".to_string(),
@@ -4363,6 +4565,8 @@ mod tests {
                     policy_version: None,
                     policy_content_hash: None,
                     removed_tools: None,
+                    stage: None,
+                    gateway_did: None,
                 },
                 agent_did: None,
                 agent_identity_did: None,
@@ -4383,7 +4587,11 @@ mod tests {
                 vp_fingerprint: None,
                 trace_id: Some("trace-1".to_string()),
                 request_id: None,
+                span_id: None,
+                parent_span_id: None,
+                trace_source: None,
                 surface_variant: None,
+                expired_at: None,
                 detail: None,
                 tenant_id: None,
             },
@@ -4435,6 +4643,8 @@ mod tests {
                     Some("sha256:abc"),
                     caller,
                     None,
+                    None,
+                    None,
                 )
             };
             decide(Some(build_caller_context(&identity)));
@@ -4458,6 +4668,42 @@ mod tests {
         assert_eq!(row["event"]["policy_decision"]["policy_name"], "Deny unknown callers");
         assert_eq!(row["event"]["policy_decision"]["policy_version"], 3);
         assert_eq!(row["event"]["policy_decision"]["policy_content_hash"], "sha256:abc");
+    }
+
+    #[tokio::test]
+    async fn a_policy_decision_on_a_fabric_request_is_marked_via_fabric() {
+        let ((), events) = crate::audit::producer::capture(async {
+            for flow in ["fabric", "access_point", "transit_point"] {
+                audit_policy_decision(
+                    "response",
+                    "deny",
+                    "pol-1",
+                    None,
+                    Some("pol-1"),
+                    None,
+                    Some("surface-1"),
+                    None,
+                    None,
+                    Some("POST"),
+                    Some("/"),
+                    Some("trace-1"),
+                    flow,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+            }
+        })
+        .await;
+
+        let marked: Vec<bool> = events
+            .iter()
+            .map(|event| event.via_fabric)
+            .collect();
+        assert_eq!(marked, [true, false, false]);
     }
 
     fn transit_claims(

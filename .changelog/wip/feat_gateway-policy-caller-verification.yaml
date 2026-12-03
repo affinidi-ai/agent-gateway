@@ -1,0 +1,65 @@
+branch: feat/gateway-policy-caller-verification
+changes:
+  added: []
+  changed:
+    - timestamp: '2026-12-02T08:51:05Z'
+      title: Document the paths the gateway caller rule skips and the reserved caller_deny
+      description: >-
+        docs/POLICY.md now lists the requests the gateway answers itself without the caller rule
+        (the MCP client's answer to a gateway prompt, the agent-pay case poll and a protocol
+        handler's direct answer) as an accepted risk, names the legacy proxy:// SSE routes it
+        skips, and states that on Fabric send and receive the rule's input.agent carries only
+        did, did_verified, did_verification and identity_issuer_did. It also says caller_deny is
+        a reserved rule name: a gateway policy that already defined a caller_deny set for its own
+        use refuses the requests that set gives a reason for. The audit field list now includes
+        policy_stage, and integrations read a decision's stage from AUDIT_RECORD. ARCHITECTURE.md
+        lists the self-answered requests among the paths the caller rule does not judge.
+    - timestamp: '2026-12-02T14:00:00Z'
+      title: Log each gateway policy that defines caller_deny when it loads
+      description: >-
+        The gateway logs, at INFO, each gateway policy and appliance-wide gateway policy that
+        defines caller_deny when it is compiled, naming the policy and that caller_deny is the
+        reserved name of the gateway caller rule, so a policy that used the name for its own
+        purpose shows up before it can refuse anything. The line does not say the rule is
+        enforced: a remote gateway's policy and a monitor-only appliance-wide assignment are
+        logged too.
+  fixed:
+    - timestamp: '2026-12-02T08:51:05Z'
+      title: Keep the gateway caller rule's audit records exact
+      description: >-
+        When the gateway's own caller rule fails to evaluate, its audit record names the policy
+        that failed rather than the first of its set. Policy-decision records in the VP Audit Log
+        and AUDIT_RECORD now keep gateway_did when the decision names its gateway, as
+        appliance-wide caller-rule records on Fabric receive do; before, it reached only the
+        policy_audit log line. A monitor-only appliance-wide caller rule logs the reason it would
+        deny with.
+  removed: []
+  security:
+    - timestamp: '2026-12-02T14:00:00Z'
+      title: Keep a presentation's issuer only beside the DID it proved
+      description: >-
+        input.agent.identity_issuer_did, the issuer of the caller's verified identity
+        presentation, was kept beside a different DID the request body asserted in input.agent.did,
+        so a gateway caller rule, surface policy, Access Point policy or caller-leg Trust Check that
+        admits by DID and issuer could admit a DID the presentation did not prove. It is now set
+        only beside the DID the gateway resolved, on the direct path and Fabric receive. The
+        Access Point policy now also gets the caller the gateway resolved in input.agent, with
+        did_verified and did_verification, as the surface policy already did. Upgrade
+        note: a rule that admits callers by input.agent.did together with identity_issuer_did,
+        without requiring input.agent.did_verified, now refuses a request whose body asserts a DID
+        other than the presenter's.
+    - timestamp: '2026-12-02T14:00:00Z'
+      title: Refuse a request when the gateway caller rule cannot be evaluated
+      description: >-
+        A caller-rule input that cannot be serialized, or a policy that defines caller_deny but
+        then reads as not defining it, skipped the caller rule and let the request through. Both
+        now refuse the request as an evaluation error (fail closed), except on a monitor-only
+        appliance-wide assignment, which logs it.
+    - timestamp: '2026-12-02T14:00:00Z'
+      title: Stop a did:// Target's placeholder answer naming the Target
+      description: >-
+        A surface whose Target is did:// answered every request with a placeholder that echoed the
+        configured Target endpoint, including to a caller the gateway caller rule would refuse,
+        since that answer comes before the rule runs. It now answers with a fixed body that names
+        neither the Target nor the request path.
+  breaking: []

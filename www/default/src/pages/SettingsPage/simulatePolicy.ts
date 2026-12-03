@@ -8,6 +8,8 @@ export interface SimulateResult {
   version?: number;
   content_hash: string;
   query: string;
+  /** The gateway caller rule's result, for a gateway policy that defines `caller_deny`. */
+  caller_rule?: { allow: boolean; reason?: string };
 }
 
 /** Pull the `error` field out of a JSON error body; falls back to the raw text. */

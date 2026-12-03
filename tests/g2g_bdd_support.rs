@@ -389,6 +389,31 @@ fn fabric_route_probe_runs_before_blocking_policies_when_static_policy_blocks_li
 }
 
 #[test]
+fn fabric_route_probe_runs_before_blocking_policies_when_sending_gateway_has_a_policy() {
+    let (mut topology, link) = topology_with_link("mcp", target_surface());
+    topology
+        .gateway_policies
+        .insert(1, "package gateway.policy\ndefault allow := false".to_string());
+
+    assert!(fabric_route_probe(&topology, &link, FabricRouteProbeStage::BeforeBlockingPolicies).is_some());
+    assert!(fabric_route_probe(&topology, &link, FabricRouteProbeStage::AfterPolicies).is_none());
+}
+
+#[test]
+fn fabric_route_probe_is_skipped_when_sending_gateway_has_a_policy_and_receiver_allows_another_gateway() {
+    let (mut topology, link) = topology_with_link("mcp", target_surface());
+    topology
+        .gateway_policies
+        .insert(1, "package gateway.policy\ndefault allow := false".to_string());
+    topology
+        .gateway_allow_only
+        .insert(2, 3);
+
+    assert!(fabric_route_probe(&topology, &link, FabricRouteProbeStage::BeforeBlockingPolicies).is_none());
+    assert!(fabric_route_probe(&topology, &link, FabricRouteProbeStage::AfterPolicies).is_none());
+}
+
+#[test]
 fn fabric_route_probe_runs_after_allow_only_policy_when_policy_blocks_link() {
     let (mut topology, link) = topology_with_link("mcp", target_surface());
     topology

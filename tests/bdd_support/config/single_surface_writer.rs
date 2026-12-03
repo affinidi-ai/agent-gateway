@@ -234,6 +234,16 @@ fn transit_point_json(
     if let Some(policy) = &transit_point.policy {
         transit_point_json["policy"] = serde_json::json!({ "policy_definition_id": policy.id });
     }
+    if !transit_point
+        .bound_caller_claims
+        .is_empty()
+    {
+        transit_point_json["workload_binding"] = serde_json::json!({
+            "enabled": true,
+            "caller_source": "transit_token",
+            "caller_context_fields": transit_point.bound_caller_claims,
+        });
+    }
     transit_point_json
 }
 
@@ -381,6 +391,12 @@ fn write_single_surface_config_inner(
     if let Some(policy) = &surface_config.request_policy {
         surface_fixture = surface_fixture.with_target_policy_definition_id(&policy.id);
     }
+    if let Some(policy) = &surface_config.response_policy {
+        surface_fixture = surface_fixture.with_target_response_policy_definition_id(&policy.id);
+    }
+    if let Some(policy) = &surface_config.inbound_policy {
+        surface_fixture = surface_fixture.with_inbound_policy_definition_id(&policy.id);
+    }
     if let Some(cm) = &surface_config.custom_metadata {
         let mut payload = serde_json::Map::new();
         payload.insert(cm.key.clone(), serde_json::Value::String(cm.value.clone()));
@@ -428,16 +444,26 @@ fn write_single_surface_config_inner(
         let outbound_port = outbound_port.expect("outbound_port is required when a Transit Point is configured");
         let transit_target_urls =
             transit_target_urls.expect("transit_target_urls are required when a Transit Point is configured");
-        let points = surface_config
-            .transit_points
-            .iter()
-            .map(|transit_point| {
-                let target_endpoint = transit_target_urls
-                    .get(&transit_point.alias)
-                    .unwrap_or_else(|| panic!("no target URL for Transit Point '{}'", transit_point.alias));
-                transit_point_json(transit_point, target_endpoint, delegation_binding.as_ref())
-            })
-            .collect::<Vec<_>>();
+        let mut points = Vec::new();
+        for transit_point in &surface_config.transit_points {
+            let target_url = transit_target_urls
+                .get(&transit_point.alias)
+                .unwrap_or_else(|| panic!("no target URL for Transit Point '{}'", transit_point.alias));
+            let target_endpoint = match &transit_point.mcp_proxy {
+                Some(proxy) => {
+                    let mut fixture = McpProxyFixture::new(&proxy.proxy_id, target_url);
+                    if let Some(spec) = &proxy.openapi_spec {
+                        fixture = fixture.with_openapi_spec(spec.clone());
+                    }
+                    config_tree
+                        .mcp_proxies
+                        .insert(fixture.proxy_id.clone(), fixture);
+                    format!("proxy://{}", proxy.proxy_id)
+                }
+                None => target_url.clone(),
+            };
+            points.push(transit_point_json(transit_point, &target_endpoint, delegation_binding.as_ref()));
+        }
         let outbound_scheme = if surface_config
             .outbound_client_certificates
             .is_some()
@@ -580,6 +606,10 @@ fn write_single_surface_config_inner(
         surface_fixture =
             surface_fixture.with_identity_slot("inbound", serde_json::json!({ "type": "static", "did": did }));
     }
+    if let Some(did) = &surface_config.protected_static_did {
+        surface_fixture =
+            surface_fixture.with_identity_slot("protected", serde_json::json!({ "type": "static", "did": did }));
+    }
 
     if let Some(key_id) = &surface_config.protected_identity_api_key_id {
         surface_fixture = surface_fixture
@@ -618,6 +648,25 @@ fn write_single_surface_config_inner(
             effective_target_url.clone(),
         );
         surface.status = stored.status.clone();
+        surface.tenant_id = stored.tenant_id.clone();
+        if let Some((alias, listen_path)) = &stored.transit_point {
+            let first = surface_config
+                .transit_points
+                .first()
+                .expect("a stored surface's Transit Point copies the surface under test's first one");
+            let target_endpoint = transit_target_urls
+                .and_then(|urls| urls.get(&first.alias))
+                .unwrap_or_else(|| panic!("no target URL for Transit Point '{}'", first.alias));
+            let mut point = transit_point_json(first, target_endpoint, delegation_binding.as_ref());
+            point["name"] = serde_json::json!(alias);
+            point["alias"] = serde_json::json!(alias);
+            point["listen_path"] = serde_json::json!(listen_path);
+            let outbound_port = outbound_port.expect("outbound_port is required when a Transit Point is configured");
+            surface = surface.with_transit(serde_json::json!({
+                "outbound_listen_address": format!("http://localhost:{outbound_port}"),
+                "points": [point]
+            }));
+        }
         config_tree
             .agent_surfaces
             .insert(stored.id.clone(), surface);
@@ -725,6 +774,12 @@ fn write_single_surface_config_inner(
     }
 
     write_gateway_config_tree(base_dir, &config_tree, true);
+    if let Some(rego) = &surface_config.gateway_policy {
+        config_tree.key = "bdd-gateway".to_string();
+        config_tree.root_dir = Some(base_dir.to_path_buf());
+        config_tree.policy_opa_entry = Some(rego.clone());
+        config_tree.write_self_record();
+    }
     if let Some(redis_url) = &surface_config.sign_in_event_stream {
         crate::bdd_support::config::sign_in::write_sign_in_event_integration(
             &base_dir.join("_storage"),
@@ -733,9 +788,30 @@ fn write_single_surface_config_inner(
         );
     }
     if surface_config.signs_in_with_saml {
-        crate::bdd_support::config::sign_in::sign_in_with_saml(base_dir, gateway_port, &surface_config.saml_settings);
+        crate::bdd_support::config::sign_in::sign_in_with_saml(
+            base_dir,
+            gateway_port,
+            &surface_config.saml_settings,
+            surface_config.saml_idp_cert_file_holds_another,
+        );
     }
-    if !surface_config
+    if let Some(limit) = surface_config.human_user_limit {
+        crate::bdd_support::config::sign_in::limit_human_users(base_dir, limit);
+    }
+    if let Some(minutes) = surface_config.session_max_lifetime_minutes {
+        crate::bdd_support::config::sign_in::limit_session_lifetime(base_dir, minutes);
+    }
+    if let Some(issuer) = &surface_config.signs_in_with_oidc {
+        crate::bdd_support::config::sign_in::sign_in_with_oidc(
+            base_dir,
+            gateway_port,
+            issuer,
+            &surface_config.oidc_settings,
+        );
+    }
+    if let Some(text) = &surface_config.rbac_file_text {
+        write_rbac_file(base_dir, text);
+    } else if !surface_config
         .rbac_permissions
         .is_empty()
     {
@@ -980,12 +1056,20 @@ fn write_rbac_permissions(
     base_dir: &Path,
     permissions: &[(String, String)],
 ) {
-    let rbac_path = base_dir.join("rbac.json");
     let permissions: serde_json::Map<String, serde_json::Value> = permissions
         .iter()
         .map(|(feature, role)| (feature.clone(), serde_json::json!(role)))
         .collect();
-    std::fs::write(&rbac_path, serde_json::json!({ "permissions": permissions }).to_string()).unwrap();
+    write_rbac_file(base_dir, &serde_json::json!({ "permissions": permissions }).to_string());
+}
+
+/// Writes `text` as `rbac.json` and points the gateway config at it.
+fn write_rbac_file(
+    base_dir: &Path,
+    text: &str,
+) {
+    let rbac_path = base_dir.join("rbac.json");
+    std::fs::write(&rbac_path, text).unwrap();
     let config_path = base_dir.join("config.toml");
     let config = std::fs::read_to_string(&config_path).unwrap();
     assert!(config.contains("[config_files]\n"), "the gateway config must list its config files");
@@ -1307,6 +1391,12 @@ fn credential_provider_fixtures(surface_config: &SurfaceConfigBuilder) -> Vec<Cr
         .map(target_auth_provider_fixture)
         .collect();
     providers.extend(delegation_provider_fixture(surface_config));
+    providers.extend(
+        surface_config
+            .stored_credential_providers
+            .iter()
+            .cloned(),
+    );
     providers
 }
 
@@ -1370,8 +1460,8 @@ pub fn target_auth_provider_fixture(provider: &SurfaceTargetAuthProviderConfig) 
         api_key_secret_ref: None,
         authorization_response_issuer: None,
         max_consent_age_secs: None,
-        jwt_settings: (provider.grant == TargetAuthProviderGrant::JwtBearer).then(|| {
-            serde_json::json!({
+        jwt_settings: match provider.grant {
+            TargetAuthProviderGrant::JwtBearer => Some(serde_json::json!({
                 "jwt_issuer": TARGET_AUTH_JWT_ISSUER,
                 "jwt_signing_key_secret_ref": TARGET_AUTH_SIGNING_KEY_SECRET,
                 "jwt_key_id": (!provider.signing_key_is_service_account_file).then_some("bdd-target-key-id"),
@@ -1379,8 +1469,11 @@ pub fn target_auth_provider_fixture(provider: &SurfaceTargetAuthProviderConfig) 
                 "client_authentication": provider
                     .client_authentication
                     .map(|method| method.api_value()),
-            })
-        }),
+            })),
+            TargetAuthProviderGrant::ClientCredentials | TargetAuthProviderGrant::AuthorizationCode => provider
+                .client_authentication
+                .map(|method| serde_json::json!({ "client_authentication": method.api_value() })),
+        },
         consent_confirmation: None,
         created_at: now,
         updated_at: now,
@@ -1480,7 +1573,10 @@ fn oauth_provider_fixture(
         api_key_secret_ref: None,
         authorization_response_issuer,
         max_consent_age_secs,
-        jwt_settings: None,
+        jwt_settings: surface_config
+            .oauth_client_authentication
+            .filter(|_| own)
+            .map(|method| serde_json::json!({ "client_authentication": method.api_value() })),
         consent_confirmation: (own && surface_config.consent_confirmation)
             .then(|| consent_confirmation_json(surface_config)),
         created_at: now,
@@ -1522,6 +1618,12 @@ fn policy_fixtures(surface_config: &SurfaceConfigBuilder) -> Vec<PolicyDefinitio
         ));
     }
     if let Some(policy) = &surface_config.request_policy {
+        policies.push(policy.clone());
+    }
+    if let Some(policy) = &surface_config.response_policy {
+        policies.push(policy.clone());
+    }
+    if let Some(policy) = &surface_config.inbound_policy {
         policies.push(policy.clone());
     }
     if let Some(policy) = &surface_config.mcp_tool_gating_condition_policy {

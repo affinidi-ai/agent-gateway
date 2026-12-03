@@ -10,8 +10,23 @@ Management API authorization uses named `Feature` values and role-to-feature ass
 `RbacConfig`.
 
 Protected routes apply `require_feature(...)`. The middleware resolves the authenticated user's role
-and rejects a missing feature with `403 Forbidden`. Dashboard visibility checks are convenience and
-defence in depth; they do not replace route enforcement.
+and rejects a missing feature with `403 Forbidden`. A protected route mounted while the gateway has
+no user store to check against refuses every request with `403` (`maybe_gate` in
+[`middleware.rs`](../src/auth_manager/middleware.rs)), never serves it unchecked. Dashboard
+visibility checks are convenience and defence in depth; they do not replace route enforcement.
+
+With single sign-on, the identity provider assigns roles. SAML sets each user's role from
+`saml.json` `role_mapping` at every sign-in, except the first user's, who is the primary
+`administrator`. OIDC sets every user's role from `oidc.json` `role_mapping` at every sign-in,
+raising or lowering it, and has no primary administrator: administrators come only from the
+mapping. In both, an administrator's role change for such a user lasts until that user next signs
+in, and an OIDC sign-in that changes the role ends the user's other sessions. The role is read
+from storage on each request, so the new role applies at once. Deleting such a user keeps their
+record disabled with the `user` role, so the mapping cannot sign them in again until an
+administrator approves the record, and the next sign-in after that sets the role from the
+mapping ([Deleting an OIDC or SAML user](CONFIGURATION_REFERENCE.md#deleting-an-oidc-or-saml-user)). See
+[`saml.json`](CONFIGURATION_REFERENCE.md#samljson) and
+[`oidc.json`](CONFIGURATION_REFERENCE.md#oidcjson).
 
 Management PAT authorization further intersects the bound user's role with the PAT's feature scopes.
 A PAT with explicit feature scopes is also refused with `403` by the authentication middleware on
@@ -257,8 +272,10 @@ log only (see [`ACCESS_TOKENS.md`](ACCESS_TOKENS.md#what-tenancy-does-not-partit
 - A dashboard WebSocket connection drops the `logs` section of each `DashboardDelta` and every
   `LogEntry` update. It checks its session, without extending it, and its user's role and status
   when it connects and again on each keep-alive ping (every 30 seconds), so an open connection
-  keeps receiving log lines for up to 30 seconds after its session ends (logout, expiry or
-  revocation) or its user loses `logs.view` or is no longer Approved.
+  keeps receiving log lines for up to 30 seconds after its user loses `logs.view` or is no longer
+  Approved. A check that finds the session ended (logout, expiry, its lifetime reached or
+  revocation) closes the connection, so it receives nothing more after at most 30 seconds (see
+  [`OBSERVABILITY.md`](OBSERVABILITY.md#websocket-flow)).
 
 A caller that cannot be checked gets no log lines: a request or connection without an RBAC guard
 (no auth backend), an unknown user, a user who is not Approved, a failed user lookup, or an

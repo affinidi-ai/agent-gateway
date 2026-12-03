@@ -215,16 +215,28 @@ export function makeTransitPointDefinition(opts: TransitPointVariantOpts): NodeD
     requires: {},
     incompleteReason: config => {
       if (!config.listen_address) return 'Outbound listener address is required';
+      // The destination is told first, as the panel asks for it first.
       if (inferEndpointType(config) === 'gateway') {
         if (!transitPointGatewayRoute(config).gatewayId) return 'Select a gateway';
         if (!config.target_endpoint) return 'Select an Agent Surface on the gateway';
-        return null;
+      } else if (!config.target_endpoint) {
+        return 'Target endpoint URL is required';
       }
-      if (!config.target_endpoint) return 'Target endpoint URL is required';
-      // The Listen Path is not checked here: the gateway refuses only a path a
-      // save introduces or changes, so whether this one blocks depends on what
-      // the surface already holds, which this node cannot see. That check lives
-      // in `validateSurfacePayload`, which is given the stored surface.
+      // A path typed with no prefix under it composes no route, so the panel
+      // keeps the one the node holds and the typed path would be dropped on
+      // save. Block it here, where the node is all that has to be read, for
+      // every routing target: the Listen Path is the same on a gateway route.
+      // A stored path whose prefix is no longer offered loads the same way, with
+      // its path and no prefix; it is the path the node still holds, so nothing
+      // is dropped and the save keeps it, as the gateway's exemption does.
+      const suffix = typeof config.route_suffix === 'string' ? config.route_suffix.trim() : '';
+      const prefix = typeof config.route_prefix === 'string' ? config.route_prefix.trim() : '';
+      const held = typeof config.listen_path === 'string' ? config.listen_path.trim() : '';
+      const holdsTypedPath = held.endsWith(`/${suffix.replace(/^\/+/, '')}`);
+      if (suffix && !prefix && !holdsTypedPath) return 'Pick a surface prefix for the Listen Path';
+      // Whether the path itself is refused depends on what the surface already
+      // holds, which this node cannot see; that check lives in
+      // `validateSurfacePayload`, which is given the stored surface.
       return null;
     },
     validate: c => {
@@ -307,7 +319,16 @@ export function makeTransitPointDefinition(opts: TransitPointVariantOpts): NodeD
             tpTypes.includes(n.type as SurfaceNodeType)
           );
           if (transitNodes.length === 0) return undefined;
+          const surfaceListener =
+            ctx.firstNodeOfType('transit-config')?.config?.outbound_listen_address;
+          const surfaceListenAddress =
+            typeof surfaceListener === 'string' && surfaceListener.trim()
+              ? surfaceListener.trim()
+              : undefined;
+          // Sent with the points, since a point on it goes without an address of its
+          // own and would otherwise lose its listener.
           const transit: any = {
+            ...(surfaceListenAddress ? { outbound_listen_address: surfaceListenAddress } : {}),
             transit_token_mode: 'embedded',
             points: (() => {
               // Pre-derive aliases with collision dedupe so the backend's
@@ -419,10 +440,15 @@ export function makeTransitPointDefinition(opts: TransitPointVariantOpts): NodeD
                         headerMetadataNode?.config?.header_metadata_mapping
                       )
                     : undefined;
-                const listenAddress =
+                // A point on the surface's outbound listener is sent without one of its
+                // own, so it keeps following Transit Settings rather than being pinned
+                // to the address it was loaded with.
+                const ownListenAddress =
                   typeof c.listen_address === 'string' && c.listen_address.trim().length > 0
                     ? c.listen_address.trim()
                     : undefined;
+                const listenAddress =
+                  ownListenAddress === surfaceListenAddress ? undefined : ownListenAddress;
                 const listenPath =
                   typeof c.listen_path === 'string' && c.listen_path.trim().length > 0
                     ? c.listen_path.trim()

@@ -1,7 +1,9 @@
 Feature: SAML configuration at startup
   In SAML mode the gateway refuses to start when saml.json asks for encrypted assertions or sets a
   single logout URL, since it supports neither, and its output names the setting. A saml.json key
-  the gateway does not read is ignored and named in one startup warning, without its value.
+  the gateway does not read is ignored and named in one startup warning, without its value. An
+  identity provider certificate file with more than one certificate is named in a startup
+  warning, since sign-in verifies only with the first.
 
   Background:
     Given human users sign in with SAML
@@ -31,3 +33,8 @@ Feature: SAML configuration at startup
     When the gateway starts
     Then the gateway log has a warning containing "idp_sso_urll"
     And the gateway log does not contain "bdd-unread-setting-value"
+
+  Scenario: An identity provider certificate file with two certificates is named in a startup warning
+    Given the identity provider certificate file also holds a certificate of another key
+    When the gateway starts
+    Then the gateway log has a warning containing "verifies only with the first"

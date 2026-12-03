@@ -47,6 +47,11 @@ pub struct SurfaceConfigBuilder {
     pub mcp_tool_gating_condition_policy: Option<RequestPolicyFixture>,
     pub mcp_wildcard_tool_policy: Option<McpWildcardToolPolicyFixture>,
     pub request_policy: Option<RequestPolicyFixture>,
+    pub response_policy: Option<RequestPolicyFixture>,
+    /// The Access Point's own (inbound) policy, evaluated before the request policy.
+    pub inbound_policy: Option<RequestPolicyFixture>,
+    /// The inline Rego of the gateway-level policy the gateway starts with.
+    pub gateway_policy: Option<String>,
     pub alternate_variant_inbound_policy: Option<VariantInboundPolicyFixture>,
     pub alternate_variant_target_policy: Option<VariantTargetPolicyFixture>,
     pub custom_response_headers: HashMap<String, String>,
@@ -63,8 +68,12 @@ pub struct SurfaceConfigBuilder {
     pub oauth_authorization_response_issuer: Option<String>,
     /// The seconds the surface's OAuth provider lets a consent be used.
     pub oauth_max_consent_age_secs: Option<u64>,
+    /// How the surface's OAuth provider authenticates its client at the token endpoint.
+    pub oauth_client_authentication: Option<TargetAuthClientAuthentication>,
     /// OAuth providers the gateway has besides the surface's own, by provider id.
     pub additional_oauth_providers: Vec<String>,
+    /// Credential providers stored exactly as given, as a record an older gateway wrote.
+    pub stored_credential_providers: Vec<crate::bdd_support::config::config_tree::CredentialProviderFixture>,
     /// The surface's OAuth provider is stored as the admin API now creates one: with a
     /// record id of its own, which its callback path ends in, instead of its provider id.
     pub oauth_callback_path_ends_in_record_id: bool,
@@ -169,6 +178,8 @@ pub struct SurfaceConfigBuilder {
     pub unnamed_certificate_identity_slot: Option<String>,
     /// The seeded surface's inbound Identity gives every caller this static DID.
     pub inbound_static_did: Option<String>,
+    /// The seeded surface's managed agent has this static DID (`protected` slot).
+    pub protected_static_did: Option<String>,
     /// An enabled variant, by alias, whose Transit Points are the surface's but with the one
     /// named taking the managed agent's identity from its caller's API key.
     pub variant_caller_key_transit_point: Option<(String, String)>,
@@ -184,12 +195,25 @@ pub struct SurfaceConfigBuilder {
     pub signs_in_with_saml: bool,
     /// Further `saml.json` settings, key to JSON value, written over the SAML fixture's.
     pub saml_settings: serde_json::Map<String, serde_json::Value>,
+    /// The SAML identity provider certificate file also holds a certificate of another key, after
+    /// the one the identity provider signs with.
+    pub saml_idp_cert_file_holds_another: bool,
+    /// Console users sign in with OpenID Connect at the provider with this issuer.
+    pub signs_in_with_oidc: Option<String>,
+    /// Further `oidc.json` settings, key to JSON value, written over the OIDC fixture's.
+    pub oidc_settings: serde_json::Map<String, serde_json::Value>,
+    /// The appliance limit on human users, when the scenario sets one.
+    pub human_user_limit: Option<u64>,
+    /// `session_max_lifetime_minutes` in `config.toml`, when the scenario sets one.
+    pub session_max_lifetime_minutes: Option<u64>,
     /// The gateway is expected to exit at startup, so the harness waits for it to exit
     /// instead of waiting for it to serve.
     pub refuses_to_start: bool,
     /// `rbac.json` permissions the gateway starts with, feature name to required role,
     /// on top of the defaults.
     pub rbac_permissions: Vec<(String, String)>,
+    /// Text written verbatim as `rbac.json` instead of `rbac_permissions`.
+    pub rbac_file_text: Option<String>,
     /// The surface's `caller_key`, and the secret it names when that is stored.
     pub caller_key: Option<CallerKeyFixture>,
     /// The surface's `target.response_auth` by API key, and the secret it names.
@@ -245,6 +269,11 @@ pub struct StoredSurfaceFixture {
     pub route: String,
     /// `active` or `disabled`.
     pub status: String,
+    /// A Transit Point of its own, as `(alias, listen_path)`, copied from the
+    /// surface under test's first one and on the same outbound listener.
+    pub transit_point: Option<(String, String)>,
+    /// The tenant that owns it, or none for an operator's surface.
+    pub tenant_id: Option<String>,
 }
 
 /// An API key record stored before the gateway starts.
@@ -313,6 +342,9 @@ impl Default for SurfaceConfigBuilder {
             mcp_tool_gating_condition_policy: None,
             mcp_wildcard_tool_policy: None,
             request_policy: None,
+            response_policy: None,
+            inbound_policy: None,
+            gateway_policy: None,
             alternate_variant_inbound_policy: None,
             alternate_variant_target_policy: None,
             custom_response_headers: HashMap::new(),
@@ -329,7 +361,9 @@ impl Default for SurfaceConfigBuilder {
             oauth_callback_base_url: None,
             oauth_authorization_response_issuer: None,
             oauth_max_consent_age_secs: None,
+            oauth_client_authentication: None,
             additional_oauth_providers: Vec::new(),
+            stored_credential_providers: Vec::new(),
             oauth_callback_path_ends_in_record_id: false,
             identity_provider: false,
             identity_provider_endpoints: None,
@@ -380,6 +414,7 @@ impl Default for SurfaceConfigBuilder {
             protected_identity_api_key_id: None,
             unnamed_certificate_identity_slot: None,
             inbound_static_did: None,
+            protected_static_did: None,
             variant_caller_key_transit_point: None,
             api_key_provider_key_created_at: None,
             starts_standby: false,
@@ -387,8 +422,14 @@ impl Default for SurfaceConfigBuilder {
             streams_sign_in_records: false,
             signs_in_with_saml: false,
             saml_settings: serde_json::Map::new(),
+            saml_idp_cert_file_holds_another: false,
+            signs_in_with_oidc: None,
+            oidc_settings: serde_json::Map::new(),
+            human_user_limit: None,
+            session_max_lifetime_minutes: None,
             refuses_to_start: false,
             rbac_permissions: Vec::new(),
+            rbac_file_text: None,
             caller_key: None,
             response_auth: None,
         }
@@ -509,6 +550,9 @@ pub struct SurfaceTransitPointConfig {
     /// Serves callers it does not authenticate when it requires no transit
     /// token and has no `source_auth`.
     pub allow_unauthenticated_callers: bool,
+    /// The Transit Point's target is this MCP Proxy (`proxy://`), whose REST
+    /// API is the Transit Point's destination.
+    pub mcp_proxy: Option<McpProxyTargetFixture>,
     /// The surface's delegated credential is this Transit Point's own
     /// `transit_credentials` rather than the surface's `outbound_credentials`.
     pub delegated_credentials: bool,
@@ -537,6 +581,10 @@ pub struct SurfaceTransitPointConfig {
     /// The managed agent's identity is the DID of the client certificate the
     /// Transit Point's caller presented (`from_mtls` with no `certificate_id`).
     pub identity_from_caller_certificate: bool,
+    /// The caller claims the Transit Point's Workload Binding carries from the
+    /// transit token (`workload_binding.caller_context_fields`); none means no
+    /// Workload Binding.
+    pub bound_caller_claims: Vec<String>,
 }
 
 /// The outbound listener serves https with `server_certificate_pem` and asks each caller for a
@@ -566,6 +614,7 @@ impl SurfaceTransitPointConfig {
             require_transit_token: false,
             source_auth: None,
             allow_unauthenticated_callers: true,
+            mcp_proxy: None,
             delegated_credentials: false,
             target_auth_provider: false,
             target_auth_fallback: "reject".to_string(),
@@ -576,6 +625,7 @@ impl SurfaceTransitPointConfig {
             identity_from_caller_api_key: false,
             identity_from_jwt_claim: None,
             identity_from_caller_certificate: false,
+            bound_caller_claims: Vec::new(),
         }
     }
 }
@@ -687,7 +737,7 @@ pub enum TargetAuthProviderGrant {
     JwtBearer,
 }
 
-/// How a JWT Bearer provider's client identifies itself with its grant.
+/// How a credential provider's client identifies itself with its token requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetAuthClientAuthentication {
     ClientIdOnly,

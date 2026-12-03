@@ -69,13 +69,39 @@ Applies to:
 
 ## Toasts
 
-`showToast` and `showUndoToast` (`utils/toaster.ts`) render the message and the action label as
-text (`textContent`), never as HTML, so a name or a server error message in a toast cannot run
-script. Pass plain text only: markup such as `<b>` shows literally, and callers must not
+`showToast`, `showUndoToast`, `showKeepOpenWarningToast` and `showSuccessCountdownToast`
+(`utils/toaster.ts`) render the message and the action label as text (`textContent`), never as
+HTML, so a name or a server error message in a toast cannot run script. Pass plain text only: markup such as `<b>` shows literally, and callers must not
 escape the text themselves. `showUndoToast` returns a function that dismisses that toast
 without Undo, as its close button does. A new toast replaces the one on screen and stops it:
 the replaced toast's timer and `u` key no longer act, and an Undo toast counts as dismissed
-without Undo (its `onExpire` runs). `removeToast` does the same. This holds on every page.
+without Undo (its `onExpire` runs). `removeToast` does the same and also closes a kept toast.
+This holds on every page.
+
+`showKeepOpenWarningToast` is a warning toast that counts down 10 seconds, and the next toast
+replaces it while it does. Its **Keep open** button stops the countdown, removes the bar and
+the button, moves focus to the close button and keeps the toast (`#app-toast-kept`, its close
+button and message renamed `#app-toast-kept-close` and `#app-toast-kept-message` so no id is on
+screen twice) until it is closed: a later toast no longer replaces it but is shown below it,
+capped at the height left in the viewport and scrolling, laid out again on a window resize and
+moving back to the top when the kept toast closes. Keeping a newer warnings toast closes the
+older kept one. `closeKeptToast` closes a kept toast and leaves the replaceable one; the surface
+page calls it when it leaves its surface, for another surface or another page, and
+`showSurfaceSaveToast` calls it before every save's toast, so kept save warnings last no longer
+than the save and the surface they are about.
+`showSuccessCountdownToast` is a success toast that counts down 3 seconds with no other button.
+Both colour the left border with the brand colour (`UI_COLORS`) and the icon with the text-safe
+token (`--warning-text`, `--success-text`), so the icon keeps 3:1 in both themes.
+
+Every toast closes with the same × button (`closeButtonHtml`, `#app-toast-close`, title
+"Dismiss"), the last item of its row. The message beside it shrinks and wraps (`min-width:0`,
+`overflow-wrap:anywhere`), so a long unbroken name never pushes the button out of the toast. The
+countdown toasts (`showUndoToast`, `showKeepOpenWarningToast`, `showSuccessCountdownToast`) are
+announced to screen readers through two live regions that stay in the page between toasts,
+`#app-toast-live-polite` (`role="status"`) and `#app-toast-live-assertive` (`role="alert"`, for
+the warning toast), without taking focus. A toast closed or replaced before its announcement is
+written is not announced. Plain `showToast` toasts are not announced. **Keep open** carries
+`data-testid="app-toast-keep-open-button"`.
 
 ## Test identifiers
 
@@ -97,6 +123,56 @@ the banner for a refused save is `surface-error-alert`, and the delete button is
 `surface-delete-button`, which opens `surface-delete-confirm` with `surface-delete-confirm-name`,
 `surface-delete-confirm-confirm` and `surface-delete-confirm-cancel` (see _Surface delete_).
 
+## Login page
+
+`pages/LoginPage.tsx` reads `GET /api/v1/auth/mode` (`mode` and `label`) and shows one form per
+mode:
+
+- `passkey`: the username field, sign-in and registration.
+- `saml` and `oidc`: no username field, passkeys or registration, only one primary button that
+  sends the browser to `/api/saml/login` or `/api/oidc/login`, with `?next=` from
+  `loginNextTarget` when there is one. The SAML button reads "Sign in with SSO"; the OIDC
+  button reads "Sign in with {label}", the provider name `oidc.json` sets, and "Sign in with
+  SSO" when the answer has no label. The label is rendered as text, never as markup. The
+  button is `login-sso-button` in both modes, and its icon is `aria-hidden`.
+- Reached with `?signed_out=1` (where an OpenID provider sends the browser after signing the
+  person out), the page shows "You have signed out." as its success message: in the SAML and
+  OIDC form a success `Alert` with `role="status"` and `login-signed-out-notice`, in the passkey
+  form the success `Alert` registration uses. The notice is shown alone: a `session_expired`
+  flag left by the session is cleared, not shown. Before anything reads the location, the page
+  removes the marker, and the `state` the provider echoes beside it, with
+  `history.replaceState`, keeping the router's history state, the other query parameters and the
+  hash, so a reload does not show the notice again and `loginNextTarget` never sees it.
+
+### Signing out
+
+`sessionManager.logout()` (`api.ts`) posts `/api/auth/logout`, drops the session token and
+resolves to the answer's `end_session_url` when it parses as an `http:` or `https:` address (an
+OIDC session, see `docs/CONFIGURATION_REFERENCE.md`), else to nothing. It resolves to the
+parsed `href`, so the address checked is the address followed.
+
+`App.tsx` owns sign-out, and both explicit sign-outs go through its `handleLogout` once: the
+topbar user menu's **Sign Out** (`AuthenticatedApp.tsx` only disconnects the WebSocket and calls
+`onLogout`) and the Terms page's **Sign out**. `handleLogout` first shows the page loader with
+`flushSync`, which unmounts the dashboard, its pollers and any `beforeunload` prompt, then calls
+`sessionManager.signOut()`, the one `POST /api/auth/logout`. `signOut()` sends the browser to the
+provider's address with `window.location.assign` and resolves to `true`, and the loader stays
+while the browser leaves; the sign-in page is shown only when it resolves to `false`. Once the
+browser is leaving, `expireSession()` does nothing (and one already under way does not reload),
+and a page restored from the back-forward cache (`pageshow` with `persisted`) reloads, so it shows
+the sign-in page rather than the loader. `expireSession()` calls `logout()` and never follows the
+address, so a session that timed out does not sign the person out of the provider.
+
+The dashboard WebSocket's close code decides what follows (`context/AppContext.tsx`): `1008`
+(the gateway closes the socket of an ended session), `4401` and `1002` call
+`sessionManager.sessionEnded()`, which reports the session expired, forgets the token and reloads,
+with no logout request (in a tab on the shared session cookie it would end a newer session of
+the same browser), and the socket never reconnects; any other close asks `/api/auth/check` and
+reconnects while the session is valid. `expireSession()` and `sessionEnded()` run at most once
+between them (one logout request, one reload), and `App.tsx`'s `checkAuth` clears the
+session-expired notice when it finds the person signed in, so a later sign-in page does not say
+the session expired.
+
 ## CLI consent page
 
 `/cli-consent` (`pages/CliConsentPage/`) asks a signed-in user to approve a `fabric` CLI
@@ -114,7 +190,8 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
   loopback callback with `error=access_denied`, built by `loopbackCallbackUrl`, so the CLI
   stops waiting. The not-approved state tells the user to ask an administrator.
 - A signed-out user on `/cli-consent` gets the login page, which returns to the CLI authorize
-  path built from the consent query (`loginNextTarget`), so a SAML sign-in continues the flow.
+  path built from the consent query (`loginNextTarget`), so a SAML or OIDC sign-in continues the
+  flow.
 
 ## Surface Builder
 
@@ -133,6 +210,14 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
 - Partial templates with a recognized protocol tag are shown only when that protocol
   matches the active surface. Partials without a recognized protocol tag remain available
   across protocols.
+- **Workload Binding** (`elements/workload-binding/`) takes each caller field as a claim name or
+  a dot path into nested claims (`realm_access.roles`), shown in the placeholder and the one-line
+  hint under the Caller field allowlist label, with how a path is read behind that label's
+  `FieldHelp`. `validateWorkloadBinding` refuses what the gateway's save refuses, with the
+  same rules on the trimmed field Save sends: a blank or duplicate field, one longer than 128
+  characters (its message quotes the first 128), whitespace around a path segment
+  (`realm_access. roles`), and a path with an empty segment (`a..b`, `.a`, `a.`). The suggested
+  claims stay `sub`, `email`, `name` and `org`.
 - Payment setup dependency alerts stay hidden until the first Save attempt. Invalid
   payment configuration remains blocked on Save, while embedded safety warnings stay
   visible. The one exception is a local x402/MPP policy, which is always flagged.
@@ -396,21 +481,70 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
   `/outbound/`) is dropped, both fields being re-derived from the stored route instead. Seeding
   writes a prefix only when the route starts with one that is offered, so a route under none of
   them is left unresolved rather than relabelled, and a brand-new node seeds the first offered
-  prefix with a two-word random path. After a save attempt (`hasAttemptedSave`) an empty prefix and
+  prefix with a two-word random path. A Transit Point that already holds a listen address but no
+  Listen Path is not seeded: its path was cleared, or never set, and it answers at its derived
+  route. A stored Transit Point with no `listen_address` of its own is hydrated with the surface's
+  `transit.outbound_listen_address`, the listener it answers on, so it is not taken for a new
+  node either, and it is saved without a `listen_address` of its own while its address still
+  equals `transit.outbound_listen_address`, so it keeps following the Outbound Listener Address
+  in Transit Settings rather than being pinned to it by its first dashboard save. The Transit
+  Point coordinator sends that `transit.outbound_listen_address` itself, so such a point never
+  loses its listener on a save. Moving an
+  outbound node to another address keeps its prefix as chosen where the new address offers it,
+  so an `/outbound` path stays `/outbound` between two addresses with hostnames of their own,
+  and otherwise takes the same channel's prefix as the new address offers it
+  (`translatePrefixForNewAddress`). After a save attempt (`hasAttemptedSave`) an empty prefix and
   an empty path are each marked invalid, the prefix with "Pick a surface prefix." naming the stored
   route as under none of those offered and the path with "Enter a path."; `validatePath`'s own
   message still wins over the latter. A Transit Point with no Listen Path at all is exempt from
   both marks, since it answers at its derived `/outbound` route. `listenPathProblem` carries the
-  gateway's own two refusals into `validateSurfacePayload`, which blocks the save while a Listen
-  Path claims no segment under a configured surface prefix (either form, with or without
+  gateway's own refusals into `validateSurfacePayload`, which blocks the save while a Listen Path
+  is one the outbound router cannot register (`listenPathFormatProblem`, the gateway's
+  `listen_path_invalid`), claims no segment under a configured surface prefix (either form, with or without
   `/outbound`, since the admin API takes both) or sits outside `/outbound` on a shared-hostname
   address. Checking it against the narrower offered list instead would block a good `/outbound`
   path on an address with a hostname of its own. It runs only on a path the save introduces or
   changes, compared with `options.stored`, because that is what the admin API refuses: a surface
   already stored with such a path stays editable and its save is answered with a `Warning` header.
+  A disabled surface registers no route, so none of these Listen Path checks runs on a save
+  that sends `status: "disabled"`, and a disabled stored surface claims no path, so enabling one
+  judges every path it holds. Each view is judged with the status the save sends, not the one
+  its variant snapshot was taken with, so disabling a surface from a variant view is never
+  blocked by a path the gateway would not judge. A point is judged on the listener it answers
+  on: its own `listen_address`, else the surface's `transit.outbound_listen_address`.
+  A variant view is also given `options.base`, the base surface as stored and as the save sends
+  it, so a variant repeating a path its base point keeps is exempt as the gateway exempts it,
+  even in a variant added in this session, which has no stored view. A variant point is judged
+  on its base point's listener, where the gateway registers the variant's routes, falling back
+  to the variant copy's own only when the base has no point of that alias.
   That comparison is why the rule cannot live in the node's `incompleteReason`, which sees no
-  stored surface. Clearing the path saves, and `validateSurfacePayload` warns that the stored path
-  stops answering. What the gateway
+  stored surface. Clearing the path saves, and the save toast warns that the stored path stops
+  answering: `clearedListenPathWarnings`, the rule `validateSurfacePayload` uses, reads each view
+  the save returned against the same view as stored and passes its messages to
+  `showSurfaceSaveToast` as `changeWarnings`, after the gateway's. A variant view is also read
+  against the base as saved: a variant copy cleared while the base point still holds a path
+  removes no route, since the variant's route is built from the base path, so its warning says
+  the route still answers and the base point's Listen Path must be cleared instead, and in a
+  variant view the Custom Path field says so under it (`route-listener-variant-path-note`). A base
+  path that was the point's own derived route (`/outbound` + the surface route + `/` + alias) is
+  still registered for the point, so its warning says that URL still answers. Emptying the
+  Custom Path clears a Transit Point's Listen Path only; an Access Point has no derived route, so
+  it keeps the route it holds until a new path is composed. A Transit Point path typed with no
+  prefix blocks Save ("Pick a surface prefix for the Listen Path") unless the node's stored
+  `listen_path` already ends in it, which is how a stored path under a prefix no longer offered
+  loads, so an untouched one stays saveable. A base Transit Point's Listen Path edit is carried into every variant snapshot
+  whose copy of that alias held the base's previous path (`propagateBaseListenPaths`), since a
+  variant path that differs from its base point's is never served (`listen_path_variant_unserved`
+  on a save that introduces it); a variant whose path already differed keeps it. The save then
+  reads the wire payload with `variantListenPathProblem`, which blocks a variant path its base
+  point does not hold unless that variant already held it, as the gateway does, comparing the
+  two with trailing slashes trimmed, as the listener registers them; it runs after
+  `buildVariantsWireSlice`, since the per-view checks run before the base edit reaches the
+  variants, and its Save toast's **Show me** opens that variant on that Transit Point. The
+  Listen Path messages name a point as the gateway does, `Transit Point "<alias>"`; the older
+  `Transit point #N` checks keep their wording. A path that is a route another Transit Point answers on is still left to the API's
+  `listen_path_route_clash`. A Listen Path typed with no prefix blocks the Transit Point through
+  its `incompleteReason` whatever it routes to, a gateway included. What the gateway
   stores and what it refuses is in
   [`docs/CONFIGURATION_REFERENCE.md`](../../docs/CONFIGURATION_REFERENCE.md#transit-point-listen-paths).
 - **Entry point URL** is the label for an Access Point's composed URL, with "The URL used to
@@ -471,11 +605,22 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
   The dashboard shows none of these after a save (`shownSaveWarnings` in
   `elements/saveWarnings.ts` drops them, a variant's prefix ignored). Every other `Warning` header is shown.
   `showSurfaceSaveToast` (`elements/saveWarnings.ts`) shows a save in one toast, since a later
-  toast replaces an earlier one: "<saved>" alone as `success`, or "<saved>, with warnings:"
-  and one line per warning as a `warning` toast, the shown `Warning` headers first, then the
-  dashboard's own non-blocking issues (`validateSurfacePayload`), each message once. The same
-  headers fill `SaveWarningsBanner` on the edit page, and a create that drew any opens the new
-  surface's page so the banner lists them.
+  toast replaces an earlier one: "<saved>" alone, or "<saved>, with warnings:" and one line per
+  warning, the shown `Warning` headers first, then the dashboard's own non-blocking issues
+  (`validateSurfacePayload`), each message once, every one in full (no limit, no cutting),
+  the message scrolling past 40% of the viewport height. Both are laid out as the "Changes discarded."
+  undo toast (`showCountdownToast` in `utils/toaster.ts`), with its countdown bar and inline
+  close button. "<saved>" alone is `showSuccessCountdownToast`: the success icon and colour, no
+  other button, closing after 3 seconds. A toast with warnings is `showKeepOpenWarningToast`:
+  **Keep open** where Undo is, closing after 10 seconds unless Keep open is pressed, which
+  keeps it until it is closed, the next save shows its toast, or the page leaves that surface,
+  with other later toasts (a blocked Save's) shown below it rather than replacing it; screen
+  readers announce it assertively. The close button is that of every toast and the live regions
+  are those of the countdown toasts; see _Toasts_. The warnings toast is the only place a save's
+  warnings are listed, with no banner above the canvas. A create that drew gateway warnings opens
+  the new surface's page, carrying them so the Transit Point a warning names shows it in its
+  panel; one with only the dashboard's own warnings returns to the surface list, where a kept
+  toast stays until it is closed or the next save shows its toast.
 - **Transit Settings** has no listener authentication control: the gateway does not support
   `transit.source_auth` and refuses a save that sets it. **Transit Token Mode** is shown, not
   chosen: only the embedded token exists, signed and readable by the agent, not encrypted, so
@@ -710,6 +855,16 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
   - **Scopes.** The credential provider method has an optional space-separated **Scopes** input
     (`managed-agent-target-auth-scopes`, `transit-point-target-auth-provider-scopes`) wired to the
     wire `scopes`; empty uses the provider's default scopes.
+  - **One reading of a stored header.** Both editors pick the type a stored header opens as with
+    `storedHeaderKind` (`_shared/providerTargetAuth.ts`), which reads it as the gateway does:
+    **Bearer Token** or **Basic Auth** for an `Authorization` header whose format starts with
+    `Bearer ` or `Basic ` in any letter case, **API Key** for an `X-API-Key` header, **Custom** for
+    any other. Names are compared with `sameHeaderName` and the stored values are not trimmed. The
+    Managed Agent uses it for a static secret or a provider with no stored `auth_type` hint (a
+    stored hint is shown as it is); the Transit Point uses it for a static secret
+    (`staticSecretAuthType`) and, having no Basic Auth type, shows Basic as **Custom Header**. The
+    Transit Point's Bearer Token type saves a stored spelling of `Authorization`, such as
+    `authorization`, unchanged, so opening and saving a Transit Point changes no header.
   - **Rules that block Save**, which the gateway refuses in every mode: a header name that is not
     an HTTP token or is reserved (Host, Content-Length, Transfer-Encoding, Connection, Keep-Alive,
     Proxy-Connection, TE, Upgrade, Trailer, and the gateway's own transit, caller, identity, trace and
@@ -754,8 +909,7 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
     target endpoint does, since the gateway checks it as written. The Managed Agent editors learn whether the
     Access Point checks its callers from `accessPointChecksCallers` in `SurfaceMetaContext`,
     which the surface pages set from the draft payload (`hasCallerAuthentication`). After a
-    save in `warn` the header's message shows in the save toast and the surface page's save
-    warnings banner; in `enforce` the gateway's 400 shows in the page's error alert. The
+    save in `warn` the header's message shows in the save toast; in `enforce` the gateway's 400 shows in the page's error alert. The
     whole-surface caller check is a `warning` issue in `validateSurfacePayload`, left out when
     the stored surface already had it on the same leg with the same setting and endpoint.
   - **Advice with no gateway rule.** The same box also shows a passthrough fallback (the
@@ -770,9 +924,14 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
     (`mergeTargetAuth`), so a field the editor does not show survives. That holds while the edit
     keeps the stored credential: another method kind, secret or provider replaces the stored
     setting, so nothing unseen follows a credential it was not set for. A Transit Point whose
-    auth form was never opened sends the stored `target_auth` unchanged, and so does a Managed
+    auth form was never edited sends the stored `target_auth` unchanged, and so does a Managed
     Agent or Transit Point whose stored method the editor cannot show, until the operator
     chooses a secret or a provider.
+  - **Opening a Transit Point writes nothing.** The Transit Point panel shows a stored static
+    secret or credential provider from the stored `target_auth` while it renders
+    (`storedTransitPointAuthForm`), and writes those form fields only with the operator's first
+    edit of the section. A mount-time write would be lost to a later write made from the config
+    as loaded, such as the listener's first seed, and the panel would show **None**.
   - **Never in the canvas data.** The Target authentication form fields, the stored copy and a
     Transit Point's `target_auth` are left out of the canvas blob on save and ignored when one
     is read (`withoutTargetAuth` in `elements/registry.ts`; the key lists are
@@ -1382,8 +1541,8 @@ Management personal access tokens live in the Secrets page's **Access Tokens** t
   Create, and preset scopes they cannot grant render as red unavailable pills. The
   resource-scope card opens when a pattern or header is preset. The link survives sign-in:
   a signed-out visitor sees the login page at that URL, and `loginNextTarget` re-encodes the
-  query and returns to the form after passkey or SAML login (the gateway's SAML return-target
-  allowlist accepts `/access-tokens/new`).
+  query and returns to the form after passkey, SAML or OIDC login (the gateway's return-target
+  allowlist for SAML and OIDC sign-in accepts `/access-tokens/new`).
 - The form footer always has a **Copy creation link** button
   (`access-token-copy-permalink-button`), in create and edit mode, that copies an absolute
   `/access-tokens/new` URL encoding the current name, description, scopes, expiry, resource
@@ -1640,6 +1799,10 @@ for is named in title case from its event name (`auth_failed` as "Auth Failed"),
   with its new end and the one before it from the record's `detail`, and it was not revoked),
   and shows them with the other delegation events. The narrative of a `consent_granted` record
   given under a time limit adds "It ends <date>.", from the `consent_expires_at` in its `detail`.
+- A `consent_expired` record's time (`occurred_at`) is when the gateway removed the consent, which
+  can be long after it ended. Its Credentials group shows **Consent ended**, the record's
+  `expired_at` formatted with `formatTimestamp`, only on `consent_expired` and only when the
+  record carries it; a record stored before the field existed shows none.
 - Its Identity group shows **Subject**, the token's own `sub`, and a **Principal** row with the
   value the caller's grants are keyed by, `caller.principal`, only when the JWT strategy names a
   claim other than `sub`.
@@ -1676,6 +1839,16 @@ show the inputs of the chosen Provider Type (`credential-provider-type-select`).
   `credential-provider-jwt-section`): Key ID sits under Certificate, a warning
   (`credential-provider-jwt-key-unidentified-warning`, from `jwtKeyUnidentified`) shows when
   neither names the key, and the algorithm select lists the type's algorithms, default first.
+  The Audience `FieldHelp` (`field-help-jwt-audience`) says an empty Audience means the token
+  endpoint, and that a server following RFC 7523bis wants its issuer identifier there instead.
+- **Client Credentials** and **Authorization Code** (without an `issuer`) show the same
+  **Client authentication** select (`ClientAuthenticationSelect.tsx`, its own `FieldHelp` text)
+  with two options: "Form body (default)", which sends an empty `client_authentication`, and
+  "HTTP Basic" (`client_secret_basic`). A stored `client_secret_post` shows as the default and is
+  sent unchanged unless the operator picks another option; a `none` left from JWT Bearer is
+  sent empty. `clientAuthenticationsOf` in `credentialProviderForm.ts` lists the methods each
+  type takes, and decides what Save sends and whether the list shows a badge. A provider with an
+  `issuer` shows no select.
 - Key material is never typed into this form. Signing key and certificate are secret pickers
   (`SecretSelect.tsx`, `credential-provider-<field>-select`); the operator creates the secret on
   the Secrets page and pastes the PEM, or a whole Google service account JSON key file (16 KiB
@@ -1685,7 +1858,9 @@ show the inputs of the chosen Provider Type (`credential-provider-type-select`).
   switching a provider to Client Credentials JWT drops its client secret. The exceptions are the
   client ID reference, which is omitted for every type but JWT Bearer while its picker is hidden
   (JWT Bearer sends it empty then, so a stored one is cleared and no longer blocks deleting its
-  secret), and `client_authentication`, which is always sent, empty for every type but JWT Bearer.
+  secret), and `client_authentication`, which is always sent: the chosen method on JWT Bearer, HTTP
+  Basic or the form body on Client Credentials and Authorization Code, and empty on the other
+  types.
 - `resource` has no input (it is set through the API or YAML) and is never sent on save. When
   `entraRejectsResource` finds the provider's token requests send it to a Microsoft identity
   platform v2.0 token endpoint, which rejects it (AADSTS901002), the form warns
@@ -1834,9 +2009,9 @@ strategy picker: on a new provider, appliance-wide ones only. The labels say "Lo
   (`delegated-access-provider-deactivated-<id>`), also right after a Deactivate on the same
   page, since the tab tells the page (`onProvidersChange`). Success and failure are toasts.
 - The Credential Providers tab labels the types from `PROVIDER_TYPE_LABELS` in the same module, and
-  shows a secondary badge after the type of a JWT Bearer provider that has a
-  `client_authentication` (`credential-provider-client-authentication-badge`: Client ID only,
-  HTTP Basic or Form body, from `CLIENT_AUTHENTICATION_LABELS`); no badge without one. A
+  shows a secondary badge after the type of a provider whose `client_authentication` its type
+  takes (`credential-provider-client-authentication-badge`: Client ID only, HTTP Basic or Form
+  body, from `CLIENT_AUTHENTICATION_LABELS`; `clientAuthenticationsOf`); no badge without one. A
   refused delete shows the API's reason and, for a `409`, the surface that binds the provider
   (`providerDeleteError`).
 - Credential provider pages follow their own permissions, not `settings.*`.
@@ -1962,6 +2137,40 @@ Delete is also disabled while a save runs, and Cmd/Ctrl+S does not save while th
 open. A delete succeeds with the toast `Surface "<name>" deleted` and returns to `/surfaces`; a
 failed one closes the popover, returns focus to the delete button and shows the gateway's message
 in `surface-error-alert`. The popover closes if the page moves to another surface.
+
+## User delete
+
+The wording that says what deleting a user does comes from `utils/userDelete.ts`, never inline,
+so every place that deletes a user says the same thing: the delete button title, the confirm
+notice, the success messages, the "Deleted:" and "Provider account:" headings, the label of a
+kept user's provider account and the deleted notice on the Edit User page.
+
+- `DeleteButton` (`components/shared/DeleteButton.tsx`) takes `confirmNotice`, visible text
+  shown during its confirm step, so it also reaches touch devices that never show a title. With
+  a notice the button keeps a `role="status"` region (`delete-confirm-notice`) mounted and fills
+  it only while confirming; without one there is no region.
+- The Users list (Settings → Users, its row and its detail modal) and the Edit User page
+  (`/users/:userId`) pass a notice only for a user whose `sign_in_method` is `oidc` or `saml`,
+  naming the method ("OpenID Connect" or "SAML"); the table row uses the shorter text, on its own
+  line under the row actions. A passkey user gets no notice.
+- The success message follows the `outcome` the `DELETE` answers: "User deleted successfully"
+  for `removed` or no outcome, a kept-record message for `disabled` that names the method for a
+  user whose `sign_in_method` is `oidc` or `saml`. The Notifications page's reject-and-delete
+  message follows the outcome the same way. The Edit User page's toast comes from `useSaveAction` with a
+  `successMessage` built from the answer.
+- A kept record shows its provider account (`oidc` or `saml_id`) under the username in the
+  Users list (`users-kept-account-<user_id>`), in the detail modal
+  (`users-modal-kept-account`, headed "Deleted:" while the user's `deleted` is `true` and
+  "Provider account:" once restored) and on the Edit User page (`edit-user-kept-account`), and
+  the Edit User page shows `edit-user-deleted-notice` while `deleted` is `true`. Deleted wording
+  follows `deleted` alone (`isDeletedKeptUser`), never `status`, so a user who is only disabled
+  never shows it.
+- Restoring: the Edit User page builds its `PUT` body with `userUpdateBody`, which adds
+  `restore: true` only when the record it loaded was `deleted` and the form's status is Approved.
+  The gateway refuses any other approval of a deleted record with `409` (`user_deleted`), and the
+  page shows that message in its error banner. The Users list's Approve (shown for `new` users)
+  and the Notifications page's approve never send `restore`, and show the same message when the
+  user was deleted meanwhile.
 
 ## Confirm popover
 
@@ -2100,6 +2309,12 @@ Description are `readOnly`, Type and Enabled are disabled, there is no Create or
 (`policy-simulate-panel`), since the gateway's simulate endpoint also needs `policies.edit`,
 and no gallery, templates column, Add rules or Remove (below).
 
+The Test (dry-run) result (`policy-simulate-result`) shows the ALLOW or DENY badge of `allow` with
+its reason. When the simulate response carries `caller_rule` (a gateway policy that defines the
+gateway caller rule, `caller_deny`), a row under it (`policy-simulate-caller-rule`) labelled
+"Caller rule" shows that rule's own ALLOW or DENY badge and its reason; a policy without a caller
+rule shows only `allow`.
+
 The **Rego reference** panel in the Rego view is collapsed by default. It lists the two inputs a
 policy can get, each with a link to its section of the OPA policies reference page: the
 request's caller context that gateway and surface policies read (`PolicyInput` in
@@ -2126,6 +2341,15 @@ Save as template. No template is marked Recommended. The page's template state a
 the actions that change the Rego, each with Undo, live in `usePolicyTemplateActions`, and the
 Start from gallery's state (open, selected card, focus, what the policy started from, Use and
 Create custom policy) in `useTemplateGallery`.
+
+The Gateway template **Proven callers only** (`proven-callers-only`, category Authentication) is
+built on the gateway caller rule: its `caller_deny` refuses a caller whose identity the gateway
+did not verify, or whose proving credential's issuer (`input.agent.identity_issuer_did`) is not
+in its **Trusted credential issuers** setting, which starts empty with a sample DID as
+placeholder; `default allow := true` lets every other request through, so its rules only
+narrow a policy they are added to. A template example's `expected` is whether the policy admits
+the request: for a gateway policy, `allow` and no caller-rule reason, as both the Template
+examples card and the catalogue test in `src/policies/builtin_templates_tests.rs` read it.
 
 - **Layers.** The folder is kept reusable in three layers, and an import only points down:
   - *Logic* (plain `.ts`, no React): `types.ts` (with `FieldText`, `UsedTemplate`,
@@ -2406,7 +2630,14 @@ Create custom policy) in `useTemplateGallery`.
   without `policies.edit`): Allows (a plain allow rule, as `isPlainAllow` reads it), Sets
   allow (any other rule whose read name is `allow`, such as `allow := false if …` or a dotted
   `allow.x`; title "Sets allow in a way the Rules view can't read; read the Rego"), Deny
-  reason (only a rule named `deny_reason`), or, for every
+  reason (only a rule named `deny_reason`), Caller rule (only a rule named `caller_deny` on a
+  Gateway policy, the gateway caller rule, which `allow` never reads and Remove takes out like
+  any unread rule; title "The gateway caller rule: any reason it gives refuses the caller once
+  its identity is checked"; on an Agent Surface policy, where the gateway ignores it, it is "Not
+  used by allow" and a rule only it reads stays removable), Used by caller rule (a rule only
+  that caller rule reads, directly or through other rules, on a Gateway policy, whose Remove is
+  disabled like a rule `allow` reads; title "The caller rule reads
+  this rule, directly or through other rules; allow doesn't"), or, for every
   other name, `deny` included, "Used by allow" when `allow` reads it, directly or through other
   rules, or while the Rego reads its package as a whole document (title "allow reads this rule,
   directly or through other rules") and "Not used by
@@ -2483,7 +2714,9 @@ Create custom policy) in `useTemplateGallery`.
   `audit-decision audit-decision--deny` DENY pill (`policy-rules-summary-otherwise`), followed
   by "(no default is set)" when there is no `default allow`; and with no allow rule "This
   policy denies every request: no rule allows one." or "… no rule allows one and no default is
-  set.". It is hidden while the Rego doesn't parse or compile, has a mismatched package, is
+  set.". A policy with a `caller_deny` rule (role Caller rule) adds " Its caller rule then
+  refuses a caller it gives a reason for, once the caller’s identity is checked." to whichever
+  sentence applies. It is hidden while the Rego doesn't parse or compile, has a mismatched package, is
   empty, or has no rules; while a compile is pending it shows from the parse. A policy that allows
   by default and has allow rules, all of them plain, shows a warning `InfoBanner` (`policy-rules-allow-default-warning`) with
   **Deny by default** (`policy-rules-set-default-deny-button`), which sets `default allow` to
@@ -2512,7 +2745,9 @@ Create custom policy) in `useTemplateGallery`.
   listing rules.
 - **Adding to a saved policy** also shows the **Template examples**
   card (`policy-template-examples-card`) above Test (dry-run): each example runs through
-  `POST /policy-definitions/{id}/simulate` with the draft Rego. Its columns are Example,
+  `POST /policy-definitions/{id}/simulate` with the draft Rego, and This policy is DENY when
+  `allow` is false or the response's `caller_rule` denies (the gateway caller rule refuses a
+  request `allow` lets through), with the caller rule's reason when `allow` gave none. Its columns are Example,
   Expected, This policy, Result (**Matches** or **Differs** `Badge`) and **Load in Test**
   (`policy-template-example-row-<i>-load-button`), which writes that example's input into
   Test (dry-run)'s sample input, scrolls to it and focuses it, with an Undo toast ("Loaded
@@ -2544,8 +2779,9 @@ in components. It fills `surface_variant` from `variant` on records written befo
   changes are red, deletions and detachments amber, the rest neutral.
 - The footnote shows the actor instead of the caller. Records hold ids only; `useUserNames`
   resolves user ids to usernames from `/users` and keeps the id when the list is not readable.
-  It is called once, in `AuditPage`, and asks for the list only when the page shows a policy
-  change and the viewer has `users.view`; the resolver is passed down as the `userName` prop.
+  It is called once, in `AuditPage`, and asks for the list only when the page shows a record
+  `changeActor` names an actor for (a policy change, a Target authentication change or a forced
+  secret delete) and the viewer has `users.view`; the resolver is passed down as the `userName` prop.
   Don't call it per row. The names are cached per session token, so signing out and in (as
   anyone) loads them again and never shows the previous session's. Within a session a 403 is
   kept until the page reloads; any other failure is retried on the next visit. The status comes
@@ -2555,6 +2791,27 @@ in components. It fills `surface_variant` from `variant` on records written befo
 - The evidence pane shows only **Details** for a change (no request journey or signed
   presentation), grouped as Change, Policy, Where and Refusal. The policy links to the Policies
   tab of its type, the target to its surface or gateway page.
+- Every value is rendered as React text; record fields come from the gateway and are untrusted.
+
+## Audit page: Target authentication changes and forced secret deletes
+
+`target_auth_changed` and `secret_force_deleted` records are read with `targetAuthChange` and
+`secretForceDelete` (`pages/AuditPage/auditHelpers.ts`), never by indexing `entry.event`, and
+both are offered as filters in the Category menu (low frequency).
+
+- `target_auth_changed` is titled **Target authentication changed** in the neutral tone. The
+  summary names the leg (the Target, or Transit Point `<alias>`), the surface by name (its id
+  when no name is recorded), the variant when it is not the base surface, and what changed:
+  added (with the method and provider id), removed, replaced method, or the changed parts by
+  name. The Details list shows Change, Where (surface link, Variant, Leg, Transit point) and
+  Authentication (Method, Provider linking to its page, Changed). The record holds no secret id,
+  header name, format or value, so none is shown; a provider is shown by id.
+- `secret_force_deleted` is titled **Secret force-deleted** in the warn tone. The summary names
+  the secret id and how many records still used it; Details shows Change (with Secret) and a
+  **Records still using it** group, one row per referrer by kind and id. A record with no
+  referrers has no such rows.
+- Both show the actor (`actorLabel`, resolved through `userName`, which loads the users list for
+  them as for a policy change) in the footnote and the detail line, and the evidence pane shows only **Details**, as for a policy change.
 - Every value is rendered as React text; record fields come from the gateway and are untrusted.
 
 ## Audit page: surface variants and refusals
@@ -2568,7 +2825,10 @@ word it only through `utils/surfaceVariant.ts`, which the Metrics page uses too.
 - The narratives say "on variant beta", "on the base surface" or "on an unknown variant (“typo”
   was asked for)", naming the refusal's `requested_variant`. A base slot change reads "on the base
   surface and the variants that inherit it". A gateway-scope decision reads "Gateway-wide policy
-  “X”, applied to Orders, variant beta", and its Scope row is **Gateway (all surfaces)**.
+  “X”, applied to Orders, variant beta", and its Scope row is **Gateway (all surfaces)**. One the
+  gateway caller rule made (`stage: "caller"` on the record) reads "Caller rule of gateway-wide
+  policy “X”, …" and adds a **Rule** row, "Caller rule"; a decision without `stage` has no Rule
+  row.
 - `request_rejected` is read with `requestRejected` (`auditHelpers.ts`), titled **Request
   refused** in the deny tone, with a Refusal group of Stage, Reason, HTTP status, JSON-RPC error
   and Requested variant. `http_status` is absent on a Fabric refusal and `rpc_error_code` present
@@ -2582,6 +2842,14 @@ word it only through `utils/surfaceVariant.ts`, which the Metrics page uses too.
   failing credential is a Transit Point's, `target_auth.transit_point` carries its alias: both
   summaries name that Transit Point in place of the Target, and it shows as **Transit Point**
   in the Refusal group.
+- `request_forwarded` is read with `requestForwarded` and `transit_request_forwarded` with
+  `transitRequestForwarded` (`auditHelpers.ts`), in the neutral tone. **Request forwarded** names
+  the surface and the `target_endpoint` as the record carries it (over Fabric when `via_fabric`),
+  and the caller or "No verified caller"; its `caller` and `event.request_forwarded.caller_did`
+  fill the Identity group as a `policy_decision`'s do (`callerDidOf`), and Surface & routing gains
+  **Flow**. **Transit request forwarded** names the Transit Point by its alias, shows it as
+  **Transit Point** under Surface & routing, and shows no caller: the record names none, and its
+  detail points to the Access Point's record of the same trace.
 - `requested_variant` is caller-chosen text: render it as React text only.
 - The Metrics page shows the `$alias` badge for a configured alias only, never for `_base_`.
 
@@ -2970,6 +3238,84 @@ filtered and total counts (`onCountChange`) for the badge, and a tab given `acti
 portals its add button into the tab banner; the Verifiable Trust Agent tab is given none and keeps
 **Add VTA** in its card header.
 
+### Add Trust Registry wizard and registry page
+
+The Add Trust Registry wizard (`/trust-registries/wizard`, `pages/AddTrustRegistryWizardPage.tsx`,
+steps in `components/trust-registry/`) asks on its details step (`wizard-step-details`) for Name
+and Description, then the **Connection Method** (`trust-registry-transport-select`, labels from
+`TRUST_REGISTRY_TRANSPORT_LABELS`), then that method's own fields, then **DID Method**.
+**Connection point invitation (OOB URL)**, the default, shows the required **OOB Invitation URL**;
+**Admin DID** shows **Registry DID** (`trust-registry-registry-did-input`) and **Mediator DID**
+(`trust-registry-mediator-did-input`) instead, each a two-row field that shows a long DID whole and
+takes no line breaks, and each required to be a `did:web` or `did:peer` (`isDid` in `utils/did.ts`,
+then the method), as the gateway requires. A problem shows in
+`trust-registry-details-error`. The create request (`apiClient.createTrustRegistry`) sends only the
+fields of the chosen transport (`createTrustRegistryBody` in
+`components/trust-registry/registryDetails.ts`).
+
+The UI calls the DID the gateway creates for an admin DID registry (`our_did`) **this gateway's
+admin DID**, and labels it **Gateway admin DID** wherever a label is needed; a connection point
+registry's DID stays **Our DID**. No other name is used.
+
+When the create fails, the Connecting step shows its failure view (`wizard-step-connect-failed`)
+with the error (`trust-registry-connect-error`). A `502` or `500` that names the registry it
+stored (`trust_registry_id`, read by `failedTrustRegistryId`) offers **Retry**
+(`trust-registry-connect-retry-button`: `POST /trust-registries/{id}/reconnect`, then the
+registry is read again and the wizard goes on to Complete; it never creates a second registry),
+**Open registry** (`trust-registry-connect-open-button`) and **Back to details** (`wizard-back`),
+which deletes the stored registry first and returns to the form with what was entered; a delete
+that fails shows `trust-registry-connect-delete-error` and stays (a `404` counts as deleted). For an
+admin DID registry whose stored record has `our_did`, the view says the mediator refused the DID
+(`trust-registry-connect-mediator-refused`) and shows the `AdminDidSetup` panel. A failure that
+stored nothing offers only **Back to details**.
+
+The Complete step (`wizard-step-complete`) says "Registry added — waiting for its operator"
+(`trust-registry-complete-heading`, info icon `trust-registry-complete-icon`) while the registry
+is not Connected, and "Trust Registry Added Successfully!" with the green check only once it is.
+For an admin DID registry it shows the `AdminDidSetup` panel, and its primary button **Open
+Registry Page** (`trust-registry-complete-open-button`) leads to Check access; **View All Trust
+Registries** is `trust-registry-complete-list-button`.
+
+The shared `AdminDidSetup` panel (`trust-registry-admin-did-setup`) prints this gateway's admin DID
+once, in a box with a copy button (`trust-registry-admin-did`,
+`trust-registry-admin-did-copy-button`), and asks the registry operator to append it to
+`ADMIN_DIDS` keeping the DIDs already listed (`trust-registry-admin-dids-example`:
+`ADMIN_DIDS=<existing DIDs>,<this DID>`), to list other authorities for it in `ADMIN_AUTHORITIES`
+when this gateway records under authorities other than this DID
+(`trust-registry-admin-authorities-example`:
+`ADMIN_AUTHORITIES={"<this DID>":["did:web:authority.example"]}`), and to restart the registry;
+and says an Explicit Allow mediator must admit the DID too (`trust-registry-admin-did-mediator`).
+The examples name the DID `<this DID>`, so a long DID is never printed twice on a page.
+
+The registry page (`pages/EditTrustRegistryPage.tsx`) shows the **Connection Method**
+(`trust-registry-editor-transport`), hides the OOB URL and shows the Mediator DID for an admin DID
+registry, and shows the status badge (`trust-registry-editor-status`), with "Connected means the
+registry lists this gateway's admin DID" for an admin DID registry. The status badge on every
+trust registry view is the shared `ConnectionStatusBadge`. Until an admin DID registry is
+Connected, the page shows the `AdminDidSetup` panel under the status in place of the Gateway admin
+DID field. `RegistryConnectionActions` (`trust-registry-editor-actions`) follows directly: **Reconnect**
+(`trust-registry-editor-reconnect-button`, Failed or Disconnected), **Check access**
+(`trust-registry-editor-check-access-button`, an admin DID registry with its DID; `POST
+/trust-registries/{id}/check-access`) and **List records** (`trust-registry-editor-ping-button`,
+Connected). The outcome of the last one shows beside them in a `role="status"` region that stays on
+the page (`trust-registry-editor-action-result`): listed or a successful action in the success
+tone, not listed yet in the warning tone, and a refused or failed request in the danger tone,
+never as an error banner at the top of the page. List records, here and on the Registries tab,
+reports the round trip and how many records were listed, and says when the registry holds more
+than one listing reads (`truncated`; `listRecordsMessage`). All of it sits on the page; no dialog.
+
+The issuer editor (`pages/EditIssuerPage.tsx`), for a new issuer with a trust registry selected,
+fills **Authority DID** (`issuer-authority-did-input`) with this gateway's DID, or, for a registry
+reached by admin DID, with that registry's `our_did`, and follows a registry change until the user
+types a value of their own. An issuer created here has no tenant, so the Trust Registry select
+offers only appliance-wide registries (`registryServesTenant`), and of several registries the
+selected DID names it reads the one the gateway writes an issuer's records to (`registryForDid`):
+the issuer's tenant's own before an appliance-wide one, never another tenant's, a Connected one
+first. For an admin DID registry it says the registry accepts records only
+under this gateway's admin DID unless its operator lists other authorities for it in
+`ADMIN_AUTHORITIES` (`issuer-authority-did-admin-hint`), and warns, without blocking Save, when
+another authority is entered (`issuer-authority-did-admin-warning`).
+
 ### Payment Gateways tab
 
 `pages/PaymentGatewaysPage.tsx` (`page-payment-gateways`, sections in
@@ -3001,7 +3347,11 @@ name, description, id and DID.
 root `wizard-add-payment-gateway`) reuses the Connect via OOB step components in
 `components/gateway-add-via-oob/` with payment wording (`AddPaymentGatewayWizardPage/wording.ts`);
 their `wording` props (and ConnectStep's `endpoint` and `title`) default to the gateway
-wizard's, so `/gateways/connect` is unchanged. Steps:
+wizard's, so `/gateways/connect` is unchanged. The details step's optional mediator picker
+(`wizard-oob-acceptor-mediator`, see _Feature flags_) shows here too, to users with
+`mediators.view`, with payment wording (`DETAILS_WORDING`: the default option and the help text
+name agent-pay's mediator and say payment requests arrive only when both mediators relay), and the
+choice goes to `POST /payment-gateways/connect-via-oob` as `acceptor_mediator_id`. Steps:
 
 1. **Enter Details**, then **Connection Point Link**, then **Connect**, which posts to
    `POST /payment-gateways/connect-via-oob` (a 409 says the connection point is already a
@@ -3431,7 +3781,7 @@ Settings → **Admin** → **Feature Flags** is a table of the shared `FeatureFl
   gated: its sidebar entry and `/x402payments` need only
   `payments.view`, so the ledger and the legacy x402/MPP list stay readable with the flag off;
   only its empty state changes, naming the flag instead of the Payment element.
-  Like `mediator_federation`, it is
+  Like `policy_input_capture`, it is
   system-only: a user's own flag overrides never change it, so the UI always matches the gateway,
   which refuses to add a payment gateway while it is off. The gateway turns it on at startup when a
   payment gateway already exists and no operator has set it either way. The Connections permission
@@ -3443,11 +3793,16 @@ Settings → **Admin** → **Feature Flags** is a table of the shared `FeatureFl
   (`policyInputCaptureEnabled`, `usePolicyInputCaptureFlag`), never inline. The gateway checks the
   same system flag: it refuses a listen while the flag is off and stops every listen at the next
   keep-alive check after it is turned off.
-- `mediator_federation` is default off and experimental. On, the Connect via OOB wizard's
-  details step (`gateway-add-via-oob/EnterDetailsStep.tsx`) shows a mediator picker
-  (`wizard-oob-acceptor-mediator`) that lists only mediators with `status === 'active'` and
-  `registered` true, and sends the choice as `acceptor_mediator_id`; the default option
-  sends nothing. When the list is empty it shows `wizard-oob-acceptor-mediator-empty`, and
+- The Connect via OOB wizard's details step
+  (`gateway-add-via-oob/EnterDetailsStep.tsx`) shows a mediator picker
+  (`wizard-oob-acceptor-mediator`) only to users with `mediators.view`, since it reads
+  `/mediators`; without it the picker is hidden and nothing is fetched. The gating is a UI choice:
+  the API accepts `acceptor_mediator_id` from any caller who may connect a gateway. The gateway
+  wizard's help text says modern MCP requests (Fabric stream frames) are not relayed and reach only
+  gateways on the same mediator; the payment wizard's does not, since payment requests are ordinary
+  forwards. It lists only mediators
+  with `status === 'active'` and `registered` true, and sends the choice as
+  `acceptor_mediator_id`; the default option sends nothing. When the list is empty it shows `wizard-oob-acceptor-mediator-empty`, and
   when `/mediators` fails, `wizard-oob-acceptor-mediator-load-error`.
 
 ## Restore from backup
