@@ -216,7 +216,8 @@ changes:
         On a `fabric://` Target or Transit Point destination the gateway removes the agent
         Verifiable Presentation its caller put in the request, in the identity binding or identity
         credential extension of an A2A or AP2 message or in MCP `_meta`, whatever protocol the
-        surface speaks. A body that is not JSON passes unchanged. The peer receives only a
+        surface speaks and whatever the letter case of the key. A body that is not JSON passes
+        unchanged. The peer receives only a
         presentation this gateway signs for it, addressed to the peer's Connection Point DID, when
         it signs one: that needs `inject_vp` (or a Workload Binding) and a resolved inbound
         identity, or a Transit Point with its own `managed_identity`. Otherwise the request

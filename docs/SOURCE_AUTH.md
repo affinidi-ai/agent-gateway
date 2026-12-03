@@ -1790,8 +1790,8 @@ use](#identity-presentation-receiver-and-single-use)).
 
 A request sent over Fabric (a `fabric://` Target or Transit Point destination) never carries a
 presentation its caller put in it. The gateway removes the caller's identity binding and identity
-credential from an A2A or AP2 message and from MCP `_meta`, whatever protocol the surface speaks,
-and a body that is not JSON passes unchanged. The peer receives only the presentation this gateway
+credential from an A2A or AP2 message and from MCP `_meta`, whatever protocol the surface speaks
+and whatever the letter case of their keys, and a body that is not JSON passes unchanged. The peer receives only the presentation this gateway
 signs for it, addressed to the peer's Connection Point DID. The gateway signs one when `inject_vp`
 is on (or the Target has a Workload Binding) and an identity resolved for the request, or a Transit
 Point has its own `managed_identity`; otherwise the request carries none. A pass-through

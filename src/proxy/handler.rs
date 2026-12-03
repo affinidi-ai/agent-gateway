@@ -18273,16 +18273,18 @@ fn without_unidentified_caller_claims_mcp(
 }
 
 /// Removes from `object` every key that reads as one of `claims` to a
-/// case-folding parser, whatever its spelling.
+/// case-folding parser, whatever its spelling; whether any was there.
 fn remove_claim_keys_in_any_case(
     object: &mut serde_json::Map<String, serde_json::Value>,
     claims: &[&str],
-) {
+) -> bool {
     let folded: Vec<String> = claims
         .iter()
         .map(|claim| crate::mcp::tool_analyzer::fold_case(claim))
         .collect();
+    let before = object.len();
     object.retain(|key, _| !folded.contains(&crate::mcp::tool_analyzer::fold_case(key)));
+    object.len() != before
 }
 
 /// `context` for policy input without the identity proofs and trust-registry
@@ -18320,18 +18322,41 @@ fn remove_from_each_request(
 /// `body_bytes` without the identity proofs its caller put in it, for a request
 /// sent over Fabric, whose receiver reads a presentation from either carrier
 /// by its own protocol: both the MCP `_meta` and the A2A message `metadata`
-/// entries are removed, whatever the sender's protocol. A body that is not
-/// JSON carries nothing the receiver reads and is returned byte for byte.
+/// entries are removed, whatever the sender's protocol, each key in any letter
+/// case. A body that is not JSON carries nothing the receiver reads and is
+/// returned byte for byte.
 pub(crate) fn strip_caller_presentations_for_fabric(body_bytes: &bytes::Bytes) -> bytes::Bytes {
     let Ok(mut body) = serde_json::from_slice::<serde_json::Value>(body_bytes) else {
         return body_bytes.clone();
     };
-    if !remove_from_each_request(&mut body, remove_caller_identity_proofs) {
+    if !remove_from_each_request(&mut body, remove_caller_identity_proofs_in_any_case) {
         return body_bytes.clone();
     }
     serde_json::to_vec(&body)
         .map(bytes::Bytes::from)
         .unwrap_or_default()
+}
+
+/// Remove the caller identity proofs, and their MCP aliases, in any letter
+/// case from one JSON-RPC request's MCP `_meta` objects and A2A and AP2
+/// message `metadata`, whatever its protocol; whether any was there.
+fn remove_caller_identity_proofs_in_any_case(request: &mut serde_json::Value) -> bool {
+    let keys = caller_identity_proof_keys(&CALLER_IDENTITY_PROOFS);
+    let message_metadata = crate::a2a::extensions::MESSAGE_POINTERS.map(|pointer| format!("{pointer}/metadata"));
+    ["/_meta", "/params/_meta", "/result/_meta"]
+        .into_iter()
+        .chain(
+            message_metadata
+                .iter()
+                .map(String::as_str),
+        )
+        .fold(false, |removed, pointer| {
+            request
+                .pointer_mut(pointer)
+                .and_then(serde_json::Value::as_object_mut)
+                .is_some_and(|object| remove_claim_keys_in_any_case(object, &keys))
+                | removed
+        })
 }
 
 /// Remove the caller identity proofs from one JSON-RPC request, from both the
@@ -29353,6 +29378,28 @@ mod fabric_send_tests {
                 "{stripped}"
             );
         }
+    }
+
+    #[test]
+    fn the_fabric_strip_removes_a_presentation_whatever_the_letter_case_of_its_key() {
+        let upper = crate::config::AFFINIDI_AGENT_IDENTITY_CREDENTIAL_EXTENSION.to_uppercase();
+        let body = json!([
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "echo", "_meta": {
+                upper.as_str(): {"verifiablePresentation": "caller-mcp-presentation"},
+                "x-other": {"kept": true}
+            }}},
+            {"jsonrpc": "2.0", "id": 2, "method": "message/send", "params": {"message": {"metadata": {
+                upper.as_str(): {"verifiablePresentation": "caller-a2a-presentation"},
+                "x-other": {"kept": true}
+            }}}}
+        ]);
+        let body = axum::body::Bytes::from(body.to_string());
+
+        let stripped: serde_json::Value =
+            serde_json::from_slice(&super::strip_caller_presentations_for_fabric(&body)).unwrap();
+
+        assert_eq!(stripped[0]["params"]["_meta"], json!({"x-other": {"kept": true}}));
+        assert_eq!(stripped[1]["params"]["message"]["metadata"], json!({"x-other": {"kept": true}}));
     }
 
     /// Gives `peer`'s surface a managed agent read from the request's
