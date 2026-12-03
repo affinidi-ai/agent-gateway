@@ -233,7 +233,7 @@ already `"off"`; it may choose any other level. See
 | --- | --- | --- |
 | Policy definitions, Agent Surfaces, MCP Proxies, A2A Proxies | Yes | No, including surface `PATCH` and variant writes |
 | `/v1/policy-assignments` | Yes | No |
-| JWT verification strategies, Secrets, Certificates, Credential Providers, STS clients, Mediators, Authorities, Issuers, Trust Registries, Surface Templates | Yes | No, `403` on update and delete, issuer trust-registry registration retry, and trust registry reconnect |
+| JWT verification strategies, Secrets, Certificates, Credential Providers, STS clients, Mediators, Authorities, Issuers, Trust Registries, Surface Templates | Yes | No, `403` on update and delete, issuer trust-registry registration retry, and trust registry reconnect and access check |
 | API keys of a global Agent Surface | List and read | No, `403` on create, revoke, rotate, and delete |
 | Appliance-wide Gateway records (peer gateways) | Yes | No, `403` on update, exposure, policy, delete, issuer, and `POST /v1/gateways/{id}/approve` |
 | Integrations, their endpoints and event sets (`/v1/integrations`) | No, `403` | No, `403`; integrations describe the whole appliance, so a tenant or resource-scoped PAT can neither read nor change them, and none can be given a tenant owner |
@@ -467,8 +467,12 @@ Resource-scoped PAT routing is fail-closed for unknown nested tenant-resource
 paths: only an audited allowlist of handler-enforced actions may proceed. The surface
 `agent-card` and `agent-card/refresh` actions are on it and check the surface id against the PAT
 pattern. Mediator
-trust-ping, Issuer Trust Registry retry, and Trust Registry record-list/reconnect
-enforce owning-record tenancy plus canonical scope; Trust Registry
+trust-ping, Issuer Trust Registry retry, and Trust Registry record-list/reconnect/check-access
+enforce owning-record tenancy plus canonical scope, and record-list and check-access then talk
+over that registry's own connection, never another one serving the same registry DID; an
+Issuer's records go only to a registry of its own tenant, else an appliance-wide one, and so do a
+surface's recognition queries, Trust Checks, Trust Recorder writes and published names, by the
+surface's tenant, and an STS client's Trust Checks, by the client's; Trust Registry
 list/get/action routes also carry explicit feature guards. Tenant-ownership
 impact reads filter the root and every graph edge by tenant/scope, and
 resource-scoped PATs cannot reassign ownership. A surface that signs through the appliance's own

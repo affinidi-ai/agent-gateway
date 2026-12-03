@@ -635,6 +635,7 @@ const trustRegistries: TrustRegistry[] = [
         id: FIXTURE_ID.trustRegistry,
         name: `${LONG_NAME} Trust Registry`,
         description: LONG_DESCRIPTION,
+        transport: 'connection_point',
         oob_url: `https://registry.${DOMAIN}/oob/invitations/procurement-trust-network-0001`,
         registry_did: `did:web:registry.${DOMAIN}:ecosystems:procurement-trust-network`,
         connection_status: 'connected',

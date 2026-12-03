@@ -165,7 +165,7 @@ fn is_handler_enforced_nested_action(
             | (ResourceKind::Mediators, ["trust-ping"])
             | (ResourceKind::Issuers, ["register-trust-registry"])
             | (ResourceKind::Integrations, ["trigger"])
-            | (ResourceKind::TrustRegistries, ["list-records" | "reconnect"])
+            | (ResourceKind::TrustRegistries, ["list-records" | "reconnect" | "check-access"])
     )
 }
 
@@ -270,6 +270,13 @@ mod tests {
         );
         assert_eq!(
             classify_resource_path("/v1/trust-registries/id/reconnect"),
+            PathScope::EnforceId {
+                kind: ResourceKind::TrustRegistries,
+                id: "id".into(),
+            }
+        );
+        assert_eq!(
+            classify_resource_path("/v1/trust-registries/id/check-access"),
             PathScope::EnforceId {
                 kind: ResourceKind::TrustRegistries,
                 id: "id".into(),

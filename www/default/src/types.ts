@@ -908,7 +908,7 @@ export interface TruncateLogsResult {
 }
 
 // Trust Registry Types
-export type TrustRegistryStatus = 'active' | 'inactive' | 'pending';
+export type TrustRegistryStatus = 'active' | 'disabled';
 export type TrustRegistryConnectionStatus =
   | 'connecting'
   | 'awaiting_approval'
@@ -916,18 +916,52 @@ export type TrustRegistryConnectionStatus =
   | 'disconnected'
   | 'failed';
 
+export type TrustRegistryTransport = 'connection_point' | 'admin_did';
+
 export interface TrustRegistry {
   id: string;
+  /** The tenant that owns the registry; absent on an appliance-wide one. */
+  tenant_id?: string;
   name: string;
   description?: string;
+  transport: TrustRegistryTransport;
   oob_url: string;
   our_did?: string;
   registry_did?: string;
   main_did?: string;
+  mediator_did?: string;
   connection_status: TrustRegistryConnectionStatus;
   status: TrustRegistryStatus;
   created_at: string;
   updated_at: string;
+}
+
+/** `POST /trust-registries`: the OOB URL for a connection point, the registry and mediator DIDs for an admin DID. */
+export type CreateTrustRegistryRequest = {
+  name: string;
+  description: string;
+  did_method: string;
+} & (
+  | { transport: 'connection_point'; oob_url: string }
+  | { transport: 'admin_did'; registry_did: string; mediator_did: string }
+);
+
+export interface TrustRegistryRecord {
+  authority_id: string;
+  entity_id: string;
+  action: string;
+  resource: string;
+  authorized?: boolean;
+  recognized?: boolean;
+  context?: unknown;
+}
+
+/** `POST /trust-registries/{id}/list-records`: `truncated` when the registry holds more than one listing reads. */
+export interface TrustRegistryRecordsListing {
+  count: number;
+  records: TrustRegistryRecord[];
+  round_trip_ms: number;
+  truncated: boolean;
 }
 
 // Predefined Trust Check TRQP queries — mirrors backend

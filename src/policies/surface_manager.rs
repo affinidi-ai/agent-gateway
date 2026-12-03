@@ -1223,6 +1223,7 @@ impl SurfacePolicyManager {
                 Ok(crate::policies::PolicyDecision {
                     allow: false,
                     reason: Some("No policy engine loaded for channel".to_string()),
+                    authored_reason: None,
                 })
             })
     }
@@ -1285,6 +1286,7 @@ impl SurfacePolicyManager {
                 Ok(crate::policies::PolicyDecision {
                     allow: false,
                     reason: Some("No inbound policy engine loaded for surface".to_string()),
+                    authored_reason: None,
                 })
             })
     }

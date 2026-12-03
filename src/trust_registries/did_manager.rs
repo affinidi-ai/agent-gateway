@@ -785,6 +785,9 @@ mod tests {
         .expect("Failed to generate webvh identity");
 
         assert!(did.starts_with("did:webvh:"), "DID must start with did:webvh:, got: {}", did);
+        let signer = crate::trust_registries::transport::AdminDidSigner::from_secrets(&did, &secrets)
+            .expect("a did:webvh identity signs Trust Tasks as an admin DID");
+        assert!(format!("{signer:?}").contains(&format!("{did}#key-1")), "{signer:?}");
         assert!(
             did.contains(":trust-registries:test-tr-webvh"),
             "DID must contain trust-registries path, got: {}",

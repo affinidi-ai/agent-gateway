@@ -238,8 +238,9 @@ uses on its caller leg (`StsClient.trust_check_list`, validated on the admin API
 via the shared `validate_trust_check_list` — unique ids and per-element
 `validate()`). Immediately **before** the policy gate, the list
 is evaluated over TRQP via `run_trust_check_stage` (caller leg, over a
-`TrqpListenerClient`) and the verdict is merged into the OPA input at
-`input.trust_check_results.caller[]`, so the gateway policy can allow/deny on a
+`TrqpListenerClient` scoped to the client's tenant, so a check naming another
+tenant's trust registry answers as unreachable) and the verdict is merged into
+the OPA input at `input.trust_check_results.caller[]`, so the gateway policy can allow/deny on a
 recognition/authorization result. Element template strings resolve against the
 issuance input (`{{ input.sts.* }}`). Like the proxy pipeline, the stage never
 denies — OPA decides. The checker is a port (`StsTrustChecker`); production wraps

@@ -147,10 +147,45 @@ describe('workload-binding config converters', () => {
       expect(errs[0].message).toMatch(/blank/i);
     });
 
-    it('rejects nested path syntax', () => {
-      const errs = validateWorkloadBinding(base(['profile.email']));
+    it('accepts claim paths and claim names that contain dots', () => {
+      expect(
+        validateWorkloadBinding(
+          base(['realm_access.roles', 'profile.email', 'https://tenant.eu.auth.example.com/roles'])
+        )
+      ).toEqual([]);
+    });
+
+    it.each(['realm_access..roles', '.roles', 'realm_access.'])(
+      'rejects the claim path %s with an empty segment',
+      entry => {
+        const errs = validateWorkloadBinding(base([entry]));
+        expect(errs).toHaveLength(1);
+        expect(errs[0].message).toBe(`Caller field '${entry}' has an empty path segment`);
+      }
+    );
+
+    it('rejects a caller field over 128 characters', () => {
+      expect(validateWorkloadBinding(base(['a'.repeat(128)]))).toEqual([]);
+      const errs = validateWorkloadBinding(base(['a'.repeat(128) + 'b'.repeat(5000)]));
       expect(errs).toHaveLength(1);
-      expect(errs[0].message).toMatch(/nested path/i);
+      expect(errs[0].message).toBe(
+        `Caller field '${'a'.repeat(128)}…' is longer than 128 characters`
+      );
+    });
+
+    it.each(['realm_access. roles', 'realm_access .roles'])(
+      'rejects the claim path %s with whitespace around a segment',
+      entry => {
+        const errs = validateWorkloadBinding(base([entry]));
+        expect(errs).toHaveLength(1);
+        expect(errs[0].message).toBe(
+          `Caller field '${entry}' has whitespace around a path segment`
+        );
+      }
+    );
+
+    it('accepts whitespace inside a claim name and around the whole entry, which Save trims', () => {
+      expect(validateWorkloadBinding(base(['display name', ' sub ']))).toEqual([]);
     });
 
     it('rejects duplicate caller fields', () => {

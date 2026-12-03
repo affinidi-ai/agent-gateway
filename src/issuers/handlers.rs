@@ -10,7 +10,7 @@ use crate::authorities::AuthorityStore;
 use crate::tenancy::{
     PatTenantContext, ResourceKind, can_access, can_mutate, scope_allows_resource, tenant_for_create,
 };
-use crate::trust_registries::communication::TrustRegistryListenerManager;
+use crate::trust_registries::communication::{RegistryAddress, TrustRegistryError, TrustRegistryListenerManager};
 use crate::trust_registries::types::TrAdminRecordRequest;
 
 #[derive(Debug, Deserialize)]
@@ -302,10 +302,7 @@ pub async fn create_issuer<S: IssuerStore>(
                 },
             ];
 
-            match manager
-                .create_records(tr_did, &records)
-                .await
-            {
+            match create_issuer_records(manager, tr_did, issuer.tenant_id.as_deref(), &records).await {
                 Ok(_) => {
                     info!(
                         did = %issuer.did,
@@ -485,10 +482,7 @@ pub async fn delete_issuer<S: IssuerStore>(
             },
         ];
 
-        match manager
-            .delete_records(tr_did, &records)
-            .await
-        {
+        match delete_issuer_records(manager, tr_did, issuer.tenant_id.as_deref(), &records).await {
             Ok(_) => {
                 info!(
                     did = %issuer.did,
@@ -597,10 +591,7 @@ pub async fn retry_issuer_tr_registration<S: IssuerStore>(
         },
     ];
 
-    let registered = match manager
-        .create_records(tr_did, &records)
-        .await
-    {
+    let registered = match create_issuer_records(manager, tr_did, issuer.tenant_id.as_deref(), &records).await {
         Ok(_) => {
             info!(
                 issuer_id = %id,
@@ -987,6 +978,63 @@ pub async fn migrate_issuers_to_webvh<S: IssuerStore>(
     Ok(Json(MigrateIssuerWebvhResponse { migrated, skipped, errors }))
 }
 
+/// The stored registry `tr_did` names for an issuer of `tenant_id`: the
+/// tenant's own, else an appliance-wide one. Records are written over that
+/// registry's own connection, never over another tenant's.
+async fn issuer_registry(
+    manager: &TrustRegistryListenerManager,
+    tr_did: &str,
+    tenant_id: Option<&str>,
+) -> Result<String, TrustRegistryError> {
+    manager
+        .stored_registry_id_for(tr_did, tenant_id)
+        .await?
+        .ok_or_else(|| TrustRegistryError::NotFound(format!("no trust registry {tr_did} that this issuer may use")))
+}
+
+/// Write each of an issuer's records, in order. A record the registry already
+/// holds counts as written, so a registration that stopped part way is
+/// completed by the next attempt.
+async fn create_issuer_records(
+    manager: &TrustRegistryListenerManager,
+    tr_did: &str,
+    tenant_id: Option<&str>,
+    records: &[TrAdminRecordRequest],
+) -> Result<(), TrustRegistryError> {
+    let registry = issuer_registry(manager, tr_did, tenant_id).await?;
+    for record in records {
+        match manager
+            .create_record(RegistryAddress::Stored(&registry), record)
+            .await
+        {
+            Ok(_) => {}
+            Err(e) if e.is_conflict() => {
+                info!(
+                    trust_registry_did = %tr_did,
+                    entity_id = %record.entity_id,
+                    record_type = %record.record_type,
+                    "The trust registry already holds this issuer record"
+                );
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+async fn delete_issuer_records(
+    manager: &TrustRegistryListenerManager,
+    tr_did: &str,
+    tenant_id: Option<&str>,
+    records: &[TrAdminRecordRequest],
+) -> Result<(), TrustRegistryError> {
+    let registry = issuer_registry(manager, tr_did, tenant_id).await?;
+    manager
+        .delete_records(RegistryAddress::Stored(&registry), records)
+        .await
+        .map(|_| ())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1016,6 +1064,224 @@ mod tests {
         assert!(issuer_allowed(&issuer, &Some(Extension(context.clone())), &Some(Extension(scope.clone()))));
         issuer.tenant_id = Some("tenant-b".into());
         assert!(!issuer_allowed(&issuer, &Some(Extension(context)), &Some(Extension(scope))));
+    }
+
+    #[tokio::test]
+    async fn an_issuers_records_never_go_to_another_tenants_registry() {
+        use crate::trust_registries::TrustRegistryStore;
+        use crate::trust_registries::test_builds;
+        use crate::trust_registries::types::{TrustRegistry, TrustRegistryConnectionStatus};
+
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(
+            crate::trust_registries::FileSystemTrustRegistryStore::new(dir.path().join("records"))
+                .await
+                .unwrap(),
+        );
+        let mut registry = TrustRegistry::from_setup(
+            "Registry".into(),
+            String::new(),
+            crate::trust_registries::transport::RegistrySetup::AdminDid {
+                registry_did: "did:example:issuer-tenant-registry".into(),
+                mediator_did: "did:example:mediator".into(),
+            },
+            crate::trust_registries::did_manager::DidMethod::Peer,
+        );
+        registry.tenant_id = Some("tenant-b".into());
+        registry.our_did = Some(format!("did:example:gateway-{}", registry.id));
+        registry.connection_status = TrustRegistryConnectionStatus::Connected;
+        store
+            .create(&registry)
+            .await
+            .unwrap();
+        let manager = TrustRegistryListenerManager::with_retry_policy(
+            "example.com".into(),
+            dir.path().join("keys"),
+            None,
+            crate::comm::connection_health::ReconnectPolicy::default(),
+        );
+        manager
+            .set_store(store.clone())
+            .await;
+        test_builds::install(&registry.id, vec![test_builds::Outcome::Connect]);
+        test_builds::script_replies(
+            &registry.id,
+            vec![(
+                crate::trust_registries::transport::TRUST_TASK_ENVELOPE,
+                serde_json::json!({
+                    "type": "https://trusttasks.org/spec/registry/record/put/0.3#response",
+                    "payload": { "ok": true },
+                }),
+            )],
+        );
+        let records = vec![TrAdminRecordRequest {
+            authority_id: "did:example:authority".into(),
+            entity_id: "did:example:issuer".into(),
+            action: "is".into(),
+            resource: "issuer".into(),
+            record_type: "recognition".into(),
+            authorized: true,
+            recognized: true,
+            context: None,
+        }];
+
+        let refused =
+            create_issuer_records(&manager, "did:example:issuer-tenant-registry", Some("tenant-a"), &records).await;
+        assert!(matches!(refused, Err(TrustRegistryError::NotFound(_))), "{refused:?}");
+        assert!(test_builds::sent(&registry.id).is_empty(), "nothing is sent to another tenant's registry");
+
+        create_issuer_records(&manager, "did:example:issuer-tenant-registry", Some("tenant-b"), &records)
+            .await
+            .expect("the issuer's own tenant's registry takes the record");
+        let sent = test_builds::sent(&registry.id);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].body["type"], "https://trusttasks.org/spec/registry/record/put/0.3");
+    }
+
+    #[tokio::test]
+    async fn a_registration_that_stopped_part_way_is_completed_by_the_next_attempt() {
+        use crate::trust_registries::TrustRegistryStore;
+        use crate::trust_registries::test_builds;
+        use crate::trust_registries::transport::{PUT_ALREADY_EXISTS, RegistrySetup, TRUST_TASK_ENVELOPE};
+        use crate::trust_registries::types::{TrustRegistry, TrustRegistryConnectionStatus};
+
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(
+            crate::trust_registries::FileSystemTrustRegistryStore::new(dir.path().join("records"))
+                .await
+                .unwrap(),
+        );
+        let mut registry = TrustRegistry::from_setup(
+            "Registry".into(),
+            String::new(),
+            RegistrySetup::AdminDid {
+                registry_did: "did:example:partly-registered".into(),
+                mediator_did: "did:example:mediator".into(),
+            },
+            crate::trust_registries::did_manager::DidMethod::Peer,
+        );
+        registry.our_did = Some(format!("did:example:gateway-{}", registry.id));
+        registry.connection_status = TrustRegistryConnectionStatus::Connected;
+        store
+            .create(&registry)
+            .await
+            .unwrap();
+        let manager = TrustRegistryListenerManager::with_retry_policy(
+            "example.com".into(),
+            dir.path().join("keys"),
+            None,
+            crate::comm::connection_health::ReconnectPolicy::default(),
+        );
+        manager
+            .set_store(store.clone())
+            .await;
+        test_builds::install(&registry.id, vec![test_builds::Outcome::Connect]);
+        test_builds::script_replies(
+            &registry.id,
+            vec![
+                (
+                    TRUST_TASK_ENVELOPE,
+                    serde_json::json!({
+                        "id": "urn:uuid:00000000-0000-4000-8000-000000000010",
+                        "type": "https://trusttasks.org/spec/trust-task-error/0.6",
+                        "payload": { "code": PUT_ALREADY_EXISTS, "message": "record exists", "retryable": false },
+                    }),
+                ),
+                (
+                    TRUST_TASK_ENVELOPE,
+                    serde_json::json!({
+                        "type": "https://trusttasks.org/spec/registry/record/put/0.3#response",
+                        "payload": { "ok": true },
+                    }),
+                ),
+            ],
+        );
+        let record = |action: &str, record_type: &str| TrAdminRecordRequest {
+            authority_id: "did:example:authority".into(),
+            entity_id: "did:example:issuer".into(),
+            action: action.into(),
+            resource: "issuer".into(),
+            record_type: record_type.into(),
+            authorized: true,
+            recognized: true,
+            context: None,
+        };
+        let records = vec![record("is", "recognition"), record("register", "authorization")];
+
+        create_issuer_records(&manager, "did:example:partly-registered", None, &records)
+            .await
+            .expect("a record the registry already holds counts as written");
+
+        let sent = test_builds::sent(&registry.id);
+        assert_eq!(sent.len(), 2, "the record written last time is skipped, not the rest");
+        assert_eq!(sent[1].body["payload"]["record"]["action"], "register");
+    }
+
+    #[tokio::test]
+    async fn a_registration_refused_for_another_reason_stops_at_that_record() {
+        use crate::trust_registries::TrustRegistryStore;
+        use crate::trust_registries::test_builds;
+        use crate::trust_registries::transport::{RegistrySetup, TRUST_TASK_ENVELOPE};
+        use crate::trust_registries::types::{TrustRegistry, TrustRegistryConnectionStatus};
+
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(
+            crate::trust_registries::FileSystemTrustRegistryStore::new(dir.path().join("records"))
+                .await
+                .unwrap(),
+        );
+        let mut registry = TrustRegistry::from_setup(
+            "Registry".into(),
+            String::new(),
+            RegistrySetup::AdminDid {
+                registry_did: "did:example:refusing-registry".into(),
+                mediator_did: "did:example:mediator".into(),
+            },
+            crate::trust_registries::did_manager::DidMethod::Peer,
+        );
+        registry.our_did = Some(format!("did:example:gateway-{}", registry.id));
+        registry.connection_status = TrustRegistryConnectionStatus::Connected;
+        store
+            .create(&registry)
+            .await
+            .unwrap();
+        let manager = TrustRegistryListenerManager::with_retry_policy(
+            "example.com".into(),
+            dir.path().join("keys"),
+            None,
+            crate::comm::connection_health::ReconnectPolicy::default(),
+        );
+        manager
+            .set_store(store.clone())
+            .await;
+        test_builds::install(&registry.id, vec![test_builds::Outcome::Connect]);
+        test_builds::script_replies(
+            &registry.id,
+            vec![(
+                TRUST_TASK_ENVELOPE,
+                serde_json::json!({
+                    "id": "urn:uuid:00000000-0000-4000-8000-000000000011",
+                    "type": "https://trusttasks.org/spec/trust-task-error/0.6",
+                    "payload": { "code": "permissionDenied", "message": "not an admin DID", "retryable": false },
+                }),
+            )],
+        );
+        let record = TrAdminRecordRequest {
+            authority_id: "did:example:authority".into(),
+            entity_id: "did:example:issuer".into(),
+            action: "is".into(),
+            resource: "issuer".into(),
+            record_type: "recognition".into(),
+            authorized: true,
+            recognized: true,
+            context: None,
+        };
+
+        let refused =
+            create_issuer_records(&manager, "did:example:refusing-registry", None, &[record.clone(), record]).await;
+
+        assert!(matches!(&refused, Err(e) if e.is_permission_denied()), "{refused:?}");
+        assert_eq!(test_builds::sent(&registry.id).len(), 1, "nothing is written after a refusal");
     }
 
     async fn test_store() -> (FileSystemIssuerStore, TempDir) {

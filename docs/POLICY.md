@@ -21,10 +21,45 @@ gateway deny is final. Using the wrong package name fails closed.
 There are exactly two policy planes — **Gateway** (appliance-to-appliance) and
 **Agent Surface**. Legacy `package channel.policy` is auto-migrated to
 `surface.policy` at boot. Deny reason: `data.surface.policy.deny_reason` /
-`data.gateway.policy.deny_reason`. A Transit Point's own policy and a Fabric receive refusal
-send their deny reason to the caller, so it must not include data from `input`. A gateway
-policy may also define `data.gateway.policy.caller_deny`, evaluated once the caller's identity
-is resolved; see [Gateway caller rule](#gateway-caller-rule).
+`data.gateway.policy.deny_reason`. A Transit Point's own policy and a surface policy refusing a
+request reached over Fabric send their deny reason to the caller, so it must not include `input`
+data the caller should not see. A gateway policy's `deny_reason` never reaches a caller, on the
+direct path or over Fabric; it is recorded in the audit only. A gateway policy may also define
+`data.gateway.policy.caller_deny`, evaluated once the caller's identity is resolved; see
+[Gateway caller rule](#gateway-caller-rule).
+
+On Fabric receive, a gateway-level (appliance-wide or per-gateway) or surface policy that refuses
+a single JSON-RPC request on an MCP surface answers it with an MCP error under the request's id,
+which the sending gateway relays to its caller on the legacy and modern (`2026-07-28`) paths
+alike. A `tools/call`, with or without `"jsonrpc": "2.0"`, gets the tool policy error (`200`,
+`-32001`, `Tool '<name>' is not allowed by policy`); any other method gets `403` with `-32001`
+and `Request blocked by appliance-wide policy`, `Request blocked by gateway policy` or `Agent
+trust policy denied the request`. An id that is not a string or an integer is answered as
+`null` (a `2026-07-28` request with such an id is refused at admission, before policy). A JSON-RPC
+notification, a `tools/call` included, gets `403` and an error with no id, as an HTTP transport
+answers a notification it does not accept. On a surface with MCP tool policies, a `tools/call`
+notification that gateway policy and the caller rule allow is refused before the surface policy
+runs, with `400` and a `-32600` error with no id, since a tool call needs an id to be checked and
+answered; any other notification passes the tool policies, as on direct requests, and reaches the
+surface policy and, once allowed, the Target. These notification answers reach only a peer
+that sends a notification over Fabric. This gateway's own callers never see them: a notification
+sent over HTTP to an MCP surface with a `fabric://` Target, at any protocol revision, is answered
+`204` by the sending gateway and never crosses Fabric, and one sent on a Legacy SSE session is
+forwarded but gets no session message, only the `202` the session answers every notification
+with. A `tools/call` without `"jsonrpc": "2.0"` and
+without an id is not a notification and gets `null`. A surface policy's message is followed by
+`: <deny_reason>` when the policy itself sets one; a surface policy that sets none, defines no
+`allow` or has no engine loaded adds nothing, though the gateway still records its own reason for
+the decision. A gateway-level refusal (appliance-wide or per-gateway, the [gateway caller
+rule](#gateway-caller-rule) included) adds no reason, as on direct requests. The appliance-wide
+Agent Surface plane adds no reason over Fabric, while a direct `tools/call` it refuses carries
+the plane's text after the tool error. The gateway records its own text and a gateway policy's
+`deny_reason` in the audit only. A policy that could not be evaluated adds nothing. Any other request refused by
+policy on Fabric receive (any request on an A2A or AP2 surface, a `tools/call` included, or an MCP
+object that is neither a JSON-RPC request nor a `tools/call`) gets a `403` with the message
+alone, except that a surface policy's `403` also carries its deny reason. An MCP batch or a body
+that is not JSON never reaches policy: admission refuses it first (`422` `batch_not_supported`
+for a legacy batch).
 
 A surface's own policy is skipped only for a public discovery read: a `GET` or `HEAD` of a path
 ending in `/agent-card.json`, `/agent.json`, `/.well-known/agent-card`, `/.well-known/ucp` or
@@ -325,7 +360,9 @@ every plane's global assignments (`global_policies/global.json`). `GET
 `src/trust_registry_verification/` runs TRQP queries per-leg, with results at
 `input.trust_check_results.{caller|target|managed_agent}`. The stage never denies — OPA decides.
 Discovery paths bypass the caller-leg check. See the source for error codes and
-template syntax.
+template syntax. A query goes over the connection of the trust registry it names by id, and
+only when that registry is the surface's tenant's own or an appliance-wide one; a query naming
+another tenant's registry answers as `TRUST_REGISTRY_UNREACHABLE`.
 
 ![Trust Check flow: inbound request, extract metadata, TRQP query, trust registry, then OPA policy decides](assets/diagrams/trust-check-flow.png)
 
@@ -760,7 +797,10 @@ absent on both legs; match such a DID by `did`. Both carry how the DID was estab
 | `input.extension_identity.verified`, `input.agent.did_verified` | `true` / `false` | Boolean projection: everything but `unverified` is verified. |
 
 `input.agent.trust_verification` is `true` when every Trust Registry recognition query for
-`input.agent.did` passed, `false` when one did not, and absent without Trust Registry data. On
+`input.agent.did` passed, `false` when one did not, and absent without Trust Registry data. The
+queries go to the registry the trust-registry extension names, among the surface's tenant's
+registries, else an appliance-wide one, else over a temporary connection; never over another
+tenant's registry connection. On
 the caller leg, `input.agent.did` and the Trust Registry fields beside it come from the request
 body's trust-registry extension, so a policy that requires the caller to be recognised also
 requires `input.agent.did_verified == true`: the recognised DID is then the caller identity the
@@ -890,8 +930,9 @@ block. A caller-rule deny is final: no
 surface policy runs. The caller gets the same answer as for a gateway deny: `403` with the
 detail `Request blocked by gateway policy`, or `Request blocked by appliance-wide policy` when an
 appliance-wide caller rule refused it, never the reasons. On Fabric receive the sending gateway
-gets the same refusal as for a gateway deny on that path. A public discovery read skips the
-caller rule, as it skips surface policy; an appliance-wide gateway `allow` still judges it.
+gets the same refusal as for a gateway deny on that path (an MCP error on an MCP surface), with
+no reason. A public discovery read skips the caller rule, as it skips surface policy; an
+appliance-wide gateway `allow` still judges it.
 
 Caller-rule decisions are recorded like gateway decisions, with scope `gateway`, plus
 `stage: "caller"` on the `policy_decision` record and `policy_stage` on the `policy_audit`
@@ -980,8 +1021,15 @@ answer from an HTTP, MCP Proxy or `a2a-proxy://` Target, including one an MCP Ta
 through a Legacy SSE session, whether the request came in directly or over Fabric. A surface
 whose Target is `fabric://` runs its own response policy on the answer the peer gateway sends
 back, so that answer meets the response policies of both surfaces: the receiving surface's on
-the peer and the sending surface's here. On an `a2a-proxy://` Target it checks a successful
-answer only; the proxy's own JSON-RPC errors pass unchecked. On a modern MCP response it checks
+the peer and the sending surface's here. When the receiving surface's response policy refuses
+the answer to a single JSON-RPC request on an MCP surface reached over Fabric, the peer gets
+`403` with a `-32001` error under the request's id (no id for a notification), message `Response
+blocked` and `data.code` `response_policy_denied`, which the sending gateway relays on the legacy
+and modern paths alike. A modern result the Target answered as an event stream has already sent
+its status, so its refusal ends the stream instead, and an MCP Proxy Target keeps its own refusal
+(below). Any other refused answer gets the `403` `response_policy_denied` body. On an
+`a2a-proxy://` Target it checks a successful answer only; the proxy's own JSON-RPC errors pass
+unchecked. On a modern MCP response it checks
 the complete result only; notifications sent before it, JSON-RPC errors, `input_required` and
 other result types are not checked. A direct legacy MCP answer the Target streams as an event
 stream, other than a `tools/list` answer, is passed through to the caller unchecked; over Fabric
@@ -1031,8 +1079,8 @@ a policy that denies by default refuses them with its own `403`. Such a policy s
 captured for the answer. A denied answer is refused with `403 response_policy_denied`,
 or, on an MCP Proxy Target, with a JSON-RPC `-32000` error that carries the deny reason. A
 denied modern MCP result ends its stream when the Target answered with an event stream, and is
-refused with `502` when it answered with a single JSON response. Without a policy manager to
-evaluate it with, a buffered answer goes back unchecked, logged at error level and recorded as an
+refused with `502` when it answered with a single JSON response, except on Fabric receive, where
+that JSON answer gets the `403` MCP error above. Without a policy manager to evaluate it with, a buffered answer goes back unchecked, logged at error level and recorded as an
 `error` decision (`no_policy_manager`); unlike every other `error` decision, this one means the
 answer was delivered. On a request received over Fabric `input.caller.did` is
 set only when a presentation from one of the peer's connection issuers carried it, and
@@ -1066,7 +1114,7 @@ keep the rule in the Transit Point's own `response_policy`.
 | | `fabric-presentation`, `fabric-asserted` | For a `fabric_peer` caller: the DID came from a presentation one of the connection's issuers signed, or from anything else the peer sent (or the request names no DID). |
 | `input.transit.caller.user_identity_hash` | lowercase hex SHA-256 | The caller's [identity hash](CREDENTIAL_DELEGATION.md#the-callers-identity-hash) the Access Point computed: the source-auth method, its issuer, the surface's tenant and the principal (for a JWT the value of its strategy's [`principal_claim`](SOURCE_AUTH.md#which-claim-names-a-jwt-caller), `sub` by default, with the claim's name when it is not `sub`; the API key name, DID or mTLS principal). The same subject verified by another method, issuer or tenant has another hash. For a `fabric_peer` caller it is the caller the receiving surface verified on the Fabric request, the same value for the same credential as on its Access Point. Present only when `verified`, and absent for a JWT without a non-empty string in its strategy's principal claim. |
 | `input.transit.caller.did` | DID | The caller DID an Access Point's transit token carries. Always asserted, even when `verified` is `true`: `verified` is about the principal behind `user_identity_hash`, not this DID. Never present for a `fabric_peer` caller, whose DID is in `fabric.caller_did`. Absent when the token has none. |
-| `input.transit.caller.fields` | object | The caller claims this Transit Point allowlists, verbatim: its enabled `workload_binding.caller_context_fields` with `caller_source: transit_token`, taken from the caller's verified JWT claims on the Access Point, or, for a `fabric_peer` caller, on the receiving surface. The token carries the claims every Transit Point of the surface allowlists, but each Transit Point's policy sees only its own. Absent unless the caller is `verified` and the Transit Point allowlists a claim the token carries. |
+| `input.transit.caller.fields` | object | The caller claims this Transit Point allowlists, verbatim: its enabled `workload_binding.caller_context_fields` with `caller_source: transit_token`, taken from the caller's verified JWT claims on the Access Point, or, for a `fabric_peer` caller, on the receiving surface. Each is keyed by its entry as written, so a claim path is read as `input.transit.caller.fields["realm_access.roles"]` (see [`SOURCE_AUTH.md`](SOURCE_AUTH.md#workload-binding-caller-claims)). The token carries the claims every Transit Point of the surface allowlists, but each Transit Point's policy sees only its own. Absent unless the caller is `verified` and the Transit Point allowlists a claim the token carries. |
 | `input.transit.caller.fabric` | object | Present for a `fabric_peer` caller, whose transit token was issued for a request that arrived over Fabric: `peer_gateway_id` (the sending gateway's Remote gateway record), `peer_issuer_did` (its issuer DID, once pairing established it), `hops` (the Fabric crossings the request made) and `caller_did`. The Fabric handshake verified the peer. `caller_did` is present only when a presentation from one of the connection's issuers carried it (`fabric-presentation`), and is still the peer's word, never verified, even beside `verified: true`: any paired gateway can vouch for any DID. To admit a DID one partner vouches for, match it together with `identity_source == "fabric-presentation"` and `fabric.peer_issuer_did`. |
 | `input.transit.client.verification` | `resource_token` | The Transit Point verified the client's resource-server token (`mcp_http.authorization`) on this request. `input.source_auth` carries the same identity with its claims. |
 | | `source_auth` | The Transit Point's own `source_auth` verified the client's API key, JWT or client certificate on this request (see [`SOURCE_AUTH.md`](SOURCE_AUTH.md#transit-point-source-authentication)). `input.source_auth` carries the same identity, with a JWT's claims. |
@@ -1232,6 +1280,35 @@ Every name of the gateway's own host (`localhost`, a `.localhost` name, a loopba
 address) counts as one host, listed as `loopback`, so a trust agent at `127.0.0.1:3000` is also
 refused as `localhost:3000` or `[::1]:3000`. Another host name that resolves to the same address
 is not compared. `GET /v1/vta/status` lists the reserved origins under `reserved_origins`.
+
+### Trust registry mediators
+
+A trust registry added by admin DID names its mediator by DID (`mediator_did`) and itself by DID
+(`registry_did`), and the DIDComm messaging SDK resolves both DIDs and connects to the mediator's
+endpoints itself, so the gateway cannot pin those connections. It vets them instead, when the
+registry is added and each time its connection is built (`vet_admin_did_route` in
+[`src/trust_registries/communication.rs`](../src/trust_registries/communication.rs)):
+
+- Both DIDs must be a `did:web` (its document fetched through the Strict guard) or a `did:peer`.
+- The mediator's document must list a DIDComm endpoint, and every endpoint must be `http`,
+  `https`, `ws` or `wss` with a host the Strict policy allows at every address it resolves to
+  (`egress::vet_strict`).
+- Each DIDComm endpoint the registry's document lists must be the mediator DID, or an address the
+  same check allows, so routing a message to the registry never makes the SDK resolve another DID.
+
+A refused add answers `400` with a fixed message for the field (`mediator_did` or
+`registry_did`) that never names the address; the reason is logged. The connection is built with
+both vetted documents cached, so the SDK does not fetch either document itself; once its cache
+expires it resolves them again under the `[did_cache]` host policy, which reaches public hosts
+only unless `allow_private_hosts` is set. A DNS answer that changes between the check and the
+connection is not covered: the SDK opens its HTTP and WebSocket connections to the mediator
+itself, with its own DNS lookup and no way to take the vetted addresses, as it does for every
+mediator it reaches (Fabric and connection-point registries too). Closing that needs the SDK to
+connect through a resolver such as `affinidi-net-guard`'s `GuardedResolver`. Until then the check
+refuses a mediator that lists an internal address, and a rebinding attack needs a DNS name the
+attacker controls and a user allowed to add trust registries. `AG_ALLOW_LOCAL_OOB` lifts the
+address checks for local development, as it does for OOB invitation URLs; never set it in
+production.
 
 ### Other pinned egress sinks
 

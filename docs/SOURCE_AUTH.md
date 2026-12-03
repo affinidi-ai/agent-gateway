@@ -1030,6 +1030,30 @@ a Transit Point that trusts the Access Point's issuer for the same subjects reac
 those users consented to, while a JWT from another issuer, or an API key secret named like a
 JWT subject, is another caller with grants of its own.
 
+#### Workload Binding caller claims
+
+Each `caller_context_fields` entry names one claim to bind. A claim whose name is the whole
+entry is taken first, so a namespaced claim such as `https://example.com/roles` is selected by its
+name, and a literal top-level claim named `realm_access.roles` wins over the nested value at that
+path; bind the parent claim (`realm_access`) where the two must be told apart. Otherwise a dot path
+such as `realm_access.roles` walks into nested objects; arrays are not indexed, so a path may end
+at an array, copied whole, but not pass through one. The value, of any JSON type, is carried under
+the entry exactly as written (`fields["realm_access.roles"]`), and an entry that finds nothing is
+left out rather than sent empty. The path is walked only in the caller's own claims: a Transit
+Point reads the transit token's fields by the entry exactly, for its policy input and its
+workload-binding VP alike. A save refuses a blank or duplicate entry, one longer than 128
+characters (the refusal quotes its first 128), whitespace around the entry or one of its path
+segments (`realm_access. roles`), and a path with an empty segment (`a..b`, `.a`, `a.`).
+Earlier releases stored an over-long or space-padded entry as sent: a surface that holds one
+keeps serving as before, but an API save of it, even of an unrelated setting and even while the
+binding is disabled, is refused until the entry is corrected. A dashboard save trims whitespace
+around the entry itself.
+A release before claim paths reads each entry only as a whole top-level claim name: it leaves a
+path into nested claims out of the transit token and Transit Point policy input, binds no caller
+context at all into the workload-binding VP of a binding whose list holds a dotted entry, and
+refuses any save of a surface whose list holds a dotted entry, in the API and the dashboard, until
+the entry is removed.
+
 ### Reachable from other hosts
 
 A Transit Point is reachable from other hosts when its outbound listener binds an address
@@ -2750,12 +2774,19 @@ that fails this check gets no reference field, but its records are still written
 external DIDs keep working.
 
 Each publish sends `create-reference-field`. On the problem-report code
-`e.p.msg.conflict` it sends `update-reference-field`, and on a second conflict it
+`e.p.msg.conflict` (or `registry/record/put:alreadyExists`) it sends
+`update-reference-field`, and on a second conflict it
 resends the update once. Any other error is logged and retried on the next trigger.
 A reference field is shared by every writer for its type and id, so gateways that
 publish different names for the same Authority overwrite each other, and the last write
 wins. Fields are not create-only, so renaming an Authority or Issuer updates the name
 in every registry that already holds it.
+Each field goes to the registry its DID names for the tenant of the Issuer (for an Authority's
+field, of each Issuer using it) or of the surface: that tenant's registry, else an
+appliance-wide one, else a temporary connection, never another tenant's registry.
+A registry reached by admin DID has no reference fields: the publish is skipped there
+without sending anything, and the skip is not cached, so a registry added again under the
+same DID through its connection point gets its fields.
 Successful publishes are cached per registry, field type, and id, so an unchanged name
 is not re-sent. Publishing runs in the background and never delays or fails an HTTP
 response, record creation, forwarding, or a TRQP query.

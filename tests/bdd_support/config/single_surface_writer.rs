@@ -234,6 +234,16 @@ fn transit_point_json(
     if let Some(policy) = &transit_point.policy {
         transit_point_json["policy"] = serde_json::json!({ "policy_definition_id": policy.id });
     }
+    if !transit_point
+        .bound_caller_claims
+        .is_empty()
+    {
+        transit_point_json["workload_binding"] = serde_json::json!({
+            "enabled": true,
+            "caller_source": "transit_token",
+            "caller_context_fields": transit_point.bound_caller_claims,
+        });
+    }
     transit_point_json
 }
 

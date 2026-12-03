@@ -34,6 +34,11 @@ pub struct PolicyDecision {
     /// Reason for the decision (if denied)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+
+    /// The policy's own `deny_reason`, when it set one. `reason` may instead hold
+    /// the evaluator's text; only this one belongs in an answer to a caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authored_reason: Option<String>,
 }
 
 /// Query base for agent-surface policies: `data.surface.policy`. A legacy
@@ -62,7 +67,11 @@ fn eval_surface_decision(engine: &mut Engine) -> Result<PolicyDecision, String> 
                             .map(|s| s.to_string())
                     })
             };
-            Ok(PolicyDecision { allow, reason })
+            Ok(PolicyDecision {
+                allow,
+                authored_reason: reason.clone(),
+                reason,
+            })
         }
         // Undefined `allow` (the query produced no value): the module does not
         // declare `package surface.policy`, or omits a `default allow`. That is a
@@ -79,6 +88,7 @@ fn eval_surface_decision(engine: &mut Engine) -> Result<PolicyDecision, String> 
                     "Surface policy produced no `allow` decision; it must declare `package surface.policy` and define `allow` (e.g. `default allow = false`)"
                         .to_string(),
                 ),
+                authored_reason: None,
             })
         }
         Err(e) => Err(e.to_string()),
@@ -273,6 +283,7 @@ impl OpaEngine {
                     None
                 }
             }),
+            authored_reason: decision.authored_reason,
         })
     }
 }
@@ -456,6 +467,37 @@ deny_reason = sprintf("Tool '%s' is not permitted", [input.mcp.tool_name]) if {
             .unwrap();
         assert!(!decision.allow);
         assert_eq!(decision.reason.as_deref(), Some("Tool 'restricted' is not permitted"));
+    }
+
+    #[test]
+    fn only_a_deny_reason_the_surface_policy_sets_is_authored() {
+        for (case, policy, authored) in [
+            (
+                "a deny_reason",
+                "package surface.policy\ndefault allow = false\ndeny_reason := \"not a partner\"",
+                Some("not a partner"),
+            ),
+            ("no deny_reason", "package surface.policy\ndefault allow = false", None),
+            ("no allow", "package surface.policy\nother := 1", None),
+        ] {
+            let engine = OpaEngine::new();
+            engine
+                .load_policy("test", policy)
+                .unwrap();
+            let decision = engine
+                .evaluate(serde_json::json!({}))
+                .unwrap();
+            assert!(!decision.allow, "{case}");
+            assert_eq!(
+                decision
+                    .authored_reason
+                    .as_deref(),
+                authored,
+                "{case}"
+            );
+            let round_trip: PolicyDecision = serde_json::from_value(serde_json::to_value(&decision).unwrap()).unwrap();
+            assert_eq!(round_trip.authored_reason, decision.authored_reason, "{case}: serde round trip");
+        }
     }
 
     #[test]

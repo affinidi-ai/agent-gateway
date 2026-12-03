@@ -22,6 +22,18 @@ pub fn default_identity_payload_schema() -> Value {
     })
 }
 
+/// A Transit Point's own managed identity, read from the same `agentIdentity`
+/// payload as [`target_identity_injection_json`]: the identity source a
+/// Transit Point's Workload Binding needs to be saved.
+pub fn transit_point_managed_identity_json(identity_payload_schema: &Value) -> Value {
+    serde_json::json!({
+        "type": "payload_extraction",
+        "meta_field": "agentIdentity",
+        "fields": ["agentIdentity.softwareInfo.name", "agentIdentity.softwareInfo.version", "agentIdentity.cloudProvider"],
+        "json_schema": identity_payload_schema,
+    })
+}
+
 /// Surface-level managed identity derived from the `agentIdentity` payload,
 /// with VP injection on. Transit Points inherit it as the managed agent's
 /// outbound identity when their own `identity_injection.inject_vp` is on.

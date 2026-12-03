@@ -759,7 +759,7 @@ fn recover_request_id(object: &Map<String, JsonValue>) -> Option<JsonValue> {
         .cloned()
 }
 
-fn is_valid_request_id(value: &JsonValue) -> bool {
+pub(crate) fn is_valid_request_id(value: &JsonValue) -> bool {
     value.is_string() || value.as_i64().is_some() || value.as_u64().is_some()
 }
 

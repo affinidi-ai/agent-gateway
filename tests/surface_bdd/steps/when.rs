@@ -3401,6 +3401,24 @@ pub(crate) async fn transit_token_from_the_access_point(world: &mut SurfaceWorld
     transit_token_of(forwarded)
 }
 
+/// The transit token the Access Point hands the managed agent for a caller's
+/// request sent with `headers`.
+pub(crate) async fn transit_token_from_the_access_point_with_headers(
+    world: &mut SurfaceWorld,
+    headers: Vec<(String, String)>,
+) -> String {
+    send_request_and_record(world, headers).await;
+    let requests = managed_agent_requests(world).await;
+    let forwarded = the_last_access_point_request(&requests).unwrap_or_else(|| {
+        let answer = world
+            .caller_response
+            .as_ref()
+            .map(|response| format!("status {} body {}", response.status, response.body));
+        panic!("the Access Point must hand the managed agent a transit token; the Access Point answered {answer:?}")
+    });
+    transit_token_of(forwarded)
+}
+
 /// The claims a transit token carries.
 pub(crate) fn transit_token_claims(token: &str) -> serde_json::Value {
     use base64::Engine as _;

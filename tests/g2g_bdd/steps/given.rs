@@ -485,7 +485,7 @@ fn surface_spec_mut<'a>(
         .unwrap_or_else(|| panic!("surface '{surface_name}' not found in gateway {gw_index} plan"))
 }
 
-fn transit_point_spec_mut<'a>(
+pub(crate) fn transit_point_spec_mut<'a>(
     world: &'a mut G2gWorld,
     transit_point: &str,
 ) -> &'a mut TransitPointSpec {
@@ -797,6 +797,19 @@ pub async fn gateway_caller_rule_admits_only_connection_presentations(
         .insert(gw_index, build_gateway_connection_presentation_caller_rule_policy());
 }
 
+#[given(expr = "gateway {int} has a Gateway-level policy that rejects all fabric callers with reason {string}")]
+pub async fn gateway_rejects_all_fabric_callers_with_reason(
+    world: &mut G2gWorld,
+    gw_index: usize,
+    reason: String,
+) {
+    let reason = serde_json::to_string(&reason).expect("reason should serialize");
+    world
+        .topology
+        .gateway_policies
+        .insert(gw_index, format!("{}deny_reason := {reason}\n", build_gateway_deny_all_policy()));
+}
+
 #[given(regex = r"^gateway (\d+) has a Gateway-level policy that denies unverified callers$")]
 pub async fn gateway_denies_unverified_callers(
     world: &mut G2gWorld,
@@ -842,6 +855,15 @@ pub async fn surface_requires_api_key(
         secret_id,
         valid_key,
     });
+}
+
+#[given(regex = r#"^surface "([^"]+)" requires "JWT Bearer" source authentication$"#)]
+pub async fn surface_requires_jwt_bearer(
+    world: &mut G2gWorld,
+    surface_name: String,
+) {
+    let (_, surface_id) = world.surface(&surface_name);
+    surface_spec_mut(world, &surface_name).caller_jwt_audience = Some(format!("https://{surface_id}.g2g-bdd.example"));
 }
 
 #[given(expr = "surface {string} is stored as a legacy surface")]
@@ -1686,6 +1708,17 @@ async fn surface_has_deny_all_request_policy(
     surface_name: String,
 ) {
     attach_request_policy(world, &surface_name, "deny-all", "default allow := false").await;
+}
+
+#[given(expr = "surface {string} has a request policy that denies all requests with reason {string}")]
+async fn surface_has_deny_all_request_policy_with_reason(
+    world: &mut G2gWorld,
+    surface_name: String,
+    reason: String,
+) {
+    let reason = serde_json::to_string(&reason).expect("reason should serialize");
+    let rule = format!("default allow := false\n\ndeny_reason := {reason}");
+    attach_request_policy(world, &surface_name, "deny-all-with-reason", &rule).await;
 }
 
 #[given(expr = "surface {string} has a request policy that allows all requests")]

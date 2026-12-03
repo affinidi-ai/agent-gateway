@@ -3536,6 +3536,10 @@ async fn proxy_charged_request(
                 state
                     .trust_registry_listener_manager
                     .as_deref(),
+                state
+                    .surface
+                    .tenant_id
+                    .as_deref(),
                 // Caller leg: skip the TR-extension / identity-credential cross-check
                 // so a payload that carries a TR extension without a matching identity
                 // credential still surfaces its TR fields to OPA / Trust Check.
@@ -5909,7 +5913,13 @@ async fn proxy_charged_request(
                 .trust_registry_listener_manager
                 .clone()
         {
-            let client = crate::trust_registry_verification::TrqpListenerClient::new(manager);
+            let client = crate::trust_registry_verification::TrqpListenerClient::new(
+                manager,
+                state
+                    .surface
+                    .tenant_id
+                    .as_deref(),
+            );
             let mut probe_input = crate::surface_context::PolicyInput::new(
                 method.as_ref(),
                 uri.path(),
@@ -5979,6 +5989,10 @@ async fn proxy_charged_request(
                         state
                             .trust_registry_listener_manager
                             .as_deref(),
+                        state
+                            .surface
+                            .tenant_id
+                            .as_deref(),
                         true,
                     )
                     .await;
@@ -6015,7 +6029,13 @@ async fn proxy_charged_request(
                             crate::trust_registry_verification::TrustCheckLeg::Target,
                             target_elements,
                             &probe_value,
-                            &crate::trust_registry_verification::TrqpListenerClient::new(manager),
+                            &crate::trust_registry_verification::TrqpListenerClient::new(
+                                manager,
+                                state
+                                    .surface
+                                    .tenant_id
+                                    .as_deref(),
+                            ),
                         ),
                     )
                     .await
@@ -10095,6 +10115,7 @@ async fn proxy_charged_request(
                 Ok(crate::mcp::modern_sse::ProcessedResponse {
                     message: serde_json::from_slice(&body).map_err(|_| SseReadError::InvalidMessage)?,
                     headers: Some(headers),
+                    refused: None,
                 })
             },
             move |message| async move {
@@ -11307,7 +11328,15 @@ pub(crate) async fn enforce_gateway_caller_rule(
         Ok(Some((decision, evidence))) => (decision, evidence, false),
         Err(e) => {
             warn!(gateway_id = %self_gateway_id, "Gateway caller rule evaluation error (denying request): {}", e);
-            (crate::policies::PolicyDecision { allow: false, reason: None }, e.evidence, true)
+            (
+                crate::policies::PolicyDecision {
+                    allow: false,
+                    reason: None,
+                    authored_reason: None,
+                },
+                e.evidence,
+                true,
+            )
         }
     };
     let (policy_definition_id, policy_version, policy_content_hash) = match evidence {
@@ -12316,6 +12345,10 @@ async fn handle_fabric_request_inner(
                     state
                         .trust_registry_listener_manager
                         .as_deref(),
+                    state
+                        .surface
+                        .tenant_id
+                        .as_deref(),
                     // Caller leg (GW2 fabric receive): skip the cross-check.
                     false,
                 )
@@ -12537,6 +12570,10 @@ async fn handle_fabric_request_inner(
                 state
                     .trust_registry_listener_manager
                     .as_deref(),
+                state
+                    .surface
+                    .tenant_id
+                    .as_deref(),
                 true,
             )
             .await;
@@ -12590,7 +12627,13 @@ async fn handle_fabric_request_inner(
                     .trust_registry_listener_manager
                     .clone()
             {
-                let client = crate::trust_registry_verification::TrqpListenerClient::new(manager);
+                let client = crate::trust_registry_verification::TrqpListenerClient::new(
+                    manager,
+                    state
+                        .surface
+                        .tenant_id
+                        .as_deref(),
+                );
                 let probe_input = serde_json::to_value(&policy_input).unwrap_or_default();
                 policy_input.trust_check_results = crate::audit::context::with_caller(
                     authenticated_identity
@@ -15633,6 +15676,7 @@ async fn handle_fabric_request_inner(
                 Ok(crate::mcp::modern_sse::ProcessedResponse {
                     message,
                     headers: Some(headers),
+                    refused: None,
                 })
             },
             move |message| async move {
@@ -16174,6 +16218,10 @@ async fn evaluate_mcp_proxy_opa_policies(
                 state
                     .trust_registry_listener_manager
                     .as_deref(),
+                state
+                    .surface
+                    .tenant_id
+                    .as_deref(),
                 // Caller leg: skip the TR-extension / identity-credential
                 // cross-check so a payload carrying a TR extension without a
                 // matching identity credential still surfaces `provider_did` to
@@ -16209,7 +16257,13 @@ async fn evaluate_mcp_proxy_opa_policies(
                 .trust_registry_listener_manager
                 .clone()
         {
-            let client = crate::trust_registry_verification::TrqpListenerClient::new(manager);
+            let client = crate::trust_registry_verification::TrqpListenerClient::new(
+                manager,
+                state
+                    .surface
+                    .tenant_id
+                    .as_deref(),
+            );
             policy_input.trust_check_results = crate::audit::context::with_caller(
                 authenticated_identity.map(crate::delegation_vault::audit::build_caller_context),
                 crate::trust_registry_verification::run_caller_trust_check(
@@ -17851,8 +17905,9 @@ pub(crate) fn source_auth_user_hash(
 /// Builds the union of all Transit Points' `workload_binding.caller_context_fields`
 /// allowlists (only those with `caller_source = transit_token` and `enabled = true`),
 /// then populates from the authenticated identity's JWT claims (only `JwtBearer`
-/// carries claims today). The TP side re-filters per its own allowlist via
-/// `select_allowlisted`, so a superset in the token is safe. The Fabric receive
+/// carries claims today), each entry read as a claim name or dot path and keyed
+/// by the entry as written. The TP side reads only its own allowlist's entries
+/// from the token by exact key, so a superset in the token is safe. The Fabric receive
 /// path calls it with the caller its own surface verified.
 pub(crate) fn compute_transit_token_caller_context(
     surface: &crate::config::agent_surface::AgentSurface,
@@ -17882,7 +17937,7 @@ pub(crate) fn compute_transit_token_caller_context(
         .map(|claims| {
             let mut map = serde_json::Map::new();
             for name in &union_allowlist {
-                if let Some(value) = claims.get(*name) {
+                if let Some(value) = crate::proxy::workload_binding::claim_at_path(claims, name) {
                     map.insert((*name).to_string(), value.clone());
                 }
             }
@@ -18816,8 +18871,28 @@ pub(crate) mod target_auth_tests {
         (router, directory)
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_mcp_proxy_tool_call_drops_a_token_its_backend_refuses_as_invalid() {
+    /// Drives the whole MCP proxy handler, whose debug-build frames come close to
+    /// the default 2 MiB test stack, so it runs on an 8 MiB one like the other
+    /// full-handler tests.
+    #[test]
+    fn an_mcp_proxy_tool_call_drops_a_token_its_backend_refuses_as_invalid() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .thread_stack_size(8 * 1024 * 1024)
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(Box::pin(an_mcp_proxy_tool_call_drops_a_refused_token()));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn an_mcp_proxy_tool_call_drops_a_refused_token() {
         for modern in [false, true] {
             let fixture = Fixture::new(200).await;
             let answer = BackendAnswer::new(std::sync::Mutex::new((200, None)));
@@ -24548,6 +24623,43 @@ allow if {
         .unwrap()
     }
 
+    #[test]
+    fn the_transit_token_carries_a_claim_path_under_the_path_as_written() {
+        let surface: crate::config::agent_surface::AgentSurface = serde_json::from_value(serde_json::json!({
+            "surface_id": "bound", "name": "Bound",
+            "access_point": {"listen_address": "https://gateway.example", "route": "/a2a", "protocol": "a2a"},
+            "target": {"endpoint": "https://agent.example/a2a"},
+            "transit": {"points": [{
+                "alias": "alpha",
+                "target_endpoint": "https://partner.example/mcp",
+                "protocol": "mcp",
+                "workload_binding": {
+                    "enabled": true,
+                    "caller_source": "transit_token",
+                    "caller_context_fields": ["realm_access.roles", "sub", "missing.path"]
+                }
+            }]}
+        }))
+        .unwrap();
+        let caller = crate::source_auth::AuthenticatedIdentity::JwtBearer {
+            strategy_id: None,
+            principal_claim: "sub".to_string(),
+            subject: "alice".to_string(),
+            claims: serde_json::json!({
+                "sub": "alice",
+                "realm_access": {"roles": ["editor"], "internal": "not-disclosed"}
+            }),
+            verification: Default::default(),
+        };
+
+        let fields = super::compute_transit_token_caller_context(&surface, Some(&caller));
+
+        assert_eq!(
+            serde_json::Value::Object(fields),
+            serde_json::json!({"realm_access.roles": ["editor"], "sub": "alice"})
+        );
+    }
+
     mod target_workload_binding {
         use serde_json::json;
 
@@ -25431,12 +25543,14 @@ allow if {
                 super::super::claims_of_the_body(false, Some(&body)),
                 Some(&card),
                 None,
+                None,
                 true,
             )
             .await;
             let identified = crate::policies::build_agent_context(
                 super::super::claims_of_the_body(true, Some(&body)),
                 Some(&card),
+                None,
                 None,
                 true,
             )

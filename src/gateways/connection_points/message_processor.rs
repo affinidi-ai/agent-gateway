@@ -1773,7 +1773,7 @@ pub(crate) async fn forward_request_refusal_before_dispatch(
     if let Err(refusal) = authorize_fabric_sender(message, channel_id, gateways).await {
         return Some(
             refusal
-                .into_forward_response(&[])
+                .into_forward_response()
                 .await,
         );
     }
@@ -2697,7 +2697,8 @@ async fn enrich_and_evaluate_surface_policies(
             && !is_agent_card_request
             && let Some(manager) = get_trust_registry_listener_manager()
         {
-            let client = crate::trust_registry_verification::TrqpListenerClient::new(manager);
+            let client =
+                crate::trust_registry_verification::TrqpListenerClient::new(manager, surface.tenant_id.as_deref());
             let http_headers = crate::surface_context::filter_sensitive_json_headers(headers);
             let mut probe_input = crate::surface_context::PolicyInput::new(
                 method,
@@ -2751,6 +2752,7 @@ async fn enrich_and_evaluate_surface_policies(
                     caller_body_json.as_ref(),
                     None,
                     None,
+                    surface.tenant_id.as_deref(),
                     // Caller leg: skip the TR-extension / identity-credential
                     // cross-check so a payload carrying a TR extension without a
                     // matching identity credential still surfaces `provider_did`
@@ -2811,6 +2813,7 @@ async fn enrich_and_evaluate_surface_policies(
                     body_json.as_ref(),
                     Some(&card_json),
                     Some(manager.as_ref()),
+                    surface.tenant_id.as_deref(),
                     true,
                 )
                 .await;
@@ -2868,7 +2871,7 @@ async fn enrich_and_evaluate_surface_policies(
                     crate::trust_registry_verification::TrustCheckLeg::Target,
                     target_elements,
                     &probe_value,
-                    &crate::trust_registry_verification::TrqpListenerClient::new(manager),
+                    &crate::trust_registry_verification::TrqpListenerClient::new(manager, surface.tenant_id.as_deref()),
                 )
                 .await
                 {
@@ -2942,8 +2945,14 @@ async fn enrich_and_evaluate_surface_policies(
             policy_agent_card(surface, config_id).await
         };
         channel_info!(config_id, "GW2: Agent card obtained: {}", card_json.is_some());
-        let agent_ctx =
-            crate::policies::build_agent_context(body_ref, card_json.as_ref(), tr_manager.as_deref(), true).await;
+        let agent_ctx = crate::policies::build_agent_context(
+            body_ref,
+            card_json.as_ref(),
+            tr_manager.as_deref(),
+            surface.tenant_id.as_deref(),
+            true,
+        )
+        .await;
         channel_info!(config_id, "GW2: Agent context built: trust_verification={:?}", agent_ctx.trust_verification);
 
         // Build HTTP headers map (filter sensitive headers)
@@ -3114,7 +3123,7 @@ async fn enrich_and_evaluate_surface_policies(
             });
             if !gd.allow {
                 channel_info!(config_id, "GW2: blocked by appliance-wide surface policy");
-                return Err(ForwardRefusal::SurfacePolicyDenied { reason: gd.reason });
+                return Err(ForwardRefusal::SurfacePolicyDenied { reason: None });
             }
         }
 
@@ -3186,7 +3195,9 @@ async fn enrich_and_evaluate_surface_policies(
                         policy_content_hash: channel_opa_hash.as_deref(),
                         ..Default::default()
                     });
-                    return Err(ForwardRefusal::SurfacePolicyDenied { reason: decision.reason });
+                    return Err(ForwardRefusal::SurfacePolicyDenied {
+                        reason: decision.authored_reason,
+                    });
                 }
                 Err(e) => {
                     channel_warn!(config_id, "GW2: Surface-level OPA policy evaluation error (denying request): {}", e);
@@ -3389,14 +3400,21 @@ where
             else {
                 return Err(SseReadError::ResponseRejected);
             };
-            if response_type != MessageType::ForwardResponse.to_string()
-                || response_body
-                    .get("status")
-                    .and_then(Value::as_u64)
-                    != Some(u64::from(status.as_u16()))
-            {
+            let processed_status = response_body
+                .get("status")
+                .and_then(Value::as_u64)
+                .and_then(|code| u16::try_from(code).ok())
+                .and_then(|code| axum::http::StatusCode::from_u16(code).ok());
+            if response_type != MessageType::ForwardResponse.to_string() {
                 return Err(SseReadError::ResponseRejected);
             }
+            // A refusal of the result is the response policy's 403; the adapter
+            // accepts it only as a JSON-RPC error, and any other changed status is rejected.
+            let refused = match processed_status {
+                Some(processed) if processed == status => None,
+                Some(processed) if processed == axum::http::StatusCode::FORBIDDEN => Some(processed),
+                _ => return Err(SseReadError::ResponseRejected),
+            };
             let body = response_body
                 .get("body")
                 .and_then(Value::as_str)
@@ -3406,6 +3424,7 @@ where
             Ok(ProcessedResponse {
                 message: serde_json::from_str(body).map_err(|_| SseReadError::InvalidMessage)?,
                 headers: Some(headers),
+                refused,
             })
         },
         move |message| async move {
@@ -3468,41 +3487,6 @@ fn fabric_legacy_session_evidence(
         crate::mcp::request_validation::LegacySessionEvidence::Unknown
     } else {
         crate::mcp::request_validation::LegacySessionEvidence::Absent
-    }
-}
-
-/// Reshape MCP `tools/call` denials into JSON-RPC `-32001` (HTTP 200) so the
-/// MCP client sees a protocol error; non-MCP falls back to HTTP 403.
-fn build_surface_policy_denied_forward_body(
-    body_bytes: &[u8],
-    deny_reason: Option<&str>,
-) -> serde_json::Value {
-    if crate::mcp::is_tools_call_request(body_bytes) {
-        let envelope = crate::mcp::build_tools_call_policy_denied_envelope(body_bytes, deny_reason);
-        let body_str = serde_json::to_string(&envelope).unwrap_or_else(|_| envelope.to_string());
-        serde_json::json!({
-            "status": 200,
-            "body": body_str,
-            "headers": { "content-type": "application/json" },
-        })
-    } else {
-        let message = match deny_reason {
-            Some(reason) if !reason.is_empty() => {
-                format!("Agent trust policy denied the request: {reason}")
-            }
-            _ => "Agent trust policy denied the request".to_string(),
-        };
-        let body = serde_json::json!({
-            "error": "Forbidden",
-            "message": message,
-        });
-        let body_str = serde_json::to_string(&body).unwrap_or_else(|_| body.to_string());
-        serde_json::json!({
-            "status": 403,
-            "body": body_str,
-            "headers": { "content-type": "application/json" },
-            "error": message,
-        })
     }
 }
 
@@ -4960,7 +4944,7 @@ async fn process_charged_forward_request(
         Ok(sender) => sender,
         Err(refusal) => {
             return refusal
-                .into_forward_response(&[])
+                .into_forward_response()
                 .await;
         }
     };
@@ -5755,7 +5739,7 @@ async fn process_charged_forward_request(
     .await
     {
         return refusal
-            .into_forward_response(&body_bytes)
+            .into_surface_forward_response(&surface, &body_bytes)
             .await;
     }
 
@@ -5857,7 +5841,7 @@ async fn process_charged_forward_request(
     .await
     {
         return refusal
-            .into_forward_response(&body_bytes)
+            .into_surface_forward_response(&surface, &body_bytes)
             .await;
     }
 
@@ -5913,7 +5897,7 @@ async fn process_charged_forward_request(
         // JSON-RPC id and tool name a denial answers with.
         Err(refusal) => {
             return refusal
-                .into_forward_response(&body_bytes)
+                .into_surface_forward_response(&surface, &body_bytes)
                 .await;
         }
     };
@@ -6111,6 +6095,7 @@ async fn process_charged_forward_request(
             identity: authenticated_identity.as_ref(),
             caller_identity: caller_identity.as_deref(),
             verification: caller_identity_verification,
+            request_body: &body_bytes,
         },
     );
     let tools_list_gate = FabricToolsListGate {
@@ -7256,7 +7241,7 @@ async fn process_charged_forward_request(
                         }
                         None => (None, body),
                     },
-                    Err(error) => return ForwardRefusal::from(error).into_forward_response(&body_bytes).await,
+                    Err(error) => return ForwardRefusal::from(error).into_forward_response().await,
                 }
             };
             let channel_id_owned = channel_id.to_string();
@@ -7562,7 +7547,7 @@ async fn process_charged_forward_request(
                         request_bytes,
                         latency_ms: start_time.elapsed().as_millis() as u64,
                     }
-                    .record(&crate::proxy::response_policy::denied_body())
+                    .record(&policy.denied_body())
                     .await;
                 }
                 return refusal;
@@ -8320,6 +8305,13 @@ async fn process_charged_forward_request(
                 )).await;
                 return match result {
                     Ok(response) => {
+                        let refused_by_policy = response.status().as_u16() != status;
+                        let complete = move |outcome: crate::mcp::modern_sse::ResponseOutcome| {
+                            complete(crate::mcp::modern_sse::ResponseOutcome {
+                                failed: outcome.failed || refused_by_policy,
+                                ..outcome
+                            })
+                        };
                         let response = match subscription_lifetime {
                             Some(lifetime) => lifetime.wrap(response),
                             None => response,
@@ -8431,6 +8423,30 @@ async fn evaluate_mcp_tool_policies_for_fabric(
             .is_empty()
     {
         return None;
+    }
+
+    // A notification other than a tool call is not the tool policy's to judge, as on
+    // direct requests. A tool call sent as a notification cannot be checked against
+    // its tool policy or answered under an id; refuse it the way a transport refuses
+    // a notification.
+    let is_notification = crate::mcp::json_rpc_request_id(body_bytes) == Some(None);
+    if is_notification && !crate::mcp::is_tools_call_request(body_bytes) {
+        return None;
+    }
+    if is_notification {
+        return Some(ProcessingResult::RequiresResponse {
+            response_type: MessageType::ForwardResponse.to_string(),
+            response_body: forward_refusal::mcp_error_forward_body(
+                axum::http::StatusCode::BAD_REQUEST,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "error": {
+                        "code": crate::mcp::error_codes::INVALID_REQUEST,
+                        "message": "Invalid MCP tools/call request: a tool call needs an id",
+                    },
+                }),
+            ),
+        });
     }
 
     let tool_request = match crate::mcp::McpToolRequest::from_json_rpc(body_bytes) {
@@ -10276,7 +10292,6 @@ mod tests {
 
     #[tokio::test]
     async fn fabric_surface_policy_error_records_error_without_engine_detail() {
-        let body = bytes::Bytes::from_static(br#"{"jsonrpc":"2.0","id":1,"method":"message/send"}"#);
         let (result, decisions) = collect_policy_decisions(|| {
             fabric_surface_policy_error(
                 crate::observability::PolicyEvaluationError::EvaluationError,
@@ -10291,7 +10306,7 @@ mod tests {
         assert!(matches!(result, ForwardRefusal::SurfacePolicyError), "{result:?}");
         let response = forward_response_body(
             &result
-                .into_forward_response(&body)
+                .into_forward_response()
                 .await,
         );
         assert!(response.contains("Agent trust policy denied the request"));
@@ -10457,7 +10472,7 @@ mod tests {
         let result = match result {
             Ok(bytes) => Ok(bytes),
             Err(refusal) => Err(refusal
-                .into_forward_response(GATED_BODY)
+                .into_forward_response()
                 .await),
         };
         (result, decisions)
@@ -10506,6 +10521,13 @@ mod tests {
             gate_fabric_request(&gated_surface(false), Some(&appliance_policy), Some(&surface_policy)).await;
 
         assert_eq!(denied_status(&result), 403);
+        let Err(ProcessingResult::RequiresResponse { response_body, .. }) = &result else {
+            panic!("expected a deny, got {result:?}");
+        };
+        assert_eq!(
+            response_body["error"], "Agent trust policy denied the request",
+            "the caller gets no appliance-wide policy text"
+        );
         assert_eq!(decisions.len(), 1, "{decisions:?}");
         match &decisions[0] {
             crate::delegation_vault::audit::DelegationAuditAction::PolicyDecision {
@@ -10526,6 +10548,97 @@ mod tests {
             }
             other => panic!("expected a policy decision, got {other:?}"),
         }
+    }
+
+    fn surface_with_tool_policy() -> crate::config::agent_surface::AgentSurface {
+        serde_json::from_value(serde_json::json!({
+            "surface_id": "tooled", "name": "tooled",
+            "access_point": {"listen_address": "https://gateway.example", "route": "/tooled", "protocol": "mcp"},
+            "target": {
+                "endpoint": "https://agent.example",
+                "mcp_tool_policies": [{"tool_name": "read", "policy_definition_id": "read-policy"}]
+            }
+        }))
+        .unwrap()
+    }
+
+    async fn tool_policy_answer(body: serde_json::Value) -> serde_json::Value {
+        let body = bytes::Bytes::from(body.to_string());
+        let result = evaluate_mcp_tool_policies_for_fabric(
+            &surface_with_tool_policy(),
+            "tooled",
+            &body,
+            None,
+            "POST",
+            "/tooled",
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+        match result {
+            Some(ProcessingResult::RequiresResponse { response_body, .. }) => response_body,
+            other => panic!("expected the tool policy gate to answer, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_fabric_tool_policy_gate_refuses_a_tool_call_notification_as_a_notification() {
+        let response = tool_policy_answer(serde_json::json!({
+            "jsonrpc": "2.0", "method": "tools/call", "params": {"name": "read"}
+        }))
+        .await;
+
+        assert_eq!(response["status"], 400);
+        let body: serde_json::Value = serde_json::from_str(
+            response["body"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(body.get("id").is_none(), "a notification's answer carries no id: {body}");
+        assert_eq!(body["error"]["code"], crate::mcp::error_codes::INVALID_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn the_fabric_tool_policy_gate_passes_a_notification_that_is_not_a_tool_call() {
+        let body = bytes::Bytes::from(
+            serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string(),
+        );
+        let result = evaluate_mcp_tool_policies_for_fabric(
+            &surface_with_tool_policy(),
+            "tooled",
+            &body,
+            None,
+            "POST",
+            "/tooled",
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+
+        assert!(result.is_none(), "the surface policy and the Target decide a notification: {result:?}");
+    }
+
+    #[tokio::test]
+    async fn the_fabric_tool_policy_gate_answers_a_tool_call_without_a_name_under_its_id() {
+        let response = tool_policy_answer(serde_json::json!({
+            "jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {}
+        }))
+        .await;
+
+        assert_eq!(response["status"], 200);
+        let body: serde_json::Value = serde_json::from_str(
+            response["body"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["id"], 9);
+        assert_eq!(body["error"]["code"], crate::mcp::error_codes::INVALID_REQUEST);
     }
 
     #[tokio::test]
@@ -11533,7 +11646,7 @@ mod tests {
             Err(error) => error,
         };
         match ForwardRefusal::from(error)
-            .into_forward_response(b"")
+            .into_forward_response()
             .await
         {
             ProcessingResult::RequiresResponse { response_type, response_body } => {
@@ -11706,58 +11819,6 @@ mod tests {
             panic!("expected RequiresResponse");
         };
         assert_eq!(response_type, "https://affinidi.com/atm/client-actions/forward-response");
-    }
-
-    #[test]
-    fn surface_policy_denied_body_is_mcp_envelope_for_tools_call() {
-        let req = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 42,
-            "method": "tools/call",
-            "params": { "name": "delete_account" },
-        });
-        let body_bytes = serde_json::to_vec(&req).unwrap();
-        let result = build_surface_policy_denied_forward_body(&body_bytes, Some("admin only"));
-
-        assert_eq!(result["status"], 200);
-        assert_eq!(result["headers"]["content-type"], "application/json");
-        let inner: serde_json::Value = serde_json::from_str(
-            result["body"]
-                .as_str()
-                .expect("body string"),
-        )
-        .expect("valid JSON-RPC body");
-        assert_eq!(inner["jsonrpc"], "2.0");
-        assert_eq!(inner["id"], 42);
-        assert_eq!(inner["error"]["code"], -32001);
-        assert_eq!(inner["error"]["message"], "Tool 'delete_account' is not allowed by policy: admin only");
-    }
-
-    #[test]
-    fn surface_policy_denied_body_is_403_for_non_mcp() {
-        let body_bytes = br#"{"hello":"world"}"#;
-        let result = build_surface_policy_denied_forward_body(body_bytes, Some("missing scope"));
-
-        assert_eq!(result["status"], 403);
-        assert_eq!(result["headers"]["content-type"], "application/json");
-        assert_eq!(result["error"], "Agent trust policy denied the request: missing scope");
-        let inner: serde_json::Value = serde_json::from_str(
-            result["body"]
-                .as_str()
-                .expect("body string"),
-        )
-        .expect("valid JSON body");
-        assert_eq!(inner["error"], "Forbidden");
-        assert_eq!(inner["message"], "Agent trust policy denied the request: missing scope");
-    }
-
-    #[test]
-    fn surface_policy_denied_body_omits_empty_reason_suffix() {
-        let body_bytes = br#"{}"#;
-        let result = build_surface_policy_denied_forward_body(body_bytes, None);
-
-        assert_eq!(result["status"], 403);
-        assert_eq!(result["error"], "Agent trust policy denied the request");
     }
 
     const ACCEPTOR_TMP_DID: &str = "did:web:acceptor.example:tmp";

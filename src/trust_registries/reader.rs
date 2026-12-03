@@ -18,6 +18,7 @@ use tracing::{debug, error, info, warn};
 
 use super::communication::{TrustRegistryConnection, connection, is_request_thread};
 use super::store::TrustRegistryStore;
+use super::transport::RegistryTransportKind;
 use super::types::{TrustRegistry, TrustRegistryConnectionStatus};
 use crate::comm::didcomm::trust_registry::PollResult;
 use crate::server::websocket::WsState;
@@ -127,6 +128,15 @@ async fn handle_message(
     match message.typ.as_str() {
         _ if !sent_by_registry(connection, sender) => {
             ignore_unverified_signal(connection, &message.typ, sender);
+        }
+        connection::SETUP_RECEIVED | connection::SETUP_APPROVED
+            if connection.transport.kind() == RegistryTransportKind::AdminDid =>
+        {
+            warn!(
+                trust_registry_id = %connection.trust_registry_id,
+                message_type = %message.typ,
+                "TR reader: a connection point setup message on an admin DID connection, ignoring"
+            );
         }
         connection::SETUP_RECEIVED => {
             info!("TR reader: setup/received for '{}'", connection.trust_registry_id);
@@ -399,6 +409,7 @@ mod tests {
             main_did: None,
             mediator_did: "did:example:mediator".to_string(),
             is_temporary: false,
+            transport: crate::trust_registries::transport::RegistryTransport::ConnectionPoint,
             client: crate::trust_registries::test_builds::offline_client().await,
             response_waiters: Arc::new(Mutex::new(HashMap::new())),
         };
@@ -455,11 +466,13 @@ mod tests {
         connection: &TrustRegistryConnection,
         correlator: &str,
     ) -> (String, String) {
-        let (query, thread) = super::super::communication::query_message(
+        let thread = super::super::communication::new_request_thread();
+        let query = super::super::communication::thread_message(
             &connection.our_did,
             &connection.registry_did,
             "https://example.org/query",
             serde_json::json!({}),
+            &thread,
         );
         let named = if correlator == "threadId" {
             thread.clone()
@@ -751,6 +764,24 @@ mod tests {
         handle_message(setup_message(connection::SETUP_RECEIVED), &connection, &store, &None).await;
 
         assert_eq!(status_of(&store, &connection).await, TrustRegistryConnectionStatus::Connected);
+    }
+
+    #[tokio::test]
+    async fn setup_messages_do_not_move_a_registry_reached_by_admin_did() {
+        for message_type in [connection::SETUP_RECEIVED, connection::SETUP_APPROVED] {
+            let (mut connection, store, _dir) = registry_with(TrustRegistryConnectionStatus::AwaitingApproval).await;
+            connection.transport = crate::trust_registries::transport::RegistryTransport::AdminDid(
+                crate::trust_registries::test_builds::admin_did_signer("did:example:gateway"),
+            );
+
+            handle_message(setup_message(message_type), &connection, &store, &None).await;
+
+            assert_eq!(
+                status_of(&store, &connection).await,
+                TrustRegistryConnectionStatus::AwaitingApproval,
+                "only an access check moves it, not {message_type}"
+            );
+        }
     }
 
     #[tokio::test]
