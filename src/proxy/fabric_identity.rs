@@ -622,7 +622,7 @@ fn attribution_of_refusal(refusal: crate::identity::ssi::vp_replay::VpRefusal) -
     match refusal {
         VpRefusal::Duplicate => ResponseAttribution::Replayed,
         VpRefusal::Unsupported => ResponseAttribution::Unsupported,
-        VpRefusal::Unavailable | VpRefusal::TotalLimit | VpRefusal::HolderLimit => {
+        VpRefusal::Unavailable | VpRefusal::TotalLimit | VpRefusal::CallerLimit => {
             ResponseAttribution::Unrecorded(refusal)
         }
     }
@@ -1569,8 +1569,8 @@ mod tests {
     async fn a_trusted_answer_a_full_or_holder_limited_replay_record_cannot_take_is_refused_with_a_502() {
         use crate::identity::ssi::vp_replay::{VpReplayLimits, use_limits_on_this_thread};
         for (limits, reason) in [
-            (VpReplayLimits { total: 0, per_holder: 10 }, "limit_total"),
-            (VpReplayLimits { total: 10, per_holder: 0 }, "limit_holder"),
+            (VpReplayLimits { total: 0, per_caller: 10 }, "limit_total"),
+            (VpReplayLimits { total: 10, per_caller: 0 }, "limit_holder"),
         ] {
             let _record = use_limits_on_this_thread(limits);
             let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to(LOCAL_CP).await;
@@ -1592,7 +1592,7 @@ mod tests {
         use crate::identity::ssi::vp_replay::VpRefusal;
         assert_eq!(attribution_of_refusal(VpRefusal::Duplicate), ResponseAttribution::Replayed);
         assert_eq!(attribution_of_refusal(VpRefusal::Unsupported), ResponseAttribution::Unsupported);
-        for refusal in [VpRefusal::Unavailable, VpRefusal::TotalLimit, VpRefusal::HolderLimit] {
+        for refusal in [VpRefusal::Unavailable, VpRefusal::TotalLimit, VpRefusal::CallerLimit] {
             assert_eq!(attribution_of_refusal(refusal), ResponseAttribution::Unrecorded(refusal));
         }
     }

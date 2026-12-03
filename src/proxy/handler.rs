@@ -2102,7 +2102,7 @@ pub(crate) fn presentation_refusal_response(
         VpRefusal::Duplicate | VpRefusal::Unsupported => {
             (StatusCode::UNPROCESSABLE_ENTITY, crate::protocols::extensions::PRESENTATION_RECEIVER_REFUSED)
         }
-        VpRefusal::HolderLimit => (StatusCode::TOO_MANY_REQUESTS, "Too many agent presentations"),
+        VpRefusal::CallerLimit => (StatusCode::TOO_MANY_REQUESTS, "Too many agent presentations"),
         VpRefusal::Unavailable | VpRefusal::TotalLimit => {
             (StatusCode::SERVICE_UNAVAILABLE, "Agent presentations cannot be recorded")
         }
@@ -7977,16 +7977,7 @@ async fn proxy_charged_request(
                 .is_some())
             && method == "POST"
             && !body_bytes.is_empty();
-        let vp_domain =
-            if inject_vp && crate::mcp_proxies::types::endpoint_proxy_id(&state.surface.target.endpoint).is_some() {
-                Some(
-                    crate::identity::VpDomain::label(crate::identity::VpLabel::Proxy)
-                        .as_str()
-                        .to_string(),
-                )
-            } else {
-                crate::identity::vc_issuer::request_vp_domain(inject_vp, &state.surface.target.endpoint)
-            };
+        let vp_domain = crate::identity::vc_issuer::request_vp_domain(inject_vp, &state.surface.target.endpoint);
         let final_vp = if inject_vp {
             match vp_domain {
                 Some(domain) => {
@@ -25245,8 +25236,8 @@ allow if {
             ("mcp", VpRefusal::Duplicate, 422, "Invalid MCP identity presentation", None),
             ("a2a", VpRefusal::Unsupported, 422, receiver_refused, None),
             ("mcp", VpRefusal::Unsupported, 422, "Invalid MCP identity presentation", None),
-            ("a2a", VpRefusal::HolderLimit, 429, "Too many agent presentations", Some("420")),
-            ("mcp", VpRefusal::HolderLimit, 429, "Too many agent presentations", Some("420")),
+            ("a2a", VpRefusal::CallerLimit, 429, "Too many agent presentations", Some("420")),
+            ("mcp", VpRefusal::CallerLimit, 429, "Too many agent presentations", Some("420")),
             ("a2a", VpRefusal::TotalLimit, 503, "Agent presentations cannot be recorded", Some("540")),
             ("mcp", VpRefusal::TotalLimit, 503, "Agent presentations cannot be recorded", Some("540")),
             ("a2a", VpRefusal::Unavailable, 503, "Agent presentations cannot be recorded", Some("5")),
@@ -29955,6 +29946,27 @@ mod fabric_send_tests {
         });
     }
 
+    /// A presentation issuer that signs as the gateway's local one does and
+    /// counts what it signs.
+    struct CountingVpIssuer {
+        inner: crate::identity::ssi::vp_issuer::LocalVpIssuer,
+        signed: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::identity::ssi::vp_issuer::VpIssuer for CountingVpIssuer {
+        async fn issue<'a>(
+            &self,
+            payload: crate::identity::ssi::vp_issuer::VpIssuerPayload<'a>,
+        ) -> anyhow::Result<serde_json::Value> {
+            self.signed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner
+                .issue(payload)
+                .await
+        }
+    }
+
     /// A replayed presentation is refused before anything is signed for the
     /// Target, while its first use signs one.
     #[test]
@@ -29963,8 +29975,18 @@ mod fabric_send_tests {
             let _record = crate::identity::ssi::vp_replay::use_limits_on_this_thread(Default::default());
             let signed =
                 crate::identity::test_helpers::signed_agent_presentation_bound_to("https://gateway.example").await;
+            let presentations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            signed
+                .issuer
+                .set_di_vp_issuer(Arc::new(CountingVpIssuer {
+                    inner: crate::identity::ssi::vp_issuer::LocalVpIssuer::new(Arc::new(
+                        crate::identity::ssi::vp_issuer::LocalVpSigner::new(),
+                    )),
+                    signed: presentations.clone(),
+                }))
+                .await;
             let peer = presenting_peer(signed.issuer.clone(), &answering_target().await).await;
-            let signed_count = crate::identity::vc_issuer::presentations_signed_on_this_thread;
+            let signed_count = || presentations.load(std::sync::atomic::Ordering::SeqCst);
 
             let before = signed_count();
             let (status, _) = send_presenting(&peer, &signed).await;
@@ -31008,7 +31030,7 @@ mod fabric_send_tests {
         })
         .await;
         peer.state.vc_issuer = Some(signed.issuer.clone());
-        let _record = use_limits_on_this_thread(VpReplayLimits { total: 0, per_holder: 10 });
+        let _record = use_limits_on_this_thread(VpReplayLimits { total: 0, per_caller: 10 });
 
         let (response, events) = crate::audit::producer::capture(post(
             &peer.state,

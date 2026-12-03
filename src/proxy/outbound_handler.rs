@@ -5346,18 +5346,6 @@ async fn step_inject_trusted_identity(
             .target_endpoint,
     )
     .await
-    .or_else(|| {
-        crate::mcp_proxies::types::endpoint_proxy_id(
-            &ctx.virtual_channel
-                .target_endpoint,
-        )
-        .is_some()
-        .then(|| {
-            crate::identity::VpDomain::label(crate::identity::VpLabel::Proxy)
-                .as_str()
-                .to_string()
-        })
-    })
     .ok_or_else(|| {
         OutboundPipelineError::IdentityInjectionFailed(format!(
             "the destination {} names no receiver for the presentation",

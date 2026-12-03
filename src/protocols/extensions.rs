@@ -1402,7 +1402,13 @@ pub async fn identity_binding_from_verified(
     flow: &'static str,
 ) -> Result<Option<crate::surface_context::IdentityBindingContext>, BindingVpError> {
     if let Err(refusal) = receivers.check(&verified.domains) {
-        warn!(channel = channel_name, error = %refusal, "Identity binding VP names no receiver of this gateway");
+        warn!(
+            channel = channel_name,
+            domain_count = verified.domains.len(),
+            expected = ?receivers,
+            error = %refusal,
+            "Identity binding VP names no receiver of this gateway"
+        );
         crate::identity::ssi::vp_replay::track_refusal(flow, refusal.into());
         return Err(BindingVpError {
             detail: format!("Identity binding VP verification failed: {refusal}"),

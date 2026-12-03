@@ -2346,7 +2346,7 @@ mod tests {
         document: &Value,
         key: &ed25519_dalek::SigningKey,
         verification_method: &str,
-        challenge: Option<&str>,
+        challenge: Option<Value>,
         domain: Option<&str>,
     ) -> Value {
         use sha2::{Digest, Sha256};
@@ -2362,7 +2362,7 @@ mod tests {
             options["@context"] = context.clone();
         }
         if let Some(challenge) = challenge {
-            options["challenge"] = json!(challenge);
+            options["challenge"] = challenge;
         }
         if let Some(domain) = domain {
             options["domain"] = json!(domain);
@@ -2380,6 +2380,14 @@ mod tests {
         challenge: Option<&str>,
         domain: Option<&str>,
     ) -> (Value, String) {
+        let (mut vp, holder_key, holder_vm, holder_did) = unsigned_trust_agent_presentation().await;
+        vp["proof"] = trust_agent_proof(&vp, &holder_key, &holder_vm, challenge.map(|c| json!(c)), domain);
+        (vp, holder_did)
+    }
+
+    /// An unsigned presentation of one signed credential, with its holder's
+    /// key, verification method and DID.
+    async fn unsigned_trust_agent_presentation() -> (Value, ed25519_dalek::SigningKey, String, String) {
         let (issuer_key, issuer_did, issuer_vm) = did_key_identity();
         let (holder_key, holder_did, holder_vm) = did_key_identity();
         let vc = sign_jcs(
@@ -2390,7 +2398,7 @@ mod tests {
             "assertionMethod",
         )
         .await;
-        let mut vp = json!({
+        let vp = json!({
             "@context": ["https://www.w3.org/ns/credentials/v2"],
             "type": ["VerifiablePresentation"],
             "holder": holder_did,
@@ -2398,8 +2406,26 @@ mod tests {
             "verifiableCredential": [vc],
             "id": "urn:uuid:7a7a0000-0000-4000-8000-000000000005",
         });
-        vp["proof"] = trust_agent_proof(&vp, &holder_key, &holder_vm, challenge, domain);
-        (vp, holder_did)
+        (vp, holder_key, holder_vm, holder_did)
+    }
+
+    /// A challenge on a signed proof after the first is read, as a string or
+    /// as the JSON of another value, so the caller refuses it as it refuses
+    /// one on the first proof.
+    #[tokio::test]
+    async fn reads_a_challenge_on_a_signed_proof_after_the_first() {
+        let f = fixture().await;
+        for (challenge, read) in [(json!("nonce-2"), "nonce-2"), (json!(7), "7")] {
+            let (mut vp, holder_key, holder_vm, _) = unsigned_trust_agent_presentation().await;
+            let first = trust_agent_proof(&vp, &holder_key, &holder_vm, None, None);
+            let second = trust_agent_proof(&vp, &holder_key, &holder_vm, Some(challenge), None);
+            vp["proof"] = json!([first, second]);
+
+            let result = verify(&f, &vp)
+                .await
+                .unwrap_or_else(|e| panic!("both proofs are signed by the holder: {e}"));
+            assert_eq!(result.challenge.as_deref(), Some(read));
+        }
     }
 
     /// A proof bound to a challenge and a domain verifies: both are part of what

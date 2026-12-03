@@ -733,19 +733,28 @@ pub(crate) fn parse_fabric_target(fabric_target: &str) -> Result<(&str, &str), F
     Ok((gateway_id, channel_id))
 }
 
+/// The Remote gateway id a `fabric://` target names, or `None` when it is not
+/// a well-formed `fabric://` target.
+fn fabric_gateway_id(fabric_target: &str) -> Option<&str> {
+    parse_fabric_target(fabric_target)
+        .ok()
+        .map(|(gateway_id, _)| gateway_id)
+}
+
 /// The `domain` an identity presentation sent to `target_endpoint` is bound
 /// to: for a `fabric://` Target the peer gateway's DID, which the receiving
 /// gateway checks against the Connection Point it received the message on;
-/// otherwise the endpoint's `http` or `https` origin. `None` (unbound) when
+/// otherwise its receiver (see
+/// [`crate::identity::vc_issuer::receiver_domain_for`]). `None` (unbound) when
 /// neither is known; a `fabric://` forward to an unknown peer fails anyway.
 pub(crate) async fn vp_domain_for_target(
     listener_manager: &Arc<RwLock<Option<Arc<ConnectionPointListenerManager>>>>,
     target_endpoint: &str,
 ) -> Option<String> {
     if !target_endpoint.starts_with("fabric://") {
-        return crate::identity::vc_issuer::vp_domain_for_endpoint(target_endpoint);
+        return crate::identity::vc_issuer::receiver_domain_for(target_endpoint);
     }
-    let (gateway_id, _) = parse_fabric_target(target_endpoint).ok()?;
+    let gateway_id = fabric_gateway_id(target_endpoint)?;
     let manager = listener_manager
         .read()
         .await
@@ -2554,6 +2563,12 @@ mod tests {
                 .await
                 .as_deref(),
             Some("https://target.example")
+        );
+        assert_eq!(
+            vp_domain_for_target(&no_manager, "proxy://orders")
+                .await
+                .as_deref(),
+            Some("urn:agent-gateway:label:proxy")
         );
     }
 

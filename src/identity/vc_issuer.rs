@@ -34,8 +34,23 @@ pub fn vp_domain_for_endpoint(endpoint: &str) -> Option<String> {
     crate::identity::vp_domain::normalise_origin(&url::Url::parse(endpoint.trim()).ok()?)
 }
 
-/// The `domain` of a request-path presentation for `endpoint`: the endpoint's
-/// (see [`vp_domain_for_endpoint`]) when the presentation is `injected` into
+/// The receiver a presentation sent to a non-Fabric `endpoint` names: the
+/// [`crate::identity::VpLabel::Proxy`] label for one of the gateway's own MCP
+/// Proxies (`proxy://`), otherwise the endpoint's origin (see
+/// [`vp_domain_for_endpoint`]).
+pub fn receiver_domain_for(endpoint: &str) -> Option<String> {
+    if crate::mcp_proxies::types::endpoint_proxy_id(endpoint).is_some() {
+        return Some(
+            crate::identity::VpDomain::label(crate::identity::VpLabel::Proxy)
+                .as_str()
+                .to_string(),
+        );
+    }
+    vp_domain_for_endpoint(endpoint)
+}
+
+/// The `domain` of a request-path presentation for `endpoint`: its receiver
+/// (see [`receiver_domain_for`]) when the presentation is `injected` into
 /// the request sent there, [`AUDIT_ONLY_VP_DOMAIN`] when it is minted only for
 /// the audit trail.
 pub fn request_vp_domain(
@@ -43,7 +58,7 @@ pub fn request_vp_domain(
     endpoint: &str,
 ) -> Option<String> {
     if injected {
-        vp_domain_for_endpoint(endpoint)
+        receiver_domain_for(endpoint)
     } else {
         Some(AUDIT_ONLY_VP_DOMAIN.to_string())
     }
@@ -264,17 +279,6 @@ pub struct VCIssuerConfig {
 
     /// Storage path for keys and DIDs
     pub storage_path: PathBuf,
-}
-
-#[cfg(test)]
-thread_local! {
-    static PRESENTATIONS_SIGNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// How many agent presentations this thread has started to sign.
-#[cfg(test)]
-pub(crate) fn presentations_signed_on_this_thread() -> usize {
-    PRESENTATIONS_SIGNED.with(std::cell::Cell::get)
 }
 
 /// Whether a stored `issuer_config.json` still sets `is_vp_challenge_required`
@@ -2326,27 +2330,6 @@ impl VCIssuer {
         Ok(jwt)
     }
 
-    /// Create a Verifiable Presentation containing a Verifiable Credential for an agent
-    /// This is used when GW1 forwards identity to GW2 with proof of identity
-    #[cfg(test)]
-    pub async fn create_agent_identity_presentation(
-        &self,
-        agent_did: &str,
-        identity_fields: &std::collections::HashMap<String, serde_json::Value>,
-        challenge: Option<&str>,
-        domain: Option<&str>,
-    ) -> Result<String> {
-        self.create_agent_identity_presentation_with_binding(
-            agent_did,
-            identity_fields,
-            None,
-            challenge,
-            domain,
-            &crate::vta::key_directory::KeyScope::default(),
-        )
-        .await
-    }
-
     /// Create a VP with optional workload binding attestation.
     /// When `workload_binding` is provided, the VC uses structured `workloadBinding`
     /// instead of flat `identityFields`.
@@ -2389,8 +2372,6 @@ impl VCIssuer {
         chained_credentials: Vec<serde_json::Value>,
         scope: &crate::vta::key_directory::KeyScope,
     ) -> Result<String> {
-        #[cfg(test)]
-        PRESENTATIONS_SIGNED.with(|signed| signed.set(signed.get() + 1));
         let display_name = self
             .display_name_for_did(agent_did)
             .await;
@@ -2626,7 +2607,14 @@ impl VCIssuer {
         let verified = self
             .verify_agent_presentation_full(vp_input)
             .await?;
-        receivers.check(&verified.domains)?;
+        if let Err(refusal) = receivers.check(&verified.domains) {
+            warn!(
+                domain_count = verified.domains.len(),
+                expected = ?receivers,
+                "Refusing an identity presentation that is not addressed to this gateway"
+            );
+            return Err(refusal.into());
+        }
         Ok(verified)
     }
 }
@@ -2806,7 +2794,14 @@ mod tests {
         let agent_did = response.did;
 
         let vp_json_str = orchestrator
-            .create_agent_identity_presentation(&agent_did, &identity_fields, None, None)
+            .create_agent_identity_presentation_with_binding(
+                &agent_did,
+                &identity_fields,
+                None,
+                None,
+                None,
+                &crate::vta::key_directory::KeyScope::default(),
+            )
             .await
             .unwrap();
 
@@ -5590,7 +5585,17 @@ mod tests {
     }
 
     #[test]
+    fn receiver_domain_for_names_the_proxy_label_for_an_mcp_proxy_and_the_origin_otherwise() {
+        assert_eq!(receiver_domain_for("proxy://orders").as_deref(), Some("urn:agent-gateway:label:proxy"));
+        assert_eq!(receiver_domain_for("https://Target.example:443/mcp").as_deref(), Some("https://target.example"));
+        assert_eq!(receiver_domain_for("fabric://gateway-1/surface"), None);
+        assert_eq!(receiver_domain_for("not a url"), None);
+    }
+
+    #[test]
     fn a_request_presentation_is_bound_to_the_target_only_when_injected() {
+        assert_eq!(request_vp_domain(true, "proxy://orders").as_deref(), Some("urn:agent-gateway:label:proxy"));
+        assert_eq!(request_vp_domain(false, "proxy://orders").as_deref(), Some(AUDIT_ONLY_VP_DOMAIN));
         assert_eq!(request_vp_domain(true, "https://target.example/a2a").as_deref(), Some("https://target.example"));
         assert_eq!(request_vp_domain(false, "https://target.example/a2a").as_deref(), Some(AUDIT_ONLY_VP_DOMAIN));
         assert_eq!(request_vp_domain(false, "not a url").as_deref(), Some(AUDIT_ONLY_VP_DOMAIN));
@@ -5920,7 +5925,14 @@ mod tests {
         let identity_fields = HashMap::from([("name".to_string(), json!("agent"))]);
 
         let result = issuer
-            .create_agent_identity_presentation("did:example:no-key", &identity_fields, None, None)
+            .create_agent_identity_presentation_with_binding(
+                "did:example:no-key",
+                &identity_fields,
+                None,
+                None,
+                None,
+                &crate::vta::key_directory::KeyScope::default(),
+            )
             .await;
 
         let err = result.expect_err("minting without a provisioned agent key must fail, whatever the environment says");
@@ -8232,7 +8244,14 @@ mod surface_injection_tests {
         ) -> serde_json::Value {
             let vp = f
                 .issuer
-                .create_agent_identity_presentation(did, &HashMap::new(), None, None)
+                .create_agent_identity_presentation_with_binding(
+                    did,
+                    &HashMap::new(),
+                    None,
+                    None,
+                    None,
+                    &crate::vta::key_directory::KeyScope::default(),
+                )
                 .await
                 .unwrap();
             serde_json::from_str::<serde_json::Value>(&vp).unwrap()["proof"]["proofPurpose"].clone()

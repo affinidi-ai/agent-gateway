@@ -10595,7 +10595,7 @@ mod tests {
     #[tokio::test]
     async fn a_fabric_request_from_a_holder_over_its_limit_is_refused_with_a_429() {
         let _record = crate::identity::ssi::vp_replay::use_limits_on_this_thread(
-            crate::identity::ssi::vp_replay::VpReplayLimits { total: 10, per_holder: 0 },
+            crate::identity::ssi::vp_replay::VpReplayLimits { total: 10, per_caller: 0 },
         );
         for protocol in ["a2a", "mcp"] {
             let message = presentation_message("didcomm-3");
@@ -10609,8 +10609,8 @@ mod tests {
             assert!(body.contains("Too many agent presentations"), "{protocol}: {body}");
             assert_eq!(
                 retry_after,
-                Some(crate::identity::ssi::vp_replay::HOLDER_WINDOW_SECS.to_string()),
-                "{protocol}: the holder's window"
+                Some(crate::identity::ssi::vp_replay::BUCKET_WINDOW_SECS.to_string()),
+                "{protocol}: the caller's window"
             );
         }
     }
@@ -10620,7 +10620,7 @@ mod tests {
         for (reason, protocol) in [("full", "a2a"), ("full", "mcp"), ("closed", "a2a"), ("closed", "mcp")] {
             let _record = (reason == "full").then(|| {
                 crate::identity::ssi::vp_replay::use_limits_on_this_thread(
-                    crate::identity::ssi::vp_replay::VpReplayLimits { total: 0, per_holder: 10 },
+                    crate::identity::ssi::vp_replay::VpReplayLimits { total: 0, per_caller: 10 },
                 )
             });
             let _store = (reason == "closed").then(|| crate::storage::single_use::use_on_this_thread(None));

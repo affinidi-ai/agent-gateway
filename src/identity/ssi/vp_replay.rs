@@ -18,7 +18,7 @@ use super::vp_issuer::VP_LIFETIME_MINUTES;
 use crate::storage::single_use;
 
 /// How long a claim counts against its bucket's limit.
-pub(crate) const HOLDER_WINDOW_SECS: u64 = 420;
+pub(crate) const BUCKET_WINDOW_SECS: u64 = 420;
 
 /// How long a caller refused because the record cannot take claims is told to
 /// wait: how often a node waiting for the single-use journals tries to take
@@ -384,7 +384,7 @@ pub enum VpRefusal {
     /// room left beside the other flows' unused reservations (503).
     TotalLimit,
     /// The claim's [`ClaimBucket`] is over its own limit (429).
-    HolderLimit,
+    CallerLimit,
     /// A proof is in a format whose signature can be encoded again, so no
     /// replay key identifies it.
     Unsupported,
@@ -396,7 +396,7 @@ impl VpRefusal {
             Self::Duplicate => VpRefusalReason::Replay,
             Self::Unavailable => VpRefusalReason::StoreUnavailable,
             Self::TotalLimit => VpRefusalReason::LimitTotal,
-            Self::HolderLimit => VpRefusalReason::LimitHolder,
+            Self::CallerLimit => VpRefusalReason::LimitHolder,
             Self::Unsupported => VpRefusalReason::Suite,
         }
     }
@@ -408,7 +408,7 @@ impl VpRefusal {
     /// clear.
     pub fn retry_after(self) -> Option<u64> {
         match self {
-            Self::HolderLimit => Some(HOLDER_WINDOW_SECS),
+            Self::CallerLimit => Some(BUCKET_WINDOW_SECS),
             Self::TotalLimit => Some(RECORD_SECS),
             Self::Unavailable => Some(UNAVAILABLE_RETRY_SECS),
             Self::Duplicate | Self::Unsupported => None,
@@ -642,18 +642,18 @@ pub(crate) fn fresh_presented(holder: &str) -> Presented {
 
 /// How many proof records this node holds at once, part of them reserved for
 /// each flow, and how many one [`ClaimBucket`] may claim within
-/// [`HOLDER_WINDOW_SECS`].
+/// [`BUCKET_WINDOW_SECS`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VpReplayLimits {
     pub total: usize,
-    pub per_holder: usize,
+    pub per_caller: usize,
 }
 
 impl Default for VpReplayLimits {
     fn default() -> Self {
         Self {
             total: 250_000,
-            per_holder: 25_000,
+            per_caller: 25_000,
         }
     }
 }
@@ -765,7 +765,7 @@ impl VpReplay {
         let mut budget = self.lock();
         budget.prune(now, PRUNE_PER_CLAIM.saturating_add(keys.len()));
         let mut refused = budget.refusal(flow, keys, holder, self.limits);
-        if matches!(refused, Some(VpRefusal::TotalLimit | VpRefusal::HolderLimit)) {
+        if matches!(refused, Some(VpRefusal::TotalLimit | VpRefusal::CallerLimit)) {
             budget.prune(now, usize::MAX);
             refused = budget.refusal(flow, keys, holder, self.limits);
         }
@@ -809,7 +809,7 @@ fn deduplicate(keys: &[VpReplayKey]) -> Vec<[u8; 32]> {
 
 /// This node's live proof records, each until its expiry with the flow it
 /// counts against, the count of each flow's records, and the count of each
-/// [`ClaimBucket`]'s claims within [`HOLDER_WINDOW_SECS`]. Buckets are counted
+/// [`ClaimBucket`]'s claims within [`BUCKET_WINDOW_SECS`]. Buckets are counted
 /// by the SHA-256 of their key.
 #[derive(Default)]
 struct Budget {
@@ -818,7 +818,7 @@ struct Budget {
     per_flow: [usize; 4],
     windows: HashMap<[u8; 32], ([u8; 32], u64)>,
     by_window_end: BTreeSet<(u64, [u8; 32])>,
-    per_holder: HashMap<[u8; 32], usize>,
+    per_caller: HashMap<[u8; 32], usize>,
 }
 
 impl Budget {
@@ -837,8 +837,8 @@ impl Budget {
             Some(VpRefusal::Duplicate)
         } else if !self.has_room(flow, keys.len(), limits.total) {
             Some(VpRefusal::TotalLimit)
-        } else if self.claims_of(holder) + keys.len() > limits.per_holder {
-            Some(VpRefusal::HolderLimit)
+        } else if self.claims_of(holder) + keys.len() > limits.per_caller {
+            Some(VpRefusal::CallerLimit)
         } else {
             None
         }
@@ -877,7 +877,7 @@ impl Budget {
         &self,
         holder: &[u8; 32],
     ) -> usize {
-        self.per_holder
+        self.per_caller
             .get(holder)
             .copied()
             .unwrap_or(0)
@@ -892,7 +892,7 @@ impl Budget {
         now: u64,
     ) {
         self.forget(digest);
-        let window_ends = now.saturating_add(HOLDER_WINDOW_SECS);
+        let window_ends = now.saturating_add(BUCKET_WINDOW_SECS);
         self.expiries
             .insert(*digest, (expires_at, flow));
         self.by_expiry
@@ -903,7 +903,7 @@ impl Budget {
         self.by_window_end
             .insert((window_ends, *digest));
         *self
-            .per_holder
+            .per_caller
             .entry(*holder)
             .or_default() += 1;
     }
@@ -959,12 +959,12 @@ impl Budget {
         self.by_window_end
             .remove(&(window_ends, *digest));
         if let Some(count) = self
-            .per_holder
+            .per_caller
             .get_mut(&holder)
         {
             *count = count.saturating_sub(1);
             if *count == 0 {
-                self.per_holder
+                self.per_caller
                     .remove(&holder);
             }
         }
@@ -998,9 +998,9 @@ mod tests {
 
     fn replay(
         total: usize,
-        per_holder: usize,
+        per_caller: usize,
     ) -> VpReplay {
-        VpReplay::new(VpReplayLimits { total, per_holder })
+        VpReplay::new(VpReplayLimits { total, per_caller })
     }
 
     fn own_store() -> ThreadStoreGuard {
@@ -1081,9 +1081,9 @@ mod tests {
         let replay = replay(10, 2);
 
         assert_eq!(claim(&replay, &[key(1), key(2)], "did:example:a", NOW).await, Ok(vec![[1; 32], [2; 32]]));
-        assert_eq!(claim(&replay, &[key(3)], "did:example:a", NOW + 1).await, Err(VpRefusal::HolderLimit));
+        assert_eq!(claim(&replay, &[key(3)], "did:example:a", NOW + 1).await, Err(VpRefusal::CallerLimit));
         assert_eq!(claim(&replay, &[key(3)], "did:example:b", NOW + 1).await, Ok(vec![[3; 32]]));
-        assert_eq!(claim(&replay, &[key(4)], "did:example:a", NOW + HOLDER_WINDOW_SECS).await, Ok(vec![[4; 32]]));
+        assert_eq!(claim(&replay, &[key(4)], "did:example:a", NOW + BUCKET_WINDOW_SECS).await, Ok(vec![[4; 32]]));
     }
 
     #[tokio::test]
@@ -1402,12 +1402,12 @@ mod tests {
             vec![&[2; 32]]
         );
         assert_eq!(budget.windows.len(), 0, "both holder windows ended");
-        assert!(budget.per_holder.is_empty());
+        assert!(budget.per_caller.is_empty());
     }
 
     #[test]
     fn a_refusal_a_retry_can_clear_says_when_to_retry() {
-        assert_eq!(VpRefusal::HolderLimit.retry_after(), Some(HOLDER_WINDOW_SECS));
+        assert_eq!(VpRefusal::CallerLimit.retry_after(), Some(BUCKET_WINDOW_SECS));
         assert_eq!(VpRefusal::TotalLimit.retry_after(), Some(RECORD_SECS));
         assert_eq!(VpRefusal::Unavailable.retry_after(), Some(UNAVAILABLE_RETRY_SECS));
         assert_eq!(VpRefusal::Duplicate.retry_after(), None);
@@ -1689,10 +1689,10 @@ mod tests {
     #[test]
     fn the_unauthenticated_access_point_bucket_fits_in_the_access_point_reservation() {
         let limits = VpReplayLimits::default();
-        let windows_per_record = usize::try_from(RECORD_SECS.div_ceil(HOLDER_WINDOW_SECS)).expect("a small count");
+        let windows_per_record = usize::try_from(RECORD_SECS.div_ceil(BUCKET_WINDOW_SECS)).expect("a small count");
 
         assert!(
-            limits.per_holder * windows_per_record <= FlowShare::AccessPoint.reserved(limits.total),
+            limits.per_caller * windows_per_record <= FlowShare::AccessPoint.reserved(limits.total),
             "the records one bucket can hold live at once stay within the Access Point reservation"
         );
     }
@@ -1700,7 +1700,7 @@ mod tests {
     #[tokio::test]
     async fn presentations_from_minted_holders_share_one_unauthenticated_bucket() {
         let _store = own_store();
-        let _record = use_limits_on_this_thread(VpReplayLimits { total: 100, per_holder: 3 });
+        let _record = use_limits_on_this_thread(VpReplayLimits { total: 100, per_caller: 3 });
         let admit_from = |holder: String, flow: &'static str, bucket: ClaimBucket| async move {
             admit(flow, &fresh_presented(&holder), &bucket).await
         };
@@ -1715,7 +1715,7 @@ mod tests {
         }
         assert!(matches!(
             admit_from("did:key:minted3".to_string(), FLOW_ACCESS_POINT, ClaimBucket::Unauthenticated).await,
-            Err(VpRefusal::HolderLimit)
+            Err(VpRefusal::CallerLimit)
         ));
         assert!(
             admit_from(

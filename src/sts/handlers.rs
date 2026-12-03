@@ -1703,7 +1703,7 @@ fn presentation_not_admitted(refusal: crate::identity::ssi::vp_replay::VpRefusal
     match refusal {
         VpRefusal::Duplicate => StsError::InvalidGrant(VP_REPLAY_REFUSED.to_string()),
         VpRefusal::Unsupported => StsError::InvalidGrant(VP_PROOF_UNSUPPORTED.to_string()),
-        VpRefusal::HolderLimit => {
+        VpRefusal::CallerLimit => {
             StsError::TooManyRequests("too many VP subject tokens".to_string(), refusal.retry_after())
         }
         VpRefusal::Unavailable | VpRefusal::TotalLimit => {
@@ -5063,7 +5063,7 @@ mod tests {
         assert_eq!(retry_after(replayed), None);
         assert_eq!(retry_after(unsupported), None);
 
-        let over_limit = presentation_not_admitted(VpRefusal::HolderLimit);
+        let over_limit = presentation_not_admitted(VpRefusal::CallerLimit);
         assert_eq!(over_limit.error_code(), "temporarily_unavailable");
         assert_eq!(over_limit.http_status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(retry_after(over_limit).as_deref(), Some("420"));
