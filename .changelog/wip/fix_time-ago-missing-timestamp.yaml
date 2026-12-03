@@ -1,0 +1,14 @@
+branch: fix/time-ago-missing-timestamp
+changes:
+  added: []
+  changed: []
+  fixed:
+    - timestamp: '2026-12-03T00:00:00Z'
+      title: Stop the Credentials page crashing on an audit event with no timestamp
+      description: >-
+        The Delegation Audit tab on the Credentials page no longer crashes the whole page when
+        an audit record has no timestamp. The age column now shows a dash for that record, the
+        same as the date helper beside it, and the rest of the log renders.
+  removed: []
+  security: []
+  breaking: []
