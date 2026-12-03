@@ -6080,7 +6080,7 @@ async fn process_charged_forward_request(
             Err(refusal) => {
                 record_receiver_refusal(&audit_facts, refusal);
                 return ForwardRefusal::PresentationRefused
-                    .into_forward_response(&body_bytes)
+                    .into_forward_response()
                     .await;
             }
         };
@@ -11304,7 +11304,7 @@ mod tests {
             };
             assert!(matches!(refusal, ForwardRefusal::PresentationRefused), "{domain:?}: {refusal:?}");
             match refusal
-                .into_forward_response(b"")
+                .into_forward_response()
                 .await
             {
                 ProcessingResult::RequiresResponse { response_body, .. } => {
