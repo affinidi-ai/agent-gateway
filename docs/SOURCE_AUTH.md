@@ -1956,17 +1956,18 @@ flood on one flow cannot refuse another that is within its reservation: presenta
 the Access Points cannot refuse the token exchange or Fabric. The caller is one this gateway
 authenticated, never the presentation's holder DID, which a caller can make for itself: at an
 Access Point, the caller its source authentication identified (an API key, a JWT subject of its
-issuer, an mTLS principal; for a token of this gateway's own Resource Server, the token exchange
-client its `client_id` names), with a count of its own on each surface; on a Fabric request, the
-paired gateway's Connection Point that sent it; on a Fabric answer, the paired gateway that
-answered; at the token exchange, the client that authenticated. Every other caller at an Access
-Point (a surface without source authentication, a public Access Point's failed caller, a Resource
-Server token with no `client_id`, and every DID Auth caller, even on a surface with
-`allowed_dids`) counts against one count per flow that all such callers on the node share.
+issuer, an mTLS principal, a DID Auth DID the surface's `allowed_dids` names; for a token of this
+gateway's own Resource Server, the token exchange client its `client_id` names), with a count of
+its own on each surface; on a Fabric request, the paired gateway's Connection Point that sent it;
+on a Fabric answer, the paired gateway that answered; at the token exchange, the client that
+authenticated. Every other caller at an Access Point (a surface without source authentication, a
+public Access Point's failed caller, a Resource Server token with no `client_id`, and a DID Auth
+caller whose DID no `allowed_dids` names, which it can make for itself) counts against one count
+per flow that all such callers on the node share.
 
 Each count allows 25,000 presentation proofs within 420 seconds, about 60 a second: one per API
-key, JWT subject, token exchange client and paired gateway, and one for all callers without an
-authenticated identity per flow across the node.
+key, JWT subject, listed DID Auth DID, token exchange client and paired gateway, and one for all
+callers without an authenticated identity per flow across the node.
 
 Accepted risk: one caller without an authenticated identity can use that shared count up, and then
 every request carrying a presentation from a caller without one, at any Access Point on the node,

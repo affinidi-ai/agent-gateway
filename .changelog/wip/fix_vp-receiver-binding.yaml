@@ -200,11 +200,12 @@ changes:
         seconds per caller this gateway authenticated (the source-authenticated caller on each
         Access Point surface, the sending or answering paired gateway on Fabric, the client at the token
         exchange; for a token of the gateway's own Resource Server, the client its `client_id`
-        names), never per holder DID, which a caller can make for itself: about 60 proofs a
-        second per API key, JWT subject, token exchange client or paired gateway. Every other
-        caller at an Access Point, including every DID Auth caller even on a surface with
-        `allowed_dids`, shares one such count per flow across the node (25,000 within 420
-        seconds), so one caller cannot fill the record past the Access Point reservation. A request
+        names; for a DID Auth caller, a DID the surface's `allowed_dids` names), never per holder
+        DID, which a caller can make for itself: about 60 proofs a second per API key, JWT
+        subject, listed DID Auth DID, token exchange client or paired gateway. Every other caller
+        at an Access Point, including a DID Auth caller whose DID no `allowed_dids` names, shares
+        one such count per flow across the node (25,000 within 420 seconds), so one caller cannot
+        fill the record past the Access Point reservation. A request
         cancelled before it is sent keeps its claim. After a restart, or on
         another active node, a copy within its lifetime (at most 7 minutes) can be used once more
         at the receiver it names. Migration: sign a new presentation for every request, retries

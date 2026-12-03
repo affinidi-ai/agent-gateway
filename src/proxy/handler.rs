@@ -1833,7 +1833,14 @@ impl InboundPayment<'_> {
         crate::identity::ssi::vp_replay::admit(
             crate::identity::ssi::vp_replay::FLOW_ACCESS_POINT,
             self.presented,
-            &crate::identity::ssi::vp_replay::ClaimBucket::of_caller(self.identity, &state.surface.surface_id),
+            &crate::identity::ssi::vp_replay::ClaimBucket::of_caller(
+                self.identity,
+                &state.surface.surface_id,
+                state
+                    .surface
+                    .did_auth_config()
+                    .map_or(&[], |config| config.allowed_dids.as_slice()),
+            ),
         )
         .await
         .map_err(|refusal| {

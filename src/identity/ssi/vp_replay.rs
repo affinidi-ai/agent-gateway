@@ -109,18 +109,27 @@ pub enum ClaimBucket {
 
 impl ClaimBucket {
     /// The bucket of the caller source authentication identified at an Access
-    /// Point of `surface_id`. A DID Auth caller shares the unauthenticated
-    /// bucket, since a surface with no `allowed_dids` admits any DID it
-    /// controls. A token of this gateway's own Resource Server is counted
-    /// against the token exchange client named in its `client_id`, since its
-    /// `sub` can be a holder DID the client presented; without one it shares
-    /// the unauthenticated bucket.
+    /// Point of `surface_id`, whose DID Auth method lists `allowed_dids`. A DID
+    /// Auth caller whose DID that list names is counted on its own; any other
+    /// shares the unauthenticated bucket, since a surface with no
+    /// `allowed_dids` admits any DID it controls. A token of this gateway's own
+    /// Resource Server is counted against the token exchange client named in
+    /// its `client_id`, since its `sub` can be a holder DID the client
+    /// presented; without one it shares the unauthenticated bucket.
     pub fn of_caller(
         identity: Option<&crate::source_auth::AuthenticatedIdentity>,
         surface_id: &str,
+        allowed_dids: &[String],
     ) -> Self {
         use crate::source_auth::AuthenticatedIdentity;
         match identity {
+            Some(identity @ AuthenticatedIdentity::DidAuth { did })
+                if allowed_dids
+                    .iter()
+                    .any(|allowed| allowed.trim() == did) =>
+            {
+                Self::Caller(format!("{surface_id}\0{}", identity.principal_key()))
+            }
             None | Some(AuthenticatedIdentity::DidAuth { .. }) => Self::Unauthenticated,
             Some(AuthenticatedIdentity::JwtBearer { strategy_id: None, claims, .. }) => claims
                 .get("client_id")
@@ -1733,16 +1742,28 @@ mod tests {
                 .is_ok(),
             "each flow has its own unauthenticated bucket"
         );
-        assert_eq!(ClaimBucket::of_caller(None, "surface-a"), ClaimBucket::Unauthenticated);
+        assert_eq!(ClaimBucket::of_caller(None, "surface-a", &[]), ClaimBucket::Unauthenticated);
+        let did_auth = |did: &str| crate::source_auth::AuthenticatedIdentity::DidAuth { did: did.to_string() };
         assert_eq!(
-            ClaimBucket::of_caller(
-                Some(&crate::source_auth::AuthenticatedIdentity::DidAuth {
-                    did: "did:key:minted6".to_string()
-                }),
-                "surface-a"
-            ),
+            ClaimBucket::of_caller(Some(&did_auth("did:key:minted6")), "surface-a", &[]),
             ClaimBucket::Unauthenticated,
             "a DID Auth caller may mint its DID"
+        );
+        let allowed = vec!["did:example:other".to_string(), " did:example:listed ".to_string()];
+        assert_eq!(
+            ClaimBucket::of_caller(Some(&did_auth("did:key:minted6")), "surface-a", &allowed),
+            ClaimBucket::Unauthenticated,
+            "a DID the surface does not list shares the unauthenticated bucket"
+        );
+        assert_eq!(
+            ClaimBucket::of_caller(Some(&did_auth("did:example:listed")), "surface-a", &allowed),
+            ClaimBucket::Caller("surface-a\0did-auth:did:example:listed".to_string()),
+            "a DID the surface lists in allowed_dids has a count of its own"
+        );
+        assert_ne!(
+            ClaimBucket::of_caller(Some(&did_auth("did:example:listed")), "surface-a", &allowed),
+            ClaimBucket::of_caller(Some(&did_auth("did:example:listed")), "surface-b", &allowed),
+            "a listed DID has a count of its own on each surface"
         );
         let resource_server_token = |claims: Value| crate::source_auth::AuthenticatedIdentity::JwtBearer {
             subject: claims["sub"]
@@ -1757,16 +1778,18 @@ mod tests {
         assert_eq!(
             ClaimBucket::of_caller(
                 Some(&resource_server_token(json!({ "sub": "did:key:minted7", "client_id": "agent-client" }))),
-                "surface-a"
+                "surface-a",
+                &[]
             ),
             ClaimBucket::of_caller(
                 Some(&resource_server_token(json!({ "sub": "did:key:minted8", "client_id": "agent-client" }))),
-                "surface-a"
+                "surface-a",
+                &[]
             ),
             "the gateway's own tokens count against their client, whatever subject they name"
         );
         assert_eq!(
-            ClaimBucket::of_caller(Some(&resource_server_token(json!({ "sub": "did:key:minted9" }))), "surface-a"),
+            ClaimBucket::of_caller(Some(&resource_server_token(json!({ "sub": "did:key:minted9" }))), "surface-a", &[]),
             ClaimBucket::Unauthenticated,
             "a gateway token naming no client shares the unauthenticated bucket"
         );
@@ -1775,8 +1798,8 @@ mod tests {
             provider_agent_id: None,
         };
         assert_ne!(
-            ClaimBucket::of_caller(Some(&api_key), "surface-a"),
-            ClaimBucket::of_caller(Some(&api_key), "surface-b"),
+            ClaimBucket::of_caller(Some(&api_key), "surface-a", &[]),
+            ClaimBucket::of_caller(Some(&api_key), "surface-b", &[]),
             "one principal has a count of its own on each surface"
         );
         assert_eq!(ClaimBucket::of_peer(None), ClaimBucket::Unauthenticated);
