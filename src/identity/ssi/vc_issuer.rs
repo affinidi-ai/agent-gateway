@@ -44,7 +44,11 @@ impl CredentialContexts {
     /// `Published` while the `published_credential_contexts` feature flag is on, otherwise
     /// `Earlier`, also when the settings cannot be read.
     pub fn issued() -> Self {
-        if crate::storage::settings_store::system_flag_enabled(FLAG_PUBLISHED_CREDENTIAL_CONTEXTS) {
+        Self::from_flag(crate::storage::settings_store::system_flag_enabled(FLAG_PUBLISHED_CREDENTIAL_CONTEXTS))
+    }
+
+    fn from_flag(published: bool) -> Self {
+        if published {
             Self::Published
         } else {
             Self::Earlier
@@ -470,9 +474,8 @@ mod tests {
 
     #[test]
     fn the_published_contexts_are_issued_only_while_the_flag_is_on() {
-        if crate::storage::settings_store::global_settings_store().is_none() {
-            assert_eq!(CredentialContexts::issued(), CredentialContexts::Earlier);
-        }
+        assert_eq!(CredentialContexts::from_flag(true), CredentialContexts::Published);
+        assert_eq!(CredentialContexts::from_flag(false), CredentialContexts::Earlier);
     }
 
     #[tokio::test]

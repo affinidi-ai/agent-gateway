@@ -685,23 +685,41 @@ fn ensure_verified(
     }
 }
 
-/// Refuses a Workload Binding whose plain terms are not in the JSON shape policy reads them in:
-/// the binding and its `caller` objects, `delegated` a boolean, and `traceId`, `target`,
-/// `caller.user_hash`, `caller.identity_source` and `caller.assurance` strings.
+/// Refuses a credential that is not in the JSON shape the gateway issues and policy reads:
+/// - its `@context` lists context URLs only, never an inline context;
+/// - `credentialSubject`, its `workloadBinding` and the binding's `caller` are objects whose keys
+///   are plain terms, never a keyword (`@nest`, `@context`), a compact IRI (`wa:delegated`) or
+///   an IRI;
+/// - `delegated` is a boolean, and `traceId`, `target`, `caller.user_hash`,
+///   `caller.identity_source` and `caller.assurance` are strings.
 ///
-/// Under the published workload context these terms are RDF statements, and `eddsa-rdfc-2022`
-/// signs statements rather than JSON: `true`, `[true]` and `{"@value": true}` are the same
-/// statement, so a credential reshaped that way still verifies, then reads as not delegated.
-fn ensure_workload_binding_shape(vc: &Value) -> Result<()> {
-    let Some(binding) = vc
-        .get("credentialSubject")
-        .and_then(|subject| subject.get("workloadBinding"))
-    else {
+/// `eddsa-rdfc-2022` signs RDF statements rather than JSON. `true`, `[true]` and
+/// `{"@value": true}` are the same statement, and so are a term, its compact IRI, its IRI and a
+/// term an inline context maps to it, so a credential reshaped that way still verifies while the
+/// JSON policy reads loses the term, and a binding then reads as not delegated.
+fn ensure_issued_shape(vc: &Value) -> Result<()> {
+    match vc.get("@context") {
+        Some(Value::Array(contexts))
+            if contexts
+                .iter()
+                .all(Value::is_string) => {}
+        Some(Value::String(_)) | None => {}
+        Some(_) => anyhow::bail!("@context holds an inline context"),
+    }
+    let Some(subject) = vc.get("credentialSubject") else {
+        return Ok(());
+    };
+    let subject = subject
+        .as_object()
+        .context("credentialSubject is not an object")?;
+    ensure_plain_terms(subject, "credentialSubject")?;
+    let Some(binding) = subject.get("workloadBinding") else {
         return Ok(());
     };
     let binding = binding
         .as_object()
         .context("workloadBinding is not an object")?;
+    ensure_plain_terms(binding, "workloadBinding")?;
     ensure_shape(binding, "delegated", Value::is_boolean, "a boolean")?;
     ensure_shape(binding, "traceId", Value::is_string, "a string")?;
     ensure_shape(binding, "target", Value::is_string, "a string")?;
@@ -709,11 +727,25 @@ fn ensure_workload_binding_shape(vc: &Value) -> Result<()> {
         let caller = caller
             .as_object()
             .context("workloadBinding.caller is not an object")?;
+        ensure_plain_terms(caller, "workloadBinding.caller")?;
         for term in ["user_hash", "identity_source", "assurance"] {
             ensure_shape(caller, term, Value::is_string, "a string")?;
         }
     }
     Ok(())
+}
+
+fn ensure_plain_terms(
+    object: &serde_json::Map<String, Value>,
+    path: &str,
+) -> Result<()> {
+    match object
+        .keys()
+        .find(|key| key.starts_with('@') || key.contains(':'))
+    {
+        Some(key) => anyhow::bail!("{path} has the key {key:?}, which is not a plain term"),
+        None => Ok(()),
+    }
 }
 
 fn ensure_shape(
@@ -948,7 +980,7 @@ impl LocalVerifier {
                 ensure_verified(vc.verify(&params).await, &what)?;
                 ensure_proof_purpose(&vc.proofs, VC_PROOF_PURPOSES, &params.resolver, &cached, refreshed, &what, "vc")
                     .await?;
-                ensure_workload_binding_shape(vc_json).with_context(|| format!("{} workload binding", what))?;
+                ensure_issued_shape(vc_json).with_context(|| format!("{} is not in its issued shape", what))?;
             }
 
             credentials.push(vc_result);
@@ -1193,39 +1225,95 @@ mod tests {
         assert!(verify(&f, &vp).await.is_err(), "an altered trace must not verify");
     }
 
+    const WA_DELEGATED: &str = "https://schema.affinidi.io/TWorkloadAttestationCredentialV1R0.jsonld#delegated";
+
+    fn rename(
+        object: &mut Value,
+        from: &str,
+        to: &str,
+    ) {
+        let object = object
+            .as_object_mut()
+            .expect("an object");
+        let value = object
+            .remove(from)
+            .expect("the key to rename");
+        object.insert(to.to_string(), value);
+    }
+
     /// Each reshaping leaves the signed RDF statements, and so the `eddsa-rdfc-2022` proof,
-    /// unchanged, but would make policy read the binding differently.
+    /// unchanged, but would make policy read the binding differently or not at all.
     #[tokio::test]
-    async fn rejects_a_workload_attestation_whose_plain_terms_were_reshaped_after_signing() {
+    async fn rejects_a_workload_attestation_reshaped_after_signing() {
         let f = fixture().await;
-        let reshapings: [(&str, fn(&mut Value)); 5] = [
-            ("delegated as an array", |b| b["delegated"] = json!([true])),
-            ("delegated as a value object", |b| b["delegated"] = json!({ "@value": true })),
-            ("target as an array", |b| b["target"] = json!(["https://bravo.example.test/a2a"])),
-            ("caller as an array", |b| b["caller"] = json!([b["caller"].clone()])),
-            ("assurance as an array", |b| b["caller"]["assurance"] = json!(["gateway_attested"])),
+        let reshapings: [(&str, fn(&mut Value)); 10] = [
+            ("delegated as an array", |vc| vc["credentialSubject"]["workloadBinding"]["delegated"] = json!([true])),
+            ("delegated as a value object", |vc| {
+                vc["credentialSubject"]["workloadBinding"]["delegated"] = json!({ "@value": true })
+            }),
+            ("target as an array", |vc| {
+                vc["credentialSubject"]["workloadBinding"]["target"] = json!(["https://bravo.example.test/a2a"])
+            }),
+            ("caller as an array", |vc| {
+                let binding = &mut vc["credentialSubject"]["workloadBinding"];
+                binding["caller"] = json!([binding["caller"].clone()])
+            }),
+            ("assurance as an array", |vc| {
+                vc["credentialSubject"]["workloadBinding"]["caller"]["assurance"] = json!(["gateway_attested"])
+            }),
+            ("delegated under its compact IRI", |vc| {
+                rename(&mut vc["credentialSubject"]["workloadBinding"], "delegated", "wa:delegated")
+            }),
+            ("delegated under its IRI", |vc| {
+                rename(&mut vc["credentialSubject"]["workloadBinding"], "delegated", WA_DELEGATED)
+            }),
+            ("delegated nested under @nest", |vc| {
+                let binding = &mut vc["credentialSubject"]["workloadBinding"];
+                let delegated = binding
+                    .as_object_mut()
+                    .and_then(|b| b.remove("delegated"))
+                    .expect("delegated");
+                binding["@nest"] = json!({ "delegated": delegated });
+            }),
+            ("user_hash under its compact IRI", |vc| {
+                rename(&mut vc["credentialSubject"]["workloadBinding"]["caller"], "user_hash", "wa:userHash")
+            }),
+            ("delegated under a term an inline context defines", |vc| {
+                vc["@context"]
+                    .as_array_mut()
+                    .expect("the contexts")
+                    .push(json!({ "flag": WA_DELEGATED }));
+                rename(&mut vc["credentialSubject"]["workloadBinding"], "delegated", "flag")
+            }),
         ];
         for (reshaping, reshape) in reshapings {
             let mut vc = issue_workload_vc(&f, &f.holder_did).await;
-            reshape(&mut vc["credentialSubject"]["workloadBinding"]);
+            reshape(&mut vc);
             let vp = present(&f.holder_key, &f.holder_did, vec![vc]).await;
 
             let Err(err) = verify(&f, &vp).await else {
                 panic!("{reshaping} verified");
             };
-            assert!(format!("{err:#}").contains("workload binding"), "{reshaping} refused for another reason: {err:#}");
+            assert!(format!("{err:#}").contains("issued shape"), "{reshaping} refused for another reason: {err:#}");
         }
     }
 
-    /// The same check on the reshaped binding alone, without a signature in the way.
+    /// The same check on the credential alone, without a signature in the way.
     #[test]
-    fn a_workload_binding_in_its_issued_shape_passes_the_shape_check() {
-        let vc = json!({ "credentialSubject": { "workloadBinding": sample_workload_binding() } });
-        ensure_workload_binding_shape(&vc).expect("the issued shape");
+    fn a_credential_in_its_issued_shape_passes_the_shape_check() {
+        let vc = json!({
+            "@context": ["https://www.w3.org/ns/credentials/v2", crate::identity::ssi::context::CTX_WORKLOAD_ATTESTATION_URL],
+            "credentialSubject": { "id": "did:example:alpha", "workloadBinding": sample_workload_binding() },
+        });
+        ensure_issued_shape(&vc).expect("the issued shape");
 
         let mut wrapped = vc.clone();
         wrapped["credentialSubject"]["workloadBinding"] = json!([sample_workload_binding()]);
-        assert!(ensure_workload_binding_shape(&wrapped).is_err(), "a binding wrapped in an array");
+        assert!(ensure_issued_shape(&wrapped).is_err(), "a binding wrapped in an array");
+
+        let mut renamed = vc.clone();
+        rename(&mut renamed["credentialSubject"], "workloadBinding", "wa:workloadBinding");
+        assert!(ensure_issued_shape(&renamed).is_err(), "a binding under its compact IRI");
     }
 
     /// Credentials issued before the published contexts name the earlier agent-identity
