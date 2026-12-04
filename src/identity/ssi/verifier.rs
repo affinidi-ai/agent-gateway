@@ -1344,6 +1344,24 @@ mod tests {
         }
     }
 
+    /// `["<date>"]` is the same RDF statement as `"<date>"`, and the lifetime check reads only a
+    /// string, so a wrapped lifetime must be refused before it can skip that check.
+    #[tokio::test]
+    async fn rejects_a_credential_whose_lifetime_was_wrapped_after_signing() {
+        let f = fixture().await;
+        for term in ["validFrom", "validUntil"] {
+            let vc = issue_workload_vc(&f, &f.holder_did).await;
+            let mut vp = present(&f.holder_key, &f.holder_did, vec![vc]).await;
+            let presented = &mut vp["verifiableCredential"];
+            presented[term] = json!([presented[term].clone()]);
+
+            let Err(err) = verify(&f, &vp).await else {
+                panic!("a credential with {term} wrapped in an array verified");
+            };
+            assert!(err.contains("invalid type: sequence"), "{term} refused for another reason: {err}");
+        }
+    }
+
     /// The same check on the credential alone, without a signature in the way.
     #[test]
     fn a_credential_in_its_issued_shape_passes_the_shape_check() {
