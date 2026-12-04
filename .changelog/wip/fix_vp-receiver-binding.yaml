@@ -52,7 +52,14 @@ changes:
         previous attempt's answer. Each presentation an attempt may have delivered is recorded as
         `vp_injected`. On a
         `fabric://` Transit Point the peer gateway is looked up once, so the presentation names the
-        gateway the request is sent to.
+        gateway the request is sent to. When a direct MCP POST falls back to a Legacy SSE session,
+        the fallback likewise carries a newly signed presentation instead of the one the first
+        attempt sent, so a Target that recorded the first does not refuse the fallback as a
+        replay. A fallback whose presentation cannot be signed is not sent, and it is recorded as
+        `vp_injected` only once its message was posted and answered. A Target bound by external
+        consent is never sent a presentation, so its grant retry needs none. A `tools/list` or
+        `initialize` that an owned MCP proxy answers itself sends no presentation and records
+        no `vp_injected`.
   fixed:
     - timestamp: '2026-12-01T10:00:00Z'
       title: Write a vp_injected record only for a presentation that may have left
@@ -70,16 +77,6 @@ changes:
         trail, with `inject_vp` off, is never recorded as `vp_injected`. On Fabric receive the
         `vp_injected` record (`request_path_fabric_received`) is written only once the request is
         admitted, so a request a policy denies is not recorded as received.
-    - timestamp: '2026-12-04T10:00:00Z'
-      title: Sign a new agent presentation for the legacy MCP SSE fallback
-      description: >-
-        When a direct MCP POST falls back to a Legacy SSE session, the fallback carries a newly
-        signed agent Verifiable Presentation instead of the one the first attempt sent, so a
-        Target that recorded the first is not refusing the fallback as a replay. A fallback whose
-        presentation cannot be signed is not sent, and it is recorded as `vp_injected` only once
-        its message was posted and answered. A Target bound by external consent is never sent a
-        presentation, so its grant retry needs none. A `tools/list` or `initialize` that an owned
-        MCP proxy answers itself no longer records `vp_injected`, since it sends no presentation.
   removed: []
   security:
     - timestamp: '2026-12-03T16:30:00Z'
