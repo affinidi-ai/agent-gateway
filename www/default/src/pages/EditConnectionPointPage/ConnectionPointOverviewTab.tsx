@@ -20,7 +20,6 @@ interface ConnectionPoint {
   created_at: string;
   last_used_at?: string;
   expires_at?: string;
-  secret?: string;
   enabled?: boolean;
   did_method?: string;
   runtime_status?: ConnectionRuntimeStatus;
@@ -37,7 +36,6 @@ interface ConnectionPointOverviewTabProps {
   formData: ConnectionPointFormData;
   onInputChange: (field: keyof ConnectionPointFormData, value: string | boolean) => void;
   onCopyUrl: () => void;
-  onCopySecret: () => void;
 }
 
 const ConnectionPointOverviewTab: React.FC<ConnectionPointOverviewTabProps> = ({
@@ -45,11 +43,9 @@ const ConnectionPointOverviewTab: React.FC<ConnectionPointOverviewTabProps> = ({
   formData,
   onInputChange,
   onCopyUrl,
-  onCopySecret,
 }) => {
   // Force re-render every 30 seconds to update relative time displays ("5 minutes ago")
   const [, setTick] = React.useState(0);
-  const [showSecret, setShowSecret] = React.useState(false);
   const [reconnecting, setReconnecting] = React.useState(false);
   const [reconnectMessage, setReconnectMessage] = React.useState<string | null>(null);
   React.useEffect(() => {
@@ -120,45 +116,6 @@ const ConnectionPointOverviewTab: React.FC<ConnectionPointOverviewTabProps> = ({
               </button>
             </div>
           </div>
-
-          {/* Secret */}
-          {connectionPoint.secret && (
-            <div className="mb-3">
-              <label htmlFor="cp-edit-secret">
-                Connection Secret{' '}
-                <FieldHelp testId="field-help-cp-secret" ariaLabel="About Connection Secret">
-                  A shared secret the remote gateway must present alongside the link. Treat it like
-                  a password, anyone with both can connect.
-                </FieldHelp>
-              </label>
-              <div className="input-group">
-                <input
-                  type={showSecret ? 'text' : 'password'}
-                  className="form-control"
-                  id="cp-edit-secret"
-                  value={connectionPoint.secret}
-                  readOnly
-                  style={{ fontFamily: 'monospace', fontSize: '0.85rem' }}
-                />
-                <button
-                  className="btn btn-outline-secondary"
-                  type="button"
-                  onClick={() => setShowSecret(s => !s)}
-                  title={showSecret ? 'Hide secret' : 'Show secret'}
-                >
-                  <i className={`fas ${showSecret ? 'fa-eye-slash' : 'fa-eye'}`}></i>
-                </button>
-                <button
-                  className="btn btn-outline-secondary"
-                  type="button"
-                  onClick={onCopySecret}
-                  title="Copy to clipboard"
-                >
-                  <i className="fas fa-copy"></i>
-                </button>
-              </div>
-            </div>
-          )}
 
           {/* Name */}
           <div className="mb-3">

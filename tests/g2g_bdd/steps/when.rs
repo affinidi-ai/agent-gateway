@@ -7,7 +7,9 @@ use reqwest::Client;
 use serde_json::Value;
 use tokio::time::{Duration, timeout};
 
+use crate::bdd_support::admin_client::AdminApiClient;
 use crate::bdd_support::caller::post_json;
+use crate::bdd_support::gateway_process::G2G_TEST_AUTH_TOKEN;
 use crate::bdd_support::http::{collect_headers, parse_json_or_sse_body};
 use crate::bdd_support::json_rpc::{
     McpVersion, attach_agent_identity_payload, attach_identity_proof, build_a2a_request_body,
@@ -1331,4 +1333,39 @@ pub async fn mcp_conformance_suite_runs_against_surface(
         passed: output.status.success(),
         output: log,
     });
+}
+
+#[when(regex = r#"^an operator with the "([^"]+)" role reads the Connection Point of gateway (\d+)$"#)]
+pub async fn operator_with_role_reads_the_connection_point(
+    world: &mut G2gWorld,
+    role: String,
+    gateway: usize,
+) {
+    world.start().await;
+    let (id, _) = world
+        .connection_point_with_secret
+        .clone()
+        .expect("a step must have given the gateway a Connection Point");
+    let operator = AdminApiClient::new(
+        world
+            .harness()
+            .gw(gateway)
+            .port,
+        G2G_TEST_AUTH_TOKEN,
+        "g2g-bdd-role-operator",
+    );
+    operator
+        .bootstrap_test_session_with_role(&role)
+        .await
+        .unwrap_or_else(|error| panic!("the {role} operator must sign in: {error:#}"));
+    let mut reads = Vec::new();
+    for path in ["/v1/connection-points".to_string(), format!("/v1/connection-points/{id}")] {
+        reads.push(
+            operator
+                .send_recorded_json::<Value>(reqwest::Method::GET, &path, None)
+                .await
+                .unwrap_or_else(|error| panic!("reading {path}: {error:#}")),
+        );
+    }
+    world.connection_point_reads = reads;
 }

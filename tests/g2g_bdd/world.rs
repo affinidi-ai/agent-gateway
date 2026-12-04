@@ -13,7 +13,7 @@ use cucumber::World;
 use serde_json::Value;
 
 use crate::bdd_support::actors::ActorRegistry;
-use crate::bdd_support::admin_client::{AdminApiClient, GatewayRecord};
+use crate::bdd_support::admin_client::{AdminApiClient, GatewayRecord, RecordedResponse};
 use crate::bdd_support::config::fabric_surface_fixture::{SourceAuthSpec, SurfaceSpec};
 use crate::bdd_support::dashboard_socket::DashboardSocket;
 use crate::bdd_support::gateway_process::G2G_TEST_AUTH_TOKEN;
@@ -424,6 +424,11 @@ pub struct G2gWorld {
     pub pending_oob_url: Option<String>,
     /// The gateway the last accept attempt on `pending_oob_url` created, if it created one.
     pub accepted_gateway_id: Option<String>,
+    /// The id and invitation secret of the Connection Point a `... has a Connection Point whose
+    /// secret is ...` step created.
+    pub connection_point_with_secret: Option<(String, String)>,
+    /// What an operator read of that Connection Point's routes answered.
+    pub connection_point_reads: Vec<RecordedResponse>,
     /// Identity providers that are also OAuth credential providers, by name.
     pub oauth_providers: HashMap<String, OidcProvider>,
     /// MCP access tokens callers obtained by token exchange, by caller.
@@ -488,6 +493,8 @@ impl G2gWorld {
             named_mediators: HashMap::new(),
             pending_oob_url: None,
             accepted_gateway_id: None,
+            connection_point_with_secret: None,
+            connection_point_reads: Vec::new(),
             oauth_providers: HashMap::new(),
             caller_access_tokens: HashMap::new(),
             consent_request: None,

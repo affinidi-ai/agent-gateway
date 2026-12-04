@@ -2665,3 +2665,25 @@ fn peer_did_service_uri(did: &str) -> String {
             .to_string(),
     }
 }
+
+#[then("the Connection Point is served without its secret")]
+pub async fn the_connection_point_is_served_without_its_secret(world: &mut G2gWorld) {
+    let (id, secret) = world
+        .connection_point_with_secret
+        .clone()
+        .expect("a step must have given the gateway a Connection Point");
+    assert_eq!(
+        world
+            .connection_point_reads
+            .len(),
+        2,
+        "the list and the single read were both made"
+    );
+    for read in &world.connection_point_reads {
+        assert_eq!(read.status, 200, "{}", read.body);
+        let body = read.body.to_string();
+        assert!(body.contains(&id), "the response names the Connection Point: {body}");
+        assert!(!body.contains("\"secret\""), "the response has a secret field: {body}");
+        assert!(!body.contains(&secret), "the response carries the secret value: {body}");
+    }
+}

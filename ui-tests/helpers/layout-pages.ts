@@ -305,7 +305,6 @@ const SIDEBAR_PAGES: LayoutPage[] = [
             'connection-points-add-button',
             `connection-points-edit-button-${FIXTURE_ID.connectionPoint}`,
             `connection-points-copy-link-button-${FIXTURE_ID.connectionPoint}`,
-            `connection-points-copy-secret-button-${FIXTURE_ID.connectionPoint}`,
             `connection-points-delete-button-${FIXTURE_ID.connectionPoint}`,
         ],
     },

@@ -321,9 +321,6 @@ test.describe("Mediator access step", () => {
     await expect(
       page.getByTestId("connection-points-copy-link-button-cp-paused"),
     ).toHaveCount(0);
-    await expect(
-      page.getByTestId("connection-points-copy-secret-button-cp-paused"),
-    ).toHaveCount(0);
 
     await page
       .getByTestId("connection-points-continue-button-cp-paused")

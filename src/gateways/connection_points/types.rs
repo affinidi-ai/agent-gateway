@@ -124,6 +124,107 @@ pub struct GatewayConnectionPoint {
     pub reserved_permanent: Option<ReservedPermanent>,
 }
 
+/// A connection point as the management API returns it. Every field the API exposes is named
+/// here, so a field added to the stored record stays out of the response until it is added to
+/// this view. The invitation `secret` is present only on the response that completes creation.
+#[derive(Debug, Clone, Serialize)]
+pub struct ConnectionPointView {
+    id: String,
+    gateway_id: String,
+    mediator_id: String,
+    connection_point_did: String,
+    name: String,
+    description: String,
+    oob_id: String,
+    oob_url: String,
+    oob_message: serde_json::Value,
+    use_count: u32,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    created_at: chrono::DateTime<chrono::Utc>,
+    last_used_at: Option<chrono::DateTime<chrono::Utc>>,
+    cp_type: ConnectionPointType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    secret: Option<String>,
+    exposed_channels: Vec<String>,
+    enabled: bool,
+    did_method: ConnectionPointDidMethod,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runtime_status: Option<crate::comm::connection_health::ConnectionRuntimeStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mediator_did: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    awaiting_mediator_access: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reserved_permanent: Option<ReservedPermanent>,
+}
+
+impl ConnectionPointView {
+    pub fn with_secret(connection_point: GatewayConnectionPoint) -> Self {
+        let secret = Some(
+            connection_point
+                .secret
+                .clone(),
+        );
+        Self {
+            secret,
+            ..Self::from(connection_point)
+        }
+    }
+}
+
+impl From<GatewayConnectionPoint> for ConnectionPointView {
+    fn from(connection_point: GatewayConnectionPoint) -> Self {
+        let GatewayConnectionPoint {
+            id,
+            gateway_id,
+            mediator_id,
+            connection_point_did,
+            name,
+            description,
+            oob_id,
+            oob_url,
+            oob_message,
+            use_count,
+            expires_at,
+            created_at,
+            last_used_at,
+            cp_type,
+            secret: _,
+            exposed_channels,
+            enabled,
+            did_method,
+            runtime_status,
+            mediator_did,
+            awaiting_mediator_access,
+            reserved_permanent,
+        } = connection_point;
+        Self {
+            id,
+            gateway_id,
+            mediator_id,
+            connection_point_did,
+            name,
+            description,
+            oob_id,
+            oob_url,
+            oob_message,
+            use_count,
+            expires_at,
+            created_at,
+            last_used_at,
+            cp_type,
+            secret: None,
+            exposed_channels,
+            enabled,
+            did_method,
+            runtime_status,
+            mediator_did,
+            awaiting_mediator_access,
+            reserved_permanent,
+        }
+    }
+}
+
 /// A permanent connection point whose keys are on disk but whose record is stored
 /// only when the pairing completes.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -274,6 +375,21 @@ mod tests {
             ConnectionPointType::System,
             "secret".to_string(),
         )
+    }
+
+    #[test]
+    fn the_view_omits_the_secret_and_keeps_every_other_field() {
+        let point = temporary_point();
+        let stored = serde_json::to_value(&point).unwrap();
+        let mut served = serde_json::to_value(super::ConnectionPointView::from(point)).unwrap();
+
+        assert_eq!(stored["secret"], "secret", "the stored record keeps the secret");
+        assert!(served.get("secret").is_none(), "the view must not carry the secret");
+        served["secret"] = stored["secret"].clone();
+        assert_eq!(served, stored);
+
+        let creation = serde_json::to_value(super::ConnectionPointView::with_secret(temporary_point())).unwrap();
+        assert_eq!(creation["secret"], "secret", "the creation view shows the secret");
     }
 
     #[test]
