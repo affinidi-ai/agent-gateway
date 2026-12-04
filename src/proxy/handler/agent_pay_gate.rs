@@ -1803,8 +1803,14 @@ impl Receipt {
     /// Gives the credential back after [`Self::commit`] when the request failed
     /// before it reached its Target (an open circuit breaker, a refused
     /// connection, a failed send), so the client can retry it within agent-pay's
-    /// replay window instead of paying again.
+    /// replay window instead of paying again. A payment whose funds agent-pay
+    /// holds keeps its credential spent: the hold is voided, so the caller pays
+    /// nothing, and agent-pay would answer the same credential with the voided
+    /// authorization.
     pub(crate) fn revoke(&self) {
+        if self.authorization.is_some() {
+            return;
+        }
         if let Some(claim) = &self.claim {
             claim.revoke();
         }
@@ -5381,6 +5387,63 @@ pub(crate) mod tests {
                 .unwrap()
                 .clone(),
             vec![("auth-d".to_string(), crate::payments_ledger::SettleAction::Void, Some(NOT_DELIVERED.to_string()))]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_revoked_receipt_gives_its_credential_back_only_when_agent_pay_holds_no_funds() {
+        use crate::payments_ledger::settlement::{SettlementStatus, tests::Scripted, tests::answer};
+
+        let fabric = no_fabric();
+        let captured_gateway = unique("gw-revoke-captured");
+        install_test_transport(&captured_gateway, paid_gate());
+        let surface = mcp_surface(&captured_gateway, json!({"require_all": true}));
+        let captured = read(&surface, &x402_headers(&unique("proof")), &tool_call("t", json!({})));
+        let receipt = dispatched(&captured, call(&surface, &fabric)).await;
+        receipt.revoke();
+        drop(receipt);
+        assert!(
+            matches!(charge(&captured, call(&surface, &fabric)).await, GateOutcome::Paid(_)),
+            "a captured payment's credential pays for the retry"
+        );
+
+        let held_gateway = unique("gw-revoke-held");
+        install_test_transport(&held_gateway, authorizing_gate("auth-r"));
+        let settlement = Scripted::settling(vec![answer(SettlementStatus::Voided)]);
+        crate::payments_ledger::settlement::install_test_client(&held_gateway, settlement.clone());
+        let surface = mcp_surface(&held_gateway, json!({"require_all": true}));
+        let held = read(&surface, &x402_headers(&unique("proof")), &tool_call("t", json!({})));
+        let receipt = dispatched(&held, call(&surface, &fabric)).await;
+        receipt.revoke();
+        drop(receipt);
+        let Some(refused) = charge(&held, call(&surface, &fabric))
+            .await
+            .answered()
+        else {
+            panic!("a credential whose hold is voided pays for no retry")
+        };
+        let (status, _, body) = body_json(refused).await;
+        assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(body["error"]["data"]["failure"]["reason"], ALREADY_USED);
+        for _ in 0..100 {
+            if !settlement
+                .settled
+                .lock()
+                .unwrap()
+                .is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            settlement
+                .settled
+                .lock()
+                .unwrap()
+                .clone(),
+            vec![("auth-r".to_string(), crate::payments_ledger::SettleAction::Void, Some(NOT_DELIVERED.to_string()))],
+            "the hold is voided, so the caller pays nothing"
         );
     }
 

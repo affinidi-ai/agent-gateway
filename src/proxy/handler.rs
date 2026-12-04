@@ -7903,18 +7903,42 @@ async fn proxy_charged_request(
     // Get circuit breaker if configured
     let circuit_breaker = target_circuit_breaker(&state).await;
 
-    // The request the MCP proxy is given is built when it is sent, after the
-    // payment: a request that cannot be built is refused here instead.
-    if modern_proxy.is_some()
-        && upstream_req
-            .try_clone()
-            .is_none_or(|request| request.build().is_err())
-    {
-        connection_guard
-            .decrement()
-            .await;
-        return Err(create_error_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to prepare MCP proxy request"));
-    }
+    // A request to an MCP proxy Target is built and checked against the proxy
+    // before it is paid for, so one the proxy refuses is never charged.
+    let modern_proxy_call = match (modern_request.as_ref(), modern_proxy.as_ref()) {
+        (Some(request), Some(proxy)) => {
+            let Some(built) = upstream_req
+                .try_clone()
+                .and_then(|request| request.build().ok())
+            else {
+                connection_guard
+                    .decrement()
+                    .await;
+                return Err(create_error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to prepare MCP proxy request",
+                ));
+            };
+            match crate::mcp_proxies::handlers::prepare_modern_surface_request(
+                proxy,
+                &state.surface,
+                request,
+                mcp_versions,
+                built.headers(),
+            )
+            .await
+            {
+                Ok(prepared) => Some(prepared),
+                Err(error) => {
+                    connection_guard
+                        .decrement()
+                        .await;
+                    return Err((*error).into_response());
+                }
+            }
+        }
+        _ => None,
+    };
 
     // ── Payment ─────────────────────────────────────────────────────────────
     // The last step before the request leaves: every refusal that does not
@@ -8144,17 +8168,8 @@ async fn proxy_charged_request(
     );
 
     let owned_modern_response = if let Some(request) = modern_request.as_ref()
-        && let Some(proxy) = modern_proxy.as_ref()
+        && let Some(prepared) = modern_proxy_call
     {
-        let prepared = upstream_req
-            .try_clone()
-            .ok_or_else(|| {
-                create_error_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to prepare MCP proxy request")
-            })?
-            .build()
-            .map_err(|_| {
-                create_error_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to prepare MCP proxy request")
-            })?;
         let sent_token = SentServiceToken::of(
             state
                 .delegation_vault_store
@@ -8163,16 +8178,7 @@ async fn proxy_charged_request(
             &state.surface.surface_id,
         );
         let progress = crate::mcp_proxies::handlers::TransitCallProgress::default();
-        let execute = crate::mcp_proxies::handlers::handle_modern_surface_http_request(
-            proxy,
-            &state.surface,
-            request,
-            prepared,
-            &state.client,
-            mcp_versions,
-            sent_token.as_ref(),
-            Some(&progress),
-        );
+        let execute = prepared.serve(sent_token.as_ref(), Some(&progress));
         let execute = async {
             let deadline = std::time::Duration::from_secs(
                 state
@@ -8197,17 +8203,12 @@ async fn proxy_charged_request(
                 .call(execute)
                 .await
                 .map_err(|error| match error {
-                    crate::policies::CircuitBreakerError::Open { .. } => {
-                        gate_receipt
-                            .iter()
-                            .for_each(|receipt| receipt.revoke());
-                        target_unreachable_response(
-                            &state.surface,
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            &body_bytes,
-                            "MCP proxy circuit breaker is open",
-                        )
-                    }
+                    crate::policies::CircuitBreakerError::Open { .. } => target_unreachable_response(
+                        &state.surface,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        &body_bytes,
+                        "MCP proxy circuit breaker is open",
+                    ),
                     crate::policies::CircuitBreakerError::Inner(response) => response,
                 })
         } else {
@@ -8217,6 +8218,13 @@ async fn proxy_charged_request(
         // and went out; the MCP proxy answers any other method itself.
         if request.method != "tools/call" || progress.sent() {
             record_forwarding();
+        }
+        // A paid call that failed before it reached the REST API gives its
+        // credential back, so the client can retry it without paying again.
+        if response.is_err() && !progress.sent() {
+            gate_receipt
+                .iter()
+                .for_each(|receipt| receipt.revoke());
         }
         let (parts, body) = response?.into_parts();
         let response = axum::http::Response::from_parts(parts, reqwest::Body::wrap_stream(body.into_data_stream()));
@@ -29276,6 +29284,9 @@ mod fabric_send_tests {
         );
         let spec = json!({"openapi": "3.0.0", "info": {"title": "Tools", "version": "1.0"}, "paths": {
             "/alpha": {"get": {"operationId": "paid_alpha", "summary": "Alpha", "responses": {"200": {"description": "OK"}}}},
+            "/beta": {"get": {"operationId": "paid_beta", "summary": "Beta", "parameters": [
+                {"name": "q", "in": "query", "required": true, "schema": {"type": "string"}}
+            ], "responses": {"200": {"description": "OK"}}}},
             "/admin": {"get": {"operationId": "paid_admin", "summary": "Admin", "responses": {"200": {"description": "OK"}}}}
         }});
         let mut active = crate::mcp_proxies::types::McpProxy::new(
@@ -29370,7 +29381,67 @@ mod fabric_send_tests {
         assert!(!headers.contains_key("payment-response"));
         assert_eq!(gate.calls(), 0, "a modern request for a missing proxy is refused before any payment");
 
-        peer.state.surface = Arc::new(active_surface);
+        let modern_call = |tool: &str, arguments: serde_json::Value| {
+            json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
+                "name": tool, "arguments": arguments, "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": crate::mcp::MCP_MODERN_VERSION,
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }})
+        };
+        let post_modern = |state: &crate::state::ProxyState,
+                           tool: &'static str,
+                           arguments: serde_json::Value,
+                           proof: &'static str| {
+            let body = modern_call(tool, arguments);
+            let state = state.clone();
+            async move {
+                answer(
+                    post_with(
+                        &state,
+                        url,
+                        &body,
+                        &[
+                            ("mcp-protocol-version", crate::mcp::MCP_MODERN_VERSION),
+                            ("mcp-method", "tools/call"),
+                            ("mcp-name", tool),
+                            ("accept", "application/json, text/event-stream"),
+                            ("payment-signature", proof),
+                        ],
+                    )
+                    .await,
+                )
+                .await
+            }
+        };
+
+        peer.state.surface = Arc::new(active_surface.clone());
+        let (status, headers, body) = post_modern(&peer.state, "paid_missing", json!({}), "proxy-proof-5").await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["message"], "Tool was not found", "{body}");
+        assert!(!headers.contains_key("payment-response"));
+        assert_eq!(gate.calls(), 0, "a modern call for a tool the proxy does not have is refused before any payment");
+
+        let (status, headers, body) = post_modern(&peer.state, "paid_beta", json!({"q": 1}), "proxy-proof-6").await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["message"], "Invalid tool arguments", "{body}");
+        assert!(!headers.contains_key("payment-response"));
+        assert_eq!(gate.calls(), 0, "a modern call with arguments the tool refuses is refused before any payment");
+
+        peer.state.surface = Arc::new(surface(&disabled));
+        let (status, headers, body) = post_modern(&peer.state, "paid_alpha", json!({}), "proxy-proof-7").await;
+        assert!(body.get("error").is_some(), "{status}: {body}");
+        assert!(!headers.contains_key("payment-response"));
+        assert_eq!(gate.calls(), 0, "a modern call to a disabled proxy is refused before any payment");
+        assert_eq!(
+            backend
+                .request_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no refused call reached the REST backend"
+        );
+
+        peer.state.surface = Arc::new(active_surface.clone());
         let (status, headers, body) =
             answer(post(&peer.state, url, &tool_call("paid_alpha"), Some("proxy-proof-3")).await).await;
         assert_eq!(status, axum::http::StatusCode::OK, "{body}");
@@ -29382,6 +29453,109 @@ mod fabric_send_tests {
                 .request_count
                 .load(std::sync::atomic::Ordering::SeqCst),
             1
+        );
+
+        let (status, headers, body) = post_modern(&peer.state, "paid_beta", json!({"q": "x"}), "proxy-proof-8").await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert_eq!(body["result"]["resultType"], "complete", "{body}");
+        assert_eq!(headers["payment-response"], RECEIPT);
+        assert_eq!(gate.calls(), 2, "an allowed modern call is charged once");
+        assert_eq!(
+            backend
+                .request_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+    }
+
+    #[test]
+    fn a_paid_modern_proxy_call_that_never_reaches_the_rest_api_hands_its_credential_back() {
+        run_on_large_stack(a_paid_modern_proxy_call_that_never_reaches_the_rest_api_hands_its_credential_back_flow());
+    }
+
+    async fn a_paid_modern_proxy_call_that_never_reaches_the_rest_api_hands_its_credential_back_flow() {
+        use crate::mcp_proxies::filesystem::McpProxyStore;
+
+        let gate = taking_gate("modern-unsent-gate");
+        let backend = crate::component_tests::helpers::MockServer::start_with_response(r#"{"ok": true}"#).await;
+        let port = url::Url::parse(&backend.url())
+            .unwrap()
+            .port()
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            crate::mcp_proxies::FileSystemMcpProxyStore::new(directory.path().to_path_buf())
+                .await
+                .unwrap(),
+        );
+        let spec = json!({"openapi": "3.0.0", "info": {"title": "Tools", "version": "1.0"}, "paths": {
+            "/alpha": {"get": {"operationId": "paid_alpha", "summary": "Alpha", "responses": {"200": {"description": "OK"}}}}
+        }});
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let refusing = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let mut peer = fabric_peer_fronted_by(200, json!({}), |id| paid_mcp_surface(id, "modern-unsent-gate")).await;
+        peer.state.mcp_proxy_store = Some(store.clone());
+        let body = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
+            "name": "paid_alpha", "arguments": {}, "_meta": {
+                "io.modelcontextprotocol/protocolVersion": crate::mcp::MCP_MODERN_VERSION,
+                "io.modelcontextprotocol/clientCapabilities": {}
+            }
+        }});
+
+        // A host name that resolves to loopback passes the proxy's checks and is
+        // refused by the REST egress guard, and a closed port refuses the
+        // connection: neither call sends anything.
+        for (unsent, base_url) in
+            [("refused by egress", format!("http://localhost:{port}")), ("connection refused", refusing)]
+        {
+            let proxy = crate::mcp_proxies::types::McpProxy::new(
+                unsent.into(),
+                String::new(),
+                base_url,
+                spec.to_string(),
+                "/mcp".into(),
+                format!("/{}", unsent.replace(' ', "-")),
+            );
+            store
+                .create(&proxy)
+                .await
+                .unwrap();
+            peer.state.surface = Arc::new(
+                serde_json::from_value(json!({
+                    "surface_id": "proxy-unsent", "name": "Proxy unsent",
+                    "access_point": {"listen_address": "https://gateway.example", "route": "/mcp", "protocol": "mcp"},
+                    "target": {
+                        "endpoint": format!("proxy://{}", proxy.id),
+                        "payment_policy": {
+                            "type": "agent_pay", "payment_gateway_id": "modern-unsent-gate", "payment_surface_id": "pay-1",
+                            "mcp_payment_triggers": {"mode": "match", "patterns": ["^paid_"]}
+                        }
+                    }
+                }))
+                .unwrap(),
+            );
+            let calls = gate.calls();
+            let credential = format!("unsent-proof-{}", unsent.replace(' ', "-"));
+            let headers = [
+                ("mcp-protocol-version", crate::mcp::MCP_MODERN_VERSION),
+                ("mcp-method", "tools/call"),
+                ("mcp-name", "paid_alpha"),
+                ("accept", "application/json, text/event-stream"),
+                ("payment-signature", credential.as_str()),
+            ];
+            for attempt in 1..=2 {
+                let (status, _, body) =
+                    answer(post_with(&peer.state, "https://gateway.example/mcp", &body, &headers).await).await;
+                assert_eq!(status, axum::http::StatusCode::BAD_GATEWAY, "{unsent}, attempt {attempt}: {body}");
+            }
+            assert_eq!(gate.calls(), calls + 2, "{unsent}: the credential could pay again");
+        }
+        assert_eq!(
+            backend
+                .request_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
         );
     }
 

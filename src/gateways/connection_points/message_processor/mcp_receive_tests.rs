@@ -4258,6 +4258,44 @@ async fn a_paid_surface_reached_over_the_fabric_is_charged() {
     assert_eq!(response["status"], 404, "{response}");
     assert_eq!(gate.calls(), hops, "a proxy that is not there is refused before it is charged");
 
+    let sent_to_backend = backend
+        .request_count
+        .load(Ordering::SeqCst);
+    for (tool, arguments, message) in [
+        ("paid_unknown", json!({"q": "2"}), "Tool was not found"),
+        ("paid_echo", json!({"q": 2}), "Invalid tool arguments"),
+    ] {
+        let mut body = modern_call(tool);
+        body["params"]["arguments"] = arguments;
+        let request = forward_message("fabric-proxy", "/mcp", body, modern_headers(tool));
+        let (response, envelope) = flat(
+            Box::pin(super::process_forward_request_with_mcp_runtime(
+                &request,
+                None,
+                crate::mcp::request_validation::MODERN_CAPABLE_POLICY,
+                None,
+            ))
+            .await,
+        )
+        .await;
+        assert_eq!(response["status"], 400, "{tool}: {response} {envelope}");
+        assert_eq!(envelope["error"]["message"], message, "{tool}: {envelope}");
+        assert!(
+            response["headers"]
+                .get("payment-response")
+                .is_none(),
+            "{tool}: {response}"
+        );
+        assert_eq!(gate.calls(), hops, "{tool}: a call the proxy refuses is refused before it is charged");
+    }
+    assert_eq!(
+        backend
+            .request_count
+            .load(Ordering::SeqCst),
+        sent_to_backend,
+        "no refused call reached the REST backend"
+    );
+
     let (response, envelope) = flat(modern_receive("fabric-proxy").await).await;
     assert_eq!(response["status"], 200, "{response} {envelope}");
     assert_eq!(gate.calls(), hops + 1);

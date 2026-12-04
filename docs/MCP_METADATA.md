@@ -560,6 +560,8 @@ Owned tool catalogs are name-sorted and retain the available title,
 description, annotations, input schema and output schema. Modern REST execution
 reuses the OpenAPI library's parameter extraction and validation and returns
 structured JSON results, text or image content, and `isError` for HTTP failures.
+A backend that refuses the connection is answered with a `502` error, `REST tool
+backend could not be reached`, since no part of the call reached it.
 The bytes decide between text and file, not the `Content-Type`: a body that is
 valid UTF-8 is text whatever its type (JSON served as `application/octet-stream`
 or `application/x-amz-json-1.1` still yields structured results), and an empty
