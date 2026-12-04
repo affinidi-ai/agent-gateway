@@ -1,0 +1,48 @@
+branch: fix/fabric-receive-identity-audit
+changes:
+  added: []
+  changed:
+    - timestamp: '2026-12-04T12:00:00Z'
+      title: Check one identity presentation per A2A request received over Fabric
+      description: >-
+        A gateway that receives an A2A or AP2 request over Fabric now checks one identity
+        presentation and uses that result for the caller DID, input.identity_binding and the VP
+        Audit Log. When a request carries both the credential and the identity binding
+        extensions, policy input and the audit record follow the credential presentation, where
+        before they followed the identity binding one. A presentation is read only from an
+        extension the message declares, so a peer that sends one under an undeclared extension is
+        recorded as having sent none.
+    - timestamp: '2026-12-04T12:00:00Z'
+      title: Stop recording identity bindings for DIDComm and agent card requests over Fabric
+      description: >-
+        DIDComm requests and agent card fetches received over Fabric, including fetches at a
+        surface's configured card location, no longer record an identity binding in the VP Audit
+        Log. Before, they recorded one as absent when a surface policy applied, although neither
+        carries an identity presentation.
+  fixed:
+    - timestamp: '2026-12-04T12:00:00Z'
+      title: Audit the identity presentation on A2A requests received over Fabric
+      description: >-
+        A gateway that receives an A2A or AP2 request over Fabric now records
+        identity_binding_verified or identity_binding_failed (and the received vp_injected) in the
+        VP Audit Log whether or not a surface policy runs, as every other request path already
+        does. Before, these records were written only when a surface policy ran, so a receiving
+        gateway without one recorded nothing about who presented.
+  removed: []
+  security:
+    - timestamp: '2026-12-04T12:00:00Z'
+      title: Reject a Fabric presentation the receiving gateway cannot verify
+      description: >-
+        A gateway with no VC issuer configured skipped an identity presentation it received over
+        Fabric, so a raw identity extension beside it still gave the caller a payload-derived
+        identity. Such a presentation now counts as failed: the request carries no caller
+        identity and is recorded as identity_binding_failed.
+    - timestamp: '2026-12-04T12:00:00Z'
+      title: Cap the diagnostic of every failed identity binding record at 256 characters
+      description: >-
+        identity_binding_failed records kept the verifier's diagnostic in full on requests,
+        although it can carry text from the caller's presentation; only records on a Fabric
+        answer were capped. Every record now keeps at most its first 256 characters, and the
+        identity binding warning logs, on the direct path and over Fabric, are capped the same
+        way.
+  breaking: []

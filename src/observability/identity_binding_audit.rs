@@ -92,7 +92,8 @@ pub fn record_identity_binding(event: IdentityBindingAuditEvent<'_>) {
     let user_hash_str = user_hash.unwrap_or_default();
     let assurance_str = assurance.unwrap_or_default();
     let caller_fields_str = caller_field_names.join(",");
-    let error_detail_str = error_detail.unwrap_or_default();
+    let error_detail_str =
+        crate::audit::request_events::capped_identity_binding_detail(error_detail.unwrap_or_default());
     let surface_variant = crate::observability::policy_audit::current_request_variant();
 
     match outcome {
@@ -110,7 +111,7 @@ pub fn record_identity_binding(event: IdentityBindingAuditEvent<'_>) {
                 assurance = assurance_str,
                 delegated = delegated,
                 caller_fields = caller_fields_str.as_str(),
-                error_detail = error_detail_str,
+                error_detail = error_detail_str.as_str(),
                 "identity binding: invalid"
             );
         }
@@ -539,6 +540,35 @@ mod tests {
                 .all(|(_, v)| !v.contains("eyJ")),
             "no field may contain a JWT segment"
         );
+    }
+
+    #[test]
+    fn an_invalid_event_logs_at_most_256_characters_of_its_detail() {
+        let empty: Vec<String> = Vec::new();
+        let detail = "é".repeat(400);
+        let captured = capture(|| {
+            record_identity_binding(IdentityBindingAuditEvent {
+                surface_id: "surface-long",
+                outcome: IdentityBindingOutcome::Invalid,
+                agent_did: None,
+                issuer_gateway: None,
+                target: None,
+                transit_point: None,
+                user_hash: None,
+                assurance: None,
+                delegated: false,
+                caller_field_names: &empty,
+                error_detail: Some(&detail),
+            });
+        });
+
+        let ev = captured
+            .iter()
+            .find(|e| field(e, "surface_id") == Some("surface-long"))
+            .expect("identity binding audit event not captured");
+        let logged = field(ev, "error_detail").expect("the detail is logged");
+        assert_eq!(logged.chars().count(), 256);
+        assert!(detail.starts_with(logged));
     }
 
     #[test]

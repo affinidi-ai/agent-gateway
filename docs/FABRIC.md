@@ -289,11 +289,22 @@ the flag is turned on once every peer runs a release that verifies it; see
 
 ![Workload binding across the fabric: the caller reaches gateway 1, which builds and signs a presentation, sends it over fabric to gateway 2, which verifies it and exposes it to policy as input.identity_binding](assets/diagrams/workload-binding-fabric.png)
 
-Attribution fails closed. A presentation that does not verify, or whose issuer is not one
-of the connection's issuers, never falls back to the `did` claim beside it. The request
-continues with no caller identity, only the audit record for the unverified DID is
-written, and no weaker identity source is consulted for that request, neither the identity
-binding VP nor a raw identity extension.
+An A2A or AP2 request is checked once, against one presentation: the credential extension's
+when the message declares that extension and carries one, otherwise the identity binding
+extension's, and the credential in `_meta` when the body has no message. A presentation in the
+message metadata under an extension the message does not declare is not read. That one check
+decides the caller's DID, `input.identity_binding` and the VP Audit Log record. A request that
+reaches a surface directly is checked the other way round: the identity binding extension's
+presentation first, then the credential extension's.
+
+Attribution fails closed. A presentation that does not verify (which includes a holder that is
+not its credentials' subject), whose issuer is not one of the connection's issuers, or that this
+gateway has no verifier for, never falls back to the
+`did` claim beside it. The request continues with no caller identity, a DID claimed beside the
+presentation is kept in the identity store only as unverified, and an A2A or AP2 request that
+reaches the surface policy step has `identity_binding_failed` recorded in the VP Audit Log. No
+weaker identity source is consulted for that request, neither the identity binding VP nor a raw
+identity extension.
 
 The calling gateway checks the presentation on a `2xx` answer the same way, when the calling
 surface's Target is `fabric://` and the surface has a managed identity. The presentation must
@@ -382,13 +393,15 @@ ignored. The identity is instead computed from:
    a hash of its `agentIdentity`, `agentId`, `id`, or `agent_id` value.
 3. Failing that, a hash of the whole extension with its `did` removed.
 
-A gateway with no VC issuer configured cannot verify presentations at all. It skips them
-rather than rejecting them, so a raw identity extension beside one still yields a
-payload-derived identity.
+A gateway with no VC issuer configured cannot verify presentations at all. A presentation it
+receives over Fabric counts as rejected: a raw identity extension beside it yields no
+payload-derived identity, and an A2A or AP2 request that reaches the surface policy step has
+`identity_binding_failed` recorded.
 
 The direct A2A path applies the same no-fallback rule to payload identities: once a
 presented VP is rejected, a raw `agent-identity/v1` extension beside it yields no identity
-either. On that path no audit record is written, and a presentation it cannot verify
+either. On that path the only audit record is the identity binding check's
+`identity_binding_verified` or `identity_binding_failed`, and a presentation it cannot verify
 because no verifier is configured counts as rejected. A surface-configured
 `inbound_identity`, meaning `static`, `from_mtls`, `from_api_key`, or `from_jwt_claim`,
 still applies, except on public discovery paths where none is resolved. An inbound
@@ -686,8 +699,9 @@ request received by the destination gateway:
    identity presentation is attributed to the caller only when its issuer is one of the sending
    connection's issuers (see [Peer issuer DIDs](#peer-issuer-dids)).
 7. Run Gateway policy, caller identity extraction, the [gateway caller
-   rule](POLICY.md#gateway-caller-rule), MCP per-tool policy, Trust Check, surface policy, and MCP
-   tool gating in that order where configured. The sending gateway of a `fabric://` Target runs
+   rule](POLICY.md#gateway-caller-rule), MCP per-tool policy, the identity binding record (an A2A
+   or AP2 request's checked presentation, whether or not a surface policy runs), Trust Check,
+   surface policy, and MCP tool gating in that order where configured. The sending gateway of a `fabric://` Target runs
    its own gateway caller rule on its caller before the request crosses Fabric.
 8. Take the payment of a chargeable request through agent-pay, last, once every refusal that does
    not depend on payment has been made. Then forward to the local surface Target. When the surface

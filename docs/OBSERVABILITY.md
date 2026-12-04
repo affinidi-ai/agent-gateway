@@ -664,7 +664,7 @@ surface's id (see
 event names the Target (`target_endpoint`), `protocol` and `mcp_tool_name`. A
 `vp_injected` record of a Fabric request also carries `via_fabric: true`, with the DID of the
 agent its presentation is for as `agent_did`. `vp_injected` also records a presentation a gateway
-received over Fabric and verified: on the request, detail `request_path_fabric_received`, and on
+received over Fabric and verified: on an A2A or AP2 request, detail `request_path_fabric_received`, and on
 the answer to a `fabric://` Target or to a Transit Point whose destination is `fabric://`, detail
 `response_path_fabric_received`, whose `target_endpoint` is that Target or destination (see
 [`FABRIC.md`](FABRIC.md#peer-issuer-dids)).
@@ -1062,9 +1062,10 @@ Reasons are fixed codes; no record carries a credential, token or validator mess
   gateway faults (a failed egress check task) are not recorded.
 - `identity_binding_verified` and `identity_binding_failed`: the outcome of checking the identity
   presentation (identity binding VP) a request carries, recorded wherever the gateway checks one:
-  A2A requests on the direct path, MCP requests at admission, Transit Point MCP requests, on
-  the fabric receive path when a surface policy relies on the presentation, and on the answer to a
-  `fabric://` Target. These record that a received presentation was checked; `vp_injected` records
+  A2A requests on the direct path, MCP requests at admission, Transit Point MCP requests, A2A and
+  AP2 requests on the fabric receive path that reach the surface policy step, whether or not a
+  surface policy runs (an agent-card fetch or a DIDComm request records none), and on the
+  answer to a `fabric://` Target. These record that a received presentation was checked; `vp_injected` records
   the gateway creating one, or the presentation itself once a received one verified.
   - `identity_binding_verified`: the presentation verified and a trust anchor vouches for its
     issuer. Carries `agent_did`, `issuer_gateway` and the caller-context `assurance`; the record
@@ -1076,7 +1077,7 @@ Reasons are fixed codes; no record carries a credential, token or validator mess
     trusts) or `untrusted` (it verified, but no trust anchor was available to vouch for its
     issuer, or, on an answer to a `fabric://` Target, its issuer is not one of the connection's
     issuers, including when they cannot be established). `error_detail` is a short diagnostic
-    (at most 256 characters on an answer) and never carries the presentation itself; on an
+    (at most 256 characters) and never carries the presentation itself; on an
     `untrusted` answer it is set only when the connection's issuers could not be established,
     and says why.
 
