@@ -1942,7 +1942,9 @@ schema refuses, an unknown tool, a deadline that passed first), and `a2a-proxy:/
 answered (a dispatch aborted on a reconnect) releases it too, and is accepted again on
 redelivery, unless its request was already being dispatched toward the Target: from that point,
 where its payment claim is kept as well, the claim stays and the redelivery is refused as a
-repeat. A framed Fabric stream is not redelivered, so this does not apply to it. Refusals at an Access Point and on a Fabric request
+repeat. A framed Fabric stream is not redelivered, so this does not apply to it. An `a2a-proxy://`
+Target that times out or is unavailable after the request was dispatched keeps the presentation
+and the payment claim, so a resend needs a newly signed presentation. Refusals at an Access Point and on a Fabric request
 or answer are `request_rejected` audit records (reason `extension_rejected`), except a Fabric
 answer's refusals other than a repeat, which are `identity_binding_failed` records; the token
 exchange logs and counts them only.

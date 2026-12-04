@@ -5504,6 +5504,7 @@ pub(crate) mod tests {
         let cases = [
             (MockGate::answering(429, &[("retry-after", "9")], json!({"error": "rate_limited"})), None, 429, true),
             (MockGate::answering(200, &[], json!({})).not_a_payment_gateway(), None, 503, true),
+            (MockGate::answering(503, &[], json!({})), Some("unconfirmed"), 503, true),
             (MockGate::answering(409, &[], json!({"error": "idempotency_key_in_use"})), None, 409, false),
             (MockGate::answering(403, &[], json!({"status": "rejected_by_oversight"})), Some("rejected"), 403, true),
             (MockGate::answering(403, &[], json!({"error": "delegated_mandate_denied"})), Some("rejected"), 403, true),
