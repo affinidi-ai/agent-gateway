@@ -2365,8 +2365,14 @@ mod tests {
         );
 
         assert_eq!(
-            claim_as(&replay, FLOW_ACCESS_POINT, &[key(11)], &ClaimBucket::UnauthenticatedAt("surface-new".into()), NOW)
-                .await,
+            claim_as(
+                &replay,
+                FLOW_ACCESS_POINT,
+                &[key(11)],
+                &ClaimBucket::UnauthenticatedAt("surface-new".into()),
+                NOW
+            )
+            .await,
             Err(VpRefusal::TotalLimit),
             "half the Access Point reservation of 20, not its share of the total"
         );
