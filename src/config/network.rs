@@ -567,6 +567,24 @@ impl NetworkConfig {
             .unwrap_or(fallback)
     }
 
+    /// The DID domain's host when it is an IP address. `didwebvh-rs` refuses a did:webvh
+    /// on an IP address under every host policy, so the gateway's own DID can't be
+    /// resolved there.
+    pub fn did_domain_ip_address(&self) -> Option<String> {
+        let domain = self
+            .did
+            .domain
+            .trim_end_matches('/');
+        match Url::parse(&format!("http://{domain}"))
+            .ok()?
+            .host()?
+        {
+            url::Host::Ipv4(address) => Some(address.to_string()),
+            url::Host::Ipv6(address) => Some(address.to_string()),
+            url::Host::Domain(_) => None,
+        }
+    }
+
     /// The URL other gateways fetch this gateway's did:webvh from, when no inbound
     /// listener's external URL serves it: same scheme and port, and the same host (or
     /// another loopback host). Only checked for a local DID domain (loopback, private,
@@ -577,7 +595,12 @@ impl NetworkConfig {
             .did
             .domain
             .trim_end_matches('/');
-        if !crate::url_validation::is_local_did_domain(domain) {
+        // An IP address can't hold a did:webvh at all; `did_domain_ip_address` reports it.
+        if !crate::url_validation::is_local_did_domain(domain)
+            || self
+                .did_domain_ip_address()
+                .is_some()
+        {
             return None;
         }
         let host = Url::parse(&format!("http://{domain}"))
@@ -1300,20 +1323,18 @@ mod url_mapping_tests {
         assert_eq!(cfg.https_base_url(), "https://localhost:8080");
     }
 
+    /// A local host name other than a `localhost` one is fetched over HTTPS.
     #[test]
-    fn unserved_did_lookup_needs_https_for_loopback_and_private_addresses() {
+    fn unserved_did_lookup_needs_https_for_a_local_host_name() {
         let mut cfg = cfg_with_listeners(serde_json::json!([
             { "id": "http", "name": "http", "bind_address": "0.0.0.0", "port": 8080, "protocol": "http",
-              "external_urls": ["http://127.0.0.1:8080", "http://192.168.1.2:8080"], "listener_type": "inbound" },
+              "external_urls": ["http://gateway.local:8080"], "listener_type": "inbound" },
             { "id": "https", "name": "https", "bind_address": "0.0.0.0", "port": 8443, "protocol": "https",
-              "external_urls": ["https://localhost:8443", "https://192.168.1.2:8443"], "listener_type": "inbound" }
+              "external_urls": ["https://gateway.local:8443"], "listener_type": "inbound" }
         ]));
         for (domain, unserved) in [
-            ("127.0.0.1:8080", Some("https://127.0.0.1:8080/")),
-            ("192.168.1.2:8080", Some("https://192.168.1.2:8080/")),
-            // Another loopback host on the right scheme and port is the same listener.
-            ("127.0.0.1:8443", None),
-            ("192.168.1.2:8443", None),
+            ("gateway.local:8080", Some("https://gateway.local:8080/")),
+            ("gateway.local:8443", None),
             // A public domain is often behind a proxy the config doesn't name: not checked.
             ("gw.example.com", None),
         ] {
@@ -1325,6 +1346,34 @@ mod url_mapping_tests {
                 unserved,
                 "{domain}"
             );
+        }
+    }
+
+    /// `didwebvh-rs` refuses a did:webvh on an IP address, so an IP DID domain is
+    /// reported as such, not as an unserved lookup.
+    #[test]
+    fn an_ip_address_did_domain_is_reported() {
+        let mut cfg = cfg_with_listeners(serde_json::json!([
+            { "id": "http", "name": "http", "bind_address": "0.0.0.0", "port": 8080, "protocol": "http",
+              "external_urls": ["http://192.168.1.2:8080"], "listener_type": "inbound" }
+        ]));
+        for (domain, address) in [
+            ("127.0.0.1:8080", Some("127.0.0.1")),
+            ("192.168.1.2:8080", Some("192.168.1.2")),
+            ("[::1]:8443", Some("::1")),
+            ("localhost:8080", None),
+            ("gw.example.com", None),
+        ] {
+            cfg.did.domain = domain.to_string();
+            assert_eq!(
+                cfg.did_domain_ip_address()
+                    .as_deref(),
+                address,
+                "{domain}"
+            );
+            if address.is_some() {
+                assert_eq!(cfg.unserved_did_lookup(), None, "{domain}");
+            }
         }
     }
 

@@ -108,11 +108,22 @@ impl BootstrapConfig {
 
         if let Some((old_domain, new_domain)) = network_config.normalize_localhost_did_domain() {
             warn!(
-                "did.domain '{}' resolves incorrectly for localhost DID methods; using '{}' so did:web/did:webvh resolve over a configured inbound localhost listener",
+                "did.domain '{}' resolves incorrectly for localhost DID methods; using '{}' so a did:webvh resolves \
+                 over the inbound listener other gateways fetch it from (a did:web there is refused)",
                 old_domain, new_domain
             );
         }
-        if let Some(lookup) = network_config.unserved_did_lookup() {
+        // The config is loaded again on every reload and surface change; warn once.
+        static DID_DOMAIN_WARNED: std::sync::Once = std::sync::Once::new();
+        if let Some(address) = network_config.did_domain_ip_address() {
+            DID_DOMAIN_WARNED.call_once(|| {
+                warn!(
+                    "did.domain is the IP address {address}, but a did:webvh needs a host name, so other gateways \
+                     can't resolve this gateway's DID and reject its pairing requests. Use a host name, such as \
+                     localhost or a name in your network's DNS."
+                );
+            });
+        } else if let Some(lookup) = network_config.unserved_did_lookup() {
             let scheme = lookup.scheme();
             let port = lookup
                 .port_or_known_default()
@@ -123,11 +134,13 @@ impl BootstrapConfig {
             } else {
                 ""
             };
-            warn!(
-                "Other gateways fetch this gateway's DID from {lookup}, but no inbound listener's external_urls \
-                 serves {scheme} on port {port}, so pairing will fail with \"Invalid issuer attestation\". \
-                 Point did.domain at a listener that serves {scheme}{certificate}."
-            );
+            DID_DOMAIN_WARNED.call_once(|| {
+                warn!(
+                    "Other gateways fetch this gateway's DID from {lookup}, but no inbound listener's external_urls \
+                     serves {scheme} on port {port}, so pairing will fail with \"Invalid issuer attestation\". \
+                     Point did.domain at a listener that serves {scheme}{certificate}."
+                );
+            });
         }
 
         Ok(network_config)

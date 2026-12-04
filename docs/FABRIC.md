@@ -479,18 +479,22 @@ signs the issuer attestation every pairing checks:
 | DID domain host | did:webvh | did:web |
 |---|---|---|
 | `localhost`, `*.localhost` | `http` | `https` |
-| Any other host: loopback or private addresses, VPC names, public domains | `https` | `https` |
+| Any other host name: `*.local`, VPC or LAN names, public domains | `https` | `https` |
+| An IP address (`127.0.0.1`, `192.168.1.2`, `::1`) | refused | `https` |
 
 `did.domain` names one port, so on a `localhost` name it can't serve both. The gateway's identity
 DID is a did:webvh, so on startup a `localhost` or `*.localhost` DID domain is moved to the HTTP
 listener on that host (HTTPS only when no inbound HTTP external URL names it), and a did:web there
 is refused, as above. A did:webvh or did:peer works.
 
-On any other host, did:webvh and did:web are both fetched over `https`, so `did.domain` must name
+A did:webvh can't be on an IP address at all, so `did.domain` must be a host name for the
+gateway's own DID to resolve; the gateway warns on startup when it is an IP address.
+
+On any other host name, did:webvh and did:web are both fetched over `https`, so `did.domain` must name
 an HTTPS listener, or a proxy in front of the gateway, with a certificate the other gateways
 trust (resolvers check it against the operating system's trust store). In a private network
-that's a name in a domain you own with a certificate from a public CA, or a private CA every
-peer trusts. The other gateways also need `[did_cache] allow_private_hosts` to fetch from a
+that's a name in your network's DNS with a certificate from a public CA for a domain you own, or
+from a private CA every peer trusts. The other gateways also need `[did_cache] allow_private_hosts` to fetch from a
 private host at all.
 
 On startup the gateway warns when its DID domain is local and no inbound listener's

@@ -51,7 +51,7 @@ changes:
         did:web and did:webvh for a hosted mediator, which the API would refuse. The API itself
         still defaults to did:web.
     - timestamp: '2026-12-04T00:00:00Z'
-      title: Serve a local gateway's own DID on its HTTP listener, so pairing between local gateways works
+      title: Serve a localhost gateway's DID on its HTTP listener so local pairing works
       description: >-
         A gateway whose did.domain is localhost moved it to its HTTPS listener, while other
         gateways fetch a did:webvh on localhost over HTTP, so every pairing between two local
@@ -59,8 +59,8 @@ changes:
         now names the HTTP listener on that host. The credential delegation and OAuth callbacks,
         which must be HTTPS, keep using the HTTPS listener on that host. The gateway warns on startup when its stored
         identity DID is on another localhost port (move its vc_keys storage aside and pair
-        again), and when no inbound listener serves the scheme and port other gateways fetch a
-        local DID domain with.
+        again), when no inbound listener serves the scheme and port other gateways fetch a
+        local DID domain with, and when did.domain is an IP address, where a did:webvh can't be.
   removed: []
   security: []
   breaking: []

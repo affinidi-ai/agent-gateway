@@ -174,13 +174,23 @@ fn stale_localhost_did_domain(
     proxy_did: &str,
     configured_domain: &str,
 ) -> Option<String> {
-    let is_localhost = |domain: &str| {
-        url::Url::parse(&format!("http://{domain}"))
-            .ok()
-            .is_some_and(|url| url.host_str() == Some("localhost"))
+    // The host and port, with the host lower-cased and without a trailing root dot,
+    // when the host is a `localhost` or `*.localhost` name.
+    let loopback_authority = |domain: &str| {
+        let url = url::Url::parse(&format!("http://{domain}")).ok()?;
+        let host = url.host_str()?;
+        crate::url_validation::is_loopback_host_name(host).then(|| {
+            (
+                host.trim_end_matches('.')
+                    .to_ascii_lowercase(),
+                url.port(),
+            )
+        })
     };
     let stored = extract_domain_from_proxy_did(proxy_did);
-    (is_localhost(&stored) && is_localhost(configured_domain) && stored != configured_domain).then_some(stored)
+    let stored_authority = loopback_authority(&stored)?;
+    let configured_authority = loopback_authority(configured_domain)?;
+    (stored_authority != configured_authority).then_some(stored)
 }
 
 /// The public JWK of a DIDComm key-agreement secret, without its private `d` parameter.
@@ -2742,6 +2752,15 @@ mod tests {
     fn stale_localhost_did_domain_ignores_a_matching_or_public_domain() {
         assert_eq!(stale_localhost_did_domain("did:webvh:z6MkScid123:localhost%3A8080", "localhost:8080"), None);
         assert_eq!(stale_localhost_did_domain("did:webvh:z6MkScid123:gw.example.com", "gw2.example.com"), None);
+        assert_eq!(stale_localhost_did_domain("did:webvh:z6MkScid123:localhost%3A8080", "LocalHost.:8080"), None);
+    }
+
+    #[test]
+    fn stale_localhost_did_domain_names_a_moved_localhost_subdomain_port() {
+        assert_eq!(
+            stale_localhost_did_domain("did:webvh:z6MkScid123:gw.localhost%3A8443", "gw.localhost:8080"),
+            Some("gw.localhost:8443".to_string())
+        );
     }
 
     #[test]
