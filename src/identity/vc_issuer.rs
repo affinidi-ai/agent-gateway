@@ -509,8 +509,12 @@ impl VCIssuer {
             warn!(
                 gateway_did = %config.proxy_did,
                 "The gateway DID is on '{stored_domain}' but did.domain is '{proxy_domain}', so other local \
-                 gateways cannot resolve it and reject its pairing requests. Stop the gateway, move {} aside \
-                 so a new DID is created on '{proxy_domain}', start it again and pair again.",
+                 gateways cannot resolve it and reject its pairing requests. Stop the gateway and move only its \
+                 identity files in {} aside: issuer_config.json, x25519_key.json and p256_key.json and any \
+                 .enc copies of them, did.json and did.jsonl. Leave everything else there, such as vta_auth/ and \
+                 vta-issuer/. Start it again, so a new DID is created on '{proxy_domain}', and pair again. A \
+                 trust-agent auth DID or hosted issuer DID created on '{stored_domain}' stays there: see \
+                 \"Which scheme a DID is fetched with\" in docs/FABRIC.md.",
                 storage_path.display()
             );
         }

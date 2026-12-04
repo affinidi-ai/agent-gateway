@@ -58,9 +58,9 @@ changes:
         gateways failed with "Invalid issuer attestation". A localhost or *.localhost DID domain
         now names the HTTP listener on that host. The credential delegation and OAuth callbacks,
         which must be HTTPS, keep using the HTTPS listener on that host. The gateway warns on startup when its stored
-        identity DID is on another localhost port (move its vc_keys storage aside and pair
-        again), when no inbound listener serves the scheme and port other gateways fetch a
-        local DID domain with, and when did.domain is an IP address, where a did:webvh can't be.
+        identity DID is on another localhost port (move only its identity files aside, keep the
+        trust-agent and hosted issuer state, and pair again), when no inbound listener serves the
+        scheme and port other gateways fetch a local DID domain with, and when did.domain is an IP address, where a did:webvh can't be.
   removed: []
   security: []
   breaking: []

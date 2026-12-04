@@ -500,7 +500,27 @@ private host at all.
 On startup the gateway warns when its DID domain is local and no inbound listener's
 `external_urls` serves that scheme on that port. It also warns when its stored identity DID is on
 another `localhost` port than `did.domain`, as one created before this rule is: other gateways
-can't resolve it, so move its `vc_keys` storage aside, start again and pair again.
+can't resolve it. To move it:
+
+1. Stop the gateway.
+2. In its `vc_keys` storage, move only the identity files aside: `issuer_config.json`,
+   `x25519_key.json` and `p256_key.json` and any `.enc` copies of them, `did.json` and
+   `did.jsonl`. Leave everything else in place: `vta_auth/` (trust-agent auth DIDs),
+   `vta-issuer/` (hosted issuer DID logs) and the other keys.
+3. Start the gateway. It creates a new DID on `did.domain`. Pair it again.
+
+The other DIDs the gateway created before the move are on the old port too, and it keeps using
+them. That port is its HTTPS listener and peers fetch a localhost did:webvh over HTTP, so they
+can't resolve them:
+
+- **The appliance's trust-agent auth DID** (`vta_auth/did.jsonl`): if the trust agent must
+  resolve it, move that one file aside as well. The gateway creates a new one on `did.domain`
+  with the same control key on its next start; grant it in the trust agent.
+- **A managed trust-agent connection's auth DID** (`vta_auth/connections/<id>/`): leave it in
+  place, since key rotation reads it. Re-create the connection to give it a DID on `did.domain`,
+  and grant that in the trust agent.
+- **A hosted issuer DID** (`vta-issuer/`): leave it in place. The context keeps it, so its
+  credentials still name it. Re-create the context to issue from a DID on `did.domain`.
 
 ## Pausing for mediator access
 
