@@ -7304,7 +7304,9 @@ async fn process_charged_forward_request(
                     };
                 }
                 Err(crate::mcp::sse_transport::LegacySseError::OutsideTargetBase) => {
-                    crate::proxy::handler::give_back(gate_receipt.as_ref().map(|(receipt, _)| receipt), &admitted);
+                    if let Some((receipt, _)) = gate_receipt.as_ref() {
+                        receipt.revoke();
+                    }
                     return refuse_legacy_sse_outside_base(&audit_facts);
                 }
                 Err(crate::mcp::sse_transport::LegacySseError::Unauthenticated(failure)) => {

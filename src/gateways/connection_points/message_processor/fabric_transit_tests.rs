@@ -1837,11 +1837,10 @@ async fn a_legacy_sse_session_endpoint_outside_the_base_path_gets_no_credential_
 
 /// A paid legacy MCP request carrying a credential the sender delegated, on a kept Legacy SSE
 /// session whose endpoint is outside the Target base path, is refused without being posted:
-/// the held payment is voided, and the caller's presentation and payment credential are given
-/// back, so the same request is taken and charged again.
+/// the held payment is voided and the payment credential given back, and the caller's
+/// presentation stays used, so a resend of it is refused before it is charged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_paid_request_refused_on_a_kept_legacy_sse_session_outside_the_base_path_gives_its_presentation_and_payment_back()
- {
+async fn a_paid_request_refused_on_a_kept_legacy_sse_session_outside_the_base_path_gives_its_payment_back_only() {
     if ran_in_child("ATG_FABRIC_RECEIVE_LEGACY_SSE_GIVE_BACK_CHILD").await {
         return;
     }
@@ -1875,7 +1874,7 @@ async fn a_paid_request_refused_on_a_kept_legacy_sse_session_outside_the_base_pa
 
     let mut paid_headers = headers;
     paid_headers["PAYMENT-SIGNATURE"] = json!("legacy-sse-proof");
-    for attempt in 1..=2 {
+    let call = || {
         let mut message = forward_request(
             root.path(),
             paid_headers.clone(),
@@ -1889,25 +1888,35 @@ async fn a_paid_request_refused_on_a_kept_legacy_sse_session_outside_the_base_pa
             } }),
         );
         message.message_body[crate::proxy::credential_delegation::DELEGATED_META_FIELDS] = json!(["calendar"]);
-        let response = forward_response(&message).await;
+        message
+    };
 
-        assert_eq!(response["status"], 400, "attempt {attempt}: {response}");
-        assert!(
-            response
-                .to_string()
-                .contains("target_path_refused"),
-            "attempt {attempt}: {response}"
-        );
-        assert_eq!(server.tool_calls().len(), posted, "attempt {attempt}: nothing is posted to the session");
-        assert_eq!(gate.calls(), attempt, "attempt {attempt}: the same payment credential is taken again");
-        assert_eq!(
-            settlement
-                .actions_once(attempt)
-                .await,
-            vec![crate::payments_ledger::SettleAction::Void; attempt],
-            "attempt {attempt}: the held payment is voided"
-        );
-    }
+    let response = forward_response(&call()).await;
+    assert_eq!(response["status"], 400, "{response}");
+    assert!(
+        response
+            .to_string()
+            .contains("target_path_refused"),
+        "{response}"
+    );
+    assert_eq!(server.tool_calls().len(), posted, "nothing is posted to the session");
+    assert_eq!(gate.calls(), 1);
+    assert_eq!(
+        settlement
+            .actions_once(1)
+            .await,
+        vec![crate::payments_ledger::SettleAction::Void],
+        "the held payment is voided"
+    );
+    assert!(
+        crate::proxy::handler::agent_pay_gate::tests::payment_claim_free(&gate.last_key()),
+        "the payment credential can pay for a retry"
+    );
+
+    let response = forward_response(&call()).await;
+    assert_eq!(response["status"], 422, "the presentation stays used: {response}");
+    assert_eq!(gate.calls(), 1, "the resend is refused before it is charged");
+    assert_eq!(server.tool_calls().len(), posted, "nothing is posted to the session");
 }
 
 /// The traffic mirror of a legacy MCP proxy tool call received over Fabric gets none of the
