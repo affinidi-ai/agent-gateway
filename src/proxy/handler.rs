@@ -30000,7 +30000,10 @@ mod fabric_send_tests {
             .iter()
             .filter(|event| matches!(event.event, DelegationAuditAction::VpInjected))
             .count();
-        assert_eq!(injected, 1, "one record for the presentation the Target answered");
+        assert_eq!(
+            injected, 2,
+            "one record for each attempt that reached the Target: the refused POST and the fallback"
+        );
     }
 
     /// A presentation refused at an Access Point is answered with the surface's `422`, a `429`
