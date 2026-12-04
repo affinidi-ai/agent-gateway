@@ -712,9 +712,9 @@ reached the Target. A retry whose presentation cannot be signed is not sent. A r
 before it is sent (its own presentation not admitted, its payment refused, the circuit breaker
 already open, or on a Fabric send its Target authentication refused) writes no `vp_injected`
 record for the presentation signed for it, and its per-binding records are written without one.
-This holds for the Access Point's Target only: a Transit Point records `vp_injected` when it signs
-the presentation for its destination, before its Trust Check, policy and tool gating run, so a
-request those refuse still has the record.
+A Transit Point records `vp_injected` once its destination has answered the forwarded request, so a
+request its Trust Check, policy or tool gating refused, or that never went out, has no record; a
+request sent but never answered has none either, as on the Access Point's SSE fallback.
 
 **File size.** The VP Audit Log is rotated: once the live file reaches
 `[audit] vp_audit_log_max_bytes` (8 MiB by default) it is renamed to the next free position,

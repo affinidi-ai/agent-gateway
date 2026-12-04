@@ -72,10 +72,9 @@ changes:
         request carrying it may have reached the Target: for an HTTP Target once an attempt got
         past the connection, one record per such attempt with the presentation it carried, for
         the owned MCP proxy once the call went out, and for a `fabric://` Target once the message was handed to the mediator or the stream was
-        dispatched; a Transit Point records it once its trust check, policy and tool gating have
-        passed, just before it forwards the request, so a refusal inside the forward step (a
-        Fabric send, an egress guard, an open circuit breaker or a `proxy://` answer) can still
-        follow it. A request refused before it is sent, for a presentation already used, a
+        dispatched; a Transit Point records it once the Target has answered the forwarded
+        request, so a request its trust check, policy or tool gating refused, or that never went
+        out, leaves no record; a request sent but never answered leaves none either. A request refused before it is sent, for a presentation already used, a
         refused payment, an open circuit breaker or, on a Fabric send, a refused Target
         authentication, and an attempt whose connection was refused, leave no `vp_injected`
         record for a presentation that never left. A presentation signed only for the audit

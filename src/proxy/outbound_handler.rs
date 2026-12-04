@@ -1348,10 +1348,6 @@ async fn outbound_proxy_handler_in_request_scope(
     request_uncompressed_agent_card(&mut ctx);
     request_uncompressed_mcp_response(&mut ctx);
 
-    // [11.5] Audit the presentation signed into the request, now that nothing
-    // can refuse it before it is forwarded.
-    step_record_vp_injected(&ctx);
-
     // [12] Forward Request. A target that cannot be reached, or whose response
     // cannot be read, is recorded as a failed call.
     let upstream_response = match step_forward_request(&state, &mut ctx).await {
@@ -1361,6 +1357,9 @@ async fn outbound_proxy_handler_in_request_scope(
             return Err(error);
         }
     };
+    if request_reached_target(&ctx) {
+        step_record_vp_injected(&ctx);
+    }
     let upstream_response = step_answer_a_refused_grant(&state, &mut ctx, upstream_response).await?;
     if let Err(error) = refuse_a_compressed_answer(&ctx, &upstream_response) {
         step_record_metrics(&state, &ctx, false);
@@ -5470,7 +5469,7 @@ async fn step_inject_trusted_identity(
     ctx.fabric_peer_did = fabric_peer_did;
 
     // The MA→TP identity binding is audited on this (producing) gateway by
-    // `step_record_vp_injected`, once the request is going out. The receiving
+    // `step_record_vp_injected`, once the Target has answered. The receiving
     // gateway separately audits the same VP on extraction.
     if let Some(vp_jwt) = injected_vp_jwt {
         ctx.pending_vp_injection = Some(PendingVpInjection {
@@ -5483,11 +5482,25 @@ async fn step_inject_trusted_identity(
     Ok(())
 }
 
+/// Whether the forward step sent the request to its target and got an answer.
+/// A `proxy://` Transit Point answers some requests itself (a wrong method, an
+/// invalid request, a notification), which sends nothing.
+fn request_reached_target(ctx: &OutboundPipelineContext) -> bool {
+    crate::mcp_proxies::types::endpoint_proxy_id(
+        &ctx.virtual_channel
+            .target_endpoint,
+    )
+    .is_none()
+        || ctx
+            .proxy_backend_status
+            .is_some()
+}
+
 /// Audits the presentation a Transit Point signed into the request as
 /// `vp_injected`, mirroring the direct and `fabric://` injection sites in
-/// `proxy::handler`. It runs just before the request is forwarded, so a
-/// request a trust check, a policy or tool gating refused leaves no record of a
-/// presentation that never left.
+/// `proxy::handler`. It runs once the Target has answered the forwarded
+/// request, so a request a trust check, a policy or tool gating refused, or
+/// that never went out, leaves no record of a presentation that never left.
 fn step_record_vp_injected(ctx: &OutboundPipelineContext) {
     let Some(pending) = &ctx.pending_vp_injection else {
         return;
