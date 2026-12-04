@@ -26991,6 +26991,77 @@ mod tests {
         (state, ctx, issuer_dir, gateway_id)
     }
 
+    fn refused_answer_identity(
+        result: Result<Response, OutboundPipelineError>
+    ) -> crate::proxy::fabric_identity::AnswerIdentityRefusal {
+        match result {
+            Err(OutboundPipelineError::AnswerIdentityRefused(refusal)) => refusal,
+            Err(other) => panic!("expected the answer's identity to be refused, got {other}"),
+            Ok(response) => panic!("expected the answer's identity to be refused, got {}", response.status()),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fabric_transit_point_answer_presentation_is_accepted_once() {
+        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to(THIS_CONNECTION_POINT).await;
+        let root = tempfile::tempdir().unwrap();
+        let (state, mut ctx, _issuer_dir) = transit_over_vouching_connection(&signed, root.path()).await;
+        let answer = || UpstreamResponse::Fabric {
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            body: a2a_answer_presenting(&signed.presentation),
+        };
+
+        let first = step_process_response(&state, &mut ctx, answer()).await;
+        let second = step_process_response(&state, &mut ctx, answer()).await;
+
+        assert_eq!(
+            first
+                .expect("the first answer is passed on")
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(refused_answer_identity(second), crate::proxy::fabric_identity::AnswerIdentityRefusal::Replayed);
+    }
+
+    #[tokio::test]
+    async fn a_fabric_transit_point_answer_naming_no_connection_point_is_refused() {
+        let label = format!("{}transit", crate::identity::vp_domain::VP_DOMAIN_LABEL_PREFIX);
+        for (case, signed) in [
+            ("no domain", crate::identity::test_helpers::signed_agent_presentation().await),
+            ("label", crate::identity::test_helpers::signed_agent_presentation_bound_to(&label).await),
+            (
+                "audit only",
+                crate::identity::test_helpers::signed_agent_presentation_bound_to(
+                    crate::identity::vc_issuer::AUDIT_ONLY_VP_DOMAIN,
+                )
+                .await,
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let (state, mut ctx, _issuer_dir) = transit_over_vouching_connection(&signed, root.path()).await;
+
+            let result = step_process_response(
+                &state,
+                &mut ctx,
+                UpstreamResponse::Fabric {
+                    status: StatusCode::OK,
+                    headers: HeaderMap::new(),
+                    body: a2a_answer_presenting(&signed.presentation),
+                },
+            )
+            .await;
+
+            assert!(
+                matches!(
+                    refused_answer_identity(result),
+                    crate::proxy::fabric_identity::AnswerIdentityRefusal::Invalid(_)
+                ),
+                "{case}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_fabric_transit_point_answer_over_a_connection_without_a_listener_is_refused_as_untrusted() {
         let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("did:example:other-cp").await;
