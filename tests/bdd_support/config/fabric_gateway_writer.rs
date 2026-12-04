@@ -293,10 +293,24 @@ fn build_surface_fixture(
     }
 
     if surface.managed_identity {
+        let schema = crate::bdd_support::config::managed_identity::default_identity_payload_schema();
+        // A request through an MCP Transit Point is validated wrapped under
+        // its `meta_field`; an answer's identity is read unwrapped.
+        let calls_out_over_mcp = surface
+            .transit_points
+            .iter()
+            .any(|tp| tp.protocol == "mcp");
+        let schema = if calls_out_over_mcp {
+            serde_json::json!({
+                "type": "object",
+                "properties": { "agentIdentity": schema },
+                "required": ["agentIdentity"]
+            })
+        } else {
+            schema
+        };
         fixture = fixture.with_target_identity_injection(
-            crate::bdd_support::config::managed_identity::target_identity_injection_json(
-                &crate::bdd_support::config::managed_identity::default_identity_payload_schema(),
-            ),
+            crate::bdd_support::config::managed_identity::target_identity_injection_json(&schema),
         );
     }
     if let Some(did) = &surface.fixed_managed_identity {

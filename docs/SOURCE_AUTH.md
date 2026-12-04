@@ -1734,9 +1734,10 @@ to compare, so it accepts any other `domain`. A presentation with no `domain`, f
 client that sets none, is still accepted. A refused presentation is refused with the fixed error
 `VP is not addressed to this gateway` and logged with up to four of its domains (128 characters
 each) and the recipient DID; the request is then treated as one whose presentation failed, and
-an answer to an Access Point with a managed identity whose Target is `fabric://` is refused with
-`502` and recorded as an `invalid` identity binding (answers to a Transit Point over Fabric, and
-to an Access Point without a managed identity, are not checked). A refused answer to a modern MCP
+an answer to an Access Point with a managed identity whose Target is `fabric://`, or to a Transit
+Point of such a surface whose destination is `fabric://`, is refused with `502` and recorded as an
+`invalid` identity binding (answers on a surface without a managed identity are not checked). A
+refused answer to a modern MCP
 request sent as `text/event-stream` has already sent its `200`, so its stream ends early instead
 and only the VP Audit Log records the refusal.
 

@@ -71,8 +71,16 @@ pub struct AnswerIdentityCheck<'a> {
     /// a presentation is refused as invalid.
     pub vc_issuer: Option<&'a Arc<crate::identity::VCIssuer>>,
     pub listener_manager: Option<Arc<crate::gateways::ConnectionPointListenerManager>>,
-    /// The Remote gateway record the `fabric://` Target names.
+    /// The Remote gateway record the `fabric://` Target or Transit Point
+    /// destination names.
     pub gateway_id: &'a str,
+    /// The `fabric://` destination of the Transit Point the answer came
+    /// through; `None` when the surface's Target answered. A destination's
+    /// agent is never stored as an identity of the surface.
+    pub destination: Option<&'a str>,
+    /// The protocol the answer is read in: the Access Point's for an answer
+    /// from the Target, the Transit Point's for one through a Transit Point.
+    pub protocol: crate::config::ChannelProtocol,
     /// The Connection Point DID this gateway sent the request from, which the
     /// answer's presentation must name in its `domain` when it names one.
     pub recipient_did: Option<&'a str>,
@@ -83,7 +91,8 @@ pub struct AnswerIdentityCheck<'a> {
 
 /// Verify the identity presentation on a fabric answer, check its issuer
 /// against the connection's issuers and record the outcome in the VP Audit
-/// Log. When the surface takes its protected identity from the answer (see
+/// Log. When the surface's Target answered and the surface takes its protected
+/// identity from the answer (see
 /// [`crate::proxy::backend_identity::slot_reads_response_body`]), a verified
 /// presentation also stores the answering agent's DID as verified. `Ok(None)`
 /// when the answer carries no presentation; a refusal is recorded before it is
@@ -93,7 +102,7 @@ pub async fn check_answer_identity(
 ) -> Result<Option<ResponsePresentation>, AnswerIdentityRefusal> {
     let presentation = match extract_fabric_backend_agent_identity(
         check.response_body,
-        check.surface,
+        &check.protocol,
         check.vc_issuer,
         check.facts.channel_name,
     )
@@ -112,6 +121,10 @@ pub async fn check_answer_identity(
             listener_manager: check.listener_manager,
             gateway_id: check.gateway_id,
             recipient_did: check.recipient_did,
+            endpoint: check
+                .destination
+                .unwrap_or(&check.surface.target.endpoint),
+            protocol: &check.protocol,
         },
         check.surface,
         check.facts,
@@ -121,6 +134,7 @@ pub async fn check_answer_identity(
     {
         ResponseAttribution::Verified => {
             if let Some(vc_issuer) = check.vc_issuer
+                && check.destination.is_none()
                 && crate::proxy::backend_identity::slot_reads_response_body(
                     check.surface,
                     crate::proxy::backend_identity::IdentitySlot::Protected,
@@ -169,7 +183,7 @@ async fn store_answering_agent(
 ///   extension is left to protected identity resolution.
 async fn extract_fabric_backend_agent_identity(
     response_body: &str,
-    surface: &crate::config::agent_surface::AgentSurface,
+    protocol: &crate::config::ChannelProtocol,
     vc_issuer: Option<&Arc<crate::identity::VCIssuer>>,
     channel_name: &str,
 ) -> Result<Option<ResponsePresentation>, String> {
@@ -193,14 +207,14 @@ async fn extract_fabric_backend_agent_identity(
     };
 
     // Dispatch to protocol-specific extractor
-    match surface.access_point.protocol {
-        crate::config::agent_surface::SurfaceProtocol::A2a | crate::config::agent_surface::SurfaceProtocol::Ap2 => {
+    match protocol {
+        crate::config::ChannelProtocol::A2a | crate::config::ChannelProtocol::Ap2 => {
             extract_a2a_fabric_identity(&response_json, vc_issuer, channel_name).await
         }
-        crate::config::agent_surface::SurfaceProtocol::Mcp => {
+        crate::config::ChannelProtocol::Mcp => {
             extract_mcp_fabric_identity(&response_json, vc_issuer, channel_name).await
         }
-        _ => Ok(None),
+        crate::config::ChannelProtocol::DIDComm => Ok(None),
     }
 }
 
@@ -447,6 +461,8 @@ async fn record_response_presentation(
         listener_manager,
         gateway_id,
         recipient_did,
+        endpoint,
+        protocol,
     } = connection;
     let (peer_issuers, unresolved) = match listener_manager {
         Some(manager) => match manager
@@ -497,8 +513,8 @@ async fn record_response_presentation(
                     user_hash: None,
                     surface_id: surface.config_id(),
                     channel_name: &surface.name,
-                    target_endpoint: &surface.target.endpoint,
-                    protocol: &format!("{:?}", surface.channel_protocol()).to_lowercase(),
+                    target_endpoint: endpoint,
+                    protocol: &format!("{protocol:?}").to_lowercase(),
                     mcp_tool_name: None,
                     vp_jwt: &presentation.vp_jwt,
                     trace_id: facts.trace_id,
@@ -526,6 +542,11 @@ struct ResponseConnection<'a> {
     listener_manager: Option<Arc<crate::gateways::ConnectionPointListenerManager>>,
     gateway_id: &'a str,
     recipient_did: Option<&'a str>,
+    /// The `fabric://` Target or Transit Point destination the request was
+    /// sent to, recorded as the received presentation's target.
+    endpoint: &'a str,
+    /// The protocol the answer was read in.
+    protocol: &'a crate::config::ChannelProtocol,
 }
 
 /// The first [`INVALID_DETAIL_MAX_CHARS`] characters of `error`.
@@ -711,32 +732,7 @@ mod tests {
         }
     }
 
-    /// A listener manager whose gateway store holds one Remote gateway with
-    /// `issuer_did` established, returned with that gateway's id.
-    async fn manager_with_peer(
-        root: &std::path::Path,
-        issuer_did: &str,
-    ) -> (Arc<crate::gateways::ConnectionPointListenerManager>, String, tempfile::TempDir) {
-        use crate::gateways::GatewayStore;
-        let mut peer = crate::gateways::types::Gateway::new(
-            "GW-B".into(),
-            String::new(),
-            "did:example:gw-b".into(),
-            crate::gateways::types::GatewayType::Remote,
-        );
-        peer.issuer_did = Some(issuer_did.to_string());
-        let store = Arc::new(
-            crate::gateways::FileSystemGatewayStore::new(root.join("gateways"), Some("did:web:gw-a.example".into()))
-                .await
-                .unwrap(),
-        );
-        store
-            .create(&peer)
-            .await
-            .unwrap();
-        let (manager, issuer_dir) = crate::gateways::test_helpers::test_listener_manager(root).await;
-        (Arc::new(manager.with_gateway_store(store)), peer.id, issuer_dir)
-    }
+    use crate::gateways::test_helpers::manager_with_peer;
 
     #[tokio::test]
     async fn a_presentation_from_the_answering_gateways_issuer_is_recorded_as_verified_and_received() {
@@ -858,6 +854,8 @@ mod tests {
             listener_manager,
             gateway_id,
             recipient_did,
+            endpoint: "fabric://gw-2/b-party",
+            protocol: &crate::config::ChannelProtocol::A2a,
         }
     }
 
@@ -963,6 +961,8 @@ mod tests {
             vc_issuer,
             listener_manager: None,
             gateway_id: "gw-b",
+            destination: None,
+            protocol: surface.channel_protocol(),
             recipient_did: None,
             facts: &facts,
             caller: None,
@@ -984,6 +984,19 @@ mod tests {
     /// Check a verified, trusted answer presentation on `surface` and report
     /// whether the answering agent's DID was stored.
     async fn stored_after_a_trusted_answer(surface: crate::config::agent_surface::AgentSurface) -> bool {
+        trusted_answer_through(surface, None)
+            .await
+            .0
+    }
+
+    /// Check a verified, trusted answer presentation on `surface` that came
+    /// from its Target, or through the Transit Point to `destination`, and
+    /// return whether the answering agent's DID was stored with the records
+    /// written.
+    async fn trusted_answer_through(
+        surface: crate::config::agent_surface::AgentSurface,
+        destination: Option<&str>,
+    ) -> (bool, Vec<crate::delegation_vault::audit::DelegationAuditEvent>) {
         let signed = crate::identity::test_helpers::signed_agent_presentation().await;
         let root = tempfile::tempdir().unwrap();
         let (manager, gateway_id, _issuer_dir) = manager_with_peer(root.path(), &signed.issuer_did).await;
@@ -996,6 +1009,8 @@ mod tests {
             vc_issuer: Some(&signed.issuer),
             listener_manager: Some(manager),
             gateway_id: &gateway_id,
+            destination,
+            protocol: surface.channel_protocol(),
             recipient_did: None,
             facts: &facts,
             caller: None,
@@ -1012,13 +1027,81 @@ mod tests {
                 )),
             "the answer's identity is recorded as verified: {events:?}"
         );
-        signed
+        let stored = signed
             .issuer
             .get_identity_store()
             .find_by_did(&signed.holder_did)
             .await
             .unwrap()
-            .is_some()
+            .is_some();
+        (stored, events)
+    }
+
+    /// The target endpoint the received presentation (`vp_injected`) names.
+    fn received_presentation_endpoint(events: &[crate::delegation_vault::audit::DelegationAuditEvent]) -> Option<&str> {
+        events
+            .iter()
+            .find(|event| matches!(event.event, crate::delegation_vault::audit::DelegationAuditAction::VpInjected))
+            .and_then(|event| {
+                event
+                    .target_endpoint
+                    .as_deref()
+            })
+    }
+
+    #[tokio::test]
+    async fn a_target_answer_is_recorded_against_the_surfaces_target() {
+        let (_, events) = trusted_answer_through(surface(), None).await;
+
+        assert_eq!(received_presentation_endpoint(&events), Some("fabric://gw-2/b-party"));
+    }
+
+    #[tokio::test]
+    async fn a_transit_point_answer_on_a_payload_identity_surface_is_recorded_against_its_destination_and_not_stored() {
+        let surface = surface_with_identity(json!({
+            "inject_vp": true,
+            "type": "from_payload",
+            "meta_field": "agentIdentity",
+            "fields": ["agentIdentity.name"]
+        }));
+
+        let (stored, events) = trusted_answer_through(surface, Some("fabric://gw-2/c-party")).await;
+
+        assert!(!stored, "a Transit Point destination's agent is never stored as the surface's identity");
+        assert_eq!(received_presentation_endpoint(&events), Some("fabric://gw-2/c-party"));
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_read_in_the_protocol_it_came_in_not_the_access_points() {
+        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("did:example:local-cp").await;
+        let root = tempfile::tempdir().unwrap();
+        let (manager, gateway_id, _issuer_dir) = manager_with_peer(root.path(), &signed.issuer_did).await;
+        let body = mcp_answer(
+            crate::config::MCP_AGENT_IDENTITY_CREDENTIAL_KEY,
+            json!({ "verifiablePresentation": signed.presentation.to_string(), "did": signed.holder_did }),
+        )
+        .to_string();
+        let a2a_surface = surface();
+        let facts = facts();
+
+        let (result, _events) = crate::audit::producer::capture(check_answer_identity(AnswerIdentityCheck {
+            response_body: &body,
+            surface: &a2a_surface,
+            vc_issuer: Some(&signed.issuer),
+            listener_manager: Some(manager),
+            gateway_id: &gateway_id,
+            destination: Some("fabric://gw-2/c-party"),
+            protocol: crate::config::ChannelProtocol::Mcp,
+            recipient_did: Some("did:example:local-cp"),
+            facts: &facts,
+            caller: None,
+        }))
+        .await;
+
+        match result {
+            Ok(Some(presentation)) => assert_eq!(presentation.agent_did, signed.holder_did),
+            other => panic!("expected the MCP answer's presentation to be attributed, got {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -1254,6 +1337,8 @@ mod tests {
             vc_issuer: Some(&signed.issuer),
             listener_manager: Some(manager),
             gateway_id: &gateway_id,
+            destination: None,
+            protocol: surface.channel_protocol(),
             recipient_did: Some("did:example:local-cp"),
             facts: &facts,
             caller: None,
@@ -1576,6 +1661,8 @@ mod tests {
             vc_issuer: Some(&signed.issuer),
             listener_manager: Some(manager),
             gateway_id: &gateway_id,
+            destination: None,
+            protocol: surface.channel_protocol(),
             recipient_did: Some("did:example:local-cp"),
             facts: &facts,
             caller: None,

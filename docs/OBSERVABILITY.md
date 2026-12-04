@@ -665,7 +665,8 @@ event names the Target (`target_endpoint`), `protocol` and `mcp_tool_name`. A
 `vp_injected` record of a Fabric request also carries `via_fabric: true`, with the DID of the
 agent its presentation is for as `agent_did`. `vp_injected` also records a presentation a gateway
 received over Fabric and verified: on the request, detail `request_path_fabric_received`, and on
-the answer to a `fabric://` Target, detail `response_path_fabric_received` (see
+the answer to a `fabric://` Target or to a Transit Point whose destination is `fabric://`, detail
+`response_path_fabric_received`, whose `target_endpoint` is that Target or destination (see
 [`FABRIC.md`](FABRIC.md#peer-issuer-dids)).
 
 **File size.** The VP Audit Log is rotated: once the live file reaches

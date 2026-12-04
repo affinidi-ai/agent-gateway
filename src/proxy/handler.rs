@@ -14556,6 +14556,10 @@ async fn handle_fabric_request_inner(
                             vc_issuer: state.vc_issuer.as_ref(),
                             listener_manager,
                             gateway_id,
+                            destination: None,
+                            protocol: state
+                                .surface
+                                .channel_protocol(),
                             recipient_did: Some(
                                 gateway_listener
                                     .gateway_did

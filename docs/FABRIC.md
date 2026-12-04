@@ -318,10 +318,25 @@ message, for each `complete` result; an interim result (`input_required` or `tas
 unchecked and supplies no identity, since the paired gateway adds a presentation only to a
 `complete` one. A modern answer sent as `text/event-stream` has its `200` and headers on the
 wire before the check runs, so a refused one is not answered with `502`: its stream ends early,
-and only the VP Audit Log record shows the refusal. Answers to a Transit Point over Fabric and
-agent cards fetched over Fabric are not checked.
+and only the VP Audit Log record shows the refusal. Agent cards fetched over Fabric are not
+checked.
 
-Accepted risk: an answer that carries no presentation is not checked. A paired gateway signs one
+An answer to a Transit Point whose destination is `fabric://` is checked the same way, when the
+Transit Point's surface has a managed identity, after an MCP answer's metadata is normalised
+(an answer, or a modern result, whose metadata is refused gets the metadata error, and no
+identity record) and before
+the Transit Point's response policy and MCP tool gating read it. Its presentation is read in the Transit Point's protocol (an `http`
+Transit Point's answer is not checked), and its issuer must be one of the issuers of the
+connection to the Remote gateway the destination names. A refused answer reaches the managed
+agent as `502`, or, on a modern MCP answer sent as `text/event-stream`, as a stream that ends
+early. The records are the same, and `vp_injected` names the Transit Point's destination as its
+target endpoint and the caller of the Transit Point call. The answering agent is a destination,
+not the surface's managed agent, so its DID is never stored as an identity of the surface,
+whatever the surface takes its identity from.
+
+Accepted risk: an answer that carries no presentation is not checked, and neither is a buffered
+answer that is not one JSON document (such as an A2A `message/stream` answer framed as events),
+which reads as carrying none, on a Target and a Transit Point alike. A paired gateway signs one
 only when its surface has a managed identity and it has a VC issuer, so an answer from any other
 paired surface carries the agent's raw `agent-identity/v1` extension instead, and a surface that
 takes the identity from the payload derives it from that extension under its own schema and

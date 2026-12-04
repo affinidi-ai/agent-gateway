@@ -65,6 +65,32 @@ pub(crate) async fn test_listener_manager(
     (manager, issuer_dir)
 }
 
+/// A listener manager whose gateway store holds one Remote gateway with
+/// `issuer_did` established, returned with that gateway's id.
+pub(crate) async fn manager_with_peer(
+    root: &std::path::Path,
+    issuer_did: &str,
+) -> (Arc<ConnectionPointListenerManager>, String, tempfile::TempDir) {
+    let mut peer = Gateway::new(
+        "GW-B".into(),
+        String::new(),
+        "did:example:gw-b".into(),
+        crate::gateways::types::GatewayType::Remote,
+    );
+    peer.issuer_did = Some(issuer_did.to_string());
+    let store = Arc::new(
+        FileSystemGatewayStore::new(root.join("gateways"), Some("did:web:gw-a.example".into()))
+            .await
+            .unwrap(),
+    );
+    store
+        .create(&peer)
+        .await
+        .unwrap();
+    let (manager, issuer_dir) = test_listener_manager(root).await;
+    (Arc::new(manager.with_gateway_store(store)), peer.id, issuer_dir)
+}
+
 /// A registered-listener record for Connection Point `cp-1` whose DIDComm
 /// client has no mediator, so it is built without any network access.
 pub(crate) async fn test_listener(instance_id: &str) -> ListenerInfo {
