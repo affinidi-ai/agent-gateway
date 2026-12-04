@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   codeql:
-    uses: affinidi/pipeline-rust/.github/workflows/codeql.yaml@0fb584f5fa8e4b5b96dd37613f25804e3b1623db # feat/codeql-workflow 2026-11-19
+    uses: affinidi/pipeline-rust/.github/workflows/codeql.yaml@93a761dffea18a08933e6c9e63bf4ab83eb6fd8a # main 2026-12-04
     permissions:
       actions: read
       contents: read
