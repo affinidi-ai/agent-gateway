@@ -350,7 +350,8 @@ Transit Point's surface has a managed identity, after an MCP answer's metadata i
 identity record) and before
 the Transit Point's response policy and MCP tool gating read it. Its presentation is read in the Transit Point's protocol (an `http`
 Transit Point's answer is not checked), and its issuer must be one of the issuers of the
-connection to the Remote gateway the destination names. A refused answer reaches the managed
+connection to the Remote gateway the destination names. Its `domain` must name the Connection
+Point this gateway sent the request from, and it is accepted once. A refused answer reaches the managed
 agent as `502`, or, on a modern MCP answer sent as `text/event-stream`, as a stream that ends
 early. The records are the same, and `vp_injected` names the Transit Point's destination as its
 target endpoint and the caller of the Transit Point call. The answering agent is a destination,

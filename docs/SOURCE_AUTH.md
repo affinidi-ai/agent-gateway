@@ -1953,7 +1953,9 @@ Standby node that becomes Active on the same volume, keep the records, but a nod
 presentation is refused at whichever node receives it. A claim whose proof the store cannot
 record is refused with `503`; the proofs of the claim recorded before the failure are forgotten, but the
 proof that failed may stay recorded until its record expires. A release forgets its proofs as a background
-task, so a failed forget keeps the claim held until its record expires, at most 7 minutes. A disk store that does not hold its
+task, so a resend sent at once after a release can still find the proof and be refused as a
+replay with `422`, more likely with `dynamodb`, and a failed forget keeps the claim held until
+its record expires, at most 7 minutes. A resend a moment later is accepted. A disk store that does not hold its
 journals, on a Standby node or on an Active node still waiting for them, refuses every claim with
 `503`. `presentation_replay_store` set to `{"backend":"dynamodb","table":"..."}` records the
 proofs in a table of their own instead, whatever `single_use_store` says, as `sts.mcp_replay` does.

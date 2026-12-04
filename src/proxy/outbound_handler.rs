@@ -8282,9 +8282,9 @@ impl TransitAnswerCheck {
 
     /// The check with the Fabric listener and the Connection Point DID this
     /// gateway sends to the destination's gateway from, which the answer's
-    /// presentation must name when it names a recipient. Without that
-    /// listener the connection's issuers are unknown, so a presentation is
-    /// refused as untrusted rather than accepted for any recipient.
+    /// presentation must name. Without that listener the connection's issuers
+    /// are unknown, so a presentation is refused as untrusted before the
+    /// recipient is compared, and the empty recipient never matches a DID.
     async fn over_connection(
         mut self,
         state: &OutboundProxyState,
