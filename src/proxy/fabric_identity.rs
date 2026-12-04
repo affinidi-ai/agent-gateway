@@ -578,7 +578,7 @@ fn record_invalid_response_presentation(
 const RESPONSE_PRESENTATION_DETAIL: &str = "response_path_fabric_received";
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use serde_json::json;
 
@@ -732,32 +732,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// A listener manager whose gateway store holds one Remote gateway with
-    /// `issuer_did` established, returned with that gateway's id.
-    pub(crate) async fn manager_with_peer(
-        root: &std::path::Path,
-        issuer_did: &str,
-    ) -> (Arc<crate::gateways::ConnectionPointListenerManager>, String, tempfile::TempDir) {
-        use crate::gateways::GatewayStore;
-        let mut peer = crate::gateways::types::Gateway::new(
-            "GW-B".into(),
-            String::new(),
-            "did:example:gw-b".into(),
-            crate::gateways::types::GatewayType::Remote,
-        );
-        peer.issuer_did = Some(issuer_did.to_string());
-        let store = Arc::new(
-            crate::gateways::FileSystemGatewayStore::new(root.join("gateways"), Some("did:web:gw-a.example".into()))
-                .await
-                .unwrap(),
-        );
-        store
-            .create(&peer)
-            .await
-            .unwrap();
-        let (manager, issuer_dir) = crate::gateways::test_helpers::test_listener_manager(root).await;
-        (Arc::new(manager.with_gateway_store(store)), peer.id, issuer_dir)
-    }
+    use crate::gateways::test_helpers::manager_with_peer;
 
     #[tokio::test]
     async fn a_presentation_from_the_answering_gateways_issuer_is_recorded_as_verified_and_received() {

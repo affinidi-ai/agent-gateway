@@ -40,27 +40,9 @@ pub(crate) async fn send_a2a_request_through_transit_point(
         .remember_fabric_baselines()
         .await;
 
-    let link = world
-        .transit_point_link(transit_point)
-        .clone();
-    let gw_index = link.from_gw;
-    let gateway = world.harness().gw(gw_index);
-    let outbound_port = gateway
-        .outbound_port
-        .unwrap_or_else(|| panic!("gateway {gw_index} has no outbound listener for Transit Point '{transit_point}'"));
-    // The route the gateway derives for the point, registered whatever its
-    // listen_path: `/outbound<surface route>/<alias>`.
-    let route = world
-        .surface_spec(gw_index, &link.from_surface)
-        .route
-        .trim_end_matches('/')
-        .to_string();
-    let url = format!("http://127.0.0.1:{outbound_port}/outbound{route}/{transit_point}");
+    let (url, managed_identity) = transit_point_url(world, transit_point);
     let mut body = build_a2a_request_body();
-    if world
-        .surface_spec(gw_index, &link.from_surface)
-        .managed_identity
-    {
+    if managed_identity {
         attach_agent_identity_payload(&mut body);
     }
     if let Some(proof) = world
@@ -69,12 +51,42 @@ pub(crate) async fn send_a2a_request_through_transit_point(
     {
         attach_identity_proof(&mut body, proof);
     }
-    world.sent_body = Some(body.clone());
+    send_through_transit_point(world, &url, body, &headers).await;
+}
 
-    let client = Client::new();
-    let response = post_json(&client, &url, &body, &headers)
+/// The URL of `transit_point` on its gateway's outbound listener, the route
+/// the gateway derives for the point whatever its listen_path
+/// (`/outbound<surface route>/<alias>`), and whether its surface takes the
+/// managed identity from the payload.
+fn transit_point_url(
+    world: &G2gWorld,
+    transit_point: &str,
+) -> (String, bool) {
+    let link = world.transit_point_link(transit_point);
+    let gw_index = link.from_gw;
+    let outbound_port = world
+        .harness()
+        .gw(gw_index)
+        .outbound_port
+        .unwrap_or_else(|| panic!("gateway {gw_index} has no outbound listener for Transit Point '{transit_point}'"));
+    let surface = world.surface_spec(gw_index, &link.from_surface);
+    let route = surface
+        .route
+        .trim_end_matches('/');
+    (format!("http://127.0.0.1:{outbound_port}/outbound{route}/{transit_point}"), surface.managed_identity)
+}
+
+/// Send `body` to a Transit Point and keep what its caller saw.
+async fn send_through_transit_point(
+    world: &mut G2gWorld,
+    url: &str,
+    body: Value,
+    headers: &[(String, String)],
+) {
+    world.sent_body = Some(body.clone());
+    let response = post_json(&Client::new(), url, &body, headers)
         .await
-        .expect("managed agent Transit Point request must succeed at the transport layer");
+        .expect("Transit Point request must succeed at the transport layer");
     world.response_status = Some(response.status);
     world.response_content_type = response.content_type;
     world.response_body = Some(response.body);
@@ -133,41 +145,19 @@ async fn mcp_server_invokes_modern_mcp_tool_through_transit_point(
         .actors
         .expect_target_kind(&server_name, crate::bdd_support::actors::TargetActorKind::McpServer);
     world.start().await;
+    world
+        .remember_fabric_baselines()
+        .await;
 
-    let link = world
-        .transit_point_link(&transit_point)
-        .clone();
-    let gw_index = link.from_gw;
-    let outbound_port = world
-        .harness()
-        .gw(gw_index)
-        .outbound_port
-        .unwrap_or_else(|| panic!("gateway {gw_index} has no outbound listener for Transit Point '{transit_point}'"));
-    let route = world
-        .surface_spec(gw_index, &link.from_surface)
-        .route
-        .trim_end_matches('/')
-        .to_string();
-    let url = format!("http://127.0.0.1:{outbound_port}/outbound{route}/{transit_point}");
+    let (url, managed_identity) = transit_point_url(world, &transit_point);
     let protocol_version = McpVersion::from(protocol_version.as_str());
     let mut body = build_modern_mcp_tool_call_body(serde_json::json!("modern-mcp-tool-call"), &tool, &protocol_version);
-    if world
-        .surface_spec(gw_index, &link.from_surface)
-        .managed_identity
-    {
+    if managed_identity {
         body["params"]["_meta"]["agentIdentity"] = build_mcp_agent_identity_payload();
     }
     let mut headers = modern_mcp_request_headers(&protocol_version, "tools/call");
     headers.push(("Mcp-Name".to_string(), tool));
-    world.sent_body = Some(body.clone());
-
-    let response = post_json(&Client::new(), &url, &body, &headers)
-        .await
-        .expect("MCP server Transit Point request must succeed at the transport layer");
-    world.response_status = Some(response.status);
-    world.response_content_type = response.content_type;
-    world.response_body = Some(response.body);
-    world.response_text = Some(response.text);
+    send_through_transit_point(world, &url, body, &headers).await;
 }
 
 #[when(regex = r#"^managed agent "([^"]+)" sends an A2A message/send request through Transit Point "([^"]+)"$"#)]

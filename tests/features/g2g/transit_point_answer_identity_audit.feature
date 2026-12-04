@@ -47,6 +47,19 @@ Feature: The identity on a Transit Point's Fabric answer is audited by the calli
     Then the response status is 200
     And the VP Audit Log of gateway 1 records no identity binding for the answer
 
+  Scenario: A modern MCP Transit Point answer carrying an identity presentation issued by the answering gateway is recorded as verified
+    Given a fabric with 2 gateways
+    And gateway 2 has an MCP surface "alpha" targeting MCP server "bravo"
+    And gateway 2 surface "alpha" has managed identity enabled
+    And MCP server "bravo" answers modern tool calls with the agent-identity extension
+    And gateway 1 has an MCP surface "charlie" targeting MCP server "delta"
+    And gateway 1 surface "charlie" has managed identity enabled
+    And surface "charlie" has MCP Transit Point "to-alpha" over Fabric to gateway 2 surface "alpha"
+    And the VP Audit Log of gateway 1 keeps every audit event
+    When MCP server "delta" invokes MCP tool "get_news" through Transit Point "to-alpha" using protocol version "2026-07-28"
+    Then the response status is 200
+    And the VP Audit Log of gateway 1 records a verified identity binding issued by gateway 2
+
   Scenario: A modern MCP Transit Point answer whose issuer is not trusted on the connection is refused
     Given a fabric with 2 gateways
     And gateway 2 has an MCP surface "alpha" targeting MCP server "bravo"

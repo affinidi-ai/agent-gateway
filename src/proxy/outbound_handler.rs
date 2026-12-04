@@ -8308,6 +8308,7 @@ async fn step_process_response(
         }
         UpstreamResponse::Fabric { status, headers, body } => {
             if let Some(check) = TransitAnswerCheck::for_request(state, ctx) {
+                ctx.response_bytes = Some(body.len() as u64);
                 let normalized = normalized_mcp_answer(ctx, &body)?;
                 check
                     .over_connection(state)
@@ -8423,8 +8424,17 @@ async fn process_modern_outbound_response(
             async move {
                 let bytes = Bytes::from(serde_json::to_vec(&message).map_err(|_| SseReadError::InvalidMessage)?);
                 if let Some(check) = answer_check {
+                    let normalized = {
+                        let snapshot = processing
+                            .lock()
+                            .map_err(|_| SseReadError::ResponseRejected)?;
+                        normalized_mcp_answer(&snapshot.1, &bytes).map_err(|error| {
+                            warn!(request_id = %snapshot.1.trace_id, error = %error, "Modern MCP response rejected");
+                            SseReadError::ResponseRejected
+                        })?
+                    };
                     check
-                        .check(status, &bytes)
+                        .check(status, &normalized)
                         .await
                         .map_err(|_| SseReadError::ResponseRejected)?;
                 }
@@ -26314,10 +26324,11 @@ mod tests {
     #[tokio::test]
     async fn a_fabric_transit_point_answer_whose_issuer_the_connection_does_not_vouch_for_is_refused_before_its_response_policy()
      {
-        let signed = crate::identity::test_helpers::signed_agent_presentation().await;
-        let mut state = test_outbound_state();
-        state.vc_issuer = Some(signed.issuer.clone());
-        let mut ctx = fabric_transit_context_with_managed_identity(test_pipeline_context());
+        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to(THIS_CONNECTION_POINT).await;
+        let root = tempfile::tempdir().unwrap();
+        let (state, mut ctx, _issuer_dir) = transit_over_connection(&signed, root.path(), ANOTHER_ISSUER).await;
+        ctx.virtual_channel
+            .response_policy = Some(serde_json::from_value(json!({ "policy_definition_id": "answers" })).unwrap());
 
         let (result, events) = crate::audit::producer::capture(step_process_response(
             &state,
@@ -26345,14 +26356,29 @@ mod tests {
         assert_eq!(answer_identity_failure(&events), crate::audit::events::IdentityBindingFailure::Untrusted);
     }
 
+    /// The Connection Point DID `test_listener` sends from.
+    const THIS_CONNECTION_POINT: &str = "did:example:connection-point";
+    /// An issuer DID that is not the signer of any test presentation.
+    const ANOTHER_ISSUER: &str = "did:example:another-gateway";
+
     /// The outbound state and a Transit Point context over a connection to a
-    /// peer whose issuer signed `signed`, which this gateway sends to from the
-    /// Connection Point `test_listener` names.
+    /// peer whose issuer signed `signed`, which this gateway sends to from
+    /// [`THIS_CONNECTION_POINT`].
     async fn transit_over_vouching_connection(
         signed: &crate::identity::test_helpers::SignedAgentPresentation,
         root: &std::path::Path,
     ) -> (OutboundProxyState, OutboundPipelineContext, tempfile::TempDir) {
-        let (state, ctx, issuer_dir, gateway_id) = transit_without_listener(signed, root).await;
+        transit_over_connection(signed, root, &signed.issuer_did).await
+    }
+
+    /// As [`transit_over_vouching_connection`], over a connection whose peer
+    /// has `peer_issuer` established as its issuer DID.
+    async fn transit_over_connection(
+        signed: &crate::identity::test_helpers::SignedAgentPresentation,
+        root: &std::path::Path,
+        peer_issuer: &str,
+    ) -> (OutboundProxyState, OutboundPipelineContext, tempfile::TempDir) {
+        let (state, ctx, issuer_dir, gateway_id) = transit_without_listener(signed, root, peer_issuer).await;
         let mut listener = crate::gateways::test_helpers::test_listener("transit-answer").await;
         listener.gateway_id = gateway_id;
         state
@@ -26366,14 +26392,15 @@ mod tests {
         (state, ctx, issuer_dir)
     }
 
-    /// As [`transit_over_vouching_connection`], with no Connection Point
-    /// listener for the peer: the gateway id of the destination is returned.
+    /// As [`transit_over_connection`], with no Connection Point listener for
+    /// the peer: the gateway id of the destination is returned.
     async fn transit_without_listener(
         signed: &crate::identity::test_helpers::SignedAgentPresentation,
         root: &std::path::Path,
+        peer_issuer: &str,
     ) -> (OutboundProxyState, OutboundPipelineContext, tempfile::TempDir, String) {
         let (manager, gateway_id, issuer_dir) =
-            crate::proxy::fabric_identity::tests::manager_with_peer(root, &signed.issuer_did).await;
+            crate::gateways::test_helpers::manager_with_peer(root, peer_issuer).await;
         let mut state = test_outbound_state();
         state.vc_issuer = Some(signed.issuer.clone());
         *state
@@ -26392,7 +26419,8 @@ mod tests {
     async fn a_fabric_transit_point_answer_over_a_connection_without_a_listener_is_refused_as_untrusted() {
         let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("did:example:other-cp").await;
         let root = tempfile::tempdir().unwrap();
-        let (state, mut ctx, _issuer_dir, _gateway_id) = transit_without_listener(&signed, root.path()).await;
+        let (state, mut ctx, _issuer_dir, _gateway_id) =
+            transit_without_listener(&signed, root.path(), &signed.issuer_did).await;
 
         let (result, events) = crate::audit::producer::capture(step_process_response(
             &state,
@@ -26438,8 +26466,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_fabric_transit_point_answer_addressed_to_this_gateways_connection_point_is_passed_on_and_verified() {
-        let signed =
-            crate::identity::test_helpers::signed_agent_presentation_bound_to("did:example:connection-point").await;
+        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to(THIS_CONNECTION_POINT).await;
         let root = tempfile::tempdir().unwrap();
         let (state, mut ctx, _issuer_dir) = transit_over_vouching_connection(&signed, root.path()).await;
         ctx.authenticated_identity = Some(crate::source_auth::AuthenticatedIdentity::ApiKey {
@@ -26514,6 +26541,8 @@ mod tests {
             } },
             "result": { "content": [{ "type": "text", "text": "tool output" }], "_meta": "not an object" }
         });
+        let body = Bytes::from(answer.to_string());
+        let size = body.len() as u64;
 
         let (result, events) = crate::audit::producer::capture(step_process_response(
             &state,
@@ -26521,7 +26550,7 @@ mod tests {
             UpstreamResponse::Fabric {
                 status: StatusCode::OK,
                 headers: HeaderMap::new(),
-                body: Bytes::from(answer.to_string()),
+                body,
             },
         ))
         .await;
@@ -26532,6 +26561,7 @@ mod tests {
             result.map(|response| response.status())
         );
         assert!(events.is_empty(), "{events:?}");
+        assert_eq!(ctx.response_bytes, Some(size), "the refused answer's size is still counted");
     }
 
     #[tokio::test]
@@ -26600,7 +26630,26 @@ mod tests {
     #[test]
     fn a_modern_fabric_transit_point_result_whose_issuer_the_connection_does_not_vouch_for_is_refused() {
         let (status, body, events) =
-            on_an_8_mib_stack(modern_fabric_transit_answer_from_an_untrusted_issuer("complete"));
+            on_an_8_mib_stack(modern_fabric_transit_answer(modern_result_presenting, ANOTHER_ISSUER, Framing::Json));
+
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body:?}");
+        assert!(
+            !body
+                .as_deref()
+                .is_some_and(|body| body.contains("tool output")),
+            "the refused result must not reach the managed agent: {status} {body:?}"
+        );
+        assert_eq!(answer_identity_failure(&events), crate::audit::events::IdentityBindingFailure::Untrusted);
+    }
+
+    #[test]
+    fn a_modern_fabric_transit_point_event_stream_whose_issuer_the_connection_does_not_vouch_for_ends_without_the_result()
+     {
+        let (status, body, events) = on_an_8_mib_stack(modern_fabric_transit_answer(
+            modern_result_presenting,
+            ANOTHER_ISSUER,
+            Framing::EventStream,
+        ));
 
         assert!(
             !body
@@ -26612,9 +26661,46 @@ mod tests {
     }
 
     #[test]
-    fn an_interim_modern_fabric_transit_point_result_is_passed_on_unchecked() {
+    fn a_modern_fabric_transit_point_result_from_the_connections_issuer_is_passed_on_and_verified() {
         let (status, body, events) =
-            on_an_8_mib_stack(modern_fabric_transit_answer_from_an_untrusted_issuer("input_required"));
+            on_an_8_mib_stack(modern_fabric_transit_answer(modern_result_presenting, SIGNER, Framing::Json));
+
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert!(
+            body.as_deref()
+                .is_some_and(|body| body.contains("tool output")),
+            "{body:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(
+                    event.event,
+                    crate::delegation_vault::audit::DelegationAuditAction::IdentityBindingVerified { .. }
+                )),
+            "{events:?}"
+        );
+        let received = events
+            .iter()
+            .find(|event| matches!(event.event, crate::delegation_vault::audit::DelegationAuditAction::VpInjected))
+            .expect("the received presentation is recorded");
+        assert_eq!(received.detail.as_deref(), Some("response_path_fabric_received"));
+        assert!(
+            received
+                .target_endpoint
+                .as_deref()
+                .is_some_and(|endpoint| endpoint.starts_with("fabric://") && endpoint.ends_with("/peer-surface")),
+            "{received:?}"
+        );
+    }
+
+    #[test]
+    fn an_interim_modern_fabric_transit_point_result_is_passed_on_unchecked() {
+        let (status, body, events) = on_an_8_mib_stack(modern_fabric_transit_answer(
+            modern_interim_result_presenting,
+            ANOTHER_ISSUER,
+            Framing::Json,
+        ));
 
         assert_eq!(status, StatusCode::OK, "{body:?}");
         assert!(
@@ -26623,6 +26709,67 @@ mod tests {
             "{body:?}"
         );
         assert!(events.is_empty(), "{events:?}");
+    }
+
+    #[test]
+    fn a_modern_fabric_transit_point_result_its_metadata_refuses_is_refused_before_its_identity_is_checked() {
+        let (status, body, events) =
+            on_an_8_mib_stack(modern_fabric_transit_answer(modern_result_with_top_level_meta, SIGNER, Framing::Json));
+
+        assert!(
+            !body
+                .as_deref()
+                .is_some_and(|body| body.contains("tool output")),
+            "the refused result must not reach the managed agent: {status} {body:?}"
+        );
+        assert!(events.is_empty(), "{events:?}");
+    }
+
+    /// The peer issuer that stands for the presentation's own signer.
+    const SIGNER: &str = "";
+
+    #[derive(Clone, Copy)]
+    enum Framing {
+        Json,
+        EventStream,
+    }
+
+    /// A complete modern tool result presenting `signed` in `result._meta`.
+    fn modern_result_presenting(signed: &crate::identity::test_helpers::SignedAgentPresentation) -> serde_json::Value {
+        json!({"jsonrpc": "2.0", "id": "stream", "result": {
+            "resultType": "complete",
+            "content": [{ "type": "text", "text": "tool output" }],
+            "_meta": { crate::config::MCP_AGENT_IDENTITY_CREDENTIAL_KEY: {
+                "verifiablePresentation": signed.presentation.to_string()
+            } }
+        }})
+    }
+
+    /// An interim modern result presenting `signed` in `result._meta`.
+    fn modern_interim_result_presenting(
+        signed: &crate::identity::test_helpers::SignedAgentPresentation
+    ) -> serde_json::Value {
+        json!({"jsonrpc": "2.0", "id": "stream", "result": {
+            "resultType": "input_required",
+            "requestState": "opaque",
+            "content": [{ "type": "text", "text": "tool output" }],
+            "_meta": { crate::config::MCP_AGENT_IDENTITY_CREDENTIAL_KEY: {
+                "verifiablePresentation": signed.presentation.to_string()
+            } }
+        }})
+    }
+
+    /// A complete modern result presenting `signed` in a top-level `_meta`,
+    /// which modern metadata normalisation refuses.
+    fn modern_result_with_top_level_meta(
+        signed: &crate::identity::test_helpers::SignedAgentPresentation
+    ) -> serde_json::Value {
+        json!({"jsonrpc": "2.0", "id": "stream",
+            "_meta": { crate::config::MCP_AGENT_IDENTITY_CREDENTIAL_KEY: {
+                "verifiablePresentation": signed.presentation.to_string()
+            } },
+            "result": { "resultType": "complete", "content": [{ "type": "text", "text": "tool output" }] }
+        })
     }
 
     fn on_an_8_mib_stack<F>(future: F) -> F::Output
@@ -26646,32 +26793,40 @@ mod tests {
             .unwrap()
     }
 
-    /// A modern answer to a Transit Point call over Fabric whose result, of
-    /// `result_type`, presents a credential from an issuer the connection does
-    /// not vouch for: the status and body passed on, and the records written.
-    async fn modern_fabric_transit_answer_from_an_untrusted_issuer(
-        result_type: &'static str
+    /// A modern answer to a Transit Point call over Fabric, built by `answer`
+    /// around a presentation addressed to [`THIS_CONNECTION_POINT`], over a
+    /// connection whose peer has `peer_issuer` established ([`SIGNER`] for
+    /// the presentation's own signer): the status and body passed on, and the
+    /// records written.
+    async fn modern_fabric_transit_answer(
+        answer: fn(&crate::identity::test_helpers::SignedAgentPresentation) -> serde_json::Value,
+        peer_issuer: &'static str,
+        framing: Framing,
     ) -> (StatusCode, Option<String>, Vec<crate::delegation_vault::audit::DelegationAuditEvent>) {
-        let signed = crate::identity::test_helpers::signed_agent_presentation().await;
-        let mut state = test_outbound_state();
-        state.vc_issuer = Some(signed.issuer.clone());
+        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to(THIS_CONNECTION_POINT).await;
+        let peer_issuer = if peer_issuer == SIGNER {
+            signed.issuer_did.as_str()
+        } else {
+            peer_issuer
+        };
+        let root = tempfile::tempdir().unwrap();
+        let (state, connection, _issuer_dir) = transit_over_connection(&signed, root.path(), peer_issuer).await;
         let mut ctx = fabric_transit_context_with_managed_identity(modern_pipeline_context("tools/call"));
         ctx.virtual_channel
+            .target_endpoint = connection
+            .virtual_channel
+            .target_endpoint;
+        ctx.virtual_channel
             .response_policy = None;
-        let mut upstream = axum::response::Response::new(axum::body::Body::from(
-            json!({"jsonrpc": "2.0", "id": "stream", "result": {
-                "resultType": result_type,
-                "requestState": "opaque",
-                "content": [{ "type": "text", "text": "tool output" }],
-                "_meta": { crate::config::MCP_AGENT_IDENTITY_CREDENTIAL_KEY: {
-                    "verifiablePresentation": signed.presentation.to_string()
-                } }
-            }})
-            .to_string(),
-        ));
+        let message = answer(&signed).to_string();
+        let (body, content_type) = match framing {
+            Framing::Json => (message, "application/json"),
+            Framing::EventStream => (format!("event: message\ndata: {message}\n\n"), "text/event-stream"),
+        };
+        let mut upstream = axum::response::Response::new(axum::body::Body::from(body));
         upstream
             .headers_mut()
-            .insert("content-type", HeaderValue::from_static("application/json"));
+            .insert("content-type", HeaderValue::from_static(content_type));
 
         let (result, events) = crate::audit::producer::capture(async {
             match process_modern_outbound_response(state, ctx, UpstreamResponse::FabricStream(upstream)).await {
