@@ -1750,12 +1750,11 @@ recipient DID, never the domain values, and:
   `request_rejected` record and counts as `domain_missing`, `domain_wrong` or `domain_label` on
   `fabric_request`. The sending gateway passes the `422` back to its caller.
 - An answer from an issuer the connection trusts is refused with `502` and recorded as an
-  `invalid` identity binding, counted as `domain_*` on `fabric_answer`. This holds for an answer
-  to an Access Point with a managed identity whose Target is `fabric://`, and to a Transit Point
-  of such a surface whose destination is `fabric://`; answers on a surface without a managed
-  identity are not checked. A refused answer to a modern MCP request sent as `text/event-stream`
-  has already sent its `200`, so its stream ends early instead and only the VP Audit Log records
-  the refusal.
+  `invalid` identity binding, counted as `domain_*` on `fabric_answer`. Answers to a Transit Point
+  over Fabric are checked too, on a surface with a managed identity, and answers on a surface
+  without one are not. A refused
+  answer to a modern MCP request sent as `text/event-stream` has already sent its `200`, so its
+  stream ends early instead and only the VP Audit Log records the refusal.
 
 A gateway answering over Fabric signs the answer's presentation only when the request names its
 sender's DID, and otherwise sends the answer without one.

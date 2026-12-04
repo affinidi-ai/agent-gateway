@@ -129,6 +129,20 @@ changes:
         ignores it, `GET` no longer returns it, and a stored record drops it when it is next
         saved. Migration: remove the field from automation that sets it; relayed presentations
         with no `domain`, or naming another receiver, are refused on every connection.
+    - timestamp: '2026-12-02T12:00:00Z'
+      title: Check identity presentations on Fabric answers to a Transit Point
+      description: >-
+        On a surface with a managed identity, a Fabric answer to a Transit Point whose destination
+        is `fabric://` has its agent Verifiable Presentation checked as an answer to an Access
+        Point is: its `domain` must name the Connection Point the Transit Point sent the request
+        from, and it is accepted once. Answers from a URL destination, and on a surface with no
+        managed identity, are not checked. Every refusal an Access Point answer gets (a presentation
+        that fails verification, an issuer the connection does not trust, a missing, label or foreign
+        `domain`, a replay, a proof format that cannot be keyed, a paired gateway or node limit, or a record that cannot be written) answers the
+        managed agent with `502`, or ends a streamed modern answer early. An answer with no
+        presentation passes, and a verified one is recorded as `vp_injected` with the Transit
+        Point's destination and protocol, but never stored as an identity of the surface. Migration: complete the issuer exchange with each paired gateway before upgrading,
+        so its answers' issuer is trusted.
     - timestamp: '2026-12-01T12:00:00Z'
       title: Retire is_vp_challenge_required and remove the presentation challenge store
       description: >-

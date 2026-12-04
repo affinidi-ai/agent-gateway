@@ -699,8 +699,9 @@ agent its presentation is for as `agent_did`. `vp_injected` also records a prese
 received over Fabric and verified: on the request, detail `request_path_fabric_received`, written
 only once the request is admitted (a replayed copy, a policy deny or another refusal before
 admission leaves none, though its `identity_binding_verified` record is still written), and on
-the answer to a `fabric://` Target or to a Transit Point whose destination is `fabric://`, detail
-`response_path_fabric_received`, whose `target_endpoint` is that Target or destination (see
+the answer to a `fabric://` Target or Transit Point destination, detail
+`response_path_fabric_received`, naming as `target_endpoint` and `protocol` the `fabric://`
+route that answered and the protocol it answered in (see
 [`FABRIC.md`](FABRIC.md#peer-issuer-dids)). A presentation signed for the Target is recorded as
 `vp_injected` only once a request carrying it may have reached the Target: for an HTTP Target,
 once an attempt got past the connection (a refused connection records nothing); for the owned MCP

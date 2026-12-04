@@ -341,8 +341,7 @@ message, for each `complete` result; an interim result (`input_required` or `tas
 unchecked and supplies no identity, since the paired gateway adds a presentation only to a
 `complete` one. A modern answer sent as `text/event-stream` has its `200` and headers on the
 wire before the check runs, so a refused one is not answered with `502`: its stream ends early,
-and only the VP Audit Log record shows the refusal. Agent cards fetched over Fabric are not
-checked.
+and only the VP Audit Log record shows the refusal. Agent cards fetched over Fabric are not checked.
 
 An answer to a Transit Point whose destination is `fabric://` is checked the same way, when the
 Transit Point's surface has a managed identity, after an MCP answer's metadata is normalised
