@@ -59,10 +59,6 @@ impl AnswerIdentityRefusal {
     }
 }
 
-/// The longest `error_detail` an `invalid` record keeps of the verifier's
-/// diagnostic, which a peer's presentation can make arbitrarily long.
-const INVALID_DETAIL_MAX_CHARS: usize = 256;
-
 /// A fabric answer whose identity presentation the calling gateway checks.
 pub struct AnswerIdentityCheck<'a> {
     pub response_body: &'a str,
@@ -474,9 +470,7 @@ async fn record_response_presentation(
                 warn!(channel = facts.channel_name, gateway_id, %reason, "Fabric: issuers of the answering gateway unknown");
                 (
                     crate::gateways::types::PeerIssuers::default(),
-                    Some(capped_detail(&format!(
-                        "issuers of the answering gateway could not be established: {reason}"
-                    ))),
+                    Some(format!("issuers of the answering gateway could not be established: {reason}")),
                 )
             }
         },
@@ -549,28 +543,18 @@ struct ResponseConnection<'a> {
     protocol: &'a crate::config::ChannelProtocol,
 }
 
-/// The first [`INVALID_DETAIL_MAX_CHARS`] characters of `error`.
-fn capped_detail(error: &str) -> String {
-    error
-        .chars()
-        .take(INVALID_DETAIL_MAX_CHARS)
-        .collect()
-}
-
 /// Record a response presentation that failed verification as
-/// `identity_binding_failed` (`invalid`), with the first
-/// [`INVALID_DETAIL_MAX_CHARS`] characters of `error` as its diagnostic.
+/// `identity_binding_failed` (`invalid`), with `error` as its diagnostic.
 fn record_invalid_response_presentation(
     facts: &crate::audit::request_events::RequestFacts<'_>,
     error: &str,
 ) {
-    let detail = capped_detail(error);
     crate::audit::request_events::identity_binding_failed(
         facts,
         crate::audit::events::IdentityBindingFailure::Invalid,
         None,
         None,
-        Some(&detail),
+        Some(error),
     );
 }
 
@@ -1278,7 +1262,7 @@ mod tests {
     #[tokio::test]
     async fn an_invalid_record_keeps_at_most_the_first_256_characters_of_the_diagnostic() {
         use crate::delegation_vault::audit::DelegationAuditAction;
-        let diagnostic = "x".repeat(INVALID_DETAIL_MAX_CHARS + 100);
+        let diagnostic = "x".repeat(256 + 100);
 
         let ((), events) = crate::audit::producer::capture(async {
             record_invalid_response_presentation(&facts(), &diagnostic);
@@ -1288,7 +1272,7 @@ mod tests {
         match &events[..] {
             [event] => match &event.event {
                 DelegationAuditAction::IdentityBindingFailed { error_detail, .. } => {
-                    assert_eq!(error_detail.as_deref(), Some(&diagnostic[..INVALID_DETAIL_MAX_CHARS]));
+                    assert_eq!(error_detail.as_deref(), Some(&diagnostic[..256]));
                 }
                 other => panic!("expected IdentityBindingFailed, got {other:?}"),
             },
