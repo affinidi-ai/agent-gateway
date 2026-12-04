@@ -247,12 +247,15 @@ earlier release forwards the request with no caller identity.
 Under the published workload context, `delegated`, `traceId`, `target` and the `caller` fields
 `user_hash`, `identity_source` and `assurance` are signed as RDF statements rather than JSON, and
 `eddsa-rdfc-2022` cannot tell `true` from `[true]` or `{"@value": true}`, nor a term from its
-compact IRI (`wa:delegated`), its IRI, a term nested under `@nest` or a term an inline context
-maps to it. After an `eddsa-rdfc-2022` credential proof verifies, under either context, the
-verifier therefore refuses a credential that is not in the JSON shape the gateway issues:
+compact IRI (`wa:delegated`), its IRI, a term nested under `@nest`, a term an inline context
+maps to it, or a binding moved out of `credentialSubject` into an `@included` node. After an
+`eddsa-rdfc-2022` credential proof verifies, under either context, the verifier therefore
+refuses a credential that is not in the JSON shape the gateway issues:
 - its `@context` lists context URLs only, never an inline context;
-- `credentialSubject`, its Workload Binding and the binding's `caller` are objects whose keys are
-  plain terms, never a keyword, a compact IRI or an IRI;
+- every key anywhere in the credential, outside `@context` and the values of terms signed as
+  JSON literals (such as `identityFields`), is a plain term, never a keyword, a compact IRI or an
+  IRI;
+- `credentialSubject`, its Workload Binding and the binding's `caller` are objects;
 - `delegated` is a boolean and the other binding terms above are strings.
 
 ## Context DIDs

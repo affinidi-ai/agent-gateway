@@ -687,9 +687,9 @@ fn ensure_verified(
 
 /// Refuses a credential that is not in the JSON shape the gateway issues and policy reads:
 /// - its `@context` lists context URLs only, never an inline context;
-/// - `credentialSubject`, its `workloadBinding` and the binding's `caller` are objects whose keys
-///   are plain terms, never a keyword (`@nest`, `@context`), a compact IRI (`wa:delegated`) or
-///   an IRI;
+/// - every key outside `@context` and the values of [`JSON_LITERAL_TERMS`] is a plain term, never
+///   a keyword (`@nest`, `@included`, `@context`), a compact IRI (`wa:delegated`) or an IRI;
+/// - `credentialSubject`, its `workloadBinding` and the binding's `caller` are objects;
 /// - `delegated` is a boolean, and `traceId`, `target`, `caller.user_hash`,
 ///   `caller.identity_source` and `caller.assurance` are strings.
 ///
@@ -706,20 +706,25 @@ fn ensure_issued_shape(vc: &Value) -> Result<()> {
         Some(Value::String(_)) | None => {}
         Some(_) => anyhow::bail!("@context holds an inline context"),
     }
+    let document = vc
+        .as_object()
+        .context("the credential is not an object")?;
+    document
+        .iter()
+        .filter(|(key, _)| *key != "@context")
+        .try_for_each(|(key, value)| ensure_plain_term(key, value, "the credential"))?;
     let Some(subject) = vc.get("credentialSubject") else {
         return Ok(());
     };
     let subject = subject
         .as_object()
         .context("credentialSubject is not an object")?;
-    ensure_plain_terms(subject, "credentialSubject")?;
     let Some(binding) = subject.get("workloadBinding") else {
         return Ok(());
     };
     let binding = binding
         .as_object()
         .context("workloadBinding is not an object")?;
-    ensure_plain_terms(binding, "workloadBinding")?;
     ensure_shape(binding, "delegated", Value::is_boolean, "a boolean")?;
     ensure_shape(binding, "traceId", Value::is_string, "a string")?;
     ensure_shape(binding, "target", Value::is_string, "a string")?;
@@ -727,7 +732,6 @@ fn ensure_issued_shape(vc: &Value) -> Result<()> {
         let caller = caller
             .as_object()
             .context("workloadBinding.caller is not an object")?;
-        ensure_plain_terms(caller, "workloadBinding.caller")?;
         for term in ["user_hash", "identity_source", "assurance"] {
             ensure_shape(caller, term, Value::is_string, "a string")?;
         }
@@ -735,17 +739,48 @@ fn ensure_issued_shape(vc: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Terms every context the gateway issues under types `@json`: their values are signed as one
+/// JSON literal, so their keys are data rather than terms.
+const JSON_LITERAL_TERMS: [&str; 10] = [
+    "identityFields",
+    "agentIdentity",
+    "llmInfo",
+    "softwareInfo",
+    "provisioningInfo",
+    "userIdentity",
+    "fields",
+    "credential",
+    "intent",
+    "delegationAction",
+];
+
 fn ensure_plain_terms(
-    object: &serde_json::Map<String, Value>,
+    value: &Value,
     path: &str,
 ) -> Result<()> {
-    match object
-        .keys()
-        .find(|key| key.starts_with('@') || key.contains(':'))
-    {
-        Some(key) => anyhow::bail!("{path} has the key {key:?}, which is not a plain term"),
-        None => Ok(()),
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .try_for_each(|item| ensure_plain_terms(item, path)),
+        Value::Object(object) => object
+            .iter()
+            .try_for_each(|(key, value)| ensure_plain_term(key, value, path)),
+        _ => Ok(()),
     }
+}
+
+fn ensure_plain_term(
+    key: &str,
+    value: &Value,
+    path: &str,
+) -> Result<()> {
+    if key.starts_with('@') || key.contains(':') {
+        anyhow::bail!("{path} has the key {key:?}, which is not a plain term");
+    }
+    if JSON_LITERAL_TERMS.contains(&key) {
+        return Ok(());
+    }
+    ensure_plain_terms(value, key)
 }
 
 fn ensure_shape(
@@ -1246,7 +1281,8 @@ mod tests {
     #[tokio::test]
     async fn rejects_a_workload_attestation_reshaped_after_signing() {
         let f = fixture().await;
-        let reshapings: [(&str, fn(&mut Value)); 10] = [
+        type Reshaping = (&'static str, fn(&mut Value));
+        let reshapings: [Reshaping; 11] = [
             ("delegated as an array", |vc| vc["credentialSubject"]["workloadBinding"]["delegated"] = json!([true])),
             ("delegated as a value object", |vc| {
                 vc["credentialSubject"]["workloadBinding"]["delegated"] = json!({ "@value": true })
@@ -1285,6 +1321,16 @@ mod tests {
                     .push(json!({ "flag": WA_DELEGATED }));
                 rename(&mut vc["credentialSubject"]["workloadBinding"], "delegated", "flag")
             }),
+            ("the binding moved into @included", |vc| {
+                let subject = vc["credentialSubject"]
+                    .as_object_mut()
+                    .expect("the subject");
+                let binding = subject
+                    .remove("workloadBinding")
+                    .expect("the binding");
+                let id = subject["id"].clone();
+                vc["@included"] = json!([{ "id": id, "workloadBinding": binding }]);
+            }),
         ];
         for (reshaping, reshape) in reshapings {
             let mut vc = issue_workload_vc(&f, &f.holder_did).await;
@@ -1314,6 +1360,17 @@ mod tests {
         let mut renamed = vc.clone();
         rename(&mut renamed["credentialSubject"], "workloadBinding", "wa:workloadBinding");
         assert!(ensure_issued_shape(&renamed).is_err(), "a binding under its compact IRI");
+
+        let mut included_in_issuer = vc.clone();
+        included_in_issuer["issuer"] = json!({
+            "id": "did:example:issuer",
+            "@included": [{ "id": "did:example:alpha", "workloadBinding": sample_workload_binding() }],
+        });
+        assert!(ensure_issued_shape(&included_in_issuer).is_err(), "@included in an issuer object");
+
+        let mut json_literal = vc.clone();
+        json_literal["credentialSubject"]["identityFields"] = json!({ "urn:example:claim": { "@id": "kept" } });
+        ensure_issued_shape(&json_literal).expect("keys inside a JSON literal are data");
     }
 
     /// Credentials issued before the published contexts name the earlier agent-identity
