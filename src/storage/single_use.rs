@@ -51,13 +51,8 @@ pub enum Namespace {
 }
 
 impl Namespace {
-    const ALL: [Self; 5] = [
-        Self::IdJag,
-        Self::McpIdJag,
-        Self::FabricEnvelope,
-        Self::VoidedEvidence,
-        Self::AgentPresentation,
-    ];
+    const ALL: [Self; 5] =
+        [Self::IdJag, Self::McpIdJag, Self::FabricEnvelope, Self::VoidedEvidence, Self::AgentPresentation];
 
     pub fn name(self) -> &'static str {
         match self {

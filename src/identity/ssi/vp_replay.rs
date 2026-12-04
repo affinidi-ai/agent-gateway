@@ -142,9 +142,10 @@ impl ClaimBucket {
                 .get("client_id")
                 .and_then(Value::as_str)
                 .filter(|client_id| !client_id.is_empty())
-                .map_or_else(|| Self::UnauthenticatedAt(surface_id.to_string()), |client_id| {
-                    Self::Caller(format!("{surface_id}\0rs-client:{client_id}"))
-                }),
+                .map_or_else(
+                    || Self::UnauthenticatedAt(surface_id.to_string()),
+                    |client_id| Self::Caller(format!("{surface_id}\0rs-client:{client_id}")),
+                ),
             Some(identity) => Self::Caller(format!("{surface_id}\0{}", identity.principal_key())),
         }
     }
@@ -1265,10 +1266,8 @@ mod tests {
         let replay = replay(10, 10);
 
         let keys = [key(60)];
-        let (first, second) = tokio::join!(
-            claim(&replay, &keys, "did:example:a", NOW),
-            claim(&replay, &keys, "did:example:b", NOW),
-        );
+        let (first, second) =
+            tokio::join!(claim(&replay, &keys, "did:example:a", NOW), claim(&replay, &keys, "did:example:b", NOW),);
 
         let mut outcomes = [first, second];
         outcomes.sort_by_key(Result::is_err);
@@ -1355,12 +1354,33 @@ mod tests {
         let other_node = replay(10, 10);
         assert_eq!(claim(&this_node, &[key(34)], "did:example:a", NOW).await, Ok(vec![[34; 32]]));
 
+        assert_eq!(claim(&other_node, &[key(33), key(34)], "did:example:a", NOW + 1).await, Err(VpRefusal::Duplicate));
+
+        assert_eq!(claim(&other_node, &[key(33)], "did:example:a", NOW + 2).await, Ok(vec![[33; 32]]));
+    }
+
+    #[tokio::test]
+    async fn a_failed_claim_of_several_proofs_is_followed_at_once_by_a_claim_of_its_first_proof_on_any_node() {
+        let _store = own_store();
+        let holder = replay(10, 10);
+        let failing_node = replay(10, 10);
+        let third_node = replay(10, 10);
+        assert_eq!(claim(&holder, &[key(36)], "did:example:a", NOW).await, Ok(vec![[36; 32]]));
+
         assert_eq!(
-            claim(&other_node, &[key(33), key(34)], "did:example:a", NOW + 1).await,
+            claim(&failing_node, &[key(35), key(36)], "did:example:a", NOW + 1).await,
             Err(VpRefusal::Duplicate)
         );
 
-        assert_eq!(claim(&other_node, &[key(33)], "did:example:a", NOW + 2).await, Ok(vec![[33; 32]]));
+        assert_eq!(claim(&failing_node, &[key(35)], "did:example:a", NOW + 1).await, Ok(vec![[35; 32]]));
+        failing_node.release(
+            failing_node
+                .claim_at(FLOW_ACCESS_POINT, &[key(37)], "did:example:a", NOW + 1)
+                .await
+                .expect("first use"),
+        );
+        assert_eq!(claim(&third_node, &[key(37)], "did:example:a", NOW + 1).await, Ok(vec![[37; 32]]));
+        assert_eq!(claim(&third_node, &[key(35)], "did:example:a", NOW + 2).await, Err(VpRefusal::Duplicate));
     }
 
     #[tokio::test]

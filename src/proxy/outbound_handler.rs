@@ -16030,7 +16030,10 @@ mod tests {
                 .all(|event| !matches!(event.event, crate::delegation_vault::audit::DelegationAuditAction::VpInjected)),
             "signing the presentation records nothing before the request is forwarded"
         );
-        assert!(ctx.pending_vp_injection.is_some());
+        assert!(
+            ctx.pending_vp_injection
+                .is_some()
+        );
         let (_, events) = crate::audit::producer::capture(async { step_record_vp_injected(&ctx) }).await;
         let injected: Vec<_> = events
             .iter()

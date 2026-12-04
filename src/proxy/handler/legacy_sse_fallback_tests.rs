@@ -120,7 +120,11 @@ pub(crate) async fn legacy_server_answering_sessions(
         .unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await });
-    LegacyServer { url, session_posts, plain_posts }
+    LegacyServer {
+        url,
+        session_posts,
+        plain_posts,
+    }
 }
 
 /// The Access Point of an MCP surface whose Target is `target`, authenticating its callers by

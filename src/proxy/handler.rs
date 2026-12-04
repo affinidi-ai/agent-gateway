@@ -30008,7 +30008,9 @@ mod fabric_send_tests {
     /// the `Retry-After` of the refusal.
     #[test]
     fn a_presentation_refused_at_an_access_point_is_answered_with_its_status_and_retry_after() {
-        use crate::identity::ssi::vp_replay::VpRefusal::{CallerLimit, Duplicate, TotalLimit, Unavailable, Unsupported};
+        use crate::identity::ssi::vp_replay::VpRefusal::{
+            CallerLimit, Duplicate, TotalLimit, Unavailable, Unsupported,
+        };
         let surface = |protocol: &str| -> crate::config::agent_surface::AgentSurface {
             serde_json::from_value(json!({
                 "surface_id": "refusals", "name": "Refusals",
