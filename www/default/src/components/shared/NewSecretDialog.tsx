@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Alert, Button, Form, Modal, Spinner } from 'react-bootstrap';
+import { Alert, Button, CloseButton, Form, Modal, Spinner } from 'react-bootstrap';
 import { apiClient } from '../../api';
 import { getErrorMessage } from '../../utils/apiError';
 import { generateSecretValue, loadSecretTypes, DEFAULT_SECRET_TYPES } from '../../utils/secretForm';
@@ -36,7 +36,9 @@ function orTimeout<T>(request: Promise<T>): Promise<T | typeof TIMED_OUT> {
 /**
  * Creates a secret without leaving the page: name, secret ID (from the name until edited),
  * type and value, locked while a create is sent so what is created is what is shown. Keys
- * pressed in it never reach the page's own shortcuts; Cmd/Ctrl+S creates.
+ * pressed in it never reach a `document` or `window` listener, so neither the page's shortcuts
+ * nor a toast's (such as the undo toast's U) act behind it; Escape still closes it, and
+ * Cmd/Ctrl+S creates.
  */
 export const NewSecretDialog: React.FC<NewSecretDialogProps> = ({
   testId,
@@ -72,15 +74,28 @@ export const NewSecretDialog: React.FC<NewSecretDialogProps> = ({
   }, [secretType]);
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      e.stopPropagation();
+    const createOnSave = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key === 's') {
         e.preventDefault();
         formRef.current?.requestSubmit();
       }
     };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
+    const keepInDialog = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') return;
+      e.stopPropagation();
+      createOnSave(e);
+    };
+    const keepFromPage = (e: KeyboardEvent) => {
+      e.stopPropagation();
+      createOnSave(e);
+    };
+    const dialog = formRef.current?.closest('.modal');
+    dialog?.addEventListener('keydown', keepInDialog as EventListener);
+    document.addEventListener('keydown', keepFromPage);
+    return () => {
+      dialog?.removeEventListener('keydown', keepInDialog as EventListener);
+      document.removeEventListener('keydown', keepFromPage);
+    };
   }, []);
 
   const effectiveId = secretIdEdited ? secretId : toSecretId(name);
@@ -143,10 +158,11 @@ export const NewSecretDialog: React.FC<NewSecretDialogProps> = ({
       aria-labelledby={`${testId}-title`}
     >
       <Form ref={formRef} onSubmit={submit} noValidate>
-        <Modal.Header closeButton={!saving}>
+        <Modal.Header>
           <Modal.Title id={`${testId}-title`} as="h5">
             New secret
           </Modal.Title>
+          {!saving && <CloseButton onClick={onClose} data-testid={`${testId}-close-button`} />}
         </Modal.Header>
         <Modal.Body>
           {error && (

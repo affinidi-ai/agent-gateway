@@ -1,10 +1,11 @@
 import React from 'react';
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import '@testing-library/jest-dom';
 import TargetAuthSecretField from '../TargetAuthSecretField';
 import { CREATE_TIMEOUT_MS } from '../../../../shared/NewSecretDialog';
 import { SurfaceMetaProvider, type SurfaceMetaValue } from '../../../SurfaceMetaContext';
 import { ApiError, apiClient } from '../../../../../api';
+import { showUndoToast } from '../../../../../utils/toaster';
 
 jest.mock('../../../../../api', () => {
   class MockApiError extends Error {
@@ -467,6 +468,41 @@ describe('TargetAuthSecretField', () => {
       fireEvent.keyDown(screen.getByTestId(`${dialog}-name`), { key: 'z', metaKey: true });
       window.removeEventListener('keydown', pageKeys);
       expect(pageKeys).not.toHaveBeenCalled();
+    });
+
+    it('keeps the undo toast’s U from acting behind it, and still closes on Escape', async () => {
+      await openDialog();
+      const onUndo = jest.fn();
+      const dismissToast = showUndoToast({ onUndo, duration: 60000 });
+      try {
+        const cancel = screen.getByTestId(`${dialog}-cancel-button`);
+        act(() => cancel.focus());
+        expect(cancel).toHaveFocus();
+        fireEvent.keyDown(cancel, { key: 'u' });
+        expect(onUndo).not.toHaveBeenCalled();
+        fireEvent.keyDown(cancel, {
+          key: 'Escape',
+          keyCode: 27,
+        });
+        await waitFor(() => expect(screen.queryByTestId(dialog)).toBeNull());
+      } finally {
+        dismissToast();
+      }
+    });
+
+    it('closes from its × button, which is hidden while a create is sent', async () => {
+      await openDialog();
+      fireEvent.change(screen.getByTestId(`${dialog}-name`), { target: { value: 'Key' } });
+      fireEvent.change(screen.getByTestId(`${dialog}-value`), { target: { value: 'v' } });
+      post.mockReturnValue(new Promise(() => undefined));
+      fireEvent.click(screen.getByTestId(`${dialog}-create-button`));
+      expect(screen.queryByTestId(`${dialog}-close-button`)).toBeNull();
+      cleanup();
+
+      await openDialog();
+      fireEvent.click(screen.getByTestId(`${dialog}-close-button`));
+      await waitFor(() => expect(screen.queryByTestId(dialog)).toBeNull());
+      expect(post).toHaveBeenCalledTimes(1);
     });
 
     it('says who can add a secret when the user may not create one', async () => {

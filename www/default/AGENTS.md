@@ -977,9 +977,11 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
   with its message, and a late success is named in a success alert (`<testId>-dialog-created`)
   and listed, but not selected. A picker keeps a newly selected `secret_id` selected before
   the list includes it, and every picker offers **Add secret** while its list loads, mounted in one
-  place, so the dialog survives the list arriving. While it is open, no key reaches a
-  `window` listener, so the page's shortcuts (Cmd/Ctrl+S, undo, the canvas keys) never act
-  behind it, and Cmd/Ctrl+S creates the secret. At the `secrets.secret` limit **Add secret** shows
+  place, so the dialog survives the list arriving. While it is open, no key but Escape reaches a
+  `document` or `window` listener (the dialog stops them on its `.modal` element), so the page's
+  shortcuts (Cmd/Ctrl+S, undo, the canvas keys) and a toast's shortcut (the undo toast's U) never
+  act behind it, Escape still closes it, and Cmd/Ctrl+S creates the secret. Its × is its own
+  `CloseButton`, hidden while a create is sent. At the `secrets.secret` limit **Add secret** shows
   the limit balloon instead of the dialog (`useLimitGuard`, as on the Secrets page), and the limits
   are read again after a create. Without `secrets.edit` the picker says "Ask an
   administrator to add one." (`<testId>-denied`) in place of **Add secret**; the Transit Point
@@ -989,7 +991,7 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
   `caller-auth-add-secret-button`, `managed-agent-auth-add-secret-button`,
   `managed-agent-response-auth-add-secret-button` and `custom-metadata-add-secret-button`; the
   dialog is `<testId>-dialog`, with `-name`, `-id`, `-type`, `-value`, `-generate-button`,
-  `-reveal-checkbox`, `-error`, `-cancel-button` and `-create-button`.
+  `-reveal-checkbox`, `-error`, `-created`, `-close-button`, `-cancel-button` and `-create-button`.
 - **Secret lists.** The pickers above read the secrets store through one hook,
   `components/shared/useSecretList.ts`. Each list is read again when the window regains focus, so
   a secret created in another tab appears without a reload, and after any secret is created in
