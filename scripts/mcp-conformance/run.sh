@@ -5,7 +5,7 @@
 # legacy compatibility checks. See scripts/mcp-conformance/README.md.
 #
 # Exit codes: 0 pass, 1 failure, 2 invalid options or precondition not met,
-# 3 dependency fetch failed, 130 SIGINT, 143 SIGTERM.
+# 3 dependency fetch failed, 129 SIGHUP, 130 SIGINT, 143 SIGTERM.
 
 set -euo pipefail
 unset CDPATH
@@ -13,8 +13,6 @@ unset CDPATH
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "${HERE}/../.." && pwd)"
 WORK="${REPO}/target/mcp-conformance"
-LOCK="${WORK}/.lock"
-LOCK_CLEARING="${WORK}/.lock-clearing"
 RUN="${WORK}/run"
 LOGS="${RUN}/logs"
 RESULTS="${RUN}/results"
@@ -149,26 +147,23 @@ absolute_path() {
 }
 [[ -z "${BINARY}" ]] || absolute_path BINARY --binary "${BINARY}"
 
-SUMMARY=()
 REPORT_TARGETS=()
 REPORT_NOTES=()
-FAILED=false
-STARTED_PIDS=()
-OWN_LOCK=false
-OWN_LOCK_CLEARING=false
-RUN_CREATED=false
 
-record() {
-    SUMMARY+=("$(printf '%-5s %s' "$1" "$2")")
-    printf '[%s] %s\n' "$1" "$2"
+summary_header() {
+    echo "MCP conformance harness"
+    echo "suite: @modelcontextprotocol/conformance@${SUITE_VERSION}, requirements ${SPEC_VERSION}"
+    echo "reference: ${REFERENCE_REPO} @ ${REFERENCE_SHA}"
+    echo "targets: ${ONLY}"
+    if [[ "${REPORT}" == true ]]; then echo "mode: report only; suite verdicts and baselines are ignored"; fi
 }
 
-fail() {
-    record FAIL "$2"
-    exit "$1"
-}
-
-relative() { echo "${1#"${REPO}"/}"; }
+# The lock, the processes the run starts and stops, its ports, its summary and
+# its exit on a signal are shared with the A2A conformance harness. A report-only
+# run ignores the suite's verdicts, so its successful result does not say PASS.
+if [[ "${REPORT}" == true ]]; then success_result="REPORT WRITTEN"; else success_result="PASS"; fi
+# shellcheck source=scripts/_conformance-harness.sh
+source "${HERE}/../_conformance-harness.sh" mcp-conformance MCP_CONFORMANCE_PORT_BASE "${success_result}"
 
 check() {
     local name="$1" log="$2" skipped
@@ -184,170 +179,12 @@ check() {
     done < <(grep '^SKIP ' "${log}" || true)
 }
 
-# Signal a PID only while it is a running child of this shell. Once the shell
-# has reaped a child (after `wait`, or by itself when the child exits), the OS
-# can hand its PID to a process the harness did not start.
-running_child() {
-    local job
-    for job in $(jobs -pr); do
-        if [[ "${job}" == "$1" ]]; then return 0; fi
-    done
-    return 1
-}
-
-forget_pid() {
-    local kept=() p
-    for p in "${STARTED_PIDS[@]+"${STARTED_PIDS[@]}"}"; do
-        if [[ "${p}" != "$1" ]]; then kept+=("${p}"); fi
-    done
-    STARTED_PIDS=("${kept[@]+"${kept[@]}"}")
-}
-
-stop_pid() {
-    local pid="$1" waited=0
-    forget_pid "${pid}"
-    running_child "${pid}" || return 0
-    kill "${pid}" 2>/dev/null || true
-    while running_child "${pid}" && [[ ${waited} -lt 20 ]]; do
-        sleep 0.5
-        waited=$((waited + 1))
-    done
-    if running_child "${pid}"; then kill -9 "${pid}" 2>/dev/null || true; fi
-    wait "${pid}" 2>/dev/null || true
-}
-
-# Runs share everything under ${WORK} and the harness node_modules, whatever
-# their port base, so only one runs at a time. The lock is a symlink naming the
-# holder's PID: creating it is atomic, so a lock never exists without its PID.
-lock_holder() { readlink "${LOCK}" 2>/dev/null || true; }
-
-# A lock left by a killed run names a PID the OS may since have given to an
-# unrelated process, so the holder only counts while that PID runs this script.
-lock_holder_running() {
-    local pid="$1" command
-    [[ "${pid}" =~ ^[0-9]+$ && "${pid}" -gt 1 && "${pid}" -ne $$ ]] || return 1
-    kill -0 "${pid}" 2>/dev/null || ps -p "${pid}" > /dev/null 2>&1 || return 1
-    if command="$(ps -o command= -p "${pid}" 2>/dev/null)" && [[ -n "${command}" ]]; then
-        if [[ "${command}" != *run.sh* ]]; then return 1; fi
-    fi
-    return 0
-}
-
-take_lock() {
-    local holder
-    mkdir -p "${WORK}"
-    # ln would create its link inside a real directory instead of failing.
-    if [[ -e "${LOCK}" && ! -L "${LOCK}" ]]; then
-        fail 2 "preflight: $(relative "${LOCK}") is not a lock this harness created; remove it"
-    fi
-    for _ in 1 2 3 4 5 6 7 8 9 10; do
-        if ln -sn "$$" "${LOCK}" 2>/dev/null; then
-            OWN_LOCK=true
-            return
-        fi
-        holder="$(lock_holder)"
-        if lock_holder_running "${holder}"; then
-            fail 2 "preflight: another mcp-conformance run (PID ${holder}) is in progress; wait for it to finish"
-        fi
-        # Stale. Only one run clears it, and only while it names the same holder,
-        # so two runs that both found it stale cannot remove each other's lock.
-        if mkdir "${LOCK_CLEARING}" 2>/dev/null; then
-            OWN_LOCK_CLEARING=true
-            if [[ "$(lock_holder)" == "${holder}" ]]; then rm -f "${LOCK}"; fi
-            rmdir "${LOCK_CLEARING}"
-            OWN_LOCK_CLEARING=false
-        else
-            sleep 0.5
-        fi
-    done
-    fail 2 "preflight: could not take $(relative "${LOCK}"); if no run is in progress, remove it and $(relative "${LOCK_CLEARING}")"
-}
-
-release_lock() {
-    if [[ "${OWN_LOCK_CLEARING}" == true ]]; then rmdir "${LOCK_CLEARING}" 2>/dev/null || true; fi
-    if [[ "${OWN_LOCK}" == true && "$(lock_holder)" == "$$" ]]; then rm -f "${LOCK}"; fi
-    OWN_LOCK=false
-}
-
-write_summary() {
-    echo "MCP conformance harness"
-    echo "suite: @modelcontextprotocol/conformance@${SUITE_VERSION}, requirements ${SPEC_VERSION}"
-    echo "reference: ${REFERENCE_REPO} @ ${REFERENCE_SHA}"
-    echo "targets: ${ONLY}"
-    if [[ "${REPORT}" == true ]]; then echo "mode: report only; suite verdicts and baselines are ignored"; fi
-    echo
-    printf '%s\n' "${SUMMARY[@]+"${SUMMARY[@]}"}"
-    echo
-    case "$1" in
-        0) if [[ "${REPORT}" == true ]]; then echo "RESULT: REPORT WRITTEN (exit 0)"; else echo "RESULT: PASS (exit 0)"; fi ;;
-        2) echo "RESULT: PRECONDITION NOT MET (exit 2)" ;;
-        3) echo "RESULT: DEPENDENCY FETCH FAILED (exit 3)" ;;
-        *) echo "RESULT: FAIL (exit $1)" ;;
-    esac
-}
-
-cleanup() {
-    local code=$?
-    local pid
-    for pid in "${STARTED_PIDS[@]+"${STARTED_PIDS[@]}"}"; do
-        stop_pid "${pid}"
-    done
-    if [[ ${code} -eq 0 && "${FAILED}" == true ]]; then
-        code=1
-    fi
-    echo
-    # A run that stopped before creating ${RUN} leaves the previous run's
-    # outputs alone and only prints its summary.
-    if [[ "${RUN_CREATED}" == true ]]; then
-        write_summary "${code}" > "${RUN}/summary.txt"
-        cat "${RUN}/summary.txt"
-    else
-        write_summary "${code}"
-    fi
-    release_lock
-    exit "${code}"
-}
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-
-port_open() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
-
-# Preflight checks every port, and each step checks its own again just before
-# starting the process that listens on them, because builds and fetches run in
-# between. The harness never stops a process it did not start.
-require_free_ports() {
-    local step="$1" port
-    shift
-    for port in "$@"; do
-        if port_open "${port}"; then
-            fail 2 "${step}: port ${port} is already in use; free it or set MCP_CONFORMANCE_PORT_BASE"
-        fi
-    done
-}
-
 start_process() {
     local log="$1" dir="$2"
     shift 2
     ( cd "${dir}" && exec "$@" ) > "${log}" 2>&1 &
     STARTED_PID=$!
     STARTED_PIDS+=("${STARTED_PID}")
-}
-
-# The process must still be running once its ports accept connections: if it
-# exited, a listener another process opened on them would be tested instead.
-wait_for_ports() {
-    local pid="$1" deadline=$((SECONDS + 120))
-    shift
-    local port
-    for port in "$@"; do
-        until port_open "${port}"; do
-            running_child "${pid}" || return 1
-            [[ ${SECONDS} -lt ${deadline} ]] || return 1
-            sleep 0.5
-        done
-    done
-    running_child "${pid}"
 }
 
 # A fetch failure is soft in CI (exit 3); anything else, such as a lockfile out
@@ -790,9 +627,8 @@ record PASS "preflight: node $(node --version), ports ${PORT_BASE}+ free"
 if [[ "${UNIT_TESTS}" == true && "${RUN_MODERN}" != true ]]; then
     record WARN "unit tests: not run; --unit-tests needs a modern target in --only (${ONLY})"
 fi
-rm -rf "${RUN}"
-mkdir -p "${LOGS}" "${RESULTS}" "${REPORT_DIR}"
-RUN_CREATED=true
+new_run_folder
+mkdir -p "${REPORT_DIR}"
 
 # 2. Pinned dependencies
 npm_install harness "${HERE}"
