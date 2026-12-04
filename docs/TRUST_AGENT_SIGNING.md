@@ -221,18 +221,34 @@ credential and the payment credentials do not use these contexts.
 | Agent identity with a Workload Binding | `WorkloadAttestationCredential` | `https://schema.affinidi.io/TWorkloadAttestationCredentialV1R0.jsonld` |
 | Credential delegation | `AgentDelegationCredential` | `https://schema.affinidi.io/TAgentDelegationCredentialV1R0.jsonld` |
 
-The same applies whether the gateway signs (`eddsa-rdfc-2022`) or a trust agent does
-(`eddsa-jcs-2022`, which reads no context but carries the same document). A published context is
-never changed: a change to a credential's terms is a new context at a new URL.
+The gateway issues the agent identity credentials in the table only while the
+`published_credential_contexts` feature flag is on (Settings › System › Feature Flags, default
+off, read from the system settings for each credential). While it is off, both are an
+`AgentIdentityCredential` under the earlier context,
+`https://d2oeuqaac90cm.cloudfront.net/TAgentIdentityCredentialV1R0.jsonld`, which signs a
+Workload Binding as one JSON literal; gateways on every release verify it, but the copy published
+at that URL does not define `workloadBinding`, so a verifier outside the gateway cannot. The
+delegation credential is issued under its published context either way, since it stays in the
+delegation vault and is never presented to a peer. The same applies whether the gateway signs
+(`eddsa-rdfc-2022`) or a trust agent does (`eddsa-jcs-2022`, which reads no context but carries
+the same document). A published context is never changed: a change to a credential's terms is a
+new context at a new URL.
 
-The gateway still verifies credentials issued with the earlier contexts,
-`https://d2oeuqaac90cm.cloudfront.net/TAgentIdentityCredentialV1R0.jsonld` and
-`https://fabric.affinidi.io/credentials/delegation/v1`, but issues none. A gateway that predates
-the published contexts cannot verify an `eddsa-rdfc-2022` proof over a credential that names
-them: a credential the gateway signs itself, or a credential a trust agent signs inside a
-presentation the gateway signs, since that presentation's proof covers the credential too. So
-gateways that exchange presentations are upgraded together. Only a presentation a trust agent signs
-(`eddsa-jcs-2022`) around a credential it also signs verifies on such a gateway.
+The gateway verifies credentials under the earlier contexts too: the identity context above and
+the delegation context `https://fabric.affinidi.io/credentials/delegation/v1`, which it never
+issues. A gateway that predates the published contexts cannot verify an `eddsa-rdfc-2022` proof
+over a credential that names them: a credential the gateway signs itself, or a credential a trust
+agent signs inside a presentation the gateway signs, since that presentation's proof covers the
+credential too. Only a presentation a trust agent signs (`eddsa-jcs-2022`) around a credential it
+also signs verifies on such a gateway. Turn the flag on once every gateway this one exchanges
+presentations with runs a release that verifies the published contexts; until then a peer on an
+earlier release forwards the request with no caller identity.
+
+Under the published workload context, `delegated`, `traceId`, `target` and the `caller` fields
+`user_hash`, `identity_source` and `assurance` are signed as RDF statements rather than JSON, and
+`eddsa-rdfc-2022` cannot tell `true` from `[true]` or `{"@value": true}`. The verifier therefore
+refuses a Workload Binding whose terms are not in the JSON shape the gateway issues them in: the
+binding and its `caller` objects, `delegated` a boolean and the others strings.
 
 ## Context DIDs
 

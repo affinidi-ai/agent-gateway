@@ -6,9 +6,11 @@
 # identically, so the unit test that checks every issued term against the
 # built-in copies covers the published ones too. Pure bash — no Rust build.
 set -euo pipefail
+cd "$(dirname "$0")/.."
 
 dir=src/identity/ssi/contexts
-# The URL and file of each entry of PUBLISHED_CONTEXTS in src/identity/ssi/context.rs.
+# The URL and file of each entry of PUBLISHED_CONTEXTS in src/identity/ssi/context.rs, which a unit
+# test there checks against this list.
 pairs=(
   "https://schema.affinidi.io/TAgentIdentityCredentialV1R1.jsonld agent-identity-v1r1.jsonld"
   "https://schema.affinidi.io/TWorkloadAttestationCredentialV1R0.jsonld workload-attestation-v1r0.jsonld"

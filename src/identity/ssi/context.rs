@@ -17,12 +17,12 @@ pub const CTX_WORKLOAD_ATTESTATION: &str = include_str!("./contexts/workload-att
 pub const CTX_AGENT_DELEGATION_URL: &str = "https://schema.affinidi.io/TAgentDelegationCredentialV1R0.jsonld";
 pub const CTX_AGENT_DELEGATION: &str = include_str!("./contexts/agent-delegation-v1r0.jsonld");
 
-/// Earlier agent-identity context, no longer issued. Kept so credentials issued with it, and
-/// presentations from gateways that still issue it, keep verifying.
+/// The earlier agent-identity context, issued while the `published_credential_contexts` feature
+/// flag is off, and verified from every gateway that issues it.
 pub const CTX_AGENT_IDENTITY_V1_URL: &str = "https://d2oeuqaac90cm.cloudfront.net/TAgentIdentityCredentialV1R0.jsonld";
 pub const CTX_AGENT_IDENTITY_V1: &str = include_str!("./contexts/agent-identity-v1.json");
 
-/// Earlier delegation context, no longer issued; kept for verification only.
+/// The earlier delegation context, verified but never issued.
 pub const CTX_DELEGATION_V1_URL: &str = "https://fabric.affinidi.io/credentials/delegation/v1";
 pub const CTX_DELEGATION_V1: &str = include_str!("./contexts/delegation-v1.json");
 
@@ -66,7 +66,7 @@ mod tests {
     use ssi_json_ld::{CompactJsonLd, Expandable};
 
     use super::*;
-    use crate::identity::ssi::vc_issuer::{AgentIdentity, build_agent_identity_credential};
+    use crate::identity::ssi::vc_issuer::{AgentIdentity, CredentialContexts, build_agent_identity_credential};
 
     /// The namespace VC 2.0 gives a term no context defines. A term landing here is signed but
     /// undescribed, so a strict verifier rejects it.
@@ -79,7 +79,32 @@ mod tests {
             workload_binding,
             display_name: Some(Cow::Borrowed("alpha")),
         };
-        build_agent_identity_credential("did:example:gateway", &agent, chrono::Utc::now()).expect("credential")
+        build_agent_identity_credential(
+            "did:example:gateway",
+            &agent,
+            CredentialContexts::Published,
+            chrono::Utc::now(),
+        )
+        .expect("credential")
+    }
+
+    /// The workload bindings the response and Fabric response paths build, with a caller and a
+    /// trace so every term they emit is present.
+    fn response_workload_bindings() -> Vec<Value> {
+        let agent_fields = HashMap::from([("region".to_string(), json!("eu"))]);
+        let response = crate::proxy::handler::build_response_workload_binding(
+            &agent_fields,
+            Some("did:example:member"),
+            "4bf92f3577b34da6a3ce929d0e0e4736",
+        )
+        .expect("a response workload binding");
+        let fabric_response = crate::gateways::connection_points::message_processor::fabric_response_workload_binding(
+            &agent_fields,
+            Some("did:example:member"),
+            crate::surface_context::IdentityVerification::Vp,
+            Some("4bf92f3577b34da6a3ce929d0e0e4736".to_string()),
+        );
+        vec![response, fabric_response]
     }
 
     /// A workload binding built by the gateway's own builder with every input set, plus the
@@ -135,7 +160,14 @@ mod tests {
 
     /// One credential of each kind the gateway issues, with every subject term it can carry.
     async fn sample_credentials() -> Vec<Value> {
-        vec![agent_identity(None), agent_identity(Some(full_workload_binding())), delegation().await]
+        let mut credentials = vec![agent_identity(None), agent_identity(Some(full_workload_binding()))];
+        credentials.extend(
+            response_workload_bindings()
+                .into_iter()
+                .map(|binding| agent_identity(Some(binding))),
+        );
+        credentials.push(delegation().await);
+        credentials
     }
 
     /// Why `credential` carries a term its contexts do not define, or `None` when every term is
@@ -180,13 +212,38 @@ mod tests {
         let env = create_signature_environment(None)
             .await
             .expect("signature environment");
-        let mut credential = agent_identity(None);
-        credential["credentialSubject"]["undeclared"] = json!("value");
-        assert!(
-            undefined_term(&env.json_ld_loader, &credential)
-                .await
-                .is_some(),
-            "the check must see an undefined term"
-        );
+        let mut identity = agent_identity(None);
+        identity["credentialSubject"]["undeclared"] = json!("value");
+        let mut workload = agent_identity(Some(full_workload_binding()));
+        workload["credentialSubject"]["workloadBinding"]["undeclared"] = json!("value");
+        let mut delegation_vc = delegation().await;
+        delegation_vc["credentialSubject"]["resource"]["undeclared"] = json!("value");
+
+        for credential in [identity, workload, delegation_vc] {
+            assert!(
+                undefined_term(&env.json_ld_loader, &credential)
+                    .await
+                    .is_some(),
+                "the check must see the undefined term in {}",
+                credential["type"]
+            );
+        }
+    }
+
+    /// `scripts/check-published-contexts.sh` compares each published context with the file at its
+    /// URL, so it must list every one of them.
+    #[test]
+    fn the_published_contexts_check_lists_every_published_context() {
+        let script = include_str!("../../../scripts/check-published-contexts.sh");
+        for (url, built_in) in PUBLISHED_CONTEXTS {
+            let file = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src/identity/ssi/contexts"))
+                .expect("the contexts directory")
+                .filter_map(Result::ok)
+                .find(|entry| std::fs::read_to_string(entry.path()).is_ok_and(|text| text == built_in))
+                .unwrap_or_else(|| panic!("no file under src/identity/ssi/contexts holds the context of {url}"))
+                .file_name();
+            let pair = format!("\"{url} {}\"", file.to_string_lossy());
+            assert!(script.contains(&pair), "the check must list {pair}");
+        }
     }
 }

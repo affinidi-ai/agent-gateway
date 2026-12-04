@@ -1640,6 +1640,8 @@ pub fn build_consent_required(
     }
 }
 
+pub const AGENT_DELEGATION_CREDENTIAL_TYPE: &str = "AgentDelegationCredential";
+
 /// Build and sign an AgentDelegationCredential VC using the gateway's Ed25519 key.
 ///
 /// Produces a W3C VC v2 credential with an EdDsaRdfc2022 Data Integrity Proof
@@ -1663,7 +1665,7 @@ pub async fn build_delegation_vc(
             "https://www.w3.org/ns/credentials/v2",
             crate::identity::ssi::context::CTX_AGENT_DELEGATION_URL
         ],
-        "type": ["VerifiableCredential", "AgentDelegationCredential"],
+        "type": ["VerifiableCredential", AGENT_DELEGATION_CREDENTIAL_TYPE],
         "id": vc_id,
         "issuer": gateway_did,
         "validFrom": now.to_rfc3339(),

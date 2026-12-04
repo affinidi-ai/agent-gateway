@@ -348,8 +348,7 @@ pub fn build_workload_binding_subject(
 
 /// Build a workload-binding object only when Workload Binding is configured and
 /// enabled for the Transit Point. Returns `None` otherwise, so the caller issues
-/// an `AgentIdentityCredential` with flat `identityFields` instead of a
-/// `WorkloadAttestationCredential`.
+/// flat `identityFields` instead of a Workload Binding.
 pub fn maybe_build_workload_binding_subject(
     config: Option<&WorkloadBindingConfig>,
     inputs: WorkloadBindingInputs<'_>,

@@ -277,9 +277,11 @@ at all.
 On the fabric path the credential's issuer must also be one of the connection's issuers,
 which the diagram above does not show.
 
-The credential names a published JSON-LD context that both gateways build in. A peer on a release
-that predates a context cannot verify a credential that names it, or a presentation this gateway
-signed around one, so peers that exchange presentations are upgraded together; see
+The credential names a JSON-LD context that both gateways build in: the earlier identity context
+by default, or a published one while the `published_credential_contexts` feature flag is on. A
+peer on a release that predates a published context cannot verify a credential that names it, or a
+presentation this gateway signed around one, and forwards the request with no caller identity, so
+the flag is turned on once every peer runs a release that verifies it; see
 [Credential contexts](TRUST_AGENT_SIGNING.md#credential-contexts).
 
 ![Workload binding across the fabric: the caller reaches gateway 1, which builds and signs a presentation, sends it over fabric to gateway 2, which verifies it and exposes it to policy as input.identity_binding](assets/diagrams/workload-binding-fabric.png)

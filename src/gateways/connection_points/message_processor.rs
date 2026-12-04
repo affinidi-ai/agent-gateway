@@ -4297,7 +4297,7 @@ pub(super) fn fabric_delegation_refusal(
 /// `userIdentity` with `delegated`, the caller a transit token issued for the
 /// request would carry: a DID a presentation from one of the connection's
 /// issuers proved, never one the peer only named or this gateway computed.
-pub(super) fn fabric_response_workload_binding(
+pub(crate) fn fabric_response_workload_binding(
     identity_fields: &std::collections::HashMap<String, serde_json::Value>,
     caller_identity: Option<&str>,
     verification: crate::surface_context::IdentityVerification,

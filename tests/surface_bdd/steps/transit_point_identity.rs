@@ -949,6 +949,14 @@ fn transit_point_has_workload_binding_enabled(
     transit_point_config_mut(world, &transit_point).workload_binding = true;
 }
 
+#[given("the gateway issues credentials under the published contexts")]
+fn gateway_issues_credentials_under_the_published_contexts(world: &mut SurfaceWorld) {
+    world
+        .surface_config
+        .feature_flags_on
+        .push("published_credential_contexts".to_string());
+}
+
 /// Managed agent `agent` sends a message/send request through Transit Point `transit_point`
 /// over https, presenting a client certificate for `principal`.
 async fn send_with_client_certificate(

@@ -2533,8 +2533,11 @@ new provider and its `provider_id` for one stored before. On success the gateway
 token and issues an `AgentDelegationCredential`, a verifiable credential recording the
 delegation chain, kept with the token as `delegation_vc`. For a consent under a
 [time limit](#consent-time-limit) its `validUntil` is the end of the consent. Its context is
-published at `https://schema.affinidi.io/TAgentDelegationCredentialV1R0.jsonld`, so anyone can
-verify it; see [Credential contexts](TRUST_AGENT_SIGNING.md#credential-contexts). A
+published at `https://schema.affinidi.io/TAgentDelegationCredentialV1R0.jsonld`, so a verifier
+outside the gateway can expand it; see
+[Credential contexts](TRUST_AGENT_SIGNING.md#credential-contexts). Its `issuer` is the `did:web`
+DID of the gateway's base URL, which is the DID that signs it only on a gateway that signs as that
+`did:web` DID. A
 `delegation_vc` stored before that context keeps its `DelegationCredential` type and the earlier,
 unpublished context: the gateway still verifies it, but a verifier outside the gateway cannot.
 

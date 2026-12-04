@@ -18136,7 +18136,7 @@ fn build_target_request_workload_binding(
 /// paths carry the same envelope. Always returns `Some(..)`, so the injected VP
 /// uses the `workloadBinding` credential-subject shape rather than the flat
 /// `identityFields`.
-fn build_response_workload_binding(
+pub(crate) fn build_response_workload_binding(
     identity_fields: &std::collections::HashMap<String, serde_json::Value>,
     caller_id: Option<&str>,
     trace_id: &str,

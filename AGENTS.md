@@ -633,6 +633,12 @@ rule's, with a Rule row "Caller rule". See _Policy definition editor_ and the Au
 The Dashboard shows the metrics **Delete** button only to users with `settings.edit`; see
 _Maintenance actions_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#maintenance-actions).
 
+Settings › System › Feature Flags has a `published_credential_contexts` switch, default off and
+system-only, that issues agent identity and workload attestation credentials under the contexts
+published at `schema.affinidi.io`; see _Feature flags_ in
+[`www/default/AGENTS.md`](www/default/AGENTS.md#feature-flags) and
+[`docs/TRUST_AGENT_SIGNING.md`](docs/TRUST_AGENT_SIGNING.md#credential-contexts).
+
 A surface save's warnings are listed once, in full, in the save toast, laid out as the "Changes
 discarded." undo toast with a countdown bar and closing after 10 seconds unless **Keep open**
 is pressed, which keeps it, with later toasts shown below it, until it is closed, the next save

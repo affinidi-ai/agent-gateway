@@ -283,6 +283,17 @@ fn write_single_surface_config_inner(
     if surface_config.audit_log_keeps_every_event {
         config_tree.settings = Some(crate::bdd_support::admin_client::audit_log_keeping_every_event());
     }
+    if !surface_config
+        .feature_flags_on
+        .is_empty()
+    {
+        let settings = config_tree
+            .settings
+            .get_or_insert_with(|| serde_json::json!({}));
+        for flag in &surface_config.feature_flags_on {
+            settings["feature_flags"][flag] = serde_json::json!(true);
+        }
+    }
     config_tree.terms_enabled = options
         .affinidi_terms_url
         .is_some();

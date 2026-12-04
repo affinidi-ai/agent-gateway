@@ -442,6 +442,27 @@ const SystemTab: React.FC<SystemTabProps> = ({
                   featureFlags={featureFlags}
                   updateSettings={updateSettings}
                 />
+                <FeatureFlagRow
+                  flag="published_credential_contexts"
+                  // Default off when unset — must be explicit `true` to switch.
+                  checked={featureFlags.published_credential_contexts === true}
+                  disabled={isSubmitting}
+                  description={
+                    <>
+                      Issues agent identity and workload attestation credentials under the contexts
+                      published at <code>schema.affinidi.io</code>, so a verifier outside the
+                      gateway can check them. Turn it on once every gateway this one exchanges
+                      presentations with runs this release or later: an earlier gateway cannot
+                      verify them and receives no caller identity.
+                    </>
+                  }
+                  onChangeMessages={{
+                    on: 'Credentials issued under the published contexts.',
+                    off: 'Credentials issued under the earlier context.',
+                  }}
+                  featureFlags={featureFlags}
+                  updateSettings={updateSettings}
+                />
               </tbody>
             </table>
           </div>

@@ -809,6 +809,10 @@ export interface FeatureFlags {
    *  masked policy input on its Capture view. Default off (treated as `false` when
    *  undefined); the gateway refuses to listen while it is off. */
   policy_input_capture?: boolean;
+  /** Issue agent identity and workload attestation credentials under the contexts published at
+   *  schema.affinidi.io instead of the earlier context. Default off (treated as `false` when
+   *  undefined); gateways on earlier releases cannot verify credentials issued while it is on. */
+  published_credential_contexts?: boolean;
   /** Whether Terms enforcement and management are enabled by the appliance. */
   terms?: boolean;
 }

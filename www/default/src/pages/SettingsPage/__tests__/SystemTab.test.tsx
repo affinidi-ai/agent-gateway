@@ -27,16 +27,18 @@ const renderTab = (settings: Settings = SETTINGS) =>
   );
 
 describe('SystemTab feature flags', () => {
-  it.each(['metrics', 'agent_pay_delegation', 'policy_input_capture'])(
-    'names the %s switch after its flag',
-    flag => {
-      renderTab();
+  it.each([
+    'metrics',
+    'agent_pay_delegation',
+    'policy_input_capture',
+    'published_credential_contexts',
+  ])('names the %s switch after its flag', flag => {
+    renderTab();
 
-      expect(screen.getByRole('switch', { name: flag })).toBe(
-        screen.getByTestId(`settings-flag-${flag}`)
-      );
-    }
-  );
+    expect(screen.getByRole('switch', { name: flag })).toBe(
+      screen.getByTestId(`settings-flag-${flag}`)
+    );
+  });
 
   it('reflects the flag state on the named switch', () => {
     renderTab();
@@ -66,6 +68,27 @@ describe('SystemTab feature flags', () => {
     await waitFor(() =>
       expect(updateSettings).toHaveBeenCalledWith({
         feature_flags: { metrics: false, agent_pay_delegation: true },
+      })
+    );
+  });
+
+  it('turns the published credential contexts on with an explicit true', async () => {
+    const updateSettings = jest.fn().mockResolvedValue(undefined);
+    render(
+      <SystemTab
+        isSubmitting={false}
+        onTruncateMetrics={jest.fn()}
+        settings={SETTINGS}
+        updateSettings={updateSettings}
+      />
+    );
+    expect(screen.getByRole('switch', { name: 'published_credential_contexts' })).not.toBeChecked();
+
+    fireEvent.click(screen.getByRole('switch', { name: 'published_credential_contexts' }));
+
+    await waitFor(() =>
+      expect(updateSettings).toHaveBeenCalledWith({
+        feature_flags: { metrics: false, published_credential_contexts: true },
       })
     );
   });
