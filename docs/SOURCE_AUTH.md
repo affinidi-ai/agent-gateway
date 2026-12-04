@@ -1976,21 +1976,18 @@ Remote gateway record, so a peer's requests and its answers each have a count of
 authenticated. Every other caller at an Access Point (a surface without source authentication, a
 public Access Point's failed caller, a Resource Server token with no `client_id`, and a DID Auth
 caller whose DID no `allowed_dids` names, which it can make for itself) counts against one count
-per flow that all such callers on the node share.
+per surface, shared by all such callers of that surface.
 
 Each count allows 25,000 presentation proofs within 420 seconds by default, about 60 a second: one per API
 key, JWT subject, listed DID Auth DID, token exchange client and paired gateway, and one for all
-callers without an authenticated identity per flow across the node.
+callers without an authenticated identity on each surface (on the Fabric and token exchange flows, one per flow across the node).
 
-Accepted risk: one caller without an authenticated identity can use that shared count up, and then
-every request carrying a presentation from a caller without one, at any Access Point on the node,
-of every tenant, is refused with `429` until its claims leave the 420-second window. It cannot
-take more than the Access Point reservation: a record lives 540 seconds, so the shared count holds
-at most twice the per-caller limit at once, which startup holds within the Access Point
-reservation (25,000 and 50,000 by default), and callers
-this gateway authenticated, Fabric and the token exchange keep their room. Several authenticated
-callers together can still fill the Access Point reservation and the shared part. Inbound rate limiting
-is the only other bound on how fast presentations arrive. The refusals are counted in
+Callers without an authenticated identity on a surface share one count of 25,000 proofs within 420
+seconds. A request over it is refused with `429` until its claims leave the window, and other surfaces and
+callers this gateway authenticated keep their own counts. A surface's count holds at most twice that limit
+at once (a record lives 540 seconds), which startup keeps within the Access Point reservation (50,000 by
+default); every surface and authenticated caller draws on that reservation and the shared part, while
+Fabric and the token exchange keep their own reservations. The refusals are counted in
 [`agent_gateway_vp_presentation_refused_total`](OBSERVABILITY.md#presentation-refusal-metrics).
 
 The gateway issues no presentation challenge and ignores `is_vp_challenge_required`; at startup it

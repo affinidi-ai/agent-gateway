@@ -1033,33 +1033,15 @@ pub async fn run_axum_proxy(
                 .as_ref()
                 .map(|continuations| &continuations.storage),
         )?;
-        let dynamodb = match config {
-            crate::storage::single_use::SingleUseStoreConfig::Dynamodb { .. } => {
-                Some(
-                    crate::storage::dynamodb_generic_repository::build_dynamodb_client(
-                        bootstrap_config
-                            .aws_region
-                            .as_deref(),
-                        bootstrap_config
-                            .aws_profile
-                            .as_deref(),
-                    )
-                    .await?,
-                )
-            }
-            crate::storage::single_use::SingleUseStoreConfig::Disk {} => None,
+        let presentation_table = match &network_config.presentation_replay_store {
+            crate::identity::ssi::vp_replay::PresentationReplayStore::Dynamodb { table } => Some(table),
+            crate::identity::ssi::vp_replay::PresentationReplayStore::SingleUse {} => None,
         };
-        let dir = crate::storage::single_use::journal_dir(&bootstrap_config.storage_paths);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_secs();
-        crate::storage::single_use::install(
-            crate::storage::single_use::SingleUseStore::open(config, &dir, dynamodb, now).await?,
-        )?;
-        info!(path = ?dir, store = ?config, "✓ Single-use store opened");
-        let presentation_store = match &network_config.presentation_replay_store {
-            crate::identity::ssi::vp_replay::PresentationReplayStore::Dynamodb { table } => {
-                let client = crate::storage::dynamodb_generic_repository::build_dynamodb_client(
+        let dynamodb = if presentation_table.is_some()
+            || matches!(config, crate::storage::single_use::SingleUseStoreConfig::Dynamodb { .. })
+        {
+            Some(
+                crate::storage::dynamodb_generic_repository::build_dynamodb_client(
                     bootstrap_config
                         .aws_region
                         .as_deref(),
@@ -1067,18 +1049,30 @@ pub async fn run_axum_proxy(
                         .aws_profile
                         .as_deref(),
                 )
-                .await?;
-                Some(
-                    crate::storage::single_use::SingleUseStore::open(
-                        &crate::storage::single_use::SingleUseStoreConfig::Dynamodb { table: table.clone() },
-                        &dir,
-                        Some(client),
-                        now,
-                    )
-                    .await?,
+                .await?,
+            )
+        } else {
+            None
+        };
+        let dir = crate::storage::single_use::journal_dir(&bootstrap_config.storage_paths);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        crate::storage::single_use::install(
+            crate::storage::single_use::SingleUseStore::open(config, &dir, dynamodb.clone(), now).await?,
+        )?;
+        info!(path = ?dir, store = ?config, "✓ Single-use store opened");
+        let presentation_store = match presentation_table {
+            Some(table) => Some(
+                crate::storage::single_use::SingleUseStore::open(
+                    &crate::storage::single_use::SingleUseStoreConfig::Dynamodb { table: table.clone() },
+                    &dir,
+                    dynamodb,
+                    now,
                 )
-            }
-            crate::identity::ssi::vp_replay::PresentationReplayStore::Embedded {} => None,
+                .await?,
+            ),
+            None => None,
         };
         crate::identity::ssi::vp_replay::install(network_config.presentation_replay, presentation_store);
     }

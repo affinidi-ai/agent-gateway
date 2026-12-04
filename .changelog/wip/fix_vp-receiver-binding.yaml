@@ -267,9 +267,8 @@ changes:
         DID, which a caller can make for itself: about 60 proofs a second by default per API key, JWT
         subject, listed DID Auth DID, token exchange client or paired gateway. Every other caller
         at an Access Point, including a DID Auth caller whose DID no `allowed_dids` names, shares
-        one such count per flow and surface (25,000 within 420 seconds by default), so one caller
-        cannot fill the record from one surface; the callers of several public surfaces together
-        can still fill the Access Point reservation. A request
+        one such count per flow and surface (25,000 within 420 seconds by default), with a count of its own on
+        each surface, and the Access Point reservation is shared by all surfaces. A request
         cancelled before it is sent keeps its claim. Each proof is also recorded in the single-use store, so a restart refuses a copy
         and, with the `dynamodb` backend, so does every active node. A release forgets the proof in the
         store as a background task; if that fails the claim stays held until its record expires,

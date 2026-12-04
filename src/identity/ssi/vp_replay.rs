@@ -727,18 +727,18 @@ impl VpReplayLimits {
 }
 
 /// `presentation_replay_store` in `gateway.json`: where the proofs of admitted
-/// presentations are recorded. `Embedded` uses the single-use store
-/// (`single_use_store`), `Dynamodb` a table of its own, as `sts.mcp_replay` does.
+/// presentations are recorded. `SingleUse` follows the single-use store
+/// (`single_use_store`, on disk unless it names DynamoDB), `Dynamodb` a table of its own, as `sts.mcp_replay` does.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "backend", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PresentationReplayStore {
-    Embedded {},
+    SingleUse {},
     Dynamodb { table: String },
 }
 
 impl Default for PresentationReplayStore {
     fn default() -> Self {
-        Self::Embedded {}
+        Self::SingleUse {}
     }
 }
 
@@ -861,10 +861,10 @@ impl VpReplay {
                     VpRefusal::Unavailable
                 }
             };
-            self.unreserve(&keys);
             for digest in &keys[..recorded] {
                 store.forget_in_background(Namespace::AgentPresentation, digest);
             }
+            self.unreserve(&keys);
             return Err(refusal);
         }
         Ok(VpAdmission { keys })
@@ -876,12 +876,12 @@ impl VpReplay {
         &self,
         admission: VpAdmission,
     ) {
-        self.unreserve(&admission.keys);
         if let Ok(store) = self.store() {
             for digest in &admission.keys {
                 store.forget_in_background(Namespace::AgentPresentation, digest);
             }
         }
+        self.unreserve(&admission.keys);
     }
 
     /// Drops every record expired at `now` and every claim whose window ended,
@@ -2028,8 +2028,8 @@ mod tests {
     }
 
     #[test]
-    fn the_presentation_replay_store_reads_from_gateway_json_and_defaults_to_embedded() {
-        let unset: PresentationReplayStore = serde_json::from_value(json!({"backend": "embedded"})).unwrap();
+    fn the_presentation_replay_store_reads_from_gateway_json_and_defaults_to_single_use() {
+        let unset: PresentationReplayStore = serde_json::from_value(json!({"backend": "single_use"})).unwrap();
         let table: PresentationReplayStore =
             serde_json::from_value(json!({"backend": "dynamodb", "table": "agent-replay"})).unwrap();
 
@@ -2038,6 +2038,8 @@ mod tests {
         assert_eq!(table, PresentationReplayStore::Dynamodb { table: "agent-replay".into() });
         assert!(table.validate().is_ok());
         assert!(serde_json::from_value::<PresentationReplayStore>(json!({"backend": "redis"})).is_err());
+        assert!(serde_json::from_value::<PresentationReplayStore>(json!({"backend": "embedded"})).is_err());
+        assert!(serde_json::from_value::<PresentationReplayStore>(json!({"backend": "disk"})).is_err());
         assert!(
             serde_json::from_value::<PresentationReplayStore>(json!({"backend": "dynamodb"})).is_err(),
             "a DynamoDB backend needs its table"

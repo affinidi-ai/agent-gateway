@@ -151,7 +151,7 @@ pub struct NetworkConfig {
     pub presentation_replay: crate::identity::ssi::vp_replay::VpReplayLimits,
 
     /// Where the proofs of admitted agent presentations are recorded: the
-    /// single-use store (`embedded`, the default) or a DynamoDB table of their
+    /// single-use store (`single_use`, the default) or a DynamoDB table of their
     /// own. Read at startup.
     #[serde(default, skip_serializing_if = "crate::identity::ssi::vp_replay::PresentationReplayStore::is_default")]
     pub presentation_replay_store: crate::identity::ssi::vp_replay::PresentationReplayStore,
