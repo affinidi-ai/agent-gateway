@@ -7177,14 +7177,6 @@ async fn process_charged_forward_request(
         }
     }
 
-    // A request that cannot be built for the MCP proxy Target loaded above is refused before
-    // the payment is taken.
-    if modern_proxy.is_some() && req.try_clone().is_none_or(|request| request.build().is_err()) {
-        return axum_response_to_forward_result(crate::a2a::create_error_response(
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Failed to prepare modern MCP proxy request",
-        )).await;
-    }
-
     // The payment is taken last: every refusal that does not depend on it has
     // been made, and what follows is the dispatch itself.
     let payment = FabricPayment {
@@ -7197,6 +7189,14 @@ async fn process_charged_forward_request(
         Ok(admitted) => admitted,
         Err(refusal) => return *refusal,
     };
+
+    // A request that cannot be built for the MCP proxy Target loaded above is refused before
+    // the payment is taken, and its presentations stay used.
+    if modern_proxy.is_some() && req.try_clone().is_none_or(|request| request.build().is_err()) {
+        return axum_response_to_forward_result(crate::a2a::create_error_response(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Failed to prepare modern MCP proxy request",
+        )).await;
+    }
     let charged = payment
         .charge(&admitted)
         .await;
@@ -10002,12 +10002,13 @@ async fn handle_mcp_proxy_forward(
                 let receipt = gate_receipt
                     .as_ref()
                     .map(|(receipt, _)| receipt);
-                match &executed {
-                    Err(error) if crate::mcp_proxies::handlers::is_circuit_open_error(error) => {
-                        crate::proxy::handler::give_back(receipt, &admitted);
-                    }
-                    Err(_) => crate::proxy::handler::revoke_unsent(&progress, receipt),
-                    Ok(_) => {}
+                if let Err(error) = &executed {
+                    crate::proxy::handler::settle_owned_refusal(
+                        crate::mcp_proxies::handlers::is_circuit_open_error(error),
+                        &progress,
+                        receipt,
+                        &admitted,
+                    );
                 }
                 executed
             }

@@ -1928,8 +1928,9 @@ pub(crate) fn give_back(
 /// credential. `progress` is marked sent just before the call goes out, so a
 /// refusal of the proxy's own checks or a `2026-07-28` deadline that fired
 /// before then leaves it unsent. A legacy call that meets its deadline is
-/// marked sent, since it may already have gone out. An open circuit breaker
-/// is not a refusal of the request: its callers [`give_back`] both claims.
+/// marked sent when an attempt was in flight, since it may already have gone
+/// out. An open circuit breaker is not a refusal of the request: its callers
+/// [`give_back`] both claims.
 pub(crate) fn revoke_unsent(
     progress: &crate::mcp_proxies::handlers::TransitCallProgress,
     receipt: Option<&agent_pay_gate::Receipt>,
@@ -1938,6 +1939,22 @@ pub(crate) fn revoke_unsent(
         && let Some(receipt) = receipt
     {
         receipt.revoke();
+    }
+}
+
+/// Settles the claims of a request an owned MCP proxy did not answer: an open
+/// circuit breaker [`give_back`]s both, any other refusal [`revoke_unsent`]s
+/// the payment and keeps the presentations used.
+pub(crate) fn settle_owned_refusal(
+    circuit_open: bool,
+    progress: &crate::mcp_proxies::handlers::TransitCallProgress,
+    receipt: Option<&agent_pay_gate::Receipt>,
+    admitted: &crate::identity::ssi::vp_replay::Admitted,
+) {
+    if circuit_open {
+        give_back(receipt, admitted);
+    } else {
+        revoke_unsent(progress, receipt);
     }
 }
 
@@ -8088,7 +8105,6 @@ async fn proxy_charged_request(
                                 .channel_protocol()
                                 == crate::config::ChannelProtocol::Mcp
                             {
-                                admitted.release();
                                 return Err(create_error_response(
                                     StatusCode::INTERNAL_SERVER_ERROR,
                                     "MCP identity binding injection failed",
@@ -8140,7 +8156,6 @@ async fn proxy_charged_request(
             .try_clone()
             .is_none_or(|request| request.build().is_err())
     {
-        admitted.release();
         connection_guard
             .decrement()
             .await;
@@ -8452,10 +8467,8 @@ async fn proxy_charged_request(
         } else {
             execute.await
         };
-        if circuit_open {
-            give_back(gate_receipt.as_ref(), &admitted);
-        } else if response.is_err() {
-            revoke_unsent(&progress, gate_receipt.as_ref());
+        if response.is_err() {
+            settle_owned_refusal(circuit_open, &progress, gate_receipt.as_ref(), &admitted);
         }
         // A tool call is recorded as forwarded only once it passed every check
         // and went out; the MCP proxy answers any other method itself.
@@ -17383,12 +17396,13 @@ async fn handle_mcp_proxy_request_inner(
                     actor_did: None,
                 });
             }
-            match &executed {
-                Err(error) if crate::mcp_proxies::handlers::is_circuit_open_error(error) => {
-                    give_back(receipt_out.as_ref(), &admitted);
-                }
-                Err(_) => revoke_unsent(&progress, receipt_out.as_ref()),
-                Ok(_) => {}
+            if let Err(error) = &executed {
+                settle_owned_refusal(
+                    crate::mcp_proxies::handlers::is_circuit_open_error(error),
+                    &progress,
+                    receipt_out.as_ref(),
+                    &admitted,
+                );
             }
             executed
         }
@@ -28685,6 +28699,57 @@ allow if {
                 .err(),
             Some(VpRefusal::Duplicate),
             "the presentation of a call the REST API may have seen stays used"
+        );
+    }
+
+    /// A legacy tool call whose arguments an owned MCP proxy refused, cut off
+    /// by the surface's deadline while it waits to retry, never went out: the
+    /// payment credential is given back and the presentation stays used.
+    #[test]
+    fn a_legacy_tool_call_cut_off_while_waiting_to_retry_refused_arguments_gives_the_payment_back() {
+        super::fabric_send_tests::run_on_large_stack(
+            legacy_tool_call_cut_off_while_waiting_to_retry_refused_arguments_gives_the_payment_back(),
+        );
+    }
+
+    async fn legacy_tool_call_cut_off_while_waiting_to_retry_refused_arguments_gives_the_payment_back() {
+        use crate::identity::ssi::vp_replay::VpReplayLimits;
+
+        let _record = crate::identity::ssi::vp_replay::use_limits_on_this_thread(VpReplayLimits::default());
+        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("https://gateway.example").await;
+        let backend = crate::component_tests::helpers::MockServer::start_with_response(
+            serde_json::json!({"value": "kept"}).to_string(),
+        )
+        .await;
+        let (state, mut surface, gate, _directory) =
+            paid_owned_items_access_point(backend.url(), "legacy-backoff-gate", &signed).await;
+        surface.target.networking = Some(
+            serde_json::from_value(serde_json::json!({
+                "timeout": {"request_secs": 1, "idle_secs": 1},
+                "retry": {"max_attempts": 1, "initial_backoff_ms": 5000, "max_backoff_ms": 5000}
+            }))
+            .unwrap(),
+        );
+
+        let (status, body) =
+            legacy_item_call(&state, surface.clone(), &signed, "legacy-backoff-proof", serde_json::json!({})).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "the timeout is a JSON-RPC error: {body}");
+        assert!(body.contains("timed out"), "{body}");
+        assert!(
+            super::agent_pay_gate::tests::payment_claim_free(&gate.last_key()),
+            "the payment credential can pay for a retry"
+        );
+
+        let (status, body) =
+            legacy_item_call(&state, surface, &signed, "legacy-backoff-proof", serde_json::json!({})).await;
+        assert_eq!(status, axum::http::StatusCode::UNPROCESSABLE_ENTITY, "the presentation stays used: {body}");
+        assert_eq!(gate.calls(), 1, "the resend is refused before it is charged");
+        assert_eq!(
+            backend
+                .request_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the REST API was never called"
         );
     }
 

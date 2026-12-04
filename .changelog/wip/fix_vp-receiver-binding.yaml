@@ -26,7 +26,9 @@ changes:
       description: >-
         `presentation_replay` in `gateway.json` sets the replay record's limits on each node:
         `max_records` (default 250,000, 10,000 to 5,000,000) and `max_per_caller` (default 25,000,
-        1 to a tenth of `max_records`) presentation proofs within 420 seconds. Read at startup; a
+        1 to a tenth of `max_records`) presentation proofs within 420 seconds. Callers without an
+        authenticated identity at an Access Point get the smaller of `max_per_caller` and
+        `max_records / 100` per surface, within a node-wide cap of `max_records / 10`. Read at startup; a
         value out of range or an unknown key stops the gateway from starting. A busy paired gateway
         whose answers carry more than about 60 proofs a second can be given room, instead of having
         its answers refused with 502 after the Target acted: raise `max_per_caller` and raise
@@ -210,28 +212,33 @@ changes:
         answer it cannot record. A paired gateway whose answers carry more than
         `presentation_replay.max_per_caller` (25,000 by default) presentation proofs within 420
         seconds reaches its limit and gets 502 after the Target
-        acted. A resend is
-        accepted, once the release has landed (a resend sent at once can still be refused, as
-        said below), after a refusal that took no money (402, 429 or 503, or a 403 refusing the
-        payment itself), after a payment given back,
-        after a request that ended before it reached the Target (the identity binding presentation
-        could not be added to an MCP request, the payment continuation could not be recorded, the
-        request could not be prepared, the circuit breaker was open, the owned MCP proxy answered
-        a 2026-07-28 request itself before any tool call went out (such as arguments the tool's
-        schema refuses), a Target bound by external
-        consent had no grant to send, the connection to a direct HTTP Target failed (a proxy
-        Target keeps the claim when its backend refuses the connection), a receiving gateway's
-        existing legacy MCP SSE session advertised an endpoint outside the Target base path
-        before anything was posted, a request over Fabric failed because its stream request was
-        invalid, the remote gateway was not connected, its stream peer did not match, its stream could not be opened (this
-        gateway's stream cap was full, among others), the remote gateway refused the stream
-        before serving it (no live capability offer, or a surface that serves legacy MCP only) or
-        the message could not be handed to the mediator, or a request whose credential
-        delegation could not continue was answered 503 before forwarding, paid or not), and after
-        a Fabric message redelivered unanswered before its request was dispatched toward the
-        Target (once dispatched, its presentation stays used, as its payment does, so the
-        redelivery cannot reach the Target with it again); a second delivery of the same message neither
-        keeps nor gives back what the first admitted. Records are kept in the single-use store and their limits in each
+        acted. A presentation is released, so a resend with it is accepted once the release has
+        landed (a resend sent at once can still be refused, as said below), only when nothing
+        in the caller's request caused the refusal and nothing was sent: a payment answer that
+        took no money (402, 429 or 503, or a 403 refusing the payment itself), an open circuit
+        breaker (the owned MCP proxy's included, directly or over Fabric), a failed connection
+        to a direct HTTP Target (a proxy Target keeps the claim when its backend refuses the
+        connection), a request over Fabric that never left (an invalid stream request, a remote
+        gateway not connected, a stream peer that did not match, a stream that could not be
+        opened or that the remote gateway refused before serving it, or a message that could
+        not be handed to the mediator), a payment continuation that could not be recorded, a
+        request whose credential delegation could not continue answered 503 before forwarding,
+        a token the token exchange could not sign, and a Fabric message redelivered unanswered
+        before its request was dispatched toward the Target (once dispatched, its presentation
+        stays used, as its payment does); a second delivery of the same message neither keeps
+        nor gives back what the first admitted. Any verdict about the request keeps the
+        presentation used and gives a payment already taken back (its claim revoked, held funds
+        voided): the owned MCP proxy (`proxy://`) refusing a tool call before calling its REST
+        API (arguments the tool's schema refuses or that set a caller key header, a deadline
+        that fired before the send, and on `2026-07-28` an unknown tool), on every MCP
+        revision, directly and over Fabric; a request that could not be prepared; an identity
+        binding presentation that could not be added to an MCP request; and a kept legacy MCP
+        SSE session whose endpoint is outside the Target base path. A call that went out keeps
+        both, a legacy call cut off by the surface deadline while an attempt may have been on
+        its way to the REST API included, and `a2a-proxy://` never
+        releases a presentation. A retry carries a newly signed presentation and the same
+        payment credential, which keeps its idempotency key, so it is charged once.
+        Records are kept in the single-use store and their limits in each
         node's memory: `presentation_replay.max_records` (250,000 by default) records, of which a
         fifth (50,000 by default) is reserved for Access Points and a tenth (25,000 by default)
         each for Fabric requests, Fabric answers and the token exchange, the rest shared, so a
@@ -243,12 +250,14 @@ changes:
         names; for a DID Auth caller, a DID the surface's `allowed_dids` names), never per holder
         DID, which a caller can make for itself: about 60 proofs a second by default per API key, JWT
         subject, listed DID Auth DID, token exchange client or paired gateway. Every other caller
-        at an Access Point, including a DID Auth caller whose DID no `allowed_dids` names, shares
-        one such count per flow and surface (25,000 within 420 seconds by default), with a count of its own on
-        each surface, and the Access Point reservation is shared by all surfaces, so a flood across
-        many public surfaces can fill it and make every Access Point claim answer `503`
-        (`limit_total`) until records expire. A request
-        cancelled before it is sent keeps its claim. Each proof is also recorded in the single-use store, so a restart refuses a copy
+        at an Access Point, including a DID Auth caller whose DID no `allowed_dids` names and a
+        Resource Server token with no `client_id`, shares one count per surface of the smaller of
+        `max_per_caller` and a hundredth of `max_records` (2,500 within 420 seconds by default,
+        429 with `Retry-After: 420` past it), and all such claims on the node share a cap of
+        half the Access Point reservation (25,000 by default, 503 `limit_total` with
+        `Retry-After: 540` past it) that never takes room from the shared part, so callers this
+        gateway authenticated keep their room; caller authentication or DID Auth `allowed_dids`
+        gives a caller a count of its own. A request cancelled before it is sent keeps its claim. Each proof is also recorded in the single-use store, so a restart refuses a copy
         and, with the `dynamodb` backend, so does every active node, and an Active and a Standby
         node on one volume share them; a node with its own `_storage` does not see another
         node's records. A release forgets the proof in the

@@ -5734,8 +5734,9 @@ async fn receiver_trusting(
     issuer_dir
 }
 
-/// A legacy MCP call of `tool` with `arguments` to `surface_id`, received over
-/// Fabric with `signed`'s presentation and the payment credential `proof`.
+/// An MCP call of `tool` with `arguments` to `surface_id` at MCP revision
+/// `version`, received over Fabric with `signed`'s presentation and the payment
+/// credential `proof`.
 fn paid_presenting_call(
     root: &std::path::Path,
     surface_id: &str,
@@ -5743,14 +5744,24 @@ fn paid_presenting_call(
     arguments: Value,
     signed: &crate::identity::test_helpers::SignedAgentPresentation,
     proof: &str,
+    version: &str,
 ) -> ReceivedMessage {
-    let body = json!({"jsonrpc": "2.0", "id": "paid", "method": "tools/call", "params": {
+    let mut body = json!({"jsonrpc": "2.0", "id": "paid", "method": "tools/call", "params": {
         "name": tool, "arguments": arguments, "_meta": {
             crate::config::MCP_AGENT_IDENTITY_CREDENTIAL_KEY: {
                 "did": signed.holder_did, "verifiablePresentation": signed.presentation.to_string()
             }
         }
     }});
+    let mut headers = json!({"MCP-Protocol-Version": version, "PAYMENT-SIGNATURE": proof});
+    if version == MCP_MODERN_VERSION {
+        body["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] = json!(version);
+        body["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"] = json!({});
+        headers["Mcp-Method"] = json!("tools/call");
+        headers["Mcp-Name"] = json!(tool);
+        headers["content-type"] = json!("application/json");
+        headers["accept"] = json!("application/json, text/event-stream");
+    }
     ReceivedMessage::new(
         "receiver-connection".to_string(),
         "receiver-gateway".to_string(),
@@ -5763,7 +5774,7 @@ fn paid_presenting_call(
         Some(super::super::envelope_replay::now_secs() + 60),
         json!({
             "channel_id": surface_id, "method": "POST", "path": "/mcp",
-            "headers": {"MCP-Protocol-Version": MCP_LEGACY_VERSION, "PAYMENT-SIGNATURE": proof}, "body": body
+            "headers": headers, "body": body
         }),
         MessageMetadata {
             encrypted: true,
@@ -5851,8 +5862,15 @@ async fn a_paid_fabric_request_whose_target_refuses_the_connection_gives_its_pre
     let (gate, settlement) = holding_gate("fabric-connect-gate", Duration::ZERO);
 
     for attempt in 1..=2 {
-        let message =
-            paid_presenting_call(root.path(), "fabric-paid-refusing", "paid_tool", json!({}), &signed, "connect-proof");
+        let message = paid_presenting_call(
+            root.path(),
+            "fabric-paid-refusing",
+            "paid_tool",
+            json!({}),
+            &signed,
+            "connect-proof",
+            MCP_LEGACY_VERSION,
+        );
         let (status, body) = answered(Box::pin(process_forward_request(&message)).await);
 
         assert_eq!(status, 502, "attempt {attempt}: {body}");
@@ -5942,6 +5960,7 @@ async fn a_paid_fabric_request_meeting_a_circuit_opened_after_its_charge_gives_i
             json!({"q": "1"}),
             &signed,
             "circuit-proof",
+            MCP_LEGACY_VERSION,
         )
     };
 
@@ -6058,8 +6077,17 @@ async fn a_fabric_tool_call_the_owned_proxy_refuses_gives_the_payment_back_and_k
     let backend = MockServer::start_with_response(r#"{"value": "kept"}"#).await;
     let root = tempfile::tempdir().unwrap();
     let (gate, _directories) = owned_items_receiver(root.path(), &signed, &backend).await;
-    let call =
-        || paid_presenting_call(root.path(), "fabric-owned-items", "paid_item", json!({}), &signed, "owned-proof");
+    let call = || {
+        paid_presenting_call(
+            root.path(),
+            "fabric-owned-items",
+            "paid_item",
+            json!({}),
+            &signed,
+            "owned-proof",
+            MCP_LEGACY_VERSION,
+        )
+    };
 
     let (status, body) = answered(Box::pin(process_forward_request(&call())).await);
     assert_eq!(status, 200, "the refusal is a JSON-RPC error: {body}");
@@ -6071,6 +6099,61 @@ async fn a_fabric_tool_call_the_owned_proxy_refuses_gives_the_payment_back_and_k
     );
 
     let (status, body) = answered(Box::pin(process_forward_request(&call())).await);
+    assert_eq!(status, 422, "the presentation stays used: {body}");
+    assert_eq!(gate.calls(), 1, "the resend is refused before it is charged");
+    assert_eq!(
+        backend
+            .request_count
+            .load(Ordering::SeqCst),
+        0,
+        "the REST API was never called"
+    );
+}
+
+/// A paid `2026-07-28` tool call whose arguments an owned MCP proxy refuses
+/// before calling its REST API gives the caller's payment credential back over
+/// Fabric and keeps the presentation used, so a resend of it is refused.
+#[tokio::test]
+async fn a_modern_fabric_tool_call_the_owned_proxy_refuses_gives_the_payment_back_and_keeps_the_presentation_used() {
+    if super::fabric_transit_tests::ran_in_child("AG_FABRIC_MODERN_OWNED_REFUSAL_REVOKE_CHILD").await {
+        return;
+    }
+    let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to(PRESENTATION_RECEIVER_DID).await;
+    let backend = MockServer::start_with_response(r#"{"value": "kept"}"#).await;
+    let root = tempfile::tempdir().unwrap();
+    let (gate, _directories) = owned_items_receiver(root.path(), &signed, &backend).await;
+    let (path, signed) = (root.path(), &signed);
+    let receive = || async move {
+        let message = paid_presenting_call(
+            path,
+            "fabric-owned-items",
+            "paid_item",
+            json!({}),
+            signed,
+            "modern-owned-proof",
+            MCP_MODERN_VERSION,
+        );
+        answered(
+            Box::pin(super::process_forward_request_with_mcp_runtime(
+                &message,
+                None,
+                crate::mcp::request_validation::MODERN_CAPABLE_POLICY,
+                None,
+            ))
+            .await,
+        )
+    };
+
+    let (status, body) = receive().await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("Invalid tool arguments"), "{body}");
+    assert_eq!(gate.calls(), 1);
+    assert!(
+        crate::proxy::handler::agent_pay_gate::tests::payment_claim_free(&gate.last_key()),
+        "the payment credential can pay for a retry"
+    );
+
+    let (status, body) = receive().await;
     assert_eq!(status, 422, "the presentation stays used: {body}");
     assert_eq!(gate.calls(), 1, "the resend is refused before it is charged");
     assert_eq!(
@@ -6095,7 +6178,15 @@ async fn a_fabric_tool_call_the_owned_proxy_sent_keeps_the_presentation_and_paym
     let root = tempfile::tempdir().unwrap();
     let (gate, _directories) = owned_items_receiver(root.path(), &signed, &backend).await;
     let call = || {
-        paid_presenting_call(root.path(), "fabric-owned-items", "paid_item", json!({"id": "1"}), &signed, "owned-proof")
+        paid_presenting_call(
+            root.path(),
+            "fabric-owned-items",
+            "paid_item",
+            json!({"id": "1"}),
+            &signed,
+            "owned-proof",
+            MCP_LEGACY_VERSION,
+        )
     };
 
     let (status, body) = answered(Box::pin(process_forward_request(&call())).await);

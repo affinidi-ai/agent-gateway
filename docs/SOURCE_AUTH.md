@@ -1916,35 +1916,59 @@ At an Access Point whose Target is reached over HTTP (an `http`, `https` or `pro
 the claim is made before anything is signed for the Target, so a presentation already used is
 refused without signing one; a `fabric://` Target makes the claim just before the charge and signs
 the peer's presentation only after the charge, so a refused or replayed request costs no signature.
-The claim is released, so a paid resend with the same presentation is
-accepted, when the request ends in a `402`, `429` or `503` that took no money, or in a `403` that
-refuses the payment itself (a reviewer's or a delegated mandate's), when its payment
-is revoked, and when nothing was sent to the Target: the identity binding presentation could not
-be added to an MCP request, the payment continuation could not be recorded, the request could not
-be prepared, the circuit breaker was open, a Target bound by external consent had no grant to
-send, a direct HTTP Target refused the connection (over Fabric, the receiving gateway's direct
-Target, unless a legacy MCP SSE session was tried first), the receiving gateway's existing legacy
-MCP SSE session advertised an endpoint outside the Target base path before anything was posted,
-or a request over Fabric failed because its stream request was invalid (such as a path longer
-than the stream frame allows), the remote gateway was not connected, its stream peer did
-not match, the stream to it could not be opened (this gateway's stream cap was full, among
-others), the remote gateway refused the stream before serving it (it held no live capability
-offer, or the surface serves legacy MCP only), or the message could not be handed to the
-mediator, or a request whose credential delegation could not continue was answered `503` before
-forwarding, paid or not. A request cancelled before it is sent, such as a caller that goes away
-while the Target presentation is being signed, keeps its claim: the caller signs a new
-presentation to send it again. A proxy Target
-(`proxy://`, the owned modern MCP proxy, `a2a-proxy://`) keeps the claim when its backend refuses
-the connection; only an open circuit breaker releases it on the `proxy://` path, the owned
-modern MCP proxy, directly or as the receiving gateway's Target over Fabric, also releases it
-when it answers a `2026-07-28` request itself before any tool call went out (arguments the tool's
-schema refuses, an unknown tool, a deadline that passed first), and `a2a-proxy://` never does. A Fabric message admitted but never
-answered (a dispatch aborted on a reconnect) releases it too, and is accepted again on
-redelivery, unless its request was already being dispatched toward the Target: from that point,
-where its payment claim is kept as well, the claim stays and the redelivery is refused as a
-repeat. A framed Fabric stream is not redelivered, so this does not apply to it. An `a2a-proxy://`
-Target that times out or is unavailable after the request was dispatched keeps the presentation
-and the payment claim, so a resend needs a newly signed presentation. Refusals at an Access Point and on a Fabric request
+A presentation is single use. The claim is released, so a resend with the same presentation is
+accepted, only when nothing in the caller's request caused the refusal and nothing was sent to
+the Target:
+
+- a payment answer that took no money: a `402`, `429` or `503`, or a `403` that refuses the
+  payment itself (a reviewer's or a delegated mandate's);
+- an open circuit breaker, including the owned MCP proxy's on every MCP revision, directly or
+  over Fabric, whether it was open before the charge or opened during it;
+- a direct HTTP Target that refused the connection (over Fabric, the receiving gateway's direct
+  Target, unless a legacy MCP SSE session was tried first);
+- a request over Fabric that never left: its stream request was invalid (such as a path longer
+  than the stream frame allows), the remote gateway was not connected, its stream peer did not
+  match, the stream to it could not be opened (this gateway's stream cap was full, among others),
+  the remote gateway refused the stream before serving it (it held no live capability offer, or
+  the surface serves legacy MCP only), or the message could not be handed to the mediator;
+- a payment continuation that could not be recorded, which the operator's continuation TTL
+  configuration decides, and a request whose credential delegation could not continue, answered
+  `503` before forwarding, paid or not;
+- a Fabric message admitted but never answered (a dispatch aborted on a reconnect), which is
+  accepted again on redelivery, unless its request was already being dispatched toward the
+  Target: from that point, where its payment claim is kept as well, the claim stays and the
+  redelivery is refused as a repeat. A framed Fabric stream is not redelivered, so this does not
+  apply to it;
+- at the token exchange, a token the gateway could not sign.
+
+Any verdict about the request keeps the presentation used. A payment already taken for it is
+given back: its claim is revoked and funds held for it are voided. These refusals keep it used:
+
+- the owned MCP proxy (`proxy://`), on every MCP revision, directly or as the receiving gateway's
+  Target over Fabric, refused a tool call before calling its REST API: arguments the tool's
+  schema refuses, arguments that set a caller key header, a deadline that fired before the send,
+  and on a `2026-07-28` request an unknown tool (a legacy request naming an unknown tool is
+  refused before anything is claimed);
+- the request could not be prepared, directly or over Fabric;
+- the identity binding presentation could not be added to an MCP request;
+- the receiving gateway's kept legacy MCP SSE session advertised an endpoint outside the Target
+  base path.
+
+The payment idempotency key ignores presentation proofs, so a retry with the same payment
+credential and a newly signed presentation carries the same key and is charged once.
+
+A call that went out keeps both claims, including a call the REST API answered with an error and
+a legacy owned MCP proxy call cut off by the surface's deadline while an attempt may have been on
+its way to the REST API. A legacy call cut off before any attempt was sent (a credentialed call
+before its request went out, or a call waiting to retry after its arguments were refused) keeps
+the presentation used and its payment is given back. A proxy Target (`proxy://`, `a2a-proxy://`) keeps the claim when its backend refuses the
+connection. `a2a-proxy://` never releases it: a request that times out or finds the Target
+unavailable after it was dispatched keeps the presentation and the payment claim. A request
+cancelled before it is sent, such as a caller that goes away while the Target presentation is
+being signed, keeps its claim too.
+
+A retry must carry a newly signed presentation. The same presentation is refused as already used
+(the first row of the table above). Refusals at an Access Point and on a Fabric request
 or answer are `request_rejected` audit records (reason `extension_rejected`), except a Fabric
 answer's refusals other than a repeat, which are `identity_binding_failed` records; the token
 exchange logs and counts them only.
@@ -1985,22 +2009,40 @@ Remote gateway record, so a peer's requests and its answers each have a count of
 authenticated. Every other caller at an Access Point (a surface without source authentication, a
 public Access Point's failed caller, a Resource Server token with no `client_id`, and a DID Auth
 caller whose DID no `allowed_dids` names, which it can make for itself) counts against one count
-per surface, shared by all such callers of that surface.
+per surface, shared by all such callers of that surface, with the limits below.
 
-Each count allows 25,000 presentation proofs within 420 seconds by default, about 60 a second: one per API
-key, JWT subject, listed DID Auth DID, token exchange client and paired gateway, and one for all
-callers without an authenticated identity on each surface (on the Fabric and token exchange flows, one per flow across the node).
+Each authenticated caller's count allows 25,000 presentation proofs within 420 seconds by default,
+about 60 a second: one per API key, JWT subject, listed DID Auth DID, token exchange client and
+paired gateway. On the Fabric and token exchange flows, callers without an authenticated identity
+share one such count per flow across the node. An authenticated count holds at most twice its
+limit at once (a record lives 540 seconds), which startup keeps within the Access Point
+reservation (50,000 by default).
 
-Callers without an authenticated identity on a surface share one count of 25,000 proofs within 420
-seconds. A request over it is refused with `429` until its claims leave the window, and other surfaces and
-callers this gateway authenticated keep their own counts. The counts are separate, but the Access
-Point reservation is not: once the surfaces together fill it and the shared part, every Access
-Point claim, an authenticated caller's on another surface included, is refused with `503`
-(`limit_total`, `Retry-After` 540). Requiring source authentication on a public surface, or
-limiting its callers upstream, keeps it from filling the reservation. A surface's count holds at most twice that limit
-at once (a record lives 540 seconds), which startup keeps within the Access Point reservation (50,000 by
-default); every surface and authenticated caller draws on that reservation and the shared part, while
-Fabric and the token exchange keep their own reservations. The refusals are counted in
+Callers without an authenticated identity at an Access Point have two limits:
+
+- **Per surface.** They share one count per surface of the smaller of `max_per_caller` and a
+  hundredth of `max_records`: 2,500 proofs within 420 seconds by default. A request over it is
+  refused with `429` and `Retry-After` 420 until its claims leave the window.
+- **Node-wide.** Their records on all surfaces together are capped at half the Access Point
+  reservation, a tenth of `max_records`: 25,000 by default. They never take room from the shared
+  part of the total. Past the cap a claim is refused with `503` (`limit_total`, `Retry-After`
+  540), even on a surface under its own count, until records expire.
+
+Callers this gateway authenticated keep their own counts and the rest of the Access Point
+reservation, so anonymous claims cannot refuse them. Fabric and the token exchange keep their
+own reservations.
+
+Accepted risk: callers without an authenticated identity can refuse each other. On one surface,
+filling its count refuses every other such caller of that surface with `429`. Across surfaces,
+flooding about five at once, each at its limit, fills the node-wide
+cap and refuses such callers on every surface with `503`. To protect a surface's callers:
+
+- require caller authentication on the surface, so each caller has a count of its own;
+- with DID Auth, list the callers' DIDs in `allowed_dids`, for the same reason;
+- refuse untrusted holders in a surface or gateway policy, which runs before the claim;
+- set a surface rate limit.
+
+The refusals are counted in
 [`agent_gateway_vp_presentation_refused_total`](OBSERVABILITY.md#presentation-refusal-metrics).
 
 The gateway issues no presentation challenge and ignores `is_vp_challenge_required`; at startup it

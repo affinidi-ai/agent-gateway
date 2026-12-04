@@ -712,6 +712,12 @@ impl Default for VpReplayLimits {
 impl VpReplayLimits {
     const MIN_TOTAL: usize = 10_000;
     const MAX_TOTAL: usize = 5_000_000;
+    /// The unauthenticated Access Point cap is the Access Point reservation
+    /// divided by this.
+    const UNAUTHENTICATED_CAP_SHARE: usize = 2;
+    /// An unauthenticated Access Point bucket may claim at most the cap
+    /// divided by this within one window.
+    const UNAUTHENTICATED_BUCKET_SHARE: usize = 10;
 
     pub fn is_default(&self) -> bool {
         *self == Self::default()
@@ -721,13 +727,29 @@ impl VpReplayLimits {
     /// bucket may hold at once on this node: half the Access Point
     /// reservation. These claims never take room from the shared half.
     fn unauthenticated_access_point_cap(&self) -> usize {
-        FlowShare::AccessPoint.reserved(self.total) / 2
+        FlowShare::AccessPoint.reserved(self.total) / Self::UNAUTHENTICATED_CAP_SHARE
+    }
+
+    /// How many claims one bucket may make within [`BUCKET_WINDOW_SECS`]: the
+    /// per-caller limit, and for an unauthenticated Access Point bucket no
+    /// more than a tenth of the unauthenticated Access Point cap, so one
+    /// surface's anonymous callers cannot fill that cap alone.
+    fn bucket_limit(
+        &self,
+        unauthenticated: bool,
+    ) -> usize {
+        if unauthenticated {
+            self.per_caller
+                .min(self.unauthenticated_access_point_cap() / Self::UNAUTHENTICATED_BUCKET_SHARE)
+        } else {
+            self.per_caller
+        }
     }
 
     /// Refuses a total outside [`Self::MIN_TOTAL`] to [`Self::MAX_TOTAL`], and
     /// a per-caller limit of zero or one whose records alive at once exceed
-    /// the Access Point reservation, which the unauthenticated Access Point
-    /// bucket must fit in.
+    /// the Access Point reservation. An unauthenticated Access Point bucket
+    /// has the lower limit of [`Self::bucket_limit`].
     pub fn validate(&self) -> anyhow::Result<()> {
         if !(Self::MIN_TOTAL..=Self::MAX_TOTAL).contains(&self.total) {
             anyhow::bail!(
@@ -993,7 +1015,10 @@ struct Budget {
 }
 
 impl Budget {
-    /// Why claiming `keys` for `holder` on `flow` is refused, if it is.
+    /// Why claiming `keys` for `holder` on `flow` is refused, if it is. An
+    /// `unauthenticated` claim past its bucket's limit is refused before the
+    /// node-wide limits are checked, so one flooded bucket is refused on its
+    /// own before it reaches the cap it shares.
     fn refusal(
         &self,
         flow: FlowShare,
@@ -1002,16 +1027,19 @@ impl Budget {
         holder: &[u8; 32],
         limits: VpReplayLimits,
     ) -> Option<VpRefusal> {
+        let over_bucket_limit = self.claims_of(holder) + keys.len() > limits.bucket_limit(unauthenticated);
         if keys.iter().any(|digest| {
             self.expiries
                 .contains_key(digest)
         }) {
             Some(VpRefusal::Duplicate)
+        } else if unauthenticated && over_bucket_limit {
+            Some(VpRefusal::CallerLimit)
         } else if self.over_unauthenticated_cap(unauthenticated, keys.len(), limits)
             || !self.has_room(flow, keys.len(), limits.total)
         {
             Some(VpRefusal::TotalLimit)
-        } else if self.claims_of(holder) + keys.len() > limits.per_caller {
+        } else if over_bucket_limit {
             Some(VpRefusal::CallerLimit)
         } else {
             None
@@ -2063,13 +2091,17 @@ mod tests {
     }
 
     #[test]
-    fn the_unauthenticated_access_point_bucket_fits_in_the_access_point_reservation() {
+    fn one_unauthenticated_access_point_bucket_cannot_fill_the_unauthenticated_cap() {
         let limits = VpReplayLimits::default();
         let windows_per_record = usize::try_from(RECORD_SECS.div_ceil(BUCKET_WINDOW_SECS)).expect("a small count");
 
         assert!(
             limits.per_caller * windows_per_record <= FlowShare::AccessPoint.reserved(limits.total),
             "the records one bucket can hold live at once stay within the Access Point reservation"
+        );
+        assert!(
+            limits.bucket_limit(true) * windows_per_record < limits.unauthenticated_access_point_cap(),
+            "the records one unauthenticated bucket can hold live at once stay below the cap"
         );
         limits
             .validate()
@@ -2171,7 +2203,7 @@ mod tests {
     #[tokio::test]
     async fn presentations_from_minted_holders_share_one_unauthenticated_bucket() {
         let _store = own_store();
-        let _record = use_limits_on_this_thread(VpReplayLimits { total: 100, per_caller: 3 });
+        let _record = use_limits_on_this_thread(VpReplayLimits { total: 1_000, per_caller: 3 });
         let admit_from = |holder: String, flow: &'static str, bucket: ClaimBucket| async move {
             admit(flow, &fresh_presented(&holder), &bucket).await
         };
@@ -2340,9 +2372,53 @@ mod tests {
         );
         assert_eq!(
             claim_as(&replay, FLOW_ACCESS_POINT, &[key(12)], &ClaimBucket::Unauthenticated, NOW).await,
-            Err(VpRefusal::TotalLimit)
+            Err(VpRefusal::CallerLimit),
+            "a bucket at its own limit of a tenth of the cap is refused before the cap"
+        );
+        assert_eq!(
+            claim_as(&replay, FLOW_ACCESS_POINT, &[key(13)], &ClaimBucket::UnauthenticatedAt("surface-1".into()), NOW)
+                .await,
+            Err(VpRefusal::CallerLimit)
         );
         assert_eq!((records_of(&replay, FLOW_ACCESS_POINT), unauthenticated_records(&replay)), (10, 10));
+    }
+
+    #[tokio::test]
+    async fn one_flooded_surface_stops_at_its_own_unauthenticated_limit_and_leaves_the_cap_room() {
+        let _store = own_store();
+        let replay = replay(1_000, 1_000);
+        let flooded = ClaimBucket::UnauthenticatedAt("surface-a".into());
+
+        for byte in 1..=10u8 {
+            assert_eq!(
+                claim_as(&replay, FLOW_ACCESS_POINT, &[key(byte)], &flooded, NOW).await,
+                Ok(vec![[byte; 32]]),
+                "claim {byte} within a tenth of the cap of 100"
+            );
+        }
+        assert_eq!(
+            claim_as(&replay, FLOW_ACCESS_POINT, &[key(11)], &flooded, NOW).await,
+            Err(VpRefusal::CallerLimit),
+            "the flooded surface is refused on its own"
+        );
+        assert_eq!(VpRefusal::CallerLimit.retry_after(), Some(BUCKET_WINDOW_SECS));
+        assert_eq!(
+            claim_as(&replay, FLOW_ACCESS_POINT, &[key(12)], &ClaimBucket::UnauthenticatedAt("surface-b".into()), NOW)
+                .await,
+            Ok(vec![[12; 32]]),
+            "another surface's anonymous caller is admitted"
+        );
+        let many: Vec<VpReplayKey> = (20..32u8).map(key).collect();
+        assert_eq!(
+            claim_as(&replay, FLOW_ACCESS_POINT, &many, &ClaimBucket::Caller("surface-a\0api-key:agent".into()), NOW)
+                .await
+                .map(|keys| keys.len()),
+            Ok(12),
+            "an authenticated caller keeps the per-caller limit"
+        );
+        assert_eq!(unauthenticated_records(&replay), 11);
+        assert_eq!(VpReplayLimits::default().bucket_limit(true), 2_500);
+        assert_eq!(VpReplayLimits::default().bucket_limit(false), 25_000);
     }
 
     #[tokio::test]

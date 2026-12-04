@@ -533,7 +533,12 @@ for a separate capacity or IAM boundary. Their limits are counted per node and s
 reserved for Access Points and a tenth each for Fabric requests, Fabric answers and the token
 exchange, the rest shared, and `max_per_caller` (default 25,000, 1 to a tenth of `max_records`)
 per authenticated caller (on each surface at an Access Point; the paired gateway on Fabric, its
-requests and its answers each counted apart; one shared count per flow for callers without one, on each surface at an Access Point and node-wide elsewhere) within 420 seconds. A value
+requests and its answers each counted apart; one shared count per flow for callers without one,
+node-wide on Fabric and the token exchange) within 420 seconds. At an Access Point, callers
+without an authenticated identity share one count per surface of the smaller of
+`max_per_caller` and `max_records / 100` (2,500 by default, `429` past it), and their records on
+all surfaces together are capped at `max_records / 10` (25,000 by default, half the Access Point
+reservation, `503` `limit_total` past it), which never takes room from the shared part. A value
 out of range, or an unknown key, stops the gateway from starting. Raise `max_per_caller` for a
 paired gateway whose requests or answers carry more than about 60 presentation proofs a second,
 and raise `max_records` with it (at least 10 × `max_per_caller`): an answer over it is refused
