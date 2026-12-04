@@ -90,6 +90,7 @@ pub struct TargetFixture {
     pub endpoint: String,
     pub auth: Option<Value>,
     pub mirror: Option<Value>,
+    pub retry: Option<Value>,
     pub response_auth: Option<Value>,
     pub mcp_proxy_id: Option<String>,
     pub a2a_proxy_id: Option<String>,
@@ -109,6 +110,7 @@ impl Default for TargetFixture {
             endpoint: "".to_string(),
             auth: None,
             mirror: None,
+            retry: None,
             response_auth: None,
             mcp_proxy_id: None,
             a2a_proxy_id: None,
@@ -158,6 +160,7 @@ impl AgentSurfaceFixture {
                 endpoint: target_endpoint.into(),
                 auth: None,
                 mirror: None,
+                retry: None,
                 response_auth: None,
                 mcp_proxy_id: None,
                 a2a_proxy_id: None,
@@ -276,6 +279,14 @@ impl AgentSurfaceFixture {
         target_auth: Value,
     ) -> Self {
         self.target.auth = Some(target_auth);
+        self
+    }
+
+    pub fn with_retry(
+        mut self,
+        retry: Value,
+    ) -> Self {
+        self.target.retry = Some(retry);
         self
     }
 
@@ -520,7 +531,10 @@ impl AgentSurfaceFixture {
             target["auth"] = auth.clone();
         }
         if let Some(mirror) = &self.target.mirror {
-            target["networking"] = json!({ "mirror": mirror });
+            target["networking"]["mirror"] = mirror.clone();
+        }
+        if let Some(retry) = &self.target.retry {
+            target["networking"]["retry"] = retry.clone();
         }
         if let Some(response_auth) = &self.target.response_auth {
             target["response_auth"] = response_auth.clone();
@@ -687,6 +701,7 @@ impl Default for AgentSurfaceFixture {
                 endpoint: "".to_string(),
                 auth: None,
                 mirror: None,
+                retry: None,
                 response_auth: None,
                 mcp_proxy_id: None,
                 a2a_proxy_id: None,

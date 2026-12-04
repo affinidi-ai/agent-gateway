@@ -562,6 +562,78 @@ pub async fn managed_agent_received_forwarded_request_with_presentation_addresse
     );
 }
 
+#[then(expr = "managed agent {string} received {int} forwarded requests carrying different identity presentations")]
+pub async fn managed_agent_received_requests_with_different_presentations(
+    world: &mut G2gWorld,
+    target_name: String,
+    count: usize,
+) {
+    world
+        .topology
+        .actors
+        .expect_target_kind(&target_name, TargetActorKind::ManagedAgent);
+    let messages = forwarded_messages_for(world, &target_name).await;
+    assert_eq!(
+        messages.len(),
+        count,
+        "managed agent '{target_name}' should receive {count} forwarded messages, got {}",
+        messages.len()
+    );
+    let presentations: std::collections::HashSet<String> = messages
+        .iter()
+        .map(|message| {
+            let body = message.json_body();
+            let proof = crate::bdd_support::json_rpc::IdentityBindingProof::from_forwarded_a2a_body(&body)
+                .unwrap_or_else(|| {
+                    panic!("managed agent '{target_name}' should receive an identity proof, got body: {body}")
+                });
+            proof.proof["verifiablePresentation"].to_string()
+        })
+        .collect();
+    assert_eq!(
+        presentations.len(),
+        count,
+        "managed agent '{target_name}' should receive a different identity presentation on each request, got {presentations:?}"
+    );
+}
+
+#[then(expr = "managed agent {string} received the forwarded request carrying no identity presentation")]
+pub async fn managed_agent_received_forwarded_request_with_no_identity_presentation(
+    world: &mut G2gWorld,
+    target_name: String,
+) {
+    world
+        .topology
+        .actors
+        .expect_target_kind(&target_name, TargetActorKind::ManagedAgent);
+    let messages = forwarded_messages_for(world, &target_name).await;
+    assert_eq!(
+        messages.len(),
+        1,
+        "managed agent '{target_name}' should receive exactly one forwarded message (discovery card fetches excluded), got {}; caller_status={:?}; caller_body={:?}",
+        messages.len(),
+        world.response_status,
+        world.response_body
+    );
+    let body = messages[0].json_body();
+    assert_eq!(
+        crate::bdd_support::json_rpc::IdentityBindingProof::from_forwarded_a2a_body(&body),
+        None,
+        "managed agent '{target_name}' should receive no identity presentation, got body: {body}"
+    );
+    let text = body.to_string();
+    for copied in world
+        .obtained_identity_proofs
+        .values()
+    {
+        let presentation = copied.proof["verifiablePresentation"].to_string();
+        assert!(
+            !text.contains(presentation.trim_matches('"')),
+            "managed agent '{target_name}' should receive no identity presentation the caller copied, got body: {body}"
+        );
+    }
+}
+
 fn identity_field_value_from_subject<'a>(
     subject: &'a Value,
     field: &str,
@@ -982,8 +1054,9 @@ fn audited_identity_binding_failure(reason: &str) -> (&'static str, Option<&'sta
         "no identity presentation was sent" => ("absent", None),
         "its identity presentation failed verification" => ("invalid", None),
         "its identity presentation is addressed to another Connection Point" => {
-            ("invalid", Some("VP is not addressed to this gateway"))
+            ("invalid", Some("the presentation names another receiver"))
         }
+        "its identity presentation names no receiver" => ("invalid", Some("the presentation names no receiver")),
         "its issuer is not trusted on that connection" => ("untrusted", None),
         other => panic!("no audited outcome for the identity binding failure '{other}'"),
     }

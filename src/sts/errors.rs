@@ -40,6 +40,14 @@ pub enum StsError {
     /// Internal failure (signing, storage). Rendered as a generic server error.
     #[error("server_error: {0}")]
     ServerError(String),
+    /// The request cannot be served now; the client may retry later (`503`),
+    /// after the given seconds when set.
+    #[error("temporarily_unavailable: {0}")]
+    TemporarilyUnavailable(String, Option<u64>),
+    /// The client is over a limit; it may retry later (`429`), after the given
+    /// seconds when set.
+    #[error("temporarily_unavailable: {0}")]
+    TooManyRequests(String, Option<u64>),
 }
 
 impl StsError {
@@ -54,16 +62,28 @@ impl StsError {
             Self::UnsupportedGrantType(_) => "unsupported_grant_type",
             Self::InvalidTarget(_) => "invalid_target",
             Self::ServerError(_) => "server_error",
+            Self::TemporarilyUnavailable(..) | Self::TooManyRequests(..) => "temporarily_unavailable",
         }
     }
 
     /// The HTTP status for this error. `invalid_client` is 401 (RFC 6749 §5.2);
-    /// `server_error` is 500; everything else is 400.
+    /// `server_error` is 500; `temporarily_unavailable` is 503, or 429 for a
+    /// client over a limit; everything else is 400.
     pub fn http_status(&self) -> StatusCode {
         match self {
             Self::InvalidClient(_) => StatusCode::UNAUTHORIZED,
             Self::ServerError(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::TemporarilyUnavailable(..) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::TooManyRequests(..) => StatusCode::TOO_MANY_REQUESTS,
             _ => StatusCode::BAD_REQUEST,
+        }
+    }
+
+    /// The `Retry-After` seconds the response carries, if any.
+    pub fn retry_after(&self) -> Option<u64> {
+        match self {
+            Self::TemporarilyUnavailable(_, seconds) | Self::TooManyRequests(_, seconds) => *seconds,
+            _ => None,
         }
     }
 
@@ -78,7 +98,9 @@ impl StsError {
             | Self::UnsupportedGrantType(m)
             | Self::InvalidTarget(m)
             | Self::UnsupportedTokenType(m)
-            | Self::ServerError(m) => m.clone(),
+            | Self::ServerError(m)
+            | Self::TemporarilyUnavailable(m, _)
+            | Self::TooManyRequests(m, _) => m.clone(),
         }
     }
 
@@ -120,9 +142,11 @@ impl IntoResponse for StsError {
         }
         let body = OAuthErrorBody::from(&self);
         let mut response = (self.http_status(), Json(body)).into_response();
-        response
-            .headers_mut()
-            .insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
+        let headers = response.headers_mut();
+        headers.insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
+        if let Some(seconds) = self.retry_after() {
+            headers.insert(header::RETRY_AFTER, header::HeaderValue::from(seconds));
+        }
         response
     }
 }
@@ -174,6 +198,23 @@ mod tests {
                 .is_none(),
             "empty description must be omitted"
         );
+    }
+
+    #[test]
+    fn a_retry_after_is_sent_only_when_the_error_carries_one() {
+        let limited = StsError::TooManyRequests("x".into(), Some(420)).into_response();
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(limited.headers()[header::RETRY_AFTER], "420");
+
+        for error in [StsError::TemporarilyUnavailable("x".into(), None), StsError::InvalidGrant("x".into())] {
+            assert!(
+                error
+                    .into_response()
+                    .headers()
+                    .get(header::RETRY_AFTER)
+                    .is_none()
+            );
+        }
     }
 
     #[test]

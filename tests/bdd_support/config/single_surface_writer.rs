@@ -342,6 +342,9 @@ fn write_single_surface_config_inner(
         surface_fixture = surface_fixture
             .with_mirror(serde_json::json!({ "endpoint": endpoint, "percentage": 100, "wait_for_response": true }));
     }
+    if let Some(retry) = &surface_config.target_retry {
+        surface_fixture = surface_fixture.with_retry(retry.clone());
+    }
     for auth in surface_config
         .source_auth
         .iter()

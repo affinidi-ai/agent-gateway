@@ -13,8 +13,9 @@ results in `result._meta`, with `io.affinidi.fabric/*` aliases; A2A URL keys and
 existing legacy writer locations remain unchanged in compatibility mode.
 `src/mcp/meta.rs` owns canonical-first reads, explicit top-level compatibility,
 conflict/malformed-container checks, and protected operator keys. Presented MCP
-proofs are verified once at admission on direct, Transit Point, and Fabric
-receive paths; on Fabric receive the issuer must be one of the sending
+proofs are verified once at admission on direct and Fabric receive paths; an MCP
+Transit Point checks none, passing them on to an `http(s)` destination and
+removing them before a `fabric://` hop; on Fabric receive the issuer must be one of the sending
 connection's issuers (see Peer issuer DIDs). Invalid proofs fail closed; policy
 extraction alone never establishes verification. PUT omission retains the stored
 preference; PATCH null removes it. No preference enables modern processing. See

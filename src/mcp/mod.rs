@@ -44,11 +44,6 @@ pub use handler::{
     is_mcp_request, is_tools_call_request, is_tools_list_request, json_rpc_request_id, policy_refusal_answer,
     policy_refusal_message,
 };
-// inject_identity_credential_mcp is currently unused but retained for future
-// outbound MCP identity signing support.
-#[allow(unused_imports)]
-pub use identity::inject_identity_credential_mcp;
-
 #[cfg(feature = "didwebvh")]
 pub use identity::inject_didwebvh_identity_mcp;
 

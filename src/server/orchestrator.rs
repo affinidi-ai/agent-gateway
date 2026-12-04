@@ -1010,9 +1010,18 @@ pub async fn run_axum_proxy(
         );
     }
     crate::config::network::warn_about_unparsed_external_urls(&network_config.listeners);
+    crate::config::network::warn_about_missing_inbound_external_urls(&network_config.listeners);
 
     network_config
         .sts
+        .validate()
+        .map_err(|e| anyhow::anyhow!("Configuration validation failed: {e}"))?;
+    network_config
+        .presentation_replay
+        .validate()
+        .map_err(|e| anyhow::anyhow!("Configuration validation failed: {e}"))?;
+    network_config
+        .presentation_replay_store
         .validate()
         .map_err(|e| anyhow::anyhow!("Configuration validation failed: {e}"))?;
     {
@@ -1024,8 +1033,14 @@ pub async fn run_axum_proxy(
                 .as_ref()
                 .map(|continuations| &continuations.storage),
         )?;
-        let dynamodb = match config {
-            crate::storage::single_use::SingleUseStoreConfig::Dynamodb { .. } => Some(
+        let presentation_table = match &network_config.presentation_replay_store {
+            crate::identity::ssi::vp_replay::PresentationReplayStore::Dynamodb { table } => Some(table),
+            crate::identity::ssi::vp_replay::PresentationReplayStore::SingleUse {} => None,
+        };
+        let dynamodb = if presentation_table.is_some()
+            || matches!(config, crate::storage::single_use::SingleUseStoreConfig::Dynamodb { .. })
+        {
+            Some(
                 crate::storage::dynamodb_generic_repository::build_dynamodb_client(
                     bootstrap_config
                         .aws_region
@@ -1035,17 +1050,31 @@ pub async fn run_axum_proxy(
                         .as_deref(),
                 )
                 .await?,
-            ),
-            crate::storage::single_use::SingleUseStoreConfig::Disk {} => None,
+            )
+        } else {
+            None
         };
         let dir = crate::storage::single_use::journal_dir(&bootstrap_config.storage_paths);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs();
         crate::storage::single_use::install(
-            crate::storage::single_use::SingleUseStore::open(config, &dir, dynamodb, now).await?,
+            crate::storage::single_use::SingleUseStore::open(config, &dir, dynamodb.clone(), now).await?,
         )?;
         info!(path = ?dir, store = ?config, "✓ Single-use store opened");
+        let presentation_store = match presentation_table {
+            Some(table) => Some(
+                crate::storage::single_use::SingleUseStore::open(
+                    &crate::storage::single_use::SingleUseStoreConfig::Dynamodb { table: table.clone() },
+                    &dir,
+                    dynamodb,
+                    now,
+                )
+                .await?,
+            ),
+            None => None,
+        };
+        crate::identity::ssi::vp_replay::install(network_config.presentation_replay, presentation_store);
     }
 
     // Initialize settings store and load settings from disk
@@ -1177,15 +1206,6 @@ pub async fn run_axum_proxy(
         .await?,
     );
 
-    let vp_challenge_storage_path = PathBuf::from(
-        &bootstrap_config
-            .storage_paths
-            .identities,
-    )
-    .join("vp_challenges");
-    let vp_challenge_store: Arc<dyn crate::identity::VpChallengeStore> =
-        Arc::new(crate::identity::FilesystemVpChallengeStore::new(&vp_challenge_storage_path).await?);
-
     let vc_issuer = Some(Arc::new(
         crate::identity::VCIssuer::new(
             &bootstrap_config
@@ -1193,7 +1213,6 @@ pub async fn run_axum_proxy(
                 .vc_keys,
             &network_config.did.domain,
             identity_store,
-            vp_challenge_store,
             None,
             None,
         )
@@ -5902,7 +5921,6 @@ mod tests {
             keys.path(),
             "example.com",
             std::sync::Arc::new(crate::identity::test_helpers::MockIdentityStore::new()),
-            std::sync::Arc::new(crate::identity::test_helpers::MockVpChallengeStore::new()),
             None,
             None,
         )

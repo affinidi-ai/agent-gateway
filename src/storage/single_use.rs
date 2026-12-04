@@ -47,10 +47,12 @@ pub enum Namespace {
     McpIdJag,
     FabricEnvelope,
     VoidedEvidence,
+    AgentPresentation,
 }
 
 impl Namespace {
-    const ALL: [Self; 4] = [Self::IdJag, Self::McpIdJag, Self::FabricEnvelope, Self::VoidedEvidence];
+    const ALL: [Self; 5] =
+        [Self::IdJag, Self::McpIdJag, Self::FabricEnvelope, Self::VoidedEvidence, Self::AgentPresentation];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -58,6 +60,7 @@ impl Namespace {
             Self::McpIdJag => "mcp-id-jag",
             Self::FabricEnvelope => "fabric-envelope",
             Self::VoidedEvidence => "voided-evidence",
+            Self::AgentPresentation => "agent-presentation",
         }
     }
 
@@ -67,6 +70,7 @@ impl Namespace {
             Self::McpIdJag => "SingleUseMcpIdJag",
             Self::FabricEnvelope => "SingleUseFabricEnvelope",
             Self::VoidedEvidence => "SingleUseVoidedEvidence",
+            Self::AgentPresentation => "SingleUseAgentPresentation",
         }
     }
 }

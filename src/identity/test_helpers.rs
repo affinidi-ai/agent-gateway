@@ -10,7 +10,6 @@ use tokio::sync::RwLock;
 use super::filesystem::{AgentIdentityRecord, IdentityOrigin, ManagedIdentitySource};
 use super::store::IdentityStore;
 use super::vc_issuer::VCIssuer;
-use super::vp_challenge_store::{VpChallengeRecord, VpChallengeStore};
 
 pub fn test_signing_key() -> ssi::jwk::JWK {
     ssi::jwk::JWK::generate_ed25519().expect("generate Ed25519 test key")
@@ -38,16 +37,9 @@ pub async fn test_vc_issuer_without_assertion_multikey() -> (VCIssuer, tempfile:
     let dir = temp_dir.path();
     seed_did_web_gateway_without_assertion_multikey(dir).await;
 
-    let issuer = VCIssuer::new(
-        dir,
-        "example.com",
-        Arc::new(MockIdentityStore::new()),
-        Arc::new(MockVpChallengeStore::new()),
-        None,
-        None,
-    )
-    .await
-    .expect("VCIssuer::new failed");
+    let issuer = VCIssuer::new(dir, "example.com", Arc::new(MockIdentityStore::new()), None, None)
+        .await
+        .expect("VCIssuer::new failed");
     (issuer, temp_dir)
 }
 
@@ -79,7 +71,7 @@ pub async fn seed_did_web_gateway(
     let x25519 = Secret::generate_x25519(Some(&format!("{did}#key-x25519-1")), None).unwrap();
     let p256 = Secret::generate_p256(Some(&format!("{did}#key-p256-1")), None).unwrap();
 
-    let config = serde_json::json!({"proxy_did": did, "signing_key": signing_key, "is_vp_challenge_required": false});
+    let config = serde_json::json!({"proxy_did": did, "signing_key": signing_key});
     write_secret_file(&dir.join("issuer_config.json"), &config.to_string())
         .await
         .unwrap();
@@ -111,8 +103,7 @@ pub async fn test_vc_issuer_with(identity_store: Arc<dyn IdentityStore>) -> (VCI
         .await
         .expect("init_shared_resolver failed");
     let temp_dir = tempfile::tempdir().unwrap();
-    let vp_challenge_store = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
-    let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, vp_challenge_store, None, None)
+    let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, None, None)
         .await
         .expect("VCIssuer::new failed");
     (issuer, temp_dir)
@@ -467,57 +458,6 @@ impl IdentityStore for FailingIdentityStore {
     }
 }
 
-pub struct MockVpChallengeStore {
-    records: Arc<RwLock<HashMap<String, VpChallengeRecord>>>,
-}
-
-impl MockVpChallengeStore {
-    pub fn new() -> Self {
-        Self {
-            records: Arc::new(RwLock::new(HashMap::new())),
-        }
-    }
-}
-
-#[async_trait]
-impl VpChallengeStore for MockVpChallengeStore {
-    async fn find_by_challenge(
-        &self,
-        challenge: &str,
-    ) -> Result<Option<VpChallengeRecord>> {
-        let records = self.records.read().await;
-        Ok(records
-            .get(challenge)
-            .cloned())
-    }
-
-    async fn store(
-        &self,
-        record: VpChallengeRecord,
-    ) -> Result<()> {
-        let mut records = self.records.write().await;
-        records.insert(record.challenge.clone(), record);
-        Ok(())
-    }
-
-    async fn list_all(&self) -> Result<Vec<VpChallengeRecord>> {
-        let records = self.records.read().await;
-        Ok(records
-            .values()
-            .cloned()
-            .collect())
-    }
-
-    async fn delete(
-        &self,
-        challenge: &str,
-    ) -> Result<()> {
-        let mut records = self.records.write().await;
-        records.remove(challenge);
-        Ok(())
-    }
-}
-
 /// An agent identity presentation signed offline with did:peer keys: one key
 /// issues the identity VC as `issuer_did`, another signs the VP as
 /// `holder_did`. `issuer` is a `VCIssuer` that verifies it without network
@@ -531,23 +471,41 @@ pub struct SignedAgentPresentation {
 }
 
 pub async fn signed_agent_presentation() -> SignedAgentPresentation {
-    signed_agent_presentation_about(None, None).await
+    signed_agent_presentation_about(None, PresentationDomain::None, None).await
 }
 
 /// A [`signed_agent_presentation`] whose credential names `subject_did`
 /// instead of the presentation's holder.
 pub async fn signed_agent_presentation_for_another_subject(subject_did: &str) -> SignedAgentPresentation {
-    signed_agent_presentation_about(Some(subject_did), None).await
+    signed_agent_presentation_about(Some(subject_did), PresentationDomain::None, None).await
 }
 
 /// A [`signed_agent_presentation`] whose proof names `domain` as its audience.
 pub async fn signed_agent_presentation_bound_to(domain: &str) -> SignedAgentPresentation {
-    signed_agent_presentation_about(None, Some(domain)).await
+    signed_agent_presentation_about(None, PresentationDomain::Named(domain), None).await
+}
+
+/// A [`signed_agent_presentation`] whose proof names the DID of the gateway
+/// `issuer` that verifies it.
+pub async fn signed_agent_presentation_bound_to_its_gateway() -> SignedAgentPresentation {
+    signed_agent_presentation_about(None, PresentationDomain::Gateway, None).await
+}
+
+/// A [`signed_agent_presentation`] whose proof carries `challenge`.
+pub async fn signed_agent_presentation_with_challenge(challenge: &str) -> SignedAgentPresentation {
+    signed_agent_presentation_about(None, PresentationDomain::None, Some(challenge)).await
+}
+
+enum PresentationDomain<'a> {
+    None,
+    Named(&'a str),
+    Gateway,
 }
 
 async fn signed_agent_presentation_about(
     subject_did: Option<&str>,
-    domain: Option<&str>,
+    domain: PresentationDomain<'_>,
+    challenge: Option<&str>,
 ) -> SignedAgentPresentation {
     use crate::identity::ssi::vc_issuer::{AgentIdentity, IssueVcPayload, LocalVcIssuer, LocalVcSigner, VcIssuer};
     use crate::identity::ssi::vp_issuer::{Credentials, LocalVpIssuer, LocalVpSigner, VpIssuer, VpIssuerPayload};
@@ -561,11 +519,20 @@ async fn signed_agent_presentation_about(
     let issuer_did = peer(&signing_key);
     let holder_key = ssi::jwk::JWK::generate_ed25519().unwrap();
     let holder_did = peer(&holder_key);
+    let (issuer, _temporary) = test_vc_issuer().await;
+    let gateway_did = issuer
+        .get_issuer_did()
+        .await
+        .unwrap();
+    let domain = match domain {
+        PresentationDomain::None => None,
+        PresentationDomain::Named(domain) => Some(domain),
+        PresentationDomain::Gateway => Some(gateway_did.as_str()),
+    };
     let config = Arc::new(RwLock::new(crate::identity::VCIssuerConfig {
         storage_path: Default::default(),
         proxy_did: issuer_did.clone(),
         signing_key,
-        is_vp_challenge_required: false,
     }));
     let signer = Arc::new(LocalVcSigner::new(config.clone()));
     let credential = LocalVcIssuer::new(config, signer)
@@ -582,13 +549,12 @@ async fn signed_agent_presentation_about(
             holder_key: Some(Cow::Owned(holder_key)),
             holder_did: Cow::Borrowed(&holder_did),
             verifiable_credentials: Cow::Owned(vec![credential]),
-            challenge: None,
+            challenge: challenge.map(Cow::Borrowed),
             domain: domain.map(Cow::Borrowed),
             proof_purpose: ssi::verification_methods::ProofPurpose::Assertion,
         }))
         .await
         .unwrap();
-    let (issuer, _temporary) = test_vc_issuer().await;
     SignedAgentPresentation {
         issuer_did,
         holder_did,
@@ -596,6 +562,52 @@ async fn signed_agent_presentation_about(
         issuer: Arc::new(issuer),
         _temporary,
     }
+}
+
+/// The proof `domain` of every presentation in `value`, read inside the JSON
+/// text a `verifiablePresentation` carries; `None` for a proof without one.
+pub fn presentation_domains(value: &serde_json::Value) -> Vec<Option<String>> {
+    presentation_proof_fields(value, "domain")
+}
+
+/// The proof `proofValue` of every presentation in `value`, found as
+/// [`presentation_domains`] finds the domains.
+pub fn presentation_proof_values(value: &serde_json::Value) -> Vec<Option<String>> {
+    presentation_proof_fields(value, "proofValue")
+}
+
+fn presentation_proof_fields(
+    value: &serde_json::Value,
+    field: &str,
+) -> Vec<Option<String>> {
+    let mut found = Vec::new();
+    match value {
+        serde_json::Value::String(text) => {
+            if let Ok(decoded @ serde_json::Value::Object(_)) = serde_json::from_str::<serde_json::Value>(text) {
+                found.extend(presentation_proof_fields(&decoded, field));
+            }
+        }
+        serde_json::Value::Array(values) => values
+            .iter()
+            .for_each(|value| found.extend(presentation_proof_fields(value, field))),
+        serde_json::Value::Object(map) => {
+            if map.contains_key("verifiableCredential")
+                && let Some(proof) = map.get("proof")
+            {
+                found.push(
+                    proof
+                        .get(field)
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string),
+                );
+            }
+            map.iter()
+                .filter(|(key, _)| key.as_str() != "verifiableCredential")
+                .for_each(|(_, value)| found.extend(presentation_proof_fields(value, field)));
+        }
+        _ => {}
+    }
+    found
 }
 
 /// Installs on `issuer` a key directory where the surface `surface_id` signs
