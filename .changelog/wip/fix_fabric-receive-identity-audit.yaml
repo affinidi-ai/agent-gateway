@@ -31,10 +31,18 @@ changes:
   removed: []
   security:
     - timestamp: '2026-12-04T12:00:00Z'
+      title: Reject a Fabric presentation the receiving gateway cannot verify
+      description: >-
+        A gateway with no VC issuer configured skipped an identity presentation it received over
+        Fabric, so a raw identity extension beside it still gave the caller a payload-derived
+        identity. Such a presentation now counts as failed: the request carries no caller
+        identity and is recorded as identity_binding_failed.
+    - timestamp: '2026-12-04T12:00:00Z'
       title: Cap the diagnostic of every failed identity binding record at 256 characters
       description: >-
         identity_binding_failed records kept the verifier's diagnostic in full on requests,
         although it can carry text from the caller's presentation; only records on a Fabric
         answer were capped. Every record now keeps at most its first 256 characters, and the
-        identity binding warning logs are capped the same way.
+        identity binding warning logs, on the direct path and over Fabric, are capped the same
+        way.
   breaking: []

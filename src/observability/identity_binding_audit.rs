@@ -543,6 +543,35 @@ mod tests {
     }
 
     #[test]
+    fn an_invalid_event_logs_at_most_256_characters_of_its_detail() {
+        let empty: Vec<String> = Vec::new();
+        let detail = "é".repeat(400);
+        let captured = capture(|| {
+            record_identity_binding(IdentityBindingAuditEvent {
+                surface_id: "surface-long",
+                outcome: IdentityBindingOutcome::Invalid,
+                agent_did: None,
+                issuer_gateway: None,
+                target: None,
+                transit_point: None,
+                user_hash: None,
+                assurance: None,
+                delegated: false,
+                caller_field_names: &empty,
+                error_detail: Some(&detail),
+            });
+        });
+
+        let ev = captured
+            .iter()
+            .find(|e| field(e, "surface_id") == Some("surface-long"))
+            .expect("identity binding audit event not captured");
+        let logged = field(ev, "error_detail").expect("the detail is logged");
+        assert_eq!(logged.chars().count(), 256);
+        assert!(detail.starts_with(logged));
+    }
+
+    #[test]
     fn chained_credential_changes_assurance_to_caller_credential_chained() {
         let caller_fields = vec!["sub".to_string()];
         let captured = capture(|| {

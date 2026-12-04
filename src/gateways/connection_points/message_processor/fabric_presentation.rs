@@ -1,8 +1,40 @@
 //! The identity presentation a request received over Fabric carries: checked
 //! once, and recorded in the VP Audit Log whether or not a surface policy runs.
 
-use super::require_peer_issuer;
 use crate::{channel_info, channel_warn};
+
+/// An identity presentation is attributed to the sending gateway only when its
+/// issuer is one of that connection's issuers: the peer's attested issuer DID
+/// or an issuer DID the operator trusts for the connection.
+fn issuer_matches_peer(
+    issuer_did: Option<&str>,
+    peer_issuers: &crate::gateways::types::PeerIssuers,
+) -> bool {
+    issuer_did.is_some_and(|issuer| peer_issuers.accepts(issuer))
+}
+
+fn require_peer_issuer(
+    verified: crate::identity::VerifiedAgentPresentation,
+    peer_issuers: &crate::gateways::types::PeerIssuers,
+) -> anyhow::Result<crate::identity::VerifiedAgentPresentation> {
+    if issuer_matches_peer(verified.issuer_did.as_deref(), peer_issuers) {
+        Ok(verified)
+    } else {
+        // Name the remedy, not just the mismatch. The overwhelmingly common
+        // cause is a peer that moved its issuer DID — to a trust agent, say —
+        // after this connection recorded the old one. The attested issuer is
+        // deliberately not settable through the API, so an operator who does
+        // not know about re-attestation sees every request from that peer fail
+        // with nothing pointing at the cure.
+        anyhow::bail!(
+            "identity presentation issuer {:?} is not an issuer of the sending connection \
+             {peer_issuers}; if the peer has moved its issuer DID, re-attest the connection \
+             (DELETE then POST /v1/gateways/{{id}}/issuer), or add the new issuer with \
+             POST /v1/gateways/{{id}}/trusted-issuers",
+            verified.issuer_did
+        )
+    }
+}
 
 /// The identity presentation a Fabric request carried, checked once: the
 /// outcome the caller's identity, `input.identity_binding` and the VP Audit Log
@@ -193,6 +225,55 @@ mod tests {
             trusted: Vec::new(),
             require_addressed_presentations: false,
         }
+    }
+
+    const PEER_ISSUER: &str = "did:web:peer.example";
+
+    fn peer_issuers(trusted: &[&str]) -> crate::gateways::types::PeerIssuers {
+        crate::gateways::types::PeerIssuers {
+            attested: Some(PEER_ISSUER.to_string()),
+            trusted: trusted
+                .iter()
+                .map(|did| did.to_string())
+                .collect(),
+            require_addressed_presentations: false,
+        }
+    }
+
+    #[test]
+    fn identity_issued_by_the_sending_gateway_matches() {
+        assert!(issuer_matches_peer(Some(PEER_ISSUER), &peer_issuers(&[])));
+    }
+
+    #[test]
+    fn identity_without_issuer_does_not_match() {
+        assert!(!issuer_matches_peer(None, &peer_issuers(&[])));
+        assert!(!issuer_matches_peer(None, &peer_issuers(&["did:web:other.example"])));
+    }
+
+    #[test]
+    fn identity_issued_by_another_gateway_does_not_match() {
+        assert!(!issuer_matches_peer(Some("did:web:other.example"), &peer_issuers(&[])));
+    }
+
+    #[test]
+    fn identity_issued_by_an_issuer_trusted_for_the_connection_matches() {
+        let issuers = peer_issuers(&["did:web:other.example"]);
+
+        assert!(issuer_matches_peer(Some("did:web:other.example"), &issuers));
+        assert!(!issuer_matches_peer(Some("did:web:third.example"), &issuers));
+    }
+
+    #[test]
+    fn operator_trusted_issuer_matches_without_an_attested_issuer() {
+        let issuers = crate::gateways::types::PeerIssuers {
+            attested: None,
+            trusted: vec!["did:web:legacy.example".to_string()],
+            require_addressed_presentations: false,
+        };
+
+        assert!(issuer_matches_peer(Some("did:web:legacy.example"), &issuers));
+        assert!(!issuer_matches_peer(Some(PEER_ISSUER), &issuers));
     }
 
     fn identity_bindings(

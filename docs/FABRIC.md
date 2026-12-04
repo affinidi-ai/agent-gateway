@@ -386,9 +386,10 @@ ignored. The identity is instead computed from:
    a hash of its `agentIdentity`, `agentId`, `id`, or `agent_id` value.
 3. Failing that, a hash of the whole extension with its `did` removed.
 
-A gateway with no VC issuer configured cannot verify presentations at all. It skips them
-rather than rejecting them, so a raw identity extension beside one still yields a
-payload-derived identity.
+A gateway with no VC issuer configured cannot verify presentations at all. A presentation it
+receives over Fabric counts as rejected: a raw identity extension beside it yields no
+payload-derived identity, and an A2A or AP2 request that reaches the surface policy step has
+`identity_binding_failed` recorded.
 
 The direct A2A path applies the same no-fallback rule to payload identities: once a
 presented VP is rejected, a raw `agent-identity/v1` extension beside it yields no identity
