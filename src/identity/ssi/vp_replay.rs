@@ -1,5 +1,5 @@
 //! Single use of agent presentations. Each admitted presentation proof is
-//! recorded in this node's memory for [`RECORD_SECS`] from its claim, longer
+//! recorded in the single-use store for [`RECORD_SECS`] from its claim, longer
 //! than any proof verified at the claim stays valid, so the same proof is
 //! refused when it is presented again. Claims are bounded by a total limit,
 //! with a part of it reserved for each flow, and a per-caller limit counted
@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use super::verifier::VP_CLOCK_SKEW_SECONDS;
 use super::vp_issuer::VP_LIFETIME_MINUTES;
-use crate::storage::single_use;
+use crate::storage::single_use::{self, Namespace};
 
 /// How long a claim counts against its bucket's limit.
 pub(crate) const BUCKET_WINDOW_SECS: u64 = 420;
@@ -571,11 +571,17 @@ static REPLAY: OnceLock<VpReplay> = OnceLock::new();
 /// its expired records every [`PRUNE_INTERVAL`], so the published record count
 /// follows them without waiting for a claim. It is opened once, with `limits`;
 /// later calls keep it.
-pub fn install(limits: VpReplayLimits) {
+pub fn install(
+    limits: VpReplayLimits,
+    store: Option<single_use::SingleUseStore>,
+) {
     let mut opened = false;
     let replay = REPLAY.get_or_init(|| {
         opened = true;
-        VpReplay::new(limits)
+        match store {
+            Some(store) => VpReplay::with_store(limits, store),
+            None => VpReplay::new(limits),
+        }
     });
     if let (true, Ok(runtime)) = (opened, tokio::runtime::Handle::try_current()) {
         runtime.spawn(async move {
@@ -610,14 +616,18 @@ fn global() -> Option<&'static VpReplay> {
         .unwrap_or_else(|| Some(REPLAY.get_or_init(|| VpReplay::new(VpReplayLimits::default()))))
 }
 
-/// Makes admissions on this thread use an empty record with `limits` until the
-/// guard drops. A current-thread runtime, the `#[tokio::test]` default, runs its
+/// Makes admissions on this thread use an empty record with `limits`, and an
+/// empty single-use store the record keeps its proofs in, until the guard
+/// drops. A current-thread runtime, the `#[tokio::test]` default, runs its
 /// spawned tasks on the same thread, so they see it too. A release made after
 /// the guard drops, or on another thread, goes to the shared record.
 #[cfg(test)]
 pub(crate) fn use_limits_on_this_thread(limits: VpReplayLimits) -> ThreadReplayGuard {
+    let store = single_use::use_on_this_thread(Some(single_use::SingleUseStore::in_memory()));
     let replay: &'static VpReplay = Box::leak(Box::new(VpReplay::new(limits)));
-    use_on_this_thread(Some(replay))
+    let mut guard = use_on_this_thread(Some(replay));
+    guard.store = Some(store);
+    guard
 }
 
 /// Makes admissions on this thread find no record open until the guard drops.
@@ -629,12 +639,13 @@ pub(crate) fn use_no_record_on_this_thread() -> ThreadReplayGuard {
 #[cfg(test)]
 fn use_on_this_thread(replay: Option<&'static VpReplay>) -> ThreadReplayGuard {
     let previous = THREAD_REPLAY.with(|current| current.replace(Some(replay)));
-    ThreadReplayGuard { previous }
+    ThreadReplayGuard { previous, store: None }
 }
 
 #[cfg(test)]
 pub(crate) struct ThreadReplayGuard {
     previous: Option<Option<&'static VpReplay>>,
+    store: Option<single_use::ThreadStoreGuard>,
 }
 
 #[cfg(test)]
@@ -715,9 +726,41 @@ impl VpReplayLimits {
     }
 }
 
+/// `presentation_replay_store` in `gateway.json`: where the proofs of admitted
+/// presentations are recorded. `Embedded` uses the single-use store
+/// (`single_use_store`), `Dynamodb` a table of its own, as `sts.mcp_replay` does.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "backend", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PresentationReplayStore {
+    Embedded {},
+    Dynamodb { table: String },
+}
+
+impl Default for PresentationReplayStore {
+    fn default() -> Self {
+        Self::Embedded {}
+    }
+}
+
+impl PresentationReplayStore {
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        match self {
+            Self::Dynamodb { table } if !single_use::is_valid_table_name(table) => anyhow::bail!(
+                "presentation_replay_store.table must be a DynamoDB table name of 3 to 255 letters, digits, '_', '-' or '.'"
+            ),
+            _ => Ok(()),
+        }
+    }
+}
+
 pub struct VpReplay {
     limits: VpReplayLimits,
     budget: Mutex<Budget>,
+    own_store: Option<Arc<single_use::SingleUseStore>>,
 }
 
 impl VpReplay {
@@ -725,6 +768,26 @@ impl VpReplay {
         Self {
             limits,
             budget: Mutex::new(Budget::default()),
+            own_store: None,
+        }
+    }
+
+    /// The record that keeps its proofs in `store` instead of the process's
+    /// single-use store.
+    pub fn with_store(
+        limits: VpReplayLimits,
+        store: single_use::SingleUseStore,
+    ) -> Self {
+        Self {
+            own_store: Some(Arc::new(store)),
+            ..Self::new(limits)
+        }
+    }
+
+    fn store(&self) -> Result<Arc<single_use::SingleUseStore>, single_use::SingleUseError> {
+        match &self.own_store {
+            Some(store) => Ok(Arc::clone(store)),
+            None => single_use::global(),
         }
     }
 
@@ -773,8 +836,8 @@ impl VpReplay {
             tracing::error!("Refusing an agent presentation: its record expiry is out of range");
             return Err(VpRefusal::Unavailable);
         };
-        match single_use::global() {
-            Ok(store) if store.holds_journals().await => {}
+        let store = match self.store() {
+            Ok(store) if store.holds_journals().await => store,
             Ok(_) => {
                 tracing::error!("Refusing an agent presentation: the single-use store does not hold its journals");
                 return Err(VpRefusal::Unavailable);
@@ -783,9 +846,27 @@ impl VpReplay {
                 tracing::error!(%error, "Refusing an agent presentation: the single-use store is not open");
                 return Err(VpRefusal::Unavailable);
             }
-        }
+        };
         let bucket: [u8; 32] = Sha256::digest(bucket.as_bytes()).into();
         self.reserve(flow, &keys, &bucket, now, expires_at)?;
+        for (recorded, digest) in keys.iter().enumerate() {
+            let refusal = match store
+                .record_unique(Namespace::AgentPresentation, digest, expires_at, now)
+                .await
+            {
+                Ok(true) => continue,
+                Ok(false) => VpRefusal::Duplicate,
+                Err(error) => {
+                    tracing::error!(%error, "Refusing an agent presentation: its proof could not be recorded");
+                    VpRefusal::Unavailable
+                }
+            };
+            self.unreserve(&keys);
+            for digest in &keys[..recorded] {
+                store.forget_in_background(Namespace::AgentPresentation, digest);
+            }
+            return Err(refusal);
+        }
         Ok(VpAdmission { keys })
     }
 
@@ -796,6 +877,11 @@ impl VpReplay {
         admission: VpAdmission,
     ) {
         self.unreserve(&admission.keys);
+        if let Ok(store) = self.store() {
+            for digest in &admission.keys {
+                store.forget_in_background(Namespace::AgentPresentation, digest);
+            }
+        }
     }
 
     /// Drops every record expired at `now` and every claim whose window ended,
@@ -1116,6 +1202,165 @@ mod tests {
 
         assert_eq!(claim(&replay, &[key(1)], "did:example:a", NOW).await, Ok(vec![[1; 32]]));
         assert_eq!(claim(&replay, &[key(1)], "did:example:b", NOW + 1).await, Err(VpRefusal::Duplicate));
+    }
+
+    #[tokio::test]
+    async fn a_proof_recorded_by_another_node_sharing_the_store_is_refused() {
+        let _store = own_store();
+        let this_node = replay(10, 10);
+        let other_node = replay(10, 10);
+
+        assert_eq!(claim(&this_node, &[key(30)], "did:example:a", NOW).await, Ok(vec![[30; 32]]));
+
+        assert_eq!(claim(&other_node, &[key(30)], "did:example:a", NOW + 1).await, Err(VpRefusal::Duplicate));
+    }
+
+    async fn disk_record(
+        dir: &std::path::Path,
+        now: u64,
+    ) -> VpReplay {
+        let store = SingleUseStore::open(&single_use::SingleUseStoreConfig::Disk {}, dir, None, now)
+            .await
+            .expect("a disk store");
+        VpReplay::with_store(VpReplayLimits::default(), store)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_nodes_claiming_one_proof_at_once_admit_exactly_one() {
+        let store = Arc::new(single_use::SingleUseStore::in_memory());
+        let node = || {
+            Arc::new(VpReplay {
+                limits: VpReplayLimits::default(),
+                budget: Mutex::new(Budget::default()),
+                own_store: Some(Arc::clone(&store)),
+            })
+        };
+        let (first_node, second_node) = (node(), node());
+
+        for round in 0..50u8 {
+            let keys = [key(100 + round)];
+            let (first, second) = (Arc::clone(&first_node), Arc::clone(&second_node));
+            let first = tokio::spawn(async move {
+                first
+                    .claim_at(FLOW_ACCESS_POINT, &keys, "did:example:a", NOW)
+                    .await
+                    .map(|admission| admission.keys)
+            });
+            let second = tokio::spawn(async move {
+                second
+                    .claim_at(FLOW_ACCESS_POINT, &keys, "did:example:b", NOW)
+                    .await
+                    .map(|admission| admission.keys)
+            });
+
+            let mut outcomes = [first.await.unwrap(), second.await.unwrap()];
+            outcomes.sort_by_key(Result::is_err);
+            assert_eq!(outcomes, [Ok(vec![[100 + round; 32]]), Err(VpRefusal::Duplicate)], "round {round}");
+        }
+    }
+
+    #[tokio::test]
+    async fn two_simultaneous_claims_of_one_proof_admit_exactly_one() {
+        let _store = own_store();
+        let replay = replay(10, 10);
+
+        let keys = [key(60)];
+        let (first, second) = tokio::join!(
+            claim(&replay, &keys, "did:example:a", NOW),
+            claim(&replay, &keys, "did:example:b", NOW),
+        );
+
+        let mut outcomes = [first, second];
+        outcomes.sort_by_key(Result::is_err);
+        assert_eq!(outcomes, [Ok(vec![[60; 32]]), Err(VpRefusal::Duplicate)]);
+    }
+
+    #[tokio::test]
+    async fn a_proof_recorded_on_disk_is_refused_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = disk_record(dir.path(), NOW).await;
+        assert_eq!(claim(&before, &[key(50)], "did:example:a", NOW).await, Ok(vec![[50; 32]]));
+        drop(before);
+
+        let after = disk_record(dir.path(), NOW + 10).await;
+
+        assert_eq!(claim(&after, &[key(50)], "did:example:a", NOW + 10).await, Err(VpRefusal::Duplicate));
+        assert_eq!(
+            claim(&after, &[key(51)], "did:example:a", NOW + 10).await,
+            Ok(vec![[51; 32]]),
+            "a proof the first run never saw is admitted"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_standby_node_that_becomes_active_refuses_the_proofs_the_previous_active_node_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let active = disk_record(dir.path(), NOW).await;
+        assert_eq!(claim(&active, &[key(52)], "did:example:a", NOW).await, Ok(vec![[52; 32]]));
+        let standby = disk_record(dir.path(), NOW + 1).await;
+        assert_eq!(
+            claim(&standby, &[key(52)], "did:example:a", NOW + 1).await,
+            Err(VpRefusal::Unavailable),
+            "a node that does not hold the journals refuses every claim"
+        );
+
+        active
+            .store()
+            .expect("a store")
+            .step_down()
+            .await;
+        assert!(
+            standby
+                .store()
+                .expect("a store")
+                .take_over(NOW + 2)
+                .await
+                .expect("the journals are free")
+        );
+
+        assert_eq!(claim(&standby, &[key(52)], "did:example:a", NOW + 2).await, Err(VpRefusal::Duplicate));
+    }
+
+    #[tokio::test]
+    async fn a_released_claim_is_admitted_again_by_another_node_sharing_the_store() {
+        let _store = own_store();
+        let this_node = replay(10, 10);
+        let other_node = replay(10, 10);
+        let admission = this_node
+            .claim_at(FLOW_ACCESS_POINT, &[key(31)], "did:example:a", NOW)
+            .await
+            .expect("first use");
+
+        this_node.release(admission);
+
+        assert_eq!(claim(&other_node, &[key(31)], "did:example:a", NOW + 1).await, Ok(vec![[31; 32]]));
+    }
+
+    #[tokio::test]
+    async fn a_claim_the_store_cannot_record_is_refused_and_leaves_nothing_reserved() {
+        let replay = replay(10, 10);
+        {
+            let _store = use_on_this_thread(Some(SingleUseStore::failing()));
+            assert_eq!(claim(&replay, &[key(32)], "did:example:a", NOW).await, Err(VpRefusal::Unavailable));
+        }
+        let _store = own_store();
+
+        assert_eq!(claim(&replay, &[key(32)], "did:example:a", NOW).await, Ok(vec![[32; 32]]));
+    }
+
+    #[tokio::test]
+    async fn a_claim_of_several_proofs_with_one_already_recorded_leaves_none_recorded() {
+        let _store = own_store();
+        let this_node = replay(10, 10);
+        let other_node = replay(10, 10);
+        assert_eq!(claim(&this_node, &[key(34)], "did:example:a", NOW).await, Ok(vec![[34; 32]]));
+
+        assert_eq!(
+            claim(&other_node, &[key(33), key(34)], "did:example:a", NOW + 1).await,
+            Err(VpRefusal::Duplicate)
+        );
+
+        assert_eq!(claim(&other_node, &[key(33)], "did:example:a", NOW + 2).await, Ok(vec![[33; 32]]));
     }
 
     #[tokio::test]
@@ -1780,6 +2025,46 @@ mod tests {
             }
         );
         assert!(serde_json::from_value::<VpReplayLimits>(json!({"total": 1})).is_err(), "a misspelt key is refused");
+    }
+
+    #[test]
+    fn the_presentation_replay_store_reads_from_gateway_json_and_defaults_to_embedded() {
+        let unset: PresentationReplayStore = serde_json::from_value(json!({"backend": "embedded"})).unwrap();
+        let table: PresentationReplayStore =
+            serde_json::from_value(json!({"backend": "dynamodb", "table": "agent-replay"})).unwrap();
+
+        assert_eq!(unset, PresentationReplayStore::default());
+        assert!(unset.validate().is_ok());
+        assert_eq!(table, PresentationReplayStore::Dynamodb { table: "agent-replay".into() });
+        assert!(table.validate().is_ok());
+        assert!(serde_json::from_value::<PresentationReplayStore>(json!({"backend": "redis"})).is_err());
+        assert!(
+            serde_json::from_value::<PresentationReplayStore>(json!({"backend": "dynamodb"})).is_err(),
+            "a DynamoDB backend needs its table"
+        );
+        assert!(
+            PresentationReplayStore::Dynamodb { table: "no".into() }
+                .validate()
+                .is_err(),
+            "a table name under 3 characters is refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_record_with_a_store_of_its_own_keeps_its_proofs_there_and_not_in_the_process_store() {
+        let process_store = own_store();
+        let replay = VpReplay::with_store(VpReplayLimits::default(), SingleUseStore::in_memory());
+
+        assert_eq!(claim(&replay, &[key(40)], "did:example:a", NOW).await, Ok(vec![[40; 32]]));
+
+        assert_eq!(claim(&replay, &[key(40)], "did:example:a", NOW + 1).await, Err(VpRefusal::Duplicate));
+        assert!(
+            !single_use::global()
+                .expect("the thread's store")
+                .holds(Namespace::AgentPresentation, &[40; 32], NOW + 1),
+            "the process's single-use store never saw the proof"
+        );
+        drop(process_store);
     }
 
     #[test]

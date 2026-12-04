@@ -556,8 +556,8 @@ every flow together. The total limit is `presentation_replay.max_records` (250,0
 with a part reserved for each flow (a fifth for `access_point`, a tenth each for `fabric_request`,
 `fabric_answer` and `sts`) and the rest shared.
 A flow past its reservation is refused as `limit_total` once the total has no room beside the
-other flows' unused reservations. The limits are counted per node: another active node holds
-records of its own.
+other flows' unused reservations. The limits and this gauge are per node: another active node
+counts only the proofs it recorded itself, though the proofs themselves are in the single-use store.
 
 ## Credential policy report
 

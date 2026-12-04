@@ -224,9 +224,8 @@ Fabric](SOURCE_AUTH.md#what-a-peer-receives-over-fabric)). A deployment that pas
 presentation through needs `inject_vp` on the gateway that sends it. Gateways that disagree on
 this rule refuse each other's requests, so upgrade every paired gateway in one window.
 
-A presentation is accepted once, from a record kept in one node's memory within fixed limits; a
-restart, or another active node, does not share it, so a copy still within its lifetime (at most 7
-minutes) can be used once more at the receiver it names. See [Identity presentation receiver and
+A presentation is accepted once, from a record kept in the single-use store within fixed limits;
+a restart keeps it, and with the `dynamodb` backend every active node shares it. See [Identity presentation receiver and
 single use](SOURCE_AUTH.md#identity-presentation-receiver-and-single-use).
 
 Earlier builds had a per-surface allowlist, `AgentSurface.trusted_binding_issuers`, which accepted
@@ -293,10 +292,11 @@ binding VP nor a raw identity extension.
 Each presentation on a Fabric request is also used once: the receiving gateway claims it at
 admission, before the payment charge, and a repeat, or a proof format that cannot be keyed, is
 refused with `422`. A Fabric message admitted but never answered releases its claim, so the
-mediator's redelivery is accepted, unless its request was already being dispatched toward the
+mediator's redelivery is accepted (the proof is forgotten in the store as a background task, and
+if that fails the claim stays held until its record expires), unless its request was already being dispatched toward the
 Target, after which the claim stays and the redelivery is refused; a framed stream is not
-redelivered, so its claim is not held for that. The claim records are in memory, one set per node, and are not part of the single-use
-store's `dynamodb` backend. See
+redelivered, so its claim is not held for that. The proofs of the claims are recorded in the single-use store, so with its `dynamodb` backend
+every node shares them; only the limits are counted per node. See
 [Identity presentation receiver and single
 use](SOURCE_AUTH.md#identity-presentation-receiver-and-single-use).
 

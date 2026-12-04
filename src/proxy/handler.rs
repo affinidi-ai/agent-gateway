@@ -30003,6 +30003,44 @@ mod fabric_send_tests {
         assert_eq!(injected, 1, "one record for the presentation the Target answered");
     }
 
+    /// A presentation refused at an Access Point is answered with the surface's `422`, a `429`
+    /// for a caller over its limit or a `503` when the record cannot take it, the last two with
+    /// the `Retry-After` of the refusal.
+    #[test]
+    fn a_presentation_refused_at_an_access_point_is_answered_with_its_status_and_retry_after() {
+        use crate::identity::ssi::vp_replay::VpRefusal::{CallerLimit, Duplicate, TotalLimit, Unavailable, Unsupported};
+        let surface = |protocol: &str| -> crate::config::agent_surface::AgentSurface {
+            serde_json::from_value(json!({
+                "surface_id": "refusals", "name": "Refusals",
+                "access_point": {"listen_address": "https://gateway.example", "route": "/x", "protocol": protocol},
+                "target": {"endpoint": "https://target.example/x"}
+            }))
+            .unwrap()
+        };
+        for (refusal, protocol, status, retry_after) in [
+            (Duplicate, "mcp", 422, None),
+            (Duplicate, "a2a", 422, None),
+            (Unsupported, "a2a", 422, None),
+            (CallerLimit, "a2a", 429, Some(420)),
+            (CallerLimit, "mcp", 429, Some(420)),
+            (TotalLimit, "a2a", 503, Some(540)),
+            (Unavailable, "mcp", 503, Some(5)),
+        ] {
+            let response = super::presentation_refusal_response(refusal, &surface(protocol));
+
+            assert_eq!(response.status().as_u16(), status, "{refusal:?} on {protocol}");
+            assert_eq!(
+                response
+                    .headers()
+                    .get(axum::http::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse::<u64>().ok()),
+                retry_after,
+                "{refusal:?} on {protocol}"
+            );
+        }
+    }
+
     fn target_answered_after_a_retry() -> Vec<crate::delegation_vault::revocation::tests::Answer> {
         use crate::delegation_vault::revocation::tests::Answer;
         vec![Answer::status(503), Answer::json(200, json!({"jsonrpc": "2.0", "id": "m-1", "result": {}}))]

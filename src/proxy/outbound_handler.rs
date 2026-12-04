@@ -613,6 +613,14 @@ const _: () = {
 ///
 /// Each step method receives `&mut OutboundPipelineContext`.  A step that needs
 /// to short-circuit the pipeline returns `Err(response)`.
+/// The presentation of the agent a Transit Point signed into a request, kept
+/// until the request is forwarded.
+pub struct PendingVpInjection {
+    pub agent_did: String,
+    pub vp_jwt: String,
+    pub protocol: String,
+}
+
 pub struct OutboundPipelineContext {
     /// The original request from the protected agent (consumed after body extraction).
     pub request: Option<Request>,
@@ -650,6 +658,10 @@ pub struct OutboundPipelineContext {
     /// the presentation of the agent was signed for it; the forward goes to
     /// that DID.
     pub fabric_peer_did: Option<String>,
+    /// The presentation of the agent signed into the request, recorded as
+    /// `vp_injected` once every refusing step has passed and the request is
+    /// about to be forwarded.
+    pub pending_vp_injection: Option<PendingVpInjection>,
     /// The status a `proxy://` Transit Point's MCP Proxy's backend answered the
     /// last tool call sent with, which the proxy answers the agent as a tool
     /// result; `None` when no backend answered.
@@ -953,6 +965,7 @@ impl OutboundPipelineContext {
             grant_destination: None,
             released_grant: None,
             fabric_peer_did: None,
+            pending_vp_injection: None,
             proxy_backend_status: None,
             request_path,
             resolved_identity: ProtectedAgentIdentity::Anonymous,
@@ -1334,6 +1347,10 @@ async fn outbound_proxy_handler_in_request_scope(
 
     request_uncompressed_agent_card(&mut ctx);
     request_uncompressed_mcp_response(&mut ctx);
+
+    // [11.5] Audit the presentation signed into the request, now that nothing
+    // can refuse it before it is forwarded.
+    step_record_vp_injected(&ctx);
 
     // [12] Forward Request. A target that cannot be reached, or whose response
     // cannot be read, is recorded as a failed call.
@@ -5452,36 +5469,51 @@ async fn step_inject_trusted_identity(
     };
     ctx.fabric_peer_did = fabric_peer_did;
 
-    // Audit the transit-point VP injection so the MA→TP identity binding is
-    // recorded on this (producing) gateway, mirroring the direct/`fabric://`
-    // injection sites in `proxy::handler`. The receiving gateway separately
-    // audits the same VP on extraction.
+    // The MA→TP identity binding is audited on this (producing) gateway by
+    // `step_record_vp_injected`, once the request is going out. The receiving
+    // gateway separately audits the same VP on extraction.
     if let Some(vp_jwt) = injected_vp_jwt {
-        crate::delegation_vault::audit::emit("vp_injected", || {
-            crate::delegation_vault::audit::vp_injected_event(crate::delegation_vault::audit::VpInjection {
-                agent_did: Some(did.as_str()),
-                user_hash: None,
-                surface_id: Some(
-                    ctx.surface
-                        .surface_id
-                        .as_str(),
-                ),
-                channel_name,
-                target_endpoint: &ctx
-                    .virtual_channel
-                    .target_endpoint,
-                protocol: &format!("{:?}", protocol).to_lowercase(),
-                mcp_tool_name: None,
-                vp_jwt: &vp_jwt,
-                trace_id: Some(&ctx.trace_id),
-                detail: "transit_point".to_string(),
-                caller: outbound_caller(ctx),
-                via_fabric: true,
-            })
+        ctx.pending_vp_injection = Some(PendingVpInjection {
+            agent_did: did.clone(),
+            vp_jwt,
+            protocol: format!("{:?}", protocol).to_lowercase(),
         });
     }
 
     Ok(())
+}
+
+/// Audits the presentation a Transit Point signed into the request as
+/// `vp_injected`, mirroring the direct and `fabric://` injection sites in
+/// `proxy::handler`. It runs just before the request is forwarded, so a
+/// request a trust check, a policy or tool gating refused leaves no record of a
+/// presentation that never left.
+fn step_record_vp_injected(ctx: &OutboundPipelineContext) {
+    let Some(pending) = &ctx.pending_vp_injection else {
+        return;
+    };
+    crate::delegation_vault::audit::emit("vp_injected", || {
+        crate::delegation_vault::audit::vp_injected_event(crate::delegation_vault::audit::VpInjection {
+            agent_did: Some(pending.agent_did.as_str()),
+            user_hash: None,
+            surface_id: Some(
+                ctx.surface
+                    .surface_id
+                    .as_str(),
+            ),
+            channel_name: ctx.surface.name.as_str(),
+            target_endpoint: &ctx
+                .virtual_channel
+                .target_endpoint,
+            protocol: &pending.protocol,
+            mcp_tool_name: None,
+            vp_jwt: &pending.vp_jwt,
+            trace_id: Some(&ctx.trace_id),
+            detail: "transit_point".to_string(),
+            caller: outbound_caller(ctx),
+            via_fabric: true,
+        })
+    });
 }
 
 /// Prepares the delegated credentials of a `2026-07-28` MCP request, and ends
@@ -9132,6 +9164,7 @@ mod tests {
             grant_destination: None,
             released_grant: None,
             fabric_peer_did: None,
+            pending_vp_injection: None,
             proxy_backend_status: None,
             request_path: "/outbound/surfaces/order/partner-a/message/send".to_string(),
             resolved_identity: ProtectedAgentIdentity::Anonymous,
@@ -15991,6 +16024,14 @@ mod tests {
             crate::audit::producer::capture(async { step_inject_trusted_identity(&state, &mut ctx).await }).await;
 
         assert!(result.is_ok(), "expected Ok, got: {result:?}");
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event.event, crate::delegation_vault::audit::DelegationAuditAction::VpInjected)),
+            "signing the presentation records nothing before the request is forwarded"
+        );
+        assert!(ctx.pending_vp_injection.is_some());
+        let (_, events) = crate::audit::producer::capture(async { step_record_vp_injected(&ctx) }).await;
         let injected: Vec<_> = events
             .iter()
             .filter(|event| matches!(event.event, crate::delegation_vault::audit::DelegationAuditAction::VpInjected))

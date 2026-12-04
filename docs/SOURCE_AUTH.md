@@ -1782,8 +1782,7 @@ or `https` Target, which is bound to that Target and accepted by no Access Point
 unless the Target shares its origin. The audit log keeps that Target-bound copy even when a
 surface that injects finds no place for it in the request, such as an A2A `tasks/get` with no
 message. A public agent card's presentation carries no `domain`, and no gateway accepts one over
-Fabric. A presentation is accepted once at one node only, from a record kept in that node's
-memory (see [Identity presentation receiver and single
+Fabric. A presentation is accepted once, from a record kept in the single-use store (see [Identity presentation receiver and single
 use](#identity-presentation-receiver-and-single-use)).
 
 ### What a peer receives over Fabric
@@ -1946,14 +1945,18 @@ or answer are `request_rejected` audit records (reason `extension_rejected`), ex
 answer's refusals other than a repeat, which are `identity_binding_failed` records; the token
 exchange logs and counts them only.
 
-Records are kept in each node's memory, and the limits below are per node. They are not journaled,
-so a restart forgets them, and a Standby node that becomes Active does not have the records of the
-node it replaces. After a restart, or on another Active node, a copy of a presentation still
-within its lifetime (at most 7 minutes) can be used once more, at the receiver it names. Only the
-`disk` [single-use store](CONFIGURATION_REFERENCE.md#single-use-store) backend is supported: with
-`dynamodb` the records stay in memory, nothing is written to the table and the gateway logs one
-warning at startup. A disk store that does not hold its journals, on a Standby node or on an
-Active node still waiting for them, refuses every claim with `503`.
+Each proof is recorded in the [single-use store](CONFIGURATION_REFERENCE.md#single-use-store)
+(the `agent-presentation` namespace) until its record expires, and the node keeps the records it
+has seen in memory for its limits, which are per node. With the `disk` backend a restart, and a
+Standby node that becomes Active on the same volume, keep the records, but a node with its own
+`_storage` does not see another node's. With `dynamodb` every node shares them, so a copy of a
+presentation is refused at whichever node receives it. A claim whose proof the store cannot
+record is refused with `503`; the proofs of the claim recorded before the failure are forgotten, but the
+proof that failed may stay recorded until its record expires. A release forgets its proofs as a background
+task, so a failed forget keeps the claim held until its record expires, at most 7 minutes. A disk store that does not hold its
+journals, on a Standby node or on an Active node still waiting for them, refuses every claim with
+`503`. `presentation_replay_store` set to `{"backend":"dynamodb","table":"..."}` records the
+proofs in a table of their own instead, whatever `single_use_store` says, as `sts.mcp_replay` does.
 
 By default the limits are 250,000 records in total (`503`) and 25,000 per caller within 420
 seconds (`429`); `presentation_replay` in `gateway.json` sets both, read at startup (see

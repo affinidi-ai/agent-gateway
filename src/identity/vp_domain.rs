@@ -257,6 +257,29 @@ mod tests {
     }
 
     #[test]
+    fn a_domain_array_mixing_a_did_and_a_url_is_accepted_when_one_entry_names_an_expected_receiver() {
+        let receivers = ExpectedReceivers::origins(["https://gateway.example/a2a"]);
+        let domains = |values: &[&str]| -> Vec<String> {
+            values
+                .iter()
+                .map(|value| value.to_string())
+                .collect()
+        };
+
+        assert_eq!(receivers.check(&domains(&["did:web:other.example", "https://gateway.example"])), Ok(()));
+        assert_eq!(receivers.check(&domains(&["https://gateway.example", "did:web:other.example"])), Ok(()));
+        assert_eq!(
+            receivers.check(&domains(&["did:web:other.example", "https://other.example"])),
+            Err(VpDomainRefusal::Wrong)
+        );
+        assert_eq!(
+            receivers.check(&domains(&["https://gateway.example", "urn:agent-gateway:label:answer"])),
+            Err(VpDomainRefusal::Label),
+            "a label anywhere in the array is refused"
+        );
+    }
+
+    #[test]
     fn a_domain_is_accepted_only_when_it_names_an_expected_receiver() {
         let receivers = ExpectedReceivers::AnyOf(vec![
             VpDomain::did("did:peer:2.ours").unwrap(),

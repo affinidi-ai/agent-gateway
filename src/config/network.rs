@@ -140,7 +140,7 @@ pub struct NetworkConfig {
     pub payment_ledger: crate::config::types::PaymentLedgerConfig,
 
     /// Where single-use records (redeemed ID-JAGs, processed Fabric envelopes,
-    /// voided payment evidence) are kept: this node's disk, or a DynamoDB table
+    /// admitted agent presentation proofs, voided payment evidence) are kept: this node's disk, or a DynamoDB table
     /// shared by every node. Read at startup.
     #[serde(default, skip_serializing_if = "crate::storage::single_use::SingleUseStoreConfig::is_default")]
     pub single_use_store: crate::storage::single_use::SingleUseStoreConfig,
@@ -149,6 +149,12 @@ pub struct NetworkConfig {
     /// at startup.
     #[serde(default, skip_serializing_if = "crate::identity::ssi::vp_replay::VpReplayLimits::is_default")]
     pub presentation_replay: crate::identity::ssi::vp_replay::VpReplayLimits,
+
+    /// Where the proofs of admitted agent presentations are recorded: the
+    /// single-use store (`embedded`, the default) or a DynamoDB table of their
+    /// own. Read at startup.
+    #[serde(default, skip_serializing_if = "crate::identity::ssi::vp_replay::PresentationReplayStore::is_default")]
+    pub presentation_replay_store: crate::identity::ssi::vp_replay::PresentationReplayStore,
 }
 
 /// One entry of `external_consent_issuer_patterns`: the issuers of one vendor

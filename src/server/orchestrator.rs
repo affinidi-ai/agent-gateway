@@ -1020,6 +1020,10 @@ pub async fn run_axum_proxy(
         .presentation_replay
         .validate()
         .map_err(|e| anyhow::anyhow!("Configuration validation failed: {e}"))?;
+    network_config
+        .presentation_replay_store
+        .validate()
+        .map_err(|e| anyhow::anyhow!("Configuration validation failed: {e}"))?;
     {
         let config = &network_config.single_use_store;
         config.check_shared_with(
@@ -1031,9 +1035,6 @@ pub async fn run_axum_proxy(
         )?;
         let dynamodb = match config {
             crate::storage::single_use::SingleUseStoreConfig::Dynamodb { .. } => {
-                warn!(
-                    "Agent presentation replay records are per node: they are kept in this node's memory, not in DynamoDB, so other nodes do not see them"
-                );
                 Some(
                     crate::storage::dynamodb_generic_repository::build_dynamodb_client(
                         bootstrap_config
@@ -1056,7 +1057,30 @@ pub async fn run_axum_proxy(
             crate::storage::single_use::SingleUseStore::open(config, &dir, dynamodb, now).await?,
         )?;
         info!(path = ?dir, store = ?config, "✓ Single-use store opened");
-        crate::identity::ssi::vp_replay::install(network_config.presentation_replay);
+        let presentation_store = match &network_config.presentation_replay_store {
+            crate::identity::ssi::vp_replay::PresentationReplayStore::Dynamodb { table } => {
+                let client = crate::storage::dynamodb_generic_repository::build_dynamodb_client(
+                    bootstrap_config
+                        .aws_region
+                        .as_deref(),
+                    bootstrap_config
+                        .aws_profile
+                        .as_deref(),
+                )
+                .await?;
+                Some(
+                    crate::storage::single_use::SingleUseStore::open(
+                        &crate::storage::single_use::SingleUseStoreConfig::Dynamodb { table: table.clone() },
+                        &dir,
+                        Some(client),
+                        now,
+                    )
+                    .await?,
+                )
+            }
+            crate::identity::ssi::vp_replay::PresentationReplayStore::Embedded {} => None,
+        };
+        crate::identity::ssi::vp_replay::install(network_config.presentation_replay, presentation_store);
     }
 
     // Initialize settings store and load settings from disk
