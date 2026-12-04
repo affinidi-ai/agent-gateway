@@ -1022,6 +1022,8 @@ mod tests {
             vc_issuer: Some(&issuer),
             listener_manager: Some(manager),
             gateway_id: &gateway_id,
+            destination: None,
+            protocol: surface.channel_protocol(),
             recipient_did: LOCAL_CP,
             facts: &facts,
             caller: None,
@@ -1485,7 +1487,7 @@ mod tests {
         .await;
 
         match result {
-            Ok(Some(presentation)) => assert_eq!(presentation.agent_did, signed.holder_did),
+            Ok(AnswerIdentity::Verified(presentation)) => assert_eq!(presentation.agent_did, signed.holder_did),
             other => panic!("expected the MCP answer's presentation to be attributed, got {other:?}"),
         }
     }
@@ -1521,6 +1523,8 @@ mod tests {
             vc_issuer: Some(&signed.issuer),
             listener_manager: Some(manager),
             gateway_id: &gateway_id,
+            destination: None,
+            protocol: surface.channel_protocol(),
             recipient_did: LOCAL_CP,
             facts: &facts,
             caller: None,
