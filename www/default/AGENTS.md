@@ -3852,6 +3852,13 @@ Settings → **Admin** → **Feature Flags** is a table of the shared `FeatureFl
   (`policyInputCaptureEnabled`, `usePolicyInputCaptureFlag`), never inline. The gateway checks the
   same system flag: it refuses a listen while the flag is off and stops every listen at the next
   keep-alive check after it is turned off.
+- `published_credential_contexts` (`settings-flag-published_credential_contexts`) is default off
+  and system-only. While on, the gateway issues agent identity and workload attestation
+  credentials under the contexts published at `schema.affinidi.io`; while off, under the earlier
+  context that gateways on every release verify. It hides and shows nothing in the dashboard; its
+  row's description says to turn it on only once every peer runs a release that verifies the
+  published contexts. See _Credential contexts_ in
+  [`docs/TRUST_AGENT_SIGNING.md`](../../docs/TRUST_AGENT_SIGNING.md#credential-contexts).
 - The Connect via OOB wizard's details step
   (`gateway-add-via-oob/EnterDetailsStep.tsx`) shows a mediator picker
   (`wizard-oob-acceptor-mediator`) only to users with `mediators.view`, since it reads

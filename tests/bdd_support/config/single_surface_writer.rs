@@ -215,6 +215,9 @@ fn transit_point_json(
         transit_point_json["managed_identity"] = serde_json::json!({ "type": "from_mtls" });
         transit_point_json["identity_injection"] = serde_json::json!({ "inject_vp": true });
     }
+    if transit_point.workload_binding {
+        transit_point_json["workload_binding"] = serde_json::json!({ "enabled": true });
+    }
     if !transit_point
         .trust_check_list
         .is_empty()
@@ -279,6 +282,17 @@ fn write_single_surface_config_inner(
     config_tree.outbound_listener_port = outbound_port;
     if surface_config.audit_log_keeps_every_event {
         config_tree.settings = Some(crate::bdd_support::admin_client::audit_log_keeping_every_event());
+    }
+    if !surface_config
+        .feature_flags_on
+        .is_empty()
+    {
+        let settings = config_tree
+            .settings
+            .get_or_insert_with(|| serde_json::json!({}));
+        for flag in &surface_config.feature_flags_on {
+            settings["feature_flags"][flag] = serde_json::json!(true);
+        }
     }
     config_tree.terms_enabled = options
         .affinidi_terms_url

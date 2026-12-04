@@ -25,13 +25,15 @@ use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use serde_json::Value;
 
-use crate::identity::ssi::vc_issuer::{IssueVcPayload, VcIssuer, build_agent_identity_credential};
+use crate::identity::ssi::vc_issuer::{CredentialContexts, IssueVcPayload, VcIssuer, build_agent_identity_credential};
 use crate::vta::client::VtaRestClient;
 use crate::vta::context_identity::{ContextIdentityResolver, PURPOSE_ASSERTION_METHOD};
 
 /// Issues agent-identity credentials through a VTA context.
 pub struct VtaVcIssuer {
     context: ContextIdentityResolver,
+    /// The contexts to issue under; `None` reads [`CredentialContexts::issued`] per credential.
+    contexts: Option<CredentialContexts>,
 }
 
 impl VtaVcIssuer {
@@ -41,7 +43,17 @@ impl VtaVcIssuer {
     ) -> Self {
         Self {
             context: ContextIdentityResolver::new(client, context_id),
+            contexts: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_contexts(
+        mut self,
+        contexts: CredentialContexts,
+    ) -> Self {
+        self.contexts = Some(contexts);
+        self
     }
 }
 
@@ -60,7 +72,10 @@ impl VcIssuer for VtaVcIssuer {
             .context
             .identity()
             .await?;
-        let credential = build_agent_identity_credential(&identity.did, &agent, chrono::Utc::now())?;
+        let contexts = self
+            .contexts
+            .unwrap_or_else(CredentialContexts::issued);
+        let credential = build_agent_identity_credential(&identity.did, &agent, contexts, chrono::Utc::now())?;
 
         let signed = self
             .context
@@ -118,7 +133,7 @@ mod tests {
         vta: &MockContextVta,
         url: &str,
     ) -> VtaVcIssuer {
-        VtaVcIssuer::new(vta.client(url), vta.context_id.clone())
+        VtaVcIssuer::new(vta.client(url), vta.context_id.clone()).with_contexts(CredentialContexts::Published)
     }
 
     /// The credential's issuer is the **context's** DID, and its proof is made
@@ -172,7 +187,7 @@ mod tests {
         );
         assert_eq!(
             document["@context"][1],
-            json!(crate::identity::ssi::context::CTX_AGENT_IDENTITY_V1_URL),
+            json!(crate::identity::ssi::context::CTX_AGENT_IDENTITY_URL),
             "the credential's own terms must travel with it"
         );
         assert!(document["validUntil"].is_string() && document["validFrom"].is_string());
@@ -207,6 +222,12 @@ mod tests {
                 .get("identityFields")
                 .is_none(),
             "the two subject shapes are alternatives, never both"
+        );
+        assert_eq!(vc["type"], json!(["VerifiableCredential", "WorkloadAttestationCredential"]));
+        assert_eq!(
+            vc["@context"][1],
+            json!(crate::identity::ssi::context::CTX_WORKLOAD_ATTESTATION_URL),
+            "a trust agent signs the same workload attestation the local issuer would"
         );
     }
 

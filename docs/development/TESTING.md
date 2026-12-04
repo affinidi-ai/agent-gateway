@@ -64,6 +64,14 @@ cargo test --bin agent-gateway "<module name>"
 
 For a compile check without running anything, `cargo test --no-run`.
 
+`every_issued_term_is_defined_by_the_built_in_contexts` checks every term each credential
+builder emits against the built-in JSON-LD contexts. `make ci-published-contexts`
+(`scripts/check-published-contexts.sh`) fetches those contexts from `schema.affinidi.io` and fails
+when a built-in copy differs from the published file; identical bytes expand identically, so the
+unit test covers the published copies too. The **Published credential contexts** job in `ci.yml`
+runs the script on every push to `main` and on pull requests that change the contexts or the
+script.
+
 A seam test lives in the module that owns the seam, such as the store that notifies a
 registry. It wires the real collaborators in process, keeps storage in a temporary
 directory, and fakes only what sits outside the gateway, through its trait. Fixtures

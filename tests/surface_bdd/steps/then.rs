@@ -3123,12 +3123,16 @@ fn decode_json_or_jwt(value: &serde_json::Value) -> serde_json::Value {
     }
 }
 
-pub(crate) fn first_credential_subject_from_vp(vp: &serde_json::Value) -> serde_json::Value {
+fn first_credential_from_vp(vp: &serde_json::Value) -> serde_json::Value {
     let decoded = decode_vp(vp);
     let presentation = presentation_from_decoded_vp(&decoded);
     let credential = first_vp_credential(presentation)
         .unwrap_or_else(|| panic!("identity-binding VP should contain a verifiableCredential, got: {decoded}"));
-    let decoded_credential = decode_json_or_jwt(credential);
+    decode_json_or_jwt(credential)
+}
+
+pub(crate) fn first_credential_subject_from_vp(vp: &serde_json::Value) -> serde_json::Value {
+    let decoded_credential = first_credential_from_vp(vp);
     decoded_credential
         .get("credentialSubject")
         .cloned()
@@ -3188,6 +3192,31 @@ fn named_external_agent_received_a2a_binding_vp_identity_field(
         TargetActorKind::ExternalAgent,
         &field,
         &expected_value,
+    );
+}
+
+#[then(regex = r#"^external agent "([^"]+)" received a VP whose credential is an? "([^"]+)" under context "([^"]+)"$"#)]
+fn named_external_agent_received_vp_credential_of_type_under_context(
+    world: &mut SurfaceWorld,
+    agent_name: String,
+    expected_type: String,
+    expected_context: String,
+) {
+    let request = get_observed_request_for_actor(world, &agent_name, TargetActorKind::ExternalAgent);
+    let context = format!("external agent '{agent_name}'");
+    let binding = get_a2a_binding_extension(request, &context);
+    let vp = &binding["verifiablePresentation"];
+    assert!(is_valid_vp(vp), "{context} identity-binding VP should be valid, got: {vp}");
+    let credential = first_credential_from_vp(vp);
+    assert_eq!(
+        credential["type"],
+        serde_json::json!(["VerifiableCredential", expected_type]),
+        "{context} expected a {expected_type} credential, got: {credential}"
+    );
+    assert_eq!(
+        credential["@context"],
+        serde_json::json!(["https://www.w3.org/ns/credentials/v2", expected_context]),
+        "{context} expected the credential under context {expected_context}, got: {credential}"
     );
 }
 

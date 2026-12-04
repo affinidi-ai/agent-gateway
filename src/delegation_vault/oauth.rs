@@ -4,7 +4,7 @@
 //! 1. Generate authorization URL (with encrypted state parameter)
 //! 2. Handle callback (exchange code for tokens)
 //! 3. Token refresh
-//! 4. DelegationCredential VC issuance
+//! 4. AgentDelegationCredential VC issuance
 
 use anyhow::{Context, Result, anyhow};
 use chrono::{Duration, Utc};
@@ -1640,7 +1640,9 @@ pub fn build_consent_required(
     }
 }
 
-/// Build and sign a DelegationCredential VC using the gateway's Ed25519 key.
+pub const AGENT_DELEGATION_CREDENTIAL_TYPE: &str = "AgentDelegationCredential";
+
+/// Build and sign an AgentDelegationCredential VC using the gateway's Ed25519 key.
 ///
 /// Produces a W3C VC v2 credential with an EdDsaRdfc2022 Data Integrity Proof
 /// when a `vc_signer` is provided. Falls back to an unsigned VC if no signer
@@ -1661,9 +1663,9 @@ pub async fn build_delegation_vc(
     let mut credential = json!({
         "@context": [
             "https://www.w3.org/ns/credentials/v2",
-            "https://fabric.affinidi.io/credentials/delegation/v1"
+            crate::identity::ssi::context::CTX_AGENT_DELEGATION_URL
         ],
-        "type": ["VerifiableCredential", "DelegationCredential"],
+        "type": ["VerifiableCredential", AGENT_DELEGATION_CREDENTIAL_TYPE],
         "id": vc_id,
         "issuer": gateway_did,
         "validFrom": now.to_rfc3339(),
@@ -1690,11 +1692,11 @@ pub async fn build_delegation_vc(
         Some(signer) => signer
             .sign(credential)
             .await
-            .context("Failed to sign DelegationCredential VC"),
+            .context("Failed to sign AgentDelegationCredential VC"),
         None => {
             warn!(
                 target: "credential_delegation",
-                "No VC signer available — DelegationCredential will be unsigned"
+                "No VC signer available — AgentDelegationCredential will be unsigned"
             );
             Ok(credential)
         }
@@ -4379,13 +4381,11 @@ mod tests {
         assert_eq!(vc["credentialSubject"]["delegatedBy"]["identityHash"], "sha256:user123");
         assert_eq!(vc["credentialSubject"]["resource"]["providerId"], "github");
 
-        let types = vc["type"]
-            .as_array()
-            .expect("type should be array");
-        assert!(
-            types
-                .iter()
-                .any(|t| t == "DelegationCredential")
+        assert_eq!(vc["type"], json!(["VerifiableCredential", "AgentDelegationCredential"]));
+        assert_eq!(
+            vc["@context"][1],
+            json!(crate::identity::ssi::context::CTX_AGENT_DELEGATION_URL),
+            "a delegation credential names the published delegation context"
         );
 
         // VC ID should be a UUID URN
@@ -4560,7 +4560,7 @@ mod tests {
             Some(&signer),
         )
         .await
-        .expect("Signed DelegationCredential should succeed");
+        .expect("Signed AgentDelegationCredential should succeed");
 
         // Should have a Data Integrity proof
         let proof = vc

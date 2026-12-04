@@ -30,8 +30,11 @@ pub fn global_settings_store() -> Option<&'static SettingsStore> {
 /// Feature flags only the system settings decide. The gateway enforces them, so
 /// a user's own overrides never change them, and the dashboard shows what the
 /// gateway does.
-pub const SYSTEM_ONLY_FLAGS: &[&str] =
-    &[crate::gateways::agent_pay_flag::FLAG_AGENT_PAY, crate::policies::input_capture::FLAG_POLICY_INPUT_CAPTURE];
+pub const SYSTEM_ONLY_FLAGS: &[&str] = &[
+    crate::gateways::agent_pay_flag::FLAG_AGENT_PAY,
+    crate::policies::input_capture::FLAG_POLICY_INPUT_CAPTURE,
+    crate::identity::ssi::vc_issuer::FLAG_PUBLISHED_CREDENTIAL_CONTEXTS,
+];
 
 /// Whether `flag` is explicitly on in the system settings; false when unset or
 /// before the settings store is registered.
@@ -761,6 +764,7 @@ mod tests {
             feature_flags: Some(HashMap::from([
                 ("agent_pay_delegation".to_string(), false),
                 ("policy_input_capture".to_string(), true),
+                ("published_credential_contexts".to_string(), true),
                 ("metrics".to_string(), false),
             ])),
             ..UserSettings::default()
@@ -770,6 +774,11 @@ mod tests {
             .feature_flags;
         assert_eq!(flags.get("agent_pay_delegation"), Some(&true));
         assert_eq!(flags.get("policy_input_capture"), None, "a user can't turn policy input capture on");
+        assert_eq!(
+            flags.get("published_credential_contexts"),
+            None,
+            "a user can't change the contexts the gateway issues under"
+        );
         assert_eq!(flags.get("metrics"), Some(&false), "other flags stay per user");
     }
 

@@ -711,7 +711,8 @@ mod live_tests {
             .to_string();
 
         // 3. Issue an agent-identity credential as that context.
-        let issuer = crate::vta::vc_issuer::VtaVcIssuer::new(Arc::clone(&client), context_id.clone());
+        let issuer = crate::vta::vc_issuer::VtaVcIssuer::new(Arc::clone(&client), context_id.clone())
+            .with_contexts(crate::identity::ssi::vc_issuer::CredentialContexts::Published);
         let agent_did = "did:peer:live-agent";
         let mut fields = HashMap::new();
         fields.insert("region".to_string(), json!("eu"));
@@ -733,7 +734,7 @@ mod live_tests {
         assert_eq!(credential["proof"]["cryptosuite"], "eddsa-jcs-2022");
         assert_eq!(
             credential["@context"][1],
-            json!(crate::identity::ssi::context::CTX_AGENT_IDENTITY_V1_URL),
+            json!(crate::identity::ssi::context::CTX_AGENT_IDENTITY_URL),
             "the agent-identity context must travel with the credential"
         );
 

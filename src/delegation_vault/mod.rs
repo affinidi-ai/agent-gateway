@@ -7,7 +7,7 @@
 //! - OAuth authorization URL generation
 //! - OAuth callback processing (code → token exchange)
 //! - Token refresh flow
-//! - DelegationCredential VC issuance
+//! - AgentDelegationCredential VC issuance
 
 pub mod audit;
 pub mod connect_api;
@@ -81,7 +81,7 @@ pub struct DelegationToken {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<DateTime<Utc>>,
 
-    /// JSON-serialized DelegationCredential VC proving the delegation chain
+    /// JSON-serialized AgentDelegationCredential VC proving the delegation chain
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation_vc: Option<String>,
 

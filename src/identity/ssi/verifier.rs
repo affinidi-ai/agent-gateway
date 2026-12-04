@@ -685,6 +685,116 @@ fn ensure_verified(
     }
 }
 
+/// Refuses a credential that is not in the JSON shape the gateway issues and policy reads:
+/// - its `@context` lists context URLs only, never an inline context;
+/// - every key outside `@context` and the values of [`JSON_LITERAL_TERMS`] is a plain term, never
+///   a keyword (`@nest`, `@included`, `@context`), a compact IRI (`wa:delegated`) or an IRI;
+/// - `credentialSubject`, its `workloadBinding` and the binding's `caller` are objects;
+/// - `delegated` is a boolean, and `traceId`, `target`, `caller.user_hash`,
+///   `caller.identity_source` and `caller.assurance` are strings.
+///
+/// `eddsa-rdfc-2022` signs RDF statements rather than JSON. `true`, `[true]` and
+/// `{"@value": true}` are the same statement, and so are a term, its compact IRI, its IRI and a
+/// term an inline context maps to it, so a credential reshaped that way still verifies while the
+/// JSON policy reads loses the term, and a binding then reads as not delegated.
+fn ensure_issued_shape(vc: &Value) -> Result<()> {
+    match vc.get("@context") {
+        Some(Value::Array(contexts))
+            if contexts
+                .iter()
+                .all(Value::is_string) => {}
+        Some(Value::String(_)) | None => {}
+        Some(_) => anyhow::bail!("@context holds an inline context"),
+    }
+    let document = vc
+        .as_object()
+        .context("the credential is not an object")?;
+    document
+        .iter()
+        .filter(|(key, _)| *key != "@context")
+        .try_for_each(|(key, value)| ensure_plain_term(key, value, "the credential"))?;
+    let Some(subject) = vc.get("credentialSubject") else {
+        return Ok(());
+    };
+    let subject = subject
+        .as_object()
+        .context("credentialSubject is not an object")?;
+    let Some(binding) = subject.get("workloadBinding") else {
+        return Ok(());
+    };
+    let binding = binding
+        .as_object()
+        .context("workloadBinding is not an object")?;
+    ensure_shape(binding, "delegated", Value::is_boolean, "a boolean")?;
+    ensure_shape(binding, "traceId", Value::is_string, "a string")?;
+    ensure_shape(binding, "target", Value::is_string, "a string")?;
+    if let Some(caller) = binding.get("caller") {
+        let caller = caller
+            .as_object()
+            .context("workloadBinding.caller is not an object")?;
+        for term in ["user_hash", "identity_source", "assurance"] {
+            ensure_shape(caller, term, Value::is_string, "a string")?;
+        }
+    }
+    Ok(())
+}
+
+/// Terms every context the gateway issues under types `@json`: their values are signed as one
+/// JSON literal, so their keys are data rather than terms.
+const JSON_LITERAL_TERMS: [&str; 10] = [
+    "identityFields",
+    "agentIdentity",
+    "llmInfo",
+    "softwareInfo",
+    "provisioningInfo",
+    "userIdentity",
+    "fields",
+    "credential",
+    "intent",
+    "delegationAction",
+];
+
+fn ensure_plain_terms(
+    value: &Value,
+    path: &str,
+) -> Result<()> {
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .try_for_each(|item| ensure_plain_terms(item, path)),
+        Value::Object(object) => object
+            .iter()
+            .try_for_each(|(key, value)| ensure_plain_term(key, value, path)),
+        _ => Ok(()),
+    }
+}
+
+fn ensure_plain_term(
+    key: &str,
+    value: &Value,
+    path: &str,
+) -> Result<()> {
+    if key.starts_with('@') || key.contains(':') {
+        anyhow::bail!("{path} has the key {key:?}, which is not a plain term");
+    }
+    if JSON_LITERAL_TERMS.contains(&key) {
+        return Ok(());
+    }
+    ensure_plain_terms(value, key)
+}
+
+fn ensure_shape(
+    object: &serde_json::Map<String, Value>,
+    term: &str,
+    holds: fn(&Value) -> bool,
+    expected: &str,
+) -> Result<()> {
+    match object.get(term) {
+        Some(value) if !holds(value) => anyhow::bail!("{term} is not {expected}"),
+        _ => Ok(()),
+    }
+}
+
 fn verify_vc_fields(
     vc: &Value,
     holder_did: &str,
@@ -905,6 +1015,7 @@ impl LocalVerifier {
                 ensure_verified(vc.verify(&params).await, &what)?;
                 ensure_proof_purpose(&vc.proofs, VC_PROOF_PURPOSES, &params.resolver, &cached, refreshed, &what, "vc")
                     .await?;
+                ensure_issued_shape(vc_json).with_context(|| format!("{} is not in its issued shape", what))?;
             }
 
             credentials.push(vc_result);
@@ -1086,6 +1197,310 @@ mod tests {
         assert_eq!(result.credentials.len(), 1);
         assert_eq!(result.credentials[0].subject_did, f.holder_did);
         assert_eq!(result.raw_credentials[0]["credentialSubject"]["name"], json!("OXYGEN"));
+    }
+
+    fn sample_workload_binding() -> Value {
+        json!({
+            "agentIdentity": { "region": "eu" },
+            "userIdentity": { "id": "member@example.test" },
+            "caller": {
+                "fields": { "sub": "member@example.test" },
+                "user_hash": "sha256:alpha",
+                "identity_source": "jwt_bearer",
+                "assurance": "gateway_attested",
+            },
+            "delegated": true,
+            "traceId": "4bf92f3577b34da6a3ce929d0e0e4736",
+            "target": "https://bravo.example.test/a2a",
+        })
+    }
+
+    async fn issue_workload_vc(
+        f: &Fixture,
+        subject_did: &str,
+    ) -> Value {
+        let signer = Arc::new(LocalVcSigner::new(f.issuer_config.clone()));
+        LocalVcIssuer::new(f.issuer_config.clone(), signer)
+            .with_contexts(crate::identity::ssi::vc_issuer::CredentialContexts::Published)
+            .issue(IssueVcPayload::AgentIdentity(AgentIdentity {
+                did: Cow::Borrowed(subject_did),
+                identity_fields: Cow::Owned(HashMap::new()),
+                workload_binding: Some(sample_workload_binding()),
+                display_name: None,
+            }))
+            .await
+            .expect("workload attestation issuance should succeed")
+    }
+
+    #[tokio::test]
+    async fn verifies_a_workload_attestation_credential() {
+        let f = fixture().await;
+        let vc = issue_workload_vc(&f, &f.holder_did).await;
+        assert_eq!(vc["type"], json!(["VerifiableCredential", "WorkloadAttestationCredential"]));
+        assert_eq!(vc["@context"][1], json!(crate::identity::ssi::context::CTX_WORKLOAD_ATTESTATION_URL));
+        let vp = present(&f.holder_key, &f.holder_did, vec![vc]).await;
+
+        let result = verify(&f, &vp)
+            .await
+            .expect("a locally signed workload attestation verifies");
+
+        assert_eq!(result.credentials[0].subject_did, f.holder_did);
+        assert_eq!(result.credentials[0].identity_fields["workloadBinding"], sample_workload_binding());
+    }
+
+    /// `traceId` is an explicit term of the workload context, so it is part of the signed
+    /// statements: changing it after signing breaks the proof.
+    #[tokio::test]
+    async fn rejects_a_workload_attestation_whose_trace_was_altered_after_signing() {
+        let f = fixture().await;
+        let mut vc = issue_workload_vc(&f, &f.holder_did).await;
+        vc["credentialSubject"]["workloadBinding"]["traceId"] = json!("00000000000000000000000000000000");
+        let vp = present(&f.holder_key, &f.holder_did, vec![vc]).await;
+
+        assert!(verify(&f, &vp).await.is_err(), "an altered trace must not verify");
+    }
+
+    const WA_DELEGATED: &str = "https://schema.affinidi.io/TWorkloadAttestationCredentialV1R0.jsonld#delegated";
+
+    fn rename(
+        object: &mut Value,
+        from: &str,
+        to: &str,
+    ) {
+        let object = object
+            .as_object_mut()
+            .expect("an object");
+        let value = object
+            .remove(from)
+            .expect("the key to rename");
+        object.insert(to.to_string(), value);
+    }
+
+    /// Each reshaping leaves the signed RDF statements, and so the `eddsa-rdfc-2022` proof,
+    /// unchanged, but would make policy read the binding differently or not at all.
+    #[tokio::test]
+    async fn rejects_a_workload_attestation_reshaped_after_signing() {
+        let f = fixture().await;
+        type Reshaping = (&'static str, fn(&mut Value));
+        let reshapings: [Reshaping; 11] = [
+            ("delegated as an array", |vc| vc["credentialSubject"]["workloadBinding"]["delegated"] = json!([true])),
+            ("delegated as a value object", |vc| {
+                vc["credentialSubject"]["workloadBinding"]["delegated"] = json!({ "@value": true })
+            }),
+            ("target as an array", |vc| {
+                vc["credentialSubject"]["workloadBinding"]["target"] = json!(["https://bravo.example.test/a2a"])
+            }),
+            ("caller as an array", |vc| {
+                let binding = &mut vc["credentialSubject"]["workloadBinding"];
+                binding["caller"] = json!([binding["caller"].clone()])
+            }),
+            ("assurance as an array", |vc| {
+                vc["credentialSubject"]["workloadBinding"]["caller"]["assurance"] = json!(["gateway_attested"])
+            }),
+            ("delegated under its compact IRI", |vc| {
+                rename(&mut vc["credentialSubject"]["workloadBinding"], "delegated", "wa:delegated")
+            }),
+            ("delegated under its IRI", |vc| {
+                rename(&mut vc["credentialSubject"]["workloadBinding"], "delegated", WA_DELEGATED)
+            }),
+            ("delegated nested under @nest", |vc| {
+                let binding = &mut vc["credentialSubject"]["workloadBinding"];
+                let delegated = binding
+                    .as_object_mut()
+                    .and_then(|b| b.remove("delegated"))
+                    .expect("delegated");
+                binding["@nest"] = json!({ "delegated": delegated });
+            }),
+            ("user_hash under its compact IRI", |vc| {
+                rename(&mut vc["credentialSubject"]["workloadBinding"]["caller"], "user_hash", "wa:userHash")
+            }),
+            ("delegated under a term an inline context defines", |vc| {
+                vc["@context"]
+                    .as_array_mut()
+                    .expect("the contexts")
+                    .push(json!({ "flag": WA_DELEGATED }));
+                rename(&mut vc["credentialSubject"]["workloadBinding"], "delegated", "flag")
+            }),
+            ("the binding moved into @included", |vc| {
+                let subject = vc["credentialSubject"]
+                    .as_object_mut()
+                    .expect("the subject");
+                let binding = subject
+                    .remove("workloadBinding")
+                    .expect("the binding");
+                let id = subject["id"].clone();
+                vc["@included"] = json!([{ "id": id, "workloadBinding": binding }]);
+            }),
+        ];
+        for (reshaping, reshape) in reshapings {
+            let mut vc = issue_workload_vc(&f, &f.holder_did).await;
+            reshape(&mut vc);
+            let vp = present(&f.holder_key, &f.holder_did, vec![vc]).await;
+
+            let Err(err) = verify(&f, &vp).await else {
+                panic!("{reshaping} verified");
+            };
+            assert!(format!("{err:#}").contains("issued shape"), "{reshaping} refused for another reason: {err:#}");
+        }
+    }
+
+    /// `["<date>"]` is the same RDF statement as `"<date>"`, and the lifetime check reads only a
+    /// string, so a wrapped lifetime must be refused before it can skip that check.
+    #[tokio::test]
+    async fn rejects_a_credential_whose_lifetime_was_wrapped_after_signing() {
+        let f = fixture().await;
+        for term in ["validFrom", "validUntil"] {
+            let vc = issue_workload_vc(&f, &f.holder_did).await;
+            let mut vp = present(&f.holder_key, &f.holder_did, vec![vc]).await;
+            let presented = &mut vp["verifiableCredential"];
+            presented[term] = json!([presented[term].clone()]);
+
+            let Err(err) = verify(&f, &vp).await else {
+                panic!("a credential with {term} wrapped in an array verified");
+            };
+            assert!(err.contains("invalid type: sequence"), "{term} refused for another reason: {err}");
+        }
+    }
+
+    /// The same check on the credential alone, without a signature in the way.
+    #[test]
+    fn a_credential_in_its_issued_shape_passes_the_shape_check() {
+        let vc = json!({
+            "@context": ["https://www.w3.org/ns/credentials/v2", crate::identity::ssi::context::CTX_WORKLOAD_ATTESTATION_URL],
+            "credentialSubject": { "id": "did:example:alpha", "workloadBinding": sample_workload_binding() },
+        });
+        ensure_issued_shape(&vc).expect("the issued shape");
+
+        let mut wrapped = vc.clone();
+        wrapped["credentialSubject"]["workloadBinding"] = json!([sample_workload_binding()]);
+        assert!(ensure_issued_shape(&wrapped).is_err(), "a binding wrapped in an array");
+
+        let mut renamed = vc.clone();
+        rename(&mut renamed["credentialSubject"], "workloadBinding", "wa:workloadBinding");
+        assert!(ensure_issued_shape(&renamed).is_err(), "a binding under its compact IRI");
+
+        let mut included_in_issuer = vc.clone();
+        included_in_issuer["issuer"] = json!({
+            "id": "did:example:issuer",
+            "@included": [{ "id": "did:example:alpha", "workloadBinding": sample_workload_binding() }],
+        });
+        assert!(ensure_issued_shape(&included_in_issuer).is_err(), "@included in an issuer object");
+
+        let mut json_literal = vc.clone();
+        json_literal["credentialSubject"]["identityFields"] = json!({ "urn:example:claim": { "@id": "kept" } });
+        ensure_issued_shape(&json_literal).expect("keys inside a JSON literal are data");
+    }
+
+    /// Credentials issued before the published contexts name the earlier agent-identity
+    /// context, which the gateway keeps for verification.
+    #[tokio::test]
+    async fn verifies_a_credential_issued_with_the_earlier_agent_identity_context() {
+        let f = fixture().await;
+        let credential = json!({
+            "@context": [
+                "https://www.w3.org/ns/credentials/v2",
+                crate::identity::ssi::context::CTX_AGENT_IDENTITY_V1_URL,
+            ],
+            "type": ["VerifiableCredential", "AgentIdentityCredential"],
+            "issuer": f.issuer_did,
+            "validFrom": chrono::Utc::now().to_rfc3339(),
+            "validUntil": (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339(),
+            "credentialSubject": { "id": f.holder_did, "workloadBinding": sample_workload_binding() },
+            "id": "urn:uuid:1c5d0000-0000-4000-8000-0000000e0a71",
+        });
+        let vc = LocalVcSigner::new(f.issuer_config.clone())
+            .sign(credential)
+            .await
+            .expect("signing with the earlier context");
+        let vp = present(&f.holder_key, &f.holder_did, vec![vc]).await;
+
+        verify(&f, &vp)
+            .await
+            .expect("a credential issued with the earlier context still verifies");
+    }
+
+    /// Delegation credentials issued before the published contexts are a `DelegationCredential`
+    /// under the earlier delegation context, which the gateway keeps for verification.
+    #[tokio::test]
+    async fn verifies_a_credential_issued_with_the_earlier_delegation_context() {
+        let f = fixture().await;
+        let credential = json!({
+            "@context": [
+                "https://www.w3.org/ns/credentials/v2",
+                crate::identity::ssi::context::CTX_DELEGATION_V1_URL,
+            ],
+            "type": ["VerifiableCredential", "DelegationCredential"],
+            "issuer": f.issuer_did,
+            "validFrom": chrono::Utc::now().to_rfc3339(),
+            "credentialSubject": {
+                "id": f.holder_did,
+                "delegationType": "oauth2_on_behalf_of",
+                "delegatedBy": { "identityHash": "sha256:alpha", "claimSource": "jwt_bearer" },
+                "resource": { "providerId": "github", "providerName": "GitHub", "scopes": ["repo"] },
+                "consentedAt": chrono::Utc::now().to_rfc3339(),
+            },
+            "id": "urn:uuid:1c5d0000-0000-4000-8000-0000000de1e8",
+        });
+        let vc = LocalVcSigner::new(f.issuer_config.clone())
+            .sign(credential)
+            .await
+            .expect("signing with the earlier delegation context");
+        let vp = present(&f.holder_key, &f.holder_did, vec![vc]).await;
+
+        let result = verify(&f, &vp)
+            .await
+            .expect("a delegation credential issued with the earlier context still verifies");
+
+        assert_eq!(result.raw_credentials[0]["type"], json!(["VerifiableCredential", "DelegationCredential"]));
+        assert_eq!(result.credentials[0].subject_did, f.holder_did);
+    }
+
+    async fn issue_delegation_vc(f: &Fixture) -> Value {
+        let credential = json!({
+            "@context": [
+                "https://www.w3.org/ns/credentials/v2",
+                crate::identity::ssi::context::CTX_AGENT_DELEGATION_URL,
+            ],
+            "type": ["VerifiableCredential", "AgentDelegationCredential"],
+            "issuer": f.issuer_did,
+            "validFrom": chrono::Utc::now().to_rfc3339(),
+            "credentialSubject": {
+                "id": f.holder_did,
+                "delegationType": "oauth2_on_behalf_of",
+                "delegatedBy": { "identityHash": "sha256:alpha", "claimSource": "jwt_bearer" },
+                "resource": { "providerId": "github", "providerName": "GitHub", "scopes": ["repo"] },
+                "consentedAt": chrono::Utc::now().to_rfc3339(),
+            },
+            "id": "urn:uuid:1c5d0000-0000-4000-8000-0000000de1e9",
+        });
+        LocalVcSigner::new(f.issuer_config.clone())
+            .sign(credential)
+            .await
+            .expect("signing a delegation credential")
+    }
+
+    #[tokio::test]
+    async fn verifies_an_agent_delegation_credential() {
+        let f = fixture().await;
+        let vc = issue_delegation_vc(&f).await;
+        let vp = present(&f.holder_key, &f.holder_did, vec![vc]).await;
+
+        let result = verify(&f, &vp)
+            .await
+            .expect("a locally signed delegation credential verifies");
+
+        assert_eq!(result.credentials[0].subject_did, f.holder_did);
+        assert_eq!(result.raw_credentials[0]["credentialSubject"]["resource"]["scopes"], json!(["repo"]));
+    }
+
+    #[tokio::test]
+    async fn rejects_an_agent_delegation_credential_whose_scopes_were_altered_after_signing() {
+        let f = fixture().await;
+        let mut vc = issue_delegation_vc(&f).await;
+        vc["credentialSubject"]["resource"]["scopes"] = json!(["repo", "admin:org"]);
+        let vp = present(&f.holder_key, &f.holder_did, vec![vc]).await;
+
+        assert!(verify(&f, &vp).await.is_err(), "an altered delegation credential must not verify");
     }
 
     #[tokio::test]
@@ -1595,7 +2010,7 @@ mod tests {
         json!({
             "@context": [
                 "https://www.w3.org/ns/credentials/v2",
-                crate::identity::ssi::context::CTX_AGENT_IDENTITY_V1_URL,
+                crate::identity::ssi::context::CTX_AGENT_IDENTITY_URL,
             ],
             "type": ["VerifiableCredential", "AgentIdentityCredential"],
             "issuer": issuer_did,
@@ -1701,7 +2116,7 @@ mod tests {
         let vc = unsigned_agent_vc(&f.holder_did, &issuer_did);
         assert_eq!(
             vc["@context"][1],
-            json!(crate::identity::ssi::context::CTX_AGENT_IDENTITY_V1_URL),
+            json!(crate::identity::ssi::context::CTX_AGENT_IDENTITY_URL),
             "this test is meaningless unless the custom context is present"
         );
 

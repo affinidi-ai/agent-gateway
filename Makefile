@@ -854,6 +854,9 @@ ci-changelog: ## CI job changelog: validator tests, fragment check, and a commit
 ci-toolchain: ## CI job release guards: workflow toolchain pins match the MSRV
 	@bash scripts/check-toolchain-sync.sh
 
+ci-published-contexts: ## CI job published credential contexts: the built-in JSON-LD contexts match the files at their URLs (needs the network)
+	@bash scripts/check-published-contexts.sh
+
 ci-local-tooling: ## CI job local-tooling: tests of scripts/local/parallel.sh, the runner behind make local and ci-happy-*, and of scripts/local/clean-stale.sh
 	@bash scripts/local/test-parallel.sh
 	@bash scripts/local/test-clean-stale.sh

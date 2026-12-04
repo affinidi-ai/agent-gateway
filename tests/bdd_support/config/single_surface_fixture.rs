@@ -128,6 +128,8 @@ pub struct SurfaceConfigBuilder {
     pub rate_limit_per_minute: Option<u32>,
     /// The gateway starts with the VP Audit Log keeping every audit event.
     pub audit_log_keeps_every_event: bool,
+    /// System feature flags the gateway starts with turned on.
+    pub feature_flags_on: Vec<String>,
     /// The gateway logs at info level, which shows its `audit` target events and its
     /// delegation events.
     pub logs_at_info: bool,
@@ -392,6 +394,7 @@ impl Default for SurfaceConfigBuilder {
             a2a_settings: None,
             rate_limit_per_minute: None,
             audit_log_keeps_every_event: false,
+            feature_flags_on: Vec::new(),
             logs_at_info: false,
             tenant_id: None,
             enforced_credential_rules: Vec::new(),
@@ -585,6 +588,9 @@ pub struct SurfaceTransitPointConfig {
     /// transit token (`workload_binding.caller_context_fields`); none means no
     /// Workload Binding.
     pub bound_caller_claims: Vec<String>,
+    /// The Transit Point binds its managed agent's workload to each request
+    /// (`workload_binding.enabled`).
+    pub workload_binding: bool,
 }
 
 /// The outbound listener serves https with `server_certificate_pem` and asks each caller for a
@@ -626,6 +632,7 @@ impl SurfaceTransitPointConfig {
             identity_from_jwt_claim: None,
             identity_from_caller_certificate: false,
             bound_caller_claims: Vec::new(),
+            workload_binding: false,
         }
     }
 }

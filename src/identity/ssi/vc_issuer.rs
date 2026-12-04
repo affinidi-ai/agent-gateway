@@ -16,10 +16,45 @@ use ssi_json_ld::IriBuf;
 use tokio::sync::RwLock;
 
 use crate::identity::VCIssuerConfig;
-use crate::identity::ssi::context::{CTX_AGENT_IDENTITY_V1_URL, create_signature_environment};
+use crate::identity::ssi::context::{
+    CTX_AGENT_IDENTITY_URL, CTX_AGENT_IDENTITY_V1_URL, CTX_WORKLOAD_ATTESTATION_URL, create_signature_environment,
+};
 
 pub const VC_LIFETIME_DAYS: i64 = 365;
+pub const AGENT_IDENTITY_CREDENTIAL_TYPE: &str = "AgentIdentityCredential";
+pub const WORKLOAD_ATTESTATION_CREDENTIAL_TYPE: &str = "WorkloadAttestationCredential";
 pub const DEFAULT_SIGNING_KEY_ID: &str = "key-2";
+
+/// The system feature flag that issues agent identity credentials under the published contexts.
+pub const FLAG_PUBLISHED_CREDENTIAL_CONTEXTS: &str = "published_credential_contexts";
+
+/// The JSON-LD contexts an agent identity credential is issued under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialContexts {
+    /// An `AgentIdentityCredential` under the earlier identity context, which signs a Workload
+    /// Binding as one JSON literal. Gateways on every release verify it.
+    Earlier,
+    /// An `AgentIdentityCredential` under the published identity context, or a
+    /// `WorkloadAttestationCredential` under its own published context when it carries a Workload
+    /// Binding. Only gateways on this release or later verify it.
+    Published,
+}
+
+impl CredentialContexts {
+    /// `Published` while the `published_credential_contexts` feature flag is on, otherwise
+    /// `Earlier`, also when the settings cannot be read.
+    pub fn issued() -> Self {
+        Self::from_flag(crate::storage::settings_store::system_flag_enabled(FLAG_PUBLISHED_CREDENTIAL_CONTEXTS))
+    }
+
+    fn from_flag(published: bool) -> Self {
+        if published {
+            Self::Published
+        } else {
+            Self::Earlier
+        }
+    }
+}
 
 pub struct AgentIdentity<'a> {
     pub identity_fields: Cow<'a, HashMap<String, serde_json::Value>>,
@@ -59,22 +94,35 @@ pub trait VcIssuer: Send + Sync {
 pub fn build_agent_identity_credential(
     issuer_did: &str,
     agent: &AgentIdentity<'_>,
+    contexts: CredentialContexts,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Value> {
-    // The structured workload binding when present, the flat identity fields
-    // otherwise.
-    let mut credential_subject = if let Some(ref binding) = agent.workload_binding {
-        json!({
-            "id": agent.did.as_ref(),
-            "workloadBinding": binding,
-        })
-    } else {
-        let identity_json =
-            serde_json::to_value(&*agent.identity_fields).context("Failed to serialize identity fields")?;
-        json!({
-            "id": agent.did.as_ref(),
-            "identityFields": identity_json,
-        })
+    // Under the published contexts a workload binding is an attestation of one request, issued
+    // under its own type and context; the flat identity fields describe the agent alone.
+    let (mut credential_subject, credential_type, context_url) = match (&agent.workload_binding, contexts) {
+        (Some(binding), CredentialContexts::Published) => (
+            json!({ "id": agent.did.as_ref(), "workloadBinding": binding }),
+            WORKLOAD_ATTESTATION_CREDENTIAL_TYPE,
+            CTX_WORKLOAD_ATTESTATION_URL,
+        ),
+        (Some(binding), CredentialContexts::Earlier) => (
+            json!({ "id": agent.did.as_ref(), "workloadBinding": binding }),
+            AGENT_IDENTITY_CREDENTIAL_TYPE,
+            CTX_AGENT_IDENTITY_V1_URL,
+        ),
+        (None, contexts) => {
+            let identity_json =
+                serde_json::to_value(&*agent.identity_fields).context("Failed to serialize identity fields")?;
+            let context_url = match contexts {
+                CredentialContexts::Published => CTX_AGENT_IDENTITY_URL,
+                CredentialContexts::Earlier => CTX_AGENT_IDENTITY_V1_URL,
+            };
+            (
+                json!({ "id": agent.did.as_ref(), "identityFields": identity_json }),
+                AGENT_IDENTITY_CREDENTIAL_TYPE,
+                context_url,
+            )
+        }
     };
     if let Some(name) = agent.display_name.as_deref() {
         credential_subject["name"] = json!(name);
@@ -83,9 +131,9 @@ pub fn build_agent_identity_credential(
     Ok(json!({
         "@context": [
             "https://www.w3.org/ns/credentials/v2",
-            CTX_AGENT_IDENTITY_V1_URL.to_string()
+            context_url
         ],
-        "type": ["VerifiableCredential", "AgentIdentityCredential"],
+        "type": ["VerifiableCredential", credential_type],
         "issuer": issuer_did,
         "validFrom": now.to_rfc3339(),
         "validUntil": (now + chrono::Duration::days(VC_LIFETIME_DAYS)).to_rfc3339(),
@@ -97,6 +145,8 @@ pub fn build_agent_identity_credential(
 pub struct LocalVcIssuer {
     config: Arc<RwLock<VCIssuerConfig>>,
     signer: Arc<dyn VcSigner>,
+    /// The contexts to issue under; `None` reads [`CredentialContexts::issued`] per credential.
+    contexts: Option<CredentialContexts>,
 }
 
 impl LocalVcIssuer {
@@ -104,7 +154,16 @@ impl LocalVcIssuer {
         config: Arc<RwLock<VCIssuerConfig>>,
         signer: Arc<dyn VcSigner>,
     ) -> Self {
-        Self { config, signer }
+        Self { config, signer, contexts: None }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_contexts(
+        mut self,
+        contexts: CredentialContexts,
+    ) -> Self {
+        self.contexts = Some(contexts);
+        self
     }
 }
 
@@ -227,7 +286,10 @@ impl VcIssuer for LocalVcIssuer {
         let proxy_did = config.proxy_did.clone();
         drop(config);
 
-        let credential = build_agent_identity_credential(&proxy_did, &air, chrono::Utc::now())?;
+        let contexts = self
+            .contexts
+            .unwrap_or_else(CredentialContexts::issued);
+        let credential = build_agent_identity_credential(&proxy_did, &air, contexts, chrono::Utc::now())?;
 
         // Sign using SSI library
 
@@ -338,6 +400,82 @@ mod tests {
             .as_array()
             .unwrap();
         assert!(context.contains(&json!("https://www.w3.org/ns/credentials/v2")));
+        assert_eq!(
+            context[1],
+            json!(crate::identity::ssi::context::CTX_AGENT_IDENTITY_V1_URL),
+            "with the published_credential_contexts flag off, the earlier context is issued"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_issuer_issues_under_the_contexts_it_is_given() {
+        let config = Arc::new(RwLock::new(create_test_config()));
+        let signer = Arc::new(LocalVcSigner::new(config.clone())) as Arc<dyn VcSigner>;
+        let vc = LocalVcIssuer::new(config, signer)
+            .with_contexts(CredentialContexts::Published)
+            .issue(IssueVcPayload::AgentIdentity(create_test_agent_identity_record()))
+            .await
+            .unwrap();
+
+        assert_eq!(vc["@context"][1], json!(crate::identity::ssi::context::CTX_AGENT_IDENTITY_URL));
+    }
+
+    fn workload_agent() -> AgentIdentity<'static> {
+        AgentIdentity {
+            did: Cow::Borrowed("did:web:example.com:agent:123"),
+            identity_fields: Cow::Owned(HashMap::new()),
+            workload_binding: Some(json!({ "traceId": "4bf92f3577b34da6a3ce929d0e0e4736" })),
+            display_name: None,
+        }
+    }
+
+    #[test]
+    fn under_the_published_contexts_a_workload_binding_is_issued_as_a_workload_attestation() {
+        let vc = build_agent_identity_credential(
+            "did:web:gateway.example.com",
+            &workload_agent(),
+            CredentialContexts::Published,
+            chrono::Utc::now(),
+        )
+        .unwrap();
+
+        assert_eq!(vc["type"], json!(["VerifiableCredential", "WorkloadAttestationCredential"]));
+        assert_eq!(
+            vc["@context"],
+            json!([
+                "https://www.w3.org/ns/credentials/v2",
+                crate::identity::ssi::context::CTX_WORKLOAD_ATTESTATION_URL
+            ])
+        );
+        assert!(
+            vc["credentialSubject"]
+                .get("identityFields")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn under_the_earlier_contexts_a_workload_binding_is_an_agent_identity_credential() {
+        let vc = build_agent_identity_credential(
+            "did:web:gateway.example.com",
+            &workload_agent(),
+            CredentialContexts::Earlier,
+            chrono::Utc::now(),
+        )
+        .unwrap();
+
+        assert_eq!(vc["type"], json!(["VerifiableCredential", "AgentIdentityCredential"]));
+        assert_eq!(
+            vc["@context"],
+            json!(["https://www.w3.org/ns/credentials/v2", crate::identity::ssi::context::CTX_AGENT_IDENTITY_V1_URL])
+        );
+        assert_eq!(vc["credentialSubject"]["workloadBinding"]["traceId"], json!("4bf92f3577b34da6a3ce929d0e0e4736"));
+    }
+
+    #[test]
+    fn the_published_contexts_are_issued_only_while_the_flag_is_on() {
+        assert_eq!(CredentialContexts::from_flag(true), CredentialContexts::Published);
+        assert_eq!(CredentialContexts::from_flag(false), CredentialContexts::Earlier);
     }
 
     #[tokio::test]
