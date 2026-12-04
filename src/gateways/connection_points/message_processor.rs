@@ -2601,6 +2601,92 @@ fn fabric_surface_policies(
     }
 }
 
+/// The identity binding of a request received over Fabric, checked and recorded
+/// in the VP Audit Log once, whether or not a surface policy runs. An MCP
+/// request's binding was checked and recorded at admission; a DIDComm request
+/// and an agent-card fetch carry none and record nothing. The trust
+/// anchor for the binding issuer is the sending connection's issuers, resolved
+/// from the authcrypt envelope's sender, so a peer cannot claim another peer's
+/// DID; with no anchor the binding is unverified. A binding that fails
+/// verification yields `None`.
+async fn fabric_identity_binding(
+    surface: &crate::config::agent_surface::AgentSurface,
+    config_id: &str,
+    method: &str,
+    path: &str,
+    original_caller_body: &bytes::Bytes,
+    peer_issuers: &crate::gateways::types::PeerIssuers,
+    recipient_did: Option<&str>,
+    mcp_binding: Option<&crate::surface_context::IdentityBindingContext>,
+) -> Option<crate::surface_context::IdentityBindingContext> {
+    match surface.channel_protocol() {
+        crate::config::ChannelProtocol::Mcp => return mcp_binding.cloned(),
+        crate::config::ChannelProtocol::DIDComm => return None,
+        crate::config::ChannelProtocol::A2a | crate::config::ChannelProtocol::Ap2 => {}
+    }
+    if crate::proxy::paths::is_public_request(method, path) {
+        return None;
+    }
+    let binding_selector = GLOBAL_VC_ISSUER
+        .get()
+        .and_then(|vc| {
+            crate::identity::IdentitySelector::new(&serde_json::json!({}), vc.clone())
+                .ok()
+                .map(Arc::new)
+        });
+    let binding_result = crate::protocols::extensions::extract_identity_binding_vp(
+        original_caller_body,
+        &surface.channel_protocol(),
+        &binding_selector,
+        config_id,
+        Some(peer_issuers),
+        recipient_did,
+    )
+    .await;
+    let trace_id = crate::observability::policy_audit::current_span_trace_id();
+    crate::observability::identity_binding_audit::audit_extraction(
+        &crate::audit::request_events::RequestFacts {
+            surface_id: config_id,
+            channel_name: &surface.name,
+            trace_id: trace_id.as_deref(),
+            via_fabric: true,
+        },
+        None,
+        &binding_result,
+    );
+    if let Ok(Some(ref binding)) = binding_result
+        && crate::delegation_vault::audit::identity_binding_vp_audit_enabled()
+        && let Some(vp_jwt) = crate::protocols::extensions::extract_identity_binding_vp_jwt(
+            original_caller_body,
+            &surface.channel_protocol(),
+        )
+    {
+        crate::delegation_vault::audit::submit(crate::delegation_vault::audit::vp_injected_event(
+            crate::delegation_vault::audit::VpInjection {
+                agent_did: Some(binding.agent_did.as_str()),
+                user_hash: None,
+                surface_id: surface.config_id(),
+                channel_name: &surface.name,
+                target_endpoint: &surface.target.endpoint,
+                protocol: &format!("{:?}", surface.channel_protocol()).to_lowercase(),
+                mcp_tool_name: None,
+                vp_jwt: &vp_jwt,
+                trace_id: trace_id.as_deref(),
+                detail: "request_path_fabric_received".to_string(),
+                caller: crate::delegation_vault::audit::binding_caller_context(binding),
+                via_fabric: true,
+            },
+        ));
+    }
+    match binding_result {
+        Ok(binding) => binding,
+        Err(e) => {
+            channel_warn!(config_id, "GW2: Identity binding VP present but invalid: {}", e);
+            None
+        }
+    }
+}
+
 /// Injects custom metadata and trust registry extensions into the request body,
 /// then evaluates surface-level OPA policies. Returns the (potentially modified)
 /// body bytes on allow, or why the request was refused.
@@ -2623,10 +2709,8 @@ async fn enrich_and_evaluate_surface_policies(
     source_auth_context: Option<&crate::surface_context::SourceAuthContext>,
     variant_alias: Option<&str>,
     request_id: Option<&str>,
-    mcp_binding: Option<&crate::surface_context::IdentityBindingContext>,
-    peer_issuers: &crate::gateways::types::PeerIssuers,
+    identity_binding: Option<&crate::surface_context::IdentityBindingContext>,
     mcp_context: Option<&crate::surface_context::McpContext>,
-    recipient_did: Option<&str>,
 ) -> Result<bytes::Bytes, ForwardRefusal> {
     // Caller-leg Trust Check stage runs further down (post-identity);
     // gateway OPA on GW2 already ran in `evaluate_gateway_policy_for_fabric`
@@ -2962,91 +3046,6 @@ async fn enrich_and_evaluate_surface_policies(
         let ext_identity =
             fabric_caller_extension_identity(caller_identity.map(String::as_str), caller_identity_verification);
 
-        // Extract + verify the inbound identity binding VP (from the upstream
-        // gateway) so `input.identity_binding` is available to surface OPA on
-        // the fabric-receive path, mirroring the direct-inbound path in
-        // `proxy::handler`. Verification uses the global VC issuer via a
-        // permissive selector (the schema is irrelevant to VP verification).
-        // The trust anchor for the binding issuer is the sending connection's
-        // issuers (its attested issuer DID plus the issuers an operator trusts
-        // for that connection). That connection is resolved from `from_did`,
-        // which comes from the authcrypt envelope, so a peer cannot claim
-        // another peer's DID. With no anchor the binding is surfaced to OPA as
-        // unverified rather than trusted.
-        // The binding VP lives in the caller's original (pre-injection) body.
-        let identity_binding = if surface.channel_protocol() == crate::config::ChannelProtocol::Mcp {
-            mcp_binding.cloned()
-        } else {
-            let binding_selector = GLOBAL_VC_ISSUER
-                .get()
-                .and_then(|vc| {
-                    crate::identity::IdentitySelector::new(&serde_json::json!({}), vc.clone())
-                        .ok()
-                        .map(Arc::new)
-                });
-            let binding_result = crate::protocols::extensions::extract_identity_binding_vp(
-                original_caller_body,
-                &surface.channel_protocol(),
-                &binding_selector,
-                config_id,
-                Some(peer_issuers),
-                recipient_did,
-            )
-            .await;
-            let binding_trace_id = crate::observability::policy_audit::current_span_trace_id();
-            crate::observability::identity_binding_audit::audit_extraction(
-                &crate::audit::request_events::RequestFacts {
-                    surface_id: config_id,
-                    channel_name: &surface.name,
-                    trace_id: binding_trace_id.as_deref(),
-                    via_fabric: true,
-                },
-                None,
-                &binding_result,
-            );
-            // When an inbound identity-binding VP verified, also record it in the
-            // delegation audit log so the *received* VP (carrying any
-            // workloadBinding) surfaces as a `vp_injected` event on the Audit
-            // page — the fabric-receive mirror of the GW1 injection sites. The
-            // `audit_extraction` call above only emits a low-level tracing log
-            // with no VP attached, so without this GW2 audits its own response
-            // VP but never the request VP it received.
-            if let Ok(Some(ref binding)) = binding_result
-                && crate::delegation_vault::audit::identity_binding_vp_audit_enabled()
-                && let Some(vp_jwt) = crate::protocols::extensions::extract_identity_binding_vp_jwt(
-                    original_caller_body,
-                    &surface.channel_protocol(),
-                )
-            {
-                // Same trace id as this request's policy decisions so the Audit
-                // "This request" filter + correlation work.
-                let trace_id = crate::observability::policy_audit::current_span_trace_id();
-                crate::delegation_vault::audit::submit(crate::delegation_vault::audit::vp_injected_event(
-                    crate::delegation_vault::audit::VpInjection {
-                        agent_did: Some(binding.agent_did.as_str()),
-                        user_hash: None,
-                        surface_id: surface.config_id(),
-                        channel_name: &surface.name,
-                        target_endpoint: &surface.target.endpoint,
-                        protocol: &format!("{:?}", surface.channel_protocol()).to_lowercase(),
-                        mcp_tool_name: None,
-                        vp_jwt: &vp_jwt,
-                        trace_id: trace_id.as_deref(),
-                        detail: "request_path_fabric_received".to_string(),
-                        caller: crate::delegation_vault::audit::binding_caller_context(binding),
-                        via_fabric: true,
-                    },
-                ));
-            }
-            match binding_result {
-                Ok(binding) => binding,
-                Err(e) => {
-                    channel_warn!(config_id, "GW2: Identity binding VP present but invalid: {}", e);
-                    None
-                }
-            }
-        };
-
         let mut policy_input = crate::surface_context::PolicyInput::new(
             method,
             path,
@@ -3067,7 +3066,7 @@ async fn enrich_and_evaluate_surface_policies(
         policy_input.mcp = mcp_context.cloned();
         policy_input.agent = Some(agent_ctx);
         policy_input.payment = payment_context.clone();
-        policy_input.identity_binding = identity_binding;
+        policy_input.identity_binding = identity_binding.cloned();
         policy_input.trust_check_results = trust_check_results.clone();
         if matches!(
             surface.channel_protocol(),
@@ -5862,6 +5861,18 @@ async fn process_charged_forward_request(
         return result;
     }
 
+    let identity_binding = fabric_identity_binding(
+        &surface,
+        config_id,
+        method,
+        path,
+        &body_bytes,
+        &peer_issuers,
+        Some(receiving_did),
+        mcp_verified_binding.as_ref(),
+    )
+    .await;
+
     let mut body_bytes = match Box::pin(enrich_and_evaluate_surface_policies(
         GLOBAL_APPLIANCE_POLICY_MANAGER
             .get()
@@ -5885,10 +5896,8 @@ async fn process_charged_forward_request(
         source_auth_context.as_ref(),
         variant_alias,
         audit_trace_id,
-        mcp_verified_binding.as_ref(),
-        &peer_issuers,
+        identity_binding.as_ref(),
         policy_mcp_context.as_ref(),
-        Some(receiving_did),
     ))
     .await
     {
@@ -10432,11 +10441,6 @@ mod tests {
         appliance_policy: Option<&crate::policies::GlobalPolicyManager>,
         surface_policy: Option<&crate::policies::SurfacePolicyManager>,
     ) -> (Result<bytes::Bytes, ProcessingResult>, Vec<crate::delegation_vault::audit::DelegationAuditAction>) {
-        let peer_issuers = crate::gateways::types::PeerIssuers {
-            attested: None,
-            trusted: Vec::new(),
-            require_addressed_presentations: false,
-        };
         let (result, events) = crate::audit::producer::capture(Box::pin(enrich_and_evaluate_surface_policies(
             appliance_policy,
             surface_policy,
@@ -10456,8 +10460,6 @@ mod tests {
             None,
             None,
             None,
-            None,
-            &peer_issuers,
             None,
             None,
         )))
@@ -10548,6 +10550,116 @@ mod tests {
             }
             other => panic!("expected a policy decision, got {other:?}"),
         }
+    }
+
+    fn identity_bindings(
+        events: Vec<crate::delegation_vault::audit::DelegationAuditEvent>
+    ) -> Vec<crate::delegation_vault::audit::DelegationAuditAction> {
+        events
+            .into_iter()
+            .map(|event| event.event)
+            .filter(|event| {
+                matches!(
+                    event,
+                    crate::delegation_vault::audit::DelegationAuditAction::IdentityBindingVerified { .. }
+                        | crate::delegation_vault::audit::DelegationAuditAction::IdentityBindingFailed { .. }
+                )
+            })
+            .collect()
+    }
+
+    async fn received_identity_binding(
+        surface: &crate::config::agent_surface::AgentSurface,
+        method: &str,
+        path: &str,
+        body: &'static [u8],
+    ) -> (
+        Option<crate::surface_context::IdentityBindingContext>,
+        Vec<crate::delegation_vault::audit::DelegationAuditAction>,
+    ) {
+        let (binding, events) = crate::audit::producer::capture(fabric_identity_binding(
+            surface,
+            "gated",
+            method,
+            path,
+            &bytes::Bytes::from_static(body),
+            &crate::gateways::types::PeerIssuers::default(),
+            None,
+            None,
+        ))
+        .await;
+        (binding, identity_bindings(events))
+    }
+
+    #[tokio::test]
+    async fn an_a2a_request_received_over_fabric_without_a_presentation_records_an_absent_identity_binding() {
+        let (binding, recorded) = received_identity_binding(&gated_surface(false), "POST", "/rpc", GATED_BODY).await;
+
+        assert!(binding.is_none());
+        assert_eq!(recorded.len(), 1, "{recorded:?}");
+        match &recorded[0] {
+            crate::delegation_vault::audit::DelegationAuditAction::IdentityBindingFailed { outcome, .. } => {
+                assert_eq!(*outcome, crate::audit::events::IdentityBindingFailure::Absent);
+            }
+            other => panic!("expected an absent identity binding, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_card_fetch_received_over_fabric_records_no_identity_binding() {
+        let (binding, recorded) =
+            received_identity_binding(&gated_surface(false), "GET", "/.well-known/agent-card.json", b"").await;
+
+        assert!(binding.is_none());
+        assert!(recorded.is_empty(), "{recorded:?}");
+    }
+
+    #[tokio::test]
+    async fn a_didcomm_request_received_over_fabric_records_no_identity_binding() {
+        let surface: crate::config::agent_surface::AgentSurface = serde_json::from_value(serde_json::json!({
+            "surface_id": "gated", "name": "gated",
+            "access_point": {"listen_address": "https://gateway.example", "route": "/gated", "protocol": "didcomm"},
+            "target": {"endpoint": "https://agent.example"}
+        }))
+        .unwrap();
+        let (binding, recorded) = received_identity_binding(&surface, "POST", "/rpc", GATED_BODY).await;
+
+        assert!(binding.is_none());
+        assert!(recorded.is_empty(), "{recorded:?}");
+    }
+
+    #[tokio::test]
+    async fn the_surface_policy_step_on_a_request_received_over_fabric_records_no_identity_binding_of_its_own() {
+        let appliance_policy = appliance_surface_policy("package surface.policy\ndefault allow = true").await;
+        let surface_policy = crate::policies::SurfacePolicyManager::new();
+        let surface = gated_surface(false);
+        let (result, events) = crate::audit::producer::capture(Box::pin(enrich_and_evaluate_surface_policies(
+            Some(&appliance_policy),
+            Some(&surface_policy),
+            &surface,
+            "gated",
+            "gated",
+            "POST",
+            "/rpc",
+            &bytes::Bytes::from_static(GATED_BODY),
+            None,
+            Some("did:web:peer.example".into()),
+            None,
+            None,
+            crate::surface_context::IdentityVerification::Unverified,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )))
+        .await;
+
+        assert!(result.is_ok(), "the appliance-wide policy allows the request");
+        let recorded = identity_bindings(events);
+        assert!(recorded.is_empty(), "the receive path records the identity binding once: {recorded:?}");
     }
 
     fn surface_with_tool_policy() -> crate::config::agent_surface::AgentSurface {

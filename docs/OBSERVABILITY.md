@@ -1062,9 +1062,10 @@ Reasons are fixed codes; no record carries a credential, token or validator mess
   gateway faults (a failed egress check task) are not recorded.
 - `identity_binding_verified` and `identity_binding_failed`: the outcome of checking the identity
   presentation (identity binding VP) a request carries, recorded wherever the gateway checks one:
-  A2A requests on the direct path, MCP requests at admission, Transit Point MCP requests, on
-  the fabric receive path when a surface policy relies on the presentation, and on the answer to a
-  `fabric://` Target. These record that a received presentation was checked; `vp_injected` records
+  A2A requests on the direct path, MCP requests at admission, Transit Point MCP requests, A2A and
+  AP2 requests on the fabric receive path that the gateway policy and gateway caller rule let
+  through, whether or not a surface policy runs (an agent-card fetch records none), and on the
+  answer to a `fabric://` Target. These record that a received presentation was checked; `vp_injected` records
   the gateway creating one, or the presentation itself once a received one verified.
   - `identity_binding_verified`: the presentation verified and a trust anchor vouches for its
     issuer. Carries `agent_did`, `issuer_gateway` and the caller-context `assurance`; the record

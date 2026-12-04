@@ -1,0 +1,17 @@
+branch: fix/fabric-receive-identity-audit
+changes:
+  added: []
+  changed: []
+  fixed:
+    - timestamp: '2026-12-04T12:00:00Z'
+      title: Audit the identity presentation on A2A requests received over Fabric
+      description: >-
+        A gateway that receives an A2A or AP2 request over Fabric now checks the identity
+        presentation once and records identity_binding_verified or identity_binding_failed
+        (and the received vp_injected) in the VP Audit Log whether or not a surface policy
+        runs, as every other request path already does. Before, these records were written only
+        when a surface policy ran, so a receiving gateway without one recorded nothing about who
+        presented. Surface policies receive the same result as input.identity_binding.
+  removed: []
+  security: []
+  breaking: []

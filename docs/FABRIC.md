@@ -284,9 +284,10 @@ which the diagram above does not show.
 
 Attribution fails closed. A presentation that does not verify, or whose issuer is not one
 of the connection's issuers, never falls back to the `did` claim beside it. The request
-continues with no caller identity, only the audit record for the unverified DID is
-written, and no weaker identity source is consulted for that request, neither the identity
-binding VP nor a raw identity extension.
+continues with no caller identity, a DID claimed beside the presentation is kept in the
+identity store only as unverified, the VP Audit Log records `identity_binding_failed` when that
+presentation is the only one the request carries, and no weaker identity source is consulted for that request, neither the identity binding VP nor a raw
+identity extension.
 
 The calling gateway checks the presentation on a `2xx` answer the same way, when the calling
 surface's Target is `fabric://` and the surface has a managed identity. The presentation must
