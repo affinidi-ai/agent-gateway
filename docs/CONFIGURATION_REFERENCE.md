@@ -524,7 +524,7 @@ with `503`. Their limits are counted per node and set by `presentation_replay`, 
 reserved for Access Points and a tenth each for Fabric requests, Fabric answers and the token
 exchange, the rest shared, and `max_per_caller` (default 25,000, 1 to a tenth of `max_records`)
 per authenticated caller (on each surface at an Access Point; the paired gateway on Fabric, its
-requests and its answers each counted apart; one shared count per flow for callers without one) within 420 seconds. A value
+requests and its answers each counted apart; one shared count per flow for callers without one, on each surface at an Access Point and node-wide elsewhere) within 420 seconds. A value
 out of range, or an unknown key, stops the gateway from starting. Raise `max_per_caller` for a
 paired gateway whose requests or answers carry more than about 60 presentation proofs a second,
 and raise `max_records` with it (at least 10 × `max_per_caller`): an answer over it is refused

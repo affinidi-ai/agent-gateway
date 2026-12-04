@@ -7931,7 +7931,8 @@ async fn proxy_charged_request(
     let mut signed_vp: Option<String> = None;
     // The part of `signed_vp` that went into the request body, recorded as
     // `vp_injected` only once an attempt carrying it may have reached the
-    // Target. A presentation signed only for the audit trail is never in it.
+    // Target; the legacy SSE fallback records it once its message was answered.
+    // A presentation signed only for the audit trail is never in it.
     let mut injected_vp: Option<String> = None;
     let record_vp_injected = |vp_jwt: &str| {
         crate::delegation_vault::audit::emit("vp_injected", || {
@@ -8447,9 +8448,11 @@ async fn proxy_charged_request(
         // and went out; the MCP proxy answers any other method itself.
         if request.method != "tools/call" || progress.sent() {
             record_forwarding();
-            if let Some(vp_jwt) = &injected_vp {
-                record_vp_injected(vp_jwt);
-            }
+        }
+        if progress.sent()
+            && let Some(vp_jwt) = &injected_vp
+        {
+            record_vp_injected(vp_jwt);
         }
         let (parts, body) = response?.into_parts();
         let response = axum::http::Response::from_parts(parts, reqwest::Body::wrap_stream(body.into_data_stream()));
@@ -8475,7 +8478,7 @@ async fn proxy_charged_request(
 
     // The request as sent, for the one retry a vendor's refusal of the
     // Target's grant gets; a body too large to send twice has none.
-    let mut target_grant_retry = released_target_grant
+    let target_grant_retry = released_target_grant
         .as_ref()
         .filter(|_| body_bytes.len() <= crate::delegation_vault::release::RETRY_BODY_LIMIT)
         .and_then(|_| upstream_req.try_clone());
@@ -8780,41 +8783,12 @@ async fn proxy_charged_request(
     // The vendor's answer to the Target's grant: a refusal of the token gets
     // one refresh and one retry, and its cookies and authentication challenges
     // never reach the caller.
-    // The retry carries a presentation signed for it, never the one the refused
-    // attempt sent; one that cannot be signed leaves the request unretried.
-    let mut grant_retry_vp: Option<String> = None;
-    if upstream_response.status() == StatusCode::UNAUTHORIZED
-        && let Some(presentation) = target_presentation.as_ref()
-        && let Some(request) = target_grant_retry.take()
-    {
-        match Box::pin(presentation.signed_again()).await {
-            Ok((vp_jwt, body)) => {
-                target_grant_retry = Some(request.body(body));
-                grant_retry_vp = Some(vp_jwt);
-            }
-            Err(error) => {
-                warn!(
-                    channel = channel_name,
-                    error = %error,
-                    "Failed to sign the identity binding VP for the retry with a refreshed grant - not retrying"
-                );
-            }
-        }
-    }
     let mut upstream_response = match (target_grant.as_ref(), released_target_grant) {
         (Some(route), Some(released)) => {
-            let answered = route
+            match route
                 .answer(&state, released, upstream_response, target_grant_retry)
-                .await;
-            if let Some(vp_jwt) = &grant_retry_vp
-                && matches!(
-                    &answered,
-                    Ok(_) | Err(crate::proxy::target_grant::TargetGrantRefusal::ResponseUnauthenticated(_))
-                )
+                .await
             {
-                record_vp_injected(vp_jwt);
-            }
-            match answered {
                 Ok(response) => response,
                 Err(crate::proxy::target_grant::TargetGrantRefusal::ResponseUnauthenticated(failure)) => {
                     connection_guard
@@ -8962,7 +8936,9 @@ async fn proxy_charged_request(
                     ),
                 )
                 .await;
-                if let Some(vp_jwt) = &sse_vp {
+                if sent.is_ok()
+                    && let Some(vp_jwt) = &sse_vp
+                {
                     record_vp_injected(vp_jwt);
                 }
                 sent
@@ -29955,6 +29931,76 @@ mod fabric_send_tests {
                 .map(|(_, body)| body)
                 .collect()
         }
+    }
+
+    /// The fallback to a Legacy SSE session after the Target refuses the direct POST signs a
+    /// presentation of its own, which is the one recorded as injected.
+    #[test]
+    fn the_legacy_sse_fallback_carries_a_newly_signed_presentation() {
+        run_on_large_stack(legacy_sse_fallback_carries_a_newly_signed_presentation());
+    }
+
+    async fn legacy_sse_fallback_carries_a_newly_signed_presentation() {
+        use crate::delegation_vault::audit::DelegationAuditAction;
+        use crate::identity::test_helpers::{presentation_domains, presentation_proof_values};
+        let server = super::legacy_sse_fallback_tests::legacy_server("/base/messages").await;
+        let endpoint = format!("{}/base", server.url);
+        let mut peer = fabric_peer_fronted_by(200, json!({}), |_| {
+            json!({
+                "surface_id": "legacy-sse-mcp", "name": "Legacy SSE MCP",
+                "access_point": {"listen_address": "https://gateway.example", "route": "/mcp", "protocol": "mcp"},
+                "target": {"endpoint": endpoint}
+            })
+        })
+        .await;
+        let _issuer_dir = with_request_agent_identity(&mut peer).await;
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-protocol-version", crate::mcp::MCP_LEGACY_VERSION)
+            .body(axum::body::Body::from(
+                json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                    "name": "lookup", "arguments": {},
+                    "_meta": {"agentIdentity": {"cloudProvider": "local", "model": "gpt-4"}}
+                }})
+                .to_string(),
+            ))
+            .unwrap();
+
+        let (response, events) = crate::audit::producer::capture(Box::pin(super::proxy_handler_with_mcp_runtime(
+            "127.0.0.1:12345"
+                .parse()
+                .unwrap(),
+            peer.state.clone(),
+            request,
+            crate::mcp::request_validation::MODERN_CAPABLE_POLICY,
+            None,
+        )))
+        .await;
+
+        assert_eq!(
+            response
+                .expect("an answer")
+                .status(),
+            axum::http::StatusCode::OK
+        );
+        let refused = server.refused_posts();
+        let fallback = server.tool_calls();
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert_eq!(fallback.len(), 1, "{fallback:?}");
+        let first = presentation_proof_values(&refused[0]);
+        let second = presentation_proof_values(&fallback[0].1);
+        assert!(first[0].is_some(), "{first:?}");
+        assert!(second[0].is_some(), "{second:?}");
+        assert_ne!(first, second, "the fallback carries a newly signed presentation");
+        assert_eq!(presentation_domains(&refused[0]), presentation_domains(&fallback[0].1));
+        let injected = events
+            .iter()
+            .filter(|event| matches!(event.event, DelegationAuditAction::VpInjected))
+            .count();
+        assert_eq!(injected, 1, "one record for the presentation the Target answered");
     }
 
     fn target_answered_after_a_retry() -> Vec<crate::delegation_vault::revocation::tests::Answer> {

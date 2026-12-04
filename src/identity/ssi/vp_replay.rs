@@ -105,8 +105,12 @@ pub enum ClaimBucket {
     Peer(String),
     /// The token exchange client that authenticated.
     Client(String),
-    /// No caller this gateway authenticated: one bucket per flow, shared by
-    /// every such caller on this node.
+    /// No caller this gateway authenticated at the Access Point of one
+    /// surface: one bucket per flow and surface, shared by every such caller
+    /// of that surface, so another surface's callers have their own count.
+    UnauthenticatedAt(String),
+    /// No caller this gateway authenticated and no surface to count them
+    /// under: one bucket per flow, shared by every such caller on this node.
     Unauthenticated,
 }
 
@@ -133,12 +137,12 @@ impl ClaimBucket {
             {
                 Self::Caller(format!("{surface_id}\0{}", identity.principal_key()))
             }
-            None | Some(AuthenticatedIdentity::DidAuth { .. }) => Self::Unauthenticated,
+            None | Some(AuthenticatedIdentity::DidAuth { .. }) => Self::UnauthenticatedAt(surface_id.to_string()),
             Some(AuthenticatedIdentity::JwtBearer { strategy_id: None, claims, .. }) => claims
                 .get("client_id")
                 .and_then(Value::as_str)
                 .filter(|client_id| !client_id.is_empty())
-                .map_or(Self::Unauthenticated, |client_id| {
+                .map_or_else(|| Self::UnauthenticatedAt(surface_id.to_string()), |client_id| {
                     Self::Caller(format!("{surface_id}\0rs-client:{client_id}"))
                 }),
             Some(identity) => Self::Caller(format!("{surface_id}\0{}", identity.principal_key())),
@@ -162,6 +166,9 @@ impl ClaimBucket {
             Self::Caller(caller) => format!("caller\0{caller}"),
             Self::Peer(peer) => format!("peer\0{flow}\0{peer}"),
             Self::Client(client) => format!("client\0{client}"),
+            Self::UnauthenticatedAt(surface) => {
+                format!("unauthenticated\0{}\0{surface}", FlowShare::of(flow).index())
+            }
             Self::Unauthenticated => format!("unauthenticated\0{}", FlowShare::of(flow).index()),
         }
     }
@@ -1836,17 +1843,22 @@ mod tests {
                 .is_ok(),
             "each flow has its own unauthenticated bucket"
         );
-        assert_eq!(ClaimBucket::of_caller(None, "surface-a", &[]), ClaimBucket::Unauthenticated);
+        assert_eq!(ClaimBucket::of_caller(None, "surface-a", &[]), ClaimBucket::UnauthenticatedAt("surface-a".into()));
+        assert_ne!(
+            ClaimBucket::of_caller(None, "surface-a", &[]).key(FLOW_ACCESS_POINT),
+            ClaimBucket::of_caller(None, "surface-b", &[]).key(FLOW_ACCESS_POINT),
+            "the callers of one surface do not share a count with another surface's"
+        );
         let did_auth = |did: &str| crate::source_auth::AuthenticatedIdentity::DidAuth { did: did.to_string() };
         assert_eq!(
             ClaimBucket::of_caller(Some(&did_auth("did:key:minted6")), "surface-a", &[]),
-            ClaimBucket::Unauthenticated,
+            ClaimBucket::UnauthenticatedAt("surface-a".into()),
             "a DID Auth caller may mint its DID"
         );
         let allowed = vec!["did:example:other".to_string(), " did:example:listed ".to_string()];
         assert_eq!(
             ClaimBucket::of_caller(Some(&did_auth("did:key:minted6")), "surface-a", &allowed),
-            ClaimBucket::Unauthenticated,
+            ClaimBucket::UnauthenticatedAt("surface-a".into()),
             "a DID the surface does not list shares the unauthenticated bucket"
         );
         assert_eq!(
@@ -1884,7 +1896,7 @@ mod tests {
         );
         assert_eq!(
             ClaimBucket::of_caller(Some(&resource_server_token(json!({ "sub": "did:key:minted9" }))), "surface-a", &[]),
-            ClaimBucket::Unauthenticated,
+            ClaimBucket::UnauthenticatedAt("surface-a".into()),
             "a gateway token naming no client shares the unauthenticated bucket"
         );
         let api_key = crate::source_auth::AuthenticatedIdentity::ApiKey {

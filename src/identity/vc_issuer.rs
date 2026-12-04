@@ -1559,7 +1559,9 @@ impl VCIssuer {
             let saved: SavedIssuerConfig = serde_json::from_str(&content)?;
             if stored_challenge_setting_is_true(&content) {
                 warn!(
-                    "{} sets is_vp_challenge_required; the gateway ignores the setting and it can be removed",
+                    "{} sets is_vp_challenge_required; the gateway ignores the setting and it can be removed. Agent \
+                     presentations are accepted once they pass the receiver, lifetime, proof format and replay \
+                     checks; refusing them takes a surface or gateway policy",
                     config_path.display()
                 );
             }

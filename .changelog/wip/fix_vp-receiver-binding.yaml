@@ -32,6 +32,11 @@ changes:
         its answers refused with 502 after the Target acted: raise `max_per_caller` and raise
         `max_records` with it (at least 10 x `max_per_caller`).
   changed:
+    - timestamp: '2026-12-04T10:10:00Z'
+      title: Count a paired gateway's requests and answers apart
+      description: >-
+        A paired gateway's Fabric requests and its answers now each have a presentation count of
+        their own, so a busy flow of one no longer uses up the limit of the other.
     - timestamp: '2026-11-26T15:20:00Z'
       title: Name the receiver of answer, MCP Proxy and Transit Point presentations
       description: >-
@@ -54,6 +59,12 @@ changes:
         `fabric://` Transit Point the peer gateway is looked up once, so the presentation names the
         gateway the request is sent to.
   fixed:
+    - timestamp: '2026-12-04T11:00:00Z'
+      title: Count unauthenticated presentation callers per surface, not per node
+      description: >-
+        The callers of an Access Point that source authentication did not identify now share one
+        presentation count per surface and flow, so a client that fills it on one public surface no
+        longer makes the others, other tenants' included, answer `429`.
     - timestamp: '2026-12-01T10:00:00Z'
       title: Write a vp_injected record only for a presentation that may have left
       description: >-
@@ -67,15 +78,19 @@ changes:
         record for a presentation that never left. A presentation signed only for the audit
         trail, with `inject_vp` off, is never recorded as `vp_injected`.
     - timestamp: '2026-12-04T10:00:00Z'
-      title: Sign a new agent presentation for the retry after a refreshed Target grant
+      title: Sign a new agent presentation for the legacy MCP SSE fallback
       description: >-
-        When a Target refuses the grant of a Target bound by external consent and the gateway
-        retries the request with a refreshed grant, or a direct MCP POST falls back to a Legacy
-        SSE session, the retry carries a newly signed agent Verifiable Presentation instead of
-        the one the first attempt sent, so a Target that recorded the first is not refusing the
-        retry as a replay. A retry whose presentation cannot be signed is not sent. A paired
-        gateway's Fabric requests and its answers now each have a presentation count of their
-        own, and a payment a reviewer or a delegated mandate refuses (`403`) gives the caller's
+        When a direct MCP POST falls back to a Legacy SSE session, the fallback carries a newly
+        signed agent Verifiable Presentation instead of the one the first attempt sent, so a
+        Target that recorded the first is not refusing the fallback as a replay. A fallback whose
+        presentation cannot be signed is not sent, and it is recorded as `vp_injected` only once
+        its message was posted and answered. A Target bound by external consent is never sent a
+        presentation, so its grant retry needs none. A `tools/list` or `initialize` that an owned
+        MCP proxy answers itself no longer records `vp_injected`, since it sends no presentation.
+    - timestamp: '2026-12-04T10:05:00Z'
+      title: Hand a refused payment's presentation back after a 403 refusal
+      description: >-
+        A payment a reviewer or a delegated mandate refuses (`403`) gives the caller's
         presentation back, as the other refusals that take no money do.
     - timestamp: '2026-12-01T11:00:00Z'
       title: Record a Fabric binding presentation as received only once admitted

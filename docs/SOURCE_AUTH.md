@@ -1834,7 +1834,7 @@ peer receives over Fabric](#what-a-peer-receives-over-fabric)).
 | Where | Expected receivers | Refused with |
 | --- | --- | --- |
 | Access Point | The origins of the inbound listeners' `external_urls`. None configured refuses every presentation, and the gateway logs a warning at startup. | `422` |
-| Token exchange ([`STS.md`](STS.md)) | The gateway DID, the `id` of its stored DID document and the DIDs that document also names it by (`alsoKnownAs`) | `invalid_grant` |
+| Token exchange ([`STS.md`](STS.md)) | The gateway DID, the `id` of its stored DID document and the DIDs and http(s) origins that document also names it by (`alsoKnownAs`) | `invalid_grant` |
 
 A missing `domain`, a reserved label and another receiver are all refused there, and so is a
 `domain` array with any value that is neither a DID nor an http(s) origin. The receivers checked
@@ -1904,14 +1904,20 @@ used refuses the answer with `502`, recorded as `request_rejected` only.
 
 A grant retry needs no new presentation. Neither path that sends a consent-bound Target a grant
 presents the agent to it, so no grant retry carries a gateway presentation. A retry of the
-network request signs a new presentation for each attempt.
+network request signs a new presentation for each attempt, and so does the fall back to a legacy
+MCP SSE session after a Target refuses the direct POST. A retry or fall back whose presentation
+cannot be signed is not sent, and the caller is answered what the Target answered before. The
+fall back is recorded as `vp_injected` only once its message was posted and answered, so a fall
+back whose message was posted but never answered leaves no record. A `tools/list` or
+`initialize` that an owned MCP proxy answers itself sends no presentation and records none.
 
 At an Access Point whose Target is reached over HTTP (an `http`, `https` or `proxy://` Target),
 the claim is made before anything is signed for the Target, so a presentation already used is
 refused without signing one; a `fabric://` Target makes the claim just before the charge and signs
 the peer's presentation only after the charge, so a refused or replayed request costs no signature.
 The claim is released, so a paid resend with the same presentation is
-accepted, when the request ends in a `402`, `429` or `503` that took no money, when its payment
+accepted, when the request ends in a `402`, `429` or `503` that took no money, or in a `403` that
+refuses the payment itself (a reviewer's or a delegated mandate's), when its payment
 is revoked, and when nothing was sent to the Target: the identity binding presentation could not
 be added to an MCP request, the payment continuation could not be recorded, the request could not
 be prepared, the circuit breaker was open, a Target bound by external consent had no grant to
