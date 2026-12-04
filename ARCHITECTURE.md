@@ -266,7 +266,9 @@ managed-agent elements ask about the managed agent calling out, see
 [`docs/POLICY.md`](docs/POLICY.md#self-recognition-check)) → gateway OPA →
 surface OPA → Transit Point OPA → MCP tool gating (`tools/call`) → delegated credential base path check → credential injection →
 forward (a `proxy://` Transit Point is answered by its MCP Proxy, whose backend gets only a
-`consent_mode: external` grant) → response and agent-card rewrite → metrics. A discovery read (a `GET` or `HEAD` of a discovery document on the Transit Point) runs
+`consent_mode: external` grant) → answer identity check (a `fabric://` destination on a surface
+with a managed identity, as on the Target path; see
+[`docs/FABRIC.md`](docs/FABRIC.md)) → response and agent-card rewrite → metrics. A discovery read (a `GET` or `HEAD` of a discovery document on the Transit Point) runs
 the same stages, transit token validation included, except identity resolution and the self
 recognition check: it has no body to resolve an identity from, so it reaches Trust Check and
 policy without a resolved identity.

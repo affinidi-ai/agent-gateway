@@ -507,10 +507,13 @@ pub(crate) fn transit_point_spec_mut<'a>(
     panic!("Transit Point '{transit_point}' is not configured")
 }
 
-#[given(expr = "surface {string} has A2A Transit Point {string} over Fabric to gateway {int} surface {string}")]
-pub async fn surface_has_a2a_transit_point_over_fabric(
+#[given(
+    regex = r#"^surface "([^"]+)" has (A2A|MCP) Transit Point "([^"]+)" over Fabric to gateway (\d+) surface "([^"]+)"$"#
+)]
+pub async fn surface_has_transit_point_over_fabric(
     world: &mut G2gWorld,
     surface_name: String,
+    protocol: String,
     transit_point: String,
     peer_gw: usize,
     peer_surface_name: String,
@@ -520,7 +523,7 @@ pub async fn surface_has_a2a_transit_point_over_fabric(
     let surface = surface_spec_mut(world, &surface_name);
     surface
         .transit_points
-        .push(TransitPointSpec::new(&transit_point, "a2a", "fabric://pending/pending"));
+        .push(TransitPointSpec::new(&transit_point, protocol.to_lowercase(), "fabric://pending/pending"));
     world
         .topology
         .transit_point_fabric_links
@@ -1410,19 +1413,42 @@ pub fn mcp_server_response_contains_agent_identity_extension(
     world: &mut G2gWorld,
     server_name: String,
 ) {
-    use crate::bdd_support::json_rpc::AGENT_IDENTITY_EXTENSION_URI as AGENT_IDENTITY_URI;
     world
         .topology
         .actors
         .expect_target_kind(&server_name, TargetActorKind::McpServer);
     let mut response = build_mcp_tools_call_response();
-    response["result"]["metadata"] = serde_json::json!({
+    response["result"]["metadata"] = mcp_server_agent_identity_metadata();
+    set_target_response(world, &server_name, response);
+}
+
+/// The modern counterpart of
+/// [`mcp_server_response_contains_agent_identity_extension`]: a complete
+/// `2026-07-28` tool result carrying the same `result.metadata` identity.
+#[given(expr = "MCP server {string} answers modern tool calls with the agent-identity extension")]
+pub fn mcp_server_answers_modern_tool_calls_with_agent_identity_extension(
+    world: &mut G2gWorld,
+    server_name: String,
+) {
+    world
+        .topology
+        .actors
+        .expect_target_kind(&server_name, TargetActorKind::McpServer);
+    let mut response =
+        crate::bdd_support::json_rpc::build_modern_mcp_tool_result_fixture(serde_json::json!("server-placeholder"));
+    response["result"]["content"] = build_mcp_tools_call_response()["result"]["content"].clone();
+    response["result"]["metadata"] = mcp_server_agent_identity_metadata();
+    set_target_response(world, &server_name, response);
+}
+
+fn mcp_server_agent_identity_metadata() -> Value {
+    use crate::bdd_support::json_rpc::AGENT_IDENTITY_EXTENSION_URI as AGENT_IDENTITY_URI;
+    serde_json::json!({
         AGENT_IDENTITY_URI: {
             "softwareInfo": { "name": "mcp-server", "version": "2.0" },
             "cloudProvider": "local"
         }
-    });
-    set_target_response(world, &server_name, response);
+    })
 }
 
 /// The canonical MCP `_meta` key of an agent identity credential.
