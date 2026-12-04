@@ -2,6 +2,8 @@ import React, { useState } from 'react';
 import { flushSync } from 'react-dom';
 import { useParams } from 'react-router-dom';
 import AddResourceLink from '../../../shared/AddResourceLink';
+import AddSecretAction from '../_shared/AddSecretAction';
+import SecretListLead from '../_shared/SecretListLead';
 import { deepLinks } from '../../../../utils/deepLinks';
 import type { ConfigPanelProps } from '../types';
 import type { JwtAudienceClaim } from '../../../../types';
@@ -45,9 +47,13 @@ const CallerAuthMethodFields: React.FC<CallerAuthMethodFieldsProps> = ({
   const method: CallerAuthMethodType = (config.method_type as CallerAuthMethodType) || 'jwt_bearer';
   const { surfaceId } = useParams<{ surfaceId: string }>();
   const jwtStrategies = useJwtStrategies();
-  const { secrets: apiKeySecrets, loading: loadingApiKeySecrets } = useApiKeySecrets(
-    method === 'api_key'
-  );
+  const {
+    secrets: apiKeySecrets,
+    loading: loadingApiKeySecrets,
+    status: apiKeySecretsStatus,
+    refreshing: refreshingApiKeySecrets,
+    reload: reloadApiKeySecrets,
+  } = useApiKeySecrets(method === 'api_key');
   const { certificates, loading: loadingCertificates } = useCertificates(method === 'mtls');
   const [audienceInput, setAudienceInput] = useState('');
 
@@ -432,12 +438,30 @@ const CallerAuthMethodFields: React.FC<CallerAuthMethodFieldsProps> = ({
                   </option>
                 ))}
                 {selectedApiKeySecret && !selectedApiKeySecretExists && (
-                  <option value={selectedApiKeySecret}>{selectedApiKeySecret} (not found)</option>
+                  <option value={selectedApiKeySecret}>
+                    {apiKeySecretsStatus === 'ready'
+                      ? `${selectedApiKeySecret} (not found)`
+                      : selectedApiKeySecret}
+                  </option>
                 )}
               </select>
               <small className="form-text text-muted">
                 Secret containing comma-separated valid API keys.
               </small>
+              <div className="form-text">
+                <SecretListLead
+                  status={apiKeySecretsStatus}
+                  count={apiKeySecrets.length}
+                  onRetry={reloadApiKeySecrets}
+                  refreshing={refreshingApiKeySecrets}
+                  testId={`${idPrefix}-secret`}
+                />
+                <AddSecretAction
+                  testId={`${idPrefix}-add-secret-button`}
+                  secretType="ApiKey"
+                  onCreated={secretId => updateField('api_key_secret_id', secretId)}
+                />
+              </div>
             </div>
           )}
 

@@ -2,7 +2,10 @@ import { renderHook, waitFor } from '@testing-library/react';
 import { apiClient } from '../../../../../api';
 import { useApiKeySecrets, useCertificates } from '../useCallerAuthOptions';
 
-jest.mock('../../../../../api', () => ({ apiClient: { get: jest.fn(), fetch: jest.fn() } }));
+jest.mock('../../../../../api', () => ({
+  apiClient: { get: jest.fn(), fetch: jest.fn() },
+  ApiError: class ApiError extends Error {},
+}));
 
 const get = apiClient.get as jest.Mock;
 

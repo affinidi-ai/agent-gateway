@@ -1,11 +1,10 @@
 import React from 'react';
 import { Button, Form } from 'react-bootstrap';
-import AddResourceLink from '../../../shared/AddResourceLink';
 import { SecretOptions, type SecretOption } from '../../../shared/SecretOptions';
-import { deepLinks } from '../../../../utils/deepLinks';
+import { useSecretList } from '../../../shared/useSecretList';
 import { splitByTenant } from '../../../../utils/tenantScope';
 import { useSurfaceTenant } from '../../SurfaceMetaContext';
-import { useTargetAuthSecrets } from './useTargetAuthSecrets';
+import AddSecretAction, { useCanCreateSecrets } from '../_shared/AddSecretAction';
 
 const FIELD_ID = 'transit-point-target-auth-secret';
 const NOTE_STYLE = { fontSize: '10px' };
@@ -14,6 +13,8 @@ interface TargetAuthSecretFieldProps {
   value: string;
   onChange: (secretId: string) => void;
   error?: string;
+  /** The type a secret added from this field starts with. */
+  secretType?: string;
 }
 
 function outsideTenantMessage(secret: SecretOption): string {
@@ -27,9 +28,11 @@ const TargetAuthSecretField: React.FC<TargetAuthSecretFieldProps> = ({
   value,
   onChange,
   error,
+  secretType,
 }) => {
   const ownerTenant = useSurfaceTenant();
-  const { secrets, status, refreshing, reload } = useTargetAuthSecrets();
+  const { secrets, status, refreshing, reload } = useSecretList();
+  const canCreate = useCanCreateSecrets();
   const ready = status === 'ready';
   const { offered, outside } = splitByTenant(secrets, ownerTenant);
   const missing = ready && value !== '' && !secrets.some(secret => secret.secret_id === value);
@@ -100,12 +103,15 @@ const TargetAuthSecretField: React.FC<TargetAuthSecretFieldProps> = ({
           {outsideTenantMessage(outsideChoice)}
         </Form.Text>
       )}
-      {ready && (
+      {(status !== 'denied' || canCreate) && (
         <Form.Text className="text-muted d-block" style={NOTE_STYLE}>
-          {offered.length === 0 ? 'No secrets configured yet. ' : 'Don’t see the one you need? '}
-          <AddResourceLink to={deepLinks.secret} testid={`${FIELD_ID}-add-link`}>
-            Add secret
-          </AddResourceLink>
+          {ready &&
+            (offered.length === 0 ? 'No secrets configured yet. ' : 'Don’t see the one you need? ')}
+          <AddSecretAction
+            testId={`${FIELD_ID}-add-button`}
+            secretType={secretType}
+            onCreated={onChange}
+          />
         </Form.Text>
       )}
       {status === 'failed' && (
@@ -120,6 +126,7 @@ const TargetAuthSecretField: React.FC<TargetAuthSecretFieldProps> = ({
             className="btn btn-link btn-sm p-0 align-baseline"
             style={NOTE_STYLE}
             onClick={reload}
+            disabled={refreshing}
             data-testid={`${FIELD_ID}-retry`}
           >
             Try again

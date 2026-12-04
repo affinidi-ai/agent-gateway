@@ -4,9 +4,8 @@ import '@testing-library/jest-dom';
 import CustomMetadataPanel from '../custom-metadata/CustomMetadataPanel';
 
 jest.mock('../../../../api', () => ({
-  apiClient: {
-    fetch: jest.fn(() => Promise.resolve({ ok: true, json: () => Promise.resolve([]) })),
-  },
+  apiClient: { get: () => Promise.resolve({ data: [] }) },
+  ApiError: class ApiError extends Error {},
 }));
 
 function baseProps(overrides: Record<string, unknown> = {}) {

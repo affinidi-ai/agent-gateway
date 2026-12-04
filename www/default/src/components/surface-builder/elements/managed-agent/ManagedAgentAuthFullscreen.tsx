@@ -1,18 +1,12 @@
 import React, { useEffect, useState } from 'react';
-import { apiClient } from '../../../../api';
-import AddResourceLink from '../../../shared/AddResourceLink';
-import { deepLinks } from '../../../../utils/deepLinks';
+import { useSecretList } from '../../../shared/useSecretList';
 import type { ConfigPanelProps } from '../types';
+import AddSecretAction, { secretTypeForAuthType } from '../_shared/AddSecretAction';
+import SecretListLead from '../_shared/SecretListLead';
 import TargetAuthProviderSelect from '../_shared/TargetAuthProviderSelect';
 import TargetAuthProblemNotice from '../_shared/TargetAuthProblemNotice';
 import { managedAgentTargetAuthProblems } from './targetAuth';
 import { useOptionalSurfaceMeta } from '../../SurfaceMetaContext';
-
-interface SecretOption {
-  id: string;
-  secret_id: string;
-  name: string;
-}
 
 type AuthType = 'bearer' | 'basic' | 'api_key' | 'custom';
 
@@ -39,8 +33,16 @@ const ManagedAgentAuthFullscreen: React.FC<ConfigPanelProps> = ({
 }) => {
   const authType: AuthType = (config.target_auth_type as AuthType) || 'bearer';
   const source = config.target_auth_source === 'provider' ? 'provider' : 'secret';
-  const [secrets, setSecrets] = useState<SecretOption[]>([]);
-  const [loadingSecrets, setLoadingSecrets] = useState(false);
+  const {
+    secrets,
+    status: secretsStatus,
+    refreshing: refreshingSecrets,
+    reload: reloadSecrets,
+  } = useSecretList();
+  const loadingSecrets = secretsStatus === 'loading';
+  const selectedSecretUnlisted =
+    !!config.target_auth_secret_id &&
+    !secrets.some(s => s.secret_id === config.target_auth_secret_id);
   const accessPointChecksCallers = useOptionalSurfaceMeta()?.accessPointChecksCallers;
   const { errors, advisories, notes } = managedAgentTargetAuthProblems(config, {
     accessPointChecksCallers,
@@ -51,15 +53,6 @@ const ManagedAgentAuthFullscreen: React.FC<ConfigPanelProps> = ({
     if (formatError) setFormatErrorSeen(true);
   }, [formatError]);
   const showFormat = authType === 'custom' || !!formatError || formatErrorSeen;
-
-  useEffect(() => {
-    setLoadingSecrets(true);
-    apiClient
-      .get('/secrets/')
-      .then(res => setSecrets(Array.isArray(res.data) ? res.data : []))
-      .catch(() => setSecrets([]))
-      .finally(() => setLoadingSecrets(false));
-  }, []);
 
   // Opening the fullscreen editor implies the user wants target auth on.
   // Seed defaults once if not already enabled so the form is usable immediately.
@@ -199,6 +192,9 @@ const ManagedAgentAuthFullscreen: React.FC<ConfigPanelProps> = ({
                   {s.name} ({s.secret_id})
                 </option>
               ))}
+              {selectedSecretUnlisted && (
+                <option value={config.target_auth_secret_id}>{config.target_auth_secret_id}</option>
+              )}
             </select>
             <div role="alert">
               {errors.target_auth_secret_id && (
@@ -214,16 +210,20 @@ const ManagedAgentAuthFullscreen: React.FC<ConfigPanelProps> = ({
             <small className="form-text text-muted">
               Select a secret containing the credentials for the target endpoint
             </small>
-            {!loadingSecrets && (
-              <div className="form-text">
-                {secrets.length === 0
-                  ? 'No secrets configured yet. '
-                  : "Don't see the one you need? "}
-                <AddResourceLink to={deepLinks.secret} testid="managed-agent-auth-add-secret-link">
-                  Add secret
-                </AddResourceLink>
-              </div>
-            )}
+            <div className="form-text">
+              <SecretListLead
+                status={secretsStatus}
+                count={secrets.length}
+                onRetry={reloadSecrets}
+                refreshing={refreshingSecrets}
+                testId="managed-agent-target-auth-secret"
+              />
+              <AddSecretAction
+                testId="managed-agent-auth-add-secret-button"
+                secretType={secretTypeForAuthType(authType)}
+                onCreated={secretId => updateField('target_auth_secret_id', secretId)}
+              />
+            </div>
           </div>
         )}
 

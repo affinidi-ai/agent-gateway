@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { apiClient } from '../../../../api';
+import { useSecretList, type SecretListStatus } from '../../../shared/useSecretList';
 import type { CertificateKind } from '../../../../types';
 
 export interface JwtVerificationStrategyOption {
@@ -76,22 +77,13 @@ const apiKeyTypeFirst = (a: ApiKeySecretOption, b: ApiKeySecretOption): number =
 export function useApiKeySecrets(enabled: boolean): {
   secrets: ApiKeySecretOption[];
   loading: boolean;
+  status: SecretListStatus;
+  refreshing: boolean;
+  reload: () => void;
 } {
-  const [secrets, setSecrets] = useState<ApiKeySecretOption[]>([]);
-  const [loading, setLoading] = useState(false);
-  useEffect(() => {
-    if (!enabled) return;
-    setLoading(true);
-    apiClient
-      .get<ApiKeySecretOption[]>('/secrets/')
-      .then(res => {
-        const list: ApiKeySecretOption[] = Array.isArray(res.data) ? res.data : [];
-        setSecrets([...list].sort(apiKeyTypeFirst));
-      })
-      .catch(() => setSecrets([]))
-      .finally(() => setLoading(false));
-  }, [enabled]);
-  return { secrets, loading };
+  const { secrets, status, refreshing, reload } = useSecretList(enabled);
+  const sorted = useMemo(() => [...secrets].sort(apiKeyTypeFirst), [secrets]);
+  return { secrets: sorted, loading: status === 'loading', status, refreshing, reload };
 }
 
 /**

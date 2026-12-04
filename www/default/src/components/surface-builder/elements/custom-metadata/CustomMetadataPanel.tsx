@@ -1,33 +1,23 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState } from 'react';
 import { Form } from 'react-bootstrap';
-import { apiClient } from '../../../../api';
-import AddResourceLink from '../../../shared/AddResourceLink';
-import { deepLinks } from '../../../../utils/deepLinks';
 import FieldHelp from '../../../shared/FieldHelp';
+import { useSecretList } from '../../../shared/useSecretList';
 import type { ConfigPanelProps } from '../types';
 import { splitByTenant } from '../../../../utils/tenantScope';
 import { useSurfaceTenant } from '../../SurfaceMetaContext';
+import AddSecretAction from '../_shared/AddSecretAction';
+import SecretListLead from '../_shared/SecretListLead';
 
 const CustomMetadataPanel: React.FC<ConfigPanelProps> = ({ config, updateField, node }) => {
   const entries: Array<{ key: string; value: string; target?: string }> = config.entries || [];
-  const [allSecrets, setSecrets] = useState<
-    Array<{
-      id: string;
-      name: string;
-      secret_id: string;
-      description?: string;
-      tenant_id?: string | null;
-    }>
-  >([]);
+  const {
+    secrets: allSecrets,
+    status: secretsStatus,
+    refreshing: refreshingSecrets,
+    reload: reloadSecrets,
+  } = useSecretList();
   const secrets = splitByTenant(allSecrets, useSurfaceTenant()).offered;
   const [openSecretsIdx, setOpenSecretsIdx] = useState<number | null>(null);
-
-  useEffect(() => {
-    Promise.resolve(apiClient.fetch('/api/v1/secrets/'))
-      .then(r => (r?.ok ? r.json() : []))
-      .then((data: any[]) => setSecrets(data || []))
-      .catch(() => {});
-  }, []);
 
   const addEntry = () => {
     updateField('entries', [...entries, { key: '', value: '', target: 'header' }]);
@@ -38,6 +28,16 @@ const CustomMetadataPanel: React.FC<ConfigPanelProps> = ({ config, updateField, 
     updated[idx] = { ...updated[idx], [field]: value };
     updateField('entries', updated);
   };
+
+  const addSecret = (idx: number) => (
+    <AddSecretAction
+      testId="custom-metadata-add-secret-button"
+      onCreated={secretId => {
+        updateEntry(idx, 'value', `$SECRET:${secretId}`);
+        setOpenSecretsIdx(null);
+      }}
+    />
+  );
 
   const removeEntry = (idx: number) => {
     updateField(
@@ -126,16 +126,7 @@ const CustomMetadataPanel: React.FC<ConfigPanelProps> = ({ config, updateField, 
                 overflowY: 'auto',
               }}
             >
-              {secrets.length === 0 ? (
-                <li>
-                  <span className="dropdown-item-text text-muted" style={{ fontSize: '12px' }}>
-                    No secrets configured yet.{' '}
-                    <AddResourceLink to={deepLinks.secret} testid="custom-metadata-add-secret-link">
-                      Add secret
-                    </AddResourceLink>
-                  </span>
-                </li>
-              ) : (
+              {secrets.length > 0 && (
                 <>
                   {secrets.map(secret => (
                     <li key={secret.id}>
@@ -159,19 +150,20 @@ const CustomMetadataPanel: React.FC<ConfigPanelProps> = ({ config, updateField, 
                   <li>
                     <hr className="dropdown-divider" />
                   </li>
-                  <li>
-                    <span className="dropdown-item-text text-muted" style={{ fontSize: '11px' }}>
-                      Don&apos;t see the one you need?{' '}
-                      <AddResourceLink
-                        to={deepLinks.secret}
-                        testid="custom-metadata-add-secret-link"
-                      >
-                        Add secret
-                      </AddResourceLink>
-                    </span>
-                  </li>
                 </>
               )}
+              <li>
+                <span className="dropdown-item-text text-muted" style={{ fontSize: '11px' }}>
+                  <SecretListLead
+                    status={secretsStatus}
+                    count={secrets.length}
+                    onRetry={reloadSecrets}
+                    refreshing={refreshingSecrets}
+                    testId="custom-metadata-secret"
+                  />
+                  {addSecret(idx)}
+                </span>
+              </li>
             </ul>
           )}
           {entry.value?.startsWith('$SECRET:') && (

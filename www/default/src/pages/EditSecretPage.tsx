@@ -11,6 +11,11 @@ import { Link } from '../components/shared/Link';
 import { DOCS_URL } from '../config/docs';
 import { useSafeNavigate } from '../hooks/useSafeNavigate';
 import { KNOWN_SECRET_TAGS } from '../utils/secretTags';
+import {
+  DEFAULT_SECRET_TYPES,
+  generateSecretValue as newSecretValue,
+  loadSecretTypes,
+} from '../utils/secretForm';
 
 interface Secret {
   id: string;
@@ -34,41 +39,12 @@ interface SecretListItem {
   updated_at: string;
 }
 
-interface LLMProvider {
-  name: string;
-  enum_value: string;
-  [key: string]: any;
-}
-
-interface GatewayConfig {
-  pipes?: {
-    paths?: Array<{ id: string; name: string; prefix: string }>;
-    llm?: {
-      paths?: Array<{ id: string; name: string; prefix: string }>;
-      providers?: LLMProvider[];
-    };
-    mcp_proxies?: {
-      paths?: Array<{ id: string; name: string; prefix: string }>;
-    };
-  };
-  secrets?: {
-    secret_types?: string[];
-  };
-}
-
 const EditSecretPage: React.FC = () => {
   const { navigate } = useSafeNavigate();
   const { id } = useParams<{ id: string }>();
   const isEditMode = !!id;
 
-  const [availableSecretTypes, setAvailableSecretTypes] = useState<string[]>([
-    'General',
-    'ApiKey',
-    'DatabasePassword',
-    'Certificate',
-    'SshKey',
-    'Token',
-  ]);
+  const [availableSecretTypes, setAvailableSecretTypes] = useState<string[]>(DEFAULT_SECRET_TYPES);
   const [configLoading, setConfigLoading] = useState(true);
   const [loading, setLoading] = useState(isEditMode);
   const [isSaving, setIsSaving] = useState(false);
@@ -100,25 +76,16 @@ const EditSecretPage: React.FC = () => {
       formData.secret_type !== (secretData.secret_type || 'General') ||
       formData.tags.join('\n') !== (secretData.tags || []).join('\n'));
 
-  // Fetch gateway configuration to get available secret types
   useEffect(() => {
-    const fetchGatewayConfig = async () => {
-      try {
-        const response = await apiClient.get('/gateway/config');
-        const config: GatewayConfig = response.data;
-
-        if (config.secrets?.secret_types && config.secrets.secret_types.length > 0) {
-          setAvailableSecretTypes(config.secrets.secret_types);
-        }
-      } catch (err) {
-        console.error('Failed to fetch gateway config:', err);
-        // Keep default types if config fetch fails
-      } finally {
-        setConfigLoading(false);
-      }
+    let current = true;
+    loadSecretTypes().then(types => {
+      if (!current) return;
+      setAvailableSecretTypes(types);
+      setConfigLoading(false);
+    });
+    return () => {
+      current = false;
     };
-
-    fetchGatewayConfig();
   }, []);
 
   // Load tags already used across secrets, to offer as click-to-add suggestions
@@ -342,14 +309,10 @@ const EditSecretPage: React.FC = () => {
     }
   };
 
-  // Cryptographically-random 32-char value (letters, digits, symbols), suitable
-  // as a client secret. In edit mode it also enables the value update so the
-  // generated value is persisted on save. Does not reveal the field.
+  // In edit mode a generated value also enables the value update, so it is
+  // persisted on save. Does not reveal the field.
   const generateSecretValue = () => {
-    const charset = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()-_=+';
-    const bytes = new Uint32Array(32);
-    crypto.getRandomValues(bytes);
-    const value = Array.from(bytes, n => charset[n % charset.length]).join('');
+    const value = newSecretValue();
     setFormData(prev => ({ ...prev, value }));
     if (isEditMode) setUpdateValue(true);
   };
