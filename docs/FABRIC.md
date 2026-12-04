@@ -286,10 +286,13 @@ An A2A or AP2 request is checked once, against one presentation: the credential 
 when the message declares that extension and carries one, otherwise the identity binding
 extension's, and the credential in `_meta` when the body has no message. A presentation in the
 message metadata under an extension the message does not declare is not read. That one check
-decides the caller's DID, `input.identity_binding` and the VP Audit Log record.
+decides the caller's DID, `input.identity_binding` and the VP Audit Log record. A request that
+reaches a surface directly is checked the other way round: the identity binding extension's
+presentation first, then the credential extension's.
 
-Attribution fails closed. A presentation that does not verify, whose issuer is not one of the
-connection's issuers, or whose holder is not its credential's subject, never falls back to the
+Attribution fails closed. A presentation that does not verify (which includes a holder that is
+not its credentials' subject), whose issuer is not one of the connection's issuers, or that this
+gateway has no verifier for, never falls back to the
 `did` claim beside it. The request continues with no caller identity, a DID claimed beside the
 presentation is kept in the identity store only as unverified, and an A2A or AP2 request that
 reaches the surface policy step has `identity_binding_failed` recorded in the VP Audit Log. No

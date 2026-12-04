@@ -31,16 +31,10 @@ changes:
   removed: []
   security:
     - timestamp: '2026-12-04T12:00:00Z'
-      title: Refuse a Fabric caller DID whose presentation holder is not its subject
-      description: >-
-        A gateway receiving a request over Fabric set the caller DID from a presentation whose
-        holder was not its credential's subject. Such a presentation now fails verification, so
-        the request carries no caller identity and is recorded as a failed identity binding.
-    - timestamp: '2026-12-04T12:00:00Z'
       title: Cap the diagnostic of every failed identity binding record at 256 characters
       description: >-
         identity_binding_failed records kept the verifier's diagnostic in full on requests,
         although it can carry text from the caller's presentation; only records on a Fabric
         answer were capped. Every record now keeps at most its first 256 characters, and the
-        Fabric receive warning log is capped the same way.
+        identity binding warning logs are capped the same way.
   breaking: []

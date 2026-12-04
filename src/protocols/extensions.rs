@@ -1132,10 +1132,9 @@ pub(crate) fn evaluate_binding_issuer_trust(
 /// Extract the raw identity-binding VP string from an inbound request body
 /// **without verifying it**. Returns the `verifiablePresentation` from the
 /// `agent-identity-binding/v1` extension (preferred) or the
-/// `agent-identity-credential/v1` extension, for the given protocol. Used to
-/// attach the received presentation to audit events on the fabric-receive path;
-/// signature/issuer verification is done separately by
-/// [`extract_identity_binding_vp`].
+/// `agent-identity-credential/v1` extension, for the given protocol, for
+/// [`extract_identity_binding_vp`] to verify. The Fabric receive path reads
+/// its presentation itself and checks the credential extension first.
 pub fn extract_identity_binding_vp_jwt(
     body_bytes: &[u8],
     protocol: &crate::config::ChannelProtocol,

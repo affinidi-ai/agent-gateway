@@ -19,6 +19,8 @@ use crate::proxy::protocol_router::join_endpoint_path;
 use crate::surfaces::AgentSurfaceStore;
 use crate::{channel_debug, channel_error, channel_info, channel_warn};
 
+mod fabric_presentation;
+use fabric_presentation::{CheckedPresentation, check_fabric_presentation, fabric_identity_binding};
 mod forward_refusal;
 use forward_refusal::ForwardRefusal;
 mod response_policy;
@@ -1834,116 +1836,6 @@ fn require_peer_issuer(
     }
 }
 
-/// The identity presentation a Fabric request carried, checked once: the
-/// outcome the caller's identity, `input.identity_binding` and the VP Audit Log
-/// all use, and the presentation itself when it verified.
-#[derive(Debug)]
-struct CheckedPresentation {
-    /// `Ok(None)` when the request carried no presentation.
-    outcome: Result<Option<crate::surface_context::IdentityBindingContext>, String>,
-    vp_jwt: Option<String>,
-}
-
-impl CheckedPresentation {
-    fn none() -> Self {
-        Self {
-            outcome: Ok(None),
-            vp_jwt: None,
-        }
-    }
-
-    /// The caller DID and its issuer, when the presentation verified.
-    fn verified_caller(&self) -> Option<(String, String)> {
-        match &self.outcome {
-            Ok(Some(binding)) => Some((binding.agent_did.clone(), binding.gateway_did.clone())),
-            _ => None,
-        }
-    }
-}
-
-/// Verifies a presentation a peer sent: its signatures, that it is addressed
-/// to the receiving Connection Point, that its issuer is one of the sending
-/// connection's issuers, and that its holder is its credential's subject.
-async fn verify_fabric_presentation(
-    vc_issuer: &crate::identity::VCIssuer,
-    vp_jwt: &str,
-    peer_issuers: &crate::gateways::types::PeerIssuers,
-    recipient_did: Option<&str>,
-) -> anyhow::Result<crate::identity::VerifiedAgentPresentation> {
-    let verified = require_peer_issuer(
-        vc_issuer
-            .verify_agent_presentation_for(vp_jwt, recipient_did, Some(peer_issuers))
-            .await?,
-        peer_issuers,
-    )?;
-    if let Some(subject) = verified.subject_id.as_deref()
-        && subject != verified.holder_did
-    {
-        anyhow::bail!(
-            "identity presentation holder '{}' does not match credential subject '{subject}'",
-            verified.holder_did
-        );
-    }
-    Ok(verified)
-}
-
-/// Verifies `vp_jwt` with [`verify_fabric_presentation`] and, when it
-/// verifies, stores its holder in the identity store as a verified external DID.
-async fn check_fabric_presentation(
-    vc_issuer: &crate::identity::VCIssuer,
-    vp_jwt: &str,
-    peer_issuers: &crate::gateways::types::PeerIssuers,
-    recipient_did: Option<&str>,
-    surface: &crate::config::agent_surface::AgentSurface,
-    config_id: &str,
-) -> CheckedPresentation {
-    let verified = match verify_fabric_presentation(vc_issuer, vp_jwt, peer_issuers, recipient_did).await {
-        Ok(verified) => verified,
-        Err(error) => {
-            let reason = format!("{error:#}");
-            channel_warn!(
-                config_id,
-                "✗ GW2: VP verification FAILED: {} - request carries no caller identity",
-                crate::audit::request_events::capped_identity_binding_detail(&reason)
-            );
-            return CheckedPresentation {
-                outcome: Err(reason),
-                vp_jwt: None,
-            };
-        }
-    };
-    channel_info!(config_id, "✓ GW2: VP verification succeeded for DID: {}", verified.holder_did);
-    if let Err(e) = vc_issuer
-        .get_identity_store()
-        .store_external_did(
-            &verified.holder_did,
-            verified
-                .identity_fields
-                .clone(),
-            surface
-                .config_id()
-                .map(str::to_string),
-            true,
-        )
-        .await
-    {
-        channel_warn!(config_id, "GW2: Failed to store external DID reference: {}", e);
-    }
-    let binding = crate::surface_context::IdentityBindingContext::from_verified_parts(
-        verified.holder_did,
-        verified
-            .issuer_did
-            .unwrap_or_default(),
-        verified.identity_fields,
-        verified.raw_credentials,
-        true,
-    );
-    CheckedPresentation {
-        outcome: Ok(Some(binding)),
-        vp_jwt: Some(vp_jwt.to_string()),
-    }
-}
-
 async fn extract_caller_identity_inbound(
     surface: &crate::config::agent_surface::AgentSurface,
     channel_id: &str,
@@ -2039,11 +1931,16 @@ async fn extract_caller_identity_inbound(
                         .and_then(|v| v.as_str())
                 });
 
-            if let Some(vp_jwt) = presented
-                && let Some(vc_issuer) = vc_issuer
-            {
-                let presentation =
-                    check_fabric_presentation(vc_issuer, vp_jwt, peer_issuers, recipient_did, surface, config_id).await;
+            if let Some(vp_jwt) = presented {
+                let presentation = check_fabric_presentation(
+                    vc_issuer.map(|issuer| &**issuer),
+                    vp_jwt,
+                    peer_issuers,
+                    recipient_did,
+                    surface,
+                    config_id,
+                )
+                .await;
                 if let Some((did, issuer_did)) = presentation.verified_caller() {
                     caller_identity = Some(did);
                     caller_issuer_did = Some(issuer_did);
@@ -2223,11 +2120,16 @@ async fn extract_caller_identity_inbound(
                 if let Some(vp_jwt) = credential_ext
                     .get("verifiablePresentation")
                     .and_then(|v| v.as_str())
-                    && let Some(vc_issuer) = vc_issuer
                 {
-                    let presentation =
-                        check_fabric_presentation(vc_issuer, vp_jwt, peer_issuers, recipient_did, surface, config_id)
-                            .await;
+                    let presentation = check_fabric_presentation(
+                        vc_issuer.map(|issuer| &**issuer),
+                        vp_jwt,
+                        peer_issuers,
+                        recipient_did,
+                        surface,
+                        config_id,
+                    )
+                    .await;
                     match presentation.verified_caller() {
                         Some((did, issuer_did)) => {
                             caller_identity = Some(did);
@@ -2239,6 +2141,7 @@ async fn extract_caller_identity_inbound(
                             if let Some(did) = credential_ext
                                 .get("did")
                                 .and_then(|d| d.as_str())
+                                && let Some(vc_issuer) = vc_issuer
                             {
                                 let identity_store = vc_issuer.get_identity_store();
                                 if let Err(store_err) = identity_store
@@ -2597,73 +2500,6 @@ fn fabric_surface_policies(
     FabricSurfacePolicies {
         global: has_global_surface_policy,
         surface,
-    }
-}
-
-/// The identity binding of a request received over Fabric: the presentation
-/// [`extract_caller_identity_inbound`] checked, recorded in the VP Audit Log
-/// once, whether or not a surface policy runs. An MCP request's binding was
-/// recorded at admission; a DIDComm request and an agent-card fetch record
-/// nothing. A presentation that failed its check yields `None`.
-fn fabric_identity_binding(
-    surface: &crate::config::agent_surface::AgentSurface,
-    config_id: &str,
-    method: &str,
-    path: &str,
-    checked: CheckedPresentation,
-) -> Option<crate::surface_context::IdentityBindingContext> {
-    match surface.channel_protocol() {
-        crate::config::ChannelProtocol::Mcp => return checked.outcome.ok().flatten(),
-        crate::config::ChannelProtocol::DIDComm => return None,
-        crate::config::ChannelProtocol::A2a | crate::config::ChannelProtocol::Ap2 => {}
-    }
-    if crate::proxy::paths::is_public_request(method, path)
-        || crate::proxy::handler::is_fabric_card_fetch(surface, method, path)
-    {
-        return None;
-    }
-    let CheckedPresentation {
-        outcome: binding_result,
-        vp_jwt,
-    } = checked;
-    let trace_id = crate::observability::policy_audit::current_span_trace_id();
-    crate::observability::identity_binding_audit::audit_extraction(
-        &crate::audit::request_events::RequestFacts {
-            surface_id: config_id,
-            channel_name: &surface.name,
-            trace_id: trace_id.as_deref(),
-            via_fabric: true,
-        },
-        None,
-        &binding_result,
-    );
-    if let Ok(Some(ref binding)) = binding_result
-        && crate::delegation_vault::audit::identity_binding_vp_audit_enabled()
-        && let Some(vp_jwt) = vp_jwt
-    {
-        crate::delegation_vault::audit::submit(crate::delegation_vault::audit::vp_injected_event(
-            crate::delegation_vault::audit::VpInjection {
-                agent_did: Some(binding.agent_did.as_str()),
-                user_hash: None,
-                surface_id: surface.config_id(),
-                channel_name: &surface.name,
-                target_endpoint: &surface.target.endpoint,
-                protocol: &format!("{:?}", surface.channel_protocol()).to_lowercase(),
-                mcp_tool_name: None,
-                vp_jwt: &vp_jwt,
-                trace_id: trace_id.as_deref(),
-                detail: "request_path_fabric_received".to_string(),
-                caller: crate::delegation_vault::audit::binding_caller_context(binding),
-                via_fabric: true,
-            },
-        ));
-    }
-    match binding_result {
-        Ok(binding) => binding,
-        Err(e) => {
-            channel_warn!(config_id, "GW2: Identity binding VP present but invalid: {}", e);
-            None
-        }
     }
 }
 
@@ -10522,215 +10358,6 @@ mod tests {
         }
     }
 
-    fn identity_bindings(
-        events: Vec<crate::delegation_vault::audit::DelegationAuditEvent>
-    ) -> Vec<crate::delegation_vault::audit::DelegationAuditAction> {
-        events
-            .into_iter()
-            .map(|event| event.event)
-            .filter(|event| {
-                matches!(
-                    event,
-                    crate::delegation_vault::audit::DelegationAuditAction::IdentityBindingVerified { .. }
-                        | crate::delegation_vault::audit::DelegationAuditAction::IdentityBindingFailed { .. }
-                )
-            })
-            .collect()
-    }
-
-    async fn received_identity_binding_events(
-        surface: &crate::config::agent_surface::AgentSurface,
-        method: &str,
-        path: &str,
-        checked: CheckedPresentation,
-    ) -> (
-        Option<crate::surface_context::IdentityBindingContext>,
-        Vec<crate::delegation_vault::audit::DelegationAuditEvent>,
-    ) {
-        crate::audit::producer::capture(async { fabric_identity_binding(surface, "gated", method, path, checked) })
-            .await
-    }
-
-    async fn received_identity_binding(
-        surface: &crate::config::agent_surface::AgentSurface,
-        method: &str,
-        path: &str,
-    ) -> (
-        Option<crate::surface_context::IdentityBindingContext>,
-        Vec<crate::delegation_vault::audit::DelegationAuditAction>,
-    ) {
-        let (binding, events) =
-            received_identity_binding_events(surface, method, path, CheckedPresentation::none()).await;
-        (binding, identity_bindings(events))
-    }
-
-    fn verified_binding() -> crate::surface_context::IdentityBindingContext {
-        crate::surface_context::IdentityBindingContext::from_verified_parts(
-            "did:web:agent.example".to_string(),
-            "did:web:peer.example".to_string(),
-            std::collections::HashMap::new(),
-            Vec::new(),
-            true,
-        )
-    }
-
-    #[tokio::test]
-    async fn a_verified_presentation_received_over_fabric_is_recorded_with_the_presentation() {
-        let checked = CheckedPresentation {
-            outcome: Ok(Some(verified_binding())),
-            vp_jwt: Some("{\"presentation\":\"received\"}".to_string()),
-        };
-        let (binding, events) = received_identity_binding_events(&gated_surface(false), "POST", "/rpc", checked).await;
-
-        assert_eq!(
-            binding
-                .expect("the verified binding")
-                .agent_did,
-            "did:web:agent.example"
-        );
-        let kinds: Vec<&str> = events
-            .iter()
-            .map(|event| crate::delegation_vault::audit::action_category(&event.event))
-            .collect();
-        assert_eq!(kinds, ["identity_binding_verified", "vp_injected"], "{events:?}");
-        assert_eq!(events[1].detail.as_deref(), Some("request_path_fabric_received"));
-        assert!(events[1].via_fabric);
-    }
-
-    #[tokio::test]
-    async fn a_failed_presentation_received_over_fabric_is_recorded_as_invalid() {
-        let checked = CheckedPresentation {
-            outcome: Err("identity presentation issuer is not an issuer of the sending connection".to_string()),
-            vp_jwt: None,
-        };
-        let (binding, events) = received_identity_binding_events(&gated_surface(false), "POST", "/rpc", checked).await;
-
-        assert!(binding.is_none());
-        let recorded = identity_bindings(events);
-        assert_eq!(recorded.len(), 1, "{recorded:?}");
-        match &recorded[0] {
-            crate::delegation_vault::audit::DelegationAuditAction::IdentityBindingFailed { outcome, .. } => {
-                assert_eq!(*outcome, crate::audit::events::IdentityBindingFailure::Invalid);
-            }
-            other => panic!("expected an invalid identity binding, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn a_failed_presentation_received_over_fabric_keeps_at_most_256_characters_of_its_diagnostic() {
-        let diagnostic = "x".repeat(400);
-        let checked = CheckedPresentation {
-            outcome: Err(diagnostic.clone()),
-            vp_jwt: None,
-        };
-        let (_, events) = received_identity_binding_events(&gated_surface(false), "POST", "/rpc", checked).await;
-
-        let recorded = identity_bindings(events);
-        match &recorded[..] {
-            [crate::delegation_vault::audit::DelegationAuditAction::IdentityBindingFailed { error_detail, .. }] => {
-                assert_eq!(error_detail.as_deref(), Some(&diagnostic[..256]));
-            }
-            other => panic!("expected one failed identity binding, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn an_mcp_request_received_over_fabric_keeps_its_admission_binding_and_records_nothing_more() {
-        let surface: crate::config::agent_surface::AgentSurface = serde_json::from_value(serde_json::json!({
-            "surface_id": "gated", "name": "gated",
-            "access_point": {"listen_address": "https://gateway.example", "route": "/gated", "protocol": "mcp"},
-            "target": {"endpoint": "https://agent.example"}
-        }))
-        .unwrap();
-        let checked = CheckedPresentation {
-            outcome: Ok(Some(verified_binding())),
-            vp_jwt: None,
-        };
-        let (binding, events) = received_identity_binding_events(&surface, "POST", "/rpc", checked).await;
-
-        assert_eq!(
-            binding
-                .expect("the admission binding")
-                .agent_did,
-            "did:web:agent.example"
-        );
-        assert!(events.is_empty(), "{events:?}");
-    }
-
-    #[tokio::test]
-    async fn an_a2a_request_received_over_fabric_without_a_presentation_records_an_absent_identity_binding() {
-        let (binding, recorded) = received_identity_binding(&gated_surface(false), "POST", "/rpc").await;
-
-        assert!(binding.is_none());
-        assert_eq!(recorded.len(), 1, "{recorded:?}");
-        match &recorded[0] {
-            crate::delegation_vault::audit::DelegationAuditAction::IdentityBindingFailed { outcome, .. } => {
-                assert_eq!(*outcome, crate::audit::events::IdentityBindingFailure::Absent);
-            }
-            other => panic!("expected an absent identity binding, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn an_agent_card_fetch_received_over_fabric_records_no_identity_binding() {
-        let (binding, recorded) =
-            received_identity_binding(&gated_surface(false), "GET", "/.well-known/agent-card.json").await;
-
-        assert!(binding.is_none());
-        assert!(recorded.is_empty(), "{recorded:?}");
-    }
-
-    #[tokio::test]
-    async fn an_agent_card_fetch_at_a_configured_card_location_received_over_fabric_records_no_identity_binding() {
-        let surface: crate::config::agent_surface::AgentSurface = serde_json::from_value(serde_json::json!({
-            "surface_id": "gated", "name": "gated",
-            "access_point": {
-                "listen_address": "https://gateway.example", "route": "/gated", "protocol": "a2a",
-                "agent_card_path": "/cards/alpha"
-            },
-            "target": {"endpoint": "https://agent.example"}
-        }))
-        .unwrap();
-        let (binding, recorded) = received_identity_binding(&surface, "GET", "/cards/alpha").await;
-
-        assert!(binding.is_none());
-        assert!(recorded.is_empty(), "{recorded:?}");
-    }
-
-    #[tokio::test]
-    async fn an_ap2_request_without_a_presentation_received_over_fabric_is_recorded_as_absent() {
-        let surface: crate::config::agent_surface::AgentSurface = serde_json::from_value(serde_json::json!({
-            "surface_id": "gated", "name": "gated",
-            "access_point": {"listen_address": "https://gateway.example", "route": "/gated", "protocol": "ap2"},
-            "target": {"endpoint": "https://agent.example"}
-        }))
-        .unwrap();
-        let (binding, recorded) = received_identity_binding(&surface, "POST", "/rpc").await;
-
-        assert!(binding.is_none());
-        assert_eq!(recorded.len(), 1, "{recorded:?}");
-        match &recorded[0] {
-            crate::delegation_vault::audit::DelegationAuditAction::IdentityBindingFailed { outcome, .. } => {
-                assert_eq!(*outcome, crate::audit::events::IdentityBindingFailure::Absent);
-            }
-            other => panic!("expected an absent identity binding, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn a_didcomm_request_received_over_fabric_records_no_identity_binding() {
-        let surface: crate::config::agent_surface::AgentSurface = serde_json::from_value(serde_json::json!({
-            "surface_id": "gated", "name": "gated",
-            "access_point": {"listen_address": "https://gateway.example", "route": "/gated", "protocol": "didcomm"},
-            "target": {"endpoint": "https://agent.example"}
-        }))
-        .unwrap();
-        let (binding, recorded) = received_identity_binding(&surface, "POST", "/rpc").await;
-
-        assert!(binding.is_none());
-        assert!(recorded.is_empty(), "{recorded:?}");
-    }
-
     #[tokio::test]
     async fn the_surface_policy_step_on_a_request_received_over_fabric_records_no_identity_binding_of_its_own() {
         let appliance_policy = appliance_surface_policy("package surface.policy\ndefault allow = true").await;
@@ -10761,7 +10388,11 @@ mod tests {
         .await;
 
         assert!(result.is_ok(), "the appliance-wide policy allows the request");
-        let recorded = identity_bindings(events);
+        let recorded: Vec<&str> = events
+            .iter()
+            .map(|event| crate::delegation_vault::audit::action_category(&event.event))
+            .filter(|kind| kind.starts_with("identity_binding"))
+            .collect();
         assert!(recorded.is_empty(), "the receive path records the identity binding once: {recorded:?}");
     }
 
@@ -11374,127 +11005,6 @@ mod tests {
         )
         .await;
         (identity, issuer_did, verification)
-    }
-
-    async fn inbound_presentation(
-        extensions: &[&str],
-        metadata: serde_json::Value,
-        peer_issuers: &crate::gateways::types::PeerIssuers,
-        vc_issuer: Option<&Arc<crate::identity::VCIssuer>>,
-    ) -> (Option<String>, CheckedPresentation) {
-        let body = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": "1",
-            "method": "message/send",
-            "params": { "message": { "role": "user", "parts": [], "extensions": extensions, "metadata": metadata } }
-        });
-        let (identity, _, _, presentation) = extract_caller_identity_inbound(
-            &a2a_surface(),
-            "channel-1",
-            "cfg-1",
-            &serde_json::to_vec(&body).unwrap(),
-            None,
-            None,
-            peer_issuers,
-            vc_issuer,
-            Some(RECEIVING_CONNECTION_POINT_DID),
-        )
-        .await;
-        (identity, presentation)
-    }
-
-    const BINDING_EXT: &str = crate::config::AFFINIDI_AGENT_IDENTITY_BINDING_EXTENSION;
-
-    #[tokio::test]
-    async fn the_credential_presentation_is_the_one_checked_when_both_extensions_are_present() {
-        let signed = crate::identity::test_helpers::signed_agent_presentation().await;
-        let connection = crate::gateways::types::PeerIssuers {
-            attested: Some(signed.issuer_did.clone()),
-            trusted: Vec::new(),
-            require_addressed_presentations: false,
-        };
-        let (identity, presentation) = inbound_presentation(
-            &[CREDENTIAL_EXT, BINDING_EXT],
-            serde_json::json!({
-                CREDENTIAL_EXT: { "verifiablePresentation": signed.presentation.to_string() },
-                BINDING_EXT: { "verifiablePresentation": "not-a-jwt" },
-            }),
-            &connection,
-            Some(&signed.issuer),
-        )
-        .await;
-
-        assert_eq!(identity.as_deref(), Some(signed.holder_did.as_str()));
-        let binding = presentation
-            .outcome
-            .expect("the credential presentation verifies")
-            .expect("a presentation was checked");
-        assert!(binding.verified);
-        assert_eq!(binding.agent_did, signed.holder_did);
-        assert_eq!(binding.gateway_did, signed.issuer_did);
-        assert_eq!(
-            presentation.vp_jwt.as_deref(),
-            Some(
-                signed
-                    .presentation
-                    .to_string()
-                    .as_str()
-            )
-        );
-    }
-
-    #[tokio::test]
-    async fn a_presentation_from_a_foreign_issuer_is_returned_as_its_failure() {
-        let signed = crate::identity::test_helpers::signed_agent_presentation().await;
-        let (identity, presentation) = inbound_presentation(
-            &[CREDENTIAL_EXT],
-            serde_json::json!({ CREDENTIAL_EXT: { "verifiablePresentation": signed.presentation.to_string() } }),
-            &peer_issuers(&[]),
-            Some(&signed.issuer),
-        )
-        .await;
-
-        assert_eq!(identity, None);
-        let error = presentation
-            .outcome
-            .expect_err("an issuer outside the connection fails the check");
-        assert!(error.contains("not an issuer of the sending connection"), "{error}");
-        assert_eq!(presentation.vp_jwt, None);
-    }
-
-    #[tokio::test]
-    async fn a_presentation_whose_holder_is_not_its_credential_subject_yields_no_caller_identity() {
-        let signed =
-            crate::identity::test_helpers::signed_agent_presentation_for_another_subject("did:web:someone-else").await;
-        let connection = crate::gateways::types::PeerIssuers {
-            attested: Some(signed.issuer_did.clone()),
-            trusted: Vec::new(),
-            require_addressed_presentations: false,
-        };
-        let (identity, presentation) = inbound_presentation(
-            &[CREDENTIAL_EXT],
-            serde_json::json!({ CREDENTIAL_EXT: { "verifiablePresentation": signed.presentation.to_string() } }),
-            &connection,
-            Some(&signed.issuer),
-        )
-        .await;
-
-        assert_eq!(identity, None, "a presentation assembled from another subject's credential identifies no caller");
-        assert!(presentation.outcome.is_err(), "{:?}", presentation.outcome);
-    }
-
-    #[tokio::test]
-    async fn a_request_without_a_presentation_returns_none_checked() {
-        let (_, presentation) = inbound_presentation(
-            &[RAW_IDENTITY_EXT],
-            serde_json::json!({ RAW_IDENTITY_EXT: { "agentId": "agent-7" } }),
-            &peer_issuers(&[]),
-            None,
-        )
-        .await;
-
-        assert!(matches!(presentation.outcome, Ok(None)), "{:?}", presentation.outcome);
-        assert_eq!(presentation.vp_jwt, None);
     }
 
     async fn audit_record(

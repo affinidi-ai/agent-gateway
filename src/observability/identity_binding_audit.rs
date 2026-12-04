@@ -92,7 +92,8 @@ pub fn record_identity_binding(event: IdentityBindingAuditEvent<'_>) {
     let user_hash_str = user_hash.unwrap_or_default();
     let assurance_str = assurance.unwrap_or_default();
     let caller_fields_str = caller_field_names.join(",");
-    let error_detail_str = error_detail.unwrap_or_default();
+    let error_detail_str =
+        crate::audit::request_events::capped_identity_binding_detail(error_detail.unwrap_or_default());
     let surface_variant = crate::observability::policy_audit::current_request_variant();
 
     match outcome {
@@ -110,7 +111,7 @@ pub fn record_identity_binding(event: IdentityBindingAuditEvent<'_>) {
                 assurance = assurance_str,
                 delegated = delegated,
                 caller_fields = caller_fields_str.as_str(),
-                error_detail = error_detail_str,
+                error_detail = error_detail_str.as_str(),
                 "identity binding: invalid"
             );
         }
