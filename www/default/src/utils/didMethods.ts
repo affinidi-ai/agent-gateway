@@ -11,6 +11,12 @@ export interface DidMethodSupport {
   did_host_is_local: boolean;
   /** `localhost`, `*.localhost`, `127/8`, `::1` or the unspecified `0.0.0.0` and `::`: only a mediator on the same machine can reach it. */
   did_host_is_loopback: boolean;
+  /**
+   * `localhost` or a `*.localhost` name: the gateway serves its DIDs there over plain HTTP,
+   * and a did:web is always fetched over HTTPS, so did:web can't work with any mediator.
+   * Absent from older gateways.
+   */
+  did_web_unresolvable?: boolean;
   /** The method the gateway recommends: `peer` for a local DID host, else `web`. */
   recommended: 'peer' | 'web';
 }
@@ -29,6 +35,7 @@ function asDidMethodSupport(value: unknown): DidMethodSupport | null {
     did_host: data.did_host,
     did_host_is_local: data.did_host_is_local,
     did_host_is_loopback: data.did_host_is_loopback,
+    did_web_unresolvable: data.did_web_unresolvable === true,
     recommended: data.recommended === 'peer' ? 'peer' : 'web',
   };
 }
@@ -104,6 +111,28 @@ export function webDidsBlocked(
   return Boolean(support?.did_host_is_loopback) && mediatorIsLocal === false;
 }
 
+/** Whether did:web can't work with any mediator: this gateway's DIDs live on a `localhost` name. */
+export function webDidBlocked(support: DidMethodSupport | null): boolean {
+  return Boolean(support?.did_web_unresolvable);
+}
+
+/** Whether `method` can't work here, so its option is disabled. */
+export function didMethodBlocked(
+  method: string,
+  support: DidMethodSupport | null,
+  mediatorIsLocal: boolean | undefined
+): boolean {
+  return (
+    (webDidsBlocked(support, mediatorIsLocal) && needsReachableDidHost(method)) ||
+    (method === 'web' && webDidBlocked(support))
+  );
+}
+
+/** Why did:web can't work from a `localhost` DID host, whatever the mediator. */
+export function webDidReason(didHost: string): string {
+  return `This gateway serves its DIDs on ${didHost} over plain HTTP, but a did:web is always fetched over HTTPS, so no mediator can resolve it. Use did:peer or did:webvh.`;
+}
+
 /** Why did:web and did:webvh can't work from a loopback DID host. */
 export function loopbackDidHostReason(didHost: string): string {
   return `This gateway runs on ${didHost}, so a hosted mediator can't fetch a did:web or did:webvh from it. Use did:peer, or run the gateway on a public domain.`;
@@ -135,7 +164,5 @@ export function effectiveDidMethod(
 ): string {
   if (!picked && loading) return '';
   const chosen = picked || defaultDidMethod(support);
-  return webDidsBlocked(support, mediatorIsLocal) && needsReachableDidHost(chosen)
-    ? 'peer'
-    : chosen;
+  return didMethodBlocked(chosen, support, mediatorIsLocal) ? 'peer' : chosen;
 }

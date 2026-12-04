@@ -546,6 +546,7 @@ test.describe("DID method on a loopback gateway", () => {
     did_host: "localhost:8451",
     did_host_is_local: true,
     did_host_is_loopback: true,
+    did_web_unresolvable: true,
     recommended: "peer",
   };
   const HOSTED_MEDIATOR = { ...MEDIATOR, endpoint_is_local: false };

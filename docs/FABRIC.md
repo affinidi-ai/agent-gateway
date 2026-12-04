@@ -443,7 +443,9 @@ Locality is read from the name alone; nothing is resolved. There are two tiers:
   a directory mediator's record included:
   `{"code": "did_method_unreachable", "did_method", "did_host", "mediator_host", "message"}`.
   A mediator counts as local when its endpoint is `localhost`, a `*.localhost` name, or a
-  loopback, unspecified, private, link-local or unique-local address.
+  loopback, unspecified, private, link-local or unique-local address. On a `localhost` or
+  `*.localhost` name a did:web is refused for every mediator, local ones included, with
+  `mediator_host` `null`: see [Which scheme a DID is fetched with](#which-scheme-a-did-is-fetched-with).
 - **Likely local**: loopback, or a private (RFC 1918), link-local, unique-local (`fc00::/7`),
   shared (`100.64.0.0/10`, e.g. Tailscale) address, or an mDNS `*.local` name. A mediator on the
   same network may still fetch from it, so did:web and did:webvh are never refused here; a new
@@ -456,16 +458,45 @@ and the method a new Connection Point should use. `GET /v1/payment-gateways/did-
 add payment gateways but not view peer gateways reads it too:
 
 ```json
-{"did_host": "localhost:8451", "did_host_is_local": true, "did_host_is_loopback": true, "recommended": "peer"}
+{"did_host": "localhost:8451", "did_host_is_local": true, "did_host_is_loopback": true, "did_web_unresolvable": true, "recommended": "peer"}
 ```
 
 `did_host_is_local` is the likely-local tier and `did_host_is_loopback` the loopback one;
+`did_web_unresolvable` is `true` on a `localhost` or `*.localhost` name, where the wizards disable
+did:web whatever the mediator;
 `recommended` is `peer` when `did_host_is_local`, else `web`. The dashboard's pairing wizards
 start on `recommended`. Every mediator in `GET /v1/mediators`, `GET /v1/mediators/{id}` and
 `GET /v1/mediators/compatible` carries `endpoint_is_local`, by the mediator rule above applied to
 its HTTP endpoint; `false` when the endpoint can't be resolved from its DID or document. A
 mediator directory entry has no document of its own, so its `endpoint_is_local` comes from the
 document of the provided record a Connection Point on that entry reuses, else from the entry's DID.
+
+### Which scheme a DID is fetched with
+
+Other gateways and mediators fetch this gateway's DIDs, its own identity DID included, which
+signs the issuer attestation every pairing checks:
+
+| DID domain host | did:webvh | did:web |
+|---|---|---|
+| `localhost`, `*.localhost` | `http` | `https` |
+| Any other host: loopback or private addresses, VPC names, public domains | `https` | `https` |
+
+`did.domain` names one port, so on a `localhost` name it can't serve both. The gateway's identity
+DID is a did:webvh, so on startup a `localhost` or `*.localhost` DID domain is moved to the HTTP
+listener on that host (HTTPS only when no inbound HTTP external URL names it), and a did:web there
+is refused, as above. A did:webvh or did:peer works.
+
+On any other host, did:webvh and did:web are both fetched over `https`, so `did.domain` must name
+an HTTPS listener, or a proxy in front of the gateway, with a certificate the other gateways
+trust (resolvers check it against the operating system's trust store). In a private network
+that's a name in a domain you own with a certificate from a public CA, or a private CA every
+peer trusts. The other gateways also need `[did_cache] allow_private_hosts` to fetch from a
+private host at all.
+
+On startup the gateway warns when its DID domain is local and no inbound listener's
+`external_urls` serves that scheme on that port. It also warns when its stored identity DID is on
+another `localhost` port than `did.domain`, as one created before this rule is: other gateways
+can't resolve it, so move its `vc_keys` storage aside, start again and pair again.
 
 ## Pausing for mediator access
 

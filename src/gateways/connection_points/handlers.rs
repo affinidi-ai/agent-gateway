@@ -782,7 +782,7 @@ fn reachable_mediator_endpoint(
         warn!(
             did_method = refusal.did_method,
             did_host = %refusal.did_host,
-            mediator_host = %refusal.mediator_host,
+            mediator_host = refusal.mediator_host.as_deref().unwrap_or("any"),
             "Refusing a connection point whose DIDs the mediator can't resolve"
         );
         CreateError::from(refusal)
@@ -3457,12 +3457,26 @@ mod tests {
         assert_eq!(refused.key_files, 0, "no DID or key is written");
     }
 
+    /// Resolvers fetch a did:web over HTTPS, and a `localhost` DID domain names the
+    /// gateway's HTTP listener, so even a local mediator can't resolve it.
     #[tokio::test]
-    async fn a_did_web_on_a_localhost_gateway_is_created_through_a_local_mediator() {
-        let created = create_through_mediator("localhost:8451", "http://localhost:7037", "web").await;
+    async fn a_did_web_on_a_localhost_gateway_is_refused_through_a_local_mediator() {
+        let refused = create_through_mediator("localhost:8451", "http://localhost:7037", "web").await;
+
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+        assert_eq!(refused.body["code"], "did_method_unreachable");
+        assert_eq!(refused.body["mediator_host"], serde_json::Value::Null);
+        assert_eq!(refused.stored_points, 0, "no connection point is stored");
+        assert_eq!(refused.key_files, 0, "no DID or key is written");
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn a_did_webvh_on_a_localhost_gateway_is_created_through_a_local_mediator() {
+        let created = create_through_mediator("localhost:8451", "http://localhost:7037", "webvh").await;
 
         assert_eq!(created.status, StatusCode::OK, "{}", created.body);
-        assert_eq!(created.body["connection_point"]["did_method"], "web");
+        assert_eq!(created.body["connection_point"]["did_method"], "webvh");
         assert_eq!(created.stored_points, 1);
     }
 

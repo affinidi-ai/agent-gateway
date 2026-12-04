@@ -166,6 +166,23 @@ fn extract_domain_from_proxy_did(proxy_did: &str) -> String {
     crate::identity::utils::extract_domain_from_did(proxy_did)
 }
 
+/// The localhost domain a stored gateway DID was created on, when it is not the configured
+/// `did.domain`. Other gateways look the DID up at the domain inside it, so a gateway whose
+/// localhost domain moved, for example from its HTTPS port to its HTTP one, keeps a DID they
+/// cannot resolve and they reject its issuer attestation.
+fn stale_localhost_did_domain(
+    proxy_did: &str,
+    configured_domain: &str,
+) -> Option<String> {
+    let is_localhost = |domain: &str| {
+        url::Url::parse(&format!("http://{domain}"))
+            .ok()
+            .is_some_and(|url| url.host_str() == Some("localhost"))
+    };
+    let stored = extract_domain_from_proxy_did(proxy_did);
+    (is_localhost(&stored) && is_localhost(configured_domain) && stored != configured_domain).then_some(stored)
+}
+
 /// The public JWK of a DIDComm key-agreement secret, without its private `d` parameter.
 pub(crate) fn public_key_agreement_jwk(
     secret: &affinidi_tdk_common::secrets_resolver::secrets::Secret,
@@ -477,7 +494,16 @@ impl VCIssuer {
         tokio::fs::create_dir_all(&storage_path).await?;
 
         // Load or generate proxy DID and keys
-        let config = Self::load_or_create_config(storage_path.clone(), proxy_domain).await?;
+        let config = Self::load_or_create_config(storage_path.clone(), proxy_domain.clone()).await?;
+        if let Some(stored_domain) = stale_localhost_did_domain(&config.proxy_did, &proxy_domain) {
+            warn!(
+                gateway_did = %config.proxy_did,
+                "The gateway DID is on '{stored_domain}' but did.domain is '{proxy_domain}', so other local \
+                 gateways cannot resolve it and reject its pairing requests. Stop the gateway, move {} aside \
+                 so a new DID is created on '{proxy_domain}', start it again and pair again.",
+                storage_path.display()
+            );
+        }
         let config = Arc::new(RwLock::new(config));
         let vc_issuer = if let Some(provided_vc_issuer) = vc_issuer {
             provided_vc_issuer
@@ -2703,6 +2729,20 @@ mod tests {
     use crate::identity::{IdentityStore, VpChallengeStore};
     use serde_json::json;
     use std::collections::HashMap;
+
+    #[test]
+    fn stale_localhost_did_domain_names_a_moved_localhost_port() {
+        assert_eq!(
+            stale_localhost_did_domain("did:webvh:z6MkScid123:localhost%3A8443", "localhost:8080"),
+            Some("localhost:8443".to_string())
+        );
+    }
+
+    #[test]
+    fn stale_localhost_did_domain_ignores_a_matching_or_public_domain() {
+        assert_eq!(stale_localhost_did_domain("did:webvh:z6MkScid123:localhost%3A8080", "localhost:8080"), None);
+        assert_eq!(stale_localhost_did_domain("did:webvh:z6MkScid123:gw.example.com", "gw2.example.com"), None);
+    }
 
     #[test]
     fn extract_domain_from_proxy_did_supports_didwebvh() {

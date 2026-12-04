@@ -6,8 +6,11 @@ import {
   PAYMENT_GATEWAY_DID_METHODS,
   defaultDidMethod,
   didHostReason,
+  didMethodBlocked,
   effectiveDidMethod,
   useDidMethodSupport,
+  webDidBlocked,
+  webDidReason,
   webDidsBlocked,
 } from './didMethods';
 
@@ -18,18 +21,21 @@ const local = {
   did_host: 'localhost:8976',
   did_host_is_local: true,
   did_host_is_loopback: true,
+  did_web_unresolvable: true,
   recommended: 'peer' as const,
 };
 const privateHost = {
   did_host: '192.168.1.20:8976',
   did_host_is_local: true,
   did_host_is_loopback: false,
+  did_web_unresolvable: false,
   recommended: 'peer' as const,
 };
 const publicHost = {
   did_host: 'gateway.example.com',
   did_host_is_local: false,
   did_host_is_loopback: false,
+  did_web_unresolvable: false,
   recommended: 'web' as const,
 };
 
@@ -126,6 +132,34 @@ describe('DID method choice', () => {
     expect(effectiveDidMethod('webvh', privateHost, false)).toBe('webvh');
     expect(effectiveDidMethod('', privateHost, false)).toBe('peer');
     expect(effectiveDidMethod('', null, false)).toBe('web');
+  });
+
+  it('blocks did:web for every mediator on a localhost name, and nothing else', () => {
+    const loopbackAddress = { ...local, did_host: '127.0.0.1:8443', did_web_unresolvable: false };
+    expect(webDidBlocked(local)).toBe(true);
+    expect(webDidBlocked(loopbackAddress)).toBe(false);
+    expect(webDidBlocked(null)).toBe(false);
+    expect(didMethodBlocked('web', local, true)).toBe(true);
+    expect(didMethodBlocked('web', loopbackAddress, true)).toBe(false);
+    expect(didMethodBlocked('webvh', local, true)).toBe(false);
+    expect(didMethodBlocked('peer', local, false)).toBe(false);
+    expect(effectiveDidMethod('web', local, true)).toBe('peer');
+    expect(effectiveDidMethod('webvh', local, true)).toBe('webvh');
+    expect(webDidReason('localhost:8976')).toBe(
+      'This gateway serves its DIDs on localhost:8976 over plain HTTP, but a did:web is always fetched over HTTPS, so no mediator can resolve it. Use did:peer or did:webvh.'
+    );
+  });
+
+  it('reads did_web_unresolvable, which older gateways leave out', async () => {
+    get.mockResolvedValue({ data: local });
+    const { result } = renderHook(() => useDidMethodSupport());
+    await waitFor(() => expect(result.current.support?.did_web_unresolvable).toBe(true));
+
+    const { did_web_unresolvable: _left_out, ...olderAnswer } = local;
+    get.mockResolvedValue({ data: olderAnswer });
+    const { result: older } = renderHook(() => useDidMethodSupport());
+    await waitFor(() => expect(older.current.loading).toBe(false));
+    expect(older.current.support?.did_web_unresolvable).toBe(false);
   });
 
   it('commits no default while the support is loading, but keeps a picked method', () => {

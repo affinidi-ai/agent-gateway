@@ -452,7 +452,9 @@ gateway wizard), the pairing wizards start on the `recommended` did:peer
 ([`www/default/src/utils/didMethods.ts`](www/default/src/utils/didMethods.ts)), and their shared
 `DidMethodField` explains did:web and did:webvh. Only on a loopback DID domain
 (`did_host_is_loopback`) does the API refuse them for a hosted mediator, so only there does the
-field disable them for a known hosted one; a `400 did_method_unreachable` or a `502` unresolvable
+field disable them for a known hosted one. On a `localhost` or `*.localhost` name
+(`did_web_unresolvable`) the API refuses did:web for every mediator, since it is fetched over HTTPS
+from a plain-HTTP port, so the field always disables Web there. A `400 did_method_unreachable` or a `502` unresolvable
 DID shows as an error, not the allow-list step; see _DID method in the pairing wizards_ in
 [`www/default/AGENTS.md`](www/default/AGENTS.md#did-method-in-the-pairing-wizards) and
 [`docs/FABRIC.md`](docs/FABRIC.md#did-methods-on-a-local-did-domain).

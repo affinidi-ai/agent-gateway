@@ -251,6 +251,16 @@ fn did_domain_is_reported_as_loopback(world: &mut SurfaceWorld) {
     assert_eq!(body["did_host_is_loopback"], Value::Bool(true), "the DID domain is loopback in {body}");
 }
 
+#[then("did:web is reported as unresolvable on it")]
+fn did_web_is_reported_unresolvable(world: &mut SurfaceWorld) {
+    let body = &world
+        .admin_response
+        .as_ref()
+        .expect("the DID methods were read")
+        .body;
+    assert_eq!(body["did_web_unresolvable"], Value::Bool(true), "did:web is unresolvable in {body}");
+}
+
 #[then(expr = "the recommended DID method is {string}")]
 fn recommended_did_method_is(
     world: &mut SurfaceWorld,

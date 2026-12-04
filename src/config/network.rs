@@ -329,6 +329,15 @@ pub struct RouteCategory {
     pub fallback: bool,
 }
 
+/// Whether two host names are the same, ignoring case and a trailing root dot.
+fn same_host_name(
+    a: &str,
+    b: &str,
+) -> bool {
+    a.trim_end_matches('.')
+        .eq_ignore_ascii_case(b.trim_end_matches('.'))
+}
+
 impl NetworkConfig {
     /// The route prefixes this configuration registers ahead of the dashboard:
     /// every channel prefix, every MCP proxy prefix, every `proxy` route and
@@ -465,21 +474,32 @@ impl NetworkConfig {
             .collect()
     }
 
-    /// Normalize localhost DID domains to a reachable inbound localhost listener.
+    /// Normalize a `localhost` or `*.localhost` DID domain to a reachable inbound
+    /// listener on the same host.
     ///
-    /// DID domains do not carry a URL scheme, so when a localhost domain points at
-    /// a listener that is not externally reachable we align it with the configured
-    /// inbound localhost external URL. `did:webvh` requires HTTPS, so HTTPS is
-    /// preferred; HTTP is only used as a local-development fallback when no inbound
-    /// HTTPS localhost external URL is configured.
+    /// DID domains do not carry a URL scheme, so when such a domain points at a
+    /// listener that is not externally reachable we align it with a configured
+    /// inbound external URL on that host. Resolvers look a did:webvh on a loopback
+    /// name up over plain HTTP ([`crate::url_validation::did_webvh_fetch_scheme`]), so
+    /// the HTTP listener is preferred: naming the HTTPS port would send that lookup to
+    /// a TLS listener, it would fail, and peers would reject this gateway's issuer
+    /// attestation. HTTPS is only a fallback when no inbound HTTP external URL on the
+    /// host is configured. Other hosts, loopback addresses included, are left alone.
     pub fn normalize_localhost_did_domain(&mut self) -> Option<(String, String)> {
         let current = self.did.domain.clone();
         let current_url = Url::parse(&format!("http://{}", current)).ok()?;
-        if current_url.host_str() != Some("localhost") {
+        let host = current_url
+            .host_str()?
+            .to_string();
+        if !crate::url_validation::is_loopback_host_name(&host) {
             return None;
         }
+        let same_host = |url: &Url| {
+            url.host_str()
+                .is_some_and(|candidate| same_host_name(candidate, &host))
+        };
 
-        let replacement = ["https", "http"]
+        let replacement = ["http", "https"]
             .into_iter()
             .find_map(|scheme| {
                 self.listeners
@@ -490,11 +510,11 @@ impl NetworkConfig {
                     .find(|url| {
                         url.scheme()
                             .eq_ignore_ascii_case(scheme)
-                            && url.host_str() == Some("localhost")
+                            && same_host(url)
                     })
                     .map(|url| match url.port() {
-                        Some(port) => format!("localhost:{port}"),
-                        None => "localhost".to_string(),
+                        Some(port) => format!("{host}:{port}"),
+                        None => host.clone(),
                     })
             })?;
 
@@ -504,6 +524,86 @@ impl NetworkConfig {
 
         self.did.domain = replacement.clone();
         Some((current, replacement))
+    }
+
+    /// The `https` base URL for callbacks a browser or provider reaches, such as the
+    /// credential delegation and OAuth callbacks, which must be HTTPS. It is
+    /// `https://{did.domain}`, except on a `localhost` or `*.localhost` DID domain, which
+    /// names the HTTP listener there: then it is the inbound HTTPS external URL on that
+    /// host, when one is configured.
+    pub fn https_base_url(&self) -> String {
+        let domain = self
+            .did
+            .domain
+            .trim_end_matches('/');
+        let fallback = format!("https://{domain}");
+        let Some(host) = Url::parse(&format!("http://{domain}"))
+            .ok()
+            .and_then(|url| {
+                url.host_str()
+                    .map(str::to_string)
+            })
+        else {
+            return fallback;
+        };
+        if !crate::url_validation::is_loopback_host_name(&host) {
+            return fallback;
+        }
+        self.listeners
+            .iter()
+            .filter(|listener| listener.listener_type == "inbound")
+            .flat_map(|listener| listener.external_urls.iter())
+            .filter_map(|external_url| Url::parse(external_url).ok())
+            .find(|url| {
+                url.scheme() == "https"
+                    && url
+                        .host_str()
+                        .is_some_and(|candidate| same_host_name(candidate, &host))
+            })
+            .map(|url| match url.port() {
+                Some(port) => format!("https://{host}:{port}"),
+                None => format!("https://{host}"),
+            })
+            .unwrap_or(fallback)
+    }
+
+    /// The URL other gateways fetch this gateway's did:webvh from, when no inbound
+    /// listener's external URL serves it: same scheme and port, and the same host (or
+    /// another loopback host). Only checked for a local DID domain (loopback, private,
+    /// link-local, shared or `*.local`), where `external_urls` are expected to list the
+    /// address; a public domain is often served through a proxy the config doesn't name.
+    pub fn unserved_did_lookup(&self) -> Option<Url> {
+        let domain = self
+            .did
+            .domain
+            .trim_end_matches('/');
+        if !crate::url_validation::is_local_did_domain(domain) {
+            return None;
+        }
+        let host = Url::parse(&format!("http://{domain}"))
+            .ok()?
+            .host_str()?
+            .to_string();
+        let scheme = crate::url_validation::did_webvh_fetch_scheme(&host);
+        let lookup = Url::parse(&format!("{scheme}://{domain}/")).ok()?;
+        let lookup_is_loopback = crate::url_validation::is_loopback_did_domain(domain);
+        let served = self
+            .listeners
+            .iter()
+            .filter(|listener| listener.listener_type == "inbound")
+            .flat_map(|listener| listener.external_urls.iter())
+            .filter_map(|external_url| Url::parse(external_url).ok())
+            .any(|url| {
+                url.scheme() == lookup.scheme()
+                    && url.port_or_known_default() == lookup.port_or_known_default()
+                    && url
+                        .host_str()
+                        .is_some_and(|candidate| {
+                            same_host_name(candidate, &host)
+                                || (lookup_is_loopback && crate::url_validation::is_loopback_did_domain(candidate))
+                        })
+            });
+        (!served).then_some(lookup)
     }
 
     /// Get the ports of every outbound listener. Used to bucket outbound
@@ -1045,12 +1145,28 @@ mod url_mapping_tests {
     }
 
     #[test]
-    fn normalize_localhost_did_domain_prefers_https_listener() {
+    fn normalize_localhost_did_domain_prefers_http_listener() {
         let mut cfg = cfg_with_listeners(serde_json::json!([
             {
                 "id": "http", "name": "http", "bind_address": "0.0.0.0", "port": 8080,
                 "protocol": "http", "external_urls": ["http://localhost:8080"], "listener_type": "inbound"
             },
+            {
+                "id": "https", "name": "https", "bind_address": "0.0.0.0", "port": 8443,
+                "protocol": "https", "external_urls": ["https://localhost:8443"], "listener_type": "inbound"
+            }
+        ]));
+        cfg.did.domain = "localhost:8443".to_string();
+
+        let change = cfg.normalize_localhost_did_domain();
+
+        assert_eq!(change, Some(("localhost:8443".to_string(), "localhost:8080".to_string())));
+        assert_eq!(cfg.did.domain, "localhost:8080");
+    }
+
+    #[test]
+    fn normalize_localhost_did_domain_falls_back_to_https_listener() {
+        let mut cfg = cfg_with_listeners(serde_json::json!([
             {
                 "id": "https", "name": "https", "bind_address": "0.0.0.0", "port": 8443,
                 "protocol": "https", "external_urls": ["https://localhost:8443"], "listener_type": "inbound"
@@ -1064,20 +1180,152 @@ mod url_mapping_tests {
         assert_eq!(cfg.did.domain, "localhost:8443");
     }
 
+    /// A second local gateway looks this gateway's DID up at `base_url_for_domain(did.domain)`,
+    /// which is `http://` for `localhost`. The domain must name a listener that answers that
+    /// scheme on that port, or the lookup fails and pairing ends in "Invalid issuer attestation".
+    #[cfg(feature = "didwebvh")]
     #[test]
-    fn normalize_localhost_did_domain_falls_back_to_http_listener() {
+    fn normalize_localhost_did_domain_names_a_listener_serving_the_lookup_scheme() {
+        // The inbound listeners `scripts/_prepare.sh` writes for a local instance with no public URL.
         let mut cfg = cfg_with_listeners(serde_json::json!([
             {
-                "id": "http", "name": "http", "bind_address": "0.0.0.0", "port": 8080,
-                "protocol": "http", "external_urls": ["http://localhost:8080"], "listener_type": "inbound"
+                "id": "http-listener", "name": "http", "bind_address": "0.0.0.0", "port": 8080,
+                "protocol": "http", "external_urls": ["http://localhost:8080", "http://localhost:8080"],
+                "listener_type": "inbound"
+            },
+            {
+                "id": "https-listener", "name": "https", "bind_address": "0.0.0.0", "port": 8443,
+                "protocol": "https", "external_urls": ["http://localhost:8080", "https://localhost:8443"],
+                "listener_type": "inbound"
             }
         ]));
+        cfg.did.domain = "localhost".to_string();
+
+        cfg.normalize_localhost_did_domain();
+
+        let lookup = Url::parse(&crate::identity::didwebvh::base_url_for_domain(&cfg.did.domain))
+            .expect("the lookup URL should parse");
+        let served = cfg
+            .listeners
+            .iter()
+            .filter(|listener| listener.listener_type == "inbound")
+            .flat_map(|listener| listener.external_urls.iter())
+            .filter_map(|url| Url::parse(url).ok())
+            .any(|url| {
+                url.scheme() == lookup.scheme() && url.port_or_known_default() == lookup.port_or_known_default()
+            });
+        assert!(served, "no inbound listener serves the DID lookup {lookup}");
+    }
+
+    /// `didwebvh-rs` fetches a `*.localhost` name over HTTP too, so it moves to the HTTP
+    /// listener on the same name, never to one on another host.
+    #[test]
+    fn normalize_localhost_did_domain_handles_a_localhost_subdomain() {
+        let mut cfg = cfg_with_listeners(serde_json::json!([
+            { "id": "http", "name": "http", "bind_address": "0.0.0.0", "port": 8080, "protocol": "http",
+              "external_urls": ["http://localhost:8080", "http://gw.localhost:8080"], "listener_type": "inbound" },
+            { "id": "https", "name": "https", "bind_address": "0.0.0.0", "port": 8443, "protocol": "https",
+              "external_urls": ["https://gw.localhost:8443"], "listener_type": "inbound" }
+        ]));
+        cfg.did.domain = "gw.localhost:8443".to_string();
+
+        assert_eq!(
+            cfg.normalize_localhost_did_domain(),
+            Some(("gw.localhost:8443".to_string(), "gw.localhost:8080".to_string()))
+        );
+        assert!(
+            cfg.unserved_did_lookup()
+                .is_none()
+        );
+    }
+
+    /// A loopback address is fetched over HTTPS, so it is not moved to the HTTP listener.
+    #[test]
+    fn normalize_localhost_did_domain_leaves_a_loopback_address_alone() {
+        let mut cfg = cfg_with_listeners(serde_json::json!([
+            { "id": "http", "name": "http", "bind_address": "0.0.0.0", "port": 8080, "protocol": "http",
+              "external_urls": ["http://127.0.0.1:8080"], "listener_type": "inbound" }
+        ]));
+        cfg.did.domain = "127.0.0.1:8443".to_string();
+        assert_eq!(cfg.normalize_localhost_did_domain(), None);
+    }
+
+    /// The fresh local instance `_prepare.sh` writes serves its DID lookup once normalized,
+    /// and the domain it used to pick, the HTTPS port, is reported.
+    #[test]
+    fn unserved_did_lookup_reports_a_localhost_domain_on_the_https_port() {
+        let listeners = serde_json::json!([
+            { "id": "http-listener", "name": "http", "bind_address": "0.0.0.0", "port": 8080, "protocol": "http",
+              "external_urls": ["http://localhost:8080", "http://localhost:8080"], "listener_type": "inbound" },
+            { "id": "https-listener", "name": "https", "bind_address": "0.0.0.0", "port": 8443, "protocol": "https",
+              "external_urls": ["http://localhost:8080", "https://localhost:8443"], "listener_type": "inbound" }
+        ]);
+        let mut cfg = cfg_with_listeners(listeners);
         cfg.did.domain = "localhost:8443".to_string();
+        assert_eq!(
+            cfg.unserved_did_lookup()
+                .map(String::from),
+            Some("http://localhost:8443/".to_string())
+        );
 
-        let change = cfg.normalize_localhost_did_domain();
+        cfg.normalize_localhost_did_domain();
+        assert_eq!(cfg.unserved_did_lookup(), None);
+    }
 
-        assert_eq!(change, Some(("localhost:8443".to_string(), "localhost:8080".to_string())));
-        assert_eq!(cfg.did.domain, "localhost:8080");
+    /// Callbacks must be HTTPS, so on a localhost DID domain, which names the HTTP
+    /// listener, they use the HTTPS listener on the same host.
+    #[test]
+    fn https_base_url_uses_the_https_listener_on_a_localhost_domain() {
+        let mut cfg = cfg_with_listeners(serde_json::json!([
+            { "id": "http-listener", "name": "http", "bind_address": "0.0.0.0", "port": 8080, "protocol": "http",
+              "external_urls": ["http://localhost:8080", "http://localhost:8080"], "listener_type": "inbound" },
+            { "id": "https-listener", "name": "https", "bind_address": "0.0.0.0", "port": 8443, "protocol": "https",
+              "external_urls": ["http://localhost:8080", "https://localhost:8443"], "listener_type": "inbound" }
+        ]));
+        cfg.did.domain = "localhost:8080".to_string();
+        assert_eq!(cfg.https_base_url(), "https://localhost:8443");
+
+        cfg.did.domain = "gw.example.com".to_string();
+        assert_eq!(cfg.https_base_url(), "https://gw.example.com");
+    }
+
+    /// With no HTTPS listener on the host it keeps the old `https://{did.domain}`.
+    #[test]
+    fn https_base_url_falls_back_to_the_did_domain() {
+        let mut cfg = cfg_with_listeners(serde_json::json!([
+            { "id": "http", "name": "http", "bind_address": "0.0.0.0", "port": 8080, "protocol": "http",
+              "external_urls": ["http://localhost:8080"], "listener_type": "inbound" }
+        ]));
+        cfg.did.domain = "localhost:8080".to_string();
+        assert_eq!(cfg.https_base_url(), "https://localhost:8080");
+    }
+
+    #[test]
+    fn unserved_did_lookup_needs_https_for_loopback_and_private_addresses() {
+        let mut cfg = cfg_with_listeners(serde_json::json!([
+            { "id": "http", "name": "http", "bind_address": "0.0.0.0", "port": 8080, "protocol": "http",
+              "external_urls": ["http://127.0.0.1:8080", "http://192.168.1.2:8080"], "listener_type": "inbound" },
+            { "id": "https", "name": "https", "bind_address": "0.0.0.0", "port": 8443, "protocol": "https",
+              "external_urls": ["https://localhost:8443", "https://192.168.1.2:8443"], "listener_type": "inbound" }
+        ]));
+        for (domain, unserved) in [
+            ("127.0.0.1:8080", Some("https://127.0.0.1:8080/")),
+            ("192.168.1.2:8080", Some("https://192.168.1.2:8080/")),
+            // Another loopback host on the right scheme and port is the same listener.
+            ("127.0.0.1:8443", None),
+            ("192.168.1.2:8443", None),
+            // A public domain is often behind a proxy the config doesn't name: not checked.
+            ("gw.example.com", None),
+        ] {
+            cfg.did.domain = domain.to_string();
+            assert_eq!(
+                cfg.unserved_did_lookup()
+                    .map(String::from)
+                    .as_deref(),
+                unserved,
+                "{domain}"
+            );
+        }
     }
 
     #[test]

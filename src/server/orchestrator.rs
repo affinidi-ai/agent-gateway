@@ -2406,7 +2406,7 @@ pub async fn run_axum_proxy(
 
         // Initialize global credential delegation stores for proxy pipeline access
         if let (Some(cp_store), Some(dv_store)) = (&credential_provider_store, &delegation_vault_store) {
-            let base_url = format!("https://{}", network_config.did.domain);
+            let base_url = network_config.https_base_url();
             crate::proxy::server::init_credential_delegation_stores(
                 cp_store.clone(),
                 dv_store.clone(),
@@ -4048,7 +4048,7 @@ pub async fn run_axum_proxy(
         ) =
             (&credential_provider_store, &delegation_vault_store)
         {
-            let base_url = format!("https://{}", network_config.did.domain);
+            let base_url = network_config.https_base_url();
 
             let cp_router = crate::credential_providers::router::create_credential_providers_router(
                 cp_store.clone(),

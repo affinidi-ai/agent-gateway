@@ -584,10 +584,26 @@ fn is_loopback_host(host: &Host<&str>) -> bool {
     match host {
         Host::Ipv4(ip) => is_loopback_or_unspecified_v4(*ip),
         Host::Ipv6(ip) => is_loopback_or_unspecified_v6(*ip),
-        Host::Domain(domain) => {
-            let h = normalised_host_name(domain);
-            h == "localhost" || h.ends_with(".localhost")
-        }
+        Host::Domain(domain) => is_loopback_host_name(domain),
+    }
+}
+
+/// Returns `true` if `host` is `localhost` or a `*.localhost` name, in any case and
+/// with or without a trailing root dot. An address is not a name, so `127.0.0.1` is not.
+pub fn is_loopback_host_name(host: &str) -> bool {
+    let h = normalised_host_name(host);
+    h == "localhost" || h.ends_with(".localhost")
+}
+
+/// The scheme other gateways and mediators fetch a did:webvh on `host` with: `http`
+/// for a `localhost` or `*.localhost` name, as `didwebvh-rs` does under
+/// `HostPolicy::AllowPrivate`, and `https` for every other host, loopback and private
+/// addresses included. A did:web is always fetched over `https`, whatever its host.
+pub fn did_webvh_fetch_scheme(host: &str) -> &'static str {
+    if is_loopback_host_name(host) {
+        "http"
+    } else {
+        "https"
     }
 }
 
@@ -657,6 +673,14 @@ fn did_domain_host_is(
 /// off this machine can fetch a DID document served there.
 pub(crate) fn is_loopback_did_domain(domain: &str) -> bool {
     did_domain_host_is(domain, is_loopback_host)
+}
+
+/// Whether a DID domain's host is a `localhost` or `*.localhost` name, where a
+/// did:webvh is fetched over HTTP ([`did_webvh_fetch_scheme`]) but a did:web over
+/// HTTPS. The gateway's own did:webvh needs `did.domain` on its HTTP listener, so a
+/// did:web there is fetched over HTTPS from a plain-HTTP port and never resolves.
+pub(crate) fn is_loopback_name_did_domain(domain: &str) -> bool {
+    did_domain_host_is(domain, |host| matches!(host, Host::Domain(name) if is_loopback_host_name(name)))
 }
 
 /// Whether a DID domain is likely out of a hosted mediator's reach: a

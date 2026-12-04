@@ -132,6 +132,36 @@ describe('EnterDetailsStep DID method', () => {
     expect(screen.queryByTestId('did-method-local-host-reason')).not.toBeInTheDocument();
   });
 
+  it('disables only Web on a localhost name for a local mediator, saying why', async () => {
+    renderStep({
+      didMethodSupport: { ...localHost, did_web_unresolvable: true },
+      mediatorEndpointIsLocal: true,
+      initialDidMethod: 'web',
+    });
+
+    const select = await didMethodSelect();
+    expect(select).toHaveValue('peer');
+    expect(option(/did:web\)/).disabled).toBe(true);
+    expect(option(/did:webvh/).disabled).toBe(false);
+    const reason = screen.getByTestId('did-method-web-reason');
+    expect(reason).toHaveTextContent('a did:web is always fetched over HTTPS');
+    expect(select.getAttribute('aria-describedby')?.split(' ')).toContain(reason.id);
+
+    fireEvent.change(select, { target: { value: 'webvh' } });
+    expect(select).toHaveValue('webvh');
+  });
+
+  it('shows only the hosted-mediator reason on a localhost name with a hosted mediator', async () => {
+    renderStep({
+      didMethodSupport: { ...localHost, did_web_unresolvable: true },
+      mediatorEndpointIsLocal: false,
+    });
+
+    await didMethodSelect();
+    expect(screen.getByTestId('did-method-local-host-reason')).toHaveTextContent(REASON);
+    expect(screen.queryByTestId('did-method-web-reason')).not.toBeInTheDocument();
+  });
+
   it('keeps a method picked earlier over the default', async () => {
     renderStep({
       didMethodSupport: localHost,

@@ -3421,7 +3421,8 @@ method support once through `useDidMethodSupport(endpoint)` (`utils/didMethods.t
 (`CONNECTION_POINT_DID_METHODS`, the default); the payment wizard reads
 `GET /payment-gateways/did-methods` (`PAYMENT_GATEWAY_DID_METHODS`), gated by the payment gateways
 view permission, which answers the same. The response is `{ did_host, did_host_is_local,
-did_host_is_loopback, recommended }`. A did:web or did:webvh names a document the mediator has to
+did_host_is_loopback, did_web_unresolvable, recommended }`; an older gateway leaves out
+`did_web_unresolvable`, read as `false`. A did:web or did:webvh names a document the mediator has to
 fetch from `did_host`, so the field has two tiers:
 
 - **Loading:** until the request answers (`loading`, at most `DID_METHODS_TIMEOUT_MS`), the step
@@ -3440,7 +3441,12 @@ fetch from `did_host`, so the field has two tiers:
   the reason (`did-method-local-host-reason`, "This gateway runs on {did_host}, so a hosted
   mediator can't fetch …") shows under the help text. The reason shows whenever an option is
   disabled, so the switch is never silent; picking a local mediator, or none, brings the picked
-  method back. With a local mediator they stay enabled with no reason.
+  method back. With a local mediator they stay enabled with no reason, except as below.
+- **`localhost` name** (`did_web_unresolvable`): the gateway serves its DIDs there over plain HTTP
+  and a did:web is always fetched over HTTPS, so the API refuses did:web for every mediator.
+  **Web** is disabled whatever the mediator, a picked Web switches to Peer, and its own reason
+  (`did-method-web-reason`, "This gateway serves its DIDs on {did_host} over plain HTTP, …")
+  shows, unless the hosted-mediator reason already does. **WebVH** follows the loopback rule.
 - **Private** (`did_host_is_local` but not loopback: a private, link-local, CGNAT or `*.local`
   domain; the API never refuses it, since a mediator on the same network might reach it): **Web**
   and **WebVH** stay enabled and nothing switches. While one of them is selected and the mediator

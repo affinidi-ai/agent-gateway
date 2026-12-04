@@ -3428,7 +3428,7 @@ pub async fn connect_via_oob<
         warn!(
             did_method = refusal.did_method,
             did_host = %refusal.did_host,
-            mediator_host = %refusal.mediator_host,
+            mediator_host = refusal.mediator_host.as_deref().unwrap_or("any"),
             "Refusing a gateway connection whose DIDs the mediator can't resolve"
         );
     })?;
@@ -6152,7 +6152,7 @@ mod pause_tests {
     /// a hosted inviter mediator with no acceptor mediator is covered by
     /// `the_acceptance_reach_check_covers_both_mediators`.
     #[test]
-    fn accepting_a_link_on_a_localhost_gateway_is_refused_only_for_a_did_web_through_a_hosted_mediator() {
+    fn accepting_a_link_on_a_localhost_gateway_is_refused_for_a_did_web_or_through_a_hosted_mediator() {
         let reserved = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -6242,13 +6242,26 @@ mod pause_tests {
                     "no DID or key is written"
                 );
 
+                // A did:web on a `localhost` name is fetched over HTTPS from the HTTP
+                // listener, so it is refused even with every mediator local.
+                for acceptor_endpoint in [Some("http://localhost:7037"), None] {
+                    let refused = accept_link_on_localhost(&inviter_origin, acceptor_endpoint, "web").await;
+                    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+                    let body = refused.json();
+                    assert_eq!(body["code"], "did_method_unreachable");
+                    assert_eq!(body["mediator_host"], serde_json::Value::Null);
+                }
+
                 // Not refused by the reach check: each mints both DIDs and stops at step 9,
                 // since the test runs no listener manager to send the connection-setup with.
-                for (acceptor_endpoint, did_method, case) in [
-                    (Some("http://localhost:7037"), "web", "did:web with both mediators local"),
-                    (None, "web", "did:web on the inviter's local mediator alone"),
-                    (Some("https://mediator.example.com"), "peer", "did:peer through a hosted mediator"),
-                ] {
+                let mut accepted_cases =
+                    vec![(Some("https://mediator.example.com"), "peer", "did:peer through a hosted mediator")];
+                #[cfg(feature = "didwebvh")]
+                accepted_cases.extend([
+                    (Some("http://localhost:7037"), "webvh", "did:webvh with both mediators local"),
+                    (None, "webvh", "did:webvh on the inviter's local mediator alone"),
+                ]);
+                for (acceptor_endpoint, did_method, case) in accepted_cases {
                     let accepted = accept_link_on_localhost(&inviter_origin, acceptor_endpoint, did_method).await;
                     assert!(
                         !accepted.refused_for_reach(),
@@ -6280,14 +6293,19 @@ mod pause_tests {
             (HOSTED, None, &Peer, None),
             (LOCAL, Some(HOSTED), &Peer, None),
         ] {
-            let outcome = check_acceptance_reach(did_method, "localhost:8451", inviter, acceptor);
+            // A loopback address: a did:web there is refused only for a hosted mediator.
+            let outcome = check_acceptance_reach(did_method, "127.0.0.1:8451", inviter, acceptor);
             assert_eq!(
                 outcome
                     .err()
                     .map(|refusal| refusal.mediator_host),
-                refused_at.map(str::to_string),
+                refused_at.map(|host| Some(host.to_string())),
                 "inviter {inviter}, acceptor {acceptor:?}, {did_method:?}"
             );
         }
+
+        // On a `localhost` name a did:web is refused even with both mediators local.
+        let refused = check_acceptance_reach(&Web, "localhost:8451", LOCAL, Some(LOCAL)).unwrap_err();
+        assert_eq!(refused.mediator_host, None);
     }
 }

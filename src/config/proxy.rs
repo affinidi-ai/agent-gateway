@@ -112,6 +112,23 @@ impl BootstrapConfig {
                 old_domain, new_domain
             );
         }
+        if let Some(lookup) = network_config.unserved_did_lookup() {
+            let scheme = lookup.scheme();
+            let port = lookup
+                .port_or_known_default()
+                .map(|port| port.to_string())
+                .unwrap_or_default();
+            let certificate = if scheme == "https" {
+                ", with a certificate the other gateways trust"
+            } else {
+                ""
+            };
+            warn!(
+                "Other gateways fetch this gateway's DID from {lookup}, but no inbound listener's external_urls \
+                 serves {scheme} on port {port}, so pairing will fail with \"Invalid issuer attestation\". \
+                 Point did.domain at a listener that serves {scheme}{certificate}."
+            );
+        }
 
         Ok(network_config)
     }
