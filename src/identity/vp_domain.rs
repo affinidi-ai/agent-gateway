@@ -127,6 +127,17 @@ impl ExpectedReceivers {
         )
     }
 
+    /// The receivers `names` identify, each a DID or an http(s) URL, such as a
+    /// DID document's `alsoKnownAs` aliases; a value that is neither adds none.
+    pub fn named<S: AsRef<str>>(names: impl IntoIterator<Item = S>) -> Self {
+        Self::AnyOf(
+            names
+                .into_iter()
+                .filter_map(|name| receiver_named_by(name.as_ref()))
+                .collect(),
+        )
+    }
+
     /// Checks the `domains` a presentation's proof names. A label anywhere in
     /// them is refused, and the presentation is accepted when one of them is
     /// an expected receiver.
@@ -307,6 +318,22 @@ mod tests {
             ExpectedReceivers::AnyOf(vec![
                 VpDomain("did:web:gw.example".into()),
                 VpDomain("did:webvh:z6:gw.example".into())
+            ])
+        );
+    }
+
+    #[test]
+    fn receivers_named_by_dids_or_http_origins_skip_values_that_are_neither() {
+        assert_eq!(
+            ExpectedReceivers::named([
+                "did:web:gw.example#key-1",
+                "HTTPS://Alias.Example:443/path",
+                "gw.example",
+                "ws://x.example",
+            ]),
+            ExpectedReceivers::AnyOf(vec![
+                VpDomain("did:web:gw.example".into()),
+                VpDomain("https://alias.example".into())
             ])
         );
     }

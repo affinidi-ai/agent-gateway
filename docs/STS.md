@@ -77,7 +77,8 @@ VP (`urn:affinidi:params:oauth:token-type:vp`).
   [Who an identity presentation is for](SOURCE_AUTH.md#who-an-identity-presentation-is-for)),
   and the exchanged token's subject becomes the cryptographically-proven
   credential-subject DID. The VP's proof `domain` must name this gateway: its DID, the `id` of
-  its stored DID document, or one of the DIDs that document also names it by (`alsoKnownAs`); a
+  its stored DID document, or one of the DIDs or http(s) origins that document also names it by
+  (`alsoKnownAs`); a
   missing, empty, reserved-label (`urn:affinidi:audit-only` included) or other `domain` is
   `invalid_grant`. Any other verification failure is `invalid_grant` ("VP subject_token could not
   be verified"), its reason logged, not sent. A VP whose proof is in a format whose

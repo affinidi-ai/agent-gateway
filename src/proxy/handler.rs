@@ -7925,11 +7925,14 @@ async fn proxy_charged_request(
         .or_else(|| state.vc_issuer.clone());
     // The presentation signed into the body, which each retry signs again.
     let mut target_presentation: Option<TargetPresentation<'_>> = None;
-    // The presentation signed for this request, recorded as `vp_injected` only
-    // once an attempt carrying it may have reached the Target; the deferred
-    // per-binding records go out without it if the request is refused before
-    // its payment gate passes.
+    // The presentation signed for this request, which the deferred per-binding
+    // records carry once the payment gate passes; they go out without it if the
+    // request is refused before then.
     let mut signed_vp: Option<String> = None;
+    // The part of `signed_vp` that went into the request body, recorded as
+    // `vp_injected` only once an attempt carrying it may have reached the
+    // Target. A presentation signed only for the audit trail is never in it.
+    let mut injected_vp: Option<String> = None;
     let record_vp_injected = |vp_jwt: &str| {
         crate::delegation_vault::audit::emit("vp_injected", || {
             crate::delegation_vault::audit::vp_injected_event(crate::delegation_vault::audit::VpInjection {
@@ -8066,6 +8069,7 @@ async fn proxy_charged_request(
                             body_bytes = modified;
                             upstream_req = upstream_req.body(body_bytes.clone());
                             target_presentation = Some(presentation);
+                            injected_vp = Some(final_vp_jwt.clone());
                         }
                         Err(e) => {
                             warn!(
@@ -8402,9 +8406,6 @@ async fn proxy_charged_request(
             Some(&progress),
         );
         let execute = async {
-            if let Some(vp_jwt) = &signed_vp {
-                record_vp_injected(vp_jwt);
-            }
             let deadline = std::time::Duration::from_secs(
                 state
                     .surface
@@ -8446,6 +8447,9 @@ async fn proxy_charged_request(
         // and went out; the MCP proxy answers any other method itself.
         if request.method != "tools/call" || progress.sent() {
             record_forwarding();
+            if let Some(vp_jwt) = &injected_vp {
+                record_vp_injected(vp_jwt);
+            }
         }
         let (parts, body) = response?.into_parts();
         let response = axum::http::Response::from_parts(parts, reqwest::Body::wrap_stream(body.into_data_stream()));
@@ -8471,7 +8475,7 @@ async fn proxy_charged_request(
 
     // The request as sent, for the one retry a vendor's refusal of the
     // Target's grant gets; a body too large to send twice has none.
-    let target_grant_retry = released_target_grant
+    let mut target_grant_retry = released_target_grant
         .as_ref()
         .filter(|_| body_bytes.len() <= crate::delegation_vault::release::RETRY_BODY_LIMIT)
         .and_then(|_| upstream_req.try_clone());
@@ -8522,7 +8526,7 @@ async fn proxy_charged_request(
             let mut signed_again: Option<bytes::Bytes> = None;
             // The presentation the next attempt carries, until an attempt
             // carrying it may have reached the Target.
-            let mut attempt_vp = signed_vp.clone();
+            let mut attempt_vp = injected_vp.clone();
             let target_presentation = target_presentation.as_ref();
             let channel: &str = &channel_name;
             let sign_for_the_retry = |resendable: bool| async move {
@@ -8685,7 +8689,7 @@ async fn proxy_charged_request(
         } else {
             // No retry configured, send once
             let sent = upstream_req.send().await;
-            attempt_sent(&sent, signed_vp.clone());
+            attempt_sent(&sent, injected_vp.clone());
             sent
         }
     };
@@ -8776,12 +8780,41 @@ async fn proxy_charged_request(
     // The vendor's answer to the Target's grant: a refusal of the token gets
     // one refresh and one retry, and its cookies and authentication challenges
     // never reach the caller.
+    // The retry carries a presentation signed for it, never the one the refused
+    // attempt sent; one that cannot be signed leaves the request unretried.
+    let mut grant_retry_vp: Option<String> = None;
+    if upstream_response.status() == StatusCode::UNAUTHORIZED
+        && let Some(presentation) = target_presentation.as_ref()
+        && let Some(request) = target_grant_retry.take()
+    {
+        match Box::pin(presentation.signed_again()).await {
+            Ok((vp_jwt, body)) => {
+                target_grant_retry = Some(request.body(body));
+                grant_retry_vp = Some(vp_jwt);
+            }
+            Err(error) => {
+                warn!(
+                    channel = channel_name,
+                    error = %error,
+                    "Failed to sign the identity binding VP for the retry with a refreshed grant - not retrying"
+                );
+            }
+        }
+    }
     let mut upstream_response = match (target_grant.as_ref(), released_target_grant) {
         (Some(route), Some(released)) => {
-            match route
+            let answered = route
                 .answer(&state, released, upstream_response, target_grant_retry)
-                .await
+                .await;
+            if let Some(vp_jwt) = &grant_retry_vp
+                && matches!(
+                    &answered,
+                    Ok(_) | Err(crate::proxy::target_grant::TargetGrantRefusal::ResponseUnauthenticated(_))
+                )
             {
+                record_vp_injected(vp_jwt);
+            }
+            match answered {
                 Ok(response) => response,
                 Err(crate::proxy::target_grant::TargetGrantRefusal::ResponseUnauthenticated(failure)) => {
                     connection_guard
@@ -8889,32 +8922,54 @@ async fn proxy_charged_request(
         } else {
             &state.client
         };
-        match crate::mcp::sse_transport::send_via_persistent_sse(
-            sse_client,
-            &state.surface.target.endpoint,
-            &body_bytes,
-            &channel_name,
-            state.config.a2a.max_body_size,
-            Some(crate::mcp::sse_transport::ResponseCheck {
-                surface: &state.surface,
-                secrets: state.secrets_store.as_ref(),
-                stamp: target_tls_stamp,
-            }),
-            crate::proxy::credential_delegation::carries_delegated_meta_field(
-                &state.surface,
-                &body_bytes,
-                &crate::proxy::credential_delegation::SenderDelegatedMeta::NONE,
-            )
-            .then_some(
-                state
-                    .surface
-                    .target
-                    .endpoint
-                    .as_str(),
-            ),
-        )
-        .await
-        {
+        // The fallback carries a presentation signed for it, never the one the
+        // refused POST sent.
+        let resigned = match target_presentation.as_ref() {
+            None => Ok((None, body_bytes.clone())),
+            Some(presentation) => Box::pin(presentation.signed_again())
+                .await
+                .map(|(vp_jwt, body)| (Some(vp_jwt), body))
+                .map_err(|error| {
+                    crate::mcp::sse_transport::LegacySseError::Failed(format!(
+                        "the identity binding VP could not be signed for the fallback: {error}"
+                    ))
+                }),
+        };
+        let sse_result = match resigned {
+            Ok((sse_vp, sse_body)) => {
+                let sent = crate::mcp::sse_transport::send_via_persistent_sse(
+                    sse_client,
+                    &state.surface.target.endpoint,
+                    &sse_body,
+                    &channel_name,
+                    state.config.a2a.max_body_size,
+                    Some(crate::mcp::sse_transport::ResponseCheck {
+                        surface: &state.surface,
+                        secrets: state.secrets_store.as_ref(),
+                        stamp: target_tls_stamp,
+                    }),
+                    crate::proxy::credential_delegation::carries_delegated_meta_field(
+                        &state.surface,
+                        &body_bytes,
+                        &crate::proxy::credential_delegation::SenderDelegatedMeta::NONE,
+                    )
+                    .then_some(
+                        state
+                            .surface
+                            .target
+                            .endpoint
+                            .as_str(),
+                    ),
+                )
+                .await;
+                if let Some(vp_jwt) = &sse_vp {
+                    record_vp_injected(vp_jwt);
+                }
+                sent
+            }
+            Err(error) => Err(error),
+        };
+        match sse_result {
             Ok(json_response) => {
                 info!(
                     channel = %channel_name,

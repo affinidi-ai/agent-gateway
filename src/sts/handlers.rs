@@ -560,7 +560,7 @@ impl StsVpVerifier for VcIssuerVpVerifier {
         &self,
         vp: &str,
     ) -> Result<VerifiedAssertion, StsError> {
-        let receivers = crate::identity::ExpectedReceivers::dids(
+        let receivers = crate::identity::ExpectedReceivers::named(
             self.vc_issuer
                 .gateway_dids()
                 .await,
@@ -2259,6 +2259,11 @@ mod tests {
             .await
             .unwrap_or_else(|e| panic!("an alias: {e:?}"));
         assert!(claims["sub"].is_string(), "an alias: {claims}");
+
+        let claims = vp_subject_token_for(Some("https://alias.example"), "https://alias.example")
+            .await
+            .unwrap_or_else(|e| panic!("an http alias: {e:?}"));
+        assert!(claims["sub"].is_string(), "an http alias: {claims}");
     }
 
     #[tokio::test]

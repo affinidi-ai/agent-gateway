@@ -12679,11 +12679,11 @@ mod tests {
     }
 
     /// A paired gateway's Fabric requests are counted under its Remote gateway
-    /// record, as its answers are, so the two share one per-caller limit; a
-    /// sender no record is found for is counted under its own DID, and only a
+    /// record, as its answers are, and each flow has its own per-caller limit;
+    /// a sender no record is found for is counted under its own DID, and only a
     /// message with no sender shares the unauthenticated bucket.
     #[tokio::test]
-    async fn a_peers_requests_and_answers_count_against_one_presentation_limit() {
+    async fn a_peers_requests_and_answers_count_against_their_own_presentation_limits() {
         use crate::gateways::GatewayStore;
         use crate::identity::ssi::vp_replay::{
             ClaimBucket, FLOW_FABRIC_ANSWER, FLOW_FABRIC_REQUEST, VpRefusal, VpReplayLimits, admit, fresh_presented,
@@ -12739,20 +12739,31 @@ mod tests {
                 .await
                 .is_ok()
         );
-        assert_eq!(
+        assert!(
             admit(FLOW_FABRIC_REQUEST, &fresh_presented("did:key:c"), &requests)
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            admit(FLOW_FABRIC_REQUEST, &fresh_presented("did:key:d"), &requests)
                 .await
                 .err(),
             Some(VpRefusal::CallerLimit),
-            "the answer counted against the limit the requests use"
+            "the requests reached their own limit"
+        );
+        assert!(
+            admit(FLOW_FABRIC_ANSWER, &fresh_presented("did:key:e"), &answers)
+                .await
+                .is_ok(),
+            "the answers still have room under their own limit"
         );
     }
 
     /// A Fabric request admitted through the receive path is counted under the
-    /// sending peer's Remote gateway record, so an answer from that peer uses
-    /// the same per-caller limit.
+    /// sending peer's Remote gateway record, apart from the count of that
+    /// peer's answers.
     #[tokio::test]
-    async fn a_fabric_request_admitted_from_a_paired_peer_shares_its_answers_limit() {
+    async fn a_fabric_request_admitted_from_a_paired_peer_does_not_use_its_answers_limit() {
         use crate::gateways::GatewayStore;
         use crate::identity::ssi::vp_replay::{
             ClaimBucket, FLOW_FABRIC_ANSWER, VpReplayLimits, admit, fresh_presented, use_limits_on_this_thread,
@@ -12803,14 +12814,25 @@ mod tests {
             "the peer's answer is admitted"
         );
 
-        let third = fresh_presented("did:key:c");
+        let second = fresh_presented("did:key:c");
+        let mut second_message = presentation_message(&format!("paired-peer-{}", uuid::Uuid::new_v4()));
+        second_message.from_did = Some(PEER_CP_DID.to_string());
+        let admitted = FabricPayment {
+            listeners: Some(&manager),
+            ..payment_for(&second_message, &surface, &second, false)
+        }
+        .admit()
+        .await;
+        assert!(admitted.is_ok(), "the peer's answer did not use the requests' limit");
+
+        let third = fresh_presented("did:key:d");
         let (status, body, _) = refused_admission(&FabricPayment {
             listeners: Some(&manager),
             ..payment_for(&message, &surface, &third, false)
         })
         .await;
 
-        assert_eq!(status, 429, "the answer counted against the limit the peer's requests use");
+        assert_eq!(status, 429, "the peer's requests reached their own limit");
         assert!(body.contains("Too many agent presentations"), "{body}");
     }
 

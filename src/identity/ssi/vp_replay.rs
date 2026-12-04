@@ -100,8 +100,8 @@ pub enum ClaimBucket {
     Caller(String),
     /// The paired peer gateway a Fabric message came from or answered from,
     /// by the id of its Remote gateway record, so its requests and its
-    /// answers count against one limit; by the sending Connection Point DID
-    /// when no record is found for it.
+    /// answers each count against a limit of their own; by the sending
+    /// Connection Point DID when no record is found for it.
     Peer(String),
     /// The token exchange client that authenticated.
     Client(String),
@@ -160,7 +160,7 @@ impl ClaimBucket {
     ) -> String {
         match self {
             Self::Caller(caller) => format!("caller\0{caller}"),
-            Self::Peer(peer) => format!("peer\0{peer}"),
+            Self::Peer(peer) => format!("peer\0{flow}\0{peer}"),
             Self::Client(client) => format!("client\0{client}"),
             Self::Unauthenticated => format!("unauthenticated\0{}", FlowShare::of(flow).index()),
         }

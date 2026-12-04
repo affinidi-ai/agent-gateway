@@ -2190,15 +2190,26 @@ impl Answer {
     }
 
     /// Releases the request's `presentations` when this answer is a `402`,
-    /// `429` or `503`, which takes no money, so the caller can resend them.
+    /// `429` or `503`, or a refusal of the payment itself (a reviewer's or a
+    /// delegated mandate's `403`), which take no money, so the caller can resend
+    /// them.
     pub(crate) fn release_unpaid(
         &self,
         presentations: &crate::identity::ssi::vp_replay::Admitted,
     ) {
-        if matches!(
-            self.status(),
-            StatusCode::PAYMENT_REQUIRED | StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
-        ) {
+        let payment_refused = matches!(
+            &self.kind,
+            AnswerKind::Decision {
+                decision: PaymentDelegationDecision::Rejected { status: 403, .. },
+                ..
+            }
+        );
+        if payment_refused
+            || matches!(
+                self.status(),
+                StatusCode::PAYMENT_REQUIRED | StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+            )
+        {
             presentations.release();
         }
     }
@@ -5494,7 +5505,8 @@ pub(crate) mod tests {
             (MockGate::answering(429, &[("retry-after", "9")], json!({"error": "rate_limited"})), None, 429, true),
             (MockGate::answering(200, &[], json!({})).not_a_payment_gateway(), None, 503, true),
             (MockGate::answering(409, &[], json!({"error": "idempotency_key_in_use"})), None, 409, false),
-            (MockGate::answering(403, &[], json!({"status": "rejected_by_oversight"})), Some("rejected"), 403, false),
+            (MockGate::answering(403, &[], json!({"status": "rejected_by_oversight"})), Some("rejected"), 403, true),
+            (MockGate::answering(403, &[], json!({"error": "delegated_mandate_denied"})), Some("rejected"), 403, true),
             (MockGate::answering(500, &[], json!({})), Some("unconfirmed"), 502, false),
         ];
         for (gate, credential, status, released) in cases {

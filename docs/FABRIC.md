@@ -382,8 +382,8 @@ cannot be recorded (at a limit, or with a store that cannot record), so the call
 action that happened; the gateway fails closed rather than serve an answer whose presentation it
 cannot record. A paired gateway whose answers carry more presentation proofs within 420 seconds than
 `presentation_replay.max_per_caller` (25,000 by default, about 60 a second) reaches its limit and
-gets `502` after the Target acted. The Fabric requests from that paired gateway count against the
-same count as its answers. Size `max_per_caller` for the busiest peer, and raise `max_records` with it (at least
+gets `502` after the Target acted. The Fabric requests from that paired gateway have a count of
+their own, so they never reduce the room for its answers. Size `max_per_caller` for the busiest peer, and raise `max_records` with it (at least
 10 × `max_per_caller`; see
 [`CONFIGURATION_REFERENCE.md`](CONFIGURATION_REFERENCE.md#single-use-store)). See
 [Identity presentation receiver and single use](SOURCE_AUTH.md#identity-presentation-receiver-and-single-use).
