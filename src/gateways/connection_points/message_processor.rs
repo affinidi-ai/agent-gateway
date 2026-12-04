@@ -7329,7 +7329,9 @@ async fn process_charged_forward_request(
         let prepared = match req.build() {
             Ok(prepared) => prepared,
             Err(_) => {
-                crate::proxy::handler::give_back(gate_receipt.as_ref().map(|(receipt, _)| receipt), &admitted);
+                if let Some((receipt, _)) = gate_receipt.as_ref() {
+                    receipt.revoke();
+                }
                 return axum_response_to_forward_result(crate::a2a::create_error_response(
                     axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Failed to prepare modern MCP proxy request",
                 )).await;
@@ -7349,11 +7351,7 @@ async fn process_charged_forward_request(
         );
         let executed = tokio::time::timeout(header_timeout, Box::pin(execute)).await;
         if !matches!(executed, Ok(Ok(_))) {
-            crate::proxy::handler::give_back_unsent(
-                &progress,
-                gate_receipt.as_ref().map(|(receipt, _)| receipt),
-                &admitted,
-            );
+            crate::proxy::handler::revoke_unsent(&progress, gate_receipt.as_ref().map(|(receipt, _)| receipt));
         }
         let result = match executed {
             Ok(Ok(result)) => result,
@@ -9986,6 +9984,7 @@ async fn handle_mcp_proxy_forward(
                     .await;
                 // Use execute_mcp_request to apply all surface policies
                 // This ensures MCP channels have feature parity with A2A (timeout, retry, circuit breaker, mirroring)
+                let progress = crate::mcp_proxies::handlers::TransitCallProgress::default();
                 let executed = crate::mcp_proxies::handlers::execute_mcp_request(
                     &proxy,
                     prepared,
@@ -9994,19 +9993,19 @@ async fn handle_mcp_proxy_forward(
                     &surface.name,
                     sent_token.as_ref(),
                     &crate::proxy::credential_delegation::sender_delegated_meta_fields(&message.message_body),
-                    None,
+                    Some(&progress),
                     &admitted,
                 )
                 .await;
-                if let Err(error) = &executed
-                    && crate::mcp_proxies::handlers::is_circuit_open_error(error)
-                {
-                    crate::proxy::handler::give_back(
-                        gate_receipt
-                            .as_ref()
-                            .map(|(receipt, _)| receipt),
-                        &admitted,
-                    );
+                let receipt = gate_receipt
+                    .as_ref()
+                    .map(|(receipt, _)| receipt);
+                match &executed {
+                    Err(error) if crate::mcp_proxies::handlers::is_circuit_open_error(error) => {
+                        crate::proxy::handler::give_back(receipt, &admitted);
+                    }
+                    Err(_) => crate::proxy::handler::revoke_unsent(&progress, receipt),
+                    Ok(_) => {}
                 }
                 executed
             }

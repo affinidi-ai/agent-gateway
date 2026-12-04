@@ -3735,6 +3735,26 @@ pub(crate) mod tests {
                 .unwrap()
                 .clone()
         }
+
+        /// The idempotency key of the last payment the gate was asked to take.
+        pub(crate) fn last_key(&self) -> String {
+            self.last().payment_context["correlation"]["idempotency_key"]
+                .as_str()
+                .expect("the payment carried an idempotency key")
+                .to_string()
+        }
+    }
+
+    /// Whether the payment claim on `key` is free, so its credential can pay
+    /// for a retry of the request.
+    pub(crate) fn payment_claim_free(key: &str) -> bool {
+        super::consumed::claim(key).is_ok()
+    }
+
+    /// Whether `key` paid for a request that was forwarded, so its credential
+    /// cannot pay for it again.
+    pub(crate) fn payment_forwarded(key: &str) -> bool {
+        super::consumed::claim(key).err() == Some(super::consumed::Unclaimable::Forwarded)
     }
 
     impl GateTransport for MockGate {
@@ -5701,8 +5721,8 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_tool_call_the_owned_mcp_proxy_refuses_before_sending_gives_back_the_payment_and_the_presentation() {
-        use crate::identity::ssi::vp_replay::fresh_presented;
+    async fn a_tool_call_the_owned_mcp_proxy_refuses_before_sending_gives_back_the_payment_only() {
+        use crate::identity::ssi::vp_replay::{VpRefusal, fresh_presented};
 
         let backend =
             crate::component_tests::helpers::MockServer::start_with_response(json!({"value": "kept"}).to_string())
@@ -5713,7 +5733,7 @@ pub(crate) mod tests {
         let surface = mcp_surface(&gateway, json!({"require_all": true}));
         let fabric = no_fabric();
         let presented = fresh_presented("did:example:agent");
-        let admitted = admit_presentation(&presented)
+        let _admitted = admit_presentation(&presented)
             .await
             .expect("a first use");
         let proof = unique("proof");
@@ -5733,18 +5753,20 @@ pub(crate) mod tests {
                 .is_none(),
             "the REST API was not called"
         );
-        crate::proxy::handler::give_back_unsent(&progress, Some(&receipt), &admitted);
+        crate::proxy::handler::revoke_unsent(&progress, Some(&receipt));
 
-        assert!(
+        assert_eq!(
             admit_presentation(&presented)
                 .await
-                .is_ok(),
-            "the presentation can be sent again"
+                .err(),
+            Some(VpRefusal::Duplicate),
+            "the presentation stays used"
         );
         let again = read(&surface, &x402_headers(&proof), &tool_call("item", json!({})));
+        assert_eq!(again.key, paid.key, "a retry keeps the idempotency key");
         assert!(
             matches!(charge(&again, call(&surface, &fabric)).await, GateOutcome::Paid(_)),
-            "and so can the payment credential"
+            "the payment credential can pay for the retry"
         );
         assert_eq!(gate.calls(), 2);
     }
@@ -5762,7 +5784,7 @@ pub(crate) mod tests {
         let surface = mcp_surface(&gateway, json!({"require_all": true}));
         let fabric = no_fabric();
         let presented = fresh_presented("did:example:agent");
-        let admitted = admit_presentation(&presented)
+        let _admitted = admit_presentation(&presented)
             .await
             .expect("a first use");
         let proof = unique("proof");
@@ -5784,7 +5806,7 @@ pub(crate) mod tests {
                 .is_some(),
             "the REST API was called"
         );
-        crate::proxy::handler::give_back_unsent(&progress, Some(&receipt), &admitted);
+        crate::proxy::handler::revoke_unsent(&progress, Some(&receipt));
 
         assert_eq!(
             admit_presentation(&presented)

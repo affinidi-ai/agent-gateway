@@ -5991,3 +5991,133 @@ async fn a_paid_fabric_request_meeting_a_circuit_opened_after_its_charge_gives_i
         1
     );
 }
+
+/// A receiving gateway trusting `signed`'s issuer, with a surface
+/// `fabric-owned-items` whose owned MCP proxy has a `paid_item` tool that
+/// needs an `id` and calls `backend`, charging through a gate that takes every
+/// payment. Answers the gate and the directories to hold.
+async fn owned_items_receiver(
+    root: &std::path::Path,
+    signed: &crate::identity::test_helpers::SignedAgentPresentation,
+    backend: &MockServer,
+) -> (std::sync::Arc<crate::proxy::handler::agent_pay_gate::tests::MockGate>, [tempfile::TempDir; 2]) {
+    use crate::mcp_proxies::filesystem::McpProxyStore;
+    use crate::proxy::handler::agent_pay_gate::{install_test_transport, tests::MockGate};
+
+    let proxy_directory = tempfile::tempdir().unwrap();
+    let proxies = std::sync::Arc::new(
+        crate::mcp_proxies::FileSystemMcpProxyStore::new(
+            proxy_directory
+                .path()
+                .to_path_buf(),
+        )
+        .await
+        .unwrap(),
+    );
+    let proxy = crate::mcp_proxies::types::McpProxy::new(
+        "Items".into(),
+        String::new(),
+        backend.url(),
+        json!({"openapi": "3.0.0", "info": {"title": "Items", "version": "1.0"}, "paths": {
+            "/items/{id}": {"get": {
+                "operationId": "paid_item",
+                "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+                "responses": {"200": {"description": "OK"}}
+            }}
+        }})
+        .to_string(),
+        "/mcp".into(),
+        "/items-proxy".into(),
+    );
+    proxies
+        .create(&proxy)
+        .await
+        .unwrap();
+    super::init_mcp_proxy_store(proxies).await;
+    let surface: AgentSurface = serde_json::from_value(json!({
+        "surface_id": "fabric-owned-items", "name": "fabric-owned-items",
+        "access_point": {"listen_address": "127.0.0.1:8080", "route": "/mcp", "protocol": "mcp"},
+        "target": {"endpoint": format!("proxy://{}", proxy.id), "payment_policy": paid_tools_through("fabric-owned-gate")}
+    }))
+    .unwrap();
+    let issuer_dir = receiver_trusting(root, signed, &[surface]).await;
+    let gate = MockGate::answering(200, &[("Payment-Receipt", "owned-receipt")], json!({}));
+    install_test_transport("fabric-owned-gate", gate.clone());
+    (gate, [proxy_directory, issuer_dir])
+}
+
+/// A paid tool call an owned MCP proxy refuses before calling its REST API
+/// gives the caller's payment credential back over Fabric and keeps the
+/// presentation used, so a resend of it is refused.
+#[tokio::test]
+async fn a_fabric_tool_call_the_owned_proxy_refuses_gives_the_payment_back_and_keeps_the_presentation_used() {
+    if super::fabric_transit_tests::ran_in_child("AG_FABRIC_OWNED_REFUSAL_REVOKE_CHILD").await {
+        return;
+    }
+    let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to(PRESENTATION_RECEIVER_DID).await;
+    let backend = MockServer::start_with_response(r#"{"value": "kept"}"#).await;
+    let root = tempfile::tempdir().unwrap();
+    let (gate, _directories) = owned_items_receiver(root.path(), &signed, &backend).await;
+    let call =
+        || paid_presenting_call(root.path(), "fabric-owned-items", "paid_item", json!({}), &signed, "owned-proof");
+
+    let (status, body) = answered(Box::pin(process_forward_request(&call())).await);
+    assert_eq!(status, 200, "the refusal is a JSON-RPC error: {body}");
+    assert!(body.contains("invalid parameter"), "{body}");
+    assert_eq!(gate.calls(), 1);
+    assert!(
+        crate::proxy::handler::agent_pay_gate::tests::payment_claim_free(&gate.last_key()),
+        "the payment credential can pay for a retry"
+    );
+
+    let (status, body) = answered(Box::pin(process_forward_request(&call())).await);
+    assert_eq!(status, 422, "the presentation stays used: {body}");
+    assert_eq!(gate.calls(), 1, "the resend is refused before it is charged");
+    assert_eq!(
+        backend
+            .request_count
+            .load(Ordering::SeqCst),
+        0,
+        "the REST API was never called"
+    );
+}
+
+/// A paid tool call an owned MCP proxy sent to its REST API keeps the caller's
+/// presentation used and its payment taken over Fabric, so a resend of it is
+/// refused.
+#[tokio::test]
+async fn a_fabric_tool_call_the_owned_proxy_sent_keeps_the_presentation_and_payment_used() {
+    if super::fabric_transit_tests::ran_in_child("AG_FABRIC_OWNED_SENT_KEPT_CHILD").await {
+        return;
+    }
+    let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to(PRESENTATION_RECEIVER_DID).await;
+    let backend = MockServer::start_with_response(r#"{"value": "kept"}"#).await;
+    let root = tempfile::tempdir().unwrap();
+    let (gate, _directories) = owned_items_receiver(root.path(), &signed, &backend).await;
+    let call = || {
+        paid_presenting_call(root.path(), "fabric-owned-items", "paid_item", json!({"id": "1"}), &signed, "owned-proof")
+    };
+
+    let (status, body) = answered(Box::pin(process_forward_request(&call())).await);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        backend
+            .request_count
+            .load(Ordering::SeqCst),
+        1
+    );
+    assert!(
+        crate::proxy::handler::agent_pay_gate::tests::payment_forwarded(&gate.last_key()),
+        "the payment credential cannot pay for the call again"
+    );
+
+    let (status, body) = answered(Box::pin(process_forward_request(&call())).await);
+    assert_eq!(status, 422, "a call that reached the REST API keeps its presentation used: {body}");
+    assert_eq!(gate.calls(), 1, "the resend is refused before it is charged");
+    assert_eq!(
+        backend
+            .request_count
+            .load(Ordering::SeqCst),
+        1
+    );
+}

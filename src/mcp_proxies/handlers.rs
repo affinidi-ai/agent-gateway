@@ -3503,6 +3503,9 @@ pub async fn execute_mcp_request(
                     match tokio::time::timeout(timeout, tool_call_with_retry()).await {
                         Ok(result) => result,
                         Err(_) => {
+                            if let Some(progress) = progress {
+                                progress.mark_sent();
+                            }
                             error!("❌ Tool '{}' execution timed out after {:?}", tool_name, timeout);
                             Err(format!("Tool execution timed out after {:?}", timeout))
                         }

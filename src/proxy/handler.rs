@@ -1828,9 +1828,9 @@ impl InboundPayment<'_> {
     /// signed for an `http(s)` or `proxy://` Target, and just before the charge
     /// on a `fabric://` Target; released on every refusal up to the charge,
     /// and when the request never left this gateway (an open circuit breaker,
-    /// a connection refused by an `http(s)` Target, a failed Fabric send, a tool
-    /// call an owned MCP proxy refused). `Err`
-    /// is the recorded answer to a request not admitted.
+    /// a connection refused by an `http(s)` Target, a failed Fabric send). A
+    /// tool call an owned MCP proxy refused after the charge keeps them used.
+    /// `Err` is the recorded answer to a request not admitted.
     async fn admit(
         &self,
         state: &ProxyState,
@@ -1922,17 +1922,22 @@ pub(crate) fn give_back(
     admitted.release();
 }
 
-/// Gives a request an owned `2026-07-28` MCP proxy refused its claims back
-/// when no tool call went out to the REST API: `progress` is marked sent just
-/// before the call goes out, so a refusal of the proxy's own checks, an open
-/// circuit breaker or a deadline that fired before then leaves it unsent.
-pub(crate) fn give_back_unsent(
+/// Gives the payment claim of a request an owned MCP proxy refused back when
+/// no tool call went out to the REST API, and keeps its presentations used:
+/// a retry carries a newly signed presentation and the same payment
+/// credential. `progress` is marked sent just before the call goes out, so a
+/// refusal of the proxy's own checks or a `2026-07-28` deadline that fired
+/// before then leaves it unsent. A legacy call that meets its deadline is
+/// marked sent, since it may already have gone out. An open circuit breaker
+/// is not a refusal of the request: its callers [`give_back`] both claims.
+pub(crate) fn revoke_unsent(
     progress: &crate::mcp_proxies::handlers::TransitCallProgress,
     receipt: Option<&agent_pay_gate::Receipt>,
-    admitted: &crate::identity::ssi::vp_replay::Admitted,
 ) {
-    if !progress.sent() {
-        give_back(receipt, admitted);
+    if !progress.sent()
+        && let Some(receipt) = receipt
+    {
+        receipt.revoke();
     }
 }
 
@@ -8380,7 +8385,9 @@ async fn proxy_charged_request(
         && let Some(proxy) = modern_proxy.as_ref()
     {
         let unprepared = || {
-            give_back(gate_receipt.as_ref(), &admitted);
+            if let Some(receipt) = gate_receipt.as_ref() {
+                receipt.revoke();
+            }
             create_error_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to prepare MCP proxy request")
         };
         let prepared = upstream_req
@@ -8425,24 +8432,30 @@ async fn proxy_charged_request(
                 })?
                 .map_err(|error| (*error).into_response())
         };
+        let mut circuit_open = false;
         let response = if let Some(breaker) = circuit_breaker.clone() {
             breaker
                 .call(execute)
                 .await
                 .map_err(|error| match error {
-                    crate::policies::CircuitBreakerError::Open { .. } => target_unreachable_response(
-                        &state.surface,
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        &body_bytes,
-                        "MCP proxy circuit breaker is open",
-                    ),
+                    crate::policies::CircuitBreakerError::Open { .. } => {
+                        circuit_open = true;
+                        target_unreachable_response(
+                            &state.surface,
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            &body_bytes,
+                            "MCP proxy circuit breaker is open",
+                        )
+                    }
                     crate::policies::CircuitBreakerError::Inner(response) => response,
                 })
         } else {
             execute.await
         };
-        if response.is_err() {
-            give_back_unsent(&progress, gate_receipt.as_ref(), &admitted);
+        if circuit_open {
+            give_back(gate_receipt.as_ref(), &admitted);
+        } else if response.is_err() {
+            revoke_unsent(&progress, gate_receipt.as_ref());
         }
         // A tool call is recorded as forwarded only once it passed every check
         // and went out; the MCP proxy answers any other method itself.
@@ -17370,10 +17383,12 @@ async fn handle_mcp_proxy_request_inner(
                     actor_did: None,
                 });
             }
-            if let Err(error) = &executed
-                && crate::mcp_proxies::handlers::is_circuit_open_error(error)
-            {
-                give_back(receipt_out.as_ref(), &admitted);
+            match &executed {
+                Err(error) if crate::mcp_proxies::handlers::is_circuit_open_error(error) => {
+                    give_back(receipt_out.as_ref(), &admitted);
+                }
+                Err(_) => revoke_unsent(&progress, receipt_out.as_ref()),
+                Ok(_) => {}
             }
             executed
         }
@@ -28357,16 +28372,16 @@ allow if {
     }
 
     /// A `2026-07-28` tool call an owned MCP proxy refuses before calling its
-    /// REST API gives the caller's presentation and payment credential back at
-    /// the Access Point, so the same call can be sent again with both.
+    /// REST API gives the caller's payment credential back at the Access Point
+    /// and keeps the presentation used, so a resend of it is refused.
     #[test]
-    fn a_modern_tool_call_the_owned_proxy_refuses_gives_the_presentation_and_payment_back() {
+    fn a_modern_tool_call_the_owned_proxy_refuses_gives_the_payment_back_and_keeps_the_presentation_used() {
         super::fabric_send_tests::run_on_large_stack(
-            modern_tool_call_the_owned_proxy_refuses_gives_the_presentation_and_payment_back(),
+            modern_tool_call_the_owned_proxy_refuses_gives_the_payment_back_and_keeps_the_presentation_used(),
         );
     }
 
-    async fn modern_tool_call_the_owned_proxy_refuses_gives_the_presentation_and_payment_back() {
+    async fn modern_tool_call_the_owned_proxy_refuses_gives_the_payment_back_and_keeps_the_presentation_used() {
         use crate::identity::ssi::vp_replay::VpReplayLimits;
 
         let _record = crate::identity::ssi::vp_replay::use_limits_on_this_thread(VpReplayLimits::default());
@@ -28378,17 +28393,20 @@ allow if {
         let (state, surface, gate, _directory) =
             paid_owned_items_access_point(backend.url(), "owned-refused-gate", &signed).await;
 
-        for attempt in ["first", "resent"] {
-            let (status, body) =
-                modern_item_call(&state, surface.clone(), &signed, "owned-refused-proof", serde_json::json!({})).await;
-            assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{attempt}: {body}");
-            assert_eq!(
-                serde_json::from_str::<serde_json::Value>(&body).unwrap()["error"]["message"],
-                "Invalid tool arguments",
-                "{attempt}: the same presentation and payment credential are admitted again: {body}"
-            );
-        }
-        assert_eq!(gate.calls(), 2, "each call was charged after its presentation was admitted");
+        let (status, body) =
+            modern_item_call(&state, surface.clone(), &signed, "owned-refused-proof", serde_json::json!({})).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()["error"]["message"],
+            "Invalid tool arguments"
+        );
+        let key = gate.last_key();
+        assert!(super::agent_pay_gate::tests::payment_claim_free(&key), "the payment credential can pay for a retry");
+
+        let (status, body) =
+            modern_item_call(&state, surface, &signed, "owned-refused-proof", serde_json::json!({})).await;
+        assert_eq!(status, axum::http::StatusCode::UNPROCESSABLE_ENTITY, "the presentation stays used: {body}");
+        assert_eq!(gate.calls(), 1, "the resend is refused before it is charged");
         assert_eq!(
             backend
                 .request_count
@@ -28434,6 +28452,135 @@ allow if {
 
         assert_eq!(status, axum::http::StatusCode::OK, "{body}");
         assert_eq!(gate.calls(), 1);
+        assert!(super::agent_pay_gate::tests::payment_forwarded(&gate.last_key()), "the payment stays taken");
+        assert_eq!(
+            backend
+                .request_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the REST API was called"
+        );
+        assert_eq!(
+            admit(FLOW_ACCESS_POINT, &presented, &ClaimBucket::Unauthenticated)
+                .await
+                .err(),
+            Some(VpRefusal::Duplicate),
+            "the presentation stays used"
+        );
+    }
+
+    /// Sends a legacy call of the `item` tool with `arguments`, carrying
+    /// `signed`'s presentation and the payment credential `proof`, through the
+    /// Access Point of `surface`; the status and body it answered with.
+    async fn legacy_item_call(
+        state: &crate::state::ProxyState,
+        surface: crate::config::agent_surface::AgentSurface,
+        signed: &crate::identity::test_helpers::SignedAgentPresentation,
+        proof: &str,
+        arguments: serde_json::Value,
+    ) -> (axum::http::StatusCode, String) {
+        let call = serde_json::json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
+            "name": "item", "arguments": arguments,
+            "_meta": {crate::config::MCP_AGENT_IDENTITY_CREDENTIAL_KEY: {
+                "did": signed.holder_did, "verifiablePresentation": signed.presentation.to_string()
+            }}
+        }});
+        let route = surface
+            .access_point
+            .route
+            .clone();
+        let mut request = legacy_mcp_request(&route, &call);
+        request
+            .headers_mut()
+            .insert("payment-signature", proof.parse().unwrap());
+        let response = send_to_surface(state, surface, request).await;
+        let status = response.status();
+        (status, String::from_utf8_lossy(&body_of(response).await).into_owned())
+    }
+
+    /// A legacy tool call an owned MCP proxy refuses before calling its REST
+    /// API gives the caller's payment credential back at the Access Point and
+    /// keeps the presentation used, so a resend of it is refused.
+    #[test]
+    fn a_legacy_tool_call_the_owned_proxy_refuses_gives_the_payment_back_and_keeps_the_presentation_used() {
+        super::fabric_send_tests::run_on_large_stack(
+            legacy_tool_call_the_owned_proxy_refuses_gives_the_payment_back_and_keeps_the_presentation_used(),
+        );
+    }
+
+    async fn legacy_tool_call_the_owned_proxy_refuses_gives_the_payment_back_and_keeps_the_presentation_used() {
+        use crate::identity::ssi::vp_replay::VpReplayLimits;
+
+        let _record = crate::identity::ssi::vp_replay::use_limits_on_this_thread(VpReplayLimits::default());
+        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("https://gateway.example").await;
+        let backend = crate::component_tests::helpers::MockServer::start_with_response(
+            serde_json::json!({"value": "kept"}).to_string(),
+        )
+        .await;
+        let (state, surface, gate, _directory) =
+            paid_owned_items_access_point(backend.url(), "legacy-refused-gate", &signed).await;
+
+        let (status, body) =
+            legacy_item_call(&state, surface.clone(), &signed, "legacy-refused-proof", serde_json::json!({})).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        let message = serde_json::from_str::<serde_json::Value>(&body).unwrap()["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(message.contains("invalid parameter"), "{body}");
+        let key = gate.last_key();
+        assert!(super::agent_pay_gate::tests::payment_claim_free(&key), "the payment credential can pay for a retry");
+
+        let (status, body) =
+            legacy_item_call(&state, surface, &signed, "legacy-refused-proof", serde_json::json!({})).await;
+        assert_eq!(status, axum::http::StatusCode::UNPROCESSABLE_ENTITY, "the presentation stays used: {body}");
+        assert_eq!(gate.calls(), 1, "the resend is refused before it is charged");
+        assert_eq!(
+            backend
+                .request_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the REST API was never called"
+        );
+    }
+
+    /// A legacy tool call an owned MCP proxy sent to its REST API keeps the
+    /// caller's presentation used.
+    #[test]
+    fn a_legacy_tool_call_the_owned_proxy_sent_keeps_the_presentation_used() {
+        super::fabric_send_tests::run_on_large_stack(
+            legacy_tool_call_the_owned_proxy_sent_keeps_the_presentation_used(),
+        );
+    }
+
+    async fn legacy_tool_call_the_owned_proxy_sent_keeps_the_presentation_used() {
+        use crate::identity::ssi::vp_replay::{ClaimBucket, FLOW_ACCESS_POINT, VpRefusal, VpReplayLimits, admit};
+
+        let _record = crate::identity::ssi::vp_replay::use_limits_on_this_thread(VpReplayLimits::default());
+        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("https://gateway.example").await;
+        let presented = signed
+            .issuer
+            .verify_agent_presentation_unaddressed(
+                &signed
+                    .presentation
+                    .to_string(),
+            )
+            .await
+            .unwrap()
+            .presented;
+        let backend = crate::component_tests::helpers::MockServer::start_with_response(
+            serde_json::json!({"value": "kept"}).to_string(),
+        )
+        .await;
+        let (state, surface, gate, _directory) =
+            paid_owned_items_access_point(backend.url(), "legacy-sent-gate", &signed).await;
+
+        let (status, body) =
+            legacy_item_call(&state, surface, &signed, "legacy-sent-proof", serde_json::json!({"id": "1"})).await;
+
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert_eq!(gate.calls(), 1);
+        assert!(super::agent_pay_gate::tests::payment_forwarded(&gate.last_key()), "the payment stays taken");
         assert_eq!(
             backend
                 .request_count
@@ -28485,12 +28632,189 @@ allow if {
 
         assert_eq!(status, axum::http::StatusCode::GATEWAY_TIMEOUT, "{body}");
         assert_eq!(gate.calls(), 1);
+        assert!(super::agent_pay_gate::tests::payment_forwarded(&gate.last_key()), "the payment stays taken");
         assert_eq!(
             admit(FLOW_ACCESS_POINT, &presented, &ClaimBucket::Unauthenticated)
                 .await
                 .err(),
             Some(VpRefusal::Duplicate),
             "the presentation of a call the REST API may have seen stays used"
+        );
+    }
+
+    /// A legacy tool call an owned MCP proxy sent to its REST API keeps the
+    /// caller's presentation used when the surface's deadline fires before the
+    /// REST API answers.
+    #[test]
+    fn a_legacy_tool_call_sent_before_its_deadline_fired_keeps_the_presentation_used() {
+        super::fabric_send_tests::run_on_large_stack(
+            legacy_tool_call_sent_before_its_deadline_fired_keeps_the_presentation_used(),
+        );
+    }
+
+    async fn legacy_tool_call_sent_before_its_deadline_fired_keeps_the_presentation_used() {
+        use crate::identity::ssi::vp_replay::{ClaimBucket, FLOW_ACCESS_POINT, VpRefusal, VpReplayLimits, admit};
+
+        let _record = crate::identity::ssi::vp_replay::use_limits_on_this_thread(VpReplayLimits::default());
+        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("https://gateway.example").await;
+        let presented = signed
+            .issuer
+            .verify_agent_presentation_unaddressed(
+                &signed
+                    .presentation
+                    .to_string(),
+            )
+            .await
+            .unwrap()
+            .presented;
+        let (state, mut surface, gate, _directory) =
+            paid_owned_items_access_point(stalling_endpoint("").await, "legacy-stalled-gate", &signed).await;
+        surface.target.networking =
+            Some(serde_json::from_value(serde_json::json!({"timeout": {"request_secs": 1, "idle_secs": 1}})).unwrap());
+
+        let (status, body) =
+            legacy_item_call(&state, surface, &signed, "legacy-stalled-proof", serde_json::json!({"id": "1"})).await;
+
+        assert_eq!(status, axum::http::StatusCode::OK, "the timeout is a JSON-RPC error: {body}");
+        assert!(body.contains("timed out"), "{body}");
+        assert_eq!(gate.calls(), 1);
+        assert!(super::agent_pay_gate::tests::payment_forwarded(&gate.last_key()), "the payment stays taken");
+        assert_eq!(
+            admit(FLOW_ACCESS_POINT, &presented, &ClaimBucket::Unauthenticated)
+                .await
+                .err(),
+            Some(VpRefusal::Duplicate),
+            "the presentation of a call the REST API may have seen stays used"
+        );
+    }
+
+    /// A legacy tool call without a Target credential that the REST API of an
+    /// owned MCP proxy answered with an error went out: its presentation stays
+    /// used and its payment stays taken.
+    #[test]
+    fn a_legacy_tool_call_the_rest_api_answered_with_an_error_keeps_the_presentation_and_payment_used() {
+        super::fabric_send_tests::run_on_large_stack(
+            legacy_tool_call_the_rest_api_answered_with_an_error_keeps_the_presentation_and_payment_used(),
+        );
+    }
+
+    async fn legacy_tool_call_the_rest_api_answered_with_an_error_keeps_the_presentation_and_payment_used() {
+        use crate::identity::ssi::vp_replay::VpReplayLimits;
+
+        let _record = crate::identity::ssi::vp_replay::use_limits_on_this_thread(VpReplayLimits::default());
+        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("https://gateway.example").await;
+        let backend = crate::component_tests::helpers::MockServer::start_with_status(
+            404,
+            "application/json",
+            serde_json::json!({"error": "no such item"}).to_string(),
+        )
+        .await;
+        let (state, surface, gate, _directory) =
+            paid_owned_items_access_point(backend.url(), "legacy-answered-gate", &signed).await;
+
+        let (status, body) =
+            legacy_item_call(&state, surface.clone(), &signed, "legacy-answered-proof", serde_json::json!({"id": "1"}))
+                .await;
+        assert_eq!(
+            backend
+                .request_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the REST API was called: {status} {body}"
+        );
+        let key = gate.last_key();
+        assert!(
+            super::agent_pay_gate::tests::payment_forwarded(&key),
+            "the payment credential cannot pay for the call again"
+        );
+
+        let (status, body) =
+            legacy_item_call(&state, surface, &signed, "legacy-answered-proof", serde_json::json!({"id": "1"})).await;
+        assert_eq!(status, axum::http::StatusCode::UNPROCESSABLE_ENTITY, "the presentation stays used: {body}");
+        assert_eq!(gate.calls(), 1, "the resend is refused before it is charged");
+        assert_eq!(
+            backend
+                .request_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the REST API was called once"
+        );
+    }
+
+    /// A circuit that opens while a paid `2026-07-28` tool call of an owned
+    /// MCP proxy is at its payment gate gives the call's presentation and
+    /// payment credential back, so the same call can be sent again.
+    #[test]
+    fn a_circuit_opened_after_the_charge_of_a_modern_mcp_proxy_call_gives_both_claims_back() {
+        super::fabric_send_tests::run_on_large_stack(
+            circuit_opened_after_the_charge_of_a_modern_mcp_proxy_call_gives_both_claims_back(),
+        );
+    }
+
+    async fn circuit_opened_after_the_charge_of_a_modern_mcp_proxy_call_gives_both_claims_back() {
+        use crate::identity::ssi::vp_replay::{ClaimBucket, FLOW_ACCESS_POINT, VpReplayLimits, admit};
+
+        let _record = crate::identity::ssi::vp_replay::use_limits_on_this_thread(VpReplayLimits::default());
+        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("https://gateway.example").await;
+        let presented = signed
+            .issuer
+            .verify_agent_presentation_unaddressed(
+                &signed
+                    .presentation
+                    .to_string(),
+            )
+            .await
+            .unwrap()
+            .presented;
+        let backend = crate::component_tests::helpers::MockServer::start_with_response(
+            serde_json::json!({"value": "kept"}).to_string(),
+        )
+        .await;
+        let (state, mut surface, gate, _directory) =
+            paid_owned_items_access_point(backend.url(), "owned-late-breaker-gate", &signed).await;
+        surface.target.networking = Some(
+            serde_json::from_value(serde_json::json!({"circuit_breaker": {
+                "failure_threshold": 1, "success_threshold": 1, "timeout_secs": 60, "window_secs": 60
+            }}))
+            .unwrap(),
+        );
+        let (policies, breaker) = surface_breaker(&surface).await;
+        let state = crate::state::ProxyState {
+            policy_manager: Some(policies),
+            ..state
+        };
+        *gate.delay.lock().unwrap() = std::time::Duration::from_millis(300);
+
+        let ((status, body), ()) = tokio::join!(
+            modern_item_call(&state, surface, &signed, "owned-late-breaker-proof", serde_json::json!({"id": "1"})),
+            async {
+                while gate.calls() == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                let _ = breaker
+                    .call(async { Err::<(), _>("the Target failed") })
+                    .await;
+            }
+        );
+
+        assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(gate.calls(), 1, "the call was charged before it met the open circuit");
+        assert!(
+            super::agent_pay_gate::tests::payment_claim_free(&gate.last_key()),
+            "the payment credential was given back"
+        );
+        assert!(
+            admit(FLOW_ACCESS_POINT, &presented, &ClaimBucket::Unauthenticated)
+                .await
+                .is_ok(),
+            "the presentation was given back"
+        );
+        assert_eq!(
+            backend
+                .request_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the REST API was never called"
         );
     }
 
