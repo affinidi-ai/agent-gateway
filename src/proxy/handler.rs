@@ -7928,7 +7928,7 @@ async fn proxy_charged_request(
             )
             .await
             {
-                Ok(prepared) => Some((built, prepared)),
+                Ok(prepared) => Some(prepared),
                 Err(error) => {
                     connection_guard
                         .decrement()
@@ -8168,7 +8168,7 @@ async fn proxy_charged_request(
     );
 
     let owned_modern_response = if let Some(request) = modern_request.as_ref()
-        && let Some((built, prepared)) = modern_proxy_call
+        && let Some(prepared) = modern_proxy_call
     {
         let sent_token = SentServiceToken::of(
             state
@@ -8178,7 +8178,7 @@ async fn proxy_charged_request(
             &state.surface.surface_id,
         );
         let progress = crate::mcp_proxies::handlers::TransitCallProgress::default();
-        let execute = prepared.serve(built.headers(), sent_token.as_ref(), Some(&progress));
+        let execute = prepared.serve(sent_token.as_ref(), Some(&progress));
         let execute = async {
             let deadline = std::time::Duration::from_secs(
                 state
@@ -29487,56 +29487,66 @@ mod fabric_send_tests {
         let spec = json!({"openapi": "3.0.0", "info": {"title": "Tools", "version": "1.0"}, "paths": {
             "/alpha": {"get": {"operationId": "paid_alpha", "summary": "Alpha", "responses": {"200": {"description": "OK"}}}}
         }});
-        // A host name that resolves to loopback passes the proxy's checks and is
-        // refused by the REST egress guard before anything is sent.
-        let proxy = crate::mcp_proxies::types::McpProxy::new(
-            "Loopback by name".into(),
-            String::new(),
-            format!("http://localhost:{port}"),
-            spec.to_string(),
-            "/mcp".into(),
-            "/unsent".into(),
-        );
-        store
-            .create(&proxy)
-            .await
-            .unwrap();
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let refusing = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
         let mut peer = fabric_peer_fronted_by(200, json!({}), |id| paid_mcp_surface(id, "modern-unsent-gate")).await;
-        peer.state.mcp_proxy_store = Some(store);
-        peer.state.surface = Arc::new(
-            serde_json::from_value(json!({
-                "surface_id": "proxy-unsent", "name": "Proxy unsent",
-                "access_point": {"listen_address": "https://gateway.example", "route": "/mcp", "protocol": "mcp"},
-                "target": {
-                    "endpoint": format!("proxy://{}", proxy.id),
-                    "payment_policy": {
-                        "type": "agent_pay", "payment_gateway_id": "modern-unsent-gate", "payment_surface_id": "pay-1",
-                        "mcp_payment_triggers": {"mode": "match", "patterns": ["^paid_"]}
-                    }
-                }
-            }))
-            .unwrap(),
-        );
+        peer.state.mcp_proxy_store = Some(store.clone());
         let body = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
             "name": "paid_alpha", "arguments": {}, "_meta": {
                 "io.modelcontextprotocol/protocolVersion": crate::mcp::MCP_MODERN_VERSION,
                 "io.modelcontextprotocol/clientCapabilities": {}
             }
         }});
-        let headers = [
-            ("mcp-protocol-version", crate::mcp::MCP_MODERN_VERSION),
-            ("mcp-method", "tools/call"),
-            ("mcp-name", "paid_alpha"),
-            ("accept", "application/json, text/event-stream"),
-            ("payment-signature", "unsent-proof"),
-        ];
 
-        for attempt in 1..=2 {
-            let (status, _, body) =
-                answer(post_with(&peer.state, "https://gateway.example/mcp", &body, &headers).await).await;
-            assert_eq!(status, axum::http::StatusCode::BAD_GATEWAY, "attempt {attempt}: {body}");
+        // A host name that resolves to loopback passes the proxy's checks and is
+        // refused by the REST egress guard, and a closed port refuses the
+        // connection: neither call sends anything.
+        for (unsent, base_url) in
+            [("refused by egress", format!("http://localhost:{port}")), ("connection refused", refusing)]
+        {
+            let proxy = crate::mcp_proxies::types::McpProxy::new(
+                unsent.into(),
+                String::new(),
+                base_url,
+                spec.to_string(),
+                "/mcp".into(),
+                format!("/{}", unsent.replace(' ', "-")),
+            );
+            store
+                .create(&proxy)
+                .await
+                .unwrap();
+            peer.state.surface = Arc::new(
+                serde_json::from_value(json!({
+                    "surface_id": "proxy-unsent", "name": "Proxy unsent",
+                    "access_point": {"listen_address": "https://gateway.example", "route": "/mcp", "protocol": "mcp"},
+                    "target": {
+                        "endpoint": format!("proxy://{}", proxy.id),
+                        "payment_policy": {
+                            "type": "agent_pay", "payment_gateway_id": "modern-unsent-gate", "payment_surface_id": "pay-1",
+                            "mcp_payment_triggers": {"mode": "match", "patterns": ["^paid_"]}
+                        }
+                    }
+                }))
+                .unwrap(),
+            );
+            let calls = gate.calls();
+            let credential = format!("unsent-proof-{}", unsent.replace(' ', "-"));
+            let headers = [
+                ("mcp-protocol-version", crate::mcp::MCP_MODERN_VERSION),
+                ("mcp-method", "tools/call"),
+                ("mcp-name", "paid_alpha"),
+                ("accept", "application/json, text/event-stream"),
+                ("payment-signature", credential.as_str()),
+            ];
+            for attempt in 1..=2 {
+                let (status, _, body) =
+                    answer(post_with(&peer.state, "https://gateway.example/mcp", &body, &headers).await).await;
+                assert_eq!(status, axum::http::StatusCode::BAD_GATEWAY, "{unsent}, attempt {attempt}: {body}");
+            }
+            assert_eq!(gate.calls(), calls + 2, "{unsent}: the credential could pay again");
         }
-        assert_eq!(gate.calls(), 2, "nothing reached the REST API, so the credential could pay again");
         assert_eq!(
             backend
                 .request_count

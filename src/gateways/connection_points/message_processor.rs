@@ -6882,7 +6882,7 @@ async fn process_charged_forward_request(
                 ),
                 built.headers(),
             ).await {
-                Ok(prepared) => Some((built, prepared)),
+                Ok(prepared) => Some(prepared),
                 Err(error) => return axum_response_to_forward_result((*error).into_response()).await,
             }
         }
@@ -7018,12 +7018,12 @@ async fn process_charged_forward_request(
         }
     }
 
-    let mut response = if let Some((built, prepared)) = modern_proxy_call {
+    let mut response = if let Some(prepared) = modern_proxy_call {
         let vault = get_delegation_vault_store();
         let sent_token =
             crate::proxy::handler::SentServiceToken::of(vault.as_deref(), target_token.as_ref(), &surface.surface_id);
         let progress = crate::mcp_proxies::handlers::TransitCallProgress::default();
-        let execute = prepared.serve(built.headers(), sent_token.as_ref(), Some(&progress));
+        let execute = prepared.serve(sent_token.as_ref(), Some(&progress));
         let result = tokio::time::timeout(header_timeout, Box::pin(execute)).await;
         // A paid call that failed before it reached the REST API gives its credential back, so
         // the client can retry it without paying again.

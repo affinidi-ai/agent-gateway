@@ -7,12 +7,23 @@ changes:
       title: Charge a 2026-07-28 MCP proxy tool call only once the proxy accepts it
       description: >-
         A paid 2026-07-28 tool call to an MCP proxy Target was charged before the proxy checked it,
-        so a call for a tool the proxy does not have, with arguments the tool refuses, or to a
-        disabled proxy was charged and then refused, and its credential could not be used again.
-        The proxy now checks the call before agent-pay is asked, on the direct Access Point and
-        on Fabric receive, as it already did for legacy MCP requests. A paid call that then fails
-        before its REST request goes out hands its credential back, so the client can retry it
-        without paying again.
+        so a call for a tool the proxy does not have, with arguments the tool refuses, with a header
+        value or body the REST request cannot carry, or to a disabled proxy was charged and then
+        refused, and its credential could not be used again. The proxy now checks the call and
+        builds its REST request before agent-pay is asked, on the direct Access Point and on Fabric
+        receive. A paid call that then fails before its REST request goes out, including one whose
+        backend refuses the connection, hands its credential back, so the client can retry it
+        without paying again; a refused connection is now answered with a 502 MCP error rather than
+        a tool result marked as an error.
+    - timestamp: '2026-12-04T00:00:00Z'
+      title: Keep a held payment's credential spent when its request fails before the Target
+      description: >-
+        A request paid with funds agent-pay holds until delivery that failed after dispatch but
+        before reaching its Target (an open breaker, a refused connection, an MCP proxy call refused
+        before its REST request goes out) gave its credential back while its hold was voided. A retry
+        then reached the Target on agent-pay's replay of the voided authorization, and the capture
+        could not take the funds. The credential now stays spent and the hold is voided, so the
+        failed request costs nothing and a retry pays again.
   removed: []
   security: []
   breaking: []

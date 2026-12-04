@@ -27,6 +27,10 @@ pub(super) enum RestError {
     Unavailable,
     #[error("REST tool execution failed")]
     Execution,
+    /// The backend refused or never accepted the connection, so no part of
+    /// the request reached it.
+    #[error("REST tool backend could not be reached")]
+    Unreached,
     /// A tool call that carries a grant by binding would send a body whose
     /// top-level key asks the backend to run another HTTP method.
     #[error("REST tool call asks for another HTTP method")]
@@ -864,32 +868,49 @@ fn request_body(parameters: &ExtractedParameters) -> Option<Value> {
     )
 }
 
-async fn add_body(
-    mut request: reqwest::RequestBuilder,
+/// A tool call's encoded body, with the `Content-Type` it goes with.
+struct EncodedBody {
+    content_type: HeaderValue,
+    bytes: Vec<u8>,
+    /// A form body leaves a `Content-Type` the call already set in place.
+    form: bool,
+}
+
+async fn encode_body(
     parameters: &ExtractedParameters,
     content_type: &str,
     max_bytes: usize,
-) -> Result<reqwest::RequestBuilder, RestError> {
+) -> Result<Option<EncodedBody>, RestError> {
     let Some(body) = request_body(parameters) else {
-        return Ok(request);
+        return Ok(None);
     };
     let mime: mime::Mime = content_type
         .parse()
         .map_err(|_| RestError::Arguments)?;
+    let typed = |content_type: &str, bytes: Vec<u8>| {
+        Ok(Some(EncodedBody {
+            content_type: HeaderValue::from_str(content_type).map_err(|_| RestError::Arguments)?,
+            bytes,
+            form: false,
+        }))
+    };
     if mime.subtype() == mime::JSON || mime.suffix() == Some(mime::JSON) {
-        request = request
-            .header(axum::http::header::CONTENT_TYPE, mime.as_ref())
-            .body(serde_json::to_vec(&body).map_err(|_| RestError::Arguments)?);
+        typed(mime.as_ref(), serde_json::to_vec(&body).map_err(|_| RestError::Arguments)?)
     } else if mime.essence_str() == mime::APPLICATION_WWW_FORM_URLENCODED.as_ref() {
         let body = body
             .as_object()
             .ok_or(RestError::Arguments)?;
-        request = request.form(
-            &body
-                .iter()
-                .map(|(name, value)| (name.clone(), text(value)))
-                .collect::<Vec<_>>(),
-        );
+        Ok(Some(EncodedBody {
+            content_type: HeaderValue::from_static("application/x-www-form-urlencoded"),
+            bytes: url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(
+                    body.iter()
+                        .map(|(name, value)| (name, text(value))),
+                )
+                .finish()
+                .into_bytes(),
+            form: true,
+        }))
     } else if mime.essence_str() == mime::MULTIPART_FORM_DATA.as_ref() {
         let body = body
             .as_object()
@@ -954,147 +975,45 @@ async fn add_body(
             }
             encoded.extend_from_slice(&chunk);
         }
-        request = request
-            .header(axum::http::header::CONTENT_TYPE, content_type)
-            .body(encoded);
+        typed(&content_type, encoded)
     } else if mime.type_() == mime::TEXT {
-        request = request
-            .header(axum::http::header::CONTENT_TYPE, mime.as_ref())
-            .body(
-                body.as_str()
-                    .ok_or(RestError::Arguments)?
-                    .to_string(),
-            );
+        typed(
+            mime.as_ref(),
+            body.as_str()
+                .ok_or(RestError::Arguments)?
+                .as_bytes()
+                .to_vec(),
+        )
     } else {
-        return Err(RestError::Arguments);
+        Err(RestError::Arguments)
     }
-    Ok(request)
 }
 
-/// A tool call of an Access Point's MCP proxy Target, sent through Configured
-/// egress. `progress`, when given, records the call as sent just before the
-/// request goes out, once it passed every check, as
-/// [`call_through_transit_point`] does.
-pub(super) async fn call(
-    base_url: &str,
-    metadata: &ToolMetadata,
-    files: Option<&FileAnswers>,
-    arguments: &Value,
-    target_headers: &HeaderMap,
-    limits: &McpHttpConfig,
-    content_type: &str,
-    egress_allowlist: Option<&str>,
-    sent_token: Option<&SentServiceToken<'_>>,
-    progress: Option<&super::handlers::TransitCallProgress>,
-) -> Result<CallToolResult, RestError> {
-    send(
-        base_url,
-        metadata,
-        files,
-        arguments,
-        target_headers,
-        limits,
-        content_type,
-        RestEgress::Configured {
-            exact_allowlist: egress_allowlist,
-        },
-        sent_token,
-        progress,
-    )
-    .await
-}
-
-/// A tool call of a Transit Point's MCP Proxy, with a grant by binding in
-/// `target_headers` or with no credential: sent through Strict, `https`-only
-/// egress pinned to the vetted addresses, with redirects refused
-/// (`exact_allowlist`, the BDD allow-list, alone admits a fixture). With
-/// `grant_destination`, the origin of the grant's `resource`, the call goes
-/// only to that origin, and an answer that refuses the grant, as
-/// [`crate::delegation_vault::release::vendor_answer`] reads it, is
-/// [`RestError::GrantRefused`], without its body, so the caller can refresh
-/// the grant or refuse the call with a fixed reason, and a call whose body
-/// has a top-level key that asks for another HTTP method is
-/// [`RestError::MethodOverride`], never sent. `progress` records the call as
-/// sent just before the request goes out, once its URL, egress, headers and
-/// body passed every check, so a call refused by any of them is never taken
-/// as sent, and then the status the backend answered, even when the answer
-/// is refused afterwards.
-pub(super) async fn call_through_transit_point(
-    base_url: &str,
-    metadata: &ToolMetadata,
-    files: Option<&FileAnswers>,
-    arguments: &Value,
-    target_headers: &HeaderMap,
-    limits: &McpHttpConfig,
-    content_type: &str,
-    grant_destination: Option<&url::Origin>,
-    exact_allowlist: Option<&str>,
-    progress: &super::handlers::TransitCallProgress,
-) -> Result<CallToolResult, RestError> {
-    send(
-        base_url,
-        metadata,
-        files,
-        arguments,
-        target_headers,
-        limits,
-        content_type,
-        RestEgress::Transit {
-            grant_destination,
-            exact_allowlist,
-        },
-        None,
-        Some(progress),
-    )
-    .await
-}
-
-/// The client a tool call to `url` is sent with, vetted as `egress` says and
-/// pinned to the vetted address, so DNS cannot rebind it between the check
-/// and the call. Redirects stay off.
-async fn pinned_client(
-    url: &Url,
+/// A tool call's REST request, built from its arguments and checked without
+/// sending it: everything a call is refused for before it goes out, but its
+/// egress, so a call can be checked before it is charged.
+pub(super) struct EncodedCall {
+    method: reqwest::Method,
+    url: Url,
+    headers: HeaderMap,
+    body: Option<Vec<u8>>,
+    /// Whether the body has a top-level key that asks the backend to run
+    /// another HTTP method, refused for a call that carries a grant.
+    overrides_the_method: bool,
     timeout: Duration,
-    egress: RestEgress<'_>,
-) -> Result<reqwest::Client, RestError> {
-    match egress {
-        RestEgress::Configured { exact_allowlist } => {
-            let raw_url = url.to_string();
-            let exact_allowlist = exact_allowlist.map(str::to_string);
-            Ok(tokio::task::spawn_blocking(move || {
-                crate::egress::pinned_configured_client(&raw_url, timeout, exact_allowlist.as_deref())
-            })
-            .await
-            .map_err(|_| RestError::Unavailable)?
-            .map_err(|_| RestError::Target)?
-            .0)
-        }
-        RestEgress::Transit {
-            grant_destination,
-            exact_allowlist,
-        } => {
-            if grant_destination.is_some_and(|destination| url.origin() != *destination) {
-                return Err(RestError::Target);
-            }
-            crate::egress::pinned_vendor_client(url.as_str(), timeout, exact_allowlist)
-                .await
-                .map_err(|_| RestError::Target)
-        }
-    }
+    output_validator: Option<jsonschema::Validator>,
 }
 
-async fn send(
+/// Builds and checks the REST request of a tool call: its arguments, URL,
+/// method, headers and body, within `limits`.
+pub(super) async fn encode(
     base_url: &str,
     metadata: &ToolMetadata,
-    files: Option<&FileAnswers>,
     arguments: &Value,
     target_headers: &HeaderMap,
     limits: &McpHttpConfig,
     content_type: &str,
-    egress: RestEgress<'_>,
-    sent_token: Option<&SentServiceToken<'_>>,
-    progress: Option<&super::handlers::TransitCallProgress>,
-) -> Result<CallToolResult, RestError> {
+) -> Result<EncodedCall, RestError> {
     if serde_json::to_vec(arguments)
         .map_err(|_| RestError::Arguments)?
         .len()
@@ -1139,8 +1058,7 @@ async fn send(
             )
             .max(1),
         );
-    let client = pinned_client(&url, Duration::from_secs(timeout), egress).await?;
-    let headers = request_headers(&parameters, target_headers)?;
+    let mut headers = request_headers(&parameters, target_headers)?;
     if headers
         .iter()
         .map(|(name, value)| name.as_str().len() + value.as_bytes().len())
@@ -1149,44 +1067,197 @@ async fn send(
     {
         return Err(RestError::Arguments);
     }
-    let request = add_body(
-        client
-            .request(method, url.clone())
-            .timeout(Duration::from_secs(timeout))
-            .headers(headers),
-        &parameters,
-        content_type,
-        limits.max_request_bytes.get(),
-    )
-    .await?
-    .build()
-    .map_err(|_| RestError::Arguments)?;
-    if request
-        .body()
-        .and_then(reqwest::Body::as_bytes)
+    let body = match encode_body(&parameters, content_type, limits.max_request_bytes.get()).await? {
+        Some(body) => {
+            if body.form {
+                headers
+                    .entry(axum::http::header::CONTENT_TYPE)
+                    .or_insert(body.content_type);
+            } else {
+                headers.append(axum::http::header::CONTENT_TYPE, body.content_type);
+            }
+            Some(body.bytes)
+        }
+        None => None,
+    };
+    if body
+        .as_ref()
         .is_some_and(|body| body.len() > limits.max_request_bytes.get())
     {
         return Err(RestError::Arguments);
     }
+    let overrides_the_method = request_body(&parameters).is_some_and(|body| {
+        body.as_object()
+            .is_some_and(|fields| {
+                fields
+                    .keys()
+                    .any(|field| super::handlers::overrides_the_method(field))
+            })
+    });
+    Ok(EncodedCall {
+        method,
+        url,
+        headers,
+        body,
+        overrides_the_method,
+        timeout: Duration::from_secs(timeout),
+        output_validator,
+    })
+}
+
+/// A tool call of an Access Point's MCP proxy Target, [`encode`]d, sent
+/// through Configured egress. `progress`, when given, records the call as
+/// sent just before the request goes out, as [`call_through_transit_point`]
+/// does.
+pub(super) async fn call(
+    call: EncodedCall,
+    metadata: &ToolMetadata,
+    files: Option<&FileAnswers>,
+    limits: &McpHttpConfig,
+    egress_allowlist: Option<&str>,
+    sent_token: Option<&SentServiceToken<'_>>,
+    progress: Option<&super::handlers::TransitCallProgress>,
+) -> Result<CallToolResult, RestError> {
+    send(
+        call,
+        metadata,
+        files,
+        limits,
+        RestEgress::Configured {
+            exact_allowlist: egress_allowlist,
+        },
+        sent_token,
+        progress,
+    )
+    .await
+}
+
+/// A tool call of a Transit Point's MCP Proxy, with a grant by binding in
+/// `target_headers` or with no credential: sent through Strict, `https`-only
+/// egress pinned to the vetted addresses, with redirects refused
+/// (`exact_allowlist`, the BDD allow-list, alone admits a fixture). With
+/// `grant_destination`, the origin of the grant's `resource`, the call goes
+/// only to that origin, and an answer that refuses the grant, as
+/// [`crate::delegation_vault::release::vendor_answer`] reads it, is
+/// [`RestError::GrantRefused`], without its body, so the caller can refresh
+/// the grant or refuse the call with a fixed reason, and a call whose body
+/// has a top-level key that asks for another HTTP method is
+/// [`RestError::MethodOverride`], never sent. `progress` records the call as
+/// sent just before the request goes out, once its URL, egress, headers and
+/// body passed every check, so a call refused by any of them is never taken
+/// as sent, and then the status the backend answered, even when the answer
+/// is refused afterwards.
+pub(super) async fn call_through_transit_point(
+    base_url: &str,
+    metadata: &ToolMetadata,
+    files: Option<&FileAnswers>,
+    arguments: &Value,
+    target_headers: &HeaderMap,
+    limits: &McpHttpConfig,
+    content_type: &str,
+    grant_destination: Option<&url::Origin>,
+    exact_allowlist: Option<&str>,
+    progress: &super::handlers::TransitCallProgress,
+) -> Result<CallToolResult, RestError> {
+    send(
+        encode(base_url, metadata, arguments, target_headers, limits, content_type).await?,
+        metadata,
+        files,
+        limits,
+        RestEgress::Transit {
+            grant_destination,
+            exact_allowlist,
+        },
+        None,
+        Some(progress),
+    )
+    .await
+}
+
+/// The client a tool call to `url` is sent with, vetted as `egress` says and
+/// pinned to the vetted address, so DNS cannot rebind it between the check
+/// and the call. Redirects stay off.
+async fn pinned_client(
+    url: &Url,
+    timeout: Duration,
+    egress: RestEgress<'_>,
+) -> Result<reqwest::Client, RestError> {
+    match egress {
+        RestEgress::Configured { exact_allowlist } => {
+            let raw_url = url.to_string();
+            let exact_allowlist = exact_allowlist.map(str::to_string);
+            Ok(tokio::task::spawn_blocking(move || {
+                crate::egress::pinned_configured_client(&raw_url, timeout, exact_allowlist.as_deref())
+            })
+            .await
+            .map_err(|_| RestError::Unavailable)?
+            .map_err(|_| RestError::Target)?
+            .0)
+        }
+        RestEgress::Transit {
+            grant_destination,
+            exact_allowlist,
+        } => {
+            if grant_destination.is_some_and(|destination| url.origin() != *destination) {
+                return Err(RestError::Target);
+            }
+            crate::egress::pinned_vendor_client(url.as_str(), timeout, exact_allowlist)
+                .await
+                .map_err(|_| RestError::Target)
+        }
+    }
+}
+
+/// Sends an [`encode`]d tool call through `egress`. A call whose connection
+/// is refused never reached the backend: it is [`RestError::Unreached`], and
+/// `progress` no longer counts it as sent.
+async fn send(
+    call: EncodedCall,
+    metadata: &ToolMetadata,
+    files: Option<&FileAnswers>,
+    limits: &McpHttpConfig,
+    egress: RestEgress<'_>,
+    sent_token: Option<&SentServiceToken<'_>>,
+    progress: Option<&super::handlers::TransitCallProgress>,
+) -> Result<CallToolResult, RestError> {
+    let EncodedCall {
+        method,
+        url,
+        headers,
+        body,
+        overrides_the_method,
+        timeout,
+        output_validator,
+    } = call;
+    let client = pinned_client(&url, timeout, egress).await?;
+    let mut request = client
+        .request(method, url.clone())
+        .timeout(timeout)
+        .headers(headers);
+    if let Some(body) = body {
+        request = request.body(body);
+    }
+    let request = request
+        .build()
+        .map_err(|_| RestError::Arguments)?;
     if let RestEgress::Transit { grant_destination: Some(_), .. } = egress
-        && request_body(&parameters).is_some_and(|body| {
-            body.as_object()
-                .is_some_and(|fields| {
-                    fields
-                        .keys()
-                        .any(|field| super::handlers::overrides_the_method(field))
-                })
-        })
+        && overrides_the_method
     {
         return Err(RestError::MethodOverride);
     }
     if let Some(progress) = progress {
         progress.mark_sent();
     }
-    let mut response = client
-        .execute(request)
-        .await
-        .map_err(|_| RestError::Execution)?;
+    let mut response = match client.execute(request).await {
+        Ok(response) => response,
+        Err(error) if error.is_connect() => {
+            if let Some(progress) = progress {
+                progress.mark_unsent();
+            }
+            return Err(RestError::Unreached);
+        }
+        Err(_) => return Err(RestError::Execution),
+    };
     if let Some(progress) = progress {
         progress.mark_answered(response.status());
     }
@@ -1386,13 +1457,10 @@ mod tests {
         sent_token: Option<&SentServiceToken<'_>>,
     ) -> Result<CallToolResult, RestError> {
         super::call(
-            base_url,
+            super::encode(base_url, metadata, arguments, target_headers, limits, content_type).await?,
             metadata,
             files,
-            arguments,
-            target_headers,
             limits,
-            content_type,
             egress_allowlist,
             sent_token,
             None,
@@ -2988,5 +3056,21 @@ mod tests {
         assert!(sent.is_ok() && went_out, "another key is sent");
         let (sent, went_out) = call(json!({"_method": "DELETE"}), "application/json", false).await;
         assert!(sent.is_ok() && went_out, "without a grant, nothing is checked");
+    }
+    #[tokio::test]
+    async fn a_call_whose_connection_is_refused_is_not_taken_as_sent() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let limits = McpHttpConfig::default();
+        let progress = crate::mcp_proxies::handlers::TransitCallProgress::default();
+        let encoded = encode(&base, &metadata("/items"), &json!({}), &HeaderMap::new(), &limits, "application/json")
+            .await
+            .unwrap();
+        let answer =
+            super::call(encoded, &metadata("/items"), None, &limits, Some(base.as_str()), None, Some(&progress)).await;
+        assert!(matches!(answer, Err(RestError::Unreached)), "{answer:?}");
+        assert!(!progress.sent(), "no part of the call reached the backend");
+        assert_eq!(progress.answered(), None);
     }
 }

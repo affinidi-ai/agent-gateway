@@ -1328,13 +1328,16 @@ credential delegation, after the Target's circuit breaker is found closed, and, 
 A2A proxy Target, after the proxy is found and the request has been checked against it: an A2A
 proxy serves only `message/send` with a message that has text, and an MCP proxy needs a readable
 spec and base URL, a known method and, for `tools/call`, a tool its spec defines and, on a
-`2026-07-28` request, arguments that tool accepts. That holds on the direct Access Point, on a
-`fabric://` Target, on an MCP proxy or A2A proxy Target, and on Fabric receive, and for every MCP
-revision, so a request refused for any of those reasons is never charged. A request that fails
-after it was charged, such as an upstream error or a response refused by response policy, still
-carries its receipt. A paid `2026-07-28` tool call to an MCP proxy that fails before its REST
-request goes out, such as one the REST egress check refuses, hands its credential back, so the
-client can retry it within agent-pay's replay window instead of paying again.
+`2026-07-28` request, arguments that tool accepts and that make a REST request it can send (a
+header value with a line break, or a body over `max_request_bytes`, is refused). That holds on the
+direct Access Point, on a `fabric://` Target, on an MCP proxy or A2A proxy Target, and on Fabric
+receive, and for every MCP revision, so a request refused for any of those reasons is never
+charged. A request that fails after it was charged, such as an upstream error or a response
+refused by response policy, still carries its receipt. A paid `2026-07-28` tool call to an MCP
+proxy that fails before its REST request goes out, such as one the REST egress check refuses or
+one whose backend refuses the connection, hands its credential back, so the client can retry it
+within agent-pay's replay window instead of paying again. A payment whose funds agent-pay holds
+is voided instead (see [Capture on delivery](#capture-on-delivery)).
 
 The gateway sends the payment surface a `forward-request` whose body is only
 `{"kind":"payment_request","protocol":"mcp|a2a|http","resource":"<tool, method or path>","caller_surface_id":"..."}`,
@@ -1491,7 +1494,10 @@ is handled as before. Neither header is relayed to the caller. With held funds:
 3. Any other answer, a response policy refusal, a timeout, a refused connection or an open breaker
    sends `{"action":"void","reason":"not_delivered"}`; the row becomes `voided` and the error
    response carries no receipt. A request whose receipt is dropped without either (a cancelled
-   request) is voided too.
+   request) is voided too. A request that was dispatched and then failed before it reached its
+   Target keeps its credential spent, unlike a payment taken at once: agent-pay would answer the
+   same credential with the authorization just voided, so a retry pays again and the failed
+   request costs nothing.
 4. The decision is taken once: the first of capture or void wins, and the capture or void runs as
    its own task, so a caller that disconnects mid-capture cannot cancel it or turn it into a void.
    The action is written to the row (`settle_intent`) before it is sent; when that write fails
