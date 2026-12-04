@@ -270,13 +270,9 @@ pub(crate) async fn report_credential_policy(
         },
         None => return,
     };
-    let gateway_base_url = format!(
-        "https://{}",
-        state
-            .network_config
-            .did
-            .domain
-    );
+    let gateway_base_url = state
+        .network_config
+        .https_base_url();
     crate::credential_providers::log_redirect_uri_conflicts(&providers, &gateway_base_url);
     crate::credential_providers::log_consent_rule_breaches(&providers, &gateway_base_url);
     crate::credential_providers::external::warn_unpermitted_providers(

@@ -20,21 +20,18 @@ pub mod verifier;
 
 /// Build the publication base URL for a DID domain.
 ///
-/// Localhost DID methods resolve over HTTP, while non-localhost domains resolve
-/// over HTTPS.
+/// Uses the scheme resolvers fetch a did:webvh on this domain with
+/// ([`crate::url_validation::did_webvh_fetch_scheme`]): HTTP for a `localhost` or
+/// `*.localhost` name, HTTPS for every other host.
 pub(crate) fn base_url_for_domain(domain: &str) -> String {
     let trimmed = domain.trim_end_matches('/');
-    let host = Url::parse(&format!("http://{trimmed}"))
+    let scheme = Url::parse(&format!("http://{trimmed}"))
         .ok()
         .and_then(|url| {
             url.host_str()
-                .map(str::to_owned)
-        });
-    let scheme = if host.as_deref() == Some("localhost") {
-        "http"
-    } else {
-        "https"
-    };
+                .map(crate::url_validation::did_webvh_fetch_scheme)
+        })
+        .unwrap_or("https");
     format!("{scheme}://{trimmed}/")
 }
 
@@ -56,6 +53,16 @@ mod tests {
     #[test]
     fn localhost_did_domain_uses_http_base_url() {
         assert_eq!(base_url_for_domain("localhost:8080"), "http://localhost:8080/");
+    }
+
+    /// The same schemes `didwebvh-rs` fetches with: HTTP for a `*.localhost` name, HTTPS
+    /// for a loopback address, which is not a name.
+    #[test]
+    fn loopback_name_and_address_did_domains_use_the_resolver_schemes() {
+        assert_eq!(base_url_for_domain("gw.localhost:8080"), "http://gw.localhost:8080/");
+        assert_eq!(base_url_for_domain("LocalHost.:8080"), "http://LocalHost.:8080/");
+        assert_eq!(base_url_for_domain("127.0.0.1:8443"), "https://127.0.0.1:8443/");
+        assert_eq!(base_url_for_domain("192.168.1.2:8443"), "https://192.168.1.2:8443/");
     }
 
     #[test]

@@ -1,7 +1,8 @@
 /**
  * The mediator access step of both peer pairing wizards: it shows the DIDs the
  * gateway minted, copies them, lets the user leave and resume from
- * Connections, and keeps the step while the mediator still refuses a DID.
+ * Connections, and keeps the step while the mediator still refuses a DID. Also
+ * the DID method a loopback gateway offers for a hosted mediator.
  *
  * Every gateway, connection point and mediator call is served by `page.route`
  * mocks, so the spec needs no mediator. Every control is located by test id.
@@ -534,5 +535,77 @@ test.describe("Mediator access step", () => {
     await expect(
       page.getByTestId("wizard-progress-step-complete"),
     ).toHaveAttribute("aria-current", "step");
+  });
+});
+
+test.describe("DID method on a loopback gateway", () => {
+  const LOOPBACK = {
+    did_host: "localhost:8451",
+    did_host_is_local: true,
+    did_host_is_loopback: true,
+    did_web_unresolvable: true,
+    recommended: "peer",
+  };
+  const HOSTED_MEDIATOR = { ...MEDIATOR, endpoint_is_local: false };
+
+  test("Create Connection Point waits for the DID methods, then offers only Peer for a hosted mediator and says why", async ({
+    page,
+  }) => {
+    const { posts } = await mockConnections(page);
+    await page.route("**/api/v1/mediators/compatible", (route) =>
+      json(route, [HOSTED_MEDIATOR]),
+    );
+    // Held until the details step is on screen, to see the step wait for it.
+    let answerDidMethods: () => void = () => {};
+    const didMethodsAnswered = new Promise<void>(
+      (resolve) => (answerDidMethods = resolve),
+    );
+    await page.route(
+      "**/api/v1/connection-points/did-methods",
+      async (route) => {
+        await didMethodsAnswered;
+        await json(route, LOOPBACK);
+      },
+    );
+    await page.route(
+      "**/api/v1/connection-points/cp-paused/continue",
+      (route) => json(route, { connection_point: OPENED_CP }),
+    );
+    await page.goto(`${BASE_URL}/gateways/publish`);
+
+    await page
+      .getByTestId("connection-point-mediator-select")
+      .selectOption(HOSTED_MEDIATOR.id);
+    await page.getByTestId("wizard-next").click();
+    await page
+      .getByPlaceholder("e.g., Public Gateway Invitation")
+      .fill("Partner invitation");
+
+    const select = page.getByTestId("connection-point-did-method-select");
+    await expect(select).toHaveValue("");
+    await expect(page.getByTestId("wizard-next")).toBeDisabled();
+
+    answerDidMethods();
+
+    await expect(select).toHaveValue("peer");
+    await expect(select.locator('option[value="web"]')).toBeDisabled();
+    await expect(select.locator('option[value="webvh"]')).toBeDisabled();
+    await expect(select.locator('option[value="peer"]')).toBeEnabled();
+    await expect(
+      page.getByTestId("did-method-local-host-reason"),
+    ).toBeVisible();
+    await expect(page.getByTestId("did-method-local-host-reason")).toHaveText(
+      "This gateway runs on localhost:8451, so a hosted mediator can't fetch a did:web or did:webvh from it. Use did:peer, or run the gateway on a public domain.",
+    );
+
+    await page.getByTestId("wizard-next").click();
+    await expect(
+      page.locator(`input[value="${OPENED_CP.oob_url}"]`),
+    ).toBeVisible();
+    expect(posts).toHaveLength(1);
+    expect(posts[0].body).toMatchObject({
+      mediator_id: HOSTED_MEDIATOR.id,
+      did_method: "peer",
+    });
   });
 });

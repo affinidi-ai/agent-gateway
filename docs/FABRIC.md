@@ -450,6 +450,103 @@ manage its own access list (the Affinidi Portal registers DIDs with `71000`, whi
 list right). Without them the update is refused with `not_self_manageable`, logged as a warning,
 and a peer's messages are refused with `e.p.delivery.refused`.
 
+## DID methods on a local DID domain
+
+A did:web or did:webvh names the host its DID document is served from, the gateway's DID domain
+(`did.domain` in `gateway.json`, see [CONFIGURATION_REFERENCE.md](CONFIGURATION_REFERENCE.md)).
+A mediator fetches that document to authenticate the DID, so a hosted mediator can't resolve one
+minted on a local DID domain. A did:peer carries its keys inside the DID and
+works with any mediator ([`did_reach.rs`](../src/gateways/connection_points/did_reach.rs)).
+Locality is read from the name alone; nothing is resolved. There are two tiers:
+
+- **Loopback**: `localhost`, a `*.localhost` name, or a loopback or unspecified address, with or
+  without a port. Nothing off this machine can fetch from it, so `POST /v1/connection-points`,
+  `POST /v1/gateways/connect-via-oob` and `POST /v1/payment-gateways/connect-via-oob` refuse
+  `did_method` `web` or `webvh` (the default is `web`) when a mediator the new DIDs sign in to is
+  not local: for a Connection Point its mediator, for an acceptance the inviter's mediator and the
+  acceptor mediator. The answer is `400` before any DID is minted and before anything is stored,
+  a directory mediator's record included:
+  `{"code": "did_method_unreachable", "did_method", "did_host", "mediator_host", "message"}`.
+  A mediator counts as local when its endpoint is `localhost`, a `*.localhost` name, or a
+  loopback, unspecified, private, link-local or unique-local address. On a `localhost` or
+  `*.localhost` name a did:web is refused for every mediator, local ones included, with
+  `mediator_host` `null`: see [Which scheme a DID is fetched with](#which-scheme-a-did-is-fetched-with).
+- **Likely local**: loopback, or a private (RFC 1918), link-local, unique-local (`fc00::/7`),
+  shared (`100.64.0.0/10`, e.g. Tailscale) address, or an mDNS `*.local` name. A mediator on the
+  same network may still fetch from it, so did:web and did:webvh are never refused here; a new
+  Connection Point defaults to did:peer, with a hint. A LAN or Docker host name such as
+  `gateway.lan` or `host.docker.internal` counts as public.
+
+`GET /v1/connection-points/did-methods` (`gateways.view`) answers with this gateway's DID domain
+and the method a new Connection Point should use. `GET /v1/payment-gateways/did-methods`
+(`payment_gateways.view`) gives the same answer to the payment gateway wizard, so a role that may
+add payment gateways but not view peer gateways reads it too:
+
+```json
+{"did_host": "localhost:8451", "did_host_is_local": true, "did_host_is_loopback": true, "did_web_unresolvable": true, "recommended": "peer"}
+```
+
+`did_host_is_local` is the likely-local tier and `did_host_is_loopback` the loopback one;
+`did_web_unresolvable` is `true` on a `localhost` or `*.localhost` name, where the wizards disable
+did:web whatever the mediator;
+`recommended` is `peer` when `did_host_is_local`, else `web`. The dashboard's pairing wizards
+start on `recommended`. Every mediator in `GET /v1/mediators`, `GET /v1/mediators/{id}` and
+`GET /v1/mediators/compatible` carries `endpoint_is_local`, by the mediator rule above applied to
+its HTTP endpoint; `false` when the endpoint can't be resolved from its DID or document. A
+mediator directory entry has no document of its own, so its `endpoint_is_local` comes from the
+document of the provided record a Connection Point on that entry reuses, else from the entry's DID.
+
+### Which scheme a DID is fetched with
+
+Other gateways and mediators fetch this gateway's DIDs, its own identity DID included, which
+signs the issuer attestation every pairing checks:
+
+| DID domain host | did:webvh | did:web |
+|---|---|---|
+| `localhost`, `*.localhost` | `http` | `https` |
+| Any other host name: `*.local`, VPC or LAN names, public domains | `https` | `https` |
+| An IP address (`127.0.0.1`, `192.168.1.2`, `::1`) | refused | `https` |
+
+`did.domain` names one port, so on a `localhost` name it can't serve both. The gateway's identity
+DID is a did:webvh, so on startup a `localhost` or `*.localhost` DID domain is moved to the HTTP
+listener on that host (HTTPS only when no inbound HTTP external URL names it), and a did:web there
+is refused, as above. A did:webvh or did:peer works.
+
+A did:webvh can't be on an IP address at all, so `did.domain` must be a host name for the
+gateway's own DID to resolve; the gateway warns on startup when it is an IP address.
+
+On any other host name, did:webvh and did:web are both fetched over `https`, so `did.domain` must name
+an HTTPS listener, or a proxy in front of the gateway, with a certificate the other gateways
+trust (resolvers check it against the operating system's trust store). In a private network
+that's a name in your network's DNS with a certificate from a public CA for a domain you own, or
+from a private CA every peer trusts. The other gateways also need `[did_cache] allow_private_hosts` to fetch from a
+private host at all.
+
+On startup the gateway warns when its DID domain is local and no inbound listener's
+`external_urls` serves that scheme on that port. It also warns when its stored identity DID is on
+another `localhost` port than `did.domain`, as one created before this rule is: other gateways
+can't resolve it. To move it:
+
+1. Stop the gateway.
+2. In its `vc_keys` storage, move only the identity files aside: `issuer_config.json`,
+   `x25519_key.json` and `p256_key.json` and any `.enc` copies of them, `did.json` and
+   `did.jsonl`. Leave everything else in place: `vta_auth/` (trust-agent auth DIDs),
+   `vta-issuer/` (hosted issuer DID logs) and the other keys.
+3. Start the gateway. It creates a new DID on `did.domain`. Pair it again.
+
+The other DIDs the gateway created before the move are on the old port too, and it keeps using
+them. That port is its HTTPS listener and peers fetch a localhost did:webvh over HTTP, so they
+can't resolve them:
+
+- **The appliance's trust-agent auth DID** (`vta_auth/did.jsonl`): if the trust agent must
+  resolve it, move that one file aside as well. The gateway creates a new one on `did.domain`
+  with the same control key on its next start; grant it in the trust agent.
+- **A managed trust-agent connection's auth DID** (`vta_auth/connections/<id>/`): leave it in
+  place, since key rotation reads it. Re-create the connection to give it a DID on `did.domain`,
+  and grant that in the trust agent.
+- **A hosted issuer DID** (`vta-issuer/`): leave it in place. The context keeps it, so its
+  credentials still name it. Re-create the context to issue from a DID on `did.domain`.
+
 ## Pausing for mediator access
 
 A mediator in `explicit_allow` mode refuses every DID its administrator has not added, and the
@@ -500,8 +597,13 @@ expiry sweep deletes.
 Continue authenticates every DID and reads its own mediator account first. While the mediator
 refuses one (`403`, which a live `explicit_allow` mediator returns from `/authenticate/challenge`,
 or an ACL denial) it answers `409` with `code: mediator_access_refused` and the refused DID's `role`
-and `did`, and the pause stays. Any other failure, a socket timeout included, answers `502`: it says
-nothing about admission. Continuing twice is serialised, a delete of the same record waits for it
+and `did`, and the pause stays. A `403` whose problem report is the mediator's unpack failure
+(a JSON answer whose problem code is `e.p.message.unpack`: the mediator sends `errorCodeStr` `DIDCommProblemReport` with the report, and its `code`, as JSON text in `message`) for a sender key it could not get is not a
+refusal: the mediator can't fetch the DID's document (see [DID methods on a local DID domain](#did-methods-on-a-local-did-domain)),
+so Continue answers `502` "The mediator can't resolve <did>: it can't fetch this DID's document.",
+adding the did:peer advice for a did:web or did:webvh when the gateway's DID domain is likely
+local, and otherwise asking to check that the DID's host is reachable from the mediator. Any other failure, a socket
+timeout included, answers `502`: it says nothing about admission. Continuing twice is serialised, a delete of the same record waits for it
 (also for the writes after the connection-setup when the request is cancelled), and a pairing that already went on is returned as it is. An acceptance whose connection-setup was
 sent but whose result was not fully stored (`pending` with its point still flagged) is finished by
 the next Continue without sending again. Only the pairing flow sets or clears

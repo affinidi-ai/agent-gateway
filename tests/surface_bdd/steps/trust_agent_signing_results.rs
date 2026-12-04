@@ -4,7 +4,7 @@ use reqwest::Method;
 use serde_json::{Value, json};
 
 use crate::bdd_support::signing_trust_agent::SigningTrustAgent;
-use crate::steps::credential_save::send;
+use crate::support::send;
 use crate::world::{RecordedResponse, SurfaceWorld};
 
 const CONNECTION: &str = "Signing trust agent";

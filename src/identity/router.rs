@@ -1368,6 +1368,10 @@ pub async fn create_identity_api_router(
                 ),
             )
             .route(
+                "/v1/payment-gateways/did-methods",
+                gate(get(crate::gateways::connection_points::did_reach::get_did_methods), Feature::PaymentGatewaysView),
+            )
+            .route(
                 "/v1/payment-gateways/connect-via-oob",
                 payment_gate(
                     crate::gateways::agent_pay_flag::gate_adding_payment_gateways(post(
@@ -1772,6 +1776,13 @@ pub async fn create_identity_api_router(
                         get(crate::gateways::connection_points::handlers::list_connection_points::<
                             crate::gateways::FileSystemConnectionPointStore,
                         >),
+                        crate::rbac::Feature::GatewaysView,
+                    ),
+                )
+                .route(
+                    "/v1/connection-points/did-methods",
+                    gate(
+                        get(crate::gateways::connection_points::did_reach::get_did_methods),
                         crate::rbac::Feature::GatewaysView,
                     ),
                 )
@@ -3564,7 +3575,7 @@ mod oidc_route_tests {
             .await
             .unwrap();
         let status = response.status();
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
             .await
             .unwrap();
         (status, String::from_utf8(body.to_vec()).unwrap())
