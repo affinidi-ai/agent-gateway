@@ -90,7 +90,7 @@ const TargetAuthProviderSelect: React.FC<TargetAuthProviderSelectProps> = ({
         )}
       </select>
       {!loading && offered.length === 0 && (
-        <div className="form-text">
+        <div className="form-text text-muted">
           No Client Credentials, JWT Bearer, Client Credentials JWT or API Key provider yet.{' '}
           <AddResourceLink to={deepLinks.credentialProvider} testid={`${testId}-add-link`}>
             Add credential provider

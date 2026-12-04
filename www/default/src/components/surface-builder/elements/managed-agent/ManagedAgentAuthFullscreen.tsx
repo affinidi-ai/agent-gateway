@@ -210,7 +210,7 @@ const ManagedAgentAuthFullscreen: React.FC<ConfigPanelProps> = ({
             <small className="form-text text-muted">
               Select a secret containing the credentials for the target endpoint
             </small>
-            <div className="form-text">
+            <div className="form-text text-muted">
               <SecretListLead
                 status={secretsStatus}
                 count={secrets.length}

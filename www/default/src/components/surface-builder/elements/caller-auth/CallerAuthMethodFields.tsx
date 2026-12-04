@@ -116,7 +116,7 @@ const CallerAuthMethodFields: React.FC<CallerAuthMethodFieldsProps> = ({
               file of public cryptographic keys published by whoever issued the tokens), which the
               gateway uses to confirm the token wasn&apos;t forged.
             </small>
-            <div className="form-text">
+            <div className="form-text text-muted">
               {jwtStrategies.length === 0
                 ? 'No JWT verification strategies configured yet. '
                 : "Don't see the one you need? "}
@@ -448,7 +448,7 @@ const CallerAuthMethodFields: React.FC<CallerAuthMethodFieldsProps> = ({
               <small className="form-text text-muted">
                 Secret containing comma-separated valid API keys.
               </small>
-              <div className="form-text">
+              <div className="form-text text-muted">
                 <SecretListLead
                   status={apiKeySecretsStatus}
                   count={apiKeySecrets.length}

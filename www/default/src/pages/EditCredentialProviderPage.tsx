@@ -910,7 +910,7 @@ const EditCredentialProviderPage: React.FC = () => {
                           Pick the secret holding your OAuth app's client ID.
                         </small>
                         {!loadingSecrets && (
-                          <div className="form-text">
+                          <div className="form-text text-muted">
                             {offeredSecretCount === 0
                               ? 'No secrets configured yet. '
                               : "Don't see the one you need? "}
@@ -963,7 +963,7 @@ const EditCredentialProviderPage: React.FC = () => {
                             Pick the secret holding your OAuth app's client secret.
                           </small>
                           {!loadingSecrets && (
-                            <div className="form-text">
+                            <div className="form-text text-muted">
                               {offeredSecretCount === 0
                                 ? 'No secrets configured yet. '
                                 : "Don't see the one you need? "}
@@ -1024,7 +1024,7 @@ const EditCredentialProviderPage: React.FC = () => {
                           requests.
                         </small>
                         {!loadingSecrets && (
-                          <div className="form-text">
+                          <div className="form-text text-muted">
                             {offeredSecretCount === 0
                               ? 'No secrets configured yet. '
                               : "Don't see the one you need? "}

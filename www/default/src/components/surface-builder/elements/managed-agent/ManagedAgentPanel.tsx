@@ -404,7 +404,9 @@ const ManagedAgentPanel: React.FC<ConfigPanelProps> = ({
           {config.target_auth_enabled && (
             <TargetAuthProblemNotice
               testId="managed-agent-panel-target-auth"
-              errors={[...Object.values(targetAuthProblems.errors)]}
+              errors={Object.entries(targetAuthProblems.errors)
+                .filter(([field]) => field !== 'target_auth_secret_id')
+                .map(([, message]) => message)}
               advisories={targetAuthProblems.advisories}
               notes={targetAuthProblems.notes}
             />

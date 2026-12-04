@@ -57,7 +57,7 @@ const SecretSelect: React.FC<SecretSelectProps> = ({
     </select>
     <small className="form-text text-muted">{hint}</small>
     {!loading && (
-      <div className="form-text">
+      <div className="form-text text-muted">
         {splitByTenant(secrets, ownerTenant).offered.length === 0
           ? 'No secrets configured yet. '
           : "Don't see the one you need? "}
