@@ -381,7 +381,9 @@ fn take_admission(
     message: &ReceivedMessage,
 ) -> Option<([u8; 32], HeldAdmission)> {
     let dispatch = dispatch_of(message);
-    admissions().remove_if(&digest(sender, &message.didcomm_message_id), |_, held| dispatch.is_some() && held.dispatch == dispatch)
+    admissions().remove_if(&digest(sender, &message.didcomm_message_id), |_, held| {
+        dispatch.is_some() && held.dispatch == dispatch
+    })
 }
 
 /// Drops the held admissions whose records ended, at most once every
