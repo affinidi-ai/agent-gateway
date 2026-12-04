@@ -10714,7 +10714,8 @@ mod tests {
     #[tokio::test]
     async fn an_unanswered_fabric_request_is_admitted_again_on_redelivery_and_an_answered_one_is_refused() {
         use crate::gateways::connection_points::envelope_replay;
-        let message = presentation_message(&format!("redelivered-{}", uuid::Uuid::new_v4()));
+        let mut message = presentation_message(&format!("redelivered-{}", uuid::Uuid::new_v4()));
+        envelope_replay::stamp_dispatch(&mut message);
         let surface = presentation_surface("a2a");
         let presented = crate::identity::ssi::vp_replay::fresh_presented("did:example:holder");
         let payment = payment_for(&message, &surface, &presented, true);
@@ -10794,6 +10795,25 @@ mod tests {
             .expect("a different presentation in a second request is admitted");
 
         assert!(!admitted.is_empty(), "the admission holds the proof");
+    }
+
+    #[tokio::test]
+    async fn an_unstamped_dispatch_never_releases_a_held_admission() {
+        use crate::gateways::connection_points::envelope_replay;
+        let message = presentation_message(&format!("unstamped-{}", uuid::Uuid::new_v4()));
+        let surface = presentation_surface("a2a");
+        let presented = crate::identity::ssi::vp_replay::fresh_presented("did:example:holder");
+        let payment = payment_for(&message, &surface, &presented, true);
+
+        payment
+            .admit()
+            .await
+            .expect("the first delivery is admitted");
+        envelope_replay::forget_unanswered(&message);
+        let (status, body, _) = refused_admission(&payment).await;
+
+        assert_eq!(status, 422, "a dispatch that was never stamped cannot give another's presentation back");
+        assert!(body.contains(crate::protocols::extensions::PRESENTATION_RECEIVER_REFUSED), "{body}");
     }
 
     #[tokio::test]

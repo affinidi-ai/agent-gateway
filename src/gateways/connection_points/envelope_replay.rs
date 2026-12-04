@@ -374,13 +374,14 @@ fn admissions() -> &'static DashMap<[u8; 32], HeldAdmission> {
 }
 
 /// Removes the admission the dispatch of `message` holds, and none another
-/// dispatch of the same envelope holds.
+/// dispatch of the same envelope holds. A message no dispatch stamped matches
+/// no admission, so a stamp is what lets a dispatch release or keep one.
 fn take_admission(
     sender: &str,
     message: &ReceivedMessage,
 ) -> Option<([u8; 32], HeldAdmission)> {
     let dispatch = dispatch_of(message);
-    admissions().remove_if(&digest(sender, &message.didcomm_message_id), |_, held| held.dispatch == dispatch)
+    admissions().remove_if(&digest(sender, &message.didcomm_message_id), |_, held| dispatch.is_some() && held.dispatch == dispatch)
 }
 
 /// Drops the held admissions whose records ended, at most once every
