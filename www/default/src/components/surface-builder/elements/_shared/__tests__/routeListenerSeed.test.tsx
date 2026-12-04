@@ -50,7 +50,7 @@ function renderTransitPoint(config: NodeConfig = {}, accessPoint = false) {
         updateFields={apply}
         addressSource={accessPoint ? 'inbound' : 'outbound'}
         routeFieldName={accessPoint ? 'route' : 'listen_path'}
-        bannerLabel="Listener URL"
+        bannerLabel="Transit Point URL"
         bannerTestId="transit-point-listener-url"
       />
     );

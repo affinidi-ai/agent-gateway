@@ -33,7 +33,7 @@ export interface RouteListenerSectionProps {
    * APs write `route`; TPs write `listen_path`.
    */
   routeFieldName: 'route' | 'listen_path';
-  /** Banner heading, e.g. "Entry point URL" or "Listener URL". */
+  /** Banner heading, e.g. "Entry point URL" or "Transit Point URL". */
   bannerLabel: string;
   /** Tooltip explaining the banner URL, shown behind a help icon beside the heading. */
   bannerHelp?: React.ReactNode;

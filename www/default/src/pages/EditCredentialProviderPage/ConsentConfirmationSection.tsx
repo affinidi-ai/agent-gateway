@@ -69,15 +69,6 @@ const ConsentConfirmationSection: React.FC<ConsentConfirmationSectionProps> = ({
               Confirm the caller at their identity provider before the vendor
             </label>
           </div>
-          <FieldHelp
-            ariaLabel="About Consent confirmation"
-            testId="field-help-consent-confirmation"
-          >
-            The person who opens a consent link first signs in at the callers&apos; identity
-            provider with a login client. The gateway checks that the ID token names the caller the
-            link was issued to, and refuses anyone else before the vendor. Needs{' '}
-            <code>AG_IDENTITY_HASH_PEPPER</code> to be set on the gateway.
-          </FieldHelp>
         </div>
       </div>
 

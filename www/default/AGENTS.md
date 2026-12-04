@@ -555,7 +555,7 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
   variants widget and the toolbar, so it shrinks instead of sliding under either; only its
   URL text truncates, and it leaves out the info icon. The Managed Agent panel does not
   repeat the URL. Test ids: `access-point-entry-point-url` and `surface-entry-point-url`,
-  each with `-help` and `-copy-button`; the Transit Point's **Listener URL** banner is
+  each with `-help` and `-copy-button`; the Transit Point's **Transit Point URL** banner is
   `transit-point-listener-url`.
 - **Public access** is a switch in the Access Point panel (`access-point-public-switch`, with an
   always-visible `access-point-public-warning` while on), directly under the Entry point URL

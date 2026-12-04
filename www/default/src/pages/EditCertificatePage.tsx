@@ -581,6 +581,7 @@ const EditCertificatePage: React.FC = () => {
                     <input
                       type="date"
                       className="form-control"
+                      style={{ minHeight: 'var(--control-height)' }}
                       id="expires_at"
                       value={formData.expires_at}
                       onChange={e => handleInputChange('expires_at', e.target.value)}
@@ -589,7 +590,11 @@ const EditCertificatePage: React.FC = () => {
                   </div>
 
                   <div className="mb-3 col-md-6">
-                    <label htmlFor="active">Status</label>
+                    <div className="field-label-with-help">
+                      <label htmlFor="active" className="mb-0">
+                        Status
+                      </label>
+                    </div>
                     <select
                       className="form-control dropdown-styling"
                       id="active"

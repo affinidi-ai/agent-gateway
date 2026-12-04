@@ -1,0 +1,29 @@
+branch: main
+changes:
+  added: []
+  changed:
+    - timestamp: '2026-12-04T14:08:01Z'
+      title: Align empty secret hints with helper text in dark mode
+      description: Apply the muted dashboard text styling to the no-secrets message so it matches the OAuth secret guidance in light and dark themes.
+    - timestamp: '2026-12-04T14:15:00Z'
+      title: Align JWT strategy empty state with helper text in dark mode
+      description: Apply the muted dashboard text styling to the no-strategy message so it remains readable beside the caller authentication guidance.
+    - timestamp: '2026-12-04T14:21:04Z'
+      title: Make empty picker hints readable in dark mode across the dashboard
+      description: Apply the muted dashboard text styling to the add-secret, add-provider and add-surface hints under API key, target authentication and API key creation pickers so they stay readable in dark mode.
+    - timestamp: '2026-12-04T14:30:00Z'
+      title: Remove help icon from the Consent confirmation switch
+      description: The Consent confirmation switch in the credential provider editor no longer shows a separate help icon next to its label.
+    - timestamp: '2026-12-04T14:40:00Z'
+      title: Align Expiration Date and Status fields on the certificate form
+      description: The Expiration Date input now matches the height of the Kind and Status dropdowns, and the Status label sits on the same baseline as the Expiration Date label so both fields line up.
+    - timestamp: '2026-12-04T14:55:00Z'
+      title: Hide the missing-secret error in the Managed Agent panel until Save
+      description: The Managed Agent panel no longer shows "Pick the secret whose value authenticates this Managed Agent" under the authentication type on a new surface. The secret is still required, Save is still blocked, and the error shows beside the Secret field in the authentication editor.
+    - timestamp: '2026-12-04T15:00:00Z'
+      title: Rename Listener URL to Transit Point URL in the Transit Point panel
+      description: The URL banner at the top of the Transit Point configuration now reads Transit Point URL.
+  fixed: []
+  removed: []
+  security: []
+  breaking: []

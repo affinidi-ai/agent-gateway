@@ -672,7 +672,7 @@ const SecretsPage: React.FC = () => {
                           </option>
                         ))}
                       </select>
-                      <div className="form-text">
+                      <div className="form-text text-muted">
                         Pick the Agent Surface your external client needs to reach.{' '}
                         {surfaces.length === 0
                           ? 'No Agent Surfaces configured yet. '
