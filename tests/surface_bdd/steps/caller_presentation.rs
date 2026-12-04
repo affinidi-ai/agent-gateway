@@ -266,11 +266,19 @@ async fn send_mcp_tool_call_with_presentation(
     world: &mut SurfaceWorld,
     presentation: Value,
 ) {
+    send_mcp_call_of_tool_with_presentation(world, "get_news", presentation).await;
+}
+
+async fn send_mcp_call_of_tool_with_presentation(
+    world: &mut SurfaceWorld,
+    tool: &str,
+    presentation: Value,
+) {
     let holder = presentation_signer(world)
         .did()
         .to_string();
     let body = build_mcp_tool_call_with_meta(
-        "get_news",
+        tool,
         json!({
             MCP_AGENT_IDENTITY_CREDENTIAL_KEY: {
                 "did": holder,
@@ -339,6 +347,38 @@ async fn caller_sends_presentation_again_in_mcp_tool_call(world: &mut SurfaceWor
         .clone()
         .expect("the caller must have sent a presentation");
     send_mcp_tool_call_with_presentation(world, presentation).await;
+}
+
+#[given(
+    expr = "the caller has sent a presentation of a credential it issued itself in an MCP call of tool {string} without its arguments"
+)]
+async fn caller_sent_own_presentation_in_mcp_call_without_arguments(
+    world: &mut SurfaceWorld,
+    tool: String,
+) {
+    let receiver = access_point_origin(world).await;
+    let presentation = presentation_signer(world)
+        .present_own_credential_addressed_to(&receiver)
+        .await;
+    world.sent_presentation = Some(presentation.clone());
+    send_mcp_call_of_tool_with_presentation(world, &tool, presentation).await;
+    let status = world
+        .caller_response
+        .as_ref()
+        .map(|response| response.status);
+    assert_eq!(status, Some(200), "the MCP proxy answers the refused call with a JSON-RPC error");
+}
+
+#[when(expr = "the caller sends that presentation again in an MCP call of tool {string} without its arguments")]
+async fn caller_sends_presentation_again_in_mcp_call_without_arguments(
+    world: &mut SurfaceWorld,
+    tool: String,
+) {
+    let presentation = world
+        .sent_presentation
+        .clone()
+        .expect("the caller must have sent a presentation");
+    send_mcp_call_of_tool_with_presentation(world, &tool, presentation).await;
 }
 
 #[when(
