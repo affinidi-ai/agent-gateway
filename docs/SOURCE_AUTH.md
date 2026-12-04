@@ -1963,7 +1963,7 @@ Access Point, the caller its source authentication identified (an API key, a JWT
 issuer, an mTLS principal, a DID Auth DID the surface's `allowed_dids` names; for a token of this
 gateway's own Resource Server, the token exchange client its `client_id` names), with a count of
 its own on each surface; on a Fabric request or answer, the paired gateway that sent it, by its
-Remote gateway record, so a peer's requests and answers share one count; at the token exchange, the client that
+Remote gateway record, so a peer's requests and its answers each have a count of their own; at the token exchange, the client that
 authenticated. Every other caller at an Access Point (a surface without source authentication, a
 public Access Point's failed caller, a Resource Server token with no `client_id`, and a DID Auth
 caller whose DID no `allowed_dids` names, which it can make for itself) counts against one count
