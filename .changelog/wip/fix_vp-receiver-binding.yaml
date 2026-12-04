@@ -32,11 +32,6 @@ changes:
         its answers refused with 502 after the Target acted: raise `max_per_caller` and raise
         `max_records` with it (at least 10 x `max_per_caller`).
   changed:
-    - timestamp: '2026-12-04T10:10:00Z'
-      title: Count a paired gateway's requests and answers apart
-      description: >-
-        A paired gateway's Fabric requests and its answers now each have a presentation count of
-        their own, so a busy flow of one no longer uses up the limit of the other.
     - timestamp: '2026-11-26T15:20:00Z'
       title: Name the receiver of answer, MCP Proxy and Transit Point presentations
       description: >-
@@ -59,14 +54,6 @@ changes:
         `fabric://` Transit Point the peer gateway is looked up once, so the presentation names the
         gateway the request is sent to.
   fixed:
-    - timestamp: '2026-12-04T11:00:00Z'
-      title: Count unauthenticated presentation callers per surface, not per node
-      description: >-
-        The callers of an Access Point that source authentication did not identify now share one
-        presentation count per surface and flow, so a client that fills it on one public surface no
-        longer fills the per-caller count of the others. Several public surfaces still share the
-        Access Point reservation of the replay record, so a flood across many of them can fill it
-        and make every Access Point claim answer `503` (`limit_total`) until records expire.
     - timestamp: '2026-12-01T10:00:00Z'
       title: Write a vp_injected record only for a presentation that may have left
       description: >-
@@ -80,7 +67,9 @@ changes:
         refused payment, an open circuit breaker or, on a Fabric send, a refused Target
         authentication, and an attempt whose connection was refused, leave no `vp_injected`
         record for a presentation that never left. A presentation signed only for the audit
-        trail, with `inject_vp` off, is never recorded as `vp_injected`.
+        trail, with `inject_vp` off, is never recorded as `vp_injected`. On Fabric receive the
+        `vp_injected` record (`request_path_fabric_received`) is written only once the request is
+        admitted, so a request a policy denies is not recorded as received.
     - timestamp: '2026-12-04T10:00:00Z'
       title: Sign a new agent presentation for the legacy MCP SSE fallback
       description: >-
@@ -91,17 +80,6 @@ changes:
         its message was posted and answered. A Target bound by external consent is never sent a
         presentation, so its grant retry needs none. A `tools/list` or `initialize` that an owned
         MCP proxy answers itself no longer records `vp_injected`, since it sends no presentation.
-    - timestamp: '2026-12-04T10:05:00Z'
-      title: Hand a refused payment's presentation back after a 403 refusal
-      description: >-
-        A payment a reviewer or a delegated mandate refuses (`403`) gives the caller's
-        presentation back, as the other refusals that take no money do.
-    - timestamp: '2026-12-01T11:00:00Z'
-      title: Record a Fabric binding presentation as received only once admitted
-      description: >-
-        On Fabric receive the `vp_injected` record (`request_path_fabric_received`) is written only
-        once the request is admitted, so a request a policy denies is no longer recorded as
-        received.
   removed: []
   security:
     - timestamp: '2026-12-03T16:30:00Z'
@@ -270,7 +248,9 @@ changes:
         subject, listed DID Auth DID, token exchange client or paired gateway. Every other caller
         at an Access Point, including a DID Auth caller whose DID no `allowed_dids` names, shares
         one such count per flow and surface (25,000 within 420 seconds by default), with a count of its own on
-        each surface, and the Access Point reservation is shared by all surfaces. A request
+        each surface, and the Access Point reservation is shared by all surfaces, so a flood across
+        many public surfaces can fill it and make every Access Point claim answer `503`
+        (`limit_total`) until records expire. A request
         cancelled before it is sent keeps its claim. Each proof is also recorded in the single-use store, so a restart refuses a copy
         and, with the `dynamodb` backend, so does every active node, and an Active and a Standby
         node on one volume share them; a node with its own `_storage` does not see another

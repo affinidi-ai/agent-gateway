@@ -1400,8 +1400,8 @@ TOCTOU on the remaining validate-then-connect fetch sinks.
   the OS resolver returns. The mirror is sent the caller headers the Target is sent, never one the
   Target is refused: a header named like a Target credential header is dropped, and a Target bound by
   external consent gets only the protocol headers, so its mirror does too. On a direct HTTP or HTTPS Target the mirror
-is sent the Target's body, so an identity presentation the gateway injected reaches it too; the
-presentation names the Target's origin as its receiver, not the mirror's. A refused mirror is never
+  is sent the Target's body without any agent presentation, the caller's or the one the gateway
+  signed for the Target. A refused mirror is never
   contacted: a direct or MCP Proxy request logs a warning and continues, and a `fabric://` request
   that waits for its mirror answers `503` with the failure class and the text "the mirror request did
   not complete" (see [Known limitations](#known-limitations)). A fire-and-forget mirror is vetted
