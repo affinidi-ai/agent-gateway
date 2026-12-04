@@ -138,7 +138,8 @@ table of their own). The file server must grant each lock to one host at a time:
 
 Agent presentation proofs are recorded in the single-use store: a restart, and a Standby node that
 becomes Active on the same volume, keep them, and with the `dynamodb` backend every Active node
-shares them. Only the limits on how many records a node holds, and the
+shares them; with the default disk backend, a node with its own `_storage` does not see another
+node's records. Only the limits on how many records a node holds, and the
 `agent_gateway_vp_proof_records` gauge, are per node. See
 [Identity presentation receiver and single use](SOURCE_AUTH.md#identity-presentation-receiver-and-single-use).
 

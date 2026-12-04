@@ -1826,7 +1826,9 @@ An Access Point and the STS token endpoint accept a presentation only when its p
 string or an array, names a receiver they expect, built from configuration and never from the
 `Host` header or the envelope's `to`. Over Fabric the check in [Who an identity presentation is
 for](#who-an-identity-presentation-is-for) applies. A Transit Point is not the receiver of its
-managed agent's presentation and checks none, on A2A and MCP alike: it passes the presentation on
+managed agent's request presentation and checks none, on A2A and MCP alike (the presentation in
+an answer from a `fabric://` destination is checked, on a surface with a managed identity, see
+[What a peer receives over Fabric](#what-a-peer-receives-over-fabric)): it passes the presentation on
 unchanged to an `http` or `https` destination and removes it before a `fabric://` hop (see [What a
 peer receives over Fabric](#what-a-peer-receives-over-fabric)).
 
@@ -1953,9 +1955,12 @@ Standby node that becomes Active on the same volume, keep the records, but a nod
 presentation is refused at whichever node receives it. A claim whose proof the store cannot
 record is refused with `503`; the proofs of the claim recorded before the failure are forgotten, but the
 proof that failed may stay recorded until its record expires. A release forgets its proofs as a background
-task, so a resend sent at once after a release can still find the proof and be refused as a
-replay with `422`, more likely with `dynamodb`, and a failed forget keeps the claim held until
-its record expires, at most 7 minutes. A resend a moment later is accepted. A disk store that does not hold its
+task. On the node that released them, a later claim of the same proof waits for that forget, so a
+resend there is accepted. With `dynamodb`, another node that receives the resend before the delete
+lands can refuse it as a replay with `422`. A forget that fails is logged ("Failed to forget a
+single-use record") and leaves the proof recorded in the store until its record expires, at most
+540 seconds, so another node, or this one after a restart, refuses a resend of it. Sign a new
+presentation for a resend to avoid both. A disk store that does not hold its
 journals, on a Standby node or on an Active node still waiting for them, refuses every claim with
 `503`. `presentation_replay_store` set to `{"backend":"dynamodb","table":"..."}` records the
 proofs in a table of their own instead, whatever `single_use_store` says, as `sts.mcp_replay` does.
@@ -1986,7 +1991,11 @@ callers without an authenticated identity on each surface (on the Fabric and tok
 
 Callers without an authenticated identity on a surface share one count of 25,000 proofs within 420
 seconds. A request over it is refused with `429` until its claims leave the window, and other surfaces and
-callers this gateway authenticated keep their own counts. A surface's count holds at most twice that limit
+callers this gateway authenticated keep their own counts. The counts are separate, but the Access
+Point reservation is not: once the surfaces together fill it and the shared part, every Access
+Point claim, an authenticated caller's on another surface included, is refused with `503`
+(`limit_total`, `Retry-After` 540). Requiring source authentication on a public surface, or
+limiting its callers upstream, keeps it from filling the reservation. A surface's count holds at most twice that limit
 at once (a record lives 540 seconds), which startup keeps within the Access Point reservation (50,000 by
 default); every surface and authenticated caller draws on that reservation and the shared part, while
 Fabric and the token exchange keep their own reservations. The refusals are counted in

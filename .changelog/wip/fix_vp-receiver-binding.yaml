@@ -65,8 +65,8 @@ changes:
         The callers of an Access Point that source authentication did not identify now share one
         presentation count per surface and flow, so a client that fills it on one public surface no
         longer fills the per-caller count of the others. Several public surfaces still share the
-        Access Point reservation of the replay record, so a flood across many of them can still
-        make others answer `429`.
+        Access Point reservation of the replay record, so a flood across many of them can fill it
+        and make every Access Point claim answer `503` (`limit_total`) until records expire.
     - timestamp: '2026-12-01T10:00:00Z'
       title: Write a vp_injected record only for a presentation that may have left
       description: >-
@@ -275,15 +275,19 @@ changes:
         and, with the `dynamodb` backend, so does every active node, and an Active and a Standby
         node on one volume share them; a node with its own `_storage` does not see another
         node's records. A release forgets the proof in the
-        store as a background task, so a resend sent at once can still be refused as a replay
-        with `422`; if the forget fails the claim stays held until its record expires,
-        at most 7 minutes. Every admitted presentation costs one store write (a journal append and
+        store as a background task: the releasing node waits for it before accepting a resend,
+        another node on `dynamodb` can refuse a resend sent at once as a replay with `422`, and
+        if the forget fails (logged) the proof stays recorded until its record expires, at most
+        540 seconds. Sign a new presentation for a resend to avoid both. Every admitted presentation costs one store write (a journal append and
         sync on disk, a conditional put on DynamoDB, which needs `PutItem` and `DeleteItem` on its
         table and `expires_at` as its TTL attribute), and a store that cannot take it answers
         `503`; the record is kept under the `SingleUseAgentPresentation` item type.
         `presentation_replay_store` can name a DynamoDB table of its own, as `sts.mcp_replay` does.
         Migration: sign a new presentation for every request, retries
-        included.
+        included. Keep `_storage` on a persistent volume, or the proofs do not survive a restart;
+        an Active and a Standby node need one shared volume, and several Active nodes that each
+        have their own `_storage` need `single_use_store` set to `dynamodb`; an existing DynamoDB
+        single-use table needs `DeleteItem` added to the gateway's role.
     - timestamp: '2026-11-30T17:00:00Z'
       title: Stop passing a caller's own agent presentation to a Fabric peer
       description: >-

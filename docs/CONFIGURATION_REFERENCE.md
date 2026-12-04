@@ -525,8 +525,9 @@ record is refused with `503`, and while a disk store does not hold its journals 
 refused with `503`. Every admitted presentation costs one write (a journal append and sync on
 disk, a conditional put on DynamoDB under the `SingleUseAgentPresentation` item type, so the
 table needs `PutItem` and `DeleteItem` and `expires_at` as its TTL attribute), and a release
-forgets the proof in the background: if that fails, the claim stays held until its record
-expires, at most 7 minutes. `presentation_replay_store` gives the proofs a table of their own,
+forgets the proof in the background: the releasing node waits for it before accepting a resend,
+another node on `dynamodb` can still refuse a resend sent at once as a replay, and if the forget
+fails (logged) the proof stays recorded until its record expires, at most 540 seconds. `presentation_replay_store` gives the proofs a table of their own,
 for a separate capacity or IAM boundary. Their limits are counted per node and set by `presentation_replay`, read at startup:
 `max_records` (default 250,000, 10,000 to 5,000,000) records in total, of which a fifth is
 reserved for Access Points and a tenth each for Fabric requests, Fabric answers and the token
