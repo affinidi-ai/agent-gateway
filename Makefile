@@ -90,7 +90,7 @@ SKIP_CLEAN_STALE ?= 0
 # narrows it to the cargo tools its checks run.
 VERIFY_CARGO_TOOLS ?= $(CARGO_TOOLS)
 VERIFY_LLVM_TOOLS ?= 1
-DEPS := jq mdbook plantuml pre-commit gitleaks
+DEPS := jq mdbook plantuml pre-commit gitleaks shellcheck
 # Python packages the changelog tooling imports. Homebrew's python3 is
 # externally managed (PEP 668), so a plain `pip install` into it fails; these go
 # into a repo-local venv instead. lint-changelog falls back to whatever python3
@@ -98,7 +98,9 @@ DEPS := jq mdbook plantuml pre-commit gitleaks
 # already provides PyYAML and a clone where the venv could not be built.
 # The pin is updated by hand, and the workflows under .github/workflows install
 # the same version.
-# `override` so a command-line VENV cannot point the `--clear` rebuild below at
+# An existing venv is never rebuilt or cleared, since it may be the developer's
+# own: one without a working python3 is left as it is, with a warning to remove
+# it. `override` so a command-line VENV cannot point the pip install below at
 # another directory.
 override VENV := .venv
 PYTHON_DEPS := PyYAML==6.0.2
@@ -188,11 +190,13 @@ install-python-deps: ## Install the Python packages the changelog tooling needs,
 		echo "$(YELLOW)   Debian and Ubuntu ship it separately: apt install python3-venv, then re-run 'make install-python-deps'.$(NC)"; \
 		exit 0; \
 	fi; \
-	python3 -m venv $(VENV) || true; \
-	if ! "$(VENV)/bin/python3" -c 'import sys' >/dev/null 2>&1; then \
-		python3 -m venv --clear $(VENV) || true; \
+	if [ ! -e "$(VENV)" ]; then python3 -m venv $(VENV) || true; fi; \
+	if [ -e "$(VENV)" ] && ! "$(VENV)/bin/python3" -c 'import sys' >/dev/null 2>&1; then \
+		echo "$(YELLOW)⚠️  $(VENV) has no working python3, so it was left as it is.$(NC)"; \
+		echo "$(YELLOW)   Remove it with 'rm -rf $(VENV)', then re-run 'make install-python-deps'.$(NC)"; \
+	elif [ -x "$(VENV)/bin/python3" ]; then \
+		"$(VENV)/bin/python3" -m pip install --quiet $(PYTHON_DEPS) || true; \
 	fi; \
-	if [ -x "$(VENV)/bin/python3" ]; then "$(VENV)/bin/python3" -m pip install --quiet $(PYTHON_DEPS) || true; fi; \
 	if "$(VENV)/bin/python3" -c 'import yaml' >/dev/null 2>&1; then \
 		echo "$(GREEN)✅ Python dependencies installed!$(NC)"; \
 	elif python3 -c 'import yaml' >/dev/null 2>&1; then \
@@ -669,9 +673,8 @@ lint-changelog: ## Validate changelog fragments like CI, requiring the current b
 		exit 1; \
 	}; \
 	branch="$$(git rev-parse --abbrev-ref HEAD)"; \
-	if [ "$$branch" = "main" ] || [ "$$branch" = "HEAD" ]; then \
-		"$$py" .github/scripts/changelog.py check; \
-	else \
+	"$$py" .github/scripts/changelog.py check; \
+	if [ "$$branch" != "main" ] && [ "$$branch" != "HEAD" ]; then \
 		"$$py" .github/scripts/changelog.py check --require "$$branch"; \
 	fi
 	@echo "$(GREEN)✅ Changelog fragments are valid!$(NC)"
@@ -857,9 +860,10 @@ ci-toolchain: ## CI job release guards: workflow toolchain pins match the MSRV
 ci-published-contexts: ## CI job published credential contexts: the built-in JSON-LD contexts match the files at their URLs (needs the network)
 	@bash scripts/check-published-contexts.sh
 
-ci-local-tooling: ## CI job local-tooling: tests of scripts/local/parallel.sh, the runner behind make local and ci-happy-*, and of scripts/local/clean-stale.sh
+ci-local-tooling: ## CI job local-tooling: tests of scripts/local/parallel.sh, the runner behind make local and ci-happy-*, of scripts/local/clean-stale.sh, and of make install-deps and install-git-hooks
 	@bash scripts/local/test-parallel.sh
 	@bash scripts/local/test-clean-stale.sh
+	@bash scripts/local/test-setup-targets.sh
 
 ci-test: ## CI job test: unit and component tests of the gateway binary (needs make config-test)
 	@cargo test --bin agent-gateway --all-features --no-run
