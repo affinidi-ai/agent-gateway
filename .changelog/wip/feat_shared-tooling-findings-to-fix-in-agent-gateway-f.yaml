@@ -12,14 +12,17 @@ changes:
       title: Keep an existing .venv when make install-python-deps finds it broken
       description: >-
         make install-python-deps no longer clears a .venv whose python3 cannot run, which deleted
-        a developer's own environment. It leaves it as it is and says to remove it with
-        rm -rf .venv and re-run the target. Tests with stand-ins now cover make install-deps and
-        make install-git-hooks, success and failure, in the local tooling CI job.
+        a developer's own environment, also when .venv is a dangling symlink. It leaves it as it
+        is, and both it and make install-deps say to remove it with rm -rf .venv and re-run
+        make install-python-deps. Tests with stand-ins now cover make install-deps,
+        make install-python-deps, make install-git-hooks and make lint-changelog, success and
+        failure, in the local tooling CI job.
     - timestamp: '2026-12-05T00:00:00Z'
       title: Validate every changelog fragment in make lint-changelog on feature branches
       description: >-
         make lint-changelog now checks every fragment before requiring the branch's own, so a
-        malformed fragment from another branch fails locally as it does in CI.
+        malformed fragment from another branch fails locally as it does in CI, also under the
+        make 3.81 that macOS ships.
   removed: []
   security: []
   breaking: []

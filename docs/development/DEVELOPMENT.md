@@ -322,7 +322,8 @@ make lint-changelog
 ```
 
 `make lint` ends with this check. It validates every fragment under `.changelog/wip/`, as CI
-does, and then, on any branch but `main`, requires one for the current branch;
+does, and then, on any branch but `main` and not on a detached `HEAD`, requires one for the
+current branch;
 [`AGENTS.md`](../../AGENTS.md) defines their format. It
 needs PyYAML, either in the repository-local `.venv` that `make install-python-deps` creates or in a
 `python3` on `PATH` that already has it.
@@ -378,8 +379,8 @@ mode only, every 30 seconds (`PROGRESS_SECS`, `0` for never) each group still ru
 with its time so far and its log's last line; `make local` reports the same way.
 `scripts/local/test-parallel.sh` tests that runner with a stand-in `make`, and
 `scripts/local/test-clean-stale.sh` tests `make clean-stale` on a fake `target/`, and
-`scripts/local/test-setup-targets.sh` tests `make install-deps` and `make install-git-hooks`
-with stand-ins for brew, rustup, cargo, pre-commit and python3 (CI job
+`scripts/local/test-setup-targets.sh` tests `make install-deps`, `make install-python-deps`,
+`make install-git-hooks` and `make lint-changelog` with stand-ins for brew, rustup, cargo, pre-commit and python3 (CI job
 `local-tooling`, `make ci-local-tooling`). Clippy builds in `target/ci-clippy`
 and coverage in `target/llvm-cov-target`, beside `ci-suites`, which builds the `surface_bdd` and
 `g2g_bdd` test binaries in one cargo call, runs them side by side, and then runs the MCP

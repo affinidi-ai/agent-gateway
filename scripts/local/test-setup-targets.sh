@@ -1,15 +1,21 @@
 #!/bin/bash
-# Tests for `make install-deps`, `make install-git-hooks` and
-# `make install-python-deps`: each case copies the Makefile into a fresh git
-# repository, runs the target with stand-ins for brew, rustup, cargo,
-# pre-commit and python3 on a PATH that holds nothing else of note, and checks
-# the exit status, what it printed and what the stand-ins were asked to do.
+# Tests for `make install-deps`, `make install-git-hooks`,
+# `make install-python-deps` and `make lint-changelog`: each case copies the
+# Makefile into a fresh git repository, runs the target with stand-ins for brew,
+# rustup, cargo, pre-commit and python3 on a PATH that holds nothing else of
+# note, and checks the exit status, what it printed and what the stand-ins were
+# asked to do.
 set -euo pipefail
 
 unset CDPATH
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MAKEFILE="${HERE}/../../Makefile"
-TEMP_DIR="$(cd "$(mktemp -d)" && pwd -P)"
+TEMP_DIR="$(mktemp -d)"
+TEMP_DIR="$(cd "${TEMP_DIR}" && pwd -P)"
+if [ ! -d "${TEMP_DIR}" ] || [ "${TEMP_DIR}" = "$(pwd -P)" ]; then
+    echo "❌ could not create a temporary directory" >&2
+    exit 1
+fi
 trap 'rm -rf "${TEMP_DIR}"' EXIT
 ENV_BIN="$(command -v env)"
 
@@ -56,6 +62,8 @@ case "$*" in
     "-c import ensurepip") [ "${STUB_NO_VENV:-0}" = 0 ]; exit ;;
     "-c import yaml") [ "${STUB_SYS_YAML:-0}" = 1 ]; exit ;;
     "-m venv "*) mkdir -p "$3/bin" && cp "${STUB_VENV_PYTHON}" "$3/bin/python3" && chmod +x "$3/bin/python3" ;;
+    ".github/scripts/changelog.py check") exit "${STUB_CHANGELOG_EXIT:-0}" ;;
+    ".github/scripts/changelog.py check --require "*) ;;
     *) exit 2 ;;
 esac
 EOF
@@ -120,6 +128,12 @@ said() { # case, text its output must contain
     grep -qF -- "$2" "${TEMP_DIR}/$1.out" || fail "$1: '$2' not in its output"
 }
 
+said_times() { # case, number of lines, text that many lines of its output must contain
+    local count
+    count="$(grep -cF -- "$3" "${TEMP_DIR}/$1.out")" || true
+    [ "${count}" = "$2" ] || fail "$1: '$3' on ${count} line(s) of its output, expected $2"
+}
+
 not_said() { # case, text its output must not contain
     if grep -qF -- "$2" "${TEMP_DIR}/$1.out"; then fail "$1: '$2' in its output"; fi
 }
@@ -133,6 +147,25 @@ not_called() { # case, start of a stand-in call that must not have been made
     while IFS= read -r line; do
         case "${line}" in "$2"*) fail "$1: '$2' was called"; return ;; esac
     done <"${TEMP_DIR}/$1.calls"
+}
+
+called_in_order() { # case, stand-in call, stand-in call that must come after it
+    local line seen=0
+    while IFS= read -r line; do
+        if [ "${line}" = "$2" ]; then seen=1; fi
+        if [ "${line}" = "$3" ]; then
+            if [ "${seen}" = 0 ]; then fail "$1: '$3' was called before '$2'"; fi
+            return
+        fi
+    done <"${TEMP_DIR}/$1.calls"
+    fail "$1: '$3' was not called"
+}
+
+committed() { # case, git checkout arguments that put HEAD where the case needs it
+    local name=$1
+    shift
+    case_git "${name}" -c user.name=test -c user.email=test@example.invalid commit -q --allow-empty -m init
+    case_git "${name}" checkout -q "$@"
 }
 
 hooks_installed() { # case
@@ -278,6 +311,84 @@ run_case venv-reused 0 install-python-deps
 said venv-reused "✅ Python dependencies installed!"
 not_called venv-reused "python3 -m venv"
 called venv-reused "venv-python3 -m pip install --quiet PyYAML==6.0.2"
+
+setup venv-dangling
+ln -s "${TEMP_DIR}/venv-dangling/nowhere" "${TEMP_DIR}/venv-dangling/repo/.venv"
+run_case venv-dangling 0 install-python-deps
+said venv-dangling ".venv has no working python3, so it was left as it is."
+said venv-dangling "Remove it with 'rm -rf .venv', then re-run 'make install-python-deps'."
+not_called venv-dangling "python3 -m venv"
+[ -L "${TEMP_DIR}/venv-dangling/repo/.venv" ] || fail "venv-dangling: .venv symlink was removed"
+
+setup deps-venv-kept
+mkdir -p "${TEMP_DIR}/deps-venv-kept/repo/.venv/bin"
+printf '#!/bin/sh\nexit 1\n' >"${TEMP_DIR}/deps-venv-kept/repo/.venv/bin/python3"
+chmod +x "${TEMP_DIR}/deps-venv-kept/repo/.venv/bin/python3"
+run_case deps-venv-kept 0 install-deps STUB_SYS_YAML=1
+said deps-venv-kept ".venv has no working python3, so it was left as it is; see the warning above."
+said_times deps-venv-kept 2 "Remove it with 'rm -rf .venv', then re-run 'make install-python-deps'."
+said_times deps-venv-kept 2 "falls back to the python3 on PATH, which has PyYAML, so it still works."
+not_said deps-venv-kept "to repair"
+not_said deps-venv-kept "install did not complete"
+not_said deps-venv-kept "Python dependencies were NOT installed"
+
+setup deps-venv-kept-no-yaml
+ln -s "${TEMP_DIR}/deps-venv-kept-no-yaml/nowhere" "${TEMP_DIR}/deps-venv-kept-no-yaml/repo/.venv"
+run_case deps-venv-kept-no-yaml 0 install-deps
+said deps-venv-kept-no-yaml "Python dependencies were NOT installed: .venv has no working python3, so it was left as it is."
+said_times deps-venv-kept-no-yaml 2 "Remove it with 'rm -rf .venv', then re-run 'make install-python-deps'."
+said deps-venv-kept-no-yaml "'make lint-changelog' needs PyYAML: remove .venv and re-run 'make install-python-deps', or install PyYAML for the python3 on PATH."
+not_said deps-venv-kept-no-yaml "will not work until 'make install-python-deps' succeeds."
+not_called deps-venv-kept-no-yaml "python3 -m venv"
+
+setup deps-no-python-venv-dangling python3
+ln -s "${TEMP_DIR}/deps-no-python-venv-dangling/nowhere" "${TEMP_DIR}/deps-no-python-venv-dangling/repo/.venv"
+run_case deps-no-python-venv-dangling 0 install-deps
+said deps-no-python-venv-dangling "python3 not found, skipping."
+said deps-no-python-venv-dangling "Python dependencies were NOT installed; see the warning above."
+said_times deps-no-python-venv-dangling 0 "Remove it with 'rm -rf .venv'"
+not_said deps-no-python-venv-dangling "has no working python3"
+
+setup deps-no-venv-dangling
+ln -s "${TEMP_DIR}/deps-no-venv-dangling/nowhere" "${TEMP_DIR}/deps-no-venv-dangling/repo/.venv"
+run_case deps-no-venv-dangling 0 install-deps STUB_NO_VENV=1
+said deps-no-venv-dangling "python3 cannot create virtual environments, skipping."
+said deps-no-venv-dangling "Python dependencies were NOT installed; see the warning above."
+said_times deps-no-venv-dangling 0 "Remove it with 'rm -rf .venv'"
+not_said deps-no-venv-dangling "has no working python3"
+
+setup changelog-branch
+committed changelog-branch -b feat/thing
+run_case changelog-branch 0 lint-changelog STUB_SYS_YAML=1
+called_in_order changelog-branch "python3 .github/scripts/changelog.py check" \
+    "python3 .github/scripts/changelog.py check --require feat/thing"
+said changelog-branch "✅ Changelog fragments are valid!"
+
+setup changelog-main
+committed changelog-main -B main
+run_case changelog-main 0 lint-changelog STUB_SYS_YAML=1
+called changelog-main "python3 .github/scripts/changelog.py check"
+not_called changelog-main "python3 .github/scripts/changelog.py check --require"
+
+setup changelog-detached
+committed changelog-detached --detach
+run_case changelog-detached 0 lint-changelog STUB_SYS_YAML=1
+called changelog-detached "python3 .github/scripts/changelog.py check"
+not_called changelog-detached "python3 .github/scripts/changelog.py check --require"
+
+setup changelog-invalid
+committed changelog-invalid -b feat/thing
+run_case changelog-invalid 2 lint-changelog STUB_SYS_YAML=1 STUB_CHANGELOG_EXIT=1
+called changelog-invalid "python3 .github/scripts/changelog.py check"
+not_called changelog-invalid "python3 .github/scripts/changelog.py check --require"
+not_said changelog-invalid "✅ Changelog fragments are valid!"
+
+setup changelog-invalid-no-errexit
+committed changelog-invalid-no-errexit -b feat/thing
+run_case changelog-invalid-no-errexit 2 lint-changelog .SHELLFLAGS=-c STUB_SYS_YAML=1 STUB_CHANGELOG_EXIT=1
+called changelog-invalid-no-errexit "python3 .github/scripts/changelog.py check"
+not_called changelog-invalid-no-errexit "python3 .github/scripts/changelog.py check --require"
+not_said changelog-invalid-no-errexit "✅ Changelog fragments are valid!"
 
 if [ "${failures}" -ne 0 ]; then
     echo "❌ setup targets: ${failures} check(s) failed" >&2

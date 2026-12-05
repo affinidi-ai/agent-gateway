@@ -136,7 +136,7 @@ jobs:
       - name: Test the stale build artifact prune behind make clean-stale
         run: bash scripts/local/test-clean-stale.sh
 
-      - name: Test make install-deps and make install-git-hooks
+      - name: Test make install-deps, install-python-deps, install-git-hooks and lint-changelog
         run: bash scripts/local/test-setup-targets.sh
 
   gherkin:
