@@ -179,9 +179,17 @@ Builder_ in
 [`www/default/AGENTS.md`](www/default/AGENTS.md#surface-builder) and
 [`docs/SOURCE_AUTH.md`](docs/SOURCE_AUTH.md#workload-binding-caller-claims).
 
-The Surface Builder palette offers the A2A Transit Point only on A2A and AP2 surfaces and the MCP
-Transit Point only on MCP surfaces; existing Transit Points stay editable; see _Surface Builder_ in
+The Surface Builder palette offers the A2A Transit Point and the MCP Transit Point on A2A, AP2 and
+MCP surfaces alike, so one surface can hold both; a Transit Point's protocol is its target's, and
+a save refuses one that disagrees with an `a2a-proxy://` or `proxy://` target; existing Transit
+Points stay editable; see _Surface Builder_ in
 [`www/default/AGENTS.md`](www/default/AGENTS.md#surface-builder).
+
+A Transit Point's Agent Identity offers **From transit token (fixed identity)**, a fixed set of
+identity fields presented to every holder of the Transit Point's transit token, which needs
+`require_transit_token`; see _Surface Builder_ in
+[`www/default/AGENTS.md`](www/default/AGENTS.md#surface-builder) and
+[`docs/SOURCE_AUTH.md`](docs/SOURCE_AUTH.md#transit-point-identity-from-its-transit-token).
 
 The Surface Builder labels an Access Point's URL **Entry point URL**, with a copy button in the
 Access Point panel and on the canvas, and names a new surface `<protocol>_surface_<n>`; see

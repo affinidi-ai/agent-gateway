@@ -1975,7 +1975,7 @@ async fn step_resolve_agent_identity(
     ctx: &mut OutboundPipelineContext,
 ) -> Result<(), OutboundPipelineError> {
     use crate::proxy::backend_identity::{
-        IdentityExtractionError, extract_a2a_identity_from_message_with_uri, extract_mcp_identity,
+        IdentityExtractionError, extract_a2a_identity_from_message_with_uri, extract_wrapped_mcp_identity,
         flatten_json_to_dot_notation,
     };
     use std::collections::HashMap;
@@ -2071,10 +2071,25 @@ async fn step_resolve_agent_identity(
         crate::source_auth::ManagedIdentityConfig::FromMtls { .. } => "from_mtls",
         crate::source_auth::ManagedIdentityConfig::FromApiKey { .. } => "from_api_key",
         crate::source_auth::ManagedIdentityConfig::Static { .. } => "static",
+        crate::source_auth::ManagedIdentityConfig::FromTransitToken { .. } => "from_transit_token",
         crate::source_auth::ManagedIdentityConfig::FromJwtClaim { .. } => {
             unreachable!("from_jwt_claim is skipped on the outbound path")
         }
     };
+    if matches!(managed_identity, crate::source_auth::ManagedIdentityConfig::FromTransitToken { .. })
+        && !ctx
+            .virtual_channel
+            .require_transit_token
+    {
+        warn!(
+            request_id = %ctx.trace_id,
+            alias = %ctx.virtual_channel.alias,
+            "Outbound: a transit token identity needs a Transit Point that requires a transit token"
+        );
+        return Err(OutboundPipelineError::IdentityResolutionFailed(IdentityResolutionFailure::Misconfigured(
+            crate::proxy::handler::CALLER_IDENTITY_UNRESOLVED.to_string(),
+        )));
+    }
     match crate::identity::credential_identity::derive_credential_identity(
         managed_identity,
         state
@@ -2249,7 +2264,8 @@ async fn step_resolve_agent_identity(
                 crate::source_auth::ManagedIdentityConfig::FromMtls { .. } => {
                     crate::config::AFFINIDI_AGENT_IDENTITY_EXTENSION
                 }
-                crate::source_auth::ManagedIdentityConfig::Static { .. } => {
+                crate::source_auth::ManagedIdentityConfig::Static { .. }
+                | crate::source_auth::ManagedIdentityConfig::FromTransitToken { .. } => {
                     crate::config::AFFINIDI_AGENT_IDENTITY_EXTENSION
                 }
                 crate::source_auth::ManagedIdentityConfig::FromJwtClaim { .. } => {
@@ -2263,19 +2279,13 @@ async fn step_resolve_agent_identity(
                 crate::source_auth::ManagedIdentityConfig::PayloadExtraction(cfg) => cfg.meta_field.as_str(),
                 crate::source_auth::ManagedIdentityConfig::FromApiKey { .. } => "_meta",
                 crate::source_auth::ManagedIdentityConfig::FromMtls { .. } => "_meta",
-                crate::source_auth::ManagedIdentityConfig::Static { .. } => "_meta",
+                crate::source_auth::ManagedIdentityConfig::Static { .. }
+                | crate::source_auth::ManagedIdentityConfig::FromTransitToken { .. } => "_meta",
                 crate::source_auth::ManagedIdentityConfig::FromJwtClaim { .. } => {
                     unreachable!("from_jwt_claim is skipped on the outbound path")
                 }
             };
-            // `extract_mcp_identity` returns the *content* of `_meta[meta_field]`
-            // (e.g. the object under `agentIdentity`). The identity schema/rules
-            // are authored against the wrapped shape (`{ agentIdentity: { … } }`),
-            // exactly as the inbound path builds it in `protocols::extensions`, so
-            // re-wrap under `meta_field` before validation. Without this the
-            // selector looks for `agentIdentity.llmInfo.provider` in a payload that
-            // already starts at `llmInfo`, and every field resolves to "not found".
-            extract_mcp_identity(&json, meta_field).map(|payload| serde_json::json!({ meta_field: payload }))
+            extract_wrapped_mcp_identity(&json, meta_field)
         }
         _ => Err(IdentityExtractionError::ExtensionNotFound),
     };
@@ -15040,6 +15050,66 @@ mod tests {
         assert_eq!(record.origin, Some(crate::identity::IdentityOrigin::ExternalCaller));
         assert_eq!(count("ob-shared-key-name", "ok_cached"), 1);
         assert_eq!(count("ob-shared-key", "ok_cached"), 0);
+    }
+
+    fn transit_token_identity() -> crate::source_auth::ManagedIdentityConfig {
+        crate::source_auth::ManagedIdentityConfig::FromTransitToken {
+            fields: [("name".to_string(), "Agent MCP Tools".to_string())].into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_step_resolve_agent_identity_gives_a_transit_token_identity_to_a_transit_token_holder() {
+        let (vc_issuer, _temp_dir) = crate::identity::test_helpers::test_vc_issuer().await;
+        let mut state = test_outbound_state();
+        state.vc_issuer = Some(Arc::new(vc_issuer));
+        let mut ctx = test_pipeline_context();
+        ctx.virtual_channel
+            .managed_identity = Some(transit_token_identity());
+        ctx.virtual_channel
+            .require_transit_token = true;
+
+        step_resolve_agent_identity(&state, &mut ctx)
+            .await
+            .expect("a Transit Point that requires a transit token resolves its fixed identity");
+
+        match &ctx.resolved_identity {
+            ProtectedAgentIdentity::Managed { did, identity_fields } => {
+                assert!(did.starts_with("did:"), "{did}");
+                assert_eq!(
+                    identity_fields
+                        .get("name")
+                        .and_then(|value| value.as_str()),
+                    Some("Agent MCP Tools")
+                );
+                assert_eq!(
+                    identity_fields
+                        .get("credential_type")
+                        .and_then(|value| value.as_str()),
+                    Some("transit_token")
+                );
+            }
+            ProtectedAgentIdentity::Anonymous => panic!("expected Managed identity, got Anonymous"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_step_resolve_agent_identity_refuses_a_transit_token_identity_without_a_required_transit_token() {
+        let (vc_issuer, _temp_dir) = crate::identity::test_helpers::test_vc_issuer().await;
+        let mut state = test_outbound_state();
+        state.vc_issuer = Some(Arc::new(vc_issuer));
+        let mut ctx = test_pipeline_context();
+        ctx.virtual_channel
+            .managed_identity = Some(transit_token_identity());
+        ctx.virtual_channel
+            .require_transit_token = false;
+
+        let error = step_resolve_agent_identity(&state, &mut ctx)
+            .await
+            .expect_err("a Transit Point that serves tokenless callers must not present a token-bound identity");
+
+        assert_eq!(error.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(matches!(ctx.resolved_identity, ProtectedAgentIdentity::Anonymous));
     }
 
     #[tokio::test]

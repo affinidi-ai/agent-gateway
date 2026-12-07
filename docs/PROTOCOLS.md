@@ -899,6 +899,24 @@ Not covered: the gRPC and HTTP+JSON bindings, which the gateway does not serve; 
 Target; push notification delivery, which the test agents do not declare; and callers the
 gateway authenticates, since the suite sends no credentials.
 
+## Transit Point protocol
+
+A Transit Point's `protocol` (`a2a`, `ap2`, `mcp` or `http`) is the protocol of its destination,
+whatever protocol its surface speaks, and one surface can hold Transit Points of different
+protocols. Everything that reads the managed agent's request body on a Transit Point (Agent Identity and
+policy input) reads it as that protocol writes it; Workload Binding reads the transit token and
+the caller's credential, not the body: `params._meta` (or top-level
+`_meta`) for MCP, `message.metadata` and the identity extension for A2A and AP2. The Access
+Point reads identity through the same functions for the same protocol. An MCP identity schema is
+written under the identity's meta field (`properties.agentIdentity`), as the Access Point reads
+it, and the Transit Point reads it the same way.
+
+A Transit Point whose destination fixes a protocol must speak it: an `a2a-proxy://` destination
+needs `a2a` or `ap2`, and a `proxy://` MCP Proxy destination needs `mcp`. A save with another
+protocol is refused with `400`, naming the Transit Point, its protocol and the destination. A
+`fabric://` or HTTP destination does not reveal its protocol, so the configured one is trusted
+there; a request whose body speaks another protocol is refused with `422` at runtime.
+
 ## Target Credential Scope
 
 A Target credential (`target.auth`, or a Transit Point's `target_auth`), and any delegated

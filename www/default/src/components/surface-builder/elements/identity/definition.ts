@@ -227,6 +227,13 @@ export const identityDefinition: NodeDefinition = {
       const { did, ...rest } = slice;
       return { ...rest, static_did: rest.static_did ?? did };
     }
+    if (slice.type === 'from_transit_token') {
+      const { fields, ...rest } = slice;
+      return {
+        ...rest,
+        transit_fields: rest.transit_fields ?? Object.entries(fields ?? {}),
+      };
+    }
     return slice;
   },
   buildPayload: ctx => {
@@ -295,6 +302,10 @@ export function identityConfigToWire(ic: Record<string, any> | undefined): any |
     if (Array.isArray(ic.namespace_claims) && ic.namespace_claims.length > 0)
       value.namespace_claims = ic.namespace_claims;
   }
+  if (ic.type === 'from_transit_token') {
+    value.fields = Object.fromEntries(Array.isArray(ic.transit_fields) ? ic.transit_fields : []);
+    return value;
+  }
   if (ic.meta_field) value.meta_field = ic.meta_field;
   if (ic.extension_uri) value.extension_uri = ic.extension_uri;
   if (Array.isArray(ic.fields) && ic.fields.length > 0) value.fields = ic.fields;
@@ -331,5 +342,16 @@ function identityIncompleteReason(
   )
     return 'Select a certificate';
   if (config.type === 'static' && !config.static_did) return 'Enter a static DID';
+  if (config.type === 'from_transit_token') {
+    const rows: [string, string][] = Array.isArray(config.transit_fields)
+      ? config.transit_fields
+      : [];
+    if (rows.length === 0) return 'Add at least one identity field';
+    const names = rows.map(([key]) => key.trim());
+    if (names.some(name => !name)) return 'Name every identity field';
+    if (new Set(names).size !== names.length) return 'Give every identity field its own name';
+    if (names.includes('credential_type'))
+      return 'credential_type is reserved; name the field otherwise';
+  }
   return null;
 }

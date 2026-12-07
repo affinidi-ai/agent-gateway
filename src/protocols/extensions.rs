@@ -347,19 +347,12 @@ pub async fn inspect_message_extensions(
         let meta_field = meta_field_str;
         info!(channel = ctx.channel_name, meta_field = %meta_field, "Identity extraction enabled, looking for identity in _meta field");
 
-        let meta = metadata.as_ref();
-        if let Some(meta) = meta {
+        if metadata.is_some() {
             info!(channel = ctx.channel_name, meta_field = %meta_field, "_meta field found in request");
-            if let Some(agent_identity) = meta.get(crate::mcp::meta::canonical_key(meta_field)) {
+            if let Ok(wrapped_identity) =
+                crate::proxy::backend_identity::extract_wrapped_mcp_identity(&body_json, meta_field)
+            {
                 info!(channel = ctx.channel_name, meta_field = %meta_field, "Found identity in MCP request");
-
-                // Wrap the identity in an object with the field name to match the schema structure
-                // Schema expects: { "agentIdentity": { ... } }
-                // We extracted: { ... } from _meta.agentIdentity
-                // So we need to re-wrap it
-                let wrapped_identity = serde_json::json!({
-                    meta_field: agent_identity
-                });
 
                 // Validate against rules engine if configured
                 if let Some(engine) = ctx.rules_engine {

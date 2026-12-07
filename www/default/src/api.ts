@@ -1656,10 +1656,17 @@ export interface AgentSurface {
      * can evolve independently.
      */
     agent_identity?: {
-      type?: 'from_payload' | 'from_api_key' | 'from_mtls' | 'static' | 'from_jwt_claim';
+      type?:
+        | 'from_payload'
+        | 'from_api_key'
+        | 'from_mtls'
+        | 'static'
+        | 'from_transit_token'
+        | 'from_jwt_claim';
       api_key_id?: string;
       certificate_id?: string;
       static_did?: string;
+      transit_fields?: [string, string][];
       claim?: string;
       namespace_claims?: string[];
       meta_field?: string;

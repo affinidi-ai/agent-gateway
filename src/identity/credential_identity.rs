@@ -185,6 +185,9 @@ pub enum CredentialIdentityError {
     #[error("invalid static DID: {0}")]
     InvalidStaticDid(String),
 
+    #[error("from_transit_token identity has no fields")]
+    TransitTokenFieldsMissing,
+
     #[error("failed to parse certificate PEM for '{certificate_id}': {source}")]
     CertificateParse {
         certificate_id: String,
@@ -239,6 +242,7 @@ impl CredentialIdentityError {
             | Self::CertificateWrongKind { .. }
             | Self::CertificateParse { .. }
             | Self::InvalidStaticDid(_)
+            | Self::TransitTokenFieldsMissing
             | Self::JwtClaimsUnavailable
             | Self::JwtClaimMissing(_)
             | Self::ApiKeyCallerMissing
@@ -261,6 +265,7 @@ impl CredentialIdentityError {
             Self::SecretNotFound(_) => "secret_not_found",
             Self::ApiKeyIdMissing => "api_key_id_missing",
             Self::InvalidStaticDid(_) => "invalid_static_did",
+            Self::TransitTokenFieldsMissing => "transit_token_fields_missing",
             Self::StoreLookup(_) => "store_lookup_failed",
             Self::JwtClaimsUnavailable => "jwt_claims_unavailable",
             Self::JwtClaimMissing(_) => "jwt_claim_missing",
@@ -379,6 +384,8 @@ impl CredentialIdentityResolver {
                     identity_fields: build_static_identity_fields(did),
                 }))
             }
+
+            ManagedIdentityConfig::FromTransitToken { fields } => transit_token_identity(fields).map(Some),
 
             // Request-bound: the store-based resolver has no token in scope.
             // Callers must special-case `FromJwtClaim` and route through
@@ -595,9 +602,9 @@ impl CredentialIdentityResolver {
                     },
                 })
             }
-            ManagedIdentityConfig::Static { .. } | ManagedIdentityConfig::PayloadExtraction(_) => {
-                Err(CredentialIdentityError::NotCallerBound)
-            }
+            ManagedIdentityConfig::Static { .. }
+            | ManagedIdentityConfig::FromTransitToken { .. }
+            | ManagedIdentityConfig::PayloadExtraction(_) => Err(CredentialIdentityError::NotCallerBound),
         }
     }
 
@@ -941,6 +948,26 @@ fn build_api_key_identity_fields(
     fields
 }
 
+fn transit_token_identity(
+    fields: &std::collections::BTreeMap<String, String>
+) -> Result<CredentialIdentity, CredentialIdentityError> {
+    if fields.is_empty() {
+        return Err(CredentialIdentityError::TransitTokenFieldsMissing);
+    }
+    let mut identity_fields = HashMap::new();
+    identity_fields.insert("credential_type".to_string(), json!("transit_token"));
+    let mut pairs = vec![("credential_type", "transit_token")];
+    for (key, value) in fields {
+        identity_fields.insert(key.clone(), json!(value));
+        pairs.push((key.as_str(), value.as_str()));
+    }
+    Ok(CredentialIdentity::Derived {
+        identity_fields,
+        identity_hash: hash_credential(&pairs),
+        credential_updated_at: None,
+    })
+}
+
 fn build_static_identity_fields(did: &str) -> HashMap<String, JsonValue> {
     let mut fields = HashMap::new();
     fields.insert("credential_type".to_string(), json!("static"));
@@ -1070,6 +1097,39 @@ mod tests {
             updated_at: Utc::now(),
             tags: vec![],
         }
+    }
+
+    #[test]
+    fn a_transit_token_identity_is_derived_from_its_fixed_fields() {
+        let fields = |pairs: &[(&str, &str)]| -> std::collections::BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let derived = |pairs: &[(&str, &str)]| match transit_token_identity(&fields(pairs)).unwrap() {
+            CredentialIdentity::Derived {
+                identity_fields,
+                identity_hash,
+                credential_updated_at,
+            } => {
+                assert_eq!(credential_updated_at, None);
+                (identity_fields, identity_hash)
+            }
+            other => panic!("expected a derived identity, got {other:?}"),
+        };
+
+        let (identity_fields, hash) = derived(&[("name", "Agent MCP Client"), ("version", "1.0.0")]);
+        assert_eq!(identity_fields["credential_type"], "transit_token");
+        assert_eq!(identity_fields["name"], "Agent MCP Client");
+        assert_eq!(identity_fields["version"], "1.0.0");
+        assert_eq!(hash.len(), 64);
+        assert_eq!(hash, derived(&[("version", "1.0.0"), ("name", "Agent MCP Client")]).1);
+        assert_ne!(hash, derived(&[("name", "Agent MCP Client"), ("version", "2.0.0")]).1);
+        assert!(matches!(
+            transit_token_identity(&fields(&[])),
+            Err(CredentialIdentityError::TransitTokenFieldsMissing)
+        ));
     }
 
     #[tokio::test]

@@ -2612,6 +2612,30 @@ its callers' credentials read back as versions of the Managed Agent. Before roll
 every Transit Point with its own `from_jwt_claim` to another identity mode, or turn its identity
 injection off.
 
+### Transit Point identity from its transit token
+
+A Transit Point's own `managed_identity` can present a fixed identity, written in the
+configuration, instead of reading one from the request:
+
+```json
+{ "type": "from_transit_token", "fields": { "name": "Agent MCP Client", "version": "1.0.0" } }
+```
+
+Every caller holding the Transit Point's transit token is presented to the destination with these
+fields. The gateway derives the managed agent's DID from the fields, so the same fields always give
+the same DID while the identity hash pepper is unchanged (see
+[Identity hash pepper](#identity-hash-pepper)), as for the other credential-derived modes. The request payload is never read, so a request with
+no identity metadata is served. The identity counts as `unverified` in policy input: it is fixed by
+configuration, not proven by the request.
+
+A save is refused unless the Transit Point sets `require_transit_token` and `fields` has at
+least one entry, none named `credential_type`; the same checks run on each variant's Transit
+Points. The mode is for a Transit Point's own `managed_identity`; a save that sets it on the
+inbound, protected or external slot is refused. The identity schema and rules are not applied to
+the fixed fields. A stored Transit Point that sets the mode without `require_transit_token` (a
+file edited by hand) refuses every request with `500` instead of presenting the identity to
+callers that hold no token.
+
 ### `from_jwt_claim`
 
 Requires a `jwt_bearer` source auth method on the same surface, so the token is cryptographically

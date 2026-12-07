@@ -766,6 +766,15 @@ pub enum ManagedIdentityConfig {
         did: String,
     },
 
+    /// Present a fixed identity, configured on a Transit Point, to every
+    /// caller that holds the Transit Point's transit token. The gateway mints
+    /// the managed agent's DID from these fields, so the same fields always
+    /// give the same DID, and the request payload is never read.
+    FromTransitToken {
+        /// The identity fields the managed agent presents. Never empty.
+        fields: std::collections::BTreeMap<String, String>,
+    },
+
     /// Derive the agent identity from a validated inbound JWT claim — e.g. a
     /// Microsoft Entra Agent ID `oid`. **Request-bound**: unlike `FromMtls` /
     /// `FromApiKey` (which read a stored credential and are independent of
@@ -798,9 +807,11 @@ impl ManagedIdentityConfig {
     pub fn caller_verification(&self) -> crate::surface_context::IdentityVerification {
         match self {
             Self::FromJwtClaim { .. } => crate::surface_context::IdentityVerification::SourceAuth,
-            Self::PayloadExtraction(_) | Self::FromApiKey { .. } | Self::FromMtls { .. } | Self::Static { .. } => {
-                crate::surface_context::IdentityVerification::Unverified
-            }
+            Self::PayloadExtraction(_)
+            | Self::FromApiKey { .. }
+            | Self::FromMtls { .. }
+            | Self::Static { .. }
+            | Self::FromTransitToken { .. } => crate::surface_context::IdentityVerification::Unverified,
         }
     }
 

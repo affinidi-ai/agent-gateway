@@ -195,10 +195,19 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
 
 ## Surface Builder
 
-- The palette offers the A2A Transit Point only on A2A and AP2 surfaces and the MCP Transit
-  Point only on MCP surfaces (`protocols` on the node definition); a DIDComm surface, or one
-  with no protocol yet, is offered neither. Transit Points already on a surface keep
-  rendering and editing.
+- The palette offers the A2A Transit Point and the MCP Transit Point on A2A, AP2 and MCP
+  surfaces alike (`protocols` on the node definition), so one surface can hold both; a
+  DIDComm surface, or one with no protocol yet, is offered neither. A Transit Point's
+  protocol is its target's, not the surface's, and Save refuses one that disagrees with a
+  target that fixes a protocol (an `a2a-proxy://` target needs A2A or AP2, a `proxy://`
+  target MCP). Transit Points already on a surface keep rendering and editing.
+- A Transit Point's Agent Identity offers **From transit token (fixed identity)**
+  (`from_transit_token`) whatever its caller authentication: a key/value editor for the fixed
+  `fields` the Transit Point presents to every holder of its transit token, saved under
+  `managed_identity.fields`. The panel keeps them as ordered rows (`transit_fields`, name and
+  value pairs), so a repeated name stays visible and is marked rather than merged. It is
+  incomplete until it has a field, every field has its own name and none is `credential_type`,
+  and the gateway refuses a save unless the Transit Point also requires a transit token. It is not offered on the inbound, protected or external slots.
 - Sidebars may include small, legible configuration controls. Move dense editors,
   repeated rows, long lists, JSON and schema editors, and advanced controls into an
   element `FullscreenPanel`. When fullscreen is used, keep the sidebar focused on counts
