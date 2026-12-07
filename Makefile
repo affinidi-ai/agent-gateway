@@ -100,7 +100,9 @@ DEPS := jq mdbook plantuml pre-commit gitleaks shellcheck
 # the same version.
 # An existing venv is never rebuilt or cleared, since it may be the developer's
 # own: one without a working python3 is left as it is, with a warning to remove
-# it, and one without pip gets it from ensurepip, which removes nothing. `override` so a command-line VENV cannot point the pip install below at
+# it, as is one whose python3 is not in a virtual environment (no pyvenv.cfg),
+# so pip never installs into another interpreter's site-packages, and one
+# without pip gets it from ensurepip, which removes nothing. `override` so a command-line VENV cannot point the pip install below at
 # another directory.
 override VENV := .venv
 PYTHON_DEPS := PyYAML==6.0.2
@@ -195,6 +197,10 @@ install-python-deps: ## Install the Python packages the changelog tooling needs,
 	if { [ -e "$(VENV)" ] || [ -L "$(VENV)" ]; } && ! "$(VENV)/bin/python3" -c 'import sys' >/dev/null 2>&1; then \
 		kept=1; \
 		echo "$(YELLOW)⚠️  $(VENV) has no working python3, so it was left as it is.$(NC)"; \
+		echo "$(YELLOW)   Remove it with 'rm -rf $(VENV)', then re-run 'make install-python-deps'.$(NC)"; \
+	elif [ -x "$(VENV)/bin/python3" ] && ! "$(VENV)/bin/python3" -c 'import sys; sys.exit(sys.prefix == sys.base_prefix)' >/dev/null 2>&1; then \
+		kept=1; \
+		echo "$(YELLOW)⚠️  $(VENV)/bin/python3 does not run in a virtual environment, so $(VENV) was left as it is.$(NC)"; \
 		echo "$(YELLOW)   Remove it with 'rm -rf $(VENV)', then re-run 'make install-python-deps'.$(NC)"; \
 	elif [ -x "$(VENV)/bin/python3" ]; then \
 		if ! "$(VENV)/bin/python3" -m pip --version >/dev/null 2>&1; then \

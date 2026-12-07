@@ -73,6 +73,7 @@ echo "venv-python3 $*" >>"${STUB_LOG}"
 venv="${0%/bin/*}"
 case "$*" in
     "-c import sys") ;;
+    "-c import sys; sys.exit(sys.prefix == sys.base_prefix)") [ ! -e "${venv}/notvenv" ]; exit ;;
     "-c import yaml") [ -e "${venv}/yaml" ]; exit ;;
     "-m pip --version") [ ! -e "${venv}/nopip" ]; exit ;;
     "-m ensurepip")
@@ -344,6 +345,20 @@ said venv-no-pip-unrepairable ".venv has no pip and ensurepip could not add one,
 said venv-no-pip-unrepairable "Remove it with 'rm -rf .venv', then re-run 'make install-python-deps'."
 said venv-no-pip-unrepairable "remove .venv and re-run 'make install-python-deps', or install PyYAML for the python3 on PATH."
 [ -e "${TEMP_DIR}/venv-no-pip-unrepairable/repo/.venv/nopip" ] || fail "venv-no-pip-unrepairable: .venv was changed"
+
+setup venv-not-isolated
+run_case venv-not-isolated 0 install-python-deps
+rm "${TEMP_DIR}/venv-not-isolated/repo/.venv/yaml"
+: >"${TEMP_DIR}/venv-not-isolated/repo/.venv/notvenv"
+: >"${TEMP_DIR}/venv-not-isolated/repo/.venv/nopip"
+: >"${TEMP_DIR}/venv-not-isolated.calls"
+run_case venv-not-isolated 0 install-python-deps
+said venv-not-isolated ".venv/bin/python3 does not run in a virtual environment, so .venv was left as it is."
+said venv-not-isolated "Remove it with 'rm -rf .venv', then re-run 'make install-python-deps'."
+not_said venv-not-isolated "✅ Python dependencies installed!"
+not_called venv-not-isolated "venv-python3 -m ensurepip"
+not_called venv-not-isolated "venv-python3 -m pip install"
+[ -e "${TEMP_DIR}/venv-not-isolated/repo/.venv/nopip" ] || fail "venv-not-isolated: .venv was changed"
 
 setup venv-dangling
 ln -s "${TEMP_DIR}/venv-dangling/nowhere" "${TEMP_DIR}/venv-dangling/repo/.venv"

@@ -29,6 +29,13 @@ changes:
         make install-python-deps now runs ensurepip in a .venv that has a working python3 but no
         pip, as an interrupted install leaves it, so re-running it repairs the venv instead of
         failing silently. When ensurepip cannot add pip, it says to remove .venv and re-run.
+    - timestamp: '2026-12-07T00:00:00Z'
+      title: Install nothing through a .venv python3 that is not a virtual environment
+      description: >-
+        make install-python-deps now leaves an existing .venv untouched when its python3 runs
+        outside a virtual environment, such as a symlink to a system Python with no pyvenv.cfg,
+        so pip never installs PyYAML into that interpreter's site-packages. It says to remove
+        .venv and re-run.
   removed: []
   security: []
   breaking: []
