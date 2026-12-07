@@ -3650,6 +3650,17 @@ fn response_status_is_gateway_error(world: &mut SurfaceWorld) {
     assert!(status == 502 || status == 503, "expected gateway error status (502 or 503), got {}", status);
 }
 
+#[then("the response says the Target's answer is compressed")]
+fn response_says_the_targets_answer_is_compressed(world: &mut SurfaceWorld) {
+    let body = get_response_body_value(world);
+    assert!(
+        body.to_string()
+            .contains("Upstream response is compressed"),
+        "expected the compressed-answer refusal, got: {}",
+        body
+    );
+}
+
 #[then("the response body is a gateway error message")]
 fn response_body_is_gateway_error_message(world: &mut SurfaceWorld) {
     let body = get_response_body_value(world);

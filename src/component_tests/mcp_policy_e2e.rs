@@ -386,7 +386,7 @@ async fn session_only_target_serves_discover_fallback_then_one_learned_session()
             .headers()
             .get("content-type")
             .and_then(|value| value.to_str().ok()),
-        Some("text/event-stream")
+        Some("application/json")
     );
     let session_ids: Vec<String> = initialize
         .headers()
@@ -401,15 +401,10 @@ async fn session_only_target_serves_discover_fallback_then_one_learned_session()
         .collect();
     assert_eq!(session_ids, [UPSTREAM_SESSION], "exactly the upstream session id");
     let session_id = &session_ids[0];
-    let events = initialize
-        .text()
+    let opened: serde_json::Value = initialize
+        .json()
         .await
         .unwrap();
-    let opened: serde_json::Value = events
-        .lines()
-        .find_map(|line| line.strip_prefix("data:"))
-        .map(|data| serde_json::from_str(data.trim()).unwrap())
-        .expect("initialize result event");
     assert_eq!(opened["id"], "open");
     assert_eq!(opened["result"]["protocolVersion"], "2025-11-25");
 

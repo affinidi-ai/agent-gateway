@@ -81,6 +81,12 @@ Feature: Routing through a proxy:// MCP target
       | Legacy SSE      |
       | Streamable HTTP |
 
+  Scenario: A tool call that accepts JSON and event streams gets JSON from a proxy:// MCP target
+    When the caller invokes the MCP tool "get_weather" for city "Paris" accepting "application/json, text/event-stream"
+    Then the response status is 200
+    And the response content type is "application/json"
+    And the MCP tool result matches REST API "bravo" response
+
   # ── MCP tool gating on proxy:// targets ────────────────────────────────
 
   Scenario: A tool the surface gates out is hidden from tools/list on a proxy:// MCP target

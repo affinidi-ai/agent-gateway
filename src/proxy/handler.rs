@@ -4882,7 +4882,11 @@ async fn proxy_charged_request(
         }
 
         // POST with Accept: text/event-stream → Streamable HTTP
-        if method == "POST" && crate::mcp::sse_server::client_wants_sse(&headers) && !body_bytes.is_empty() {
+        if method == "POST"
+            && crate::mcp::sse_server::client_wants_sse(&headers)
+            && !crate::mcp::sse_server::client_accepts_json(&headers)
+            && !body_bytes.is_empty()
+        {
             // Enforce inbound + surface OPA policies
             let policy_input = match evaluate_mcp_proxy_opa_policies(
                 &state,
@@ -6972,16 +6976,27 @@ async fn proxy_charged_request(
         .request(method.clone(), &target_url)
         .body(body_bytes.clone());
 
+    // An MCP answer is read, gated and may be reframed, and the gateway does
+    // not decompress, so an MCP server is asked for an uncompressed one.
+    let asks_for_identity = bound_target
+        || state
+            .surface
+            .channel_protocol()
+            == crate::config::ChannelProtocol::Mcp;
     // Copy headers (excluding hop-by-hop headers, content-length, host,
     // and the source-auth credential header which must not leak upstream)
-    for (key, value) in headers.iter() {
-        if forwards_header(key.as_str()) {
-            upstream_req = upstream_req.header(key.as_str(), value.as_bytes());
+    let with_caller_headers = |mut request: reqwest::RequestBuilder| {
+        for (key, value) in headers.iter() {
+            if forwards_header(key.as_str()) && !(asks_for_identity && key == axum::http::header::ACCEPT_ENCODING) {
+                request = request.header(key.as_str(), value.as_bytes());
+            }
         }
-    }
-    if bound_target {
-        upstream_req = upstream_req.header(reqwest::header::ACCEPT_ENCODING, "identity");
-    }
+        if asks_for_identity {
+            request = request.header(reqwest::header::ACCEPT_ENCODING, "identity");
+        }
+        request
+    };
+    upstream_req = with_caller_headers(upstream_req);
 
     // For MCP channels, advertise SSE support upstream ONLY if the client
     // itself asked for it. Forwarding `Accept: text/event-stream` to upstream
@@ -7171,14 +7186,11 @@ async fn proxy_charged_request(
                 Ok(modified_bytes) => {
                     info!(channel = channel_name, did = %context.did(), "DID:webvh identity injected into MCP _meta");
                     body_bytes = modified_bytes;
-                    upstream_req = forward_client
-                        .request(method.clone(), &target_url)
-                        .body(body_bytes.clone());
-                    for (key, value) in headers.iter() {
-                        if forwards_header(key.as_str()) {
-                            upstream_req = upstream_req.header(key.as_str(), value.as_bytes());
-                        }
-                    }
+                    upstream_req = with_caller_headers(
+                        forward_client
+                            .request(method.clone(), &target_url)
+                            .body(body_bytes.clone()),
+                    );
                     upstream_req = with_onward_trace_headers(upstream_req, &onward);
                 }
                 Err(e) => {
@@ -8731,9 +8743,9 @@ async fn proxy_charged_request(
             .a2a
             .timeout_seconds,
     );
-    let (status, response_headers, response_body) = 'acquire_body: {
+    let (status, response_headers, response_body, upstream_answered_sse) = 'acquire_body: {
         let Some(upstream_response) = legacy_upstream else {
-            break 'acquire_body (StatusCode::OK, HeaderMap::new(), bytes::Bytes::new());
+            break 'acquire_body (StatusCode::OK, HeaderMap::new(), bytes::Bytes::new(), false);
         };
         if state
             .surface
@@ -8764,10 +8776,16 @@ async fn proxy_charged_request(
                         reqwest::header::CONTENT_TYPE,
                         reqwest::header::HeaderValue::from_static("application/json"),
                     );
-                    match crate::mcp::sse_transport::consume_sse_response(upstream_response, &body_bytes, body_limits)
-                        .await
-                    {
-                        Ok(json) => break 'acquire_body (sse_status, sse_headers, bytes::Bytes::from(json)),
+                    let buffered = if crate::proxy::upstream_body::is_compressed(upstream_response.headers()) {
+                        Err(crate::mcp::sse_transport::SseConsumeError::Body(
+                            crate::proxy::upstream_body::UpstreamBodyError::Compressed,
+                        ))
+                    } else {
+                        crate::mcp::sse_transport::consume_sse_response(upstream_response, &body_bytes, body_limits)
+                            .await
+                    };
+                    match buffered {
+                        Ok(json) => break 'acquire_body (sse_status, sse_headers, bytes::Bytes::from(json), true),
                         Err(e) => {
                             warn!(channel = channel_name, error = %e, "Failed to buffer SSE tools/list response");
                             connection_guard
@@ -8917,25 +8935,32 @@ async fn proxy_charged_request(
         let response_headers = upstream_response
             .headers()
             .clone();
-        let response_body = crate::proxy::upstream_body::read_bounded(upstream_response, body_limits)
-            .await
-            .map_err(|e| {
-                error!(channel = channel_name, error = %e, "Failed to read upstream response");
+        let read = if state
+            .surface
+            .channel_protocol()
+            == crate::config::ChannelProtocol::Mcp
+        {
+            crate::proxy::upstream_body::read_bounded_uncompressed(upstream_response, body_limits).await
+        } else {
+            crate::proxy::upstream_body::read_bounded(upstream_response, body_limits).await
+        };
+        let response_body = read.map_err(|e| {
+            error!(channel = channel_name, error = %e, "Failed to read upstream response");
 
-                // Track error (connection guard will handle decrement)
-                if let (Some(task_monitor), Some(task_id)) = (&state.task_monitor, &state.task_id) {
-                    let task_id = task_id.clone();
-                    let monitor = task_monitor.clone();
-                    tokio::spawn(async move {
-                        monitor
-                            .increment_errors(&task_id)
-                            .await;
-                    });
-                }
+            // Track error (connection guard will handle decrement)
+            if let (Some(task_monitor), Some(task_id)) = (&state.task_monitor, &state.task_id) {
+                let task_id = task_id.clone();
+                let monitor = task_monitor.clone();
+                tokio::spawn(async move {
+                    monitor
+                        .increment_errors(&task_id)
+                        .await;
+                });
+            }
 
-                upstream_body_failure_response(&state.surface, &e, &body_bytes)
-            })?;
-        (status, response_headers, response_body)
+            upstream_body_failure_response(&state.surface, &e, &body_bytes)
+        })?;
+        (status, response_headers, response_body, false)
     };
 
     let mut modern_receipt_headers = HeaderMap::new();
@@ -9913,15 +9938,14 @@ async fn proxy_charged_request(
             // ── MCP Streamable HTTP: wrap JSON-RPC response as SSE event ────────────
         }
 
-        // If this is an MCP channel, the request was a POST that advertised
-        // `Accept: text/event-stream`, and the upstream returned application/json,
-        // wrap the body as a single SSE `message` event so Streamable-HTTP clients
-        // (e.g. Microsoft Copilot Studio) get the response shape they expect.
-        //
-        // Also synthesize an `Mcp-Session-Id` header on `initialize` responses —
-        // the gateway runs in stateless session mode, so the ID is not validated
-        // on subsequent requests, but Copilot Studio requires the header to be
-        // present on the initial response.
+        // An MCP POST whose client accepts an event stream and that the
+        // upstream answered with JSON: an `initialize` answer gets an
+        // `Mcp-Session-Id` when the upstream sent none (the gateway runs in
+        // stateless session mode, so the id is not validated later) and the
+        // client's capabilities are recorded under the session id. The answer
+        // stays JSON for a client that accepts JSON, and is sent as one SSE
+        // `message` event to a client that accepts only an event stream, or
+        // when the upstream itself answered with one (a buffered `tools/list`).
         let client_wants_streamable_sse = state
             .surface
             .channel_protocol()
@@ -9952,6 +9976,7 @@ async fn proxy_charged_request(
             Some(with_receipt) => bytes::Bytes::from(with_receipt),
             None => response_body,
         };
+        let wraps_as_sse = upstream_answered_sse || !crate::mcp::sse_server::client_accepts_json(&headers);
         let (response_body, sse_override_content_type, mcp_session_id) = if client_wants_streamable_sse
             && status.is_success()
             && upstream_is_json
@@ -9959,13 +9984,6 @@ async fn proxy_charged_request(
         {
             // Detect MCP `initialize` response so we can mint a session id.
             let parsed = serde_json::from_slice::<serde_json::Value>(&response_body).ok();
-
-            let compact_body = match &parsed {
-                Some(v) => {
-                    serde_json::to_string(v).unwrap_or_else(|_| String::from_utf8_lossy(&response_body).into_owned())
-                }
-                None => String::from_utf8_lossy(&response_body).into_owned(),
-            };
 
             let is_initialize = parsed
                 .as_ref()
@@ -10035,14 +10053,23 @@ async fn proxy_charged_request(
                 None
             };
 
-            let sse_body = crate::mcp::sse_server::wrap_json_as_sse_event(&compact_body);
-            channel_info!(
-                config_id,
-                "📦 MCP Streamable HTTP: wrapping JSON-RPC response as SSE (initialize={}, body_len={})",
-                is_initialize,
-                sse_body.len()
-            );
-            (bytes::Bytes::from(sse_body), Some("text/event-stream"), session_id)
+            if !wraps_as_sse {
+                (response_body, None, session_id)
+            } else {
+                let compact_body = match &parsed {
+                    Some(v) => serde_json::to_string(v)
+                        .unwrap_or_else(|_| String::from_utf8_lossy(&response_body).into_owned()),
+                    None => String::from_utf8_lossy(&response_body).into_owned(),
+                };
+                let sse_body = crate::mcp::sse_server::wrap_json_as_sse_event(&compact_body);
+                channel_info!(
+                    config_id,
+                    "📦 MCP Streamable HTTP: wrapping JSON-RPC response as SSE (initialize={}, body_len={})",
+                    is_initialize,
+                    sse_body.len()
+                );
+                (bytes::Bytes::from(sse_body), Some("text/event-stream"), session_id)
+            }
         } else {
             (response_body, None, None)
         };
@@ -20321,10 +20348,11 @@ allow if {
         assert_eq!(with(&[HeaderValue::from_bytes("café".as_bytes()).unwrap()]), Err("not visible ASCII"));
     }
 
-    /// When a JSON `initialize` result is wrapped as SSE, the client gets
-    /// exactly one `Mcp-Session-Id`: the upstream's when it sent one, else a
-    /// gateway id. Client capabilities are recorded under that id, per surface.
-    async fn initialize_wrapped_as_sse_returns_one_session_id(state: &crate::state::ProxyState) {
+    /// When a JSON `initialize` result goes to a client that accepts an event
+    /// stream, it stays JSON and the client gets exactly one `Mcp-Session-Id`:
+    /// the upstream's when it sent one, else a gateway id. Client capabilities
+    /// are recorded under that id, per surface.
+    async fn initialize_for_an_event_stream_client_returns_one_session_id(state: &crate::state::ProxyState) {
         use axum::response::IntoResponse;
         use serde_json::json;
 
@@ -20394,7 +20422,7 @@ allow if {
                     .headers()
                     .get("content-type")
                     .and_then(|value| value.to_str().ok()),
-                Some("text/event-stream"),
+                Some("application/json"),
                 "{surface_id}"
             );
             let ids: Vec<String> = response
@@ -22907,7 +22935,7 @@ allow if {
         access_point_router_refuses_a_variant_it_cannot_resolve(&state).await;
         mounted_access_point_uses_the_direct_access_point_policy(&state).await;
         direct_access_point_caps_legacy_initialize(&state).await;
-        initialize_wrapped_as_sse_returns_one_session_id(&state).await;
+        initialize_for_an_event_stream_client_returns_one_session_id(&state).await;
         reused_upstream_session_id_turns_elicitation_off(&state).await;
         access_point_admission_rejects_every_negative_case(&state).await;
         access_point_refuses_methods_and_bodies_outside_post(&state).await;

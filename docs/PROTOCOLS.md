@@ -1040,6 +1040,23 @@ does not, and must end within `request_secs`.
 
 Not bounded here: `fabric://` legs.
 
+## MCP Answer Format
+
+On the session revisions, an MCP Access Point keeps the format the MCP server chose. A successful
+JSON answer to a `POST` stays `application/json` for a caller whose `Accept` takes JSON: across
+every `Accept` field, the most specific of `application/json`, `application/*` and `*/*` that the
+caller lists has a quality above zero, or there is no `Accept` at all. It is sent as one SSE
+`message` event only to a caller whose first `Accept` field lists `text/event-stream` and that
+does not take JSON, and when the MCP server answered a `tools/list` as an event stream, which the
+Gateway buffers for tool gating. The same holds for the answers of an MCP proxy on a `proxy://`
+Target. An `initialize` answer to a caller whose first `Accept` field lists `text/event-stream`
+gets an `Mcp-Session-Id` when the MCP server sent none, whatever its format.
+
+A direct MCP Access Point reads every answer it buffers, so it asks the MCP server for an
+uncompressed one: `Accept-Encoding: identity` in place of the caller's value. A buffered answer
+whose `Content-Encoding` names anything but `identity` all the same is refused with `502`
+"Upstream response is compressed", rather than passed on with a body and framing that do not match.
+
 ## MCP Validation Boundary
 
 The session revisions `2024-11-05`, `2025-03-26`, `2025-06-18` and `2025-11-25` are active on

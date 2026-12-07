@@ -1614,11 +1614,7 @@ fn agent_serves_a_gzip_compressed_agent_card(
         "defaultOutputModes": ["text/plain"],
         "skills": []
     }));
-    response.stream = if when == "when asked" {
-        MockStream::GzipWhenAsked
-    } else {
-        MockStream::Gzip
-    };
+    response.stream = gzip_stream(&when);
     set_target_response_for_actor(world, &agent_name, response);
 }
 
@@ -4078,7 +4074,39 @@ fn mcp_server_publishes_tool_catalog(
     world
         .actors
         .expect_target_kind(&server_name, TargetActorKind::McpServer);
-    let response = serde_json::json!({
+    set_target_response_for_actor(world, &server_name, mcp_tool_catalog_fixture());
+}
+
+#[given(expr = "MCP server {string} compresses its tool catalog when asked")]
+fn mcp_server_compresses_its_tool_catalog_when_asked(
+    world: &mut SurfaceWorld,
+    server_name: String,
+) {
+    world
+        .actors
+        .expect_target_kind(&server_name, TargetActorKind::McpServer);
+    let mut response = MockResponse::json(mcp_tool_catalog_fixture());
+    response.stream = MockStream::GzipWhenAsked;
+    set_target_response_for_actor(world, &server_name, response);
+}
+
+#[given(expr = "MCP server {string} publishes its tool catalog as an event stream")]
+fn mcp_server_publishes_its_tool_catalog_as_an_event_stream(
+    world: &mut SurfaceWorld,
+    server_name: String,
+) {
+    world
+        .actors
+        .expect_target_kind(&server_name, TargetActorKind::McpServer);
+    set_target_response_for_actor(
+        world,
+        &server_name,
+        MockResponse::streamed(mcp_tool_catalog_fixture(), MockStream::Sse),
+    );
+}
+
+fn mcp_tool_catalog_fixture() -> serde_json::Value {
+    serde_json::json!({
         "jsonrpc": "2.0",
         "id": "server-placeholder",
         "result": {
@@ -4107,8 +4135,7 @@ fn mcp_server_publishes_tool_catalog(
                 }
             ]
         }
-    });
-    set_target_response_for_actor(world, &server_name, response);
+    })
 }
 
 fn set_mcp_server_identity_response(world: &mut SurfaceWorld) {
@@ -4461,6 +4488,30 @@ fn mcp_server_supports_initialization(
         .actors
         .expect_target_kind(&server_name, TargetActorKind::McpServer);
     set_target_response_for_actor(world, &server_name, build_mcp_initialize_fixture(serde_json::json!(1)));
+}
+
+#[given(regex = r#"^MCP server \"([^\"]+)\" compresses its tool results (when asked|even when not asked)$"#)]
+fn mcp_server_compresses_its_tool_results(
+    world: &mut SurfaceWorld,
+    server_name: String,
+    when: String,
+) {
+    world
+        .actors
+        .expect_target_kind(&server_name, TargetActorKind::McpServer);
+    let mut response = MockResponse::json(build_mcp_tools_call_fixture(serde_json::json!(1)));
+    response.stream = gzip_stream(&when);
+    set_target_response_for_actor(world, &server_name, response);
+}
+
+/// The gzip mock for "when asked" (only when the request accepts gzip) or
+/// "even when not asked" (always).
+fn gzip_stream(when: &str) -> MockStream {
+    if when == "when asked" {
+        MockStream::GzipWhenAsked
+    } else {
+        MockStream::Gzip
+    }
 }
 
 #[given(expr = "MCP server {string} supports tool invocation")]

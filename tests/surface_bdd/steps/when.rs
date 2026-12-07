@@ -4486,10 +4486,66 @@ async fn mcp_initialize_sent_over_streamable_http(world: &mut SurfaceWorld) {
     send_json_request_and_record(world, body, vec![("accept".to_string(), "text/event-stream".to_string())]).await;
 }
 
+#[when(expr = "the caller sends an MCP initialize request accepting {string}")]
+async fn mcp_initialize_sent_accepting(
+    world: &mut SurfaceWorld,
+    accept: String,
+) {
+    let body = build_mcp_initialize_body(serde_json::json!(4242));
+    send_json_request_and_record(world, body, vec![("accept".to_string(), accept)]).await;
+}
+
+#[when(expr = "the caller invokes MCP tool {string} accepting {string}")]
+async fn mcp_tool_call_sent_accepting(
+    world: &mut SurfaceWorld,
+    tool_name: String,
+    accept: String,
+) {
+    let body = build_mcp_tool_call_body(&tool_name, serde_json::json!({}));
+    send_json_request_and_record(world, body, vec![("accept".to_string(), accept)]).await;
+}
+
+#[when(expr = "the caller invokes MCP tool {string} accepting {string} and gzip-compressed answers")]
+async fn mcp_tool_call_sent_accepting_gzip(
+    world: &mut SurfaceWorld,
+    tool_name: String,
+    accept: String,
+) {
+    let body = build_mcp_tool_call_body(&tool_name, serde_json::json!({}));
+    let headers = vec![("accept".to_string(), accept), ("accept-encoding".to_string(), "gzip".to_string())];
+    send_json_request_and_record(world, body, headers).await;
+}
+
 #[when("the caller sends an MCP initialize request")]
 async fn mcp_initialize_sent_to_surface(world: &mut SurfaceWorld) {
     let body = build_mcp_initialize_body(serde_json::json!(4242));
     send_json_request_and_record(world, body, vec![]).await;
+}
+
+#[when(regex = r#"^the caller sends an MCP tools/list request accepting "([^"]+)"$"#)]
+async fn mcp_tools_list_sent_accepting(
+    world: &mut SurfaceWorld,
+    accept: String,
+) {
+    let body = build_mcp_list_tools_body_with_id(serde_json::json!("mcp-tools-list-alpha"));
+    send_json_request_and_record(world, body, vec![("accept".to_string(), accept)]).await;
+}
+
+#[when(expr = "the caller invokes the MCP tool {string} for city {string} accepting {string}")]
+async fn mcp_tool_call_with_city_argument_accepting(
+    world: &mut SurfaceWorld,
+    tool_name: String,
+    city: String,
+    accept: String,
+) {
+    let body = build_mcp_tool_call_body(&tool_name, serde_json::json!({ "city": city }));
+    send_json_request_and_record(world, body, vec![("accept".to_string(), accept)]).await;
+}
+
+#[when("the caller sends an MCP tools/list request accepting gzip-compressed answers")]
+async fn mcp_tools_list_sent_accepting_gzip(world: &mut SurfaceWorld) {
+    let body = build_mcp_list_tools_body_with_id(serde_json::json!("mcp-tools-list-alpha"));
+    send_json_request_and_record(world, body, vec![("accept-encoding".to_string(), "gzip".to_string())]).await;
 }
 
 #[when("the caller sends an MCP tools/list request")]

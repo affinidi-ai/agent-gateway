@@ -1,0 +1,25 @@
+branch: fix/mcp-json-answers
+changes:
+  added: []
+  changed: []
+  fixed:
+    - timestamp: '2026-12-07T12:00:00Z'
+      title: Return an MCP server's JSON answer as JSON to callers that accept it
+      description: >-
+        An MCP Access Point sent every successful JSON answer to a POST as one SSE event when the
+        caller's Accept listed text/event-stream, which every MCP client does, so clients that
+        parse the answer as JSON broke behind the gateway. The answer now keeps the MCP server's
+        format and is wrapped as one event only for a caller that accepts an event stream and not
+        JSON, or when the MCP server answered a tools/list as an event stream. An initialize answer
+        still gets an Mcp-Session-Id when the MCP server sent none.
+    - timestamp: '2026-12-07T12:00:00Z'
+      title: Ask MCP servers behind an Access Point for uncompressed answers
+      description: >-
+        An MCP Access Point passed the caller's Accept-Encoding to the MCP server, then wrapped a
+        gzip-compressed answer as SSE text while keeping Content-Encoding gzip, so clients such as
+        VS Code failed with "incorrect header check", and a compressed tools/list skipped tool
+        gating. The Access Point now sends Accept-Encoding identity in place of the caller's value,
+        and refuses a buffered answer compressed all the same with 502.
+  removed: []
+  security: []
+  breaking: []
