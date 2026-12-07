@@ -7171,18 +7171,14 @@ async fn proxy_charged_request(
     let asks_for_identity = bound_target || reads_answer;
     // Copy headers (excluding hop-by-hop headers, content-length, host,
     // and the source-auth credential header which must not leak upstream)
-    let with_caller_headers = |mut request: reqwest::RequestBuilder| {
-        for (key, value) in headers.iter() {
-            if forwards_header(key.as_str()) && !(asks_for_identity && key == axum::http::header::ACCEPT_ENCODING) {
-                request = request.header(key.as_str(), value.as_bytes());
-            }
+    for (key, value) in headers.iter() {
+        if forwards_header(key.as_str()) && !(asks_for_identity && key == axum::http::header::ACCEPT_ENCODING) {
+            upstream_req = upstream_req.header(key.as_str(), value.as_bytes());
         }
-        if asks_for_identity {
-            request = request.header(reqwest::header::ACCEPT_ENCODING, "identity");
-        }
-        request
-    };
-    upstream_req = with_caller_headers(upstream_req);
+    }
+    if asks_for_identity {
+        upstream_req = upstream_req.header(reqwest::header::ACCEPT_ENCODING, "identity");
+    }
 
     // For MCP channels, advertise SSE support upstream ONLY if the client
     // itself asked for it. Forwarding `Accept: text/event-stream` to upstream
@@ -7372,12 +7368,7 @@ async fn proxy_charged_request(
                 Ok(modified_bytes) => {
                     info!(channel = channel_name, did = %context.did(), "DID:webvh identity injected into MCP _meta");
                     body_bytes = modified_bytes;
-                    upstream_req = with_caller_headers(
-                        forward_client
-                            .request(method.clone(), &target_url)
-                            .body(body_bytes.clone()),
-                    );
-                    upstream_req = with_onward_trace_headers(upstream_req, &onward);
+                    upstream_req = upstream_req.body(body_bytes.clone());
                 }
                 Err(e) => {
                     warn!(channel = channel_name, error = %e, "Failed to inject DID:webvh identity into MCP _meta, using original body");
@@ -8895,7 +8886,7 @@ async fn proxy_charged_request(
             .endpoint
             .starts_with("proxy://")
         && !bound_target
-        && crate::mcp::sse_transport::takes_a_client_answer_for_legacy_sse(
+        && crate::mcp::sse_transport::acknowledges_for_legacy_sse(
             upstream_response
                 .status()
                 .as_u16(),
@@ -9066,9 +9057,18 @@ async fn proxy_charged_request(
                 {
                     return Err(refusal);
                 }
+                // The session's answer follows the caller's `Accept`, as a plain POST's does: one
+                // SSE event only for a caller that takes an event stream and not JSON.
+                let (content_type, json_response) = if crate::mcp::sse_server::client_wants_sse(&headers)
+                    && !crate::mcp::sse_server::client_accepts_json(&headers)
+                {
+                    ("text/event-stream", crate::mcp::sse_server::wrap_json_as_sse_event(&json_response))
+                } else {
+                    ("application/json", json_response)
+                };
                 return Ok(axum::response::Response::builder()
                     .status(StatusCode::OK)
-                    .header("Content-Type", "application/json")
+                    .header("Content-Type", content_type)
                     .body(axum::body::Body::from(json_response))
                     .unwrap());
             }

@@ -855,44 +855,40 @@ impl From<String> for LegacySseError {
 }
 
 /// Whether an upstream's `status` to a plain POST of the legacy `body` means a
-/// Legacy SSE server, so the message goes through a Legacy SSE session: `404`
-/// or `405` to a request or a notification ([`is_legacy_sse_message`]) outside
-/// an MCP session. A `404` in a session means the session ended and a `400` is
-/// a Streamable HTTP server refusing the message: each goes back to the caller.
+/// Legacy SSE server, so the request goes through a Legacy SSE session: `404`
+/// or `405` to a request ([`is_legacy_sse_request`]) outside an MCP session. A
+/// `404` in a session means the session ended and a `400` is a Streamable HTTP
+/// server refusing the message: each goes back to the caller.
 pub fn falls_back_to_legacy_sse(
     status: u16,
     body: &[u8],
     in_session: bool,
 ) -> bool {
-    matches!(status, 404 | 405) && !in_session && is_legacy_sse_message(body)
+    matches!(status, 404 | 405) && !in_session && is_legacy_sse_request(body)
 }
 
-/// Whether the gateway takes a client's answer (`result` or `error` and no
-/// `method`) with `202` itself after the upstream refused its plain POST with
-/// `404` or `405` outside an MCP session: a Legacy SSE server's requests reach
-/// only the gateway's own session, and a session would rewrite the answer's id.
-pub fn takes_a_client_answer_for_legacy_sse(
+/// Whether the gateway takes a message that expects no reply (a notification or
+/// a client's answer, [`crate::mcp::validation::expects_no_reply`]) with `202`
+/// itself after the upstream refused its plain POST with `404` or `405` outside
+/// an MCP session. A Legacy SSE session is shared by every caller and gives each
+/// request its own id, so a caller's cancellation or answer naming an id would
+/// reach another caller's request: it is not posted there.
+pub fn acknowledges_for_legacy_sse(
     status: u16,
     body: &[u8],
     in_session: bool,
 ) -> bool {
-    matches!(status, 404 | 405)
-        && !in_session
-        && serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|message| {
-            message
-                .get("method")
-                .is_none()
-                && crate::mcp::validation::is_response(&message)
-        })
+    matches!(status, 404 | 405) && !in_session && crate::mcp::validation::expects_no_reply(body)
 }
 
-/// Whether a legacy `body` goes through a Legacy SSE session: a JSON-RPC object
-/// with a `method`, a request or a notification.
-pub fn is_legacy_sse_message(body: &[u8]) -> bool {
+/// Whether a legacy `body` goes through a Legacy SSE session: a JSON-RPC
+/// request, with a string `method` and an `id`.
+pub fn is_legacy_sse_request(body: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|message| {
-        message
-            .get("method")
-            .is_some_and(serde_json::Value::is_string)
+        crate::mcp::validation::is_request(&message)
+            && message
+                .get("method")
+                .is_some_and(serde_json::Value::is_string)
     })
 }
 

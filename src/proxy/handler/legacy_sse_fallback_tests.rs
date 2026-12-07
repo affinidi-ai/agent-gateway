@@ -354,6 +354,18 @@ async fn send_legacy(
     message: Value,
     headers: &[(&str, &str)],
 ) -> StatusCode {
+    send_legacy_accepting(target, message, headers, "application/json, text/event-stream")
+        .await
+        .0
+}
+
+/// [`send_legacy`] with `accept`, returning the status, content type and body the caller gets.
+async fn send_legacy_accepting(
+    target: &str,
+    message: Value,
+    headers: &[(&str, &str)],
+    accept: &str,
+) -> (StatusCode, String, String) {
     let surface = serde_json::from_value(json!({
         "surface_id": "legacy-fallback", "name": "Legacy fallback",
         "access_point": {"listen_address": "https://gateway.example", "route": "/mcp", "protocol": "mcp"},
@@ -364,7 +376,7 @@ async fn send_legacy(
         .method("POST")
         .uri("/mcp")
         .header("content-type", "application/json")
-        .header("accept", "application/json, text/event-stream")
+        .header("accept", accept)
         .header("mcp-protocol-version", crate::mcp::MCP_LEGACY_VERSION);
     for (name, value) in headers {
         request = request.header(*name, *value);
@@ -381,25 +393,41 @@ async fn send_legacy(
         None,
     )
     .await;
-    response.status()
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, content_type, String::from_utf8_lossy(&body).into_owned())
 }
 
-/// The Legacy SSE fallback is for a Legacy SSE server refusing a plain POST of a request or a
-/// notification outside a session. A `404` to a message in a session means the session ended
-/// and a `400` is a Streamable HTTP server refusing the message: each reaches the caller as the
-/// Target sent it. A client's answer refused that way is taken with `202`, since a session
-/// would rewrite its id. Neither opens a Legacy SSE session.
+/// The Legacy SSE fallback is for a Legacy SSE server refusing a plain POST of a request
+/// outside a session. A `404` to a message in a session means the session ended and a `400` is
+/// a Streamable HTTP server refusing the message: each reaches the caller as the Target sent
+/// it. A notification or a client's answer refused that way is taken with `202`, since the
+/// shared session would hand its id to another caller's request. A method other than
+/// `notifications/…` without an id is no notification: the gateway answers it `204` itself and
+/// sends it nowhere. None of these opens a Legacy SSE session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_a_message_outside_a_session_refused_with_404_or_405_falls_back_to_legacy_sse() {
     let tool_call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "lookup"}});
     let notification = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
     let answer = json!({"jsonrpc": "2.0", "id": "server-1", "result": {}});
+    let cancellation = json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}});
+    let call_without_id = json!({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "lookup"}});
     let (not_found, not_allowed, bad_request) =
         (StatusCode::NOT_FOUND, StatusCode::METHOD_NOT_ALLOWED, StatusCode::BAD_REQUEST);
     for (case, status, message, session, falls_back, answered_with) in [
         ("request outside a session, 404", not_found, &tool_call, None, true, None),
         ("request outside a session, 405", not_allowed, &tool_call, None, true, None),
-        ("notification outside a session, 405", not_allowed, &notification, None, true, None),
+        ("notification outside a session, 405", not_allowed, &notification, None, false, Some(StatusCode::ACCEPTED)),
+        ("cancellation outside a session, 404", not_found, &cancellation, None, false, Some(StatusCode::ACCEPTED)),
+        ("tools/call without an id, 404", not_found, &call_without_id, None, false, Some(StatusCode::NO_CONTENT)),
         ("request in a session, 404", not_found, &tool_call, Some("ended-session"), false, Some(not_found)),
         ("notification in a session, 404", not_found, &notification, Some("ended-session"), false, Some(not_found)),
         ("request outside a session, 400", bad_request, &tool_call, None, false, Some(bad_request)),
@@ -420,20 +448,28 @@ async fn only_a_message_outside_a_session_refused_with_404_or_405_falls_back_to_
 }
 
 /// A Streamable HTTP client opens a session to a Legacy SSE-only server through the Access
-/// Point: its notifications go through the gateway's Legacy SSE session and are answered `202`,
-/// so the client's handshake (`initialize`, then `notifications/initialized`) completes.
+/// Point: its notifications are answered `202`, so its handshake (`initialize`, then
+/// `notifications/initialized`) completes, but they are not posted on the gateway's shared
+/// Legacy SSE session, where a cancellation would name another caller's request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_notification_to_a_legacy_sse_only_server_goes_through_its_session() {
+async fn a_notification_to_a_legacy_sse_only_server_is_acknowledged_and_not_posted_on_its_session() {
     let server = legacy_server("/base/messages").await;
+    let target = format!("{}/base", server.url);
     let answered = send_legacy(
-        &format!("{}/base", server.url),
-        json!({"jsonrpc": "2.0", "method": "notifications/roots/list_changed"}),
+        &target,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "lookup"}}),
         &[],
     )
     .await;
-    assert_eq!(answered, StatusCode::ACCEPTED);
+    assert_eq!(answered, StatusCode::OK, "the session is open");
+    for notification in ["notifications/initialized", "notifications/cancelled"] {
+        let answered =
+            send_legacy(&target, json!({"jsonrpc": "2.0", "method": notification, "params": {"requestId": 1}}), &[])
+                .await;
+        assert_eq!(answered, StatusCode::ACCEPTED, "{notification}");
+    }
     let methods = server.posted_methods();
-    assert!(methods.contains(&"notifications/roots/list_changed".to_string()), "{methods:?}");
+    assert!(!methods.contains(&"notifications/cancelled".to_string()), "{methods:?}");
 }
 
 /// A Legacy SSE server that refuses a plain POST with `404`, opens a new stream on every
@@ -505,4 +541,32 @@ async fn a_request_whose_answer_the_legacy_sse_session_lost_is_not_sent_again() 
     .await;
     assert_eq!(answered, StatusCode::BAD_GATEWAY);
     assert_eq!(lost.load(std::sync::atomic::Ordering::SeqCst), 1, "the request was posted once");
+}
+
+/// The answer a Legacy SSE session gives follows the caller's `Accept`, as a plain POST's does:
+/// JSON for a caller that takes JSON, one SSE `message` event for one that takes only events.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_legacy_sse_session_answer_follows_the_callers_accept() {
+    for (accept, content_type, framed) in [
+        ("application/json, text/event-stream", "application/json", false),
+        ("text/event-stream", "text/event-stream", true),
+    ] {
+        let server = legacy_server("/base/messages").await;
+        let (status, answered_type, body) = send_legacy_accepting(
+            &format!("{}/base", server.url),
+            json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "lookup"}}),
+            &[],
+            accept,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{accept}: {body}");
+        assert_eq!(answered_type, content_type, "{accept}");
+        let json = match body.strip_prefix("event: message\ndata: ") {
+            Some(event) if framed => event.trim_end(),
+            None if !framed => body.as_str(),
+            _ => panic!("{accept}: unexpected framing: {body}"),
+        };
+        let answer: Value = serde_json::from_str(json).unwrap_or_else(|_| panic!("{accept}: {body}"));
+        assert_eq!(answer["id"], 7, "{accept}: {body}");
+    }
 }

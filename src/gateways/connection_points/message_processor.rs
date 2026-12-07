@@ -7257,7 +7257,7 @@ async fn process_charged_forward_request(
     if surface_protocol == crate::config::ChannelProtocol::Mcp
         && modern_request.is_none()
         && !in_legacy_session
-        && crate::mcp::sse_transport::is_legacy_sse_message(&body_bytes)
+        && crate::mcp::sse_transport::is_legacy_sse_request(&body_bytes)
     {
         // Check if a persistent session already exists (cheap read lock check)
         let has_session = {
@@ -7438,7 +7438,7 @@ async fn process_charged_forward_request(
             // and posting the JSON-RPC body to that endpoint.
             if surface_protocol == crate::config::ChannelProtocol::Mcp
                 && modern_request.is_none()
-                && crate::mcp::sse_transport::takes_a_client_answer_for_legacy_sse(
+                && crate::mcp::sse_transport::acknowledges_for_legacy_sse(
                     status,
                     &body_bytes,
                     in_legacy_session,

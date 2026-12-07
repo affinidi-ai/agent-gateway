@@ -397,8 +397,9 @@ fn strip_credential_json_headers(
     }
 }
 
-/// Whether the policy charges this request. A legacy MCP notification or a
-/// client's answer is not a request and is never charged. `require_all` charges
+/// Whether the policy charges this request. A legacy MCP notification (a
+/// `notifications/…` method) or a client's answer is not a request and is never
+/// charged; any other method sent without an `id` is. `require_all` charges
 /// every request; otherwise MCP `tools/call` requests follow the tool triggers, A2A
 /// requests the method filters (a body they cannot be matched against is
 /// charged), and every other protocol is always charged. A policy that names no
@@ -4006,6 +4007,15 @@ pub(crate) mod tests {
         let matching = policy(json!({"mcp_payment_triggers": {"mode": "match", "patterns": ["^premium_"]}}));
         assert!(is_chargeable(&matching, &ChannelProtocol::Mcp, &tool_call("premium_report", json!({})), None));
         assert!(!is_chargeable(&matching, &ChannelProtocol::Mcp, &tool_call("free_report", json!({})), None));
+        assert!(
+            is_chargeable(
+                &matching,
+                &ChannelProtocol::Mcp,
+                br#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"premium_report"}}"#,
+                None
+            ),
+            "a matching tool call without an id is charged"
+        );
         let listing = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
         assert!(!is_chargeable(&matching, &ChannelProtocol::Mcp, listing, None));
         let listed = |policy: &AgentPayPolicy| is_chargeable(policy, &ChannelProtocol::Mcp, listing, None);
@@ -4116,6 +4126,15 @@ pub(crate) mod tests {
         ] {
             assert!(!is_chargeable(&all, &ChannelProtocol::Mcp, no_reply, None), "a message that expects no reply");
         }
+        assert!(
+            is_chargeable(
+                &all,
+                &ChannelProtocol::Mcp,
+                br#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"paid_tool"}}"#,
+                None
+            ),
+            "a tool call without an id is charged"
+        );
     }
 
     #[test]

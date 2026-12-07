@@ -622,7 +622,7 @@ mod tests {
         )
         .await;
 
-        assert_eq!(status, axum::http::StatusCode::ACCEPTED, "{body}");
+        assert_eq!(status, axum::http::StatusCode::NO_CONTENT, "{body}");
         assert!(!body.contains("get_news") && !body.contains("summarize"), "no tool list reaches the caller: {body}");
     }
 
