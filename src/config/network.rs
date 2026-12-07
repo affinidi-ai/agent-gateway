@@ -140,10 +140,21 @@ pub struct NetworkConfig {
     pub payment_ledger: crate::config::types::PaymentLedgerConfig,
 
     /// Where single-use records (redeemed ID-JAGs, processed Fabric envelopes,
-    /// voided payment evidence) are kept: this node's disk, or a DynamoDB table
+    /// admitted agent presentation proofs, voided payment evidence) are kept: this node's disk, or a DynamoDB table
     /// shared by every node. Read at startup.
     #[serde(default, skip_serializing_if = "crate::storage::single_use::SingleUseStoreConfig::is_default")]
     pub single_use_store: crate::storage::single_use::SingleUseStoreConfig,
+
+    /// The limits of the agent presentation replay record on this node. Read
+    /// at startup.
+    #[serde(default, skip_serializing_if = "crate::identity::ssi::vp_replay::VpReplayLimits::is_default")]
+    pub presentation_replay: crate::identity::ssi::vp_replay::VpReplayLimits,
+
+    /// Where the proofs of admitted agent presentations are recorded: the
+    /// single-use store (`single_use`, the default) or a DynamoDB table of their
+    /// own. Read at startup.
+    #[serde(default, skip_serializing_if = "crate::identity::ssi::vp_replay::PresentationReplayStore::is_default")]
+    pub presentation_replay_store: crate::identity::ssi::vp_replay::PresentationReplayStore,
 }
 
 /// One entry of `external_consent_issuer_patterns`: the issuers of one vendor
@@ -648,6 +659,21 @@ pub(crate) fn warn_about_unparsed_external_urls(listeners: &[Listener]) {
     }
 }
 
+/// Warns once when no inbound listener lists an external URL, since an agent
+/// presentation at an Access Point must name an origin of those URLs.
+/// Listeners change only on a restart, so startup calls this once.
+pub(crate) fn warn_about_missing_inbound_external_urls(listeners: &[Listener]) {
+    if listeners
+        .iter()
+        .filter(|l| l.listener_type == "inbound")
+        .all(|l| l.external_urls.is_empty())
+    {
+        tracing::warn!(
+            "No inbound listener lists external_urls, so every agent presentation at an Access Point is refused"
+        );
+    }
+}
+
 #[cfg(test)]
 mod listener_validation_tests {
     use super::*;
@@ -703,6 +729,35 @@ mod listener_validation_tests {
         assert!(warnings[0].contains("external_url_index=1"), "{}", warnings[0]);
         assert!(warnings[1].contains("external_url_index=2"), "{}", warnings[1]);
         assert!(!text.contains("secret-pass"), "a log holds the URL: {text}");
+    }
+
+    #[test]
+    fn no_inbound_external_urls_warns_once() {
+        let logs = crate::component_tests::helpers::formatted_logs::FormattedLogs::capture();
+        let mut outbound = listener("outbound-http", "0.0.0.0", 9000);
+        outbound.listener_type = "outbound".to_string();
+        outbound.external_urls = vec!["https://shared.example.com".into()];
+
+        warn_about_missing_inbound_external_urls(&[listener("inbound-http", "0.0.0.0", 8080), outbound]);
+
+        let text = logs.text();
+        let count = text
+            .lines()
+            .filter(|line| line.contains("No inbound listener lists external_urls"))
+            .count();
+        assert_eq!(count, 1, "{text}");
+    }
+
+    #[test]
+    fn an_inbound_external_url_does_not_warn() {
+        let logs = crate::component_tests::helpers::formatted_logs::FormattedLogs::capture();
+        let mut inbound = listener("inbound-http", "0.0.0.0", 8080);
+        inbound.external_urls = vec!["https://gw.example.com".into()];
+
+        warn_about_missing_inbound_external_urls(&[inbound]);
+
+        let text = logs.text();
+        assert!(!text.contains("No inbound listener lists external_urls"), "{text}");
     }
 
     #[test]

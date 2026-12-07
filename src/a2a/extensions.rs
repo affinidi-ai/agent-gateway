@@ -483,7 +483,7 @@ pub async fn inject_identity_credential_into_response(
             identity_fields,
             workload_binding,
             None,
-            None,
+            Some(crate::identity::VpDomain::label(crate::identity::VpLabel::Answer).as_str()),
             scope,
         )
         .await

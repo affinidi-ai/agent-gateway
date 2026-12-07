@@ -332,6 +332,113 @@ pub fn forget_unanswered(message: &ReceivedMessage) {
             store.forget_in_background(Namespace::FabricEnvelope, &digest(sender, &message.didcomm_message_id));
         }
         crate::metrics::backends::prometheus::set_fabric_envelope_seen_entries(seen().len() as i64);
+        if let Some((_, held)) = take_admission(sender, message) {
+            held.admitted.release();
+        }
+    }
+}
+
+/// The message context key of the dispatch handling a message, set by
+/// [`stamp_dispatch`].
+const DISPATCH_CONTEXT_KEY: &str = "envelope_dispatch";
+
+/// Marks `message` as handled by a dispatch of its own, so a second dispatch
+/// of the same envelope neither keeps nor releases the presentations this one
+/// admitted.
+pub fn stamp_dispatch(message: &mut ReceivedMessage) {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    message
+        .context
+        .insert(DISPATCH_CONTEXT_KEY.to_string(), serde_json::json!(NEXT.fetch_add(1, Ordering::Relaxed)));
+}
+
+fn dispatch_of(message: &ReceivedMessage) -> Option<u64> {
+    message
+        .context
+        .get(DISPATCH_CONTEXT_KEY)
+        .and_then(serde_json::Value::as_u64)
+}
+
+/// The presentations one dispatch of a message admitted, until `until`.
+struct HeldAdmission {
+    admitted: crate::identity::ssi::vp_replay::Admitted,
+    until: u64,
+    dispatch: Option<u64>,
+}
+
+/// The presentations admitted with each message being answered, until it is
+/// answered or forgotten, and at most as long as their records last.
+fn admissions() -> &'static DashMap<[u8; 32], HeldAdmission> {
+    static ADMISSIONS: OnceLock<DashMap<[u8; 32], HeldAdmission>> = OnceLock::new();
+    ADMISSIONS.get_or_init(DashMap::new)
+}
+
+/// Removes the admission the dispatch of `message` holds, and none another
+/// dispatch of the same envelope holds. A message no dispatch stamped matches
+/// no admission, so a stamp is what lets a dispatch release or keep one.
+fn take_admission(
+    sender: &str,
+    message: &ReceivedMessage,
+) -> Option<([u8; 32], HeldAdmission)> {
+    let dispatch = dispatch_of(message);
+    admissions().remove_if(&digest(sender, &message.didcomm_message_id), |_, held| {
+        dispatch.is_some() && held.dispatch == dispatch
+    })
+}
+
+/// Drops the held admissions whose records ended, at most once every
+/// [`PRUNE_INTERVAL_SECS`].
+fn prune_admissions(now: u64) {
+    static NEXT_PRUNE_AT: AtomicU64 = AtomicU64::new(0);
+    let due = NEXT_PRUNE_AT.load(Ordering::Acquire);
+    if now >= due
+        && NEXT_PRUNE_AT
+            .compare_exchange(due, now.saturating_add(PRUNE_INTERVAL_SECS), Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    {
+        admissions().retain(|_, held| held.until > now);
+    }
+}
+
+/// Holds the presentations admitted with `message` so that
+/// [`forget_unanswered`] releases them and the redelivery is admitted again.
+pub fn hold_admission(
+    message: &ReceivedMessage,
+    admitted: &crate::identity::ssi::vp_replay::Admitted,
+) {
+    let Ok(sender) = sender_of(message) else { return };
+    if admitted.is_empty() {
+        return;
+    }
+    let now = now_secs();
+    prune_admissions(now);
+    admissions().insert(
+        digest(sender, &message.didcomm_message_id),
+        HeldAdmission {
+            admitted: admitted.clone(),
+            until: now.saturating_add(crate::identity::ssi::vp_replay::RECORD_SECS),
+            dispatch: dispatch_of(message),
+        },
+    );
+}
+
+/// Lets `message`, now answered, keep its admitted presentations recorded.
+pub fn answered(message: &ReceivedMessage) {
+    keep_admission(message);
+}
+
+/// Lets `message`, whose request is being dispatched toward its Target, keep
+/// its admitted presentations recorded, so [`forget_unanswered`] after an
+/// abort no longer releases them and the redelivery cannot reach the Target
+/// with them again. A request that fails before the Target still gives them
+/// back through its own admission.
+pub fn dispatched(message: &ReceivedMessage) {
+    keep_admission(message);
+}
+
+fn keep_admission(message: &ReceivedMessage) {
+    if let Ok(sender) = sender_of(message) {
+        take_admission(sender, message);
     }
 }
 

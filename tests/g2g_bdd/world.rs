@@ -411,6 +411,10 @@ pub struct G2gWorld {
     /// The DIDs that sign the identity presentations a Target answers with,
     /// keyed by the Target; each serves its DID log while the scenario runs.
     pub target_presentation_signers: HashMap<String, PresentationSigner>,
+    /// Answers a Target gives only once the fabric routes are ready, keyed by
+    /// the Target: the calling gateway refuses them, so the route probe would
+    /// never see the route answer.
+    pub answers_after_ready: HashMap<String, Value>,
     /// Outcome of the last MCP conformance suite run.
     pub conformance_run: Option<ConformanceRun>,
     /// Requests sent over one Legacy SSE session, each with the SSE reply
@@ -488,6 +492,7 @@ impl G2gWorld {
             issuer_request_result: None,
             obtained_identity_proofs: HashMap::new(),
             target_presentation_signers: HashMap::new(),
+            answers_after_ready: HashMap::new(),
             conformance_run: None,
             legacy_sse_exchange: Vec::new(),
             named_mediators: HashMap::new(),
@@ -620,6 +625,16 @@ impl G2gWorld {
 
         self.wait_for_fabric_routes(&harness, FabricRouteProbeStage::AfterPolicies)
             .await;
+
+        for (target_name, answer) in &self.answers_after_ready {
+            let (gw_index, surface_id) = self.target(target_name);
+            harness
+                .gw(gw_index)
+                .mock(&surface_id)
+                .unwrap_or_else(|| panic!("no Target backing surface '{surface_id}' on gateway {gw_index}"))
+                .set_response(answer.clone())
+                .await;
+        }
 
         for (gw_index, surface_id) in &self
             .topology

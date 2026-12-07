@@ -125,8 +125,10 @@ disk backend, the single-use journal lock (`single_use/single-use.lock`), which 
 holds and a node stepping down to Standby releases (see
 [Single-use store](CONFIGURATION_REFERENCE.md#single-use-store)). Instances that each have their
 own `_storage` and serve at the same time need `single_use_store` set to the `dynamodb` backend,
-or a replayed ID-JAG, Fabric envelope or voided payment receipt is accepted by the node that has
-not seen it. The file server must grant each lock to one host at a time:
+or a replayed ID-JAG, Fabric envelope, agent presentation or voided payment receipt is accepted by
+the node that has not seen it (`presentation_replay_store` can give agent presentations a DynamoDB
+table of their own). A DynamoDB single-use table needs `DeleteItem` as well as `PutItem`, since the
+gateway forgets the proof of a released presentation. The file server must grant each lock to one host at a time:
 
 | Volume | Locks hold across hosts |
 | --- | --- |
@@ -134,6 +136,13 @@ not seen it. The file server must grant each lock to one host at a time:
 | Amazon EFS, NFSv4 | Yes |
 | NFS mounted with `nolock`, `local_lock=flock` or `local_lock=all` | No: each host grants its own locks |
 | Azure Files (SMB) | Not verified |
+
+Agent presentation proofs are recorded in the single-use store: a restart, and a Standby node that
+becomes Active on the same volume, keep them, and with the `dynamodb` backend every Active node
+shares them; with the default disk backend, a node with its own `_storage` does not see another
+node's records. Only the limits on how many records a node holds, and the
+`agent_gateway_vp_proof_records` gauge, are per node. See
+[Identity presentation receiver and single use](SOURCE_AUTH.md#identity-presentation-receiver-and-single-use).
 
 The gateway cannot tell when a mount grants locks only on its own host: the lock is taken
 without an error, so nodes on different hosts may each create their own gateway DID or write

@@ -124,6 +124,8 @@ pub struct SurfaceConfigBuilder {
     pub legacy_access_point: bool,
     /// The stored `target.networking.mirror.endpoint`, mirroring every request and waiting for the copy.
     pub mirror_endpoint: Option<String>,
+    /// The stored `target.networking.retry`.
+    pub target_retry: Option<serde_json::Value>,
     /// Requests the Access Point admits per minute.
     pub rate_limit_per_minute: Option<u32>,
     /// The gateway starts with the VP Audit Log keeping every audit event.
@@ -379,6 +381,7 @@ impl Default for SurfaceConfigBuilder {
             access_point_public: None,
             legacy_access_point: false,
             mirror_endpoint: None,
+            target_retry: None,
             transit_points: Vec::new(),
             transit_source_auth: false,
             transit_token_lifetime_secs: None,

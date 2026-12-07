@@ -4,7 +4,8 @@ Feature: Routing through a proxy:// MCP target
   name on initialize and translates tool invocations into REST calls against
   its configured backend. A Target credential on a proxy:// target goes to the
   MCP proxy's base URL, so that URL is held to the target_https credential rule on
-  save and on every tool call.
+  save and on every tool call. A presentation is used once, even in a tool call the proxy
+  refuses before calling the REST API, so a retry carries a newly signed presentation.
 
   Background:
     Given REST API "bravo" exposes a Weather OpenAPI
@@ -476,3 +477,10 @@ Feature: Routing through a proxy:// MCP target
     When the operator saves the surface with its Target authentication formatting the value as "Token {value}"
     Then the admin API response status is 200
     And the admin API response carries no Warning header containing "must be an https URL"
+
+  Scenario: A presentation in a tool call the MCP proxy refused cannot be sent again
+    Given the caller's DID document lists its key for assertions
+    And the caller has sent a presentation of a credential it issued itself in an MCP call of tool "get_weather" without its arguments
+    When the caller sends that presentation again in an MCP call of tool "get_weather" without its arguments
+    Then the response status is 422
+    And REST API "bravo" was not called

@@ -20,6 +20,8 @@ pub(super) enum ForwardRefusal {
     SurfacePolicyDenied { reason: Option<String> },
     #[error("surface policy could not be evaluated")]
     SurfacePolicyError,
+    #[error("the request's agent presentation names no receiver of its Connection Point")]
+    PresentationRefused,
     #[error(transparent)]
     TargetBody(#[from] UpstreamBodyError),
 }
@@ -55,6 +57,13 @@ impl ForwardRefusal {
             Self::GatewayPolicyDenied | Self::GatewayPolicyError => forbidden(GATEWAY_POLICY_DENIED),
             Self::SurfacePolicyDenied { reason } => build_surface_policy_denied_forward_body(reason.as_deref()),
             Self::SurfacePolicyError => build_surface_policy_denied_forward_body(None),
+            Self::PresentationRefused => {
+                return axum_response_to_forward_result(crate::a2a::create_error_response(
+                    axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                    crate::protocols::extensions::PRESENTATION_RECEIVER_REFUSED,
+                ))
+                .await;
+            }
             Self::TargetBody(error) => {
                 let (status, message) = error.status_and_message();
                 return axum_response_to_forward_result(crate::a2a::create_error_response(status, message)).await;
@@ -80,7 +89,9 @@ impl ForwardRefusal {
             Self::GatewayPolicyDenied | Self::GatewayPolicyError => (GATEWAY_POLICY_DENIED, None),
             Self::SurfacePolicyDenied { reason } => (SURFACE_POLICY_DENIED, reason.as_deref()),
             Self::SurfacePolicyError => (SURFACE_POLICY_DENIED, None),
-            Self::UnregisteredSender | Self::ChannelNotExposed | Self::TargetBody(_) => return None,
+            Self::UnregisteredSender | Self::ChannelNotExposed | Self::PresentationRefused | Self::TargetBody(_) => {
+                return None;
+            }
         };
         let (status, envelope) = crate::mcp::policy_refusal_answer(request_body, prefix, reason)?;
         Some(mcp_error_forward_body(status, envelope))
@@ -215,6 +226,22 @@ mod tests {
             assert_eq!(response["status"], 403);
             assert_eq!(response["error"], message);
         }
+    }
+
+    #[tokio::test]
+    async fn a_refused_presentation_answers_422_without_naming_the_receiver() {
+        let response = forward_response(ForwardRefusal::PresentationRefused).await;
+        assert_eq!(response["status"], 422);
+        let body = response["body"]
+            .as_str()
+            .unwrap();
+        assert!(body.contains(crate::protocols::extensions::PRESENTATION_RECEIVER_REFUSED), "{body}");
+        assert!(
+            response
+                .get("error")
+                .is_none(),
+            "{response}"
+        );
     }
 
     #[tokio::test]
