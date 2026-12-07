@@ -3637,6 +3637,18 @@ fn fabric_mcp_headers(headers: Option<&serde_json::Map<String, Value>>) -> Resul
     Ok(result)
 }
 
+/// The answer to a request a Legacy SSE session accepted and never answered:
+/// `502`, and the request is not sent again, since it may have run.
+fn legacy_sse_answer_lost() -> ProcessingResult {
+    ProcessingResult::RequiresResponse {
+        response_type: MessageType::ForwardResponse.to_string(),
+        response_body: serde_json::json!({
+            "status": 502,
+            "body": serde_json::json!({"error": crate::proxy::handler::LEGACY_SSE_ANSWER_LOST}).to_string(),
+        }),
+    }
+}
+
 fn fabric_legacy_session_evidence(
     headers: Option<&serde_json::Map<String, Value>>
 ) -> crate::mcp::request_validation::LegacySessionEvidence {
@@ -7240,9 +7252,12 @@ async fn process_charged_forward_request(
         crate::proxy::credential_delegation::carries_delegated_meta_field(&surface, &body_bytes, &sender_meta_fields)
             .then_some(surface.target_endpoint());
     let mut sse_reuse_attempted = false;
+    let in_legacy_session = fabric_legacy_session_evidence(headers.as_ref())
+        != crate::mcp::request_validation::LegacySessionEvidence::Absent;
     if surface_protocol == crate::config::ChannelProtocol::Mcp
         && modern_request.is_none()
-        && crate::mcp::sse_transport::is_legacy_sse_request(&body_bytes)
+        && !in_legacy_session
+        && crate::mcp::sse_transport::is_legacy_sse_message(&body_bytes)
     {
         // Check if a persistent session already exists (cheap read lock check)
         let has_session = {
@@ -7319,6 +7334,10 @@ async fn process_charged_forward_request(
                         &body_bytes,
                     ))
                     .await;
+                }
+                Err(crate::mcp::sse_transport::LegacySseError::AnswerLost(reason)) => {
+                    channel_warn!(config_id, "GW2: Persistent SSE session (reuse) lost the answer: {}", reason);
+                    return legacy_sse_answer_lost();
                 }
                 Err(e) => {
                     channel_warn!(config_id, "GW2: Persistent SSE session (reuse) failed: {}", e);
@@ -7419,7 +7438,23 @@ async fn process_charged_forward_request(
             // and posting the JSON-RPC body to that endpoint.
             if surface_protocol == crate::config::ChannelProtocol::Mcp
                 && modern_request.is_none()
-                && crate::mcp::sse_transport::falls_back_to_legacy_sse(status, &body_bytes, false)
+                && crate::mcp::sse_transport::takes_a_client_answer_for_legacy_sse(
+                    status,
+                    &body_bytes,
+                    in_legacy_session,
+                )
+            {
+                return ProcessingResult::RequiresResponse {
+                    response_type: MessageType::ForwardResponse.to_string(),
+                    response_body: serde_json::json!({
+                        "status": 202,
+                        "body": "",
+                    }),
+                };
+            }
+            if surface_protocol == crate::config::ChannelProtocol::Mcp
+                && modern_request.is_none()
+                && crate::mcp::sse_transport::falls_back_to_legacy_sse(status, &body_bytes, in_legacy_session)
             {
                 channel_info!(
                     config_id,
@@ -7490,6 +7525,10 @@ async fn process_charged_forward_request(
                             &body_bytes,
                         ))
                         .await;
+                    }
+                    Err(crate::mcp::sse_transport::LegacySseError::AnswerLost(reason)) => {
+                        channel_warn!(config_id, "GW2: Persistent SSE session lost the answer: {}", reason);
+                        return legacy_sse_answer_lost();
                     }
                     Err(e) => {
                         channel_warn!(config_id, "GW2: Persistent SSE session also failed: {}", e);

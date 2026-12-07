@@ -1064,13 +1064,14 @@ whose `Content-Encoding` names anything but `identity` all the same is refused w
 "Upstream response is compressed", rather than passed on with a body and framing that do not match.
 
 An MCP server that serves only the Legacy SSE transport refuses a plain `POST` with `404` or `405`.
-The Gateway then sends the request through a Legacy SSE session it opens itself (`GET /sse`), on
-the direct path and on Fabric receive, but only a request (a `method` and an `id`) that carries no
-`Mcp-Session-Id`. A `404` to a request in a session means the session ended, a `400` is a
-Streamable HTTP server refusing the message, and a notification or a client's answer expects no
-reply, so each reaches the caller as the MCP server sent it. A request the session accepted is not
-sent again when the session ends before its answer comes, since it may already have run: the
-caller gets an error.
+The Gateway then sends the message through a Legacy SSE session it opens itself (`GET /sse`), on
+the direct path and on Fabric receive, but only a request or a notification (a `method`) that
+carries no `Mcp-Session-Id`; a notification is answered `202`. A client's answer to a request
+from the MCP server refused that way is taken with `202` and not sent on, since the session would
+change its id. A `404` to a message in a session means the session ended and a `400` is a
+Streamable HTTP server refusing the message, so each reaches the caller as the MCP server sent
+it. A request the session accepted is not sent again when the session ends before its answer
+comes, since it may already have run: the caller gets `502`.
 
 ## MCP Validation Boundary
 

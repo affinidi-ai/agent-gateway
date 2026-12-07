@@ -8895,6 +8895,37 @@ async fn proxy_charged_request(
             .endpoint
             .starts_with("proxy://")
         && !bound_target
+        && crate::mcp::sse_transport::takes_a_client_answer_for_legacy_sse(
+            upstream_response
+                .status()
+                .as_u16(),
+            &body_bytes,
+            headers.contains_key("mcp-session-id"),
+        )
+    {
+        connection_guard
+            .decrement()
+            .await;
+        return Ok(StatusCode::ACCEPTED.into_response());
+    }
+    if state
+        .surface
+        .channel_protocol()
+        == crate::config::ChannelProtocol::Mcp
+        && method == "POST"
+        && modern_request.is_none()
+        && !is_sse_transport_path
+        && !state
+            .surface
+            .target
+            .endpoint
+            .starts_with("fabric://")
+        && !state
+            .surface
+            .target
+            .endpoint
+            .starts_with("proxy://")
+        && !bound_target
         && crate::mcp::sse_transport::falls_back_to_legacy_sse(
             upstream_response
                 .status()
@@ -8982,6 +9013,10 @@ async fn proxy_charged_request(
                 connection_guard
                     .decrement()
                     .await;
+                // A notification gets no answer on the session.
+                if json_response.is_empty() {
+                    return Ok(StatusCode::ACCEPTED.into_response());
+                }
                 let json_response = if !crate::mcp::is_tools_list_request(&body_bytes) {
                     json_response
                 } else {
@@ -9049,6 +9084,22 @@ async fn proxy_charged_request(
                     .decrement()
                     .await;
                 return Ok(TargetAuthFailure::PathRefused.response_for(&state.surface, &body_bytes));
+            }
+            Err(crate::mcp::sse_transport::LegacySseError::AnswerLost(reason)) => {
+                warn!(
+                    surface = %channel_name,
+                    error = %reason,
+                    "The Legacy SSE session accepted the request but its answer was lost; not sending it again"
+                );
+                connection_guard
+                    .decrement()
+                    .await;
+                return Ok(target_unreachable_response(
+                    &state.surface,
+                    StatusCode::BAD_GATEWAY,
+                    &body_bytes,
+                    LEGACY_SSE_ANSWER_LOST,
+                ));
             }
             Err(e) => {
                 warn!(
@@ -9969,7 +10020,9 @@ async fn proxy_charged_request(
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok());
         if let Some(policy) = response_policy.as_ref()
-            && !(status == StatusCode::ACCEPTED && response_body.is_empty())
+            && !(status == StatusCode::ACCEPTED
+                && response_body.is_empty()
+                && crate::mcp::validation::expects_no_reply(&body_bytes))
             && let Some(refusal) = policy
                 .refusal(status.as_u16(), &response_body, content_type_str)
                 .await
@@ -11165,6 +11218,10 @@ fn upstream_body_failure_response(
 }
 
 const TARGET_UNREACHABLE: &str = "target_unreachable";
+/// The detail of a request a Legacy SSE session accepted and never answered: it
+/// may have run, so it is not sent again.
+pub(crate) const LEGACY_SSE_ANSWER_LOST: &str =
+    "The Target accepted the request but its answer was lost; it was not sent again";
 const TARGET_UNAVAILABLE: &str = "Target unavailable";
 
 /// The answer to a request whose Target, or the peer gateway of a `fabric://` route, could

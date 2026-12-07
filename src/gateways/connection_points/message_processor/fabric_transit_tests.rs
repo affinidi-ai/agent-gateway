@@ -1760,6 +1760,29 @@ async fn a_legacy_sse_session_endpoint_outside_the_target_base_path_gets_no_dele
     }
 }
 
+/// On a kept Legacy SSE session, a request the session accepted and never answered may have
+/// run: the sending gateway gets `502`, and the request is neither posted plainly nor sent
+/// again on a new session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_whose_answer_a_kept_legacy_sse_session_lost_is_not_sent_again() {
+    if ran_in_child("ATG_FABRIC_RECEIVE_LEGACY_SSE_LOST_ANSWER_CHILD").await {
+        return;
+    }
+    let (target, lost) = crate::proxy::handler::legacy_sse_fallback_tests::legacy_server_losing_answers().await;
+    let root = tempfile::tempdir().unwrap();
+    let _receiver = receiver(root.path(), &surface("mcp", &target, &[])).await;
+    let headers = json!({ "content-type": "application/json", "accept": "application/json, text/event-stream",
+        "mcp-protocol-version": crate::mcp::MCP_LEGACY_VERSION, "x-api-key": CALLER_KEY });
+    let call = |name: &str| json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name } });
+
+    let opened = forward_response(&forward_request(root.path(), headers.clone(), call("lookup"))).await;
+    assert_eq!(opened["status"], 200, "a first call opens the Legacy SSE session: {opened}");
+    let refused = forward_response(&forward_request(root.path(), headers, call("lose"))).await;
+
+    assert_eq!(refused["status"], 502, "{refused}");
+    assert_eq!(lost.load(std::sync::atomic::Ordering::SeqCst), 1, "the request was posted once");
+}
+
 /// How a sending gateway names the `_meta` fields it put a delegated credential into, and the
 /// `_meta` the request carries: a named field, the empty name, and lists the receiver cannot
 /// read whole (too long, a non-string entry, not an array), which hold every `_meta` field.

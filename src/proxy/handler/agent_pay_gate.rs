@@ -397,8 +397,9 @@ fn strip_credential_json_headers(
     }
 }
 
-/// Whether the policy charges this request. `require_all` charges every
-/// request; otherwise MCP `tools/call` requests follow the tool triggers, A2A
+/// Whether the policy charges this request. A legacy MCP notification or a
+/// client's answer is not a request and is never charged. `require_all` charges
+/// every request; otherwise MCP `tools/call` requests follow the tool triggers, A2A
 /// requests the method filters (a body they cannot be matched against is
 /// charged), and every other protocol is always charged. A policy that names no
 /// triggers charges the protocol's default operations (see
@@ -430,6 +431,9 @@ fn is_chargeable_parsed(
     parsed: Option<&Value>,
     mcp_context: Option<&McpContext>,
 ) -> bool {
+    if *protocol == ChannelProtocol::Mcp && parsed.is_some_and(crate::mcp::validation::message_expects_no_reply) {
+        return false;
+    }
     if policy.require_all {
         return true;
     }
@@ -4106,6 +4110,12 @@ pub(crate) mod tests {
             assert!(is_chargeable(&all, &protocol, br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#, None));
         }
         assert!(is_chargeable(&policy(json!({})), &ChannelProtocol::DIDComm, b"", None));
+        for no_reply in [
+            br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.as_slice(),
+            br#"{"jsonrpc":"2.0","id":"server-1","result":{}}"#.as_slice(),
+        ] {
+            assert!(!is_chargeable(&all, &ChannelProtocol::Mcp, no_reply, None), "a message that expects no reply");
+        }
     }
 
     #[test]

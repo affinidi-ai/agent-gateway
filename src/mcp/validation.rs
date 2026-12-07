@@ -33,6 +33,7 @@ pub fn is_notification(body: &JsonValue) -> bool {
 }
 
 /// Check if this is an MCP request (has id field)
+#[allow(dead_code)]
 pub fn is_request(body: &JsonValue) -> bool {
     body.get("id").is_some() && body.get("method").is_some()
 }
@@ -43,17 +44,19 @@ pub fn is_response(body: &JsonValue) -> bool {
     body.get("id").is_some() && (body.get("result").is_some() || body.get("error").is_some())
 }
 
-/// Whether a legacy JSON-RPC `body` is a notification (no `id`) or a client's
-/// answer (`result` or `error`, no `method`): a message that expects no reply.
+/// Whether a legacy JSON-RPC `body` is a notification (a `method` and no `id`)
+/// or a client's answer (`result` or `error`, no `method`): a message that
+/// expects no reply.
 pub fn expects_no_reply(body: &[u8]) -> bool {
-    serde_json::from_slice::<JsonValue>(body).is_ok_and(|message| {
-        message.is_object()
-            && (is_notification(&message)
-                || (message
-                    .get("method")
-                    .is_none()
-                    && is_response(&message)))
-    })
+    serde_json::from_slice::<JsonValue>(body).is_ok_and(|message| message_expects_no_reply(&message))
+}
+
+/// [`expects_no_reply`] for a message that is already parsed.
+pub fn message_expects_no_reply(message: &JsonValue) -> bool {
+    let has_method = message
+        .get("method")
+        .is_some_and(JsonValue::is_string);
+    message.is_object() && ((has_method && is_notification(message)) || (!has_method && is_response(message)))
 }
 
 /// Validate MCP response for required identity fields

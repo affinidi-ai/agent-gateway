@@ -855,21 +855,45 @@ impl From<String> for LegacySseError {
 }
 
 /// Whether an upstream's `status` to a plain POST of the legacy `body` means a
-/// Legacy SSE server: `404` or `405` to a request (a `method` and an `id`)
-/// outside an MCP session. A `404` in a session means the session ended, a
-/// `400` is a Streamable HTTP server refusing the message, and a notification
-/// or a client's answer expects no reply: each goes back to the caller as it is.
+/// Legacy SSE server, so the message goes through a Legacy SSE session: `404`
+/// or `405` to a request or a notification ([`is_legacy_sse_message`]) outside
+/// an MCP session. A `404` in a session means the session ended and a `400` is
+/// a Streamable HTTP server refusing the message: each goes back to the caller.
 pub fn falls_back_to_legacy_sse(
     status: u16,
     body: &[u8],
     in_session: bool,
 ) -> bool {
-    matches!(status, 404 | 405) && !in_session && is_legacy_sse_request(body)
+    matches!(status, 404 | 405) && !in_session && is_legacy_sse_message(body)
 }
 
-/// Whether a legacy `body` is a request a Legacy SSE session answers: a `method` and an `id`.
-pub fn is_legacy_sse_request(body: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|message| crate::mcp::validation::is_request(&message))
+/// Whether the gateway takes a client's answer (`result` or `error` and no
+/// `method`) with `202` itself after the upstream refused its plain POST with
+/// `404` or `405` outside an MCP session: a Legacy SSE server's requests reach
+/// only the gateway's own session, and a session would rewrite the answer's id.
+pub fn takes_a_client_answer_for_legacy_sse(
+    status: u16,
+    body: &[u8],
+    in_session: bool,
+) -> bool {
+    matches!(status, 404 | 405)
+        && !in_session
+        && serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|message| {
+            message
+                .get("method")
+                .is_none()
+                && crate::mcp::validation::is_response(&message)
+        })
+}
+
+/// Whether a legacy `body` goes through a Legacy SSE session: a JSON-RPC object
+/// with a `method`, a request or a notification.
+pub fn is_legacy_sse_message(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|message| {
+        message
+            .get("method")
+            .is_some_and(serde_json::Value::is_string)
+    })
 }
 
 /// The key a session is cached under: `base_url`, and for a surface with Response
