@@ -28565,11 +28565,8 @@ allow if {
         let (status, body) =
             legacy_item_call(&state, surface.clone(), &signed, "legacy-refused-proof", serde_json::json!({})).await;
         assert_eq!(status, axum::http::StatusCode::OK, "{body}");
-        let event_data = body
-            .lines()
-            .find_map(|line| line.strip_prefix("data:"))
-            .unwrap_or_else(|| panic!("the answer is one SSE message event: {body}"));
-        let message = serde_json::from_str::<serde_json::Value>(event_data.trim()).unwrap()["error"]["message"]
+        let message = serde_json::from_str::<serde_json::Value>(&body)
+            .unwrap_or_else(|_| panic!("the answer is one JSON-RPC message: {body}"))["error"]["message"]
             .as_str()
             .unwrap_or_default()
             .to_string();
