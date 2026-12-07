@@ -125,7 +125,6 @@ mod tests {
             issuer_did: None,
             issuer_did_source: None,
             trusted_issuer_dids: Vec::new(),
-            require_addressed_presentations: false,
             gateway_type: GatewayType::SelfGateway,
             status: GatewayStatus::Active,
             creation_type: GatewayCreationType::User,

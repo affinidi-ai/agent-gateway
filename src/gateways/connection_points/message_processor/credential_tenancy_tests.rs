@@ -223,6 +223,10 @@ impl Receiver {
         )
         .with_context("agent_surface_storage_path", json!(self.surfaces_path))
         .with_context("secrets_storage_path", json!(self.secrets_path))
+        .with_context(
+            crate::gateways::connection_points::message_processor::CONNECTION_POINT_DID_CONTEXT_KEY,
+            json!("did:web:receiver.example"),
+        )
     }
 
     /// Receives a request for `surface_id` under `mode`, and returns the

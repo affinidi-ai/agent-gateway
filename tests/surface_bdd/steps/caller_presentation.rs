@@ -1,11 +1,15 @@
-use cucumber::{given, when};
+use cucumber::{given, then, when};
 use serde_json::{Value, json};
 
+use crate::bdd_support::actors::TargetActorKind;
+use crate::bdd_support::json_rpc::build_mcp_tool_call_with_meta;
+use crate::bdd_support::mock_server::MockResponse;
 use crate::bdd_support::presentation_signer::{PresentationSigner, ProofTimes};
 use crate::steps::when::send_json_request_and_record;
 use crate::world::{RequestPolicyFixture, SurfaceWorld};
 
 const AGENT_IDENTITY_CREDENTIAL_URI: &str = "https://fabric.affinidi.io/extensions/agent-identity-credential/v1";
+const MCP_AGENT_IDENTITY_CREDENTIAL_KEY: &str = "io.affinidi.fabric/agent-identity-credential";
 
 fn presentation_signer(world: &SurfaceWorld) -> &PresentationSigner {
     world
@@ -37,6 +41,70 @@ fn message_with_presentation(
             }
         }
     })
+}
+
+/// The receiver a caller names in its presentation: the first origin the gateway's inbound listener
+/// lists in `external_urls`. Starts the gateway, so its configuration is written.
+async fn access_point_origin(world: &mut SurfaceWorld) -> String {
+    crate::steps::when::ensure_gateway_running(world).await;
+    let config_path = world
+        .infra
+        .as_ref()
+        .expect("the gateway is running")
+        ._temp_dir
+        .path()
+        .join("gateway.json");
+    let gateway: Value =
+        serde_json::from_slice(&std::fs::read(&config_path).expect("read gateway.json")).expect("gateway.json is JSON");
+    gateway["listeners"]
+        .as_array()
+        .expect("gateway.json lists its listeners")
+        .iter()
+        .find(|listener| {
+            listener["listener_type"]
+                .as_str()
+                .unwrap_or("inbound")
+                == "inbound"
+        })
+        .and_then(|listener| listener["external_urls"][0].as_str())
+        .expect("the inbound listener lists an external URL")
+        .to_string()
+}
+
+async fn send_own_presentation_naming(
+    world: &mut SurfaceWorld,
+    receiver: Option<&str>,
+) {
+    crate::steps::when::ensure_gateway_running(world).await;
+    let signer = presentation_signer(world);
+    let presentation = match receiver {
+        Some(receiver) => {
+            signer
+                .present_own_credential_addressed_to(receiver)
+                .await
+        }
+        None => {
+            signer
+                .present_own_credential()
+                .await
+        }
+    };
+    send_presentation(world, presentation, vec![]).await;
+}
+
+#[when("the caller sends a request with a presentation that names another gateway")]
+async fn caller_sends_presentation_naming_another_gateway(world: &mut SurfaceWorld) {
+    send_own_presentation_naming(world, Some("https://another-gateway.example")).await;
+}
+
+#[when("the caller sends a request with a presentation that names no receiver")]
+async fn caller_sends_presentation_naming_no_receiver(world: &mut SurfaceWorld) {
+    send_own_presentation_naming(world, None).await;
+}
+
+#[when("the caller sends a request with a presentation that names a label the gateway reserves for its answers")]
+async fn caller_sends_presentation_naming_a_label(world: &mut SurfaceWorld) {
+    send_own_presentation_naming(world, Some("urn:agent-gateway:label:answer")).await;
 }
 
 async fn send_presentation(
@@ -110,8 +178,9 @@ async fn caller_lists_key_for_assertions(world: &mut SurfaceWorld) {
 
 #[given("the gateway has accepted a presentation from the caller of a credential from another issuer")]
 async fn gateway_accepted_presentation_of_credential_from_another_issuer(world: &mut SurfaceWorld) {
+    let receiver = access_point_origin(world).await;
     let presentation = presentation_signer(world)
-        .present_credential_from_another_issuer()
+        .present_credential_from_another_issuer_addressed_to(&receiver)
         .await;
     send_presentation(world, presentation, vec![]).await;
     let status = world
@@ -128,12 +197,249 @@ async fn gateway_accepted_presentation_of_credential_from_another_issuer(world: 
         .await;
 }
 
+#[given("the gateway has accepted a presentation from the caller of a credential it issued itself")]
+async fn gateway_accepted_presentation_of_own_credential(world: &mut SurfaceWorld) {
+    let receiver = access_point_origin(world).await;
+    let presentation = presentation_signer(world)
+        .present_own_credential_addressed_to(&receiver)
+        .await;
+    world.sent_presentation = Some(presentation.clone());
+    send_presentation(world, presentation, vec![]).await;
+    let status = world
+        .caller_response
+        .as_ref()
+        .map(|response| response.status);
+    assert_eq!(status, Some(200), "the gateway must accept the caller's first presentation");
+}
+
+#[given("the caller has sent a presentation of a credential it issued itself")]
+async fn caller_has_sent_presentation_of_own_credential(world: &mut SurfaceWorld) {
+    let receiver = access_point_origin(world).await;
+    let presentation = presentation_signer(world)
+        .present_own_credential_addressed_to(&receiver)
+        .await;
+    world.sent_presentation = Some(presentation.clone());
+    send_presentation(world, presentation, vec![]).await;
+}
+
+#[given("the surface retries a Target answer of 503 once")]
+fn surface_retries_target_503_once(world: &mut SurfaceWorld) {
+    world
+        .surface_config
+        .target_retry = Some(json!({
+        "max_attempts": 1,
+        "initial_backoff_ms": 1,
+        "retryable_status_codes": [503],
+    }));
+}
+
+#[given(expr = "managed agent {string} is unavailable for its first request")]
+async fn managed_agent_unavailable_for_first_request(
+    world: &mut SurfaceWorld,
+    agent_name: String,
+) {
+    world
+        .actors
+        .expect_target_kind(&agent_name, TargetActorKind::ManagedAgent);
+    crate::steps::when::ensure_gateway_running(world).await;
+    let mut unavailable = MockResponse::json(json!({ "error": "unavailable" }));
+    unavailable.status = 503;
+    world
+        .infra
+        .as_ref()
+        .expect("the gateway is running")
+        .mock
+        .queue_response(unavailable)
+        .await;
+}
+
+#[when("the caller sends that presentation again")]
+async fn caller_sends_presentation_again(world: &mut SurfaceWorld) {
+    let presentation = world
+        .sent_presentation
+        .clone()
+        .expect("the caller must have sent a presentation");
+    send_presentation(world, presentation, vec![]).await;
+}
+
+async fn send_mcp_tool_call_with_presentation(
+    world: &mut SurfaceWorld,
+    presentation: Value,
+) {
+    send_mcp_call_of_tool_with_presentation(world, "get_news", presentation).await;
+}
+
+async fn send_mcp_call_of_tool_with_presentation(
+    world: &mut SurfaceWorld,
+    tool: &str,
+    presentation: Value,
+) {
+    let holder = presentation_signer(world)
+        .did()
+        .to_string();
+    let body = build_mcp_tool_call_with_meta(
+        tool,
+        json!({
+            MCP_AGENT_IDENTITY_CREDENTIAL_KEY: {
+                "did": holder,
+                "verifiablePresentation": presentation.to_string(),
+            }
+        }),
+    );
+    send_json_request_and_record(world, body, vec![]).await;
+}
+
+#[given("the gateway has accepted an MCP tool call with a presentation of a credential the caller issued itself")]
+async fn gateway_accepted_mcp_tool_call_with_own_presentation(world: &mut SurfaceWorld) {
+    let receiver = access_point_origin(world).await;
+    let presentation = presentation_signer(world)
+        .present_own_credential_addressed_to(&receiver)
+        .await;
+    world.sent_presentation = Some(presentation.clone());
+    send_mcp_tool_call_with_presentation(world, presentation).await;
+    let status = world
+        .caller_response
+        .as_ref()
+        .map(|response| response.status);
+    assert_eq!(status, Some(200), "the gateway must accept the caller's first presentation");
+}
+
+async fn send_own_mcp_presentation_naming(
+    world: &mut SurfaceWorld,
+    receiver: Option<&str>,
+) {
+    crate::steps::when::ensure_gateway_running(world).await;
+    let signer = presentation_signer(world);
+    let presentation = match receiver {
+        Some(receiver) => {
+            signer
+                .present_own_credential_addressed_to(receiver)
+                .await
+        }
+        None => {
+            signer
+                .present_own_credential()
+                .await
+        }
+    };
+    send_mcp_tool_call_with_presentation(world, presentation).await;
+}
+
+#[when("the caller sends an MCP tool call with a presentation that names another gateway")]
+async fn caller_sends_mcp_presentation_naming_another_gateway(world: &mut SurfaceWorld) {
+    send_own_mcp_presentation_naming(world, Some("https://another-gateway.example")).await;
+}
+
+#[when("the caller sends an MCP tool call with a presentation that names no receiver")]
+async fn caller_sends_mcp_presentation_naming_no_receiver(world: &mut SurfaceWorld) {
+    send_own_mcp_presentation_naming(world, None).await;
+}
+
+#[when("the caller sends an MCP tool call with a presentation that names a label the gateway reserves for its answers")]
+async fn caller_sends_mcp_presentation_naming_a_label(world: &mut SurfaceWorld) {
+    send_own_mcp_presentation_naming(world, Some("urn:agent-gateway:label:answer")).await;
+}
+
+#[when("the caller sends that presentation again in an MCP tool call")]
+async fn caller_sends_presentation_again_in_mcp_tool_call(world: &mut SurfaceWorld) {
+    let presentation = world
+        .sent_presentation
+        .clone()
+        .expect("the caller must have sent a presentation");
+    send_mcp_tool_call_with_presentation(world, presentation).await;
+}
+
+#[given(
+    expr = "the caller has sent a presentation of a credential it issued itself in an MCP call of tool {string} without its arguments"
+)]
+async fn caller_sent_own_presentation_in_mcp_call_without_arguments(
+    world: &mut SurfaceWorld,
+    tool: String,
+) {
+    let receiver = access_point_origin(world).await;
+    let presentation = presentation_signer(world)
+        .present_own_credential_addressed_to(&receiver)
+        .await;
+    world.sent_presentation = Some(presentation.clone());
+    send_mcp_call_of_tool_with_presentation(world, &tool, presentation).await;
+    let status = world
+        .caller_response
+        .as_ref()
+        .map(|response| response.status);
+    assert_eq!(status, Some(200), "the MCP proxy answers the refused call with a JSON-RPC error");
+}
+
+#[when(expr = "the caller sends that presentation again in an MCP call of tool {string} without its arguments")]
+async fn caller_sends_presentation_again_in_mcp_call_without_arguments(
+    world: &mut SurfaceWorld,
+    tool: String,
+) {
+    let presentation = world
+        .sent_presentation
+        .clone()
+        .expect("the caller must have sent a presentation");
+    send_mcp_call_of_tool_with_presentation(world, &tool, presentation).await;
+}
+
+#[when(
+    expr = "managed agent {string} invokes MCP tool {string} through Transit Point {string} with a presentation the gateway cannot verify"
+)]
+async fn managed_agent_invokes_tool_through_transit_point_with_unverifiable_presentation(
+    world: &mut SurfaceWorld,
+    agent_name: String,
+    tool_name: String,
+    transit_point: String,
+) {
+    let holder = format!("did:example:{agent_name}");
+    let presentation = json!({ "type": ["VerifiablePresentation"], "holder": holder });
+    let body = build_mcp_tool_call_with_meta(
+        &tool_name,
+        json!({
+            MCP_AGENT_IDENTITY_CREDENTIAL_KEY: {
+                "did": holder,
+                "verifiablePresentation": presentation.to_string(),
+            }
+        }),
+    );
+    crate::steps::when::send_mcp_request_through_transit_point(world, &agent_name, &transit_point, body).await;
+}
+
+#[then(expr = "MCP server {string} received the managed agent's presentation unchanged")]
+fn mcp_server_received_the_managed_agents_presentation_unchanged(
+    world: &mut SurfaceWorld,
+    server_name: String,
+) {
+    let sent = world
+        .sent_body
+        .as_ref()
+        .expect("the managed agent must have sent a request")["params"]["_meta"][MCP_AGENT_IDENTITY_CREDENTIAL_KEY]
+        .clone();
+    assert!(!sent.is_null(), "the request sent must carry a presentation");
+    let received = crate::steps::then::get_mcp_request_for_actor(world, &server_name).json_body()["params"]["_meta"]
+        [MCP_AGENT_IDENTITY_CREDENTIAL_KEY]
+        .clone();
+    assert_eq!(received, sent, "MCP server '{server_name}' must receive the presentation as it was sent");
+}
+
+#[then("the response says only that the MCP identity presentation is invalid")]
+fn response_says_only_the_mcp_identity_presentation_is_invalid(world: &mut SurfaceWorld) {
+    let expected = json!({
+        "type": "https://a2a-protocol.org/errors/proxy-error",
+        "title": "Unprocessable Entity",
+        "status": 422,
+        "detail": "Invalid MCP identity presentation"
+    });
+    assert_eq!(
+        crate::steps::then::get_response_body_value(world),
+        &expected,
+        "expected the MCP identity presentation refusal"
+    );
+}
+
 #[when("the caller sends a request with a presentation of a credential it issued itself")]
 async fn caller_sends_presentation_of_own_credential(world: &mut SurfaceWorld) {
-    let presentation = presentation_signer(world)
-        .present_own_credential()
-        .await;
-    send_presentation(world, presentation, vec![]).await;
+    let receiver = access_point_origin(world).await;
+    send_own_presentation_naming(world, Some(&receiver)).await;
 }
 
 #[when(
@@ -143,10 +449,35 @@ async fn caller_sends_presentation_of_own_credential_asserting_did(
     world: &mut SurfaceWorld,
     asserted_did: String,
 ) {
+    let receiver = access_point_origin(world).await;
     let presentation = presentation_signer(world)
-        .present_own_credential()
+        .present_own_credential_addressed_to(&receiver)
         .await;
     send_json_request_and_record(world, message_with_presentation(&asserted_did, &presentation), vec![]).await;
+}
+
+#[when("the caller sends a request with a presentation in a proof format the gateway does not accept")]
+async fn caller_sends_presentation_in_unkeyed_format(world: &mut SurfaceWorld) {
+    let receiver = access_point_origin(world).await;
+    let presentation = presentation_signer(world)
+        .present_own_credential_in_eddsa_2022_addressed_to(&receiver)
+        .await;
+    send_presentation(world, presentation, vec![]).await;
+}
+
+#[then(expr = "the gateway counts {int} presentation(s) refused at the Access Point for reason {string}")]
+async fn gateway_counts_access_point_refusals(
+    world: &mut SurfaceWorld,
+    expected: u64,
+    reason: String,
+) {
+    let exposition = crate::steps::then::scrape_prometheus(world).await;
+    let counted = crate::steps::then::sum_labeled_counter(
+        &exposition,
+        "agent_gateway_vp_presentation_refused_total",
+        &[("flow", "access_point"), ("reason", reason.as_str())],
+    );
+    assert_eq!(counted, expected, "agent_gateway_vp_presentation_refused_total for access_point {reason}");
 }
 
 #[given("the caller's DID document lists its key for assertions")]
@@ -158,9 +489,10 @@ async fn caller_lists_key_for_assertions_from_the_start(world: &mut SurfaceWorld
     "the caller sends a request to the surface with a valid API key and a presentation of a credential it issued itself"
 )]
 async fn caller_with_api_key_sends_presentation_of_own_credential(world: &mut SurfaceWorld) {
+    let receiver = access_point_origin(world).await;
     let header = crate::steps::when::build_valid_api_key_source_auth_header(world);
     let presentation = presentation_signer(world)
-        .present_own_credential()
+        .present_own_credential_addressed_to(&receiver)
         .await;
     send_presentation(world, presentation, vec![header]).await;
 }
@@ -183,8 +515,9 @@ async fn caller_sends_presentation_expiring_in(
     world: &mut SurfaceWorld,
     minutes: i64,
 ) {
+    let receiver = access_point_origin(world).await;
     let presentation = presentation_signer(world)
-        .present_own_credential_with(ProofTimes::ExpiresIn(chrono::Duration::minutes(minutes)))
+        .present_own_credential_with_receiver(ProofTimes::ExpiresIn(chrono::Duration::minutes(minutes)), &receiver)
         .await;
     send_presentation(world, presentation, vec![]).await;
 }
@@ -196,8 +529,88 @@ async fn caller_sends_presentation_created_ahead(
     world: &mut SurfaceWorld,
     minutes: i64,
 ) {
+    let receiver = access_point_origin(world).await;
     let presentation = presentation_signer(world)
-        .present_own_credential_with(ProofTimes::CreatedInWithoutExpiry(chrono::Duration::minutes(minutes)))
+        .present_own_credential_with_receiver(
+            ProofTimes::CreatedInWithoutExpiry(chrono::Duration::minutes(minutes)),
+            &receiver,
+        )
         .await;
     send_presentation(world, presentation, vec![]).await;
+}
+
+/// The receivers named in the proof `domain` of the presentation each request carried to the Target.
+fn presentation_domains_per_request(
+    world: &SurfaceWorld,
+    agent_name: &str,
+) -> Vec<Vec<String>> {
+    let target = crate::steps::then::get_observed_target_for_actor(world, agent_name, TargetActorKind::ManagedAgent);
+    let context = format!("managed agent '{agent_name}'");
+    crate::steps::then::get_observed_target_requests(target, &context)
+        .iter()
+        .map(|request| {
+            let binding = crate::steps::then::get_a2a_binding_extension(request, &context);
+            let presentation = crate::steps::then::decode_json_or_jwt(&binding["verifiablePresentation"]);
+            match presentation.pointer("/proof/domain") {
+                Some(Value::String(domain)) => vec![domain.clone()],
+                Some(Value::Array(domains)) => domains
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect(),
+                _ => Vec::new(),
+            }
+        })
+        .collect()
+}
+
+#[then(expr = "every presentation managed agent {string} received is addressed to it")]
+fn every_presentation_names_the_target_origin(
+    world: &mut SurfaceWorld,
+    agent_name: String,
+) {
+    let origin = world
+        .infra
+        .as_ref()
+        .expect("the gateway is running")
+        .mock
+        .url();
+    let domains = presentation_domains_per_request(world, &agent_name);
+    assert!(!domains.is_empty(), "managed agent '{agent_name}' received no request");
+    for (index, request_domains) in domains.iter().enumerate() {
+        assert_eq!(
+            request_domains,
+            &vec![origin.clone()],
+            "the presentation on request {} to '{agent_name}' should name only {origin}, got {request_domains:?}",
+            index + 1
+        );
+    }
+}
+
+#[then(expr = "the presentations managed agent {string} received are different")]
+fn the_presentations_received_are_different(
+    world: &mut SurfaceWorld,
+    agent_name: String,
+) {
+    let target = crate::steps::then::get_observed_target_for_actor(world, &agent_name, TargetActorKind::ManagedAgent);
+    let context = format!("managed agent '{agent_name}'");
+    let proofs: Vec<Value> = crate::steps::then::get_observed_target_requests(target, &context)
+        .iter()
+        .map(|request| {
+            let binding = crate::steps::then::get_a2a_binding_extension(request, &context);
+            let presentation = crate::steps::then::decode_json_or_jwt(&binding["verifiablePresentation"]);
+            presentation
+                .get("proof")
+                .cloned()
+                .unwrap_or_else(|| panic!("the presentation carries no proof: {presentation}"))
+        })
+        .collect();
+    assert!(proofs.len() >= 2, "{context} should receive at least 2 presentations, got {}", proofs.len());
+    for (index, proof) in proofs.iter().enumerate() {
+        assert!(
+            !proofs[..index].contains(proof),
+            "request {} to {context} repeats the proof of an earlier request: {proof}",
+            index + 1
+        );
+    }
 }

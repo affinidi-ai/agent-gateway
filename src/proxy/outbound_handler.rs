@@ -198,9 +198,6 @@ pub(crate) enum OutboundPipelineError {
     #[error("MCP request validation failed: {}", .0.message)]
     McpValidation(Box<crate::mcp::request_validation::McpRequestValidationError>),
 
-    #[error("Invalid MCP identity presentation")]
-    McpIdentityInvalid,
-
     #[error("MCP request body refused: {}", .0.reason())]
     McpBodyRefused(crate::mcp::tool_analyzer::BodyRefusal),
 
@@ -392,9 +389,7 @@ impl OutboundPipelineError {
         match self {
             Self::McpValidation(error) => error.status,
             Self::VariantRefused(refusal) => refusal.status(),
-            Self::McpIdentityInvalid | Self::McpBodyRefused(crate::mcp::tool_analyzer::BodyRefusal::Batch) => {
-                StatusCode::UNPROCESSABLE_ENTITY
-            }
+            Self::McpBodyRefused(crate::mcp::tool_analyzer::BodyRefusal::Batch) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::McpBodyRefused(_) => StatusCode::OK,
             Self::McpMetadata { response, .. } => {
                 if *response {
@@ -618,6 +613,14 @@ const _: () = {
 ///
 /// Each step method receives `&mut OutboundPipelineContext`.  A step that needs
 /// to short-circuit the pipeline returns `Err(response)`.
+/// The presentation of the agent a Transit Point signed into a request, kept
+/// until the request is forwarded.
+pub struct PendingVpInjection {
+    pub agent_did: String,
+    pub vp_jwt: String,
+    pub protocol: String,
+}
+
 pub struct OutboundPipelineContext {
     /// The original request from the protected agent (consumed after body extraction).
     pub request: Option<Request>,
@@ -651,6 +654,14 @@ pub struct OutboundPipelineContext {
     /// The grant by binding the request carries, so a vendor's `401` can be
     /// answered by a refresh and one retry.
     pub released_grant: Option<Box<ReleasedGrant>>,
+    /// The Connection Point DID of a `fabric://` destination's peer, read when
+    /// the presentation of the agent was signed for it; the forward goes to
+    /// that DID.
+    pub fabric_peer_did: Option<String>,
+    /// The presentation of the agent signed into the request, recorded as
+    /// `vp_injected` once every refusing step has passed and the request is
+    /// about to be forwarded.
+    pub pending_vp_injection: Option<PendingVpInjection>,
     /// The status a `proxy://` Transit Point's MCP Proxy's backend answered the
     /// last tool call sent with, which the proxy answers the agent as a tool
     /// result; `None` when no backend answered.
@@ -953,6 +964,8 @@ impl OutboundPipelineContext {
             delegated_meta_fields: Vec::new(),
             grant_destination: None,
             released_grant: None,
+            fabric_peer_did: None,
+            pending_vp_injection: None,
             proxy_backend_status: None,
             request_path,
             resolved_identity: ProtectedAgentIdentity::Anonymous,
@@ -1289,6 +1302,9 @@ async fn outbound_proxy_handler_in_request_scope(
     // [4] Agent Identity Resolution (extract + validate + issue_or_get_credential)
     step_resolve_agent_identity(&state, &mut ctx).await?;
 
+    // [4.5] A `fabric://` peer never receives the caller's own presentation
+    step_strip_caller_presentations(&mut ctx);
+
     // [5] Trusted Identity Injection (VP credential into outbound body)
     step_inject_trusted_identity(&state, &mut ctx).await?;
 
@@ -1341,6 +1357,9 @@ async fn outbound_proxy_handler_in_request_scope(
             return Err(error);
         }
     };
+    if request_reached_target(&ctx) {
+        step_record_vp_injected(&ctx);
+    }
     let upstream_response = step_answer_a_refused_grant(&state, &mut ctx, upstream_response).await?;
     if let Err(error) = refuse_a_compressed_answer(&ctx, &upstream_response) {
         step_record_metrics(&state, &ctx, false);
@@ -2709,18 +2728,6 @@ async fn step_extract_protocol_context_with_versions(
             &ctx.surface.surface_id,
             Some(&ctx.trace_id),
         ));
-        crate::protocols::extensions::verify_mcp_metadata_identity(
-            &body,
-            state.vc_issuer.as_ref(),
-            &untraced_audit_facts(ctx),
-            None,
-            None,
-        )
-        .await
-        .map_err(|error| {
-            warn!(request_id = %ctx.trace_id, error = %error, "Invalid MCP identity presentation");
-            OutboundPipelineError::McpIdentityInvalid
-        })?;
         if matches!(classification, crate::mcp::request_validation::McpRequestClassification::Modern(_)) {
             crate::mcp::modern_http::strip_protocol_session_headers(&mut ctx.original_headers);
         }
@@ -5241,6 +5248,22 @@ fn capture_workload_binding_caller(
     }
 }
 
+/// [4.5] Removes the agent presentations the caller put in a request bound for a
+/// `fabric://` destination, so the peer receives only the one this gateway
+/// signs for it in [5]. A body that is not JSON is forwarded as it is.
+fn step_strip_caller_presentations(ctx: &mut OutboundPipelineContext) {
+    if !ctx
+        .virtual_channel
+        .target_endpoint
+        .starts_with("fabric://")
+    {
+        return;
+    }
+    if let Some(body) = ctx.body_bytes.as_ref() {
+        ctx.body_bytes = Some(crate::proxy::handler::strip_caller_presentations_for_fabric(body));
+    }
+}
+
 /// [5] Trusted Identity Injection — removes the raw `agent-identity/v1` extension
 /// from the request body and inserts a signed `agent-identity-credential/v1`
 /// containing a VP (Verifiable Presentation) JWT issued by the gateway's
@@ -5338,7 +5361,16 @@ async fn step_inject_trusted_identity(
         &ctx.virtual_channel
             .target_endpoint,
     )
-    .await;
+    .await
+    .ok_or_else(|| {
+        OutboundPipelineError::IdentityInjectionFailed(format!(
+            "the destination {} names no receiver for the presentation",
+            loggable::url(
+                &ctx.virtual_channel
+                    .target_endpoint
+            )
+        ))
+    })?;
     let key_scope = crate::vta::key_directory::KeyScope::serving(
         &ctx.surface,
         ctx.active_variant_id
@@ -5347,6 +5379,11 @@ async fn step_inject_trusted_identity(
     let parsed_a2a = matches!(protocol, ChannelProtocol::A2a | ChannelProtocol::Ap2)
         .then(|| serde_json::from_slice::<serde_json::Value>(body).ok())
         .flatten();
+    let fabric_peer_did = ctx
+        .virtual_channel
+        .target_endpoint
+        .starts_with("fabric://")
+        .then(|| target_domain.clone());
     let injected_vp_jwt: Option<String> = match protocol {
         ChannelProtocol::A2a | ChannelProtocol::Ap2
             if parsed_a2a
@@ -5372,7 +5409,7 @@ async fn step_inject_trusted_identity(
                 workload_binding,
                 vc_issuer,
                 channel_name,
-                target_domain.as_deref(),
+                Some(target_domain.as_str()),
                 &key_scope,
             )
             .await
@@ -5411,7 +5448,7 @@ async fn step_inject_trusted_identity(
                 &protected_meta_field,
                 protected_strip_raw,
                 ctx.mcp_metadata_context,
-                target_domain.as_deref(),
+                Some(target_domain.as_str()),
                 &key_scope,
             )
             .await
@@ -5429,37 +5466,67 @@ async fn step_inject_trusted_identity(
         }
         _ => unreachable!("unsupported protocols filtered above"),
     };
+    ctx.fabric_peer_did = fabric_peer_did;
 
-    // Audit the transit-point VP injection so the MA→TP identity binding is
-    // recorded on this (producing) gateway, mirroring the direct/`fabric://`
-    // injection sites in `proxy::handler`. The receiving gateway separately
-    // audits the same VP on extraction.
+    // The MA→TP identity binding is audited on this (producing) gateway by
+    // `step_record_vp_injected`, once the Target has answered. The receiving
+    // gateway separately audits the same VP on extraction.
     if let Some(vp_jwt) = injected_vp_jwt {
-        crate::delegation_vault::audit::emit("vp_injected", || {
-            crate::delegation_vault::audit::vp_injected_event(crate::delegation_vault::audit::VpInjection {
-                agent_did: Some(did.as_str()),
-                user_hash: None,
-                surface_id: Some(
-                    ctx.surface
-                        .surface_id
-                        .as_str(),
-                ),
-                channel_name,
-                target_endpoint: &ctx
-                    .virtual_channel
-                    .target_endpoint,
-                protocol: &format!("{:?}", protocol).to_lowercase(),
-                mcp_tool_name: None,
-                vp_jwt: &vp_jwt,
-                trace_id: Some(&ctx.trace_id),
-                detail: "transit_point".to_string(),
-                caller: outbound_caller(ctx),
-                via_fabric: true,
-            })
+        ctx.pending_vp_injection = Some(PendingVpInjection {
+            agent_did: did.clone(),
+            vp_jwt,
+            protocol: format!("{:?}", protocol).to_lowercase(),
         });
     }
 
     Ok(())
+}
+
+/// Whether the forward step sent the request to its target and got an answer.
+/// A `proxy://` Transit Point answers some requests itself (a wrong method, an
+/// invalid request, a notification), which sends nothing.
+fn request_reached_target(ctx: &OutboundPipelineContext) -> bool {
+    crate::mcp_proxies::types::endpoint_proxy_id(
+        &ctx.virtual_channel
+            .target_endpoint,
+    )
+    .is_none()
+        || ctx
+            .proxy_backend_status
+            .is_some()
+}
+
+/// Audits the presentation a Transit Point signed into the request as
+/// `vp_injected`, mirroring the direct and `fabric://` injection sites in
+/// `proxy::handler`. It runs once the Target has answered the forwarded
+/// request, so a request a trust check, a policy or tool gating refused, or
+/// that never went out, leaves no record of a presentation that never left.
+fn step_record_vp_injected(ctx: &OutboundPipelineContext) {
+    let Some(pending) = &ctx.pending_vp_injection else {
+        return;
+    };
+    crate::delegation_vault::audit::emit("vp_injected", || {
+        crate::delegation_vault::audit::vp_injected_event(crate::delegation_vault::audit::VpInjection {
+            agent_did: Some(pending.agent_did.as_str()),
+            user_hash: None,
+            surface_id: Some(
+                ctx.surface
+                    .surface_id
+                    .as_str(),
+            ),
+            channel_name: ctx.surface.name.as_str(),
+            target_endpoint: &ctx
+                .virtual_channel
+                .target_endpoint,
+            protocol: &pending.protocol,
+            mcp_tool_name: None,
+            vp_jwt: &pending.vp_jwt,
+            trace_id: Some(&ctx.trace_id),
+            detail: "transit_point".to_string(),
+            caller: outbound_caller(ctx),
+            via_fabric: true,
+        })
+    });
 }
 
 /// Prepares the delegated credentials of a `2026-07-28` MCP request, and ends
@@ -7416,6 +7483,7 @@ async fn step_forward_request_fabric(
                     .clone()
                     .unwrap_or_default(),
                 trace_id: uuid::Uuid::parse_str(&ctx.trace_id).unwrap_or_else(|_| uuid::Uuid::new_v4()),
+                peer_did: ctx.fabric_peer_did.as_deref(),
             },
         )
         .await
@@ -7456,6 +7524,7 @@ async fn step_forward_request_fabric(
             trace_id: &ctx.trace_id,
             log_label: &ctx.surface.name,
             extra_body: transit_fabric_extra_body(ctx),
+            peer_did: ctx.fabric_peer_did.as_deref(),
         },
     )
     .await
@@ -8213,9 +8282,9 @@ impl TransitAnswerCheck {
 
     /// The check with the Fabric listener and the Connection Point DID this
     /// gateway sends to the destination's gateway from, which the answer's
-    /// presentation must name when it names a recipient. Without that
-    /// listener the connection's issuers are unknown, so a presentation is
-    /// refused as untrusted rather than accepted for any recipient.
+    /// presentation must name. Without that listener the connection's issuers
+    /// are unknown, so a presentation is refused as untrusted before the
+    /// recipient is compared, and the empty recipient never matches a DID.
     async fn over_connection(
         mut self,
         state: &OutboundProxyState,
@@ -8261,7 +8330,10 @@ impl TransitAnswerCheck {
             gateway_id: &self.gateway_id,
             destination: Some(&self.destination),
             protocol: self.protocol.clone(),
-            recipient_did: self.recipient_did.as_deref(),
+            recipient_did: self
+                .recipient_did
+                .as_deref()
+                .unwrap_or_default(),
             facts: &facts,
             caller: self.caller.clone(),
         })
@@ -8769,7 +8841,9 @@ fn modern_fabric_failure(
         FabricForwardError::RemoteLegacyOnly => OutboundPipelineError::McpValidation(
             crate::mcp::request_validation::McpRequestValidationError::legacy_only(request_id),
         ),
-        FabricForwardError::CapacityReached => OutboundPipelineError::UpstreamCapacityReached(request_id),
+        FabricForwardError::CapacityReached | FabricForwardError::LocalCapacityReached => {
+            OutboundPipelineError::UpstreamCapacityReached(request_id)
+        }
         _ => OutboundPipelineError::UpstreamConnectionFailed("Modern Fabric transport is unavailable".to_string()),
     }
 }
@@ -8790,6 +8864,10 @@ mod tests {
         ));
         assert!(matches!(
             modern_fabric_failure(FabricForwardError::StreamingUnavailable, Some(json!("request-1"))),
+            OutboundPipelineError::UpstreamConnectionFailed(_)
+        ));
+        assert!(matches!(
+            modern_fabric_failure(FabricForwardError::GatewayDidNotFound("gw".into()), None),
             OutboundPipelineError::UpstreamConnectionFailed(_)
         ));
         assert!(matches!(
@@ -9098,6 +9176,8 @@ mod tests {
             delegated_meta_fields: Vec::new(),
             grant_destination: None,
             released_grant: None,
+            fabric_peer_did: None,
+            pending_vp_injection: None,
             proxy_backend_status: None,
             request_path: "/outbound/surfaces/order/partner-a/message/send".to_string(),
             resolved_identity: ProtectedAgentIdentity::Anonymous,
@@ -12418,7 +12498,7 @@ mod tests {
                 .method("POST")
                 .uri(path)
                 .header("content-type", "application/json")
-                .body(axum::body::Body::from(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string()))
+                .body(axum::body::Body::from(vec![b' '; 2 * 1024 * 1024]))
                 .unwrap();
             let (_, events) = crate::audit::producer::capture(Box::pin(outbound_proxy_handler_with_mcp_versions(
                 "127.0.0.1:12345"
@@ -13652,25 +13732,36 @@ mod tests {
         assert_eq!(ctx.original_headers["mcp-method"], "tools/list");
     }
 
-    /// A caller cannot present an Affinidi identity credential the gateway did
-    /// not issue: the Transit Point refuses it with 422 before forwarding.
+    /// An MCP Transit Point is not the receiver of its caller's presentation:
+    /// it checks none and passes it on for the destination to verify.
     #[tokio::test]
-    async fn test_step_extract_protocol_context_rejects_a_spoofed_identity_credential() {
+    async fn test_step_extract_protocol_context_passes_a_caller_presentation_on_unchecked() {
         let state = test_outbound_state();
         let mut ctx = test_pipeline_context();
         Arc::make_mut(&mut ctx.surface)
             .access_point
             .protocol = crate::config::agent_surface::SurfaceProtocol::Mcp;
         ctx.virtual_channel.protocol = crate::config::agent_surface::TransitProtocol::Mcp;
-        let body = json!({"jsonrpc": "2.0", "id": "spoofed", "method": "tools/list", "params": {"_meta": {
-            "io.affinidi.fabric/agent-identity-credential": {"did": "did:example:spoofed"}
+        let body = json!({"jsonrpc": "2.0", "id": "unchecked", "method": "tools/list", "params": {"_meta": {
+            "io.affinidi.fabric/agent-identity-credential": {"did": "did:example:unchecked", "verifiablePresentation": "not-a-presentation"}
         }}});
         ctx.request = Some(axum::http::Request::new(axum::body::Body::from(body.to_string())));
-        let result = step_extract_protocol_context(&state, &mut ctx).await;
-        let Err(error @ OutboundPipelineError::McpIdentityInvalid) = result else {
-            panic!("a spoofed identity credential must be refused: {result:?}");
-        };
-        assert_eq!(error.status_code(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        step_extract_protocol_context(&state, &mut ctx)
+            .await
+            .expect("a caller presentation is not checked at the Transit Point");
+
+        let sent: serde_json::Value = serde_json::from_slice(
+            ctx.body_bytes
+                .as_ref()
+                .expect("the request body is kept"),
+        )
+        .unwrap();
+        assert_eq!(
+            sent["params"]["_meta"]["io.affinidi.fabric/agent-identity-credential"]["verifiablePresentation"],
+            "not-a-presentation",
+            "the caller's presentation is passed on unchanged: {sent}"
+        );
     }
 
     #[tokio::test]
@@ -15520,6 +15611,42 @@ mod tests {
         );
     }
 
+    /// A Transit Point destination with no receiver to name, a `fabric://`
+    /// peer this gateway cannot resolve or a scheme other than `http`,
+    /// `https`, `fabric://` and `proxy://`, gets no presentation: the request
+    /// is answered `500` and nothing is signed into it.
+    #[tokio::test]
+    async fn a_destination_that_names_no_receiver_is_answered_500_without_a_presentation() {
+        let (vc_issuer, _issuer_dir) = crate::identity::test_helpers::test_vc_issuer().await;
+        let vc_issuer = Arc::new(vc_issuer);
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"role":"user","messageId":"m-1","parts":[{"kind":"text","text":"hi"}]}}}"#;
+        for destination in ["fabric://unknown-gateway/surface-1", "ws://destination.example/agent"] {
+            let mut state = test_outbound_state();
+            state.vc_issuer = Some(vc_issuer.clone());
+            let mut ctx = test_pipeline_context();
+            ctx.protocol = Some(ChannelProtocol::A2a);
+            ctx.body_bytes = Some(Bytes::from(body));
+            ctx.virtual_channel
+                .target_endpoint = destination.to_string();
+            ctx.resolved_identity = ProtectedAgentIdentity::Managed {
+                did: "did:web:managed.example".to_string(),
+                identity_fields: std::collections::HashMap::new(),
+            };
+
+            let err = step_inject_trusted_identity(&state, &mut ctx)
+                .await
+                .expect_err("a destination that names no receiver is refused");
+
+            assert!(matches!(err, OutboundPipelineError::IdentityInjectionFailed(_)), "{destination}: {err:?}");
+            assert_eq!(err.status_code(), StatusCode::INTERNAL_SERVER_ERROR, "{destination}");
+            assert_eq!(
+                ctx.body_bytes.as_deref(),
+                Some(body.as_bytes()),
+                "{destination}: nothing is signed into the request"
+            );
+        }
+    }
+
     /// A TRQP client whose listed trust registries recognise every agent and
     /// whose others answer `recognized: false`. Records the entity each query
     /// asks about.
@@ -15910,6 +16037,17 @@ mod tests {
             crate::audit::producer::capture(async { step_inject_trusted_identity(&state, &mut ctx).await }).await;
 
         assert!(result.is_ok(), "expected Ok, got: {result:?}");
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event.event, crate::delegation_vault::audit::DelegationAuditAction::VpInjected)),
+            "signing the presentation records nothing before the request is forwarded"
+        );
+        assert!(
+            ctx.pending_vp_injection
+                .is_some()
+        );
+        let (_, events) = crate::audit::producer::capture(async { step_record_vp_injected(&ctx) }).await;
         let injected: Vec<_> = events
             .iter()
             .filter(|event| matches!(event.event, crate::delegation_vault::audit::DelegationAuditAction::VpInjected))
@@ -16028,6 +16166,444 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A request of `protocol` through a Transit Point to `destination`, with
+    /// the presentation of the agent signed into it, or the error injection
+    /// fails with.
+    async fn transit_point_presenting_the_agent(
+        state: &OutboundProxyState,
+        destination: &str,
+        protocol: ChannelProtocol,
+    ) -> Result<OutboundPipelineContext, OutboundPipelineError> {
+        let mut ctx = test_pipeline_context();
+        Arc::make_mut(&mut ctx.surface)
+            .identity_slots
+            .protected = Some(crate::source_auth::ManagedIdentityConfig::PayloadExtraction(
+            crate::source_auth::models::PayloadExtractionConfig {
+                extension_uri: None,
+                meta_field: "agentIdentity".to_string(),
+                fields: Vec::new(),
+                json_schema: None,
+                extension_rules: None,
+                strip_raw_meta: false,
+            },
+        ));
+        ctx.virtual_channel
+            .target_endpoint = destination.to_string();
+        ctx.protocol = Some(protocol.clone());
+        let body = match protocol {
+            ChannelProtocol::Mcp => json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "echo", "_meta": { "agentIdentity": { "cloudProvider": "local", "model": "gpt-4" } } }
+            }),
+            _ => json!({
+                "jsonrpc": "2.0",
+                "method": "message/send",
+                "params": { "message": { "metadata": {
+                    "https://fabric.affinidi.io/extensions/agent-identity/v1": { "cloudProvider": "local", "model": "gpt-4" }
+                }}}
+            }),
+        };
+        ctx.body_bytes = Some(Bytes::from(serde_json::to_vec(&body).unwrap()));
+        step_resolve_agent_identity(state, &mut ctx)
+            .await
+            .unwrap();
+        step_inject_trusted_identity(state, &mut ctx).await?;
+        Ok(ctx)
+    }
+
+    /// A `fabric://` Transit Point sends its request to the peer DID its
+    /// presentation names, read once: the peer's record changing after the
+    /// presentation is signed does not send it elsewhere.
+    #[tokio::test]
+    async fn a_fabric_transit_point_sends_to_the_peer_its_presentation_names() {
+        let root = tempfile::tempdir().unwrap();
+        let peer_did = format!("did:example:transit-peer-{}", uuid::Uuid::new_v4());
+        let mut peer = crate::gateways::types::Gateway::new(
+            "Peer".into(),
+            String::new(),
+            peer_did.clone(),
+            crate::gateways::types::GatewayType::Remote,
+        );
+        let gateways = Arc::new(
+            crate::gateways::FileSystemGatewayStore::new(root.path().join("gateways"), None)
+                .await
+                .unwrap(),
+        );
+        crate::gateways::GatewayStore::create(gateways.as_ref(), &peer)
+            .await
+            .unwrap();
+        let (manager, _manager_issuer_dir) = crate::gateways::test_helpers::test_listener_manager(root.path()).await;
+        let manager = manager.with_gateway_store(gateways.clone());
+        let mut listener = crate::gateways::test_helpers::test_listener("transit-fabric").await;
+        listener.gateway_id = peer.id.clone();
+        manager
+            .register_test_listener(listener)
+            .await;
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = sent.clone();
+        crate::comm::didcomm::client::test_send_hook::install(&peer_did, move |request| {
+            recorded
+                .lock()
+                .unwrap()
+                .push(request.body.clone());
+        });
+        let (vc_issuer, _temp_dir) = crate::identity::test_helpers::test_vc_issuer().await;
+        let mut state = test_outbound_state();
+        state.vc_issuer = Some(Arc::new(vc_issuer));
+        state.listener_manager = Arc::new(tokio::sync::RwLock::new(Some(Arc::new(manager))));
+        let mut ctx = transit_point_presenting_the_agent(
+            &state,
+            &format!("fabric://{}/partner-surface", peer.id),
+            ChannelProtocol::A2a,
+        )
+        .await
+        .unwrap();
+        ctx.virtual_channel.networking = Some(serde_json::from_value(json!({"timeout": {"request_secs": 1}})).unwrap());
+        peer.did = format!("did:example:moved-{}", uuid::Uuid::new_v4());
+        crate::gateways::GatewayStore::update(gateways.as_ref(), &peer)
+            .await
+            .unwrap();
+
+        let _unanswered = step_forward_request(&state, &mut ctx).await;
+
+        crate::comm::didcomm::client::test_send_hook::uninstall(&peer_did);
+        let sent = sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1, "the request goes to the peer DID the presentation names");
+        assert_eq!(crate::identity::test_helpers::presentation_domains(&sent[0]["body"]), vec![Some(peer_did)]);
+    }
+
+    /// A Transit Point request of `protocol` to `destination` carrying
+    /// `body`, with the managed agent's presentation signed into it when
+    /// `inject_vp` is on, run through the steps that read and write the identity
+    /// the request carries.
+    async fn transit_point_request(
+        state: &OutboundProxyState,
+        destination: &str,
+        protocol: ChannelProtocol,
+        body: serde_json::Value,
+        inject_vp: bool,
+    ) -> OutboundPipelineContext {
+        let mut ctx = test_pipeline_context();
+        Arc::make_mut(&mut ctx.surface)
+            .identity_slots
+            .protected = Some(crate::source_auth::ManagedIdentityConfig::PayloadExtraction(
+            crate::source_auth::models::PayloadExtractionConfig {
+                extension_uri: None,
+                meta_field: "agentIdentity".to_string(),
+                fields: Vec::new(),
+                json_schema: None,
+                extension_rules: None,
+                strip_raw_meta: false,
+            },
+        ));
+        ctx.virtual_channel
+            .identity_injection
+            .inject_vp = inject_vp;
+        ctx.virtual_channel
+            .target_endpoint = destination.to_string();
+        ctx.protocol = Some(protocol);
+        ctx.body_bytes = Some(Bytes::from(serde_json::to_vec(&body).unwrap()));
+        step_resolve_agent_identity(state, &mut ctx)
+            .await
+            .unwrap();
+        step_strip_caller_presentations(&mut ctx);
+        step_inject_trusted_identity(state, &mut ctx)
+            .await
+            .unwrap();
+        ctx
+    }
+
+    fn transit_body_of(ctx: &OutboundPipelineContext) -> serde_json::Value {
+        serde_json::from_slice(
+            ctx.body_bytes
+                .as_ref()
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    const CALLER_BINDING: &str = crate::config::AFFINIDI_AGENT_IDENTITY_BINDING_EXTENSION;
+    const CALLER_CREDENTIAL: &str = crate::config::AFFINIDI_AGENT_IDENTITY_CREDENTIAL_EXTENSION;
+
+    fn a2a_body_with_caller_presentations() -> serde_json::Value {
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "message/send",
+            "params": { "message": { "extensions": [CALLER_BINDING, CALLER_CREDENTIAL], "metadata": {
+                CALLER_BINDING: {"verifiablePresentation": "caller-binding-presentation"},
+                CALLER_CREDENTIAL: {"verifiablePresentation": "caller-credential-presentation"},
+                "x-other": {"kept": true}
+            }}}
+        })
+    }
+
+    fn mcp_body_with_caller_presentations() -> serde_json::Value {
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "echo", "_meta": {
+                crate::config::MCP_AGENT_IDENTITY_BINDING_KEY: {"verifiablePresentation": "caller-binding-presentation"},
+                CALLER_CREDENTIAL: {"verifiablePresentation": "caller-credential-presentation"},
+                "x-other": {"kept": true}
+            }}
+        })
+    }
+
+    #[tokio::test]
+    async fn a_fabric_transit_point_with_inject_vp_off_sends_no_caller_presentation() {
+        let state = test_outbound_state();
+        for (protocol, body) in [
+            (ChannelProtocol::A2a, a2a_body_with_caller_presentations()),
+            (ChannelProtocol::Mcp, mcp_body_with_caller_presentations()),
+        ] {
+            let ctx = transit_point_request(&state, "fabric://peer/surface", protocol, body, false).await;
+
+            let sent = transit_body_of(&ctx);
+            assert!(
+                !sent
+                    .to_string()
+                    .contains("caller-"),
+                "{sent}"
+            );
+            let metadata = sent["params"]["message"]["metadata"]
+                .as_object()
+                .or_else(|| sent["params"]["_meta"].as_object())
+                .unwrap();
+            assert_eq!(metadata.get("x-other"), Some(&json!({"kept": true})), "{sent}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fabric_transit_point_without_a_caller_presentation_sends_the_body_as_it_is() {
+        let state = test_outbound_state();
+        let body = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "message/send",
+            "params": { "message": { "metadata": {"x-other": {"kept": true}} } }
+        });
+
+        let ctx =
+            transit_point_request(&state, "fabric://peer/surface", ChannelProtocol::A2a, body.clone(), false).await;
+
+        assert_eq!(transit_body_of(&ctx), body);
+    }
+
+    #[tokio::test]
+    async fn a_transit_point_to_a_destination_that_is_not_fabric_leaves_the_body_alone() {
+        let state = test_outbound_state();
+        let body = a2a_body_with_caller_presentations();
+
+        let ctx =
+            transit_point_request(&state, "https://partner.example/a2a", ChannelProtocol::A2a, body.clone(), false)
+                .await;
+
+        assert_eq!(transit_body_of(&ctx), body);
+    }
+
+    /// A Transit Point's state with a connected Fabric peer, and every
+    /// ForwardRequest body the peer is sent.
+    struct FabricTransit {
+        state: OutboundProxyState,
+        peer_id: String,
+        peer_did: String,
+        sent: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        _dirs: (tempfile::TempDir, tempfile::TempDir, tempfile::TempDir),
+    }
+
+    impl Drop for FabricTransit {
+        fn drop(&mut self) {
+            crate::comm::didcomm::client::test_send_hook::uninstall(&self.peer_did);
+        }
+    }
+
+    async fn fabric_transit(listener: &str) -> FabricTransit {
+        let root = tempfile::tempdir().unwrap();
+        let peer_did = format!("did:example:transit-peer-{}", uuid::Uuid::new_v4());
+        let peer = crate::gateways::types::Gateway::new(
+            "Peer".into(),
+            String::new(),
+            peer_did.clone(),
+            crate::gateways::types::GatewayType::Remote,
+        );
+        let gateways = Arc::new(
+            crate::gateways::FileSystemGatewayStore::new(root.path().join("gateways"), None)
+                .await
+                .unwrap(),
+        );
+        crate::gateways::GatewayStore::create(gateways.as_ref(), &peer)
+            .await
+            .unwrap();
+        let (manager, manager_issuer_dir) = crate::gateways::test_helpers::test_listener_manager(root.path()).await;
+        let manager = manager.with_gateway_store(gateways);
+        let mut registered = crate::gateways::test_helpers::test_listener(listener).await;
+        registered.gateway_id = peer.id.clone();
+        manager
+            .register_test_listener(registered)
+            .await;
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = sent.clone();
+        crate::comm::didcomm::client::test_send_hook::install(&peer_did, move |request| {
+            recorded
+                .lock()
+                .unwrap()
+                .push(request.body.clone());
+        });
+        let (vc_issuer, issuer_dir) = crate::identity::test_helpers::test_vc_issuer().await;
+        let mut state = test_outbound_state();
+        state.vc_issuer = Some(Arc::new(vc_issuer));
+        state.listener_manager = Arc::new(tokio::sync::RwLock::new(Some(Arc::new(manager))));
+        FabricTransit {
+            state,
+            peer_id: peer.id,
+            peer_did,
+            sent,
+            _dirs: (root, manager_issuer_dir, issuer_dir),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fabric_transit_point_with_inject_vp_on_sends_only_its_own_presentation_to_the_peer() {
+        let fabric = fabric_transit("transit-fabric-strip").await;
+
+        for (protocol, mut body) in [
+            (ChannelProtocol::A2a, a2a_body_with_caller_presentations()),
+            (ChannelProtocol::Mcp, mcp_body_with_caller_presentations()),
+        ] {
+            let identity = json!({"cloudProvider": "local", "model": "gpt-4"});
+            match protocol {
+                ChannelProtocol::Mcp => {
+                    body["params"]["_meta"]["agentIdentity"] = identity;
+                }
+                _ => {
+                    body["params"]["message"]["metadata"]["https://fabric.affinidi.io/extensions/agent-identity/v1"] =
+                        identity;
+                }
+            }
+            let ctx = transit_point_request(
+                &fabric.state,
+                &format!("fabric://{}/partner-surface", fabric.peer_id),
+                protocol,
+                body,
+                true,
+            )
+            .await;
+
+            let sent = transit_body_of(&ctx);
+            assert!(
+                !sent
+                    .to_string()
+                    .contains("caller-"),
+                "{sent}"
+            );
+            assert_eq!(crate::identity::test_helpers::presentation_domains(&sent), vec![Some(fabric.peer_did.clone())]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fabric_transit_point_forwards_a_body_that_is_not_json_as_it_is() {
+        let mut ctx = test_pipeline_context();
+        ctx.virtual_channel
+            .target_endpoint = "fabric://peer/surface".to_string();
+        ctx.body_bytes = Some(Bytes::from_static(b"not json: caller-presentation"));
+
+        step_strip_caller_presentations(&mut ctx);
+
+        assert_eq!(ctx.body_bytes, Some(Bytes::from_static(b"not json: caller-presentation")));
+    }
+
+    #[tokio::test]
+    async fn a_fabric_transit_point_strips_every_request_of_a_batch() {
+        let state = test_outbound_state();
+        let batch = json!([a2a_body_with_caller_presentations(), a2a_body_with_caller_presentations()]);
+
+        let ctx = transit_point_request(&state, "fabric://peer/surface", ChannelProtocol::A2a, batch, false).await;
+
+        let sent = transit_body_of(&ctx);
+        assert_eq!(sent.as_array().map(Vec::len), Some(2), "{sent}");
+        assert!(
+            !sent
+                .to_string()
+                .contains("caller-"),
+            "{sent}"
+        );
+        assert_eq!(sent[1]["params"]["message"]["metadata"]["x-other"], json!({"kept": true}), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn a_fabric_transit_point_strips_a_presentation_in_the_other_protocols_carrier() {
+        let state = test_outbound_state();
+
+        let ctx = transit_point_request(
+            &state,
+            "fabric://peer/surface",
+            ChannelProtocol::Mcp,
+            a2a_body_with_caller_presentations(),
+            false,
+        )
+        .await;
+
+        let sent = transit_body_of(&ctx);
+        assert!(
+            !sent
+                .to_string()
+                .contains("caller-"),
+            "{sent}"
+        );
+        assert_eq!(sent["params"]["message"]["metadata"]["x-other"], json!({"kept": true}), "{sent}");
+    }
+
+    /// The whole outbound pipeline, not one step, strips the caller's
+    /// presentations from a request on its way to a Fabric peer.
+    #[tokio::test]
+    async fn the_outbound_pipeline_sends_a_fabric_peer_no_caller_presentation() {
+        let fabric = fabric_transit("transit-fabric-pipeline").await;
+        let surface: crate::config::agent_surface::AgentSurface = serde_json::from_value(json!({
+            "surface_id": "fabric-surface", "name": "Fabric surface",
+            "access_point": {"listen_address": "https://gateway.example", "route": "/a2a", "protocol": "a2a"},
+            "target": {"endpoint": "http://127.0.0.1:1"},
+            "transit": {"points": [{"alias": "partner", "protocol": "a2a",
+                "require_transit_token": false,
+                "allow_unauthenticated_callers": true,
+                "networking": {"timeout": {"request_secs": 1}},
+                "target_endpoint": format!("fabric://{}/peer-surface", fabric.peer_id)}]}
+        }))
+        .unwrap();
+        let state = fabric.state.clone();
+        state
+            .channel_state
+            .write()
+            .unwrap()
+            .surface = Arc::new(surface);
+        let request = Request::builder()
+            .method("POST")
+            .uri("/outbound/a2a/partner")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(a2a_body_with_caller_presentations().to_string()))
+            .unwrap();
+
+        let _unanswered = Box::pin(outbound_proxy_handler_with_mcp_versions(
+            "127.0.0.1:12345"
+                .parse()
+                .unwrap(),
+            state,
+            request,
+            crate::mcp::request_validation::MODERN_CAPABLE_POLICY,
+        ))
+        .await;
+
+        let sent = fabric
+            .sent
+            .lock()
+            .unwrap()
+            .clone();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(
+            !sent[0]["body"]
+                .to_string()
+                .contains("caller-"),
+            "{}",
+            sent[0]
+        );
+        assert_eq!(sent[0]["body"]["params"]["message"]["metadata"]["x-other"], json!({"kept": true}), "{}", sent[0]);
     }
 
     // ── step_collect_trust_context ─────────────────────────────────────────
@@ -26413,6 +26989,77 @@ mod tests {
         ctx.virtual_channel
             .response_policy = None;
         (state, ctx, issuer_dir, gateway_id)
+    }
+
+    fn refused_answer_identity(
+        result: Result<Response, OutboundPipelineError>
+    ) -> crate::proxy::fabric_identity::AnswerIdentityRefusal {
+        match result {
+            Err(OutboundPipelineError::AnswerIdentityRefused(refusal)) => refusal,
+            Err(other) => panic!("expected the answer's identity to be refused, got {other}"),
+            Ok(response) => panic!("expected the answer's identity to be refused, got {}", response.status()),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fabric_transit_point_answer_presentation_is_accepted_once() {
+        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to(THIS_CONNECTION_POINT).await;
+        let root = tempfile::tempdir().unwrap();
+        let (state, mut ctx, _issuer_dir) = transit_over_vouching_connection(&signed, root.path()).await;
+        let answer = || UpstreamResponse::Fabric {
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            body: a2a_answer_presenting(&signed.presentation),
+        };
+
+        let first = step_process_response(&state, &mut ctx, answer()).await;
+        let second = step_process_response(&state, &mut ctx, answer()).await;
+
+        assert_eq!(
+            first
+                .expect("the first answer is passed on")
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(refused_answer_identity(second), crate::proxy::fabric_identity::AnswerIdentityRefusal::Replayed);
+    }
+
+    #[tokio::test]
+    async fn a_fabric_transit_point_answer_naming_no_connection_point_is_refused() {
+        let label = format!("{}transit", crate::identity::vp_domain::VP_DOMAIN_LABEL_PREFIX);
+        for (case, signed) in [
+            ("no domain", crate::identity::test_helpers::signed_agent_presentation().await),
+            ("label", crate::identity::test_helpers::signed_agent_presentation_bound_to(&label).await),
+            (
+                "audit only",
+                crate::identity::test_helpers::signed_agent_presentation_bound_to(
+                    crate::identity::vc_issuer::AUDIT_ONLY_VP_DOMAIN,
+                )
+                .await,
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let (state, mut ctx, _issuer_dir) = transit_over_vouching_connection(&signed, root.path()).await;
+
+            let result = step_process_response(
+                &state,
+                &mut ctx,
+                UpstreamResponse::Fabric {
+                    status: StatusCode::OK,
+                    headers: HeaderMap::new(),
+                    body: a2a_answer_presenting(&signed.presentation),
+                },
+            )
+            .await;
+
+            assert!(
+                matches!(
+                    refused_answer_identity(result),
+                    crate::proxy::fabric_identity::AnswerIdentityRefusal::Invalid(_)
+                ),
+                "{case}"
+            );
+        }
     }
 
     #[tokio::test]

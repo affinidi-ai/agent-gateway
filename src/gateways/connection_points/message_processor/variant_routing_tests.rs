@@ -130,6 +130,10 @@ impl Receiver {
             },
         )
         .with_context("agent_surface_storage_path", json!(self.storage_path))
+        .with_context(
+            crate::gateways::connection_points::message_processor::CONNECTION_POINT_DID_CONTEXT_KEY,
+            json!("did:web:receiver.example"),
+        )
     }
 
     /// Processes `message` and returns the `ForwardResponse` status with every

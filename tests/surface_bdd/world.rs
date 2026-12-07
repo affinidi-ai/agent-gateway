@@ -218,6 +218,9 @@ pub struct SurfaceWorld {
     pub dashboard_sessions: HashMap<String, String>,
     /// The caller that signs the presentations the scenario sends.
     pub presentation_signer: Option<PresentationSigner>,
+    /// The presentation the Given step that sends one has the gateway accept, kept so it can be
+    /// sent again.
+    pub sent_presentation: Option<serde_json::Value>,
     /// The passkeys console users registered in the scenario, by username.
     pub passkeys: HashMap<String, SoftPasskey>,
     /// The passkey sign-in started last and not yet finished.
@@ -344,6 +347,7 @@ impl SurfaceWorld {
             dashboard_op: None,
             dashboard_sessions: HashMap::new(),
             presentation_signer: None,
+            sent_presentation: None,
             passkeys: HashMap::new(),
             started_sign_in: None,
             sign_in_challenge_credentials: Vec::new(),

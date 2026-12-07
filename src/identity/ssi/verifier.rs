@@ -41,7 +41,15 @@ pub struct VpVerificationResult {
     /// array of strings), empty when it names none.
     pub domains: Vec<String>,
     pub challenge: Option<String>,
+    /// The replay key of each holder proof, `None` for one in a format that
+    /// has none.
+    pub replay_keys: Vec<Option<super::vp_replay::VpReplayKey>>,
 }
+
+/// A presentation refused for its proof's `created` or `expires`.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct VpLifetimeRefusal(String);
 
 #[async_trait]
 pub trait Verifier: Send + Sync {
@@ -250,7 +258,9 @@ fn verify_vc_lifetime(vc: &Value) -> Result<()> {
     Ok(())
 }
 
-const VP_CLOCK_SKEW_SECONDS: i64 = 120;
+/// How far a VP proof's `created` may be ahead of this gateway's clock, and how far its `expires`
+/// may run past the VP lifetime from now.
+pub(crate) const VP_CLOCK_SKEW_SECONDS: i64 = 120;
 
 fn proof_domains(proof: &Value) -> Result<Vec<String>> {
     match proof.get("domain") {
@@ -269,6 +279,34 @@ fn proof_domains(proof: &Value) -> Result<Vec<String>> {
     }
 }
 
+/// Refuses a later proof whose `domain` names other receivers than the holder
+/// proof's `holder_domains`, in any order: [`crate::identity::VpDomainRefusal::Missing`]
+/// when it names none, `Label` when it names a label, `Wrong` otherwise.
+fn check_same_receivers(
+    holder_domains: &[String],
+    domains: &[String],
+) -> Result<()> {
+    let holder_receivers: std::collections::BTreeSet<&String> = holder_domains
+        .iter()
+        .collect();
+    if holder_receivers == domains.iter().collect() {
+        return Ok(());
+    }
+    let refusal = if domains.is_empty() {
+        crate::identity::VpDomainRefusal::Missing
+    } else if domains.iter().any(|domain| {
+        domain.starts_with(crate::identity::vp_domain::VP_DOMAIN_LABEL_PREFIX)
+            || domain == crate::identity::vc_issuer::AUDIT_ONLY_VP_DOMAIN
+    }) {
+        crate::identity::VpDomainRefusal::Label
+    } else {
+        crate::identity::VpDomainRefusal::Wrong
+    };
+    Err(anyhow::Error::new(refusal).context("VP proofs name different receivers"))
+}
+
+/// Checks one VP proof's lifetime: its `expires`, or its `created` plus the VP lifetime when it
+/// has none, must not have passed.
 fn verify_vp_proof_lifetime(proof: &Value) -> Result<()> {
     let now = Utc::now();
     let skew = Duration::seconds(VP_CLOCK_SKEW_SECONDS);
@@ -328,7 +366,6 @@ fn verify_vp_proof_lifetime(proof: &Value) -> Result<()> {
     if now > created_dt + Duration::minutes(VP_LIFETIME_MINUTES) {
         anyhow::bail!("VP proof has expired (created: {}, no expires)", created);
     }
-
     Ok(())
 }
 
@@ -933,8 +970,9 @@ impl LocalVerifier {
             anyhow::bail!("VP verifiableCredential must be an object or array");
         };
 
-        // Reject a stale presentation before doing any signature work: the
-        // proof's own `expires`, falling back to its signed `created` time.
+        // Reject a stale or far-future presentation before doing any signature
+        // work: the proof's own `expires`, falling back to its signed `created`
+        // time, each capped against this gateway's clock.
         //
         // Normalised through `proofs_of` so the three unsigned shapes are one
         // case: absent, `"proof": []`, and a `proof` that is neither object nor
@@ -943,9 +981,14 @@ impl LocalVerifier {
         // Every proof is bounded, so adding a second, stale proof cannot buy a
         // presentation more life than its shortest one allows.
         let proofs = proofs_of(presentation, "VP")?;
+        super::vp_replay::check_proof_count(proofs.len())?;
         for proof in &proofs {
-            verify_vp_proof_lifetime(proof)?;
+            verify_vp_proof_lifetime(proof).map_err(|error| VpLifetimeRefusal(format!("{error:#}")))?;
         }
+        let replay_keys = proofs
+            .iter()
+            .map(super::vp_replay::replay_key)
+            .collect::<Result<Vec<_>, _>>()?;
 
         let resolver = CompositeResolver::new(self.did_cache.clone());
         let cached = resolver.cached_documents();
@@ -1024,15 +1067,22 @@ impl LocalVerifier {
         // Replay bindings come from the holder's proof. `proofs_of` guarantees
         // at least one, every proof's signature was verified above (one suite
         // per document), and the first is the holder proof in every shape the
-        // gateway produces or accepts; the caller compares these against what
-        // it challenged with, so a presentation whose binding does not match is
-        // refused there.
-        let proof = &proofs[0];
-        let domains = proof_domains(proof)?;
-        let challenge = proof
-            .get("challenge")
-            .and_then(|c| c.as_str())
-            .map(String::from);
+        // gateway produces or accepts. Every proof must name the same receivers
+        // as the first, so the caller's check of those domains covers them all.
+        // The caller also refuses a challenge on any proof, since this gateway
+        // issues none.
+        let domains = proof_domains(&proofs[0])?;
+        for proof in &proofs[1..] {
+            check_same_receivers(&domains, &proof_domains(proof)?)?;
+        }
+        let challenge = proofs
+            .iter()
+            .find_map(|proof| proof.get("challenge"))
+            .map(|challenge| {
+                challenge
+                    .as_str()
+                    .map_or_else(|| challenge.to_string(), String::from)
+            });
 
         Ok(VpVerificationResult {
             holder_did,
@@ -1043,6 +1093,7 @@ impl LocalVerifier {
                 .collect(),
             domains,
             challenge,
+            replay_keys,
         })
     }
 }
@@ -1098,7 +1149,6 @@ mod tests {
             storage_path: Default::default(),
             proxy_did: did.to_string(),
             signing_key: key.clone(),
-            is_vp_challenge_required: false,
         }))
     }
 
@@ -1665,7 +1715,6 @@ mod tests {
             storage_path: Default::default(),
             proxy_did: issuer_did,
             signing_key,
-            is_vp_challenge_required: false,
         }));
         let vc = LocalVcIssuer::new(config.clone(), Arc::new(LocalVcSigner::new(config)))
             .issue(IssueVcPayload::AgentIdentity(AgentIdentity {
@@ -1840,16 +1889,49 @@ mod tests {
     }
 
     #[test]
+    fn proof_lifetime_accepts_expires_within_the_cap() {
+        let expires = Utc::now() + Duration::minutes(VP_LIFETIME_MINUTES) + Duration::seconds(60);
+        assert!(verify_vp_proof_lifetime(&json!({ "expires": expires.to_rfc3339() })).is_ok());
+    }
+
+    #[tokio::test]
+    async fn verify_vp_keys_the_holder_proof_of_a_presentation_the_gateway_signs() {
+        let (vp, _) = mint_vp().await;
+
+        let result = local_verifier()
+            .await
+            .verify_vp(&vp)
+            .await
+            .expect("a gateway-signed presentation verifies");
+
+        assert_eq!(result.replay_keys.len(), 1);
+        assert!(result.replay_keys[0].is_some(), "an eddsa-rdfc-2022 proof is keyable");
+    }
+
+    #[tokio::test]
+    async fn verify_vp_keys_the_holder_proof_of_a_trust_agent_presentation() {
+        let f = fixture().await;
+        let (vp, _) = bound_presentation(None, None).await;
+
+        let result = verify(&f, &vp)
+            .await
+            .expect("a trust agent proof within its lifetime verifies");
+
+        assert_eq!(result.replay_keys.len(), 1);
+        assert!(result.replay_keys[0].is_some(), "an eddsa-jcs-2022 proof is keyable");
+    }
+
+    #[test]
     fn proof_lifetime_rejects_malformed_expires() {
         assert!(verify_vp_proof_lifetime(&json!({ "expires": "not-a-date" })).is_err());
     }
 
     #[test]
     fn proof_lifetime_without_expires_is_bounded_by_created() {
-        let fresh = (Utc::now() - Duration::minutes(1)).to_rfc3339();
-        verify_vp_proof_lifetime(&json!({ "created": fresh })).unwrap();
+        let within = Utc::now() - Duration::minutes(VP_LIFETIME_MINUTES) + Duration::seconds(5);
+        assert!(verify_vp_proof_lifetime(&json!({ "created": within.to_rfc3339() })).is_ok());
 
-        let stale = (Utc::now() - Duration::minutes(VP_LIFETIME_MINUTES + 1)).to_rfc3339();
+        let stale = (Utc::now() - Duration::minutes(VP_LIFETIME_MINUTES) - Duration::seconds(5)).to_rfc3339();
         let err = verify_vp_proof_lifetime(&json!({ "created": stale })).unwrap_err();
         assert!(
             err.to_string()
@@ -2293,7 +2375,7 @@ mod tests {
         document: &Value,
         key: &ed25519_dalek::SigningKey,
         verification_method: &str,
-        challenge: Option<&str>,
+        challenge: Option<Value>,
         domain: Option<&str>,
     ) -> Value {
         use sha2::{Digest, Sha256};
@@ -2309,7 +2391,7 @@ mod tests {
             options["@context"] = context.clone();
         }
         if let Some(challenge) = challenge {
-            options["challenge"] = json!(challenge);
+            options["challenge"] = challenge;
         }
         if let Some(domain) = domain {
             options["domain"] = json!(domain);
@@ -2327,6 +2409,14 @@ mod tests {
         challenge: Option<&str>,
         domain: Option<&str>,
     ) -> (Value, String) {
+        let (mut vp, holder_key, holder_vm, holder_did) = unsigned_trust_agent_presentation().await;
+        vp["proof"] = trust_agent_proof(&vp, &holder_key, &holder_vm, challenge.map(|c| json!(c)), domain);
+        (vp, holder_did)
+    }
+
+    /// An unsigned presentation of one signed credential, with its holder's
+    /// key, verification method and DID.
+    async fn unsigned_trust_agent_presentation() -> (Value, ed25519_dalek::SigningKey, String, String) {
         let (issuer_key, issuer_did, issuer_vm) = did_key_identity();
         let (holder_key, holder_did, holder_vm) = did_key_identity();
         let vc = sign_jcs(
@@ -2337,7 +2427,7 @@ mod tests {
             "assertionMethod",
         )
         .await;
-        let mut vp = json!({
+        let vp = json!({
             "@context": ["https://www.w3.org/ns/credentials/v2"],
             "type": ["VerifiablePresentation"],
             "holder": holder_did,
@@ -2345,8 +2435,68 @@ mod tests {
             "verifiableCredential": [vc],
             "id": "urn:uuid:7a7a0000-0000-4000-8000-000000000005",
         });
-        vp["proof"] = trust_agent_proof(&vp, &holder_key, &holder_vm, challenge, domain);
-        (vp, holder_did)
+        (vp, holder_key, holder_vm, holder_did)
+    }
+
+    /// A challenge on a signed proof after the first is read, as a string or
+    /// as the JSON of another value, so the caller refuses it as it refuses
+    /// one on the first proof.
+    #[tokio::test]
+    async fn reads_a_challenge_on_a_signed_proof_after_the_first() {
+        let f = fixture().await;
+        for (challenge, read) in [(json!("nonce-2"), "nonce-2"), (json!(7), "7")] {
+            let (mut vp, holder_key, holder_vm, _) = unsigned_trust_agent_presentation().await;
+            let first = trust_agent_proof(&vp, &holder_key, &holder_vm, None, None);
+            let second = trust_agent_proof(&vp, &holder_key, &holder_vm, Some(challenge), None);
+            vp["proof"] = json!([first, second]);
+
+            let result = verify(&f, &vp)
+                .await
+                .unwrap_or_else(|e| panic!("both proofs are signed by the holder: {e}"));
+            assert_eq!(result.challenge.as_deref(), Some(read));
+        }
+    }
+
+    /// Every signed proof must name the holder proof's receivers, so a later
+    /// proof cannot name none, a label or another receiver past the caller's
+    /// check of the first proof's domain.
+    #[tokio::test]
+    async fn refuses_a_later_proof_that_names_other_receivers() {
+        use crate::identity::VpDomainRefusal;
+
+        let f = fixture().await;
+        let ours = "did:web:receiver.example";
+        for (second, outcome) in [
+            (Some(ours), None),
+            (None, Some(VpDomainRefusal::Missing)),
+            (Some("urn:agent-gateway:label:answer"), Some(VpDomainRefusal::Label)),
+            (Some(crate::identity::vc_issuer::AUDIT_ONLY_VP_DOMAIN), Some(VpDomainRefusal::Label)),
+            (Some("did:web:other.example"), Some(VpDomainRefusal::Wrong)),
+        ] {
+            let (mut vp, holder_key, holder_vm, _) = unsigned_trust_agent_presentation().await;
+            let first = trust_agent_proof(&vp, &holder_key, &holder_vm, None, Some(ours));
+            let later = trust_agent_proof(&vp, &holder_key, &holder_vm, None, second);
+            vp["proof"] = json!([first, later]);
+
+            let result = f
+                .verifier
+                .verify_vp(&vp)
+                .await;
+            match outcome {
+                None => assert_eq!(
+                    result
+                        .unwrap_or_else(|e| panic!("{second:?}: {e:#}"))
+                        .domains,
+                    vec![ours.to_string()]
+                ),
+                Some(refusal) => {
+                    let error = result
+                        .err()
+                        .expect("a later proof naming other receivers is refused");
+                    assert_eq!(error.downcast_ref::<VpDomainRefusal>(), Some(&refusal), "{second:?}: {error:#}");
+                }
+            }
+        }
     }
 
     /// A proof bound to a challenge and a domain verifies: both are part of what
@@ -2459,6 +2609,22 @@ mod tests {
             .err()
             .expect("a proof whose challenge was changed must not verify");
         assert!(err.contains("verification failed"), "refused for the wrong reason: {err}");
+    }
+
+    /// A presentation is refused for its proof count before any of its proofs
+    /// is checked.
+    #[tokio::test]
+    async fn rejects_a_presentation_with_more_proofs_than_the_limit() {
+        let f = fixture().await;
+        let (mut vp, _) = bound_presentation(Some("nonce-1"), None).await;
+        let proof = vp["proof"].clone();
+        vp["proof"] = Value::Array(vec![proof; crate::identity::ssi::vp_replay::MAX_PRESENTATION_PROOFS + 1]);
+
+        let err = verify(&f, &vp)
+            .await
+            .err()
+            .expect("a presentation over the proof limit must not verify");
+        assert!(err.contains("more than"), "refused for the wrong reason: {err}");
     }
 
     /// A JCS proof is checked against the verification relationship it names,

@@ -1180,7 +1180,11 @@ mod tests {
                 extra: json!(null),
             },
         )
-        .with_context("agent_surface_storage_path", json!(surfaces_path));
+        .with_context("agent_surface_storage_path", json!(surfaces_path))
+        .with_context(
+            crate::gateways::connection_points::message_processor::CONNECTION_POINT_DID_CONTEXT_KEY,
+            json!(connection.connection_point_did),
+        );
         listener.stamp(&mut message);
         assert!(runtime_policy_for(McpPathKind::FabricReceive).supports_modern(crate::mcp::MCP_MODERN_VERSION));
         let versions = crate::mcp::request_validation::MODERN_CAPABLE_POLICY;

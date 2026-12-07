@@ -3103,7 +3103,7 @@ pub(crate) fn get_did_from_a2a_binding_request(
     get_holder_did_from_vp(vp)
 }
 
-fn decode_json_or_jwt(value: &serde_json::Value) -> serde_json::Value {
+pub(crate) fn decode_json_or_jwt(value: &serde_json::Value) -> serde_json::Value {
     match value {
         serde_json::Value::String(text) => {
             if let Ok(json) = serde_json::from_str::<serde_json::Value>(text) {

@@ -34,6 +34,9 @@ pub struct IdentityResult {
     pub identity_fields: std::collections::HashMap<String, JsonValue>,
     /// Issuer DID of the caller from agent-identity-credential VP
     pub issuer_did: Option<String>,
+    /// The proofs of the presentation this identity was verified from, for
+    /// the request's replay claim; empty for any other identity.
+    pub presented: crate::identity::ssi::vp_replay::Presented,
 }
 
 impl IdentitySelector {
@@ -160,6 +163,7 @@ impl IdentitySelector {
             is_new: response.is_new,
             identity_fields,
             issuer_did: None,
+            presented: Default::default(),
         })
     }
 
@@ -512,22 +516,16 @@ mod tests {
         model: &str,
     ) -> Option<IdentityOrigin> {
         use crate::identity::store::IdentityStore;
-        use crate::identity::test_helpers::{MockIdentityStore, MockVpChallengeStore};
+        use crate::identity::test_helpers::MockIdentityStore;
         crate::gateways::did_cache::init_shared_resolver()
             .await
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let store = Arc::new(MockIdentityStore::new());
-        let vc_issuer = VCIssuer::new(
-            temp_dir.path(),
-            "example.com",
-            store.clone() as Arc<dyn IdentityStore>,
-            Arc::new(MockVpChallengeStore::new()),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+        let vc_issuer =
+            VCIssuer::new(temp_dir.path(), "example.com", store.clone() as Arc<dyn IdentityStore>, None, None)
+                .await
+                .unwrap();
         let schema = json!({
             "type": "object",
             "properties": { "model": { "type": "string", "x-identity": true } }
