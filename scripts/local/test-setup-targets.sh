@@ -29,7 +29,7 @@ fail() {
 TOOLS="${TEMP_DIR}/tools"
 STUBS="${TEMP_DIR}/stubs"
 mkdir -p "${TOOLS}" "${STUBS}"
-for tool in make git tr cut sed cat mkdir cp chmod; do
+for tool in make git tr cut sed cat mkdir cp chmod rm; do
     ln -s "$(command -v "${tool}")" "${TOOLS}/${tool}"
 done
 
