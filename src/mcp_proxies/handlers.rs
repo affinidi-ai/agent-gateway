@@ -3053,7 +3053,8 @@ impl StoredToolCall {
 /// same `CallToolResult`. It drops `sent_token`, the issued service token behind that
 /// credential, when the backend refuses it as invalid. `progress`, when given, records the
 /// call as sent once it passed every check and went out: `rmcp_openapi` refuses arguments
-/// it cannot send as a validation error, before it sends anything.
+/// it cannot send as a validation error, before it sends anything, so a call is in flight
+/// from when it is handed to `rmcp_openapi` until that refusal.
 async fn call_legacy_tool(
     tool: &rmcp_openapi::Tool,
     arguments: &serde_json::Value,
@@ -3066,13 +3067,18 @@ async fn call_legacy_tool(
         return Err(super::modern_rest::RestError::Arguments.to_string());
     }
     let Some((stored, credential_headers)) = credentialed else {
+        if let Some(progress) = progress {
+            progress.mark_in_flight(true);
+        }
         let result = tool
             .call(arguments, rmcp_openapi::Authorization::None, None)
             .await;
-        if let Some(progress) = progress
-            && !matches!(result, Err(rmcp_openapi::ToolCallError::Validation(_)))
-        {
-            progress.mark_sent();
+        if let Some(progress) = progress {
+            if matches!(result, Err(rmcp_openapi::ToolCallError::Validation(_))) {
+                progress.mark_in_flight(false);
+            } else {
+                progress.mark_sent();
+            }
         }
         return result.map_err(|error| tool_call_failure(&error));
     };
@@ -3382,7 +3388,8 @@ pub async fn surface_circuit_breaker(
 /// feature parity with A2A channels. A tool call that carries the Target
 /// credential drops `sent_token`, the issued service token behind it, when the
 /// backend refuses it as invalid. `progress`, when given, records a tool call as
-/// sent once an attempt passed every check and went out to the REST API.
+/// sent once an attempt passed every check and went out to the REST API. Only a
+/// request whose presentations were admitted is executed.
 pub async fn execute_mcp_request(
     proxy: &super::types::McpProxy,
     prepared: PreparedMcpRequest,
@@ -3392,6 +3399,7 @@ pub async fn execute_mcp_request(
     sent_token: Option<&crate::proxy::handler::SentServiceToken<'_>>,
     sender_meta_fields: &crate::proxy::credential_delegation::SenderDelegatedMeta,
     progress: Option<&TransitCallProgress>,
+    _admitted: &crate::identity::ssi::vp_replay::Admitted,
 ) -> Result<serde_json::Value, McpProxyCallError> {
     let PreparedMcpRequest { server, request, call } = prepared;
     let request_id = request.get("id").cloned();
@@ -3501,6 +3509,9 @@ pub async fn execute_mcp_request(
                     match tokio::time::timeout(timeout, tool_call_with_retry()).await {
                         Ok(result) => result,
                         Err(_) => {
+                            if let Some(progress) = progress {
+                                progress.mark_cut_off();
+                            }
                             error!("❌ Tool '{}' execution timed out after {:?}", tool_name, timeout);
                             Err(format!("Tool execution timed out after {:?}", timeout))
                         }
@@ -3535,11 +3546,8 @@ pub async fn execute_mcp_request(
             {
                 match serde_json::to_vec(&request) {
                     Ok(payload) => {
-                        let payload = crate::proxy::credential_delegation::mirror_body(
-                            surface,
-                            &payload.into(),
-                            sender_meta_fields,
-                        );
+                        let payload =
+                            crate::proxy::handler::traffic_mirror_body(surface, &payload.into(), sender_meta_fields);
                         let mirror_request = mirror::MirrorRequest::new(mirror_config, reqwest::Method::POST, payload)
                             .header("Content-Type", "application/json")
                             .mirrored(None);
@@ -3663,6 +3671,7 @@ pub struct ProxyGrant {
 #[derive(Debug, Default)]
 pub struct TransitCallProgress {
     sent: std::sync::atomic::AtomicBool,
+    in_flight: std::sync::atomic::AtomicBool,
     answered: std::sync::atomic::AtomicU16,
 }
 
@@ -3670,6 +3679,27 @@ impl TransitCallProgress {
     pub(super) fn mark_sent(&self) {
         self.sent
             .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Records whether an attempt handed to a client that checks and sends in
+    /// one step may be on its way to the backend.
+    fn mark_in_flight(
+        &self,
+        in_flight: bool,
+    ) {
+        self.in_flight
+            .store(in_flight, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Records a call its deadline cut off as sent when an attempt may have
+    /// been on its way to the backend.
+    fn mark_cut_off(&self) {
+        if self
+            .in_flight
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.mark_sent();
+        }
     }
 
     pub(super) fn mark_answered(
@@ -4041,6 +4071,13 @@ mod tests {
         sent_token: Option<&crate::proxy::handler::SentServiceToken<'_>>,
     ) -> Result<serde_json::Value, super::McpProxyCallError> {
         let prepared = super::prepare_mcp_request(proxy, request, target_auth_header, channel_name).await?;
+        let admitted = crate::identity::ssi::vp_replay::admit(
+            crate::identity::ssi::vp_replay::FLOW_ACCESS_POINT,
+            &Default::default(),
+            &crate::identity::ssi::vp_replay::ClaimBucket::Unauthenticated,
+        )
+        .await
+        .expect("a request with no presentation is admitted");
         super::execute_mcp_request(
             proxy,
             prepared,
@@ -4050,6 +4087,7 @@ mod tests {
             sent_token,
             &crate::proxy::credential_delegation::SenderDelegatedMeta::NONE,
             None,
+            &admitted,
         )
         .await
     }

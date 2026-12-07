@@ -1,8 +1,8 @@
 Feature: The identity on a Fabric answer is audited by the calling gateway
-  A surface whose Target is a surface on a paired gateway checks the identity
-  presentation that gateway attaches to its managed agent's answer. The VP Audit
-  Log of the calling gateway records an answer it can attribute to the answering
-  agent, and records why when it cannot.
+  A surface whose Target or Transit Point is a surface on a paired gateway checks
+  the identity presentation that gateway attaches to its managed agent's answer.
+  The VP Audit Log of the calling gateway records an answer it can attribute to
+  the answering agent, and records why when it cannot.
 
   Scenario: An answer carrying an identity presentation issued by the answering gateway is recorded as verified
     Given a fabric with 2 gateways
@@ -37,12 +37,52 @@ Feature: The identity on a Fabric answer is audited by the calling gateway
     And gateway 1 has an A2A surface "charlie" forwarding over fabric to gateway 2 surface "alpha"
     And gateway 1 surface "charlie" has managed identity enabled
     And gateway 1 trusts the issuer of the identity presentation of managed agent "bravo" on its connection with gateway 2
-    And gateway 1 requires presentations addressed to it on its connection with gateway 2
     And the VP Audit Log of gateway 1 keeps every audit event
     When the caller sends a Fabric A2A request through gateway 1 surface "charlie"
     Then the response status is 502
     And the response does not say "agent output"
     And the VP Audit Log of gateway 1 records a failed identity binding because "its identity presentation is addressed to another Connection Point"
+
+  Scenario: A Transit Point refuses an answer whose identity presentation is addressed to another Connection Point
+    Given a fabric with 2 gateways
+    And gateway 2 has an A2A surface "alpha" targeting managed agent "bravo"
+    And managed agent "bravo" response contains an identity presentation addressed to another Connection Point
+    And gateway 1 has an A2A surface "charlie" targeting managed agent "delta"
+    And surface "charlie" has A2A Transit Point "tr1" over Fabric to gateway 2 surface "alpha"
+    And gateway 1 surface "charlie" has managed identity enabled
+    And gateway 1 trusts the issuer of the identity presentation of managed agent "bravo" on its connection with gateway 2
+    And the VP Audit Log of gateway 1 keeps every audit event
+    When managed agent "delta" sends an A2A message/send request through Transit Point "tr1"
+    Then the response status is 502
+    And the response does not say "agent output"
+    And the VP Audit Log of gateway 1 records a failed identity binding because "its identity presentation is addressed to another Connection Point"
+
+  Scenario: An answer whose identity presentation names no receiver is refused
+    Given a fabric with 2 gateways
+    And gateway 2 has an A2A surface "alpha" targeting managed agent "bravo"
+    And managed agent "bravo" response contains an identity presentation that names no receiver
+    And gateway 1 has an A2A surface "charlie" forwarding over fabric to gateway 2 surface "alpha"
+    And gateway 1 surface "charlie" has managed identity enabled
+    And gateway 1 trusts the issuer of the identity presentation of managed agent "bravo" on its connection with gateway 2
+    And the VP Audit Log of gateway 1 keeps every audit event
+    When the caller sends a Fabric A2A request through gateway 1 surface "charlie"
+    Then the response status is 502
+    And the response does not say "agent output"
+    And the VP Audit Log of gateway 1 records a failed identity binding because "its identity presentation names no receiver"
+
+  Scenario: An answer whose identity presentation the calling gateway already accepted is refused
+    Given a fabric with 2 gateways
+    And gateway 2 has an A2A surface "alpha" targeting managed agent "bravo"
+    And gateway 1 has an A2A surface "charlie" forwarding over fabric to gateway 2 surface "alpha"
+    And gateway 1 surface "charlie" has managed identity enabled
+    And managed agent "bravo" response contains an identity presentation addressed to gateway 1
+    And gateway 1 trusts the issuer of the identity presentation of managed agent "bravo" on its connection with gateway 2
+    And the VP Audit Log of gateway 1 keeps every audit event
+    And the caller has sent a Fabric A2A request through gateway 1 surface "charlie"
+    When the caller sends a Fabric A2A request through gateway 1 surface "charlie"
+    Then the response status is 502
+    And the response does not say "agent output"
+    And the VP Audit Log of gateway 1 records that a Fabric request to surface "charlie" was refused with reason "extension_rejected"
 
   Scenario: A legacy pairing obtains the answering gateway's issuer DID on the first answer
     Given a fabric with 2 gateways
@@ -131,7 +171,6 @@ Feature: The identity on a Fabric answer is audited by the calling gateway
     And gateway 1 has an MCP surface "charlie" forwarding over fabric to gateway 2 surface "alpha"
     And gateway 1 surface "charlie" has managed identity enabled
     And gateway 1 trusts the issuer of the identity presentation of MCP server "bravo" on its connection with gateway 2
-    And gateway 1 requires presentations addressed to it on its connection with gateway 2
     And the VP Audit Log of gateway 1 keeps every audit event
     When the caller invokes MCP tool "get_news" through gateway 1 surface "charlie"
     Then the response status is 502

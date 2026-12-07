@@ -313,7 +313,6 @@ mod tests {
             storage_path: "".into(),
             proxy_did: "did:web:gateway.example.com".to_string(),
             signing_key,
-            is_vp_challenge_required: false,
         }
     }
 

@@ -175,8 +175,9 @@ const IssuerDidsCard: React.FC<IssuerDidsCardProps> = ({ gatewayId, value, onCha
           <div className="small text-muted mb-1">Trusted issuer DIDs for this connection</div>
           {value.trusted_issuer_dids.length === 0 ? (
             <p className="small text-muted mb-2" data-testid="gateway-trusted-issuers-empty">
-              None. Add one only when this peer relays presentations issued by another gateway you
-              trust; it applies to this connection alone.
+              None. Add one only when this peer passes on presentations from another issuer you
+              trust; each must still name this gateway&apos;s Connection Point. It applies to this
+              connection alone.
             </p>
           ) : (
             <ul className="list-unstyled mb-2">

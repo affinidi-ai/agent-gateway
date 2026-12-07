@@ -255,10 +255,7 @@ pub async fn generate_identity(
 mod tests {
     use std::sync::Arc;
 
-    use crate::identity::{
-        FilesystemIdentityStore, IdentityStore, VpChallengeStore, vc_issuer::VCIssuer,
-        vp_challenge_store::FilesystemVpChallengeStore,
-    };
+    use crate::identity::{FilesystemIdentityStore, IdentityStore, vc_issuer::VCIssuer};
 
     async fn make_issuer(base_dir: &std::path::Path) -> VCIssuer {
         crate::gateways::did_cache::init_shared_resolver()
@@ -269,12 +266,7 @@ mod tests {
                 .await
                 .unwrap(),
         ) as Arc<dyn IdentityStore>;
-        let vp_store = Arc::new(
-            FilesystemVpChallengeStore::new(base_dir.join("vp_challenges"))
-                .await
-                .unwrap(),
-        ) as Arc<dyn VpChallengeStore>;
-        VCIssuer::new(base_dir.join("issuer"), "proxy.example.com", id_store, vp_store, None, None)
+        VCIssuer::new(base_dir.join("issuer"), "proxy.example.com", id_store, None, None)
             .await
             .unwrap()
     }
@@ -384,15 +376,7 @@ mod tests {
                 .await
                 .unwrap(),
         ) as Arc<dyn IdentityStore>;
-        let vp_store = Arc::new(
-            FilesystemVpChallengeStore::new(
-                dir.path()
-                    .join("vp_challenges"),
-            )
-            .await
-            .unwrap(),
-        ) as Arc<dyn VpChallengeStore>;
-        let issuer = VCIssuer::new(dir.path().join("issuer"), "example.com", id_store, vp_store, None, None)
+        let issuer = VCIssuer::new(dir.path().join("issuer"), "example.com", id_store, None, None)
             .await
             .unwrap();
 

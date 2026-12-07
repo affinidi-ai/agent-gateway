@@ -125,3 +125,21 @@ Feature: Security Token Service token exchange
     Then the response status is 200
     And the issued token expires no later than the identity assertion of agent "alpha"
 
+  Scenario: A presentation that names another receiver cannot be exchanged for a token
+    Given the operator has a managed connection for agent "alpha" allowing audience "/reports"
+    And the caller's DID document lists its key for assertions
+    When agent "alpha" exchanges a presentation that names another gateway for a token scoped to audience "/reports"
+    Then the response status is 400
+    And the response is an "invalid_grant" error
+    And the token endpoint says the presentation does not name this gateway
+    And no token is issued
+
+  Scenario: A presentation already exchanged for a token cannot be exchanged a second time
+    Given the operator has a managed connection for agent "alpha" allowing audience "/reports"
+    And the caller's DID document lists its key for assertions
+    And agent "alpha" has exchanged a presentation of a credential it issued itself for a token scoped to audience "/reports"
+    When agent "alpha" exchanges that presentation again for a token scoped to audience "/reports"
+    Then the response status is 400
+    And the response is an "invalid_grant" error
+    And the token endpoint says the presentation was already used
+    And no token is issued

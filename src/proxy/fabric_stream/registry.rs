@@ -336,6 +336,29 @@ impl ReceiveRegistry {
                 .is_ok_and(|senders| senders.contains_key(stream_id))
     }
 
+    /// The streams registered to receive on `connection_point_id`.
+    #[cfg(test)]
+    pub fn receiving_on(
+        &self,
+        connection_point_id: &str,
+    ) -> Vec<Uuid> {
+        self.entries
+            .lock()
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|(_, entry)| {
+                        entry
+                            .binding
+                            .connection_point_id
+                            == connection_point_id
+                    })
+                    .map(|(stream_id, _)| *stream_id)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     fn was_accepted(
         &self,
         stream_id: &Uuid,

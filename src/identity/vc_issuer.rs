@@ -18,29 +18,39 @@ use crate::identity::ssi::vc_issuer::{
 use crate::identity::ssi::verifier::{LocalVerifier, Verifier};
 use crate::identity::ssi::vp_issuer::{Credentials, LocalVpIssuer, LocalVpSigner, VpIssuer, VpIssuerPayload};
 
+use super::IdentityStore;
 use super::display_name::{DisplayName, ManagedDisplayName, SurfacesByDidCache, resolve_managed_display_name_in};
 use super::filesystem::{AgentIdentityRecord, IdentityOrigin, ManagedIdentitySource};
-use super::{IdentityStore, VpChallengeStore};
-
-const IS_VP_CHALLENGE_REQUIRED_DEFAULT: bool = false;
 
 /// The `domain` of a presentation minted only for the audit trail. No gateway
 /// accepts it, so a copy read from the audit log cannot be presented anywhere.
 pub const AUDIT_ONLY_VP_DOMAIN: &str = "urn:affinidi:audit-only";
 
 /// The `domain` a presentation sent to `endpoint` is bound to: the endpoint's
-/// origin (`scheme://host[:port]`, default port dropped, host lowercased), or
-/// `None` (unbound) for an endpoint that is not an `http` or `https` URL.
+/// origin, normalised as a receiver normalises it (see
+/// [`crate::identity::vp_domain::normalise_origin`]), or `None` (unbound) for
+/// an endpoint that is not an `http` or `https` URL.
 pub fn vp_domain_for_endpoint(endpoint: &str) -> Option<String> {
-    let url = url::Url::parse(endpoint.trim()).ok()?;
-    matches!(url.scheme(), "http" | "https").then(|| {
-        url.origin()
-            .ascii_serialization()
-    })
+    crate::identity::vp_domain::normalise_origin(&url::Url::parse(endpoint.trim()).ok()?)
 }
 
-/// The `domain` of a request-path presentation for `endpoint`: the endpoint's
-/// (see [`vp_domain_for_endpoint`]) when the presentation is `injected` into
+/// The receiver a presentation sent to a non-Fabric `endpoint` names: the
+/// [`crate::identity::VpLabel::Proxy`] label for one of the gateway's own MCP
+/// Proxies (`proxy://`), otherwise the endpoint's origin (see
+/// [`vp_domain_for_endpoint`]).
+pub fn receiver_domain_for(endpoint: &str) -> Option<String> {
+    if crate::mcp_proxies::types::endpoint_proxy_id(endpoint).is_some() {
+        return Some(
+            crate::identity::VpDomain::label(crate::identity::VpLabel::Proxy)
+                .as_str()
+                .to_string(),
+        );
+    }
+    vp_domain_for_endpoint(endpoint)
+}
+
+/// The `domain` of a request-path presentation for `endpoint`: its receiver
+/// (see [`receiver_domain_for`]) when the presentation is `injected` into
 /// the request sent there, [`AUDIT_ONLY_VP_DOMAIN`] when it is minted only for
 /// the audit trail.
 pub fn request_vp_domain(
@@ -48,105 +58,48 @@ pub fn request_vp_domain(
     endpoint: &str,
 ) -> Option<String> {
     if injected {
-        vp_domain_for_endpoint(endpoint)
+        receiver_domain_for(endpoint)
     } else {
         Some(AUDIT_ONLY_VP_DOMAIN.to_string())
     }
 }
 
-/// The error a presentation addressed to another recipient is refused with. It
-/// names no domain: the domains come from the caller, and the refusal reaches
-/// STS clients and the audit log.
-const VP_NOT_ADDRESSED_ERROR: &str = "VP is not addressed to this gateway";
-
-/// How many of a refused presentation's domains are logged, and how many
-/// characters of each.
-const LOGGED_VP_DOMAINS: usize = 4;
-const LOGGED_VP_DOMAIN_CHARS: usize = 128;
-
-/// Accepts a presentation addressed to this gateway. One naming
-/// [`AUDIT_ONLY_VP_DOMAIN`] is refused everywhere. One with no `domain` is
-/// accepted unless `require_domain`. Where the verifier knows `recipient_did`
-/// (the Connection Point DID a Fabric message was received or sent on), a
-/// `domain` must name it; without one, any other `domain` is accepted.
-fn ensure_vp_audience(
-    domains: &[String],
-    recipient_did: Option<&str>,
-    require_domain: bool,
-) -> Result<()> {
-    let addressed = if domains
+fn names_audit_only(domains: &[String]) -> bool {
+    domains
         .iter()
         .any(|domain| domain == AUDIT_ONLY_VP_DOMAIN)
-    {
-        false
-    } else if domains.is_empty() {
-        !require_domain
-    } else {
-        recipient_did.is_none_or(|did| {
-            domains
-                .iter()
-                .any(|domain| domain == did)
-        })
-    };
-    if addressed {
-        return Ok(());
-    }
-    let logged: Vec<String> = domains
-        .iter()
-        .take(LOGGED_VP_DOMAINS)
-        .map(|domain| {
-            domain
-                .chars()
-                .take(LOGGED_VP_DOMAIN_CHARS)
-                .collect()
-        })
-        .collect();
+}
+
+fn warn_not_addressed(
+    domains: &[String],
+    recipient_did: Option<&str>,
+) {
     warn!(
-        domains = ?logged,
         domain_count = domains.len(),
         recipient_did = ?recipient_did,
         "Refusing an identity presentation that is not addressed to this gateway"
     );
-    anyhow::bail!(VP_NOT_ADDRESSED_ERROR)
 }
 
-/// Accepts a presentation whose `domains` address this gateway. Every
-/// verifier refuses [`AUDIT_ONLY_VP_DOMAIN`]. With a `recipient_did` a
-/// `domain` must name it; without one any other `domain` is accepted. A
-/// presentation from an issuer `connection` admits as relayed (see
-/// [`crate::gateways::types::PeerIssuers::admits_relayed_presentation`]) may
-/// name another recipient. A connection that requires addressed
-/// presentations refuses one with no `domain` from any trusted issuer other
-/// than the attested one, which is wider than
-/// [`crate::gateways::types::PeerIssuers::is_relay_issuer`] when nothing is
-/// attested (no issuer counts as relayed then); the peer's own may still name
-/// none.
+/// Accepts a presentation a Fabric message carried to the Connection Point
+/// `recipient_did`: its `domain` must name that DID. One with no `domain`, one
+/// naming a label (including [`AUDIT_ONLY_VP_DOMAIN`]) and one naming another
+/// receiver fail with a [`crate::identity::VpDomainRefusal`], whichever issuer
+/// signed it.
 pub fn check_presentation_audience(
     domains: &[String],
-    issuer_did: Option<&str>,
-    recipient_did: Option<&str>,
-    connection: Option<&crate::gateways::types::PeerIssuers>,
+    recipient_did: &str,
 ) -> Result<()> {
-    let relayed = connection
-        .zip(issuer_did)
-        .is_some_and(|(connection, issuer)| connection.admits_relayed_presentation(issuer));
-    if relayed
-        && !domains
-            .iter()
-            .any(|domain| domain == AUDIT_ONLY_VP_DOMAIN)
-    {
-        return Ok(());
-    }
-    // Without an attested issuer no issuer is a relay, yet any trusted one
-    // could be: the setting still requires a domain from each of them.
-    let require_domain = connection
-        .zip(issuer_did)
-        .is_some_and(|(connection, issuer)| {
-            connection.require_addressed_presentations
-                && connection.attested.as_deref() != Some(issuer)
-                && connection.accepts(issuer)
-        });
-    ensure_vp_audience(domains, recipient_did, require_domain)
+    let refusal = if names_audit_only(domains) {
+        crate::identity::VpDomainRefusal::Label
+    } else {
+        match crate::identity::ExpectedReceivers::dids([recipient_did]).check(domains) {
+            Ok(()) => return Ok(()),
+            Err(refusal) => refusal,
+        }
+    };
+    warn_not_addressed(domains, Some(recipient_did));
+    Err(refusal.into())
 }
 
 /// Lock file in the issuer storage directory that serializes creating, upgrading and repairing
@@ -263,6 +216,13 @@ pub(crate) fn gateway_did_document(
     }))
 }
 
+fn stored_challenge_setting_is_true(stored: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(stored)
+        .ok()
+        .and_then(|value| value["is_vp_challenge_required"].as_bool())
+        .unwrap_or(false)
+}
+
 /// Read an issuer key file, transparently decrypting the whole-file `.enc`
 /// sibling when encryption at rest is active. Delegates to the shared
 /// secret-file helper so issuer keys and every other DID key store share one
@@ -326,9 +286,6 @@ pub struct VCIssuerConfig {
 
     /// Storage path for keys and DIDs
     pub storage_path: PathBuf,
-
-    /// VP challenge is required or no
-    pub is_vp_challenge_required: bool,
 }
 
 /// Saved issuer configuration
@@ -336,8 +293,6 @@ pub struct VCIssuerConfig {
 struct SavedIssuerConfig {
     proxy_did: String,
     signing_key: serde_json::Value,
-    #[serde(default)]
-    is_vp_challenge_required: bool,
 }
 
 /// Response containing agent DID and credential
@@ -360,7 +315,6 @@ pub struct AgentIdentityResponse {
 pub struct VCIssuer {
     config: Arc<RwLock<VCIssuerConfig>>,
     identity_store: Arc<dyn IdentityStore>,
-    vp_challenge_store: Arc<dyn VpChallengeStore>,
     did_cache: Arc<RwLock<Option<Arc<crate::gateways::did_cache::DIDCache>>>>,
     vc_issuer: Arc<dyn VcIssuer>,
     vp_issuer: Arc<dyn VpIssuer>,
@@ -462,7 +416,6 @@ impl VCIssuer {
         storage_path: impl AsRef<std::path::Path>,
         proxy_domain: impl AsRef<str>,
         identity_store: Arc<dyn IdentityStore>,
-        vp_challenge_store: Arc<dyn VpChallengeStore>,
         vc_issuer: Option<Arc<dyn VcIssuer>>,
         vp_issuer: Option<Arc<dyn VpIssuer>>,
     ) -> Result<Self> {
@@ -498,7 +451,6 @@ impl VCIssuer {
         Ok(Self {
             config,
             identity_store,
-            vp_challenge_store,
             did_cache: Arc::new(RwLock::new(None)),
             vc_issuer,
             vp_issuer,
@@ -794,6 +746,37 @@ impl VCIssuer {
     pub async fn get_issuer_did(&self) -> Result<String> {
         let config = self.config.read().await;
         Ok(config.proxy_did.clone())
+    }
+
+    /// The gateway DID and the DIDs its stored DID document also names it by:
+    /// the document's `id` (the parallel `did:web` of a `did:webvh` gateway)
+    /// and its `alsoKnownAs` entries.
+    pub async fn gateway_dids(&self) -> Vec<String> {
+        let (did, storage_path) = {
+            let config = self.config.read().await;
+            (config.proxy_did.clone(), config.storage_path.clone())
+        };
+        let mut dids = vec![did];
+        if let Ok(Some(document)) = crate::storage::did_artifacts::read_did_document(&storage_path).await
+            && let Ok(document) = serde_json::from_str::<serde_json::Value>(&document)
+        {
+            dids.extend(
+                document
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string),
+            );
+            dids.extend(
+                document
+                    .get("alsoKnownAs")
+                    .and_then(serde_json::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_string),
+            );
+        }
+        dids
     }
 
     /// The gateway's public JWKS (Ed25519 signing key, private `d` component
@@ -1561,7 +1544,6 @@ impl VCIssuer {
             proxy_did: saved.proxy_did,
             signing_key: serde_json::from_value(saved.signing_key)?,
             storage_path: storage_path.to_path_buf(),
-            is_vp_challenge_required: saved.is_vp_challenge_required,
         }))
     }
 
@@ -1572,28 +1554,34 @@ impl VCIssuer {
     ) -> Result<VCIssuerConfig> {
         let config_path = storage_path.join("issuer_config.json");
 
-        let (key, proxy_did, is_vp_challenge_required, is_new_config) =
-            if let Some(content) = read_issuer_file(&config_path).await? {
-                // Load existing config
-                let saved: SavedIssuerConfig = serde_json::from_str(&content)?;
+        let (key, proxy_did, is_new_config) = if let Some(content) = read_issuer_file(&config_path).await? {
+            // Load existing config
+            let saved: SavedIssuerConfig = serde_json::from_str(&content)?;
+            if stored_challenge_setting_is_true(&content) {
+                warn!(
+                    "{} sets is_vp_challenge_required; the gateway ignores the setting and it can be removed. Agent \
+                     presentations are accepted once they pass the receiver, lifetime, proof format and replay \
+                     checks; refusing them takes a surface or gateway policy",
+                    config_path.display()
+                );
+            }
 
-                (serde_json::from_value(saved.signing_key)?, saved.proxy_did, saved.is_vp_challenge_required, false)
-            } else {
-                // Generate new key pair
-                let key = JWK::generate_ed25519().context("Failed to generate Ed25519 key")?;
+            (serde_json::from_value(saved.signing_key)?, saved.proxy_did, false)
+        } else {
+            // Generate new key pair
+            let key = JWK::generate_ed25519().context("Failed to generate Ed25519 key")?;
 
-                // Create did:web DID
-                let proxy_did = format!("did:web:{}", proxy_domain.replace(":", "%3A"));
+            // Create did:web DID
+            let proxy_did = format!("did:web:{}", proxy_domain.replace(":", "%3A"));
 
-                (key, proxy_did, IS_VP_CHALLENGE_REQUIRED_DEFAULT, true)
-            };
+            (key, proxy_did, true)
+        };
 
         // Save config if it's new
         if is_new_config {
             let saved = SavedIssuerConfig {
                 proxy_did: proxy_did.clone(),
                 signing_key: serde_json::to_value(&key)?,
-                is_vp_challenge_required: IS_VP_CHALLENGE_REQUIRED_DEFAULT,
             };
 
             let content = serde_json::to_string_pretty(&saved)?;
@@ -1688,7 +1676,6 @@ impl VCIssuer {
                     let saved = SavedIssuerConfig {
                         proxy_did: new_did.clone(),
                         signing_key: serde_json::to_value(&key)?,
-                        is_vp_challenge_required,
                     };
                     write_issuer_file(&config_path, &serde_json::to_string_pretty(&saved)?).await?;
 
@@ -1707,7 +1694,6 @@ impl VCIssuer {
             proxy_did,
             signing_key: key,
             storage_path,
-            is_vp_challenge_required,
         })
     }
 
@@ -2340,26 +2326,6 @@ impl VCIssuer {
         Ok(jwt)
     }
 
-    /// Create a Verifiable Presentation containing a Verifiable Credential for an agent
-    /// This is used when GW1 forwards identity to GW2 with proof of identity
-    pub async fn create_agent_identity_presentation(
-        &self,
-        agent_did: &str,
-        identity_fields: &std::collections::HashMap<String, serde_json::Value>,
-        challenge: Option<&str>,
-        domain: Option<&str>,
-    ) -> Result<String> {
-        self.create_agent_identity_presentation_with_binding(
-            agent_did,
-            identity_fields,
-            None,
-            challenge,
-            domain,
-            &crate::vta::key_directory::KeyScope::default(),
-        )
-        .await
-    }
-
     /// Create a VP with optional workload binding attestation.
     /// When `workload_binding` is provided, the VC uses structured `workloadBinding`
     /// instead of flat `identityFields`.
@@ -2538,38 +2504,13 @@ impl VCIssuer {
         Ok(vp.to_string())
     }
 
-    async fn validate_vp_challenge(
-        &self,
-        challenge: Option<&String>,
-    ) -> Result<()> {
-        let config = self.config.read().await;
-        let is_challenge_required = config.is_vp_challenge_required;
-        drop(config);
-
-        match (challenge, is_challenge_required) {
-            (None, true) => {
-                anyhow::bail!("VP challenge is required but not presented");
-            }
-            (Some(challenge), _) => {
-                let stored = self
-                    .vp_challenge_store
-                    .find_by_challenge(challenge)
-                    .await
-                    .context("Failed to lookup VP challenge")?;
-
-                if stored.is_none() {
-                    anyhow::bail!("VP challenge '{}' not found in store", challenge);
-                }
-
-                self.vp_challenge_store
-                    .delete(challenge)
-                    .await
-                    .context("Failed to delete used VP challenge")?;
-            }
-            (None, false) => {}
-        }
-
-        Ok(())
+    #[cfg(test)]
+    pub(crate) fn with_verifier(
+        mut self,
+        verifier: Arc<dyn Verifier>,
+    ) -> Self {
+        self.verifier = verifier;
+        self
     }
 
     /// Verify an agent presentation and return the full set of parts the
@@ -2577,35 +2518,42 @@ impl VCIssuer {
     /// subject id (`credentialSubject.id`), the primary VC issuer DID, the
     /// credential subject fields, and the raw credentials for re-chaining.
     /// Lifetime (`validUntil` / `expirationDate`) is already enforced by
-    /// `verify_vp`, so an expired credential fails here.
+    /// `verify_vp`, so an expired credential fails here. A presentation naming
+    /// [`AUDIT_ONLY_VP_DOMAIN`] fails with
+    /// [`crate::identity::VpDomainRefusal::Label`].
     pub async fn verify_agent_presentation_full(
         &self,
         vp_input: &str,
     ) -> Result<VerifiedAgentPresentation> {
-        self.verify_agent_presentation_for(vp_input, None, None)
-            .await
+        let verified = self
+            .verify_agent_presentation_unaddressed(vp_input)
+            .await?;
+        if names_audit_only(&verified.domains) {
+            warn_not_addressed(&verified.domains, None);
+            return Err(crate::identity::VpDomainRefusal::Label.into());
+        }
+        Ok(verified)
     }
 
     /// [`Self::verify_agent_presentation_full`] for a presentation that came in
-    /// a fabric message received on the Connection Point `recipient_did` over
-    /// the connection whose issuers are `connection`: a `domain` must name
-    /// `recipient_did` (see [`check_presentation_audience`]).
+    /// a fabric message received on the Connection Point `recipient_did`: a
+    /// `domain` must name `recipient_did` (see [`check_presentation_audience`]).
     pub async fn verify_agent_presentation_for(
         &self,
         vp_input: &str,
-        recipient_did: Option<&str>,
-        connection: Option<&crate::gateways::types::PeerIssuers>,
+        recipient_did: &str,
     ) -> Result<VerifiedAgentPresentation> {
         let verified = self
             .verify_agent_presentation_unaddressed(vp_input)
             .await?;
-        check_presentation_audience(&verified.domains, verified.issuer_did.as_deref(), recipient_did, connection)?;
+        check_presentation_audience(&verified.domains, recipient_did)?;
         Ok(verified)
     }
 
-    /// Verifies a presentation's signatures, lifetime and challenge without
-    /// checking who it is addressed to; the caller must call
-    /// [`check_presentation_audience`] before relying on it.
+    /// Verifies a presentation's signatures and lifetime without checking who
+    /// it is addressed to; the caller must call [`check_presentation_audience`]
+    /// before relying on it. A presentation carrying a `challenge` is refused,
+    /// since this gateway issues none.
     pub async fn verify_agent_presentation_unaddressed(
         &self,
         vp_input: &str,
@@ -2618,8 +2566,7 @@ impl VCIssuer {
             .await
             .context("VP verification failed")?;
 
-        self.validate_vp_challenge(result.challenge.as_ref())
-            .await?;
+        anyhow::ensure!(result.challenge.is_none(), "VP carries a challenge this gateway did not issue");
 
         let primary = result.credentials.first();
         let issuer_did = primary.map(|vc| vc.issuer_did.clone());
@@ -2635,6 +2582,7 @@ impl VCIssuer {
             .map(str::to_string);
 
         Ok(VerifiedAgentPresentation {
+            presented: crate::identity::ssi::vp_replay::Presented::new(&result.holder_did, result.replay_keys),
             holder_did: result.holder_did,
             subject_id,
             issuer_did,
@@ -2644,34 +2592,26 @@ impl VCIssuer {
         })
     }
 
-    #[allow(dead_code)]
-    pub async fn create_vp_challenge(
+    /// [`Self::verify_agent_presentation_full`] for a site that expects its
+    /// presentations to name one of `receivers`; a presentation naming none
+    /// fails with a [`crate::identity::VpDomainRefusal`].
+    pub async fn verify_agent_presentation_for_receivers(
         &self,
-        requested_from_did: &str,
-    ) -> Result<(String, String)> {
-        let config = self.config.read().await;
-        let domain = config.proxy_did.clone();
-        drop(config);
-
-        let challenge = uuid::Uuid::new_v4().to_string();
-
-        let record = super::VpChallengeRecord {
-            challenge: challenge.clone(),
-            created_at: chrono::Utc::now(),
-            domain: domain.clone(),
-            requested_from_did: requested_from_did.to_string(),
-        };
-
-        self.vp_challenge_store
-            .store(record)
-            .await
-            .context("Failed to store VP challenge")?;
-        Ok((challenge, domain))
-    }
-
-    #[allow(dead_code)]
-    pub fn get_vp_challenge_store(&self) -> Arc<dyn VpChallengeStore> {
-        Arc::clone(&self.vp_challenge_store)
+        vp_input: &str,
+        receivers: &crate::identity::ExpectedReceivers,
+    ) -> Result<VerifiedAgentPresentation> {
+        let verified = self
+            .verify_agent_presentation_full(vp_input)
+            .await?;
+        if let Err(refusal) = receivers.check(&verified.domains) {
+            warn!(
+                domain_count = verified.domains.len(),
+                expected = ?receivers,
+                "Refusing an identity presentation that is not addressed to this gateway"
+            );
+            return Err(refusal.into());
+        }
+        Ok(verified)
     }
 }
 
@@ -2692,15 +2632,17 @@ pub struct VerifiedAgentPresentation {
     pub raw_credentials: Vec<serde_json::Value>,
     /// The audiences the presentation's proof names in `domain`.
     pub domains: Vec<String>,
+    /// The presentation's proofs, for the request's replay claim.
+    pub presented: crate::identity::ssi::vp_replay::Presented,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::identity::IdentityStore;
     #[cfg(feature = "didwebvh")]
     use crate::identity::didwebvh::signing_key_repair::{SIGNING_KEY_RELATIONSHIPS, wait_before_next_version};
-    use crate::identity::test_helpers::{MockIdentityStore, MockVpChallengeStore};
-    use crate::identity::{IdentityStore, VpChallengeStore};
+    use crate::identity::test_helpers::MockIdentityStore;
     use serde_json::json;
     use std::collections::HashMap;
 
@@ -2820,12 +2762,10 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let identity_store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp_challenge_store = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
-        let orchestrator =
-            VCIssuer::new(temp_dir.path(), "example.com", identity_store, vp_challenge_store, None, None)
-                .await
-                .unwrap();
+        let orchestrator = VCIssuer::new(temp_dir.path(), "example.com", identity_store, None, None)
+            .await
+            .unwrap();
 
         let mut identity_fields = HashMap::new();
         identity_fields.insert(
@@ -2850,7 +2790,14 @@ mod tests {
         let agent_did = response.did;
 
         let vp_json_str = orchestrator
-            .create_agent_identity_presentation(&agent_did, &identity_fields, None, None)
+            .create_agent_identity_presentation_with_binding(
+                &agent_did,
+                &identity_fields,
+                None,
+                None,
+                None,
+                &crate::vta::key_directory::KeyScope::default(),
+            )
             .await
             .unwrap();
 
@@ -2878,19 +2825,11 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let identity_store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp_challenge_store = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
         // Boot 1 — new config, creates did:webvh directly
-        let issuer1 = VCIssuer::new(
-            temp_dir.path(),
-            "example.com",
-            Arc::clone(&identity_store),
-            Arc::clone(&vp_challenge_store),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+        let issuer1 = VCIssuer::new(temp_dir.path(), "example.com", Arc::clone(&identity_store), None, None)
+            .await
+            .unwrap();
         let did1 = issuer1
             .get_issuer_did()
             .await
@@ -2898,16 +2837,9 @@ mod tests {
         assert!(did1.starts_with("did:webvh:"), "Boot 1 must create did:webvh, got: {}", did1);
 
         // Boot 2 — DID is stable
-        let issuer2 = VCIssuer::new(
-            temp_dir.path(),
-            "example.com",
-            Arc::clone(&identity_store),
-            Arc::clone(&vp_challenge_store),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+        let issuer2 = VCIssuer::new(temp_dir.path(), "example.com", Arc::clone(&identity_store), None, None)
+            .await
+            .unwrap();
         let did2 = issuer2
             .get_issuer_did()
             .await
@@ -2915,7 +2847,7 @@ mod tests {
         assert_eq!(did1, did2, "Boot 2 DID must be identical to boot 1 (stable)");
 
         // Boot 3 — DID is still stable
-        let issuer3 = VCIssuer::new(temp_dir.path(), "example.com", identity_store, vp_challenge_store, None, None)
+        let issuer3 = VCIssuer::new(temp_dir.path(), "example.com", identity_store, None, None)
             .await
             .unwrap();
         let did3 = issuer3
@@ -2933,9 +2865,8 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let identity_store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp_challenge_store = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
-        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, vp_challenge_store, None, None)
+        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, None, None)
             .await
             .unwrap();
 
@@ -2954,9 +2885,8 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let identity_store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp_challenge_store = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
-        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, vp_challenge_store, None, None)
+        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, None, None)
             .await
             .unwrap();
 
@@ -2975,9 +2905,8 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let identity_store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp_challenge_store = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
-        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, vp_challenge_store, None, None)
+        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, None, None)
             .await
             .unwrap();
 
@@ -3101,11 +3030,9 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let store1 = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp1 = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
         let store2 = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp2 = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
-        let issuer1 = VCIssuer::new(temp_dir.path(), "example.com", store1, vp1, None, None)
+        let issuer1 = VCIssuer::new(temp_dir.path(), "example.com", store1, None, None)
             .await
             .unwrap();
         let secrets1 = issuer1
@@ -3116,7 +3043,7 @@ mod tests {
         // Serialize so we can compare after reload
         let material1 = serde_json::to_string(&secrets1[0].secret_material).unwrap();
 
-        let issuer2 = VCIssuer::new(temp_dir.path(), "example.com", store2, vp2, None, None)
+        let issuer2 = VCIssuer::new(temp_dir.path(), "example.com", store2, None, None)
             .await
             .unwrap();
         let secrets2 = issuer2
@@ -3145,9 +3072,8 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let identity_store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp_challenge_store = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
-        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, vp_challenge_store, None, None)
+        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, None, None)
             .await
             .unwrap();
 
@@ -3220,9 +3146,8 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let identity_store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp_challenge_store = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
-        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, vp_challenge_store, None, None)
+        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, None, None)
             .await
             .unwrap();
         let did = issuer
@@ -3248,9 +3173,8 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let identity_store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp_challenge_store = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
-        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, vp_challenge_store, None, None)
+        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, None, None)
             .await
             .unwrap();
         let did = issuer
@@ -4586,16 +4510,9 @@ mod tests {
                 .remove("authentication");
         })
         .await;
-        let issuer = VCIssuer::new(
-            dir,
-            "example.com",
-            Arc::new(MockIdentityStore::new()),
-            Arc::new(MockVpChallengeStore::new()),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+        let issuer = VCIssuer::new(dir, "example.com", Arc::new(MockIdentityStore::new()), None, None)
+            .await
+            .unwrap();
         let before = snapshot(dir);
 
         let err = issuer
@@ -4697,16 +4614,9 @@ mod tests {
             document["authentication"] = json!([format!("{did}#key-1")]);
         })
         .await;
-        let issuer = VCIssuer::new(
-            dir,
-            "example.com",
-            Arc::new(MockIdentityStore::new()),
-            Arc::new(MockVpChallengeStore::new()),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+        let issuer = VCIssuer::new(dir, "example.com", Arc::new(MockIdentityStore::new()), None, None)
+            .await
+            .unwrap();
         let did = issuer
             .get_issuer_did()
             .await
@@ -4840,8 +4750,7 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let identity_store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp_challenge_store = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
-        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, vp_challenge_store, None, None)
+        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, None, None)
             .await
             .unwrap();
         issuer
@@ -4912,9 +4821,8 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let identity_store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp_challenge_store = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
-        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, vp_challenge_store, None, None)
+        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, None, None)
             .await
             .unwrap();
 
@@ -4958,9 +4866,8 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let identity_store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp_challenge_store = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
-        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, vp_challenge_store, None, None)
+        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, None, None)
             .await
             .unwrap();
 
@@ -4987,9 +4894,8 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let identity_store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp_challenge_store = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
-        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, vp_challenge_store, None, None)
+        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, None, None)
             .await
             .unwrap();
 
@@ -5022,9 +4928,8 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let identity_store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp_challenge_store = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
-        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, vp_challenge_store, None, None)
+        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, None, None)
             .await
             .unwrap();
 
@@ -5054,9 +4959,8 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let identity_store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp_challenge_store = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
-        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, vp_challenge_store, None, None)
+        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, None, None)
             .await
             .unwrap();
 
@@ -5078,9 +4982,8 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let identity_store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp_challenge_store = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
-        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, vp_challenge_store, None, None)
+        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, None, None)
             .await
             .unwrap();
 
@@ -5108,10 +5011,9 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
         // Boot 1 — new config, did:web
-        let issuer1 = VCIssuer::new(temp_dir.path(), "example.com", Arc::clone(&store), Arc::clone(&vp), None, None)
+        let issuer1 = VCIssuer::new(temp_dir.path(), "example.com", Arc::clone(&store), None, None)
             .await
             .unwrap();
         let secrets_before = issuer1
@@ -5121,7 +5023,7 @@ mod tests {
         let ed25519_before = serde_json::to_string(&secrets_before[0].secret_material).unwrap();
 
         // Boot 2 — migration fires, switches to did:webvh
-        let issuer2 = VCIssuer::new(temp_dir.path(), "example.com", store, vp, None, None)
+        let issuer2 = VCIssuer::new(temp_dir.path(), "example.com", store, None, None)
             .await
             .unwrap();
         let secrets_after = issuer2
@@ -5147,10 +5049,9 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
         // Boot 1 — new config
-        let issuer1 = VCIssuer::new(temp_dir.path(), "example.com", Arc::clone(&store), Arc::clone(&vp), None, None)
+        let issuer1 = VCIssuer::new(temp_dir.path(), "example.com", Arc::clone(&store), None, None)
             .await
             .unwrap();
         let secrets_before = issuer1
@@ -5160,7 +5061,7 @@ mod tests {
         let x25519_before = serde_json::to_string(&secrets_before[1].secret_material).unwrap();
 
         // Boot 2 — migration fires
-        let issuer2 = VCIssuer::new(temp_dir.path(), "example.com", store, vp, None, None)
+        let issuer2 = VCIssuer::new(temp_dir.path(), "example.com", store, None, None)
             .await
             .unwrap();
         let secrets_after = issuer2
@@ -5180,10 +5081,9 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
         // Boot 1 — new config
-        let issuer1 = VCIssuer::new(temp_dir.path(), "example.com", Arc::clone(&store), Arc::clone(&vp), None, None)
+        let issuer1 = VCIssuer::new(temp_dir.path(), "example.com", Arc::clone(&store), None, None)
             .await
             .unwrap();
         let secrets_before = issuer1
@@ -5193,7 +5093,7 @@ mod tests {
         let p256_before = serde_json::to_string(&secrets_before[2].secret_material).unwrap();
 
         // Boot 2 — migration fires
-        let issuer2 = VCIssuer::new(temp_dir.path(), "example.com", store, vp, None, None)
+        let issuer2 = VCIssuer::new(temp_dir.path(), "example.com", store, None, None)
             .await
             .unwrap();
         let secrets_after = issuer2
@@ -5214,22 +5114,14 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let identity_store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp_challenge_store = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
         // Boot 1 — new config
-        VCIssuer::new(
-            temp_dir.path(),
-            "example.com",
-            Arc::clone(&identity_store),
-            Arc::clone(&vp_challenge_store),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+        VCIssuer::new(temp_dir.path(), "example.com", Arc::clone(&identity_store), None, None)
+            .await
+            .unwrap();
 
         // Boot 2 — migration fires, proxy_did is now did:webvh
-        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, vp_challenge_store, None, None)
+        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, None, None)
             .await
             .unwrap();
 
@@ -5264,15 +5156,14 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
         // Boot 1 — new config
-        VCIssuer::new(temp_dir.path(), "example.com", Arc::clone(&store), Arc::clone(&vp), None, None)
+        VCIssuer::new(temp_dir.path(), "example.com", Arc::clone(&store), None, None)
             .await
             .unwrap();
 
         // Boot 2 — migration fires
-        let issuer = VCIssuer::new(temp_dir.path(), "example.com", store, vp, None, None)
+        let issuer = VCIssuer::new(temp_dir.path(), "example.com", store, None, None)
             .await
             .unwrap();
         let did = issuer
@@ -5349,8 +5240,7 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let identity_store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp_challenge_store = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
-        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, vp_challenge_store, None, None)
+        let issuer = VCIssuer::new(temp_dir.path(), "example.com", identity_store, None, None)
             .await
             .unwrap();
 
@@ -5398,10 +5288,9 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
         // Boot 1 — new config, proxy_did = did:web:example.com
-        let issuer1 = VCIssuer::new(temp_dir.path(), "example.com", Arc::clone(&store), Arc::clone(&vp), None, None)
+        let issuer1 = VCIssuer::new(temp_dir.path(), "example.com", Arc::clone(&store), None, None)
             .await
             .unwrap();
 
@@ -5413,7 +5302,7 @@ mod tests {
 
         // Boot 2 — migration fires, proxy_did becomes did:webvh
         drop(issuer1);
-        let _issuer2 = VCIssuer::new(temp_dir.path(), "example.com", store, vp, None, None)
+        let _issuer2 = VCIssuer::new(temp_dir.path(), "example.com", store, None, None)
             .await
             .unwrap();
 
@@ -5443,13 +5332,12 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
         // Boot 1 then Boot 2 (migration fires)
-        VCIssuer::new(temp_dir.path(), "example.com", Arc::clone(&store), Arc::clone(&vp), None, None)
+        VCIssuer::new(temp_dir.path(), "example.com", Arc::clone(&store), None, None)
             .await
             .unwrap();
-        let issuer2 = VCIssuer::new(temp_dir.path(), "example.com", store, vp, None, None)
+        let issuer2 = VCIssuer::new(temp_dir.path(), "example.com", store, None, None)
             .await
             .unwrap();
 
@@ -5496,13 +5384,12 @@ mod tests {
             .unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
 
         // Boot 1 then Boot 2 (migration fires)
-        VCIssuer::new(temp_dir.path(), "example.com", Arc::clone(&store), Arc::clone(&vp), None, None)
+        VCIssuer::new(temp_dir.path(), "example.com", Arc::clone(&store), None, None)
             .await
             .unwrap();
-        let issuer2 = VCIssuer::new(temp_dir.path(), "example.com", store, vp, None, None)
+        let issuer2 = VCIssuer::new(temp_dir.path(), "example.com", store, None, None)
             .await
             .unwrap();
 
@@ -5579,55 +5466,106 @@ mod tests {
         assert!(format!("{err:#}").contains("VP verification failed"), "unexpected error: {err:#}");
     }
 
-    #[test]
-    fn vp_audience_accepts_a_presentation_without_domain() {
-        assert!(ensure_vp_audience(&[], None, false).is_ok());
-        assert!(ensure_vp_audience(&[], Some("did:example:cp"), false).is_ok());
+    fn audience_refusal(domains: &[&str]) -> Option<crate::identity::VpDomainRefusal> {
+        let domains: Vec<String> = domains
+            .iter()
+            .map(|domain| domain.to_string())
+            .collect();
+        check_presentation_audience(&domains, "did:example:cp")
+            .err()
+            .map(|error| {
+                *error
+                    .downcast_ref::<crate::identity::VpDomainRefusal>()
+                    .expect("an unaddressed presentation fails with a domain refusal")
+            })
     }
 
     #[test]
-    fn vp_audience_refuses_a_presentation_without_domain_when_one_is_required() {
-        let err = ensure_vp_audience(&[], Some("did:example:cp"), true).unwrap_err();
-        assert_eq!(err.to_string(), VP_NOT_ADDRESSED_ERROR);
+    fn vp_audience_refuses_a_presentation_without_domain() {
+        assert_eq!(audience_refusal(&[]), Some(crate::identity::VpDomainRefusal::Missing));
     }
 
     #[test]
     fn vp_audience_accepts_the_receiving_connection_point_did() {
-        assert!(ensure_vp_audience(&["did:example:cp".to_string()], Some("did:example:cp"), true).is_ok());
+        assert_eq!(audience_refusal(&["did:example:cp"]), None);
+        assert_eq!(audience_refusal(&["did:example:cp#key-1"]), None);
     }
 
     #[test]
-    fn vp_audience_refuses_another_did() {
-        let err = ensure_vp_audience(&["did:example:other".to_string()], Some("did:example:cp"), false).unwrap_err();
-        assert_eq!(err.to_string(), VP_NOT_ADDRESSED_ERROR);
+    fn vp_audience_refuses_another_receiver() {
+        use crate::identity::VpDomainRefusal;
+        assert_eq!(audience_refusal(&["did:example:other"]), Some(VpDomainRefusal::Wrong));
+        assert_eq!(audience_refusal(&["https://target.example"]), Some(VpDomainRefusal::Wrong));
     }
 
     #[test]
-    fn vp_audience_accepts_any_domain_without_a_recipient() {
-        assert!(ensure_vp_audience(&["https://target.example".to_string()], None, false).is_ok());
-        assert!(ensure_vp_audience(&["did:example:other".to_string()], None, false).is_ok());
-    }
-
-    #[test]
-    fn vp_audience_refuses_the_audit_only_domain_with_or_without_a_recipient() {
-        let audit_only = [AUDIT_ONLY_VP_DOMAIN.to_string()];
-        assert!(ensure_vp_audience(&audit_only, Some("did:example:cp"), false).is_err());
-        assert!(ensure_vp_audience(&audit_only, None, false).is_err());
-        let with_recipient = [AUDIT_ONLY_VP_DOMAIN.to_string(), "did:example:cp".to_string()];
-        assert!(ensure_vp_audience(&with_recipient, Some("did:example:cp"), false).is_err());
+    fn vp_audience_refuses_every_label_even_beside_the_receiving_did() {
+        use crate::identity::VpDomainRefusal;
+        for label in [AUDIT_ONLY_VP_DOMAIN, "urn:agent-gateway:label:answer", "urn:agent-gateway:label:proxy"] {
+            let expected = Some(VpDomainRefusal::Label);
+            assert_eq!(audience_refusal(&[label]), expected, "{label}");
+            assert_eq!(audience_refusal(&[label, "did:example:cp"]), expected, "{label} with the DID");
+        }
     }
 
     #[test]
     fn vp_audience_accepts_a_list_that_names_this_gateway() {
-        let domains = vec!["https://target.example".to_string(), "did:example:cp".to_string()];
-        assert!(ensure_vp_audience(&domains, Some("did:example:cp"), false).is_ok());
+        assert_eq!(audience_refusal(&["https://target.example", "did:example:cp"]), None);
+    }
+
+    /// What verifying a signed presentation bound to `domain` (none for an
+    /// unbound one) at a site expecting `receivers` gives: `Ok` or the domain
+    /// refusal.
+    async fn domain_outcome(
+        domain: Option<&str>,
+        receivers: &crate::identity::ExpectedReceivers,
+    ) -> Result<(), Option<crate::identity::VpDomainRefusal>> {
+        let signed = match domain {
+            Some(domain) => crate::identity::test_helpers::signed_agent_presentation_bound_to(domain).await,
+            None => crate::identity::test_helpers::signed_agent_presentation().await,
+        };
+        signed
+            .issuer
+            .verify_agent_presentation_for_receivers(
+                &signed
+                    .presentation
+                    .to_string(),
+                receivers,
+            )
+            .await
+            .map(|verified| assert_eq!(verified.holder_did, signed.holder_did))
+            .map_err(|e| {
+                e.downcast_ref::<crate::identity::VpDomainRefusal>()
+                    .copied()
+            })
+    }
+
+    #[tokio::test]
+    async fn a_presentation_is_verified_only_for_a_receiver_it_names() {
+        use crate::identity::{ExpectedReceivers, VpDomainRefusal};
+        let ours = ExpectedReceivers::dids(["did:web:receiver.example"]);
+        for (domain, outcome) in [
+            (Some("did:web:receiver.example"), Ok(())),
+            (Some("did:web:other.example"), Err(Some(VpDomainRefusal::Wrong))),
+            (None, Err(Some(VpDomainRefusal::Missing))),
+            (Some("urn:agent-gateway:label:answer"), Err(Some(VpDomainRefusal::Label))),
+            (Some("receiver.example"), Err(Some(VpDomainRefusal::Unparseable))),
+        ] {
+            assert_eq!(domain_outcome(domain, &ours).await, outcome, "{domain:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unchecked_site_verifies_a_presentation_without_a_domain() {
+        assert_eq!(domain_outcome(None, &crate::identity::ExpectedReceivers::Unchecked).await, Ok(()));
     }
 
     #[test]
     fn vp_audience_refusal_names_no_caller_supplied_domain() {
         let domains = vec![format!("did:example:{}", "x".repeat(4096))];
-        let err = ensure_vp_audience(&domains, Some("did:example:cp"), false).unwrap_err();
-        assert_eq!(err.to_string(), VP_NOT_ADDRESSED_ERROR);
+        let err = check_presentation_audience(&domains, "did:example:cp").unwrap_err();
+        assert_eq!(err.to_string(), crate::identity::VpDomainRefusal::Wrong.to_string());
+        assert!(!format!("{err:#}").contains("xxxx"), "{err:#}");
     }
 
     #[test]
@@ -5637,12 +5575,23 @@ mod tests {
             Some("https://target.example")
         );
         assert_eq!(vp_domain_for_endpoint("http://gw2:8080/mcp").as_deref(), Some("http://gw2:8080"));
+        assert_eq!(vp_domain_for_endpoint("https://target.example./a2a").as_deref(), Some("https://target.example"));
         assert_eq!(vp_domain_for_endpoint("fabric://gateway-1/surface"), None);
         assert_eq!(vp_domain_for_endpoint("not a url"), None);
     }
 
     #[test]
+    fn receiver_domain_for_names_the_proxy_label_for_an_mcp_proxy_and_the_origin_otherwise() {
+        assert_eq!(receiver_domain_for("proxy://orders").as_deref(), Some("urn:agent-gateway:label:proxy"));
+        assert_eq!(receiver_domain_for("https://Target.example:443/mcp").as_deref(), Some("https://target.example"));
+        assert_eq!(receiver_domain_for("fabric://gateway-1/surface"), None);
+        assert_eq!(receiver_domain_for("not a url"), None);
+    }
+
+    #[test]
     fn a_request_presentation_is_bound_to_the_target_only_when_injected() {
+        assert_eq!(request_vp_domain(true, "proxy://orders").as_deref(), Some("urn:agent-gateway:label:proxy"));
+        assert_eq!(request_vp_domain(false, "proxy://orders").as_deref(), Some(AUDIT_ONLY_VP_DOMAIN));
         assert_eq!(request_vp_domain(true, "https://target.example/a2a").as_deref(), Some("https://target.example"));
         assert_eq!(request_vp_domain(false, "https://target.example/a2a").as_deref(), Some(AUDIT_ONLY_VP_DOMAIN));
         assert_eq!(request_vp_domain(false, "not a url").as_deref(), Some(AUDIT_ONLY_VP_DOMAIN));
@@ -5665,6 +5614,50 @@ mod tests {
         assert_eq!(verified.holder_did, signed.holder_did);
     }
 
+    struct VerifiesWithoutAReplayKey;
+
+    #[async_trait::async_trait]
+    impl Verifier for VerifiesWithoutAReplayKey {
+        async fn verify_vp(
+            &self,
+            _presentation: &serde_json::Value,
+        ) -> Result<crate::identity::ssi::verifier::VpVerificationResult> {
+            Ok(crate::identity::ssi::verifier::VpVerificationResult {
+                holder_did: "did:example:holder".to_string(),
+                credentials: Vec::new(),
+                raw_credentials: Vec::new(),
+                domains: Vec::new(),
+                challenge: None,
+                replay_keys: vec![None],
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_presentation_in_a_format_without_a_replay_key_still_verifies_but_is_not_admitted() {
+        use crate::identity::ssi::vp_replay::{FLOW_ACCESS_POINT, VpRefusal, admit};
+        let (mut issuer, _tmp) = crate::identity::test_helpers::test_vc_issuer().await;
+        issuer.verifier = Arc::new(VerifiesWithoutAReplayKey);
+        let vp = json!({ "holder": "did:example:holder" }).to_string();
+
+        let verified = issuer
+            .verify_agent_presentation_full(&vp)
+            .await
+            .expect("a fetched agent card is verified without a claim");
+
+        assert_eq!(verified.holder_did, "did:example:holder");
+        assert_eq!(
+            admit(
+                FLOW_ACCESS_POINT,
+                &verified.presented,
+                &crate::identity::ssi::vp_replay::ClaimBucket::Unauthenticated
+            )
+            .await
+            .err(),
+            Some(VpRefusal::Unsupported)
+        );
+    }
+
     #[tokio::test]
     async fn verify_refuses_an_audit_only_presentation_without_a_recipient() {
         let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to(AUDIT_ONLY_VP_DOMAIN).await;
@@ -5679,7 +5672,31 @@ mod tests {
             .await
             .expect_err("an audit-only presentation must not verify on a direct path");
 
-        assert!(format!("{err:#}").contains(VP_NOT_ADDRESSED_ERROR), "{err:#}");
+        assert_eq!(
+            err.downcast_ref::<crate::identity::VpDomainRefusal>(),
+            Some(&crate::identity::VpDomainRefusal::Label)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_audit_only_presentation_is_refused_as_a_label_at_every_receiver_site() {
+        use crate::identity::{ExpectedReceivers, VpDomainRefusal};
+        for receivers in [
+            ExpectedReceivers::origins(["https://gateway.example"]),
+            ExpectedReceivers::dids(["did:web:receiver.example"]),
+            ExpectedReceivers::Unchecked,
+        ] {
+            assert_eq!(
+                domain_outcome(Some(AUDIT_ONLY_VP_DOMAIN), &receivers).await,
+                Err(Some(VpDomainRefusal::Label)),
+                "{receivers:?}"
+            );
+        }
+        assert_eq!(
+            domain_outcome(Some("https://gateway.example"), &ExpectedReceivers::origins(["https://gateway.example"]))
+                .await,
+            Ok(())
+        );
     }
 
     #[tokio::test]
@@ -5691,15 +5708,104 @@ mod tests {
 
         signed
             .issuer
-            .verify_agent_presentation_for(&presentation, Some("did:example:cp"), None)
+            .verify_agent_presentation_for(&presentation, "did:example:cp")
             .await
             .expect("a presentation bound to the receiving Connection Point must verify");
         let err = signed
             .issuer
-            .verify_agent_presentation_for(&presentation, Some("did:example:other-cp"), None)
+            .verify_agent_presentation_for(&presentation, "did:example:other-cp")
             .await
             .expect_err("a presentation bound to another Connection Point must not verify");
-        assert!(format!("{err:#}").contains(VP_NOT_ADDRESSED_ERROR), "{err:#}");
+        assert_eq!(
+            err.downcast_ref::<crate::identity::VpDomainRefusal>(),
+            Some(&crate::identity::VpDomainRefusal::Wrong)
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_refuses_an_unbound_presentation_at_a_connection_point() {
+        let signed = crate::identity::test_helpers::signed_agent_presentation().await;
+
+        let err = signed
+            .issuer
+            .verify_agent_presentation_for(
+                &signed
+                    .presentation
+                    .to_string(),
+                "did:example:cp",
+            )
+            .await
+            .expect_err("a presentation with no domain must not verify at a Connection Point");
+
+        assert_eq!(
+            err.downcast_ref::<crate::identity::VpDomainRefusal>(),
+            Some(&crate::identity::VpDomainRefusal::Missing)
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_refuses_a_label_presentation_at_a_connection_point() {
+        for label in ["urn:agent-gateway:label:answer", "urn:agent-gateway:label:proxy"] {
+            let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to(label).await;
+
+            let err = signed
+                .issuer
+                .verify_agent_presentation_for(
+                    &signed
+                        .presentation
+                        .to_string(),
+                    "did:example:cp",
+                )
+                .await
+                .expect_err("a label names no receiver");
+
+            assert_eq!(
+                err.downcast_ref::<crate::identity::VpDomainRefusal>(),
+                Some(&crate::identity::VpDomainRefusal::Label),
+                "{label}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_fails_a_tampered_presentation_without_a_domain_refusal() {
+        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("did:example:cp").await;
+        let mut tampered = signed.presentation.clone();
+        tampered["proof"]["proofValue"] =
+            json!("z11111111111111111111111111111111111111111111111111111111111111111111");
+
+        let err = signed
+            .issuer
+            .verify_agent_presentation_for(&tampered.to_string(), "did:example:cp")
+            .await
+            .expect_err("a presentation whose signature fails must not verify");
+
+        assert!(
+            err.downcast_ref::<crate::identity::VpDomainRefusal>()
+                .is_none(),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_presentation_past_its_lifetime_is_counted_as_a_lifetime_refusal() {
+        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("did:example:cp").await;
+        let mut stale = signed.presentation.clone();
+        let created = chrono::Utc::now() - chrono::Duration::minutes(20);
+        stale["proof"]["created"] = json!(created.to_rfc3339());
+        stale["proof"]["expires"] = json!((created + chrono::Duration::minutes(5)).to_rfc3339());
+
+        let err = signed
+            .issuer
+            .verify_agent_presentation_unaddressed(&stale.to_string())
+            .await
+            .expect_err("a presentation past its lifetime must not verify");
+
+        assert_eq!(
+            crate::identity::ssi::vp_replay::VpRefusalReason::of(&err),
+            Some(crate::identity::ssi::vp_replay::VpRefusalReason::Lifetime),
+            "{err:#}"
+        );
     }
 
     #[tokio::test]
@@ -5712,47 +5818,19 @@ mod tests {
                 &signed
                     .presentation
                     .to_string(),
-                Some("did:example:cp"),
-                Some(&relaying_connection(&signed.issuer_did, false)),
+                "did:example:cp",
             )
             .await
-            .expect_err("an audit-only presentation must never verify, not even relayed");
+            .expect_err("an audit-only presentation must never verify");
 
-        assert!(format!("{err:#}").contains(VP_NOT_ADDRESSED_ERROR), "{err:#}");
-    }
-
-    fn relaying_connection(
-        trusted_issuer: &str,
-        require_addressed_presentations: bool,
-    ) -> crate::gateways::types::PeerIssuers {
-        crate::gateways::types::PeerIssuers {
-            attested: Some("did:example:peer-gateway".to_string()),
-            trusted: vec![trusted_issuer.to_string()],
-            require_addressed_presentations,
-        }
+        assert_eq!(
+            err.downcast_ref::<crate::identity::VpDomainRefusal>(),
+            Some(&crate::identity::VpDomainRefusal::Label)
+        );
     }
 
     #[tokio::test]
-    async fn verify_accepts_a_relayed_presentation_from_a_trusted_issuer() {
-        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("did:example:other-cp").await;
-
-        let verified = signed
-            .issuer
-            .verify_agent_presentation_for(
-                &signed
-                    .presentation
-                    .to_string(),
-                Some("did:example:cp"),
-                Some(&relaying_connection(&signed.issuer_did, false)),
-            )
-            .await
-            .expect("a connection may relay a trusted issuer's presentation addressed elsewhere");
-
-        assert_eq!(verified.holder_did, signed.holder_did);
-    }
-
-    #[tokio::test]
-    async fn verify_refuses_a_relayed_presentation_when_the_connection_requires_addressed_ones() {
+    async fn verify_refuses_a_presentation_addressed_elsewhere_from_any_issuer() {
         let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("did:example:other-cp").await;
 
         let err = signed
@@ -5761,80 +5839,15 @@ mod tests {
                 &signed
                     .presentation
                     .to_string(),
-                Some("did:example:cp"),
-                Some(&relaying_connection(&signed.issuer_did, true)),
+                "did:example:cp",
             )
             .await
-            .expect_err("a connection that requires addressed presentations must refuse a relayed one");
+            .expect_err("a presentation naming another receiver is refused, relayed or not");
 
-        assert!(format!("{err:#}").contains(VP_NOT_ADDRESSED_ERROR), "{err:#}");
-    }
-
-    #[tokio::test]
-    async fn verify_refuses_a_presentation_from_the_peer_itself_addressed_elsewhere() {
-        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("did:example:other-cp").await;
-        let connection = crate::gateways::types::PeerIssuers {
-            attested: Some(signed.issuer_did.clone()),
-            trusted: Vec::new(),
-            require_addressed_presentations: false,
-        };
-
-        let err = signed
-            .issuer
-            .verify_agent_presentation_for(
-                &signed
-                    .presentation
-                    .to_string(),
-                Some("did:example:cp"),
-                Some(&connection),
-            )
-            .await
-            .expect_err("the peer's own presentation must be addressed to this gateway");
-
-        assert!(format!("{err:#}").contains(VP_NOT_ADDRESSED_ERROR), "{err:#}");
-    }
-
-    #[tokio::test]
-    async fn verify_refuses_an_unbound_relayed_presentation_when_the_connection_requires_addressed_ones() {
-        let signed = crate::identity::test_helpers::signed_agent_presentation().await;
-
-        let err = signed
-            .issuer
-            .verify_agent_presentation_for(
-                &signed
-                    .presentation
-                    .to_string(),
-                Some("did:example:cp"),
-                Some(&relaying_connection(&signed.issuer_did, true)),
-            )
-            .await
-            .expect_err("a connection that requires addressed presentations must refuse an unbound relayed one");
-
-        assert!(format!("{err:#}").contains(VP_NOT_ADDRESSED_ERROR), "{err:#}");
-    }
-
-    #[tokio::test]
-    async fn verify_accepts_an_unbound_presentation_from_the_peer_itself_when_addressed_ones_are_required() {
-        let signed = crate::identity::test_helpers::signed_agent_presentation().await;
-        let connection = crate::gateways::types::PeerIssuers {
-            attested: Some(signed.issuer_did.clone()),
-            trusted: vec![signed.issuer_did.clone()],
-            require_addressed_presentations: true,
-        };
-
-        let verified = signed
-            .issuer
-            .verify_agent_presentation_for(
-                &signed
-                    .presentation
-                    .to_string(),
-                Some("did:example:cp"),
-                Some(&connection),
-            )
-            .await
-            .expect("the peer's own presentation may still name no domain");
-
-        assert_eq!(verified.holder_did, signed.holder_did);
+        assert_eq!(
+            err.downcast_ref::<crate::identity::VpDomainRefusal>(),
+            Some(&crate::identity::VpDomainRefusal::Wrong)
+        );
     }
 
     #[tokio::test]
@@ -5855,6 +5868,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn verify_refuses_a_presentation_that_carries_a_challenge() {
+        let signed = crate::identity::test_helpers::signed_agent_presentation_with_challenge("nonce-1").await;
+
+        let error = signed
+            .issuer
+            .verify_agent_presentation_full(
+                &signed
+                    .presentation
+                    .to_string(),
+            )
+            .await
+            .expect_err("this gateway issues no challenge, so a presentation carrying one must be refused");
+
+        assert_eq!(error.to_string(), "VP carries a challenge this gateway did not issue");
+    }
+
+    #[test]
+    fn saved_issuer_config_still_reads_a_file_with_the_removed_challenge_setting() {
+        let saved: SavedIssuerConfig = serde_json::from_value(json!({
+            "proxy_did": "did:web:gateway.example.com",
+            "signing_key": {"kty": "OKP"},
+            "is_vp_challenge_required": true
+        }))
+        .expect("an issuer_config.json written before the setting was removed must still load");
+
+        assert_eq!(saved.proxy_did, "did:web:gateway.example.com");
+    }
+
+    #[test]
+    fn only_a_stored_true_challenge_setting_is_reported() {
+        assert!(stored_challenge_setting_is_true(r#"{"is_vp_challenge_required": true}"#));
+        assert!(!stored_challenge_setting_is_true(r#"{"is_vp_challenge_required": false}"#));
+        assert!(!stored_challenge_setting_is_true(r#"{"proxy_did": "did:web:example.com"}"#));
+        assert!(!stored_challenge_setting_is_true(r#"{"is_vp_challenge_required": "true"}"#));
+        assert!(!stored_challenge_setting_is_true(r#"{"is_vp_challenge_required": 1}"#));
+        assert!(!stored_challenge_setting_is_true("not json"));
+    }
+
+    #[tokio::test]
+    async fn a_stored_challenge_setting_is_ignored_and_presentations_verify() {
+        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to_its_gateway().await;
+        let storage = tempfile::tempdir().unwrap();
+        let path = storage
+            .path()
+            .join("issuer_config.json");
+        let created = VCIssuer::new(storage.path(), "example.com", Arc::new(MockIdentityStore::new()), None, None)
+            .await
+            .unwrap();
+        drop(created);
+        let mut saved: serde_json::Value = serde_json::from_str(
+            &read_issuer_file(&path)
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        saved["is_vp_challenge_required"] = json!(true);
+        write_issuer_file(&path, &saved.to_string())
+            .await
+            .unwrap();
+
+        let restarted = VCIssuer::new(storage.path(), "example.com", Arc::new(MockIdentityStore::new()), None, None)
+            .await
+            .unwrap();
+        restarted
+            .verify_agent_presentation_unaddressed(
+                &signed
+                    .presentation
+                    .to_string(),
+            )
+            .await
+            .expect("a leftover challenge setting no longer refuses presentations");
+    }
+
+    #[tokio::test]
     async fn test_mode_does_not_mint_for_unknown_agent_did() {
         if !run_with_ag_test_mode_env() {
             return;
@@ -5863,7 +5951,14 @@ mod tests {
         let identity_fields = HashMap::from([("name".to_string(), json!("agent"))]);
 
         let result = issuer
-            .create_agent_identity_presentation("did:example:no-key", &identity_fields, None, None)
+            .create_agent_identity_presentation_with_binding(
+                "did:example:no-key",
+                &identity_fields,
+                None,
+                None,
+                None,
+                &crate::vta::key_directory::KeyScope::default(),
+            )
             .await;
 
         let err = result.expect_err("minting without a provisioned agent key must fail, whatever the environment says");
@@ -8175,7 +8270,14 @@ mod surface_injection_tests {
         ) -> serde_json::Value {
             let vp = f
                 .issuer
-                .create_agent_identity_presentation(did, &HashMap::new(), None, None)
+                .create_agent_identity_presentation_with_binding(
+                    did,
+                    &HashMap::new(),
+                    None,
+                    None,
+                    None,
+                    &crate::vta::key_directory::KeyScope::default(),
+                )
                 .await
                 .unwrap();
             serde_json::from_str::<serde_json::Value>(&vp).unwrap()["proof"]["proofPurpose"].clone()
