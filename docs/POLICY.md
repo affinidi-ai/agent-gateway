@@ -130,7 +130,7 @@ caller context the gateway and surface policies get:
 | `input.mcp.protocol_version`, `client_capabilities`, `client_info` | Set for a modern (`2026-07-28`) request only. |
 | `input.jwt` | The claims of the bearer token in the request's `Authorization` header, absent without one; on Fabric receive, of the header the sending gateway forwarded. The gateway decodes these claims without verifying the token. A tool policy that reads `input.jwt` belongs only on a closed Access Point whose Caller Context methods are all JWT Bearer reading the `Authorization` header with the `Bearer` scheme. |
 | `input.channel` | The surface's `name`, `id` (the surface id) and `protocol` (`mcp`). |
-| `input.request` | `source_ip` (`fabric` on Fabric receive), `method` and `path`. |
+| `input.request` | `source_ip`, `method` and `path`. `source_ip` is the caller's address: the TCP peer, or the `X-Forwarded-For` address only when the peer is in `client_ip.trusted_proxies` ([`gateway.json`](CONFIGURATION_REFERENCE.md#gatewayjson)); `fabric` on Fabric receive. |
 
 The input has no `source_auth`, `agent`, `extension_identity` or `trust_check_results`.
 
@@ -1095,6 +1095,12 @@ set only when a presentation from one of the peer's connection issuers carried i
 written for direct callers may refuse Fabric callers. The decision is recorded with flow
 `fabric` and `via_fabric: true`, as every policy decision made on a request received over
 Fabric is.
+
+The gateway does not decompress, so a Target whose answer a response policy reads is asked for
+an uncompressed one, `Accept-Encoding: identity` in place of the caller's value, on an Access
+Point and on a Transit Point. An answer compressed all the same is refused with `502`
+(`Upstream response is compressed` on an Access Point) rather than passed on unchecked. A surface
+or Transit Point without a response policy keeps the caller's `Accept-Encoding`.
 
 A Transit Point's response policy gets `input.transit`, `input.extension_identity` while the
 managed agent has an identity, and `input.source_auth` when the Transit Point authenticated a

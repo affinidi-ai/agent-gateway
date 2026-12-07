@@ -601,7 +601,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_tools_list_notification_to_a_legacy_sse_only_target_gets_no_tool_list_under_gating() {
+    async fn a_tools_list_notification_to_a_legacy_sse_only_target_gets_its_refusal_and_no_tool_list_under_gating() {
         let target = crate::proxy::response_policy::test_targets::legacy_sse_only_target().await;
         let surface = mcp_surface(
             &target,
@@ -622,8 +622,12 @@ mod tests {
         )
         .await;
 
-        assert_eq!(status, axum::http::StatusCode::NO_CONTENT, "{body}");
-        assert_eq!(body, "", "a notification is answered with nothing");
+        assert_eq!(
+            status,
+            axum::http::StatusCode::METHOD_NOT_ALLOWED,
+            "the Target's refusal reaches the caller: {body}"
+        );
+        assert!(!body.contains("get_news") && !body.contains("summarize"), "no tool list reaches the caller: {body}");
     }
 
     #[test]

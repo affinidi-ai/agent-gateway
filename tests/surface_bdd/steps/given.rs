@@ -20,9 +20,9 @@ use crate::bdd_support::gateway_process::SURFACE_TEST_AUTH_TOKEN as TEST_AUTH_TO
 use crate::bdd_support::mock_server::{MockAgentFixture, MockResponse, MockStream};
 use crate::bdd_support::policies::{
     build_gateway_request_path_policy, build_mcp_tool_allow_all_policy, build_mcp_tool_allow_policy,
-    build_mcp_tool_deny_all_policy, build_surface_a2a_method_policy, build_surface_request_content_policy,
-    build_surface_request_path_policy, build_surface_response_content_type_policy,
-    build_transit_point_request_path_policy,
+    build_mcp_tool_deny_all_policy, build_mcp_tool_source_ip_policy, build_surface_a2a_method_policy,
+    build_surface_request_content_policy, build_surface_request_path_policy,
+    build_surface_response_content_type_policy, build_transit_point_request_path_policy,
 };
 use crate::world::{
     ApiKeyProviderSourceAuthConfig, ApiKeySourceAuthConfig, CallerKeyFixture, CredentialProviderKind,
@@ -2566,7 +2566,22 @@ fn surface_has_every_response_policy(
         Some(surface_name.as_str()),
         "the response policy must be set on the configured surface"
     );
-    let rego = match decision.as_str() {
+    set_every_response_policy(world, &decision);
+}
+
+#[given(regex = r#"^the surface has a response policy that (allows|denies) every response$"#)]
+fn the_surface_has_every_response_policy(
+    world: &mut SurfaceWorld,
+    decision: String,
+) {
+    set_every_response_policy(world, &decision);
+}
+
+fn set_every_response_policy(
+    world: &mut SurfaceWorld,
+    decision: &str,
+) {
+    let rego = match decision {
         "allows" => "package surface.policy\n\ndefault allow := true\n",
         _ => "package surface.policy\n\ndefault allow := false\n",
     };
@@ -2616,6 +2631,29 @@ fn a2a_surface_targeting_managed_agent(
 ) {
     register_primary_managed_agent(world, &agent_name);
     world.surface_config.protocol = "a2a".to_string();
+}
+
+#[given(regex = r#"^managed agent "([^"]+)" compresses its replies with gzip (when asked|even when not asked)$"#)]
+fn managed_agent_compresses_its_replies(
+    world: &mut SurfaceWorld,
+    agent_name: String,
+    when: String,
+) {
+    world
+        .actors
+        .expect_target_kind(&agent_name, TargetActorKind::ManagedAgent);
+    let mut response = MockResponse::json(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+            "kind": "message",
+            "messageId": "msg-gzip",
+            "role": "agent",
+            "parts": [{"kind": "text", "text": "a compressed reply"}]
+        }
+    }));
+    response.stream = gzip_stream(&when);
+    set_target_response_for_actor(world, &agent_name, response);
 }
 
 #[given(expr = "managed agent {string} is failing with status {int}")]
@@ -3090,6 +3128,19 @@ fn mcp_surface_enforces_wildcard_policy_denying_caller_claims(world: &mut Surfac
         .mcp_wildcard_tool_policy = Some(McpWildcardToolPolicyFixture {
         policy_definition_id: "bdd-mcp-wildcard-no-caller-claims-policy".to_string(),
         rego: caller_claims_denying_policy("input.mcp.params._meta"),
+    });
+}
+
+#[given(expr = "the MCP surface enforces a wildcard default tool policy that allows only source address {string}")]
+fn mcp_surface_enforces_wildcard_source_ip_policy(
+    world: &mut SurfaceWorld,
+    source_ip: String,
+) {
+    world
+        .surface_config
+        .mcp_wildcard_tool_policy = Some(McpWildcardToolPolicyFixture {
+        policy_definition_id: "bdd-mcp-wildcard-source-ip-policy".to_string(),
+        rego: build_mcp_tool_source_ip_policy(&source_ip),
     });
 }
 
@@ -4075,6 +4126,17 @@ fn mcp_server_publishes_tool_catalog(
         .actors
         .expect_target_kind(&server_name, TargetActorKind::McpServer);
     set_target_response_for_actor(world, &server_name, mcp_tool_catalog_fixture());
+}
+
+#[given(expr = "MCP server {string} accepts messages without an answer")]
+fn mcp_server_accepts_messages_without_an_answer(
+    world: &mut SurfaceWorld,
+    server_name: String,
+) {
+    world
+        .actors
+        .expect_target_kind(&server_name, TargetActorKind::McpServer);
+    set_target_response_for_actor(world, &server_name, MockResponse::accepted());
 }
 
 #[given(expr = "MCP server {string} compresses its tool catalog when asked")]

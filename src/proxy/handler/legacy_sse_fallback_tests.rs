@@ -309,3 +309,94 @@ async fn a_session_endpoint_under_the_target_base_path_gets_the_delegated_creden
     assert_eq!(calls[0].0, "/base/messages");
     assert_eq!(calls[0].1["params"]["_meta"]["maps"], DELEGATED_KEY, "{}", calls[0].1);
 }
+
+/// A Target that answers every plain POST with `status`, and counts the Legacy SSE streams
+/// opened to it.
+async fn target_answering(status: StatusCode) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let streams = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let opened = streams.clone();
+    let app = axum::Router::new().fallback(move |method: axum::http::Method, uri: axum::http::Uri| {
+        let opened = opened.clone();
+        async move {
+            if method == axum::http::Method::GET && uri.path().ends_with("/sse") {
+                opened.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            status.into_response()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (url, streams)
+}
+
+/// Sends `message` as a legacy MCP POST, with `headers`, to a public MCP Access Point whose
+/// Target is `target`, and returns the status the caller gets.
+async fn send_legacy(
+    target: &str,
+    message: Value,
+    headers: &[(&str, &str)],
+) -> StatusCode {
+    let surface = serde_json::from_value(json!({
+        "surface_id": "legacy-fallback", "name": "Legacy fallback",
+        "access_point": {"listen_address": "https://gateway.example", "route": "/mcp", "protocol": "mcp"},
+        "target": {"endpoint": target}
+    }))
+    .unwrap();
+    let mut request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-protocol-version", crate::mcp::MCP_LEGACY_VERSION);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let response = super::multi_channel_proxy_handler_with_mcp_runtime(
+        "127.0.0.1:12345"
+            .parse()
+            .unwrap(),
+        super::variant_routing_tests::router(surface),
+        request
+            .body(axum::body::Body::from(message.to_string()))
+            .unwrap(),
+        crate::mcp::request_validation::MODERN_CAPABLE_POLICY,
+        None,
+    )
+    .await;
+    response.status()
+}
+
+/// The Legacy SSE fallback is for a Legacy SSE server refusing a plain POST of a request. A
+/// `404` to a request in a session means the session ended, a `400` is a Streamable HTTP
+/// server refusing the message, and a notification or a client's answer expects no reply: each
+/// reaches the caller as the Target sent it, and no Legacy SSE session is opened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_request_outside_a_session_refused_with_404_or_405_falls_back_to_legacy_sse() {
+    let tool_call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "lookup"}});
+    let notification = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+    let answer = json!({"jsonrpc": "2.0", "id": "server-1", "result": {}});
+    for (case, status, message, session, falls_back) in [
+        ("request outside a session, 404", StatusCode::NOT_FOUND, &tool_call, None, true),
+        ("request outside a session, 405", StatusCode::METHOD_NOT_ALLOWED, &tool_call, None, true),
+        ("request in a session, 404", StatusCode::NOT_FOUND, &tool_call, Some("ended-session"), false),
+        ("request outside a session, 400", StatusCode::BAD_REQUEST, &tool_call, None, false),
+        ("notification, 404", StatusCode::NOT_FOUND, &notification, None, false),
+        ("client answer, 404", StatusCode::NOT_FOUND, &answer, None, false),
+    ] {
+        let (target, streams) = target_answering(status).await;
+        let headers: Vec<(&str, &str)> = session
+            .map(|id| ("mcp-session-id", id))
+            .into_iter()
+            .collect();
+        let answered = send_legacy(&target, message.clone(), &headers).await;
+        let opened = streams.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(opened > 0, falls_back, "{case}: {opened} Legacy SSE streams opened");
+        if !falls_back {
+            assert_eq!(answered, status, "{case}");
+        }
+    }
+}

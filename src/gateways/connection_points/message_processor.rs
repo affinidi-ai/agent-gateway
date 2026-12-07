@@ -7240,7 +7240,10 @@ async fn process_charged_forward_request(
         crate::proxy::credential_delegation::carries_delegated_meta_field(&surface, &body_bytes, &sender_meta_fields)
             .then_some(surface.target_endpoint());
     let mut sse_reuse_attempted = false;
-    if surface_protocol == crate::config::ChannelProtocol::Mcp && modern_request.is_none() && !body_bytes.is_empty() {
+    if surface_protocol == crate::config::ChannelProtocol::Mcp
+        && modern_request.is_none()
+        && crate::mcp::sse_transport::is_legacy_sse_request(&body_bytes)
+    {
         // Check if a persistent session already exists (cheap read lock check)
         let has_session = {
             let sessions = crate::mcp::sse_transport::UPSTREAM_SSE_SESSIONS
@@ -7416,8 +7419,7 @@ async fn process_charged_forward_request(
             // and posting the JSON-RPC body to that endpoint.
             if surface_protocol == crate::config::ChannelProtocol::Mcp
                 && modern_request.is_none()
-                && !body_bytes.is_empty()
-                && matches!(status, 400 | 404 | 405)
+                && crate::mcp::sse_transport::falls_back_to_legacy_sse(status, &body_bytes, false)
             {
                 channel_info!(
                     config_id,

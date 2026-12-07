@@ -4332,6 +4332,16 @@ async fn mcp_tool_call_sent(
     send_json_request_and_record(world, body, vec![]).await;
 }
 
+#[when(expr = "the caller invokes MCP tool {string} with an X-Forwarded-For of {string}")]
+async fn mcp_tool_call_with_forwarded_for(
+    world: &mut SurfaceWorld,
+    tool_name: String,
+    forwarded_for: String,
+) {
+    let body = build_mcp_tool_call_body(&tool_name, serde_json::json!({}));
+    send_json_request_and_record(world, body, vec![("x-forwarded-for".to_string(), forwarded_for)]).await;
+}
+
 /// The caller invokes `tool_name` without its arguments, which the MCP proxy
 /// refuses before it sends anything to its REST API: the scenario's tools
 /// all take a required argument.
@@ -5449,6 +5459,12 @@ async fn caller_asks_mcp_surface_with_header(
 #[when("the caller sends an MCP request without a method")]
 async fn mcp_request_without_method_sent(world: &mut SurfaceWorld) {
     let body = build_mcp_request_without_method_body(serde_json::json!("mcp-missing-method"));
+    send_json_request_and_record(world, body, vec![]).await;
+}
+
+#[when("the caller answers a request from the MCP server")]
+async fn mcp_client_answer_sent(world: &mut SurfaceWorld) {
+    let body = serde_json::json!({"jsonrpc": "2.0", "id": "server-request-1", "result": {"roots": []}});
     send_json_request_and_record(world, body, vec![]).await;
 }
 

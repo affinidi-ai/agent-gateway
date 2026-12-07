@@ -20,6 +20,43 @@ changes:
         VS Code failed with "incorrect header check", and a compressed tools/list skipped tool
         gating. The Access Point now sends Accept-Encoding identity in place of the caller's value,
         and refuses a buffered answer compressed all the same with 502.
+    - timestamp: '2026-12-07T15:00:00Z'
+      title: Forward legacy MCP notifications and client answers to the MCP server
+      description: >-
+        An MCP Access Point answered every legacy notification with 204 itself, and took every
+        client answer to a request from the MCP server with 202, so neither reached an HTTP MCP
+        server: notifications/initialized, cancellations and answers to sampling or roots requests
+        were lost. Both are now forwarded and the MCP server's status reaches the caller. Only an
+        answer to the gateway's own elicitation prompt is still taken by the gateway. fabric://
+        and proxy:// Targets answer as before.
+    - timestamp: '2026-12-07T15:00:00Z'
+      title: Fall back to Legacy SSE only for a request a Legacy SSE server refused
+      description: >-
+        An MCP Access Point and Fabric receive opened a Legacy SSE session whenever an MCP server
+        answered a plain POST with 400, 404 or 405, so a 404 for an ended session, a Streamable
+        HTTP 400 or a notification went through a shared session instead of reaching the caller,
+        and a request the session had accepted was sent again when the session died, which could
+        run a tool call twice. The fallback now takes only a request with a method and an id,
+        outside an Mcp-Session-Id, refused with 404 or 405, and a request the session accepted is
+        not sent again.
   removed: []
-  security: []
+  security:
+    - timestamp: '2026-12-07T15:00:00Z'
+      title: Read an MCP tool policy's source_ip from trusted proxies only
+      description: >-
+        input.request.source_ip in an MCP tool policy, and the source address of connection
+        metrics, took the leftmost X-Forwarded-For value from any caller, so a caller could choose
+        the address a tool policy saw. Both now use the client address the gateway resolves for
+        its login limits: the TCP peer, or X-Forwarded-For only from a peer in
+        client_ip.trusted_proxies. Upgrade note: behind a load balancer, list it in
+        client_ip.trusted_proxies, or a tool policy that reads source_ip sees the balancer's
+        address.
+    - timestamp: '2026-12-07T15:00:00Z'
+      title: Refuse a compressed answer a response policy would read
+      description: >-
+        The gateway does not decompress, so a gzip-compressed Target answer reached an A2A or HTTP
+        Access Point's or a Transit Point's response policy as unreadable bytes and passed
+        unchecked. A surface or Transit Point whose response policy reads the answer, or an Access
+        Point with extension inspection, now asks the Target for an uncompressed answer and
+        refuses one compressed all the same with 502.
   breaking: []

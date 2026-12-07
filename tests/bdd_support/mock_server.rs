@@ -110,6 +110,8 @@ pub enum MockStream {
     GzipWhenAsked,
     /// One JSON body, gzip-compressed whatever the request accepts.
     Gzip,
+    /// No body, as a `202 Accepted` to a notification or a client's answer.
+    Empty,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -127,6 +129,16 @@ impl MockResponse {
             headers: std::collections::HashMap::from([("content-type".to_string(), "application/json".to_string())]),
             body,
             stream: MockStream::None,
+        }
+    }
+
+    /// A `202 Accepted` with no body.
+    pub fn accepted() -> Self {
+        Self {
+            status: 202,
+            headers: HashMap::new(),
+            body: serde_json::Value::Null,
+            stream: MockStream::Empty,
         }
     }
 
@@ -963,6 +975,7 @@ async fn handler(
             Body::from(encoder.finish().unwrap())
         }
         MockStream::Sse => Body::from(sse_event(&response_body_value)),
+        MockStream::Empty => Body::empty(),
         MockStream::Bytes => Body::from(
             base64::Engine::decode(
                 &base64::engine::general_purpose::STANDARD,

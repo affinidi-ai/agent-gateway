@@ -592,8 +592,10 @@ fetch, public or extended, on an Access Point or a Transit Point, is forwarded w
 answered with `502`. A direct fetch names the reason (`Upstream response is compressed`); over
 Fabric an Access Point's caller gets `Upstream error: 502 Bad Gateway`, the receiving gateway's
 status. Other A2A requests on a direct path keep the caller's `Accept-Encoding`, and their
-compressed answers pass through unchanged, except streaming methods and requests to a Target that
-binds a grant, which ask for `identity` too; over Fabric the sending gateway asks for an
+compressed answers pass through unchanged, except streaming methods, requests to a Target that
+binds a grant, and requests on a surface whose response policy or extension inspection reads the
+answer, which ask for `identity` too; on such a surface a buffered answer compressed all the same
+is answered with `502` (`Upstream response is compressed`); over Fabric the sending gateway asks for an
 uncompressed answer on every buffered request and the receiving gateway on every request it
 forwards, framed streams included (see [`FABRIC.md`](FABRIC.md#fabric-receive-pipeline)).
 
@@ -1061,6 +1063,15 @@ uncompressed one: `Accept-Encoding: identity` in place of the caller's value. A 
 whose `Content-Encoding` names anything but `identity` all the same is refused with `502`
 "Upstream response is compressed", rather than passed on with a body and framing that do not match.
 
+An MCP server that serves only the Legacy SSE transport refuses a plain `POST` with `404` or `405`.
+The Gateway then sends the request through a Legacy SSE session it opens itself (`GET /sse`), on
+the direct path and on Fabric receive, but only a request (a `method` and an `id`) that carries no
+`Mcp-Session-Id`. A `404` to a request in a session means the session ended, a `400` is a
+Streamable HTTP server refusing the message, and a notification or a client's answer expects no
+reply, so each reaches the caller as the MCP server sent it. A request the session accepted is not
+sent again when the session ends before its answer comes, since it may already have run: the
+caller gets an error.
+
 ## MCP Validation Boundary
 
 The session revisions `2024-11-05`, `2025-03-26`, `2025-06-18` and `2025-11-25` are active on
@@ -1090,6 +1101,7 @@ Harness section of [`MCP_METADATA.md`](MCP_METADATA.md).
 | Modern POST body with duplicate keys, keys differing only in case, or a case-variant field the gateway reads | HTTP `400`, `-32600` (legacy: HTTP `200`, `-32600`) |
 | PUT, PATCH or an extension method on an Access Point, Transit Point or Fabric receive | HTTP `405`, `Allow: POST, GET, DELETE, HEAD, OPTIONS` |
 | A body on any method but POST, on an Access Point, Transit Point or Fabric receive | HTTP `400`, `-32600` |
+| Legacy notification, or a client's answer to a request from the MCP server, to an HTTP Target | Forwarded; the MCP server's status, normally `202`, reaches the caller. An answer to the Gateway's own `elicitation/create` is taken with `202` and not forwarded. A `fabric://` Target answers a notification `204` and a `proxy://` MCP Proxy answers it itself |
 | Legacy `initialize` asking for a session revision | Forwarded unchanged, so the upstream negotiates the revision |
 | Legacy `initialize` asking for a revision the endpoint does not serve | Forwarded asking for `2024-11-05`, so the session settles on a revision the endpoint serves |
 

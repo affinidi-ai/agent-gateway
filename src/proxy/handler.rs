@@ -1568,9 +1568,9 @@ fn inject_did_headers(
 
 /// Handle agent card requests - intercept and potentially modify
 pub async fn handle_agent_card(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(state): State<ProxyState>,
     headers: HeaderMap,
+    source_addr: &str,
     trace_id: &str,
 ) -> Result<Response, Response> {
     if let Some(response) = surface_payment::legacy_payment_unavailable(&state.surface, false) {
@@ -1578,28 +1578,13 @@ pub async fn handle_agent_card(
     }
     let channel_name = state.surface.name.clone();
 
-    // Extract source address (client IP) - prefer x-forwarded-for if present, otherwise use socket address
-    let addr_string = addr.ip().to_string();
-    let source_addr = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| {
-            s.split(',')
-                .next()
-                .unwrap_or("")
-                .trim()
-        })
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&addr_string)
-        .to_string();
-
     info!(
         surface = %channel_name,
         "Intercepting /.well-known/agent-card.json request"
     );
 
     let card =
-        agent_card::build_public_card(&state, &headers, &source_addr, agent_card::CardMode::Serve, Some(trace_id))
+        agent_card::build_public_card(&state, &headers, source_addr, agent_card::CardMode::Serve, Some(trace_id))
             .await
             .map_err(|failure| failure.response)?;
 
@@ -2463,26 +2448,18 @@ async fn proxy_charged_request(
             .await;
     }
 
-    // Extract source address (client IP) - prefer x-forwarded-for if present, otherwise use socket address
-    let addr_string = addr.ip().to_string();
-    let source_addr = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| {
-            s.split(',')
-                .next()
-                .unwrap_or("")
-                .trim()
-        })
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&addr_string)
-        .to_string();
+    // The client address `resolve_client_ip_layer` resolved: `X-Forwarded-For` counts only from a
+    // peer in `client_ip.trusted_proxies`, else the TCP peer.
+    let client_ip = req
+        .extensions()
+        .get::<crate::source_auth::client_ip::ClientIp>()
+        .map_or(addr.ip(), |client| client.0);
+    let source_addr = client_ip.to_string();
 
     if crate::proxy::paths::is_well_known_agent_card_path(uri.path()) {
-        let response =
-            match handle_agent_card(ConnectInfo(addr), State(state.clone()), headers.clone(), &trace_id).await {
-                Ok(response) | Err(response) => response,
-            };
+        let response = match handle_agent_card(State(state.clone()), headers.clone(), &source_addr, &trace_id).await {
+            Ok(response) | Err(response) => response,
+        };
         connection_guard
             .decrement()
             .await;
@@ -2595,12 +2572,7 @@ async fn proxy_charged_request(
         trace_id: Some(&trace_id),
         via_fabric: false,
     };
-    // The resolved client address (trusted proxies only), else the TCP peer.
-    let client_ip = Some(
-        req.extensions()
-            .get::<crate::source_auth::client_ip::ClientIp>()
-            .map_or(addr.ip(), |client| client.0),
-    );
+    let client_ip = Some(client_ip);
     let protected_resource = match crate::protocols::protected_resource::access_point_protected_resource(
         &state.surface,
         state
@@ -3286,7 +3258,7 @@ async fn proxy_charged_request(
         .as_ref()
         .filter(|request| request.method == "subscriptions/listen")
     {
-        let caller = crate::mcp::subscriptions::listen_caller(authenticated_identity.as_ref(), &addr.ip().to_string());
+        let caller = crate::mcp::subscriptions::listen_caller(authenticated_identity.as_ref(), &source_addr);
         let Some(slot) =
             crate::mcp::subscriptions::ListenSlots::global().acquire(&listen_surface_key(&state.surface), &caller)
         else {
@@ -3528,10 +3500,11 @@ async fn proxy_charged_request(
                 .get("error")
                 .is_some())
     {
+        let mut resolved = false;
         if let Some(session_id) = validated_mcp_session_id.as_deref()
             && let Some((elicit_id, result)) = crate::mcp::elicitation::try_parse_elicitation_response(&envelope)
         {
-            let resolved = crate::mcp::elicitation::global_pending_elicitation_registry()
+            resolved = crate::mcp::elicitation::global_pending_elicitation_registry()
                 .resolve(config_id, session_id, &elicit_id, result)
                 .await;
             channel_info!(
@@ -3542,10 +3515,14 @@ async fn proxy_charged_request(
                 resolved
             );
         }
-        connection_guard
-            .decrement()
-            .await;
-        return Ok(axum::http::StatusCode::ACCEPTED.into_response());
+        // An answer to another request of the MCP server's goes on to it, as an
+        // HTTP Target's own; a `proxy://` or `fabric://` Target has no use for it.
+        if resolved || !crate::config::agent_surface::endpoint_is_http_url(&state.surface.target.endpoint) {
+            connection_guard
+                .decrement()
+                .await;
+            return Ok(axum::http::StatusCode::ACCEPTED.into_response());
+        }
     }
 
     // ── Capture MCP context for OPA input (early, before gateway OPA) ──────
@@ -5390,8 +5367,10 @@ async fn proxy_charged_request(
             }
         }
 
-        // Check if this request should be handled locally or forwarded
-        if modern_request.is_none() {
+        // Check if this request should be handled locally or forwarded. A
+        // notification or a client's answer expects no reply from the gateway,
+        // so it goes on to the MCP server, whose status reaches the caller.
+        if modern_request.is_none() && !crate::mcp::validation::expects_no_reply(&body_bytes) {
             match crate::mcp::handle_mcp_request(&state, &body_bytes, &channel_name).await {
                 Ok(json_rpc_response) => {
                     // Successfully handled MCP request locally (shouldn't happen in current design)
@@ -7174,13 +7153,22 @@ async fn proxy_charged_request(
         .request(method.clone(), &target_url)
         .body(body_bytes.clone());
 
-    // An MCP answer is read, gated and may be reframed, and the gateway does
-    // not decompress, so an MCP server is asked for an uncompressed one.
-    let asks_for_identity = bound_target
-        || state
-            .surface
-            .channel_protocol()
-            == crate::config::ChannelProtocol::Mcp;
+    // An MCP answer is read, gated and may be reframed, and one a response
+    // policy or extension inspection checks is read too. The gateway does not
+    // decompress, so such a Target is asked for an uncompressed answer.
+    let reads_answer = state
+        .surface
+        .channel_protocol()
+        == crate::config::ChannelProtocol::Mcp
+        || response_policy.is_some()
+        || (state
+            .config
+            .extension_inspection
+            .enabled
+            && state
+                .identity_rules_engine
+                .is_some());
+    let asks_for_identity = bound_target || reads_answer;
     // Copy headers (excluding hop-by-hop headers, content-length, host,
     // and the source-auth credential header which must not leak upstream)
     let with_caller_headers = |mut request: reqwest::RequestBuilder| {
@@ -8907,11 +8895,12 @@ async fn proxy_charged_request(
             .endpoint
             .starts_with("proxy://")
         && !bound_target
-        && matches!(
+        && crate::mcp::sse_transport::falls_back_to_legacy_sse(
             upstream_response
                 .status()
                 .as_u16(),
-            400 | 404 | 405
+            &body_bytes,
+            headers.contains_key("mcp-session-id"),
         )
     {
         let sse_status = upstream_response.status();
@@ -9295,11 +9284,7 @@ async fn proxy_charged_request(
         let response_headers = upstream_response
             .headers()
             .clone();
-        let read = if state
-            .surface
-            .channel_protocol()
-            == crate::config::ChannelProtocol::Mcp
-        {
+        let read = if reads_answer {
             crate::proxy::upstream_body::read_bounded_uncompressed(upstream_response, body_limits).await
         } else {
             crate::proxy::upstream_body::read_bounded(upstream_response, body_limits).await
@@ -9984,6 +9969,7 @@ async fn proxy_charged_request(
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok());
         if let Some(policy) = response_policy.as_ref()
+            && !(status == StatusCode::ACCEPTED && response_body.is_empty())
             && let Some(refusal) = policy
                 .refusal(status.as_u16(), &response_body, content_type_str)
                 .await
