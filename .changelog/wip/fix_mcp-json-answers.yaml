@@ -45,6 +45,13 @@ changes:
         notification or a client's answer refused that way is answered 202 and not posted on the
         session, which every caller shares, so one caller's cancellation cannot stop another's
         request. The session's answer follows the caller's Accept, as a plain POST's does.
+    - timestamp: '2026-12-07T18:00:00Z'
+      title: Keep a request's headers after DID:webvh identity is injected into MCP _meta
+      description: >-
+        With protocol-native DID:webvh injection on an MCP surface, the gateway rebuilt the request
+        with the caller's headers only, so the Target lost the transit token, caller-info headers,
+        header metadata and the answer encoding the gateway asked for, and a call it made to a
+        Transit Point that requires the token was refused. Only the body is replaced now.
   removed: []
   security:
     - timestamp: '2026-12-07T15:00:00Z'

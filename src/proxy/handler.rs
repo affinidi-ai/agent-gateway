@@ -9004,7 +9004,7 @@ async fn proxy_charged_request(
                 connection_guard
                     .decrement()
                     .await;
-                // A notification gets no answer on the session.
+                // Only a request reaches the session; an empty answer is no answer to give.
                 if json_response.is_empty() {
                     return Ok(StatusCode::ACCEPTED.into_response());
                 }

@@ -601,7 +601,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_tools_list_notification_to_a_legacy_sse_only_target_gets_no_tool_list_under_gating() {
+    async fn a_tools_list_without_an_id_to_a_legacy_sse_only_target_gets_no_tool_list() {
         let target = crate::proxy::response_policy::test_targets::legacy_sse_only_target().await;
         let surface = mcp_surface(
             &target,

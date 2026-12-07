@@ -7432,10 +7432,11 @@ async fn process_charged_forward_request(
                 .as_ref()
                 .map_or(status, |(answered, _)| *answered);
 
-            // MCP Legacy SSE fallback: if the upstream rejects a plain POST
-            // (400/404/405), it likely only supports Legacy SSE transport.
-            // Retry by connecting via GET /sse, obtaining a session endpoint,
-            // and posting the JSON-RPC body to that endpoint.
+            // MCP Legacy SSE fallback: an upstream that refuses a plain POST of a
+            // request with 404/405 outside an MCP session likely only supports the
+            // Legacy SSE transport. Retry by connecting via GET /sse, obtaining a
+            // session endpoint, and posting the request to that endpoint. A
+            // notification or answer refused that way is taken with 202 instead.
             if surface_protocol == crate::config::ChannelProtocol::Mcp
                 && modern_request.is_none()
                 && crate::mcp::sse_transport::acknowledges_for_legacy_sse(
@@ -7505,8 +7506,8 @@ async fn process_charged_forward_request(
                         };
                     }
                     Ok(_) => {
-                        // Empty response (notification) — success with no body
-                        channel_info!(config_id, "GW2: Persistent SSE session succeeded (notification, no response)");
+                        // Only a request reaches the session; an empty answer is no answer to give.
+                        channel_info!(config_id, "GW2: Persistent SSE session succeeded with no response");
                         return ProcessingResult::RequiresResponse {
                             response_type: MessageType::ForwardResponse.to_string(),
                             response_body: serde_json::json!({
