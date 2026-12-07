@@ -25,7 +25,8 @@ http-body-util = "0.1.3"
 tokio-rustls = { version = "0.26.4", default-features = false, features = [
     "ring",
 ] }
-rustls = { version = "0.23.46", default-features = false, features = [
+# Below 0.23.48, which deprecates the ring provider this binary uses.
+rustls = { version = ">=0.23.46, <0.23.48", default-features = false, features = [
     "ring",
     "tls12",
 ] }
@@ -169,7 +170,10 @@ jsonschema = "0.41.0"
 # `serde_json_canonicalizer` rather than `serde_jcs`: this binary builds
 # `serde_json` with `arbitrary_precision` (the alloy stack enables it), under
 # which `serde_jcs` panics on any number it is asked to serialise.
-didwebvh-rs = { version = "0.8.2", optional = true }
+#
+# Below 0.8.6, which moves to `affinidi-data-integrity` 0.10 while
+# `VtaDiSigner` implements the 0.9 `Signer` trait.
+didwebvh-rs = { version = ">=0.8.3, <0.8.6", optional = true }
 
 # WebAuthn for passkey authentication
 webauthn-rs = "0.5"
