@@ -1,0 +1,23 @@
+branch: feat/pls-fix-cargo-audit
+changes:
+  added: []
+  changed: []
+  fixed: []
+  removed: []
+  security:
+    - timestamp: '2026-12-08T00:00:00Z'
+      title: Upgrade serde_json to 1.0.157 to fix RUSTSEC-2026-0649
+      description: >-
+        serde_json before 1.0.157 skipped JSON validation when deserializing a
+        RawValue from a map (RUSTSEC-2026-0649). The minimum version is raised
+        so the gateway builds only against the fixed release.
+    - timestamp: '2026-12-08T00:00:00Z'
+      title: Stop ignoring dependency advisories that no longer apply
+      description: >-
+        The cargo audit ignore list drops RUSTSEC-2022-0040 (owning_ref),
+        RUSTSEC-2026-0098, -0099 and -0104 (rustls-webpki 0.101),
+        RUSTSEC-2026-0235 (rkyv 0.7) and RUSTSEC-2026-0258 (h2 0.3). None of
+        those crate versions is in the dependency tree any more, so a
+        reintroduced vulnerable version now fails the audit instead of passing
+        silently.
+  breaking: []
