@@ -23,6 +23,12 @@ changes:
         make lint-changelog now checks every fragment before requiring the branch's own, so a
         malformed fragment from another branch fails locally as it does in CI, also under the
         make 3.81 that macOS ships.
+    - timestamp: '2026-12-07T00:00:00Z'
+      title: Restore pip in an existing .venv in make install-python-deps
+      description: >-
+        make install-python-deps now runs ensurepip in a .venv that has a working python3 but no
+        pip, as an interrupted install leaves it, so re-running it repairs the venv instead of
+        failing silently. When ensurepip cannot add pip, it says to remove .venv and re-run.
   removed: []
   security: []
   breaking: []

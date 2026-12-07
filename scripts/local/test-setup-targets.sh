@@ -74,7 +74,18 @@ venv="${0%/bin/*}"
 case "$*" in
     "-c import sys") ;;
     "-c import yaml") [ -e "${venv}/yaml" ]; exit ;;
+    "-m pip --version") [ ! -e "${venv}/nopip" ]; exit ;;
+    "-m ensurepip")
+        if [ "${STUB_ENSUREPIP_EXIT:-0}" != 0 ]; then
+            echo "ensurepip stand-in failed" >&2
+            exit "${STUB_ENSUREPIP_EXIT}"
+        fi
+        rm -f "${venv}/nopip" ;;
     "-m pip install"*)
+        if [ -e "${venv}/nopip" ]; then
+            echo "No module named pip" >&2
+            exit 1
+        fi
         if [ "${STUB_PIP_EXIT:-0}" != 0 ]; then
             echo "pip stand-in failed" >&2
             exit "${STUB_PIP_EXIT}"
@@ -311,6 +322,28 @@ run_case venv-reused 0 install-python-deps
 said venv-reused "✅ Python dependencies installed!"
 not_called venv-reused "python3 -m venv"
 called venv-reused "venv-python3 -m pip install --quiet PyYAML==6.0.2"
+not_called venv-reused "venv-python3 -m ensurepip"
+
+setup venv-no-pip
+run_case venv-no-pip 0 install-python-deps
+rm "${TEMP_DIR}/venv-no-pip/repo/.venv/yaml"
+: >"${TEMP_DIR}/venv-no-pip/repo/.venv/nopip"
+: >"${TEMP_DIR}/venv-no-pip.calls"
+run_case venv-no-pip 0 install-python-deps
+said venv-no-pip "✅ Python dependencies installed!"
+not_called venv-no-pip "python3 -m venv"
+called_in_order venv-no-pip "venv-python3 -m ensurepip" "venv-python3 -m pip install --quiet PyYAML==6.0.2"
+
+setup venv-no-pip-unrepairable
+run_case venv-no-pip-unrepairable 0 install-python-deps
+rm "${TEMP_DIR}/venv-no-pip-unrepairable/repo/.venv/yaml"
+: >"${TEMP_DIR}/venv-no-pip-unrepairable/repo/.venv/nopip"
+run_case venv-no-pip-unrepairable 0 install-python-deps STUB_ENSUREPIP_EXIT=1
+said venv-no-pip-unrepairable "ensurepip stand-in failed"
+said venv-no-pip-unrepairable ".venv has no pip and ensurepip could not add one, so it was left as it is."
+said venv-no-pip-unrepairable "Remove it with 'rm -rf .venv', then re-run 'make install-python-deps'."
+said venv-no-pip-unrepairable "remove .venv and re-run 'make install-python-deps', or install PyYAML for the python3 on PATH."
+[ -e "${TEMP_DIR}/venv-no-pip-unrepairable/repo/.venv/nopip" ] || fail "venv-no-pip-unrepairable: .venv was changed"
 
 setup venv-dangling
 ln -s "${TEMP_DIR}/venv-dangling/nowhere" "${TEMP_DIR}/venv-dangling/repo/.venv"
