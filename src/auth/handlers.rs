@@ -111,6 +111,9 @@ impl std::fmt::Debug for LoginFinishResponse {
 pub struct AuthCheckResponse {
     pub authenticated: bool,
     pub username: Option<String>,
+    /// Stable id of the signed-in user, as the SAML and OIDC checks give it. The dashboard keys
+    /// its per-user browser data by it, since single sign-on can rename a user.
+    pub user_id: Option<String>,
     pub consent_required: bool,
 }
 
@@ -661,6 +664,7 @@ pub async fn check_auth(
         return Ok(Json(AuthCheckResponse {
             authenticated: true,
             username: Some(session.username),
+            user_id: Some(session.user_id),
             consent_required,
         }));
     }
@@ -669,6 +673,7 @@ pub async fn check_auth(
     Ok(Json(AuthCheckResponse {
         authenticated: false,
         username: None,
+        user_id: None,
         consent_required: false,
     }))
 }
@@ -954,6 +959,56 @@ mod tests {
                 assert_eq!(saml["consent_required"], false);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn auth_checks_name_the_signed_in_user_by_id() {
+        let (_temp_dir, state) = test_auth_state().await;
+        let token = state
+            .session_manager
+            .create_session_with_terms_gate(
+                "alice".into(),
+                "user-1".into(),
+                crate::auth::session::TermsSessionGate::AllowedAtLogin,
+                None,
+            )
+            .await;
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}")
+                .parse()
+                .unwrap(),
+        );
+
+        let Json(passkey) = super::check_auth(State(state.clone()), headers.clone())
+            .await
+            .unwrap();
+        let Json(saml) = crate::auth::saml::handlers::saml_check_auth(
+            headers,
+            axum::Extension(state.session_manager.clone()),
+            axum::Extension(state.terms_manager.clone()),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(passkey.username.as_deref(), Some("alice"));
+        assert_eq!(passkey.user_id.as_deref(), Some("user-1"));
+        assert_eq!(saml["username"], "alice");
+        assert_eq!(saml["user_id"], "user-1");
+    }
+
+    #[tokio::test]
+    async fn an_auth_check_without_a_session_names_no_user() {
+        let (_temp_dir, state) = test_auth_state().await;
+
+        let Json(answer) = super::check_auth(State(state), axum::http::HeaderMap::new())
+            .await
+            .unwrap();
+
+        assert!(!answer.authenticated);
+        assert_eq!(answer.username, None);
+        assert_eq!(answer.user_id, None);
     }
 
     #[tokio::test]
