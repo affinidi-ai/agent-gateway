@@ -301,9 +301,14 @@ that is not a DID is refused with `400` before anything is stored. TRQP queries 
 both transports.
 
 A `connection_point` connection moves from Connecting to Awaiting approval to Connected only on
-setup messages sent by that registry's own DID, and never moves back. A rejection from the
-registry or its mediator marks the connection Failed, and it stays Failed until an operator
-reconnects it. Messages about the connection from any other sender are ignored. An `admin_did`
+setup messages sent by that registry's own DID, and never moves back. The gateway records that the
+registry approved it, and marks a Connected registry stored before that record existed when the
+gateway starts. After a reconnect, which does not repeat the setup messages, a connection that was
+approved before and shows Connecting becomes Connected when that registry answers one of the
+gateway's own queries. A reconnect from the API sends one such query, a read of one record, so the
+answer does not wait for traffic. A connection the registry never approved stays as it is. A
+rejection from the registry or its mediator marks the connection Failed, and it stays Failed until
+an operator reconnects it. Messages about the connection from any other sender are ignored. An `admin_did`
 connection ignores setup messages: only an access check moves it to Connected.
 
 An `admin_did` registry's `registry_did` and `mediator_did` must each be a `did:web` or

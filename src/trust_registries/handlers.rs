@@ -910,7 +910,22 @@ pub async fn reconnect_trust_registry<S: TrustRegistryStore + 'static>(
         })?
         .ok_or_else(|| (StatusCode::NOT_FOUND, "Trust registry not found".to_string()))?;
 
+    if should_probe_after_reconnect(&current) {
+        let probing = listener_mgr.clone();
+        tokio::spawn(async move {
+            probing
+                .probe_connection(&id)
+                .await
+        });
+    }
+
     Ok(Json(current))
+}
+
+fn should_probe_after_reconnect(tr: &TrustRegistry) -> bool {
+    tr.transport == RegistryTransportKind::ConnectionPoint
+        && tr.connection_status == TrustRegistryConnectionStatus::Connecting
+        && tr.registry_approved
 }
 
 /// Set up again a registry whose setup never connected and save its new
@@ -1585,6 +1600,24 @@ mod tests {
         assert_eq!(stored.connection_status, TrustRegistryConnectionStatus::Connected);
         assert_eq!(stored.our_did, registry.our_did);
         assert_eq!(stored.registry_did, registry.registry_did);
+    }
+
+    #[test]
+    fn only_a_connecting_connection_point_the_registry_approved_is_probed_after_a_reconnect() {
+        use TrustRegistryConnectionStatus::*;
+        let registry = |transport, status, approved| {
+            let mut tr = TrustRegistry::new("r".into(), String::new(), String::new(), DidMethod::Peer);
+            tr.transport = transport;
+            tr.connection_status = status;
+            tr.registry_approved = approved;
+            tr
+        };
+        assert!(should_probe_after_reconnect(&registry(RegistryTransportKind::ConnectionPoint, Connecting, true)));
+        assert!(!should_probe_after_reconnect(&registry(RegistryTransportKind::ConnectionPoint, Connecting, false)));
+        for status in [Connected, AwaitingApproval, Failed] {
+            assert!(!should_probe_after_reconnect(&registry(RegistryTransportKind::ConnectionPoint, status, true)));
+        }
+        assert!(!should_probe_after_reconnect(&registry(RegistryTransportKind::AdminDid, Connecting, true)));
     }
 
     #[test]

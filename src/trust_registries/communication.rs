@@ -2108,6 +2108,21 @@ impl TrustRegistryListenerManager {
         .await
     }
 
+    /// Ask the registry for one record over its stored connection, so that its
+    /// answer reaches the stream reader. The answer is not used here.
+    pub async fn probe_connection(
+        &self,
+        trust_registry_id: &str,
+    ) {
+        let page = RecordPage { cursor: None, limit: Some(1) };
+        if let Err(e) = self
+            .list_records_page(RegistryAddress::Stored(trust_registry_id), page, self.default_timeout)
+            .await
+        {
+            debug!("Trust registry '{}' did not answer the probe after a reconnect: {}", trust_registry_id, e);
+        }
+    }
+
     async fn list_records_page(
         &self,
         registry: RegistryAddress<'_>,

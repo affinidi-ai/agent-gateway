@@ -91,6 +91,12 @@ pub struct TrustRegistry {
     /// Connection status of the trust registry
     pub connection_status: TrustRegistryConnectionStatus,
 
+    /// Whether the registry itself has approved a connection point's setup
+    /// message. Set once and never cleared; a record stored before it existed
+    /// reads as not approved.
+    #[serde(default)]
+    pub registry_approved: bool,
+
     /// Status of the trust registry
     pub status: TrustRegistryStatus,
 
@@ -133,6 +139,7 @@ impl TrustRegistry {
             mediator_did: None,
             did_method,
             connection_status: TrustRegistryConnectionStatus::Connecting,
+            registry_approved: false,
             status: TrustRegistryStatus::Active,
             created_at: now,
             updated_at: now,

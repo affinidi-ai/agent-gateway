@@ -41,6 +41,7 @@ pub(crate) async fn run(
     ws_state: Option<WsState>,
 ) {
     info!("TR reader: starting for '{}'", trust_registry_id);
+    record_approval_of_connected(&trust_registry_id, &store).await;
 
     loop {
         let connection = {
@@ -151,15 +152,92 @@ async fn handle_message(
                 msg_type: message.typ.clone(),
                 body: message.body.clone(),
             };
-            if !connection
+            if connection
                 .deliver_response(&thid, result)
                 .await
             {
+                confirm_connected_by_answer(connection, store, ws_state).await;
+            } else {
                 debug!(
                     "TR reader: no waiter for message type '{}' (thid {}) on '{}', ignoring",
                     other, thid, connection.trust_registry_id
                 );
             }
+        }
+    }
+}
+
+fn unmarked_connected(tr: &TrustRegistry) -> bool {
+    tr.transport == RegistryTransportKind::ConnectionPoint
+        && tr.connection_status == TrustRegistryConnectionStatus::Connected
+        && !tr.registry_approved
+}
+
+/// A connection point is Connected only after the registry approved it, so a
+/// Connected record stored before `registry_approved` existed is marked now.
+async fn record_approval_of_connected(
+    trust_registry_id: &str,
+    store: &Option<Arc<dyn TrustRegistryStore>>,
+) {
+    let Some(store) = store else {
+        return;
+    };
+    match store
+        .get(trust_registry_id)
+        .await
+    {
+        Ok(Some(tr)) if unmarked_connected(&tr) => {
+            let marked = store
+                .modify(
+                    trust_registry_id,
+                    Box::new(|tr| {
+                        if unmarked_connected(tr) {
+                            tr.registry_approved = true;
+                        }
+                    }),
+                )
+                .await;
+            if let Err(e) = marked {
+                error!("TR reader: failed to record the approval of '{}': {}", trust_registry_id, e);
+            }
+        }
+        Ok(_) => {}
+        Err(e) => {
+            debug!("TR reader: could not read '{}' to record its approval: {}", trust_registry_id, e);
+        }
+    }
+}
+
+/// A reconnect does not make the registry send `setup/approved` again, so a
+/// connection that was approved before stays `Connecting` although it works.
+/// An answer to one of the gateway's own queries moves it back to `Connected`,
+/// but only if the registry approved it earlier: queries are public, so an
+/// answer alone does not show the registry's operator approved this connection.
+async fn confirm_connected_by_answer(
+    connection: &TrustRegistryConnection,
+    store: &Option<Arc<dyn TrustRegistryStore>>,
+    ws_state: &Option<WsState>,
+) {
+    if connection.transport.kind() != RegistryTransportKind::ConnectionPoint {
+        return;
+    }
+    let Some(store_ref) = store else {
+        return;
+    };
+    match store_ref
+        .get(&connection.trust_registry_id)
+        .await
+    {
+        Ok(Some(tr)) if tr.registry_approved && tr.connection_status == TrustRegistryConnectionStatus::Connecting => {
+            info!(
+                "TR reader: '{}' answered a query while Connecting, marking it Connected",
+                connection.trust_registry_id
+            );
+            update_status(connection, TrustRegistryConnectionStatus::Connected, store, ws_state).await;
+        }
+        Ok(_) => {}
+        Err(e) => {
+            debug!("TR reader: could not read '{}' to confirm it is connected: {}", connection.trust_registry_id, e);
         }
     }
 }
@@ -343,6 +421,9 @@ async fn update_status(
     let applied = new_status.clone();
     let change = Box::new(move |tr: &mut TrustRegistry| {
         if may_move(&tr.connection_status, &new_status) {
+            if new_status == TrustRegistryConnectionStatus::Connected {
+                tr.registry_approved = true;
+            }
             tr.connection_status = new_status;
             tr.updated_at = chrono::Utc::now();
         }
@@ -542,6 +623,159 @@ mod tests {
         handle_message(setup_message(connection::SETUP_APPROVED), &connection, &store, &None).await;
 
         assert_eq!(status_of(&store, &connection).await, TrustRegistryConnectionStatus::Connected);
+    }
+
+    async fn approved(
+        connection: &TrustRegistryConnection,
+        store: &Option<Arc<dyn TrustRegistryStore>>,
+    ) {
+        store
+            .as_ref()
+            .expect("store")
+            .modify(&connection.trust_registry_id, Box::new(|tr| tr.registry_approved = true))
+            .await
+            .expect("modify");
+    }
+
+    /// A registry's answer to a query, on `thid`, from `sender`.
+    fn query_answer(
+        thid: &str,
+        sender: &str,
+    ) -> DIDCommMessage {
+        DIDCommMessage::build(
+            uuid::Uuid::new_v4().to_string(),
+            "https://example.org/query-response".to_string(),
+            serde_json::json!({ "ok": true }),
+        )
+        .thid(thid.to_string())
+        .from(sender.to_string())
+        .finalize()
+    }
+
+    /// Register a waiter for a fresh thread, as `send_and_await` does.
+    /// The receiver is returned so it stays alive: a delivery only counts
+    /// while it has not been dropped.
+    async fn awaited_thread(
+        connection: &TrustRegistryConnection
+    ) -> (String, tokio::sync::oneshot::Receiver<PollResult>) {
+        let thid = super::super::communication::new_request_thread();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        connection
+            .response_waiters
+            .lock()
+            .await
+            .insert(thid.clone(), tx);
+        (thid, rx)
+    }
+
+    #[tokio::test]
+    async fn an_answer_moves_a_previously_approved_connecting_registry_to_connected() {
+        let (connection, store, _dir) = registry_with(TrustRegistryConnectionStatus::Connecting).await;
+        approved(&connection, &store).await;
+        let (thid, _waiting) = awaited_thread(&connection).await;
+
+        handle_message(query_answer(&thid, REGISTRY), &connection, &store, &None).await;
+
+        assert_eq!(status_of(&store, &connection).await, TrustRegistryConnectionStatus::Connected);
+    }
+
+    #[tokio::test]
+    async fn an_answer_does_not_move_a_connecting_registry_the_registry_never_approved() {
+        let (connection, store, _dir) = registry_with(TrustRegistryConnectionStatus::Connecting).await;
+        let (thid, _waiting) = awaited_thread(&connection).await;
+
+        handle_message(query_answer(&thid, REGISTRY), &connection, &store, &None).await;
+
+        assert_eq!(status_of(&store, &connection).await, TrustRegistryConnectionStatus::Connecting);
+    }
+
+    #[tokio::test]
+    async fn a_connected_record_stored_before_the_marker_is_marked_when_its_reader_starts() {
+        let (connection, store, _dir) = registry_with(TrustRegistryConnectionStatus::Connected).await;
+
+        record_approval_of_connected(&connection.trust_registry_id, &store).await;
+
+        let stored = store
+            .as_ref()
+            .expect("store")
+            .get(&connection.trust_registry_id)
+            .await
+            .expect("get")
+            .expect("stored");
+        assert!(stored.registry_approved);
+    }
+
+    #[tokio::test]
+    async fn a_registry_that_is_not_connected_is_not_marked_when_its_reader_starts() {
+        for status in [
+            TrustRegistryConnectionStatus::Connecting,
+            TrustRegistryConnectionStatus::AwaitingApproval,
+            TrustRegistryConnectionStatus::Failed,
+        ] {
+            let (connection, store, _dir) = registry_with(status).await;
+
+            record_approval_of_connected(&connection.trust_registry_id, &store).await;
+
+            let stored = store
+                .as_ref()
+                .expect("store")
+                .get(&connection.trust_registry_id)
+                .await
+                .expect("get")
+                .expect("stored");
+            assert!(!stored.registry_approved);
+        }
+    }
+
+    #[tokio::test]
+    async fn setup_approved_records_that_the_registry_approved() {
+        let (connection, store, _dir) = registry_with(TrustRegistryConnectionStatus::AwaitingApproval).await;
+
+        handle_message(setup_message(connection::SETUP_APPROVED), &connection, &store, &None).await;
+
+        let stored = store
+            .as_ref()
+            .expect("store")
+            .get(&connection.trust_registry_id)
+            .await
+            .expect("get")
+            .expect("stored");
+        assert!(stored.registry_approved);
+    }
+
+    #[tokio::test]
+    async fn an_answer_does_not_move_an_awaiting_approval_or_failed_registry() {
+        for status in [TrustRegistryConnectionStatus::AwaitingApproval, TrustRegistryConnectionStatus::Failed] {
+            let (connection, store, _dir) = registry_with(status.clone()).await;
+            approved(&connection, &store).await;
+            let (thid, _waiting) = awaited_thread(&connection).await;
+
+            handle_message(query_answer(&thid, REGISTRY), &connection, &store, &None).await;
+
+            assert_eq!(status_of(&store, &connection).await, status);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_nobody_awaits_does_not_move_a_connecting_registry() {
+        let (connection, store, _dir) = registry_with(TrustRegistryConnectionStatus::Connecting).await;
+        approved(&connection, &store).await;
+
+        let thid = format!("{}timed-out", super::super::communication::REQUEST_THREAD_PREFIX);
+        handle_message(query_answer(&thid, REGISTRY), &connection, &store, &None).await;
+
+        assert_eq!(status_of(&store, &connection).await, TrustRegistryConnectionStatus::Connecting);
+    }
+
+    #[tokio::test]
+    async fn an_answer_from_a_stranger_does_not_move_a_connecting_registry() {
+        let (connection, store, _dir) = registry_with(TrustRegistryConnectionStatus::Connecting).await;
+        approved(&connection, &store).await;
+        let (thid, _waiting) = awaited_thread(&connection).await;
+
+        handle_message(query_answer(&thid, STRANGER), &connection, &store, &None).await;
+
+        assert_eq!(status_of(&store, &connection).await, TrustRegistryConnectionStatus::Connecting);
     }
 
     #[tokio::test]
