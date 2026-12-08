@@ -460,6 +460,9 @@ pub async fn inspect_message_extensions(
                             &wrapped_identity,
                             ctx.channel_name,
                             config_id,
+                            ctx.surface
+                                .tenant_id
+                                .as_deref(),
                             issuer_id,
                             crate::identity::filesystem::IdentityOrigin::ExternalCaller,
                         )
@@ -947,6 +950,9 @@ pub async fn inspect_message_extensions(
                             extension_payload,
                             ctx.channel_name,
                             config_id,
+                            ctx.surface
+                                .tenant_id
+                                .as_deref(),
                             issuer_id,
                             crate::identity::filesystem::IdentityOrigin::ExternalCaller,
                         )

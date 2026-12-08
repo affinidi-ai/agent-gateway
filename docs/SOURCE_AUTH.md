@@ -2696,6 +2696,14 @@ The two derivation paths hash differently.
 | `from_mtls`, `from_api_key`, `from_jwt_claim` | `HMAC-SHA256(pepper, canonical(fields))` ([`credential_identity.rs`](../src/identity/credential_identity.rs)). A stored certificate's fields are `credential_type` `mtls` and its `certificate_id`; a Transit Point caller's client certificate's are `credential_type` `mtls_caller`, the trusted CA's `trust_anchor_fingerprint`, the Transit Point's `identity_binding` type (with `identity_binding_oid` for `subject_rdn`) and the bound `principal` |
 | `static` | None. The configured DID is used as given. |
 
+A payload identity is only a claim the caller makes. On a surface owned by a tenant, a caller's
+payload identity is stored under `SHA-256("tenant-caller|" + tenant + "|" + payload hash)`, so the
+same fields sent to another tenant's surface, or matching the appliance's own managed agent, are a
+different identity and never take that agent's DID or its gateway-signed presentation. Surfaces of
+one tenant share the identity, and an appliance-global surface (no tenant) keeps the bare payload
+hash, which is what lets an Entra header-metadata caller and an A2A Proxy resolve to one DID. A record a
+surface's callers already hold under the bare payload hash keeps being used by that surface.
+
 ![Payload identity derivation: request payload, extract the x-identity fields, sort and canonicalise, SHA-256 hash, look up in the identity store, then return the existing DID or mint a new one](assets/diagrams/payload-identity-derivation.png)
 
 The pepper keeps a credential-derived hash non-invertible, so emitting it through policy

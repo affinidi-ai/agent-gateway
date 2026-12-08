@@ -61,6 +61,24 @@ pub fn compute_canonical_identity_hash(fields: &HashMap<String, serde_json::Valu
     format!("{:x}", hash)
 }
 
+/// The identity hash of a caller who supplied its own identity fields to a surface
+/// owned by `tenant_id`.
+///
+/// A payload identity is only a claim, so it must never resolve to a record that
+/// another tenant, or the appliance, owns: the tenant is part of the hash, so the
+/// same fields sent to two tenants' surfaces are two identities.
+pub fn scope_caller_hash_to_tenant(
+    payload_hash: &str,
+    tenant_id: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"tenant-caller|");
+    hasher.update(tenant_id.as_bytes());
+    hasher.update(b"|");
+    hasher.update(payload_hash.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
 /// Convert a JSON value to its string representation for hashing.
 ///
 /// - Strings are returned as-is
@@ -143,5 +161,14 @@ mod tests {
         assert_eq!(value_to_string(&json!(false)), "false");
         assert_eq!(value_to_string(&json!(PI)), "3.1415927");
         assert_eq!(value_to_string(&json!(3.12)), "3.12");
+    }
+    #[test]
+    fn a_caller_hash_differs_per_tenant_and_from_the_payload_hash() {
+        let payload = "abc";
+        let on_a = scope_caller_hash_to_tenant(payload, "tenant-a");
+        assert_eq!(on_a, scope_caller_hash_to_tenant(payload, "tenant-a"));
+        assert_ne!(on_a, scope_caller_hash_to_tenant(payload, "tenant-b"));
+        assert_ne!(on_a, payload);
+        assert_eq!(on_a.len(), 64);
     }
 }
