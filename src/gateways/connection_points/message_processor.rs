@@ -2091,7 +2091,7 @@ async fn extract_caller_identity_inbound(
                         channel_warn!(
                             config_id,
                             "⚠ GW2: Ignoring DID claim from credential extension without a verified VP: {}",
-                            did
+                            crate::audit::request_events::capped_identity_binding_detail(did)
                         );
                         if let Some(vc_issuer) = vc_issuer {
                             let identity_store = vc_issuer.get_identity_store();
@@ -3105,15 +3105,16 @@ async fn enrich_and_evaluate_surface_policies(
             trace_id: binding_trace_id.as_deref(),
             via_fabric: true,
         };
-        // An agent-card fetch and a DIDComm message carry no presentation, so
-        // they record no identity binding.
-        let card_read = (method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD"))
-            && crate::proxy::handler::is_fabric_card_fetch(surface, "GET", path);
+        // A presentation travels in the request body, so a bodiless GET or HEAD,
+        // such as an agent-card fetch at whatever card location the sending
+        // gateway asks for, and a DIDComm message record no identity binding.
+        let bodiless_read = (method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD"))
+            && original_caller_body.is_empty();
         let expects_presentation = matches!(
             surface.channel_protocol(),
             crate::config::ChannelProtocol::A2a | crate::config::ChannelProtocol::Ap2
         ) && !is_agent_card_request
-            && !card_read;
+            && !bodiless_read;
         if expects_presentation {
             crate::observability::identity_binding_audit::audit_extraction(&binding_facts, None, &binding_result);
         }
@@ -11407,6 +11408,15 @@ mod tests {
         .unwrap();
         for method in ["GET", "HEAD"] {
             let recorded = recorded_identity_bindings(&surface, method, "/cards/alpha").await;
+
+            assert!(recorded.is_empty(), "{method}: {recorded:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_card_fetch_at_a_card_location_set_only_by_the_sending_gateway_records_no_identity_binding() {
+        for method in ["GET", "HEAD"] {
+            let recorded = recorded_identity_bindings(&surface_speaking("a2a"), method, "/cards/alpha").await;
 
             assert!(recorded.is_empty(), "{method}: {recorded:?}");
         }

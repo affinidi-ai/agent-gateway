@@ -468,8 +468,8 @@ fn attribute_response_presentation(
     if evaluate_binding_issuer_trust(&presentation.issuer_did, Some(peer_issuers)) != BindingIssuerDecision::Trusted {
         warn!(
             channel = channel_name,
-            agent_did = %presentation.agent_did,
-            issuer = %presentation.issuer_did,
+            agent_did = %crate::audit::request_events::capped_identity_binding_detail(&presentation.agent_did),
+            issuer = %crate::audit::request_events::capped_identity_binding_detail(&presentation.issuer_did),
             "Fabric: response VP issuer is not one of the connection's issuers; the answer is refused"
         );
         return ResponseAttribution::Untrusted;

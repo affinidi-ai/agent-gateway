@@ -468,11 +468,19 @@ pub fn identity_binding_verified(
 /// verifier's diagnostic, which a peer's presentation can make arbitrarily long.
 pub const IDENTITY_BINDING_DETAIL_MAX_CHARS: usize = 256;
 
-/// The first [`IDENTITY_BINDING_DETAIL_MAX_CHARS`] characters of `error`.
+/// The first [`IDENTITY_BINDING_DETAIL_MAX_CHARS`] characters of `error`, each
+/// control character replaced by a space so a peer cannot start a log line.
 pub fn capped_identity_binding_detail(error: &str) -> String {
     error
         .chars()
         .take(IDENTITY_BINDING_DETAIL_MAX_CHARS)
+        .map(|c| {
+            if c.is_control() {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect()
 }
 
@@ -883,6 +891,14 @@ mod tests {
             }
             other => panic!("expected AuthFailed, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_capped_identity_binding_detail_holds_no_line_breaks_or_other_control_characters() {
+        assert_eq!(
+            capped_identity_binding_detail("bad proof\r\nINFO forged line\tend\u{1b}"),
+            "bad proof  INFO forged line end "
+        );
     }
 
     #[tokio::test]
