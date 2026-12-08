@@ -29,6 +29,15 @@ describe('withoutCanvasLayout', () => {
     expect(withoutCanvasLayout(before)).toBe(withoutCanvasLayout(after));
   });
 
+  it('ignores the size of a node', () => {
+    const sized = (radius: number) =>
+      signature({
+        ...canvas({ x: 10, y: 30 }),
+        nodes: [{ id: 'rate-limit', type: 'rate-limit', position: { x: 10, y: 30 }, radius }],
+      });
+    expect(withoutCanvasLayout(sized(20))).toBe(withoutCanvasLayout(sized(36)));
+  });
+
   it('still tells apart a change to a node config', () => {
     const before = signature(canvas({ x: 10, y: 30 }));
     const edited = signature({
@@ -94,6 +103,13 @@ describe('withoutNodePositions', () => {
     const moved = flatSignature([{ id: 'npc', config: { a: 1 }, position: { x: 9, y: 9 } }]);
 
     expect(withoutNodePositions(moved)).toBe(withoutNodePositions(before));
+  });
+
+  it('ignores the size of a node', () => {
+    const before = flatSignature([{ id: 'npc', config: { a: 1 }, radius: 20 }]);
+    const resized = flatSignature([{ id: 'npc', config: { a: 1 }, radius: 36 }]);
+
+    expect(withoutNodePositions(resized)).toBe(withoutNodePositions(before));
   });
 
   it('keeps every other change', () => {

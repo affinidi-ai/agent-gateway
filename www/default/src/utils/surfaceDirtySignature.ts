@@ -3,8 +3,15 @@ type Json = Record<string, unknown>;
 const isRecord = (v: unknown): v is Json =>
   v !== null && typeof v === 'object' && !Array.isArray(v);
 
+/** Drops where a canvas node sits and how large it is drawn. */
+function withoutNodeLayout(node: unknown): void {
+  if (!isRecord(node)) return;
+  delete node.position;
+  delete node.radius;
+}
+
 /**
- * The surface page's dirty signature without where things sit on the canvas: node positions, the
+ * The surface page's dirty signature without the canvas layout: node positions and sizes, the
  * canvas size and the pan/zoom view. A surface that was never saved from the dashboard gets its
  * layout fitted after it loads, which changes those values without any edit to the surface.
  */
@@ -19,9 +26,7 @@ export function withoutCanvasLayout(signature: string): string {
       if (!isRecord(canvas)) continue;
       delete canvas.view;
       delete canvas.surface;
-      if (Array.isArray(canvas.nodes)) {
-        for (const node of canvas.nodes) if (isRecord(node)) delete node.position;
-      }
+      if (Array.isArray(canvas.nodes)) canvas.nodes.forEach(withoutNodeLayout);
     }
     return JSON.stringify({ ...outer, variantsSig: JSON.stringify(variants) });
   } catch {
@@ -30,14 +35,15 @@ export function withoutCanvasLayout(signature: string): string {
 }
 
 /**
- * The new surface page's dirty signature (`{ nodes, ... }`) without node positions, so moving a
- * node alone is not a change to keep, as on a saved surface (`withoutCanvasLayout`).
+ * The new surface page's dirty signature (`{ nodes, ... }`) without node positions and sizes, so
+ * moving or resizing a node alone is not a change to keep, as on a saved surface
+ * (`withoutCanvasLayout`).
  */
 export function withoutNodePositions(signature: string): string {
   try {
     const outer: unknown = JSON.parse(signature);
     if (!isRecord(outer) || !Array.isArray(outer.nodes)) return signature;
-    for (const node of outer.nodes) if (isRecord(node)) delete node.position;
+    outer.nodes.forEach(withoutNodeLayout);
     return JSON.stringify(outer);
   } catch {
     return signature;

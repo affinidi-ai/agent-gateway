@@ -1083,8 +1083,8 @@ version until the draft is saved.
     Restoring does not keep the draft again, so its time stays that of the last change, and Undo
     after a restore returns to the saved surface.
   - Every change that makes the surface differ from the saved one, layout aside, is kept as it
-    happens. Moving nodes or panning alone keeps no draft, since a surface never saved from the
-    dashboard gets its layout fitted when it opens. Nothing is kept or deleted while a load, a
+    happens. Moving or resizing nodes, or panning, alone keeps no draft, since a surface never
+    saved from the dashboard gets its layout fitted when it opens. Nothing is kept or deleted while a load, a
     save or a delete runs.
   - A successful save deletes the draft; a failed save keeps it and shows why in
     `surface-error-alert`. Deleting the surface deletes its draft, and a draft is deleted once
@@ -1098,8 +1098,8 @@ version until the draft is saved.
   - The page stays mounted when the route moves to another surface; each surface keeps its own
     draft, looked up after that surface loads.
 - **New surfaces.** `/surfaces/new` uses the same hook with `isNew`:
-  - The first change, node positions aside (`withoutNodePositions`), starts a draft with no saved
-    fingerprint under the page's random surface id, and the address becomes
+  - The first change, node positions and sizes aside (`withoutNodePositions`), starts a draft
+    with no saved fingerprint under the page's random surface id, and the address becomes
     `/surfaces/new?draft=<id>` (replacing `?protocol=`), so a reload continues it.
   - Opening `/surfaces/new?draft=<id>` continues the signed-in user's draft with that id: the
     protocol picker is skipped, the Access Point is not seeded over it, the typed name comes back
@@ -1134,8 +1134,8 @@ version until the draft is saved.
     the current one: each element added, removed or edited counts once, across all variants, with
     elements built by `nodesFromSurface`. An Access Point, Managed Agent or Transit Point is
     compared without the parts its child elements own (from the registry's payload paths and the
-    edge slots), so a Caller Context or Rate Limit edit counts once. Where elements sit, and their
-    place in the chain, is not a change. Name, description, tags, status, Issuer, signing and the
+    edge slots), so a Caller Context or Rate Limit edit counts once. Where elements sit, their size
+    and their place in the chain are not changes. Name, description, tags, status, Issuer, signing and the
     Config JSON text count one each; adding, removing or renaming variants counts one. A change
     the comparison cannot place still shows as 1. The draft keeps the count (`changeCount`) for
     the Surfaces list.
