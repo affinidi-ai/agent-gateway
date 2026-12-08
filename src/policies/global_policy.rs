@@ -365,7 +365,10 @@ impl GlobalPolicyManager {
                     continue;
                 };
                 let mut engine = regorus::Engine::new();
-                match engine.add_policy(format!("global_{}_{}", plane, a.policy_id), def.policy.clone()) {
+                match super::policy_definitions::check_rego_complexity(&def.policy)
+                    .map_err(anyhow::Error::msg)
+                    .and_then(|()| engine.add_policy(format!("global_{}_{}", plane, a.policy_id), def.policy.clone()))
+                {
                     Ok(_) => {
                         let hash = def
                             .content_hash

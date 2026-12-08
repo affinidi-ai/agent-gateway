@@ -627,6 +627,7 @@ fn compile_and_eval(
     query: &str,
     input: serde_json::Value,
 ) -> Result<(bool, Option<String>, Option<SimulatedCallerRule>), String> {
+    crate::policies::policy_definitions::check_rego_complexity(rego)?;
     let mut engine = regorus::Engine::new();
     engine
         .add_policy("simulate".to_string(), rego.to_string())
@@ -947,9 +948,10 @@ fn validate_global_assignment(
         )));
     }
     let mut engine = regorus::Engine::new();
-    if engine
-        .add_policy(format!("validate_{}_{}", plane, assignment.policy_id), def.policy.clone())
-        .is_err()
+    if crate::policies::policy_definitions::check_rego_complexity(&def.policy).is_err()
+        || engine
+            .add_policy(format!("validate_{}_{}", plane, assignment.policy_id), def.policy.clone())
+            .is_err()
     {
         return Err(AppError::InvalidInput(format!(
             "Policy {} fails to compile; fix it or set monitor_only=true before enforcing it appliance-wide",

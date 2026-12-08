@@ -220,6 +220,11 @@ gateway set is evicted wholesale if any member fails to resolve or compile. A su
 OPA enabled but no compiled policy (or no policy engine) denies its requests on the direct
 and fabric paths alike, recorded as decision `error`.
 
+Rego size and nesting: every compile site (save, simulate, assignment validation, boot and
+recompile) first refuses a policy over 128 KiB or with brackets nested deeper than 64 levels,
+because the Rego parser recurses without a limit and a stack overflow aborts the process. A
+stored policy over the limits fails closed on load like any other compile failure.
+
 Change-control endpoints: `GET /v1/policy-definitions[/{id}[/versions|/impact]]`,
 `POST /v1/policy-definitions/{id}/simulate` (dry-run), `GET`/`PUT
 /v1/policy-assignments` (appliance-wide set).
