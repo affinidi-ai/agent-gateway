@@ -1,6 +1,16 @@
 branch: rb-surface-drafts
 changes:
-  added: []
+  added:
+    - timestamp: '2026-12-08T00:00:00Z'
+      title: Keep surface editor changes as drafts in this browser
+      description: >-
+        The surface editor keeps the unsaved changes of a saved surface as a draft in this
+        browser, per signed-in user, so a reload, a closed tab or another page loses nothing.
+        Reopening the surface restores the draft and says it is not live yet: the gateway keeps
+        serving the last saved version until Save and apply. A successful save deletes the
+        draft, a failed save keeps it, and Discard asks first and returns to the saved version.
+        The editor no longer shows the browser's Leave site? dialog or the Undo toast. The
+        passkey sign-in check now also returns the user id, as SAML and OIDC already did.
   changed: []
   fixed: []
   removed: []

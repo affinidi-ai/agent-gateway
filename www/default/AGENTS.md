@@ -1057,6 +1057,49 @@ Caller Context method lists use `<area>` `caller-auth-panel` (sidebar) or `calle
 | Selected method's settings (editor) | `caller-auth-editor-method-settings`                                                    |
 | JWT audience claim and its warnings | `caller-auth-jwt-audience-claim`, `-audience-claim-warning`, `caller-auth-audiences-missing-warning` |
 
+### Drafts
+
+The surface editor keeps unsaved changes as a draft in this browser, so a reload, a closed tab
+or another page loses nothing. A draft is never sent to the gateway, which serves the last saved
+version until the draft is saved.
+
+- **Store.** `utils/surfaceDrafts.ts` keeps one draft per user and surface in `localStorage`
+  (`surface-builder-draft:v1:<user>:<surface>`). It checks every entry it reads and removes one
+  that is not a draft, and never throws when the browser refuses storage.
+  `savedSurfaceFingerprint` fingerprints a saved surface without what the gateway reports
+  without a save, so it changes only when someone saves.
+- **Owner.** `App.tsx` reads `user_id` from `/api/auth/check` on every check, also after a
+  sign-in, and passes it down in `DraftOwnerContext` (`useDraftOwner`). The key is the user id,
+  not the username: single sign-on can rename a user, and a deleted user's name can be taken.
+  Without sign-in (the check answers `404`) every person on the browser shares the owner
+  `DRAFTS_WITHOUT_SIGN_IN`; a signed-in user without an id keeps no draft. The owner keeps drafts
+  apart in the dashboard only; it is not a security boundary, so a draft holds secret ids, never
+  secret values.
+- **Saved surfaces.** `useSurfaceDraft` (`hooks/useSurfaceDraft.ts`) drives `/surfaces/<id>`:
+  - After the surface loads and the page captures its baseline, a draft kept for it is put back
+    and shown in `surface-draft-banner`: "You have unsaved changes from [date, time]. They
+    aren't live yet; the gateway is still running the last saved version.", with **Discard**
+    (`surface-draft-discard-button`) and **Save and apply** (`surface-draft-save-button`).
+    Restoring does not keep the draft again, so its time stays that of the last change, and Undo
+    after a restore returns to the saved surface.
+  - Every change that makes the surface differ from the saved one, layout aside, is kept as it
+    happens. Moving nodes or panning alone keeps no draft, since a surface never saved from the
+    dashboard gets its layout fitted when it opens. Nothing is kept or deleted while a load, a
+    save or a delete runs.
+  - A successful save deletes the draft; a failed save keeps it and shows why in
+    `surface-error-alert`. Deleting the surface deletes its draft, and a draft is deleted once
+    nothing differs from the saved surface.
+  - **Discard** asks first (`surface-draft-discard-confirm`), then deletes the draft and reads the
+    saved surface again from the gateway.
+  - Back leaves without a question and keeps the draft. The page shows no "Leave site?" dialog
+    and no Undo toast, unless the browser refuses the draft: then `surface-draft-not-kept` says
+    "This browser cannot keep your changes, so they are lost if you leave this page. Save them
+    first." and closing the tab asks first.
+  - The page stays mounted when the route moves to another surface; each surface keeps its own
+    draft, looked up after that surface loads.
+- New surfaces, the editor header, the Surfaces list and Sign Out do not use drafts yet. The
+  policy editor keeps `useDiscardWithUndo`.
+
 ### Policy input capture
 
 - The surface's Capture view (`monitoring/capture/SurfaceCapturePanel.tsx`) has a **Policy Input**

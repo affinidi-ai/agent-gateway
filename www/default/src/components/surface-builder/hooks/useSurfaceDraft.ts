@@ -1,0 +1,171 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { AgentSurface } from '../../../api';
+import {
+  deleteDraft as removeStoredDraft,
+  readDraft,
+  savedSurfaceFingerprint,
+  writeDraft,
+} from '../../../utils/surfaceDrafts';
+
+export interface UseSurfaceDraftOptions {
+  /** Whose drafts (`useDraftOwner`); null keeps none. */
+  owner: string | null;
+  surfaceId: string | undefined;
+  /** The saved surface the editor shows. */
+  saved: AgentSurface | null;
+  /** True while the saved surface loads. */
+  loading: boolean;
+  /** True while a save or a delete runs: the draft is then neither kept nor deleted. */
+  busy: boolean;
+  /** The editor state; any change of it may be a change to keep. */
+  signature: string;
+  /** Whether the editor differs from the saved surface, read when the draft is kept. */
+  hasChanges: () => boolean;
+  /** The editor state as a snapshot to keep. */
+  capture: () => string;
+  /** Puts a kept snapshot back into the editor. */
+  restore: (snapshot: string) => void;
+  name: string;
+}
+
+export interface UseSurfaceDraftResult {
+  /** When the draft this surface opened with was kept, until it is saved or discarded. */
+  restoredFrom: string | null;
+  /** False when this browser cannot keep the changes, so leaving the page loses them. */
+  kept: boolean;
+  /** Deletes the draft of the surface: after a save, a discard or a delete. */
+  deleteDraft: () => void;
+}
+
+/**
+ * Keeps the changes of a saved surface as a draft in this browser (`utils/surfaceDrafts.ts`).
+ *
+ * After the surface first loads (and the page has captured what was saved), a draft kept for
+ * it is put back into the editor. From then on every change that makes the editor differ from
+ * the saved surface is kept, and the draft is deleted when nothing differs any more. Restoring
+ * does not keep the draft again, so its time stays the time of the last change.
+ *
+ * When the browser refuses the draft, `kept` turns false and closing the tab asks first, as the
+ * changes are kept nowhere else.
+ */
+export function useSurfaceDraft(options: UseSurfaceDraftOptions): UseSurfaceDraftResult {
+  const { owner, surfaceId, saved, loading, busy, signature } = options;
+  const latest = useRef(options);
+  latest.current = options;
+
+  // The surface the page last started loading, and the one whose draft was last looked up.
+  const loadingForRef = useRef<string | undefined>(undefined);
+  const decidedForRef = useRef<string | undefined>(undefined);
+  // The surface whose changes are kept, set once the restored editor state has settled.
+  const activeForRef = useRef<string | undefined>(undefined);
+  // Editor signature of the stored draft; null when none is stored.
+  const keptSignatureRef = useRef<string | null>(null);
+  // Fingerprint of the saved surface the stored draft started on.
+  const startedOnRef = useRef<string | null>(null);
+  const restoredRef = useRef(false);
+  const signatureRef = useRef(signature);
+  signatureRef.current = signature;
+
+  const [settled, setSettled] = useState(0);
+  const [restoredFrom, setRestoredFrom] = useState<{ surfaceId: string; keptAt: string } | null>(
+    null
+  );
+  const [writeFailed, setWriteFailed] = useState(false);
+
+  const forget = useCallback(() => {
+    keptSignatureRef.current = null;
+    startedOnRef.current = null;
+    setRestoredFrom(null);
+    setWriteFailed(false);
+  }, []);
+
+  // Once per surface, after its first load: put back the draft kept for it.
+  useEffect(() => {
+    if (loading) {
+      loadingForRef.current = surfaceId;
+      return;
+    }
+    if (!surfaceId || loadingForRef.current !== surfaceId || decidedForRef.current === surfaceId) {
+      return;
+    }
+    if (!saved || saved.surface_id !== surfaceId) return;
+    decidedForRef.current = surfaceId;
+    activeForRef.current = undefined;
+    forget();
+    const draft = owner === null ? null : readDraft(owner, surfaceId);
+    restoredRef.current = draft !== null;
+    if (draft) {
+      latest.current.restore(draft.snapshot);
+      startedOnRef.current = draft.savedFingerprint;
+      setRestoredFrom({ surfaceId, keptAt: draft.keptAt });
+    }
+    setSettled(n => n + 1);
+  }, [loading, surfaceId, saved, owner, forget]);
+
+  // The render after the lookup shows the restored state: that is what the draft holds.
+  useEffect(() => {
+    if (settled === 0) return;
+    activeForRef.current = decidedForRef.current;
+    keptSignatureRef.current = restoredRef.current ? signatureRef.current : null;
+  }, [settled]);
+
+  // Keep every change, and delete the draft once nothing differs from the saved surface.
+  useEffect(() => {
+    const current = latest.current;
+    if (!surfaceId || activeForRef.current !== surfaceId || current.loading || current.busy) {
+      return;
+    }
+    if (!current.hasChanges()) {
+      if (keptSignatureRef.current !== null && owner !== null) {
+        removeStoredDraft(owner, surfaceId);
+      }
+      forget();
+      return;
+    }
+    if (owner === null || signature === keptSignatureRef.current) return;
+    const snapshot = current.capture();
+    if (!snapshot) return;
+    if (startedOnRef.current === null && current.saved) {
+      startedOnRef.current = savedSurfaceFingerprint(current.saved);
+    }
+    const written = writeDraft(owner, {
+      surfaceId,
+      name: current.name,
+      snapshot,
+      savedFingerprint: startedOnRef.current,
+      // Counted with the change marks on the canvas, in a later change.
+      changeCount: 0,
+      keptAt: new Date().toISOString(),
+    });
+    keptSignatureRef.current = written ? signature : null;
+    setWriteFailed(!written);
+  }, [owner, surfaceId, signature, loading, busy, settled, forget]);
+
+  const kept = owner !== null && !writeFailed;
+
+  // Changes kept nowhere: closing the tab asks first, as before drafts.
+  useEffect(() => {
+    if (kept) return;
+    const handler = (event: BeforeUnloadEvent) => {
+      if (!latest.current.hasChanges()) return;
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handler);
+    return () => window.removeEventListener('beforeunload', handler);
+  }, [kept]);
+
+  const deleteDraft = useCallback(() => {
+    const current = latest.current;
+    if (current.owner !== null && current.surfaceId) {
+      removeStoredDraft(current.owner, current.surfaceId);
+    }
+    forget();
+  }, [forget]);
+
+  return {
+    restoredFrom: restoredFrom && restoredFrom.surfaceId === surfaceId ? restoredFrom.keptAt : null,
+    kept,
+    deleteDraft,
+  };
+}
