@@ -1110,8 +1110,10 @@ Reasons are fixed codes; no record carries a credential, token or validator mess
   gateway faults (a failed egress check task) are not recorded.
 - `identity_binding_verified` and `identity_binding_failed`: the outcome of checking the identity
   presentation (identity binding VP) a request carries, recorded wherever the gateway checks one:
-  A2A requests on the direct path, MCP requests at admission, every A2A request on the fabric
-  receive path, and the answer to a `fabric://` Target. A Transit Point checks no caller
+  A2A requests on the direct path, MCP requests at admission, every A2A or AP2 request on the
+  fabric receive path that reaches the surface policy step, whether or not a surface policy runs
+  (a `GET` or `HEAD` without a body, such as an agent-card fetch at any card location, and a
+  DIDComm request record none), and the answer to a `fabric://` Target. A Transit Point checks no caller
   presentation and records neither. These record that a received presentation was checked; `vp_injected` records
   the gateway creating one, or the presentation itself once a received one verified.
   - `identity_binding_verified`: the presentation verified and a trust anchor vouches for its
@@ -1124,7 +1126,9 @@ Reasons are fixed codes; no record carries a credential, token or validator mess
     trusts) or `untrusted` (it verified, but no trust anchor was available to vouch for its
     issuer, or, on an answer to a `fabric://` Target, its issuer is not one of the connection's
     issuers, including when they cannot be established). `error_detail` is a short diagnostic
-    (at most 256 characters on an answer) and never carries the presentation itself; on an
+    (at most 256 characters, each control character replaced by a space, as is the warning log
+    line that reports it) and never carries the
+    presentation itself; on an
     `untrusted` answer it is set only when the connection's issuers could not be established,
     and says why.
 

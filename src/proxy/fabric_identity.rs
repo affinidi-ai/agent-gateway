@@ -89,10 +89,6 @@ impl AnswerIdentityRefusal {
     }
 }
 
-/// The longest `error_detail` an `invalid` record keeps of the verifier's
-/// diagnostic, which a peer's presentation can make arbitrarily long.
-const INVALID_DETAIL_MAX_CHARS: usize = 256;
-
 /// A fabric answer whose identity presentation the calling gateway checks.
 pub struct AnswerIdentityCheck<'a> {
     pub response_body: &'a str,
@@ -429,7 +425,11 @@ async fn verify_fabric_credential(
         .verify_agent_presentation_unaddressed(vp_jwt)
         .await
         .map_err(|e| {
-            warn!(channel = channel_name, error = %format!("{e:#}"), "✗ Fabric: VP verification FAILED");
+            warn!(
+                channel = channel_name,
+                error = %crate::audit::request_events::capped_identity_binding_detail(&format!("{e:#}")),
+                "✗ Fabric: VP verification FAILED"
+            );
             crate::identity::ssi::vp_replay::track_verify_refusal(
                 crate::identity::ssi::vp_replay::FLOW_FABRIC_ANSWER,
                 &e,
@@ -468,8 +468,8 @@ fn attribute_response_presentation(
     if evaluate_binding_issuer_trust(&presentation.issuer_did, Some(peer_issuers)) != BindingIssuerDecision::Trusted {
         warn!(
             channel = channel_name,
-            agent_did = %presentation.agent_did,
-            issuer = %presentation.issuer_did,
+            agent_did = %crate::audit::request_events::capped_identity_binding_detail(&presentation.agent_did),
+            issuer = %crate::audit::request_events::capped_identity_binding_detail(&presentation.issuer_did),
             "Fabric: response VP issuer is not one of the connection's issuers; the answer is refused"
         );
         return ResponseAttribution::Untrusted;
@@ -513,9 +513,7 @@ async fn record_response_presentation(
                 warn!(channel = facts.channel_name, gateway_id, %reason, "Fabric: issuers of the answering gateway unknown");
                 (
                     crate::gateways::types::PeerIssuers::default(),
-                    Some(capped_detail(&format!(
-                        "issuers of the answering gateway could not be established: {reason}"
-                    ))),
+                    Some(format!("issuers of the answering gateway could not be established: {reason}")),
                 )
             }
         },
@@ -641,28 +639,18 @@ struct ResponseConnection<'a> {
     protocol: &'a crate::config::ChannelProtocol,
 }
 
-/// The first [`INVALID_DETAIL_MAX_CHARS`] characters of `error`.
-fn capped_detail(error: &str) -> String {
-    error
-        .chars()
-        .take(INVALID_DETAIL_MAX_CHARS)
-        .collect()
-}
-
 /// Record a response presentation that failed verification as
-/// `identity_binding_failed` (`invalid`), with the first
-/// [`INVALID_DETAIL_MAX_CHARS`] characters of `error` as its diagnostic.
+/// `identity_binding_failed` (`invalid`), with `error` as its diagnostic.
 fn record_invalid_response_presentation(
     facts: &crate::audit::request_events::RequestFacts<'_>,
     error: &str,
 ) {
-    let detail = capped_detail(error);
     crate::audit::request_events::identity_binding_failed(
         facts,
         crate::audit::events::IdentityBindingFailure::Invalid,
         None,
         None,
-        Some(&detail),
+        Some(error),
     );
 }
 
@@ -1777,7 +1765,8 @@ mod tests {
     #[tokio::test]
     async fn an_invalid_record_keeps_at_most_the_first_256_characters_of_the_diagnostic() {
         use crate::delegation_vault::audit::DelegationAuditAction;
-        let diagnostic = "x".repeat(INVALID_DETAIL_MAX_CHARS + 100);
+        let max = crate::audit::request_events::IDENTITY_BINDING_DETAIL_MAX_CHARS;
+        let diagnostic = "x".repeat(max + 100);
 
         let ((), events) = crate::audit::producer::capture(async {
             record_invalid_response_presentation(&facts(), &diagnostic);
@@ -1787,7 +1776,7 @@ mod tests {
         match &events[..] {
             [event] => match &event.event {
                 DelegationAuditAction::IdentityBindingFailed { error_detail, .. } => {
-                    assert_eq!(error_detail.as_deref(), Some(&diagnostic[..INVALID_DETAIL_MAX_CHARS]));
+                    assert_eq!(error_detail.as_deref(), Some(&diagnostic[..max]));
                 }
                 other => panic!("expected IdentityBindingFailed, got {other:?}"),
             },
