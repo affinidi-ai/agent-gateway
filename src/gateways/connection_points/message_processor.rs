@@ -4829,7 +4829,7 @@ fn lenient_headers(headers: Option<&serde_json::Map<String, Value>>) -> axum::ht
         .filter_map(|(name, value)| {
             Some((
                 axum::http::HeaderName::from_bytes(name.as_bytes()).ok()?,
-                axum::http::HeaderValue::from_str(value.as_str()?).ok()?,
+                axum::http::HeaderValue::from_bytes(value.as_str()?.as_bytes()).ok()?,
             ))
         })
         .collect()
@@ -11743,6 +11743,24 @@ mod tests {
             "tools/list"
         );
         assert!(!result.contains_key("x-unrelated"));
+    }
+
+    #[test]
+    fn lenient_headers_keep_non_ascii_values_and_skip_control_characters() {
+        let headers = serde_json::json!({
+            "x-api-key": "clé-secrète",
+            "x-broken": "a\nb"
+        });
+
+        let result = lenient_headers(headers.as_object());
+
+        assert_eq!(
+            result
+                .get("x-api-key")
+                .map(axum::http::HeaderValue::as_bytes),
+            Some("clé-secrète".as_bytes())
+        );
+        assert!(!result.contains_key("x-broken"));
     }
 
     #[test]

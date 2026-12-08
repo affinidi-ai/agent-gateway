@@ -11,6 +11,14 @@ changes:
         accented character was refused as misconfigured. The gateway now builds
         the credential header from its bytes, and the Target receives it
         unchanged as before.
+    - timestamp: '2026-12-08T12:00:00Z'
+      title: Keep non-ASCII headers on MCP Proxy, webhook and Fabric forwards
+      description: >-
+        The same http 1.6 change refused an MCP Proxy Target credential and a
+        webhook custom header holding a non-ASCII character, made a Fabric
+        sender refuse such a Target credential, and made a receiving gateway
+        drop it from a buffered forward. These paths now build the header from
+        its bytes, so the value is sent and delivered unchanged as before.
   removed: []
   security:
     - timestamp: '2026-12-08T00:00:00Z'

@@ -13835,7 +13835,7 @@ async fn handle_fabric_request_inner(
                     let name = axum::http::HeaderName::from_bytes(header_name.as_bytes()).map_err(|_| {
                         create_error_response(StatusCode::BAD_GATEWAY, "Invalid Target authentication header")
                     })?;
-                    let value = axum::http::HeaderValue::from_str(&header_value).map_err(|_| {
+                    let value = axum::http::HeaderValue::from_bytes(header_value.as_bytes()).map_err(|_| {
                         create_error_response(StatusCode::BAD_GATEWAY, "Invalid Target authentication value")
                     })?;
                     stream_headers.insert(name, value);
