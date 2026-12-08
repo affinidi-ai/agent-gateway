@@ -14,10 +14,12 @@ changes:
     - timestamp: '2026-12-08T08:44:21Z'
       title: Name the task and the oldest supported VTA when a trust agent is too old
       description: >-
-        A trust agent older than VTA 0.79.0 refuses `keys/list/0.2` with `unsupportedVersion`, and the
+        A trust agent older than VTA 0.67.0 refuses `keys/list/0.2` with `unsupportedVersion`, and the
         gateway logged only "VTA returned HTTP 422 (unsupportedVersion)", first as a warning that it was
-        issuing anyway. The gateway now logs, as an error, the task the trust agent does not serve, the
-        versions it serves instead and the oldest VTA release that works, and the minimum releases are
+        issuing anyway. The gateway now logs, as an error, the task the trust agent does not serve and the
+        versions it serves instead, and says which side to upgrade when the versions show it: the oldest
+        VTA release that works when the trust agent serves only older versions, or the gateway when it
+        serves only newer ones. The minimum releases are
         documented: VTA 0.79.0 with `pnm` 0.58.0, and VTA 0.84.0 for `did:webvh` context DIDs, the first
         release that refuses to sign a forged log entry with a DID's update key.
   removed: []

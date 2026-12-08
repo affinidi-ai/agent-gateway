@@ -564,12 +564,13 @@ operator with host access can still use the key, though not extract it.
 ## Set up
 
 The gateway needs a trust agent at VTA 0.79.0 or later, and the operator needs `pnm` 0.58.0 or
-later to grant it: these are the first releases with `context-create`, and every release from
-0.79.0 on serves `keys/list/0.2`. An older trust agent cannot grant the gateway what it asks for
-(an older `pnm` refuses the grant with `unknown capability context-create`), and refuses the
-tasks the gateway sends with `unsupportedVersion`. The gateway names such a refusal in its log:
-the task it asked for, the versions the trust agent serves instead, and the oldest release that
-works.
+later to grant it: these are the first releases with `context-create`. An older trust agent cannot
+grant the gateway what it asks for (an older `pnm` refuses the grant with `unknown capability
+context-create`), and one older than 0.67.0 also refuses `keys/list/0.2` with
+`unsupportedVersion`. The gateway names such a refusal in its log: the task it asked for and the
+versions the trust agent serves instead. When every served version is older than the one asked
+for, it adds the oldest release that works; when every one is newer, it says to upgrade the
+gateway; otherwise it names no side.
 
 ### From the dashboard
 
@@ -638,6 +639,7 @@ the agents created while connected.
 | `context … has no DID, so it cannot sign as itself` | The gateway could not give the context a DID; check the grant carries `context-create` |
 | `unknown capability context-create` when running the grant | `pnm` is older than 0.58.0, or the trust agent older than 0.79.0; upgrade both |
 | `the trust agent does not serve keys/list/0.2 …; this gateway needs VTA 0.79.0 or later` in the gateway log, and the agent card answers `502` | The trust agent is older than the gateway supports; upgrade it |
+| `the trust agent does not serve … ; the trust agent is newer than this gateway, so upgrade the gateway` in the gateway log | The trust agent no longer serves a task version this gateway sends; upgrade the gateway |
 | `422 proofRequired` on a signing call | The request reached the trust agent without its control-key proof |
 | `429 rate_limited` | The trust agent's authentication rate limit. The gateway honours `retryAfterSecs` and retries once |
 | `401 unauthorized: token superseded` | Another process authenticated as the same control DID; give each its own control key |

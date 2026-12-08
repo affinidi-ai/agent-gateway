@@ -460,12 +460,21 @@ pub(crate) async fn ensure_context_can_issue(
         .await
     {
         Ok(()) => true,
-        Err(e) if e.is_unserved_task() => {
+        Err(e) if e.is_trust_agent_too_old() => {
             tracing::error!(
                 target: "vta_audit",
                 context_id = %context_id,
                 error = %e,
                 "the trust agent is older than this gateway supports, so the context cannot sign",
+            );
+            false
+        }
+        Err(e) if e.is_unserved_task() => {
+            tracing::error!(
+                target: "vta_audit",
+                context_id = %context_id,
+                error = %e,
+                "the trust agent and this gateway share no version of a task, so the context cannot sign",
             );
             false
         }

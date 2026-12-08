@@ -29,6 +29,15 @@ fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/vta-live.XXXXXX")
 vta_pid=
 cleanup() {
+  local status=$?
+  if [[ ${status} -ne 0 ]]; then
+    for log in setup did-key; do
+      if [[ -s "${work}/${log}.log" ]]; then
+        echo "--- trust agent ${log} log (last 20 lines) ---" >&2
+        tail -20 "${work}/${log}.log" >&2
+      fi
+    done
+  fi
   if [[ -n "${vta_pid}" ]]; then
     kill "${vta_pid}" 2>/dev/null || true
     wait "${vta_pid}" 2>/dev/null || true
