@@ -99,8 +99,9 @@ DEPS := jq mdbook plantuml pre-commit gitleaks shellcheck
 # The pin is updated by hand, and the workflows under .github/workflows install
 # the same version.
 # An existing venv is never rebuilt or cleared, since it may be the developer's
-# own: one without a working python3 is left as it is, with a warning to remove
-# it, as is one whose python3 is not in a virtual environment (no pyvenv.cfg),
+# own: one whose directory or bin/ is not owned by the current user is left as
+# it is without running anything in it, one without a working python3 is left as
+# it is, with a warning to remove it, as is one whose python3 is not in a virtual environment (no pyvenv.cfg),
 # so pip never installs into another interpreter's site-packages, and one
 # without pip gets it from ensurepip, which removes nothing. `override` so a command-line VENV cannot point the pip install below at
 # another directory.
@@ -193,8 +194,14 @@ install-python-deps: ## Install the Python packages the changelog tooling needs,
 		exit 0; \
 	fi; \
 	kept=0; \
+	foreign=0; \
 	if [ ! -e "$(VENV)" ] && [ ! -L "$(VENV)" ]; then python3 -m venv $(VENV) || true; fi; \
-	if { [ -e "$(VENV)" ] || [ -L "$(VENV)" ]; } && ! "$(VENV)/bin/python3" -c 'import sys' >/dev/null 2>&1; then \
+	if [ -d "$(VENV)/bin" ] && ! { [ -O "$(VENV)" ] && [ -O "$(VENV)/bin" ]; }; then \
+		kept=1; \
+		foreign=1; \
+		echo "$(YELLOW)⚠️  $(VENV) is not owned by you, so nothing in it was run and it was left as it is.$(NC)"; \
+		echo "$(YELLOW)   Remove it with 'rm -rf $(VENV)', then re-run 'make install-python-deps'.$(NC)"; \
+	elif { [ -e "$(VENV)" ] || [ -L "$(VENV)" ]; } && ! "$(VENV)/bin/python3" -c 'import sys' >/dev/null 2>&1; then \
 		kept=1; \
 		echo "$(YELLOW)⚠️  $(VENV) has no working python3, so it was left as it is.$(NC)"; \
 		echo "$(YELLOW)   Remove it with 'rm -rf $(VENV)', then re-run 'make install-python-deps'.$(NC)"; \
@@ -214,7 +221,7 @@ install-python-deps: ## Install the Python packages the changelog tooling needs,
 			echo "$(YELLOW)   Remove it with 'rm -rf $(VENV)', then re-run 'make install-python-deps'.$(NC)"; \
 		fi; \
 	fi; \
-	if "$(VENV)/bin/python3" -c 'import yaml' >/dev/null 2>&1; then \
+	if [ "$$foreign" = 0 ] && "$(VENV)/bin/python3" -c 'import yaml' >/dev/null 2>&1; then \
 		echo "$(GREEN)✅ Python dependencies installed!$(NC)"; \
 	elif [ "$$kept" = 1 ] && python3 -c 'import yaml' >/dev/null 2>&1; then \
 		echo "$(YELLOW)   'make lint-changelog' falls back to the python3 on PATH, which has PyYAML, so it still works.$(NC)"; \
