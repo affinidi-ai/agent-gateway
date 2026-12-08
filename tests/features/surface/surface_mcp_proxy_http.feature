@@ -142,10 +142,22 @@ Feature: Routing through a proxy:// MCP target
     And the MCP response is a JSON-RPC error with code -32001
     And REST API "bravo" was not called
 
+  Scenario: A caller in a Legacy SSE session refused by the surface policy on a proxy:// MCP target gets an MCP error with the reason
+    Given the surface has a request policy that allows only GET requests and denies the rest with reason "listing tools is not allowed"
+    When the caller asks the MCP surface for available tools over Legacy SSE
+    Then the response status is 403
+    And the MCP response is a JSON-RPC error with code -32001
+    And the MCP response id matches the request id
+    And the response says "Agent trust policy denied the request: listing tools is not allowed"
+    And REST API "bravo" was not called
+
   Scenario: A gateway caller rule refuses a 2026-07-28 tool call on a proxy:// MCP target from a caller without a verified identity
     Given an appliance-wide gateway policy "BDD appliance-wide caller rule" has a caller rule that refuses a caller without a verified identity
     When the caller invokes the MCP tool "get_weather" for city "Paris" using protocol version "2026-07-28"
-    Then the response status is 403
+    Then the response status is 200
+    And the MCP response is a JSON-RPC error with code -32001
+    And the response says "Tool 'get_weather' is not allowed by policy"
+    And the response does not say "caller identity not proven"
     And REST API "bravo" was not called
 
   Scenario: A gateway caller rule does not judge a tool call of an MCP session revision on a proxy:// MCP target

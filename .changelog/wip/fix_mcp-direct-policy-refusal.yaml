@@ -1,0 +1,21 @@
+branch: fix/mcp-direct-policy-refusal
+changes:
+  added: []
+  changed: []
+  fixed:
+    - timestamp: '2026-12-08T14:00:00Z'
+      title: Answer MCP policy refusals with an MCP error on every path
+      description: >-
+        A policy that refused an MCP request sent directly to an Access Point, on the sending
+        gateway of a fabric:// surface or on a proxy:// MCP Proxy answered a plain
+        {"error":"Forbidden"} 403 with no JSON-RPC envelope, no request id and no reason, which
+        MCP 2026-07-28 does not allow and which callers could not tell from an outage. These
+        refusals now answer as Fabric receive does: a refused tools/call gets 200 with the tool
+        policy error, and any other method 403 with a -32001 error under the request id. Only a surface policy's own deny_reason follows
+        the message; a gateway-level refusal, the gateway caller rule, the appliance-wide surface
+        policy and a policy that could not be evaluated or is not loaded add no gateway text. A
+        gateway-level refusal of a tools/call now answers 200 with the tool policy error instead
+        of a plain 403. A2A and AP2 surfaces keep their plain 403.
+  removed: []
+  security: []
+  breaking: []

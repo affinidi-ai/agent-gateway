@@ -28,10 +28,12 @@ direct path or over Fabric; it is recorded in the audit only. A gateway policy m
 `data.gateway.policy.caller_deny`, evaluated once the caller's identity is resolved; see
 [Gateway caller rule](#gateway-caller-rule).
 
-On Fabric receive, a gateway-level (appliance-wide or per-gateway) or surface policy that refuses
-a single JSON-RPC request on an MCP surface answers it with an MCP error under the request's id,
-which the sending gateway relays to its caller on the legacy and modern (`2026-07-28`) paths
-alike. A `tools/call`, with or without `"jsonrpc": "2.0"`, gets the tool policy error (`200`,
+A gateway-level (appliance-wide or per-gateway, the [gateway caller rule](#gateway-caller-rule)
+included), Access Point or surface policy that refuses a single JSON-RPC request on an MCP surface
+answers it with an MCP error under the request's id, on every path: a direct request, the sending
+gateway of a `fabric://` surface (before anything crosses Fabric), a `proxy://` MCP Proxy (on a Legacy
+SSE session, as the answer to the refused message POST), and Fabric receive, whose answer the sending
+gateway relays to its caller on the legacy and modern (`2026-07-28`) paths alike. A `tools/call`, with or without `"jsonrpc": "2.0"`, gets the tool policy error (`200`,
 `-32001`, `Tool '<name>' is not allowed by policy`); any other method gets `403` with `-32001`
 and `Request blocked by appliance-wide policy`, `Request blocked by gateway policy` or `Agent
 trust policy denied the request`. An id that is not a string or an integer is answered as
@@ -41,8 +43,8 @@ answers a notification it does not accept. On a surface with MCP tool policies, 
 notification that gateway policy and the caller rule allow is refused before the surface policy
 runs, with `400` and a `-32600` error with no id, since a tool call needs an id to be checked and
 answered; any other notification passes the tool policies, as on direct requests, and reaches the
-surface policy and, once allowed, the Target. These notification answers reach only a peer
-that sends a notification over Fabric. This gateway's own callers never see them: a notification
+surface policy and, once allowed, the Target. Over Fabric these notification answers reach only a
+peer that sends a notification. This gateway's own callers never get them from Fabric: a notification
 sent over HTTP to an MCP surface with a `fabric://` Target, at any protocol revision, is answered
 `204` by the sending gateway and never crosses Fabric, and one sent on a Legacy SSE session is
 forwarded but gets no session message, only the `202` the session answers every notification
@@ -51,10 +53,9 @@ without an id is not a notification and gets `null`. A surface policy's message 
 `: <deny_reason>` when the policy itself sets one; a surface policy that sets none, defines no
 `allow` or has no engine loaded adds nothing, though the gateway still records its own reason for
 the decision. A gateway-level refusal (appliance-wide or per-gateway, the [gateway caller
-rule](#gateway-caller-rule) included) adds no reason, as on direct requests. The appliance-wide
-Agent Surface plane adds no reason over Fabric, while a direct `tools/call` it refuses carries
-the plane's text after the tool error. The gateway records its own text and a gateway policy's
-`deny_reason` in the audit only. A policy that could not be evaluated adds nothing. Any other request refused by
+rule](#gateway-caller-rule) included) and the appliance-wide Agent Surface plane add no reason.
+The gateway records its own text and a gateway policy's `deny_reason` in the audit only. A policy
+that could not be evaluated, or a surface whose policy is not loaded, adds nothing. Any other request refused by
 policy on Fabric receive (any request on an A2A or AP2 surface, a `tools/call` included, or an MCP
 object that is neither a JSON-RPC request nor a `tools/call`) gets a `403` with the message
 alone, except that a surface policy's `403` also carries its deny reason. An MCP batch or a body
@@ -934,11 +935,10 @@ A policy that defines `caller_deny` still defines `allow`. Across the gateway's 
 appliance-wide set, one member's reason denies the request; an appliance-wide member that is
 monitor-only logs the deny it would make, with its reason, or its evaluation error, and does not
 block. A caller-rule deny is final: no
-surface policy runs. The caller gets the same answer as for a gateway deny: `403` with the
-detail `Request blocked by gateway policy`, or `Request blocked by appliance-wide policy` when an
-appliance-wide caller rule refused it, never the reasons. On Fabric receive the sending gateway
-gets the same refusal as for a gateway deny on that path (an MCP error on an MCP surface), with
-no reason. A public discovery read skips the caller rule, as it skips surface policy; an
+surface policy runs. The caller gets the same answer as for a gateway deny, never the reasons:
+`Request blocked by gateway policy`, or `Request blocked by appliance-wide policy` when an
+appliance-wide caller rule refused it. Outside an MCP JSON-RPC request that is a `403` with that
+detail; on an MCP surface it is the MCP error described above, directly and on Fabric receive. A public discovery read skips the caller rule, as it skips surface policy; an
 appliance-wide gateway `allow` still judges it.
 
 Caller-rule decisions are recorded like gateway decisions, with scope `gateway`, plus

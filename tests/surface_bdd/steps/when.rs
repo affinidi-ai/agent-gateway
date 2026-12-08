@@ -1528,9 +1528,14 @@ async fn send_over_legacy_sse_session_and_record(
             .stream_headers
             .clone(),
         body: exchange
-            .replies
-            .last()
-            .cloned()
+            .refused_post_body
+            .clone()
+            .or_else(|| {
+                exchange
+                    .replies
+                    .last()
+                    .cloned()
+            })
             .unwrap_or(serde_json::Value::Null),
     });
     world.sse_endpoint_path = exchange.endpoint_path;
@@ -4443,6 +4448,12 @@ async fn mcp_tool_call_with_city_argument_without_then_with_valid_api_key(
         .map(|response| response.body.clone());
     let header = build_valid_api_key_source_auth_header(world);
     send_json_request_and_record(world, body, vec![header]).await;
+}
+
+#[when("the caller asks the MCP surface for available tools over Legacy SSE")]
+async fn caller_asks_mcp_surface_for_available_tools_over_legacy_sse(world: &mut SurfaceWorld) {
+    let body = build_mcp_list_tools_body_with_id(serde_json::json!("mcp-tools-list-sse"));
+    send_over_legacy_sse_session_and_record(world, vec![body]).await;
 }
 
 #[when(expr = "the caller invokes the MCP tool {string} for city {string} over Legacy SSE")]

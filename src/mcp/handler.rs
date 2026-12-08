@@ -261,6 +261,16 @@ pub fn policy_refusal_answer(
     Some((StatusCode::FORBIDDEN, errors::create_mcp_error_envelope(id, -32001, &message, None)))
 }
 
+/// [`policy_refusal_answer`] as the HTTP response that carries it.
+pub fn policy_refusal_response(
+    body_bytes: &[u8],
+    message: &str,
+    deny_reason: Option<&str>,
+) -> Option<Response> {
+    let (status, envelope) = policy_refusal_answer(body_bytes, message, deny_reason)?;
+    Some(axum::response::IntoResponse::into_response((status, axum::Json(envelope))))
+}
+
 /// A refusal's `message`, with the policy's `deny_reason` after it when it gave one.
 pub fn policy_refusal_message(
     message: &str,

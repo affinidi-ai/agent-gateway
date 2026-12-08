@@ -3794,7 +3794,7 @@ async fn proxy_charged_request(
             connection_guard
                 .decrement()
                 .await;
-            return Err(create_error_response(StatusCode::FORBIDDEN, "Request blocked by appliance-wide policy"));
+            return Err(gateway_policy_refusal(&state.surface, &body_bytes, crate::policies::APPLIANCE_POLICY_REFUSAL));
         }
     }
 
@@ -3877,7 +3877,11 @@ async fn proxy_charged_request(
                 connection_guard
                     .decrement()
                     .await;
-                return Err(create_error_response(StatusCode::FORBIDDEN, "Request blocked by gateway policy"));
+                return Err(gateway_policy_refusal(
+                    &state.surface,
+                    &body_bytes,
+                    crate::policies::GATEWAY_POLICY_REFUSAL,
+                ));
             }
             Err(e) => {
                 channel_warn!(config_id, "Gateway policy evaluation error (denying request): {}", e);
@@ -3901,7 +3905,11 @@ async fn proxy_charged_request(
                 connection_guard
                     .decrement()
                     .await;
-                return Err(create_error_response(StatusCode::FORBIDDEN, "Request blocked by gateway policy"));
+                return Err(gateway_policy_refusal(
+                    &state.surface,
+                    &body_bytes,
+                    crate::policies::GATEWAY_POLICY_REFUSAL,
+                ));
             }
         }
     }
@@ -5940,7 +5948,7 @@ async fn proxy_charged_request(
         connection_guard
             .decrement()
             .await;
-        return Err(create_error_response(StatusCode::FORBIDDEN, refusal.message()));
+        return Err(gateway_policy_refusal(&state.surface, &body_bytes, refusal.message()));
     }
 
     // ── Identity binding VP: minted later ────────────────────────────────
@@ -6324,13 +6332,12 @@ async fn proxy_charged_request(
             connection_guard
                 .decrement()
                 .await;
-            return Err(axum::response::Response::builder()
-                .status(axum::http::StatusCode::FORBIDDEN)
-                .header("Content-Type", "application/json")
-                .body(axum::body::Body::from(
-                    r#"{"error":"Forbidden","message":"Agent trust policy denied the request"}"#,
-                ))
-                .unwrap());
+            return Err(surface_policy_refusal(
+                &state.surface,
+                &body_bytes,
+                None,
+                crate::policies::SURFACE_POLICY_REFUSAL,
+            ));
         };
         let (inbound_policy_name, inbound_policy_version, inbound_policy_hash) = policy_manager
             .resolve_policy_decision_evidence(inbound_policy_def_id)
@@ -6383,19 +6390,14 @@ async fn proxy_charged_request(
                 connection_guard
                     .decrement()
                     .await;
-                if crate::mcp::is_tools_call_request(&body_bytes) {
-                    return Err(crate::mcp::build_tools_call_policy_denied_response(
-                        &body_bytes,
-                        decision.reason.as_deref(),
-                    ));
-                }
-                return Err(axum::response::Response::builder()
-                    .status(axum::http::StatusCode::FORBIDDEN)
-                    .header("Content-Type", "application/json")
-                    .body(axum::body::Body::from(
-                        r#"{"error":"Forbidden","message":"Agent trust policy denied the request"}"#,
-                    ))
-                    .unwrap());
+                return Err(surface_policy_refusal(
+                    &state.surface,
+                    &body_bytes,
+                    decision
+                        .authored_reason
+                        .as_deref(),
+                    crate::policies::SURFACE_POLICY_REFUSAL,
+                ));
             }
             Err(e) => {
                 channel_warn!(
@@ -6423,19 +6425,12 @@ async fn proxy_charged_request(
                 connection_guard
                     .decrement()
                     .await;
-                if crate::mcp::is_tools_call_request(&body_bytes) {
-                    return Err(crate::mcp::build_tools_call_policy_denied_response(
-                        &body_bytes,
-                        Some("policy evaluation error"),
-                    ));
-                }
-                return Err(axum::response::Response::builder()
-                    .status(axum::http::StatusCode::FORBIDDEN)
-                    .header("Content-Type", "application/json")
-                    .body(axum::body::Body::from(
-                        r#"{"error":"Forbidden","message":"Agent trust policy denied the request"}"#,
-                    ))
-                    .unwrap());
+                return Err(surface_policy_refusal(
+                    &state.surface,
+                    &body_bytes,
+                    None,
+                    crate::policies::SURFACE_POLICY_REFUSAL,
+                ));
             }
         }
     }
@@ -6495,10 +6490,7 @@ async fn proxy_charged_request(
             connection_guard
                 .decrement()
                 .await;
-            if crate::mcp::is_tools_call_request(&body_bytes) {
-                return Err(crate::mcp::build_tools_call_policy_denied_response(&body_bytes, gd.reason.as_deref()));
-            }
-            return Err(create_error_response(StatusCode::FORBIDDEN, "Request blocked by appliance-wide policy"));
+            return Err(gateway_policy_refusal(&state.surface, &body_bytes, crate::policies::APPLIANCE_POLICY_REFUSAL));
         }
     }
 
@@ -6568,19 +6560,12 @@ async fn proxy_charged_request(
             connection_guard
                 .decrement()
                 .await;
-            if crate::mcp::is_tools_call_request(&body_bytes) {
-                return Err(crate::mcp::build_tools_call_policy_denied_response(
-                    &body_bytes,
-                    Some("no policy is loaded for this channel"),
-                ));
-            }
-            return Err(axum::response::Response::builder()
-                .status(axum::http::StatusCode::FORBIDDEN)
-                .header("Content-Type", "application/json")
-                .body(axum::body::Body::from(
-                    r#"{"error":"Forbidden","message":"OPA policy enforcement is enabled but no policy is loaded for this channel"}"#,
-                ))
-                .unwrap());
+            return Err(surface_policy_refusal(
+                &state.surface,
+                &body_bytes,
+                None,
+                "OPA policy enforcement is enabled but no policy is loaded for this channel",
+            ));
         };
         let channel_opa_def_id = state
             .surface
@@ -6636,19 +6621,14 @@ async fn proxy_charged_request(
                 connection_guard
                     .decrement()
                     .await;
-                if crate::mcp::is_tools_call_request(&body_bytes) {
-                    return Err(crate::mcp::build_tools_call_policy_denied_response(
-                        &body_bytes,
-                        decision.reason.as_deref(),
-                    ));
-                }
-                return Err(axum::response::Response::builder()
-                    .status(axum::http::StatusCode::FORBIDDEN)
-                    .header("Content-Type", "application/json")
-                    .body(axum::body::Body::from(
-                        r#"{"error":"Forbidden","message":"Agent trust policy denied the request"}"#,
-                    ))
-                    .unwrap());
+                return Err(surface_policy_refusal(
+                    &state.surface,
+                    &body_bytes,
+                    decision
+                        .authored_reason
+                        .as_deref(),
+                    crate::policies::SURFACE_POLICY_REFUSAL,
+                ));
             }
             Err(e) => {
                 channel_warn!(config_id_str, "Surface-level OPA policy evaluation error (denying request): {}", e);
@@ -6672,19 +6652,12 @@ async fn proxy_charged_request(
                 connection_guard
                     .decrement()
                     .await;
-                if crate::mcp::is_tools_call_request(&body_bytes) {
-                    return Err(crate::mcp::build_tools_call_policy_denied_response(
-                        &body_bytes,
-                        Some("policy evaluation error"),
-                    ));
-                }
-                return Err(axum::response::Response::builder()
-                    .status(axum::http::StatusCode::FORBIDDEN)
-                    .header("Content-Type", "application/json")
-                    .body(axum::body::Body::from(
-                        r#"{"error":"Forbidden","message":"Agent trust policy denied the request"}"#,
-                    ))
-                    .unwrap());
+                return Err(surface_policy_refusal(
+                    &state.surface,
+                    &body_bytes,
+                    None,
+                    crate::policies::SURFACE_POLICY_REFUSAL,
+                ));
             }
         }
     }
@@ -11654,10 +11627,57 @@ impl GatewayCallerRefusal {
     /// The refusal a gateway deny of the same plane answers with.
     pub(crate) fn message(&self) -> &'static str {
         match self {
-            Self::Appliance => "Request blocked by appliance-wide policy",
-            Self::Gateway => "Request blocked by gateway policy",
+            Self::Appliance => crate::policies::APPLIANCE_POLICY_REFUSAL,
+            Self::Gateway => crate::policies::GATEWAY_POLICY_REFUSAL,
         }
     }
+}
+
+/// The answer to a request a policy refused on `surface`: on an MCP surface, the MCP error
+/// [`crate::mcp::policy_refusal_answer`] gives a single JSON-RPC request, `message` followed by
+/// `deny_reason`; otherwise `plain`.
+fn policy_refusal(
+    surface: &crate::config::agent_surface::AgentSurface,
+    body_bytes: &[u8],
+    message: &str,
+    deny_reason: Option<&str>,
+    plain: impl FnOnce() -> Response,
+) -> Response {
+    if surface.channel_protocol() == crate::config::ChannelProtocol::Mcp
+        && let Some(response) = crate::mcp::policy_refusal_response(body_bytes, message, deny_reason)
+    {
+        return response;
+    }
+    plain()
+}
+
+/// The answer to a request a gateway-level policy, the gateway caller rule or the appliance-wide
+/// Agent Surface plane refused with `message`, which carries no reason.
+fn gateway_policy_refusal(
+    surface: &crate::config::agent_surface::AgentSurface,
+    body_bytes: &[u8],
+    message: &str,
+) -> Response {
+    policy_refusal(surface, body_bytes, message, None, || create_error_response(StatusCode::FORBIDDEN, message))
+}
+
+/// The answer to a request an Access Point or surface policy refused, followed on an MCP surface
+/// by the policy's own `deny_reason`; a request that is not a single MCP JSON-RPC request gets
+/// the plain `403` with `plain_message`.
+fn surface_policy_refusal(
+    surface: &crate::config::agent_surface::AgentSurface,
+    body_bytes: &[u8],
+    deny_reason: Option<&str>,
+    plain_message: &str,
+) -> Response {
+    policy_refusal(surface, body_bytes, crate::policies::SURFACE_POLICY_REFUSAL, deny_reason, || {
+        surface_policy_forbidden(plain_message)
+    })
+}
+
+/// The plain `403` a surface policy refusal answers outside an MCP JSON-RPC request.
+fn surface_policy_forbidden(message: &str) -> Response {
+    (StatusCode::FORBIDDEN, axum::Json(serde_json::json!({"error": "Forbidden", "message": message}))).into_response()
 }
 
 /// Evaluate the gateway caller rule, appliance-wide first and then the gateway's own,
@@ -12729,7 +12749,7 @@ async fn handle_fabric_request_inner(
         connection_guard
             .decrement()
             .await;
-        return Err(create_error_response(StatusCode::FORBIDDEN, refusal.message()));
+        return Err(gateway_policy_refusal(&state.surface, &body_bytes, refusal.message()));
     }
 
     // Access-Point Inbound OPA Policy check (fabric:// path).
@@ -12837,13 +12857,12 @@ async fn handle_fabric_request_inner(
             connection_guard
                 .decrement()
                 .await;
-            return Err(axum::response::Response::builder()
-                .status(axum::http::StatusCode::FORBIDDEN)
-                .header("Content-Type", "application/json")
-                .body(axum::body::Body::from(
-                    r#"{"error":"Forbidden","message":"Agent trust policy denied the request"}"#,
-                ))
-                .unwrap());
+            return Err(surface_policy_refusal(
+                &state.surface,
+                &body_bytes,
+                None,
+                crate::policies::SURFACE_POLICY_REFUSAL,
+            ));
         };
         let (inbound_policy_name, inbound_policy_version, inbound_policy_hash) = policy_manager
             .resolve_policy_decision_evidence(inbound_policy_def_id)
@@ -12896,19 +12915,14 @@ async fn handle_fabric_request_inner(
                 connection_guard
                     .decrement()
                     .await;
-                if crate::mcp::is_tools_call_request(&body_bytes) {
-                    return Err(crate::mcp::build_tools_call_policy_denied_response(
-                        &body_bytes,
-                        decision.reason.as_deref(),
-                    ));
-                }
-                return Err(axum::response::Response::builder()
-                    .status(axum::http::StatusCode::FORBIDDEN)
-                    .header("Content-Type", "application/json")
-                    .body(axum::body::Body::from(
-                        r#"{"error":"Forbidden","message":"Agent trust policy denied the request"}"#,
-                    ))
-                    .unwrap());
+                return Err(surface_policy_refusal(
+                    &state.surface,
+                    &body_bytes,
+                    decision
+                        .authored_reason
+                        .as_deref(),
+                    crate::policies::SURFACE_POLICY_REFUSAL,
+                ));
             }
             Err(e) => {
                 channel_warn!(
@@ -12936,19 +12950,12 @@ async fn handle_fabric_request_inner(
                 connection_guard
                     .decrement()
                     .await;
-                if crate::mcp::is_tools_call_request(&body_bytes) {
-                    return Err(crate::mcp::build_tools_call_policy_denied_response(
-                        &body_bytes,
-                        Some("policy evaluation error"),
-                    ));
-                }
-                return Err(axum::response::Response::builder()
-                    .status(axum::http::StatusCode::FORBIDDEN)
-                    .header("Content-Type", "application/json")
-                    .body(axum::body::Body::from(
-                        r#"{"error":"Forbidden","message":"Agent trust policy denied the request"}"#,
-                    ))
-                    .unwrap());
+                return Err(surface_policy_refusal(
+                    &state.surface,
+                    &body_bytes,
+                    None,
+                    crate::policies::SURFACE_POLICY_REFUSAL,
+                ));
             }
         }
     }
@@ -13131,13 +13138,14 @@ async fn handle_fabric_request_inner(
                     connection_guard
                         .decrement()
                         .await;
-                    return Err(axum::response::Response::builder()
-                        .status(axum::http::StatusCode::FORBIDDEN)
-                        .header("Content-Type", "application/json")
-                        .body(axum::body::Body::from(
-                            r#"{"error":"Forbidden","message":"Agent trust policy denied the request"}"#,
-                        ))
-                        .unwrap());
+                    return Err(surface_policy_refusal(
+                        &state.surface,
+                        &body_bytes,
+                        decision
+                            .authored_reason
+                            .as_deref(),
+                        crate::policies::SURFACE_POLICY_REFUSAL,
+                    ));
                 }
                 Err(e) => {
                     channel_warn!(config_id_str, "Surface-level OPA policy evaluation error (denying request): {}", e);
@@ -13160,13 +13168,12 @@ async fn handle_fabric_request_inner(
                     connection_guard
                         .decrement()
                         .await;
-                    return Err(axum::response::Response::builder()
-                        .status(axum::http::StatusCode::FORBIDDEN)
-                        .header("Content-Type", "application/json")
-                        .body(axum::body::Body::from(
-                            r#"{"error":"Forbidden","message":"Agent trust policy denied the request"}"#,
-                        ))
-                        .unwrap());
+                    return Err(surface_policy_refusal(
+                        &state.surface,
+                        &body_bytes,
+                        None,
+                        crate::policies::SURFACE_POLICY_REFUSAL,
+                    ));
                 }
             }
         }
@@ -16654,25 +16661,6 @@ async fn evaluate_mcp_proxy_opa_policies(
     payment_context: Option<&crate::surface_context::PaymentContext>,
     trace_id: &str,
 ) -> Result<crate::surface_context::PolicyInput, Response> {
-    /// Build a deny response for the MCP proxy OPA gate. For `tools/call`
-    /// requests, returns a JSON-RPC error (HTTP 200); for everything else,
-    /// returns HTTP 403 with a JSON error body.
-    fn mcp_proxy_deny_response(
-        body_bytes: &[u8],
-        reason: Option<&str>,
-        message: &str,
-    ) -> Response {
-        if crate::mcp::is_tools_call_request(body_bytes) {
-            crate::mcp::build_tools_call_policy_denied_response(body_bytes, reason)
-        } else {
-            axum::response::Response::builder()
-                .status(axum::http::StatusCode::FORBIDDEN)
-                .header("Content-Type", "application/json")
-                .body(axum::body::Body::from(format!(r#"{{"error":"Forbidden","message":"{}"}}"#, message)))
-                .unwrap()
-        }
-    }
-
     let mut policy_input = crate::surface_context::PolicyInput::new(
         method,
         uri.path(),
@@ -16793,7 +16781,12 @@ async fn evaluate_mcp_proxy_opa_policies(
                 identity: authenticated_identity,
                 ..Default::default()
             });
-            return Err(mcp_proxy_deny_response(body_bytes, None, "Agent trust policy denied the request"));
+            return Err(surface_policy_refusal(
+                &state.surface,
+                body_bytes,
+                None,
+                crate::policies::SURFACE_POLICY_REFUSAL,
+            ));
         };
         let (inbound_policy_name, inbound_policy_version, inbound_policy_hash) = policy_manager
             .resolve_policy_decision_evidence(inbound_policy_def_id)
@@ -16841,10 +16834,13 @@ async fn evaluate_mcp_proxy_opa_policies(
                     identity: authenticated_identity,
                     ..Default::default()
                 });
-                return Err(mcp_proxy_deny_response(
+                return Err(surface_policy_refusal(
+                    &state.surface,
                     body_bytes,
-                    decision.reason.as_deref(),
-                    "Agent trust policy denied the request",
+                    decision
+                        .authored_reason
+                        .as_deref(),
+                    crate::policies::SURFACE_POLICY_REFUSAL,
                 ));
             }
             Err(e) => {
@@ -16869,10 +16865,11 @@ async fn evaluate_mcp_proxy_opa_policies(
                     identity: authenticated_identity,
                     ..Default::default()
                 });
-                return Err(mcp_proxy_deny_response(
+                return Err(surface_policy_refusal(
+                    &state.surface,
                     body_bytes,
-                    Some("policy evaluation error"),
-                    "Agent trust policy denied the request",
+                    None,
+                    crate::policies::SURFACE_POLICY_REFUSAL,
                 ));
             }
         }
@@ -16914,9 +16911,10 @@ async fn evaluate_mcp_proxy_opa_policies(
                 identity: authenticated_identity,
                 ..Default::default()
             });
-            return Err(mcp_proxy_deny_response(
+            return Err(surface_policy_refusal(
+                &state.surface,
                 body_bytes,
-                Some("no policy is loaded for this channel"),
+                None,
                 "OPA policy enforcement is enabled but no policy is loaded for this channel",
             ));
         };
@@ -16969,10 +16967,13 @@ async fn evaluate_mcp_proxy_opa_policies(
                     identity: authenticated_identity,
                     ..Default::default()
                 });
-                return Err(mcp_proxy_deny_response(
+                return Err(surface_policy_refusal(
+                    &state.surface,
                     body_bytes,
-                    decision.reason.as_deref(),
-                    "Agent trust policy denied the request",
+                    decision
+                        .authored_reason
+                        .as_deref(),
+                    crate::policies::SURFACE_POLICY_REFUSAL,
                 ));
             }
             Err(e) => {
@@ -16993,10 +16994,11 @@ async fn evaluate_mcp_proxy_opa_policies(
                     identity: authenticated_identity,
                     ..Default::default()
                 });
-                return Err(mcp_proxy_deny_response(
+                return Err(surface_policy_refusal(
+                    &state.surface,
                     body_bytes,
-                    Some("policy evaluation error"),
-                    "Agent trust policy denied the request",
+                    None,
+                    crate::policies::SURFACE_POLICY_REFUSAL,
                 ));
             }
         }
@@ -18823,6 +18825,8 @@ pub(crate) fn compute_transit_token_caller_context(
 mod fabric_send_policy_tests;
 #[cfg(test)]
 pub(crate) mod legacy_sse_fallback_tests;
+#[cfg(test)]
+mod mcp_policy_refusal_tests;
 #[cfg(test)]
 mod request_forwarded_tests;
 #[cfg(test)]
@@ -33104,7 +33108,8 @@ mod fabric_send_tests {
 
         let (status, _, body) =
             answer(post(&peer.state, "https://gateway.example/mcp", &tool_call("free_tool"), None).await).await;
-        assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "a request that is not chargeable is denied: {body}");
+        assert_eq!(status, axum::http::StatusCode::OK, "a request that is not chargeable is denied: {body}");
+        assert_eq!(body["error"]["message"], "Tool 'free_tool' is not allowed by policy");
         assert_eq!(gate.calls(), 0);
 
         let (status, _, body) =

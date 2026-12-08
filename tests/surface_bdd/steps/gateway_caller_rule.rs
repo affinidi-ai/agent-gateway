@@ -2,8 +2,9 @@ use cucumber::{given, then, when};
 use serde_json::json;
 
 use crate::bdd_support::policies::{
-    build_gateway_failing_caller_rule_policy, build_gateway_issuer_caller_rule_policy,
-    build_gateway_path_caller_rule_policy, build_gateway_verified_caller_rule_policy,
+    build_gateway_deny_all_with_reason_policy, build_gateway_failing_caller_rule_policy,
+    build_gateway_issuer_caller_rule_policy, build_gateway_path_caller_rule_policy,
+    build_gateway_verified_caller_rule_policy,
 };
 use crate::steps::policy_changes::client;
 use crate::steps::then::expect_vp_audit_record;
@@ -24,6 +25,16 @@ fn gateway_caller_rule_fails_to_evaluate(world: &mut SurfaceWorld) {
     world
         .surface_config
         .gateway_policy = Some(build_gateway_failing_caller_rule_policy());
+}
+
+#[given(expr = "the gateway has a Gateway-level policy that rejects every request with reason {string}")]
+fn gateway_policy_rejects_every_request(
+    world: &mut SurfaceWorld,
+    reason: String,
+) {
+    world
+        .surface_config
+        .gateway_policy = Some(build_gateway_deny_all_with_reason_policy(&reason));
 }
 
 /// Set the gateway-level policy gateway `gateway_name` starts with.
