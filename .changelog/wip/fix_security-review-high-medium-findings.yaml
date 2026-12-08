@@ -1,0 +1,16 @@
+branch: fix/security-review-high-medium-findings
+changes:
+  added: []
+  changed: []
+  fixed: []
+  removed: []
+  security:
+    - timestamp: '2026-12-08T09:00:00Z'
+      title: Refuse oversize or deeply nested Rego policies before they are compiled
+      description: >-
+        A policy nested thousands of brackets deep could overflow the Rego parser's stack and
+        abort the whole gateway, and a stored one did it again at every restart. Policies over
+        128 KiB or nested deeper than 64 brackets are now refused when saved, simulated or
+        assigned, and a stored one that exceeds the limits fails closed on load instead of
+        compiling.
+  breaking: []

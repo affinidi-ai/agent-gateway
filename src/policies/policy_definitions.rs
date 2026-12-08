@@ -145,6 +145,62 @@ fn check_scope(
     }
 }
 
+/// Largest Rego body the gateway will compile.
+pub const MAX_REGO_BYTES: usize = 128 * 1024;
+/// Deepest bracket nesting the gateway will hand to the Rego parser, which
+/// recurses without a depth limit and aborts the process on a stack overflow.
+pub const MAX_REGO_NESTING: usize = 64;
+
+/// Refuse a Rego body too large or too deeply nested to compile safely.
+///
+/// Runs before any parse, so a hostile body is refused rather than aborting the
+/// process. Brackets inside strings and comments do not count.
+pub fn check_rego_complexity(policy: &str) -> Result<(), String> {
+    if policy.len() > MAX_REGO_BYTES {
+        return Err(format!("Policy is too large: the limit is {MAX_REGO_BYTES} bytes"));
+    }
+    let bytes = policy.as_bytes();
+    let (mut depth, mut i) = (0usize, 0usize);
+    while i < bytes.len() {
+        match bytes[i] {
+            b'#' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' && bytes[i] != b'\n' {
+                    i += if bytes[i] == b'\\' {
+                        2
+                    } else {
+                        1
+                    };
+                }
+            }
+            b'`' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'`' {
+                    i += 1;
+                }
+            }
+            b'[' | b'(' | b'{' => {
+                depth += 1;
+                if depth > MAX_REGO_NESTING {
+                    return Err(format!(
+                        "Policy is nested too deeply: the limit is {MAX_REGO_NESTING} levels of brackets"
+                    ));
+                }
+            }
+            b']' | b')' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 /// Reject a raw Rego policy body whose `package` does not match `policy_type`.
 ///
 /// Shared by both write paths that persist Rego — the policy-definition CRUD
@@ -158,6 +214,7 @@ pub fn validate_scope_text(
     policy: &str,
     policy_type: &PolicyType,
 ) -> Result<(), String> {
+    check_rego_complexity(policy)?;
     match check_scope(policy, policy_type) {
         ScopeVerdict::Ok => Ok(()),
         ScopeVerdict::Invalid { declared: Some(pkg), expected } => Err(format!(
@@ -1325,5 +1382,42 @@ mod tests {
                 expected: "surface.policy"
             }
         );
+    }
+    #[test]
+    fn complexity_guard_accepts_an_ordinary_policy() {
+        let rego = "package surface.policy\n\nallow if { input.a == \"[[[\" }\n# ((((\n";
+        assert_eq!(check_rego_complexity(rego), Ok(()));
+    }
+
+    #[test]
+    fn complexity_guard_refuses_deep_nesting_that_would_overflow_the_parser() {
+        let rego = format!("package surface.policy\nallow if {{ x := {}1{} }}", "[".repeat(5000), "]".repeat(5000));
+        let err = check_rego_complexity(&rego).unwrap_err();
+        assert!(err.contains("nested"), "{err}");
+    }
+
+    #[test]
+    fn complexity_guard_refuses_unclosed_deep_nesting() {
+        let rego = format!("package surface.policy\nallow if {}", "(".repeat(5000));
+        assert!(check_rego_complexity(&rego).is_err());
+    }
+
+    #[test]
+    fn complexity_guard_refuses_an_oversize_body() {
+        let rego = format!("package surface.policy\n# {}", "a".repeat(MAX_REGO_BYTES));
+        let err = check_rego_complexity(&rego).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
+    #[test]
+    fn complexity_guard_ignores_brackets_in_strings_and_comments() {
+        let rego = format!("package surface.policy\n# {}\nx := \"{}\"", "[".repeat(500), "(".repeat(500));
+        assert_eq!(check_rego_complexity(&rego), Ok(()));
+    }
+
+    #[test]
+    fn scope_validation_applies_the_complexity_guard() {
+        let rego = format!("package surface.policy\nallow if {}", "[".repeat(5000));
+        assert!(validate_scope_text(&rego, &PolicyType::AgentSurface).is_err());
     }
 }
