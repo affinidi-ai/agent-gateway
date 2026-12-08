@@ -13,4 +13,11 @@ changes:
         128 KiB or nested deeper than 64 brackets are now refused when saved, simulated or
         assigned, and a stored one that exceeds the limits fails closed on load instead of
         compiling.
+    - timestamp: '2026-12-08T09:30:00Z'
+      title: Close dashboard and identity routes to tenant and scoped access tokens
+      description: >-
+        A tenant access token could read every tenant's identities, metrics and last request
+        bodies through the dashboard routes. Those routes and the identity listing now answer
+        only a dashboard session or an appliance-wide access token; a tenant token gets 404 and
+        a token scoped by required headers alone gets 403.
   breaking: []

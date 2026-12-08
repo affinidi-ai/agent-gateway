@@ -551,6 +551,34 @@ async fn header_scoped_token_reads_dashboard_log_lines(world: &mut SurfaceWorld)
         .await;
 }
 
+const DASHBOARD_STATS_PATH: &str = "/v1/dashboard/stats";
+
+#[when("an appliance-wide access token reads the dashboard statistics")]
+async fn appliance_wide_token_reads_dashboard_statistics(world: &mut SurfaceWorld) {
+    send_with_token(world, TokenScope::ApplianceWide, Method::GET, DASHBOARD_STATS_PATH).await;
+}
+
+#[when(expr = "a token of tenant {string} reads the dashboard statistics")]
+async fn tenant_reads_dashboard_statistics(
+    world: &mut SurfaceWorld,
+    tenant: String,
+) {
+    send_with_token(world, TokenScope::Tenant(&tenant), Method::GET, DASHBOARD_STATS_PATH).await;
+}
+
+#[when("an access token scoped by required headers alone reads the dashboard statistics")]
+async fn header_scoped_token_reads_dashboard_statistics(world: &mut SurfaceWorld) {
+    send_with_token(world, TokenScope::RequiredHeadersAlone(HEADER_TENANT), Method::GET, DASHBOARD_STATS_PATH).await;
+}
+
+#[when(expr = "a token of tenant {string} lists the identities")]
+async fn tenant_lists_identities(
+    world: &mut SurfaceWorld,
+    tenant: String,
+) {
+    send_with_token(world, TokenScope::Tenant(&tenant), Method::GET, "/v1/identities").await;
+}
+
 /// The log lines of the recorded dashboard answer; none when it leaves the
 /// log section out.
 fn dashboard_log_lines(world: &SurfaceWorld) -> Vec<Value> {
@@ -577,12 +605,6 @@ fn answer_holds_log_line(
             .any(|line| line["message"] == message.as_str()),
         "the dashboard answer should hold the log line {message:?}: {lines:?}"
     );
-}
-
-#[then("the answer holds no log lines")]
-fn answer_holds_no_log_lines(world: &mut SurfaceWorld) {
-    let lines = dashboard_log_lines(world);
-    assert!(lines.is_empty(), "the dashboard answer should hold no log lines: {lines:?}");
 }
 
 #[when("an appliance-wide access token lists the delegation vault")]
