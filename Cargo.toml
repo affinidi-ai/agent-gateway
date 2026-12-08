@@ -187,7 +187,7 @@ openssl = "0.10"
 quick-xml = { version = "0.41", features = ["serialize"] }
 
 # JWT / OIDC
-jsonwebtoken = { version = "10.3.0", features = ["rust_crypto"] }
+jsonwebtoken = { version = "12.0.0", features = ["rust_crypto"] }
 
 # Metrics
 prometheus = "0.14.0"
