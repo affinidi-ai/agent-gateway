@@ -1719,7 +1719,10 @@ const SurfaceDetailPage: React.FC = () => {
   const changes = useMemo(
     () =>
       !loading && hasChangesToKeep()
-        ? surfaceChanges(baselineRef.current ?? '', currentSignature)
+        ? surfaceChanges(
+            withoutCanvasLayout(baselineRef.current ?? ''),
+            withoutCanvasLayout(currentSignature)
+          )
         : null,
     // `hasChangesToKeep` reads the baseline and the signature through refs.
     // eslint-disable-next-line react-hooks/exhaustive-deps

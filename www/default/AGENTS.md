@@ -813,6 +813,8 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
   `computeOverridesFromPayload` leaves `per_caller_rate_limit` out of a variant's points, since
   the gateway enforces the base point's.
 - A Transit Point's **Inject outbound credential** binding (`_shared/TransitCredentialBindingSection.tsx`)
+  shows a stored binding converted to the form without writing it into the node, so opening the
+  panel is not an unsaved change; the first edit writes the form shape. It
   keeps what its controls do not set: `elicit_timeout_secs`, `elicit_fallback` and an external
   consent binding's `subject` round-trip through the form, and the consent select
   (`transit-point-consent-mode-select`) shows a stored `elicit` or `external` mode as a disabled
@@ -1084,7 +1086,11 @@ version until the draft is saved.
     after a restore returns to the saved surface.
   - Every change that makes the surface differ from the saved one, layout aside, is kept as it
     happens. Moving or resizing nodes, or panning, alone keeps no draft, since a surface never
-    saved from the dashboard gets its layout fitted when it opens. Nothing is kept or deleted while a load, a
+    saved from the dashboard gets its layout fitted when it opens. The Listen Path picker's
+    `route_prefix` and `route_suffix`, which it fills in from the stored route when its panel
+    opens and the gateway never receives, are left out of the count, the marks and the draft
+    (`utils/surfaceDirtySignature.ts`), so opening an Access Point or Transit Point panel is not a
+    change. Nothing is kept or deleted while a load, a
     save or a delete runs.
   - A successful save deletes the draft; a failed save keeps it and shows why in
     `surface-error-alert`. Deleting the surface deletes its draft, and a draft is deleted once

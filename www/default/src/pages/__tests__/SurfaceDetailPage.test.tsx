@@ -76,9 +76,16 @@ jest.mock(
 );
 
 function MockSurfaceFormShell(props: any) {
+  const accessPoint = () => props.builder.state.nodes.find((n: any) => n.id === 'access-point');
   const setPublic = (value: boolean) => {
-    const ap = props.builder.state.nodes.find((n: any) => n.id === 'access-point');
-    props.builder.handleNodeUpdate('access-point', { ...ap.config, public: value });
+    props.builder.handleNodeUpdate('access-point', { ...accessPoint().config, public: value });
+  };
+  const fillRouteParts = () => {
+    props.builder.handleNodeUpdate('access-point', {
+      ...accessPoint().config,
+      route_prefix: '/agents',
+      route_suffix: 'a',
+    });
   };
   return (
     <div>
@@ -88,6 +95,11 @@ function MockSurfaceFormShell(props: any) {
       <output data-testid="meta-warnings">{(props.saveWarnings ?? []).join('|')}</output>
       <button onClick={() => setPublic(true)}>Turn on Public access</button>
       <button onClick={() => setPublic(false)}>Close Access Point</button>
+      <button onClick={fillRouteParts}>Fill in the route parts</button>
+      <button onClick={() => props.setMeta.setDescription('edited')}>Edit the description</button>
+      <output data-testid="access-point-route-suffix">
+        {String(accessPoint()?.config?.route_suffix)}
+      </output>
       <output data-testid="access-point-notice">{props.accessPointNotice ?? ''}</output>
       <output data-testid="legacy-access-point">{String(props.legacyAccessPoint)}</output>
       <output data-testid="access-point-public">
@@ -1333,6 +1345,58 @@ describe('SurfaceDetailPage drafts', () => {
         'Kept in this browser only'
       );
       expect(readDraft('user-1', 's1')?.changeCount).toBe(1);
+    });
+
+    it('does not count the route parts an opened panel fills in', async () => {
+      renderDraftPage();
+      await header();
+
+      fireEvent.click(screen.getByText('Fill in the route parts'));
+
+      await waitFor(() =>
+        expect(screen.getByTestId('access-point-route-suffix')).toHaveTextContent(/^a$/)
+      );
+      await act(() => new Promise<void>(resolve => setTimeout(resolve, 0)));
+      expect(screen.queryByTestId('surface-editor-change-count')).toBeNull();
+      expect(screen.getByTestId('changed-node-ids')).toBeEmptyDOMElement();
+      expect(readDraft('user-1', 's1')).toBeNull();
+    });
+
+    it('counts a real change alone when a panel also filled in its route parts', async () => {
+      renderDraftPage();
+      await header();
+
+      fireEvent.click(screen.getByText('Fill in the route parts'));
+      fireEvent.click(screen.getByText('Edit the description'));
+
+      expect(await screen.findByTestId('surface-editor-change-count')).toHaveTextContent(
+        '1 unsaved change'
+      );
+      expect(screen.getByTestId('access-point-route-suffix')).toHaveTextContent(/^a$/);
+      expect(screen.getByTestId('changed-node-ids')).toBeEmptyDOMElement();
+    });
+
+    it('drops a kept draft whose only difference is the route parts, with no banner', async () => {
+      const { unmount } = renderDraftPage();
+      await header();
+      fireEvent.click(screen.getByText('Fill in the route parts'));
+      fireEvent.click(screen.getByText('Edit the description'));
+      await waitFor(() => expect(readDraft('user-1', 's1')).not.toBeNull());
+      unmount();
+      const saved = { ...surface, description: 'edited' } as AgentSurface;
+      (apiClient.getSurface as jest.Mock).mockResolvedValue(saved);
+      writeDraft('user-1', {
+        ...readDraft('user-1', 's1')!,
+        savedFingerprint: savedSurfaceFingerprint(saved),
+      });
+
+      renderDraftPage();
+
+      await waitFor(() => expect(readDraft('user-1', 's1')).toBeNull());
+      expect(screen.getByTestId('access-point-route-suffix')).toHaveTextContent(/^a$/);
+      expect(screen.queryByTestId('surface-draft-banner')).toBeNull();
+      expect(screen.queryByTestId('surface-changed-since-banner')).toBeNull();
+      expect(screen.queryByTestId('surface-editor-change-count')).toBeNull();
     });
 
     it('does not say the changes are kept when no draft can be kept', async () => {

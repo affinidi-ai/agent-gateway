@@ -38,6 +38,21 @@ describe('withoutCanvasLayout', () => {
     expect(withoutCanvasLayout(sized(20))).toBe(withoutCanvasLayout(sized(36)));
   });
 
+  it('ignores the route parts the Listen Path picker keeps beside the route', () => {
+    const accessPoint = (config: Record<string, unknown>) =>
+      signature({
+        ...canvas({ x: 10, y: 30 }),
+        nodes: [{ id: 'access-point', type: 'access-point', position: { x: 10, y: 30 }, config }],
+      });
+    const loaded = accessPoint({ route: '/agents/a' });
+    const split = accessPoint({ route: '/agents/a', route_prefix: '/agents', route_suffix: 'a' });
+
+    expect(withoutCanvasLayout(split)).toBe(withoutCanvasLayout(loaded));
+    expect(withoutCanvasLayout(accessPoint({ route: '/agents/b' }))).not.toBe(
+      withoutCanvasLayout(loaded)
+    );
+  });
+
   it('still tells apart a change to a node config', () => {
     const before = signature(canvas({ x: 10, y: 30 }));
     const edited = signature({
@@ -110,6 +125,18 @@ describe('withoutNodePositions', () => {
     const resized = flatSignature([{ id: 'npc', config: { a: 1 }, radius: 36 }]);
 
     expect(withoutNodePositions(resized)).toBe(withoutNodePositions(before));
+  });
+
+  it('ignores the route parts the Listen Path picker keeps beside the route', () => {
+    const before = flatSignature([{ id: 'access-point', config: { route: '/agents/a' } }]);
+    const split = flatSignature([
+      {
+        id: 'access-point',
+        config: { route: '/agents/a', route_prefix: '/agents', route_suffix: 'a' },
+      },
+    ]);
+
+    expect(withoutNodePositions(split)).toBe(withoutNodePositions(before));
   });
 
   it('keeps every other change', () => {
