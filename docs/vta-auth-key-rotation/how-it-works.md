@@ -116,9 +116,9 @@ A backup taken before the last rotation contains a control key the trust agent n
 To recover **without losing any signing keys**:
 
 1. Print the ID of the restored key: `agent-gateway --vta-print-control-did`.
-2. On the trust agent, grant that ID the same rights again:
+2. Grant that ID the same rights again, with `pnm` as the trust agent's administrator:
    ```bash
-   vta acl create --did <that ID> --role initiator --contexts <context> \
+   pnm acl create --did <that ID> --role initiator --contexts <context> \
      --capabilities context-create,key-mint,sign-jws,sign-document --label agent-gateway
    ```
 3. Start the Gateway.

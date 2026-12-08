@@ -220,7 +220,8 @@ A connection added by hand with a `did:webvh` identity has a Rotate control key 
 row, with a rotation-under-way state and Cancel. **Revoke** needs `vta_connections.delete`: the
 first click arms it with a toast, the next sends it, and a `409` naming what stops signing needs
 one more click to acknowledge. The connect wizard's grant step names the four capabilities the
-grant gives, never "sign-only", and its **Done** waits for the signing key to be minted. The
+grant gives, never "sign-only", and says to run its `pnm acl create` command with `pnm` 0.58.0 or
+later against a VTA at 0.79.0 or later; its **Done** waits for the signing key to be minted. The
 gateway-wide default is **Settings → Security → Gateway signing**, editable only with both
 `settings.edit` and `key_management.edit`, follows the `[vta]` configuration block while that is
 enabled and nothing is chosen, and is saved only after a confirmation dialog that lists what

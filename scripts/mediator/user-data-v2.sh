@@ -36,7 +36,7 @@ QUEUED_SEND_MESSAGES_PER_PEER="${13:-}"
 # ECR login — only needed for private ECR (*.dkr.ecr.*.amazonaws.com);
 # public.ecr.aws is pulled anonymously.
 ECR_REGISTRY=$(echo "$MEDIATOR_IMAGE" | cut -d/ -f1)
-if echo "$ECR_REGISTRY" | grep -qF '.dkr.ecr.'; then
+if [[ "$ECR_REGISTRY" == *.dkr.ecr.* ]]; then
   ECR_REGION=$(echo "$ECR_REGISTRY" | cut -d. -f4)
   aws ecr get-login-password --region "$ECR_REGION" | \
     docker login --username AWS --password-stdin "$ECR_REGISTRY"

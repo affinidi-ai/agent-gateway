@@ -8,6 +8,7 @@
 //! Stopping it leaves the gateway with an agent it cannot reach.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -27,6 +28,7 @@ struct Agent {
     key_id: String,
     signing: SigningKey,
     public_multibase: String,
+    older_release: AtomicBool,
 }
 
 impl Agent {
@@ -152,6 +154,22 @@ fn sign_document(
     json!({ "document": document, "proof": proof, "keyId": agent.key_id, "signerDid": agent.did() })
 }
 
+/// How a release that serves `keys/list/0.1` only refuses a newer version.
+fn older_release_refusal(task: &str) -> axum::response::Response {
+    let refusal = json!({
+        "type": "https://trusttasks.org/spec/trust-task-error/0.5",
+        "payload": {
+            "code": "unsupportedVersion",
+            "inResponseTo": { "typeUri": task },
+            "details": {
+                "requestedType": task,
+                "servedVersions": ["https://trusttasks.org/spec/keys/list/0.1"],
+            },
+        },
+    });
+    (StatusCode::UNPROCESSABLE_ENTITY, Json(refusal)).into_response()
+}
+
 async fn trust_tasks(
     State(agent): State<Arc<Agent>>,
     Json(body): Json<Value>,
@@ -183,6 +201,12 @@ async fn trust_tasks(
         return answer(json!({ "id": agent.context_id, "did": agent.did() }));
     }
     if task.contains("keys/list") {
+        if agent
+            .older_release
+            .load(Ordering::SeqCst)
+        {
+            return older_release_refusal(task);
+        }
         return answer(json!({ "keys": [agent.key_record()] }));
     }
     if task.contains("keys/show") && request["keyId"] == agent.key_id {
@@ -217,6 +241,7 @@ impl SigningTrustAgent {
             key_id: key_id.to_string(),
             public_multibase: multibase::encode(multibase::Base::Base58Btc, &multicodec),
             signing,
+            older_release: AtomicBool::new(false),
         });
         let app = Router::new()
             .route("/health", get(health))
@@ -235,6 +260,13 @@ impl SigningTrustAgent {
             let _ = axum::serve(listener, app).await;
         });
         Self { url, agent, server }
+    }
+
+    /// Answer from now on like a release that serves `keys/list/0.1` only.
+    pub fn become_older_release(&self) {
+        self.agent
+            .older_release
+            .store(true, Ordering::SeqCst);
     }
 
     /// Stop answering: the gateway can no longer reach this trust agent.

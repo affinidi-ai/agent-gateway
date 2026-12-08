@@ -287,8 +287,8 @@ DID, because changing an agent's DID would invalidate credentials already issued
 A VTA-built `did:webvh` uses one key as its signing key and its log's update key, so a trust
 agent whose `keys/sign-document` signed a caller's document as that key's `did:key` would let
 anyone holding the gateway's grant forge a log entry that rewrites the DID. The VTA refuses this
-(`failedPrecondition` for a key any held `did:webvh` log names as an update or pre-rotation key);
-use `did_webvh` only with a trust agent that does.
+(`failedPrecondition` for a key any held `did:webvh` log names as an update or pre-rotation key)
+from VTA 0.84.0 on; use `did_webvh` only with a trust agent at 0.84.0 or later.
 
 The gateway asks for the newest version of a task first and falls back to the older one only
 when the trust agent answers `unsupportedVersion` or `unsupportedType`: `contexts/update-did` 1.2
@@ -306,8 +306,8 @@ changes what the gateway does from then on and moves nothing that already exists
 The trust agent's operator runs the grant command the gateway prints, as an administrator; it is
 the one consent step, and the gateway never holds admin on the trust agent. It confers the
 `initiator` role, scoped to one context, with four capabilities: `context-create`, `key-mint`,
-`sign-jws` and `sign-document` (`vta acl create`, since `vta import-did` carries no
-`--capabilities` flag). `context-create` lets the gateway create sub-contexts under its own
+`sign-jws` and `sign-document`. The operator runs it with `pnm`, which reaches the trust agent over
+the network (`pnm acl create`); `vta` is the trust agent's server binary, on its own host only. `context-create` lets the gateway create sub-contexts under its own
 context, through `vta/contexts/create`, and never a top-level one; `[vta] max_contexts` bounds how
 many it creates. `sign-jws` and `sign-document` are not implied by `sign`: a grant with only
 `sign` passes pairing and then refuses every token or credential signature.
@@ -563,12 +563,21 @@ operator with host access can still use the key, though not extract it.
 
 ## Set up
 
+The gateway needs a trust agent at VTA 0.79.0 or later, and the operator needs `pnm` 0.58.0 or
+later to grant it: these are the first releases with `context-create`. An older trust agent cannot
+grant the gateway what it asks for (an older `pnm` refuses the grant with `unknown capability
+context-create`), and one older than 0.67.0 also refuses `keys/list/0.2` with
+`unsupportedVersion`. The gateway names such a refusal in its log: the task it asked for and the
+versions the trust agent serves instead. When every served version is older than the one asked
+for, it adds the oldest release that works; when every one is newer, it says to upgrade the
+gateway; otherwise it names no side.
+
 ### From the dashboard
 
 1. **Connections → Verifiable Trust Agent → Add VTA** opens the connect wizard
    (`/connections/trust-agents/connect`). Enter a name, the trust agent's address and DID, and the
    context it granted, then **Create and pair**.
-2. Run the printed `vta acl create` command on the trust agent, as its administrator.
+2. Run the printed `pnm acl create` command against the trust agent, as its administrator.
 3. **Verify** checks the grant; a refusal shows its reason. An agent that cannot answer for now
    (not reached, or `408`, `429` or a `5xx`) leaves a connected connection connected; only a
    definite refusal degrades it.
@@ -628,6 +637,9 @@ the agents created while connected.
 | `proofInvalid` on pairing | The trust agent cannot resolve the control `did:webvh` (a private address, or the path not exposed). Development trust agents need `VTA_ALLOW_PRIVATE_ENDPOINTS=1` |
 | Pairing verifies, then every signature fails | The grant lacks `sign-jws` or `sign-document`; `sign` substitutes for neither. Grant again with both |
 | `context … has no DID, so it cannot sign as itself` | The gateway could not give the context a DID; check the grant carries `context-create` |
+| `unknown capability context-create` when running the grant | `pnm` is older than 0.58.0, or the trust agent older than 0.79.0; upgrade both |
+| `the trust agent does not serve keys/list/0.2 …; this gateway needs VTA 0.79.0 or later` in the gateway log, and the agent card answers `502` | The trust agent is older than the gateway supports; upgrade it |
+| `the trust agent does not serve … ; the trust agent is newer than this gateway, so upgrade the gateway` in the gateway log | The trust agent no longer serves a task version this gateway sends; upgrade the gateway |
 | `422 proofRequired` on a signing call | The request reached the trust agent without its control-key proof |
 | `429 rate_limited` | The trust agent's authentication rate limit. The gateway honours `retryAfterSecs` and retries once |
 | `401 unauthorized: token superseded` | Another process authenticated as the same control DID; give each its own control key |
@@ -635,6 +647,14 @@ the agents created while connected.
 | `FjallError: Locked` on a trust agent CLI write | The trust agent holds a lock on its store while running; stop it first |
 
 ### Testing against a real trust agent
+
+`make test-vta-live` builds `vta` from a `verifiable-trust-infrastructure` checkout (`VTA_REPO`,
+by default `../verifiable-trust-infrastructure`, at whatever it has checked out), sets up a
+throwaway trust agent on `VTA_PORT` (default `3300`), grants it the grant the gateway prints and a
+`did:key` on the granted context, runs the `vta::context_creator::live_tests` against it, and
+removes it afterwards. Check out the release under test, such as the oldest supported one
+(`vta-service-v0.79.0`), to run them against it; `live_a_forged_log_entry_is_not_signed_by_the_update_key`
+fails before 0.84.0, the first release that refuses that signature.
 
 The ignored `live_*` tests under `src/vta/` run against a real trust agent, with
 `VTA_LIVE_URL`, `VTA_LIVE_DID` and, for some, `VTA_LIVE_PARENT_CONTEXT` or

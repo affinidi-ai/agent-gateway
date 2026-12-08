@@ -31,8 +31,8 @@ export const PairStep: React.FC<PairStepProps> = ({ payload, error, onReissue })
   return (
     <div>
       <p>
-        Run this once on your own VTA. It grants this gateway the{' '}
-        <strong>{payload.requested_role}</strong> role in{' '}
+        Run this once with <code>pnm</code> 0.58.0 or later, against your own VTA at 0.79.0 or
+        later. It grants this gateway the <strong>{payload.requested_role}</strong> role in{' '}
         <strong>{payload.context_id ?? 'one context'}</strong> with four capabilities:{' '}
         <code>context-create</code>, <code>key-mint</code>, <code>sign-jws</code> and{' '}
         <code>sign-document</code>. It does <strong>not</strong> grant administration.

@@ -9539,10 +9539,7 @@ async fn proxy_charged_request(
                 .await
                 .map_err(|e| {
                     error!(channel = channel_name, error = %e, "Failed to inject identity credential into agent card");
-                    create_error_response(
-                        StatusCode::BAD_GATEWAY,
-                        &format!("Agent card identity credential injection failed: {}", e),
-                    )
+                    create_error_response(StatusCode::BAD_GATEWAY, "Agent card identity credential injection failed")
                 })?;
                 bytes::Bytes::from(serde_json::to_vec(&card).map_err(|e| {
                     create_error_response(
@@ -15223,7 +15220,7 @@ async fn handle_fabric_request_inner(
                                 .await;
                             return Err(create_error_response(
                                 StatusCode::BAD_GATEWAY,
-                                &format!("Agent card identity credential injection failed: {}", e),
+                                "Agent card identity credential injection failed",
                             ));
                         }
                         serde_json::to_string(&card).unwrap_or(response_body)
