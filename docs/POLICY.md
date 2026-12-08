@@ -1061,9 +1061,10 @@ response policy whole is checked whole. On an HTTP Target, directly, over Fabric
 response custom metadata is added, and before the gateway adds a payment receipt. On a `tools/list` answer the
 policy sees the list after MCP tool gating has removed the tools the caller may not see,
 directly and over Fabric, on every Target kind. Responses the gateway makes itself are not
-checked, nor is the public agent card, nor an empty answer from a Legacy SSE session (the answer
-to a notification), nor the empty `202` a peer gateway sends back to a surface with a
-`fabric://` Target for a notification. A direct request for a well-known card path is always
+checked (the `202` it gives a notification or client answer a Legacy SSE-only Target refused
+among them), nor is the public agent card, nor the empty `202` a peer gateway sends back to a
+surface with a `fabric://` Target for a notification. The empty `202` an HTTP Target gives a
+forwarded MCP notification or client answer is its answer, and is checked. A direct request for a well-known card path is always
 answered with the card the gateway builds; over Fabric only a `GET` or `HEAD` of a well-known
 card path (the path without its query), or a `GET` of the surface's configured card location
 that is sent to the card URL, skips the policy. Any other method to a card path, and a

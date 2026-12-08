@@ -578,6 +578,30 @@ mod tests {
         assert!(!body.contains("secret"), "the Target's answer reached the caller: {body}");
     }
 
+    /// The empty `202` an HTTP MCP server gives a forwarded notification is its answer, and the
+    /// response policy checks it as any other: nothing about the request skips the check.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_response_policy_checks_the_202_an_mcp_server_gives_a_notification() {
+        let app = axum::Router::new().fallback(|| async { axum::http::StatusCode::ACCEPTED });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let target = format!("http://{}/mcp", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let surface =
+            mcp_surface(&target, serde_json::json!({"response_policy": {"policy_definition_id": "deny-responses"}}));
+
+        let (status, body) = send_mcp_message(
+            surface,
+            deny_all_manager(),
+            serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        )
+        .await;
+
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
+        assert!(body.contains("response_policy_denied"), "{body}");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn mcp_tool_gating_hides_a_tool_from_a_legacy_sse_tools_list() {
         let target = crate::proxy::response_policy::test_targets::legacy_sse_only_target().await;

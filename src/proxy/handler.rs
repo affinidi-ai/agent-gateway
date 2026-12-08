@@ -9266,12 +9266,15 @@ async fn proxy_charged_request(
         let is_agent_card_fetch = crate::proxy::paths::is_well_known_agent_card_path(uri.path())
             || is_rest_extended_card_request
             || extended_card_rpc_id.is_some();
+        // A compressed stream the gateway reads is not parsed: it takes the
+        // buffered read below, which refuses it as compressed.
         if is_a2a_surface
             && !is_agent_card_fetch
             && upstream_response
                 .status()
                 .is_success()
             && crate::a2a::streaming::is_event_stream(upstream_response.headers())
+            && !(reads_answer && crate::proxy::upstream_body::is_compressed(upstream_response.headers()))
         {
             info!(
                 channel = channel_name,
@@ -10020,9 +10023,6 @@ async fn proxy_charged_request(
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok());
         if let Some(policy) = response_policy.as_ref()
-            && !(status == StatusCode::ACCEPTED
-                && response_body.is_empty()
-                && crate::mcp::validation::expects_no_reply(&body_bytes))
             && let Some(refusal) = policy
                 .refusal(status.as_u16(), &response_body, content_type_str)
                 .await

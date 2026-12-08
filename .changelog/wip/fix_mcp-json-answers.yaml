@@ -29,7 +29,8 @@ changes:
         were lost. Both are now forwarded and the MCP server's status reaches the caller. Only an
         answer to the gateway's own elicitation prompt is still taken by the gateway, and a Legacy
         SSE-only server's 404 or 405 is answered 202 (see the Legacy SSE entry). On their way they
-        meet the gateway and surface policies, as forwarded requests do, and agent-pay never
+        meet the gateway and surface policies, and the MCP server's answer the response policy, as
+        forwarded requests do, and agent-pay never
         charges a notifications/ method or an answer, require_all included. Any other method sent
         without an id is no notification and is answered 204 by the gateway, as before.
         fabric:// and proxy:// Targets answer as before.
@@ -71,5 +72,5 @@ changes:
         Access Point's or a Transit Point's response policy as unreadable bytes and passed
         unchecked. A surface or Transit Point whose response policy reads the answer, or an Access
         Point with extension inspection, now asks the Target for an uncompressed answer and
-        refuses one compressed all the same with 502.
+        refuses one compressed all the same with 502, an A2A event stream included.
   breaking: []
