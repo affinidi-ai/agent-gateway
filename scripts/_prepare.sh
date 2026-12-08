@@ -251,7 +251,7 @@ echo "📦 Preparing ${target} env ${target_dir}..."
 if [[ ! -f "${target_dir}/certs/cert.pem" ]]
 then
   pushd "${target_dir}"
-  cp -r "${current_dir}/envs/certs" .
+  cp -R "${current_dir}/envs/certs" .
   popd
 fi
 

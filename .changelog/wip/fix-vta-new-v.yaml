@@ -28,4 +28,10 @@ changes:
         When the gateway could not put the identity credential on an agent card, the `502` it answered
         carried the internal error, including the trust agent context's name. The response now says only
         that the injection failed, and the detail stays in the gateway log.
+    - timestamp: '2026-12-08T10:30:00Z'
+      title: Update serde_json to 1.0.157 for RUSTSEC-2026-0649, 0650 and 0659
+      description: >-
+        serde_json 1.0.154 could overflow the stack parsing a deeply nested value from untrusted input,
+        skipped JSON validation when deserializing a RawValue from a map, and could produce a non-UTF-8
+        error message for a bool map key. 1.0.157 fixes all three.
   breaking: []
