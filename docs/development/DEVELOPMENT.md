@@ -326,7 +326,9 @@ does, and then, on any branch but `main` and not on a detached `HEAD`, requires 
 current branch;
 [`AGENTS.md`](../../AGENTS.md) defines their format. It
 needs PyYAML, either in the repository-local `.venv` that `make install-python-deps` creates or in a
-`python3` on `PATH` that already has it.
+`python3` on `PATH` that already has it. `make install-python-deps` and the workflows install it
+with `--require-hashes` from `.github/scripts/requirements.txt`; to change the version, edit
+`.github/scripts/requirements.in` and run `make python-deps-lock`, which regenerates the hashes.
 
 ### Full Local Preflight
 

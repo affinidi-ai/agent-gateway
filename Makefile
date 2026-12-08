@@ -16,7 +16,7 @@ SHELL := /bin/bash
 # ==============================================================================
 
 .PHONY: help cargo-release cargo-build run-debug run-watch run-release \
-        config-certs config-debug config-debug-dev config-debug-x config-test config-release install-deps install-rust-deps verify-rust-deps install-python-deps install-git-hooks setup-vscode \
+        config-certs config-debug config-debug-dev config-debug-x config-test config-release install-deps install-rust-deps verify-rust-deps install-python-deps python-deps-lock install-git-hooks setup-vscode \
         docker-build-local docker-build-local-dev docker-rebuild-local docker-rebuild-local-dev docker-run docker-run-dev docker-shell docker-network \
         config-docker \
 	test test-unit test-bins test-policies test-coverage test-junit test-rust-ci npm-test npm-test-ci npm-build npm-build-ci npm-install npm-install-ci clippy clippy-ci fmt fmt-www-all fmt-check lint lint-changelog npm-lint shellcheck npm-lint-www-all npm-lint-ci check cargo-build-ci node-ci rust-ci ci-happy ci-happy-full ci-happy-quick ci-fmt ci-clippy ci-audit ci-deny ci-frontend ci-frontend-lint ci-local-tooling ci-docs ci-gherkin ci-changelog ci-toolchain ci-test ci-coverage ci-surface-bdd ci-g2g-bdd ci-mcp-conformance ci-suites g2g-bdd-run node-local rust-local local audit-www-all audit-fix-www-all browserslist-update license-check \
@@ -96,8 +96,9 @@ DEPS := jq mdbook plantuml pre-commit gitleaks shellcheck
 # into a repo-local venv instead. lint-changelog falls back to whatever python3
 # is on PATH when the venv is absent, which covers a developer whose python3
 # already provides PyYAML and a clone where the venv could not be built.
-# The pin is updated by hand, and the workflows under .github/workflows install
-# the same version.
+# They are pinned with hashes in .github/scripts/requirements.txt, installed with
+# --require-hashes here and in the workflows under .github/workflows; edit
+# requirements.in and run 'make python-deps-lock' to change them.
 # An existing venv is never rebuilt or cleared, since it may be the developer's
 # own: one whose directory or bin/ is not owned by the current user is left as
 # it is without running anything in it, one without a working python3 is left as
@@ -106,7 +107,7 @@ DEPS := jq mdbook plantuml pre-commit gitleaks shellcheck
 # without pip gets it from ensurepip, which removes nothing. `override` so a command-line VENV cannot point the pip install below at
 # another directory.
 override VENV := .venv
-PYTHON_DEPS := PyYAML==6.0.2
+PYTHON_REQUIREMENTS := .github/scripts/requirements.txt
 COVERAGE_THRESHOLD ?= 37
 WWW_DIR ?= www/default
 WWW_DIRS := www/default
@@ -214,7 +215,7 @@ install-python-deps: ## Install the Python packages the changelog tooling needs,
 			"$(VENV)/bin/python3" -m ensurepip >/dev/null || true; \
 		fi; \
 		if "$(VENV)/bin/python3" -m pip --version >/dev/null 2>&1; then \
-			"$(VENV)/bin/python3" -m pip install --quiet $(PYTHON_DEPS) || true; \
+			"$(VENV)/bin/python3" -m pip install --quiet --require-hashes -r $(PYTHON_REQUIREMENTS) || true; \
 		else \
 			kept=1; \
 			echo "$(YELLOW)⚠️  $(VENV) has no pip and ensurepip could not add one, so it was left as it is.$(NC)"; \
@@ -235,6 +236,13 @@ install-python-deps: ## Install the Python packages the changelog tooling needs,
 		echo "$(YELLOW)⚠️  Python dependencies were NOT installed; see the error above.$(NC)"; \
 		echo "$(YELLOW)   'make lint-changelog' will not work until 'make install-python-deps' succeeds.$(NC)"; \
 	fi
+
+python-deps-lock: ## Regenerate the hash-pinned .github/scripts/requirements.txt from requirements.in, in .venv
+	@[ -x "$(VENV)/bin/python3" ] || { echo "$(RED)❌ $(VENV) not found. Run 'make install-python-deps' first.$(NC)"; exit 1; }
+	@"$(VENV)/bin/python3" -m pip install --quiet pip-tools
+	@"$(VENV)/bin/python3" -m piptools compile --quiet --generate-hashes --strip-extras \
+		--output-file $(PYTHON_REQUIREMENTS) .github/scripts/requirements.in
+	@echo "$(GREEN)✅ $(PYTHON_REQUIREMENTS) regenerated; review its hashes and commit it.$(NC)"
 
 # SKIP_GIT_HOOKS is the acknowledgement that you manage this repo's hooks
 # yourself, and only 1, true or yes mean that; every other value installs hooks,

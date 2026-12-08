@@ -7,8 +7,8 @@ version: 2
 # rest. An `ignore` entry needs an `update-types:` line on it, because a bare
 # `dependency-name:` is documented as ignoring the dependency for security
 # updates as well. The PyYAML pin the changelog tooling uses is maintained by
-# hand in the Makefile and in the three workflows that install it, and no
-# ecosystem here covers it.
+# hand in .github/scripts/requirements.in, hashed into requirements.txt with
+# 'make python-deps-lock', and no ecosystem here covers it.
 updates:
   # Minor and patch bumps ride in one weekly PR: one Cargo.lock, one CI run, one
   # review. Majors stay ungrouped, but that holds only for crates past 1.0:

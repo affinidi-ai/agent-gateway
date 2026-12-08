@@ -322,7 +322,7 @@ rm "${TEMP_DIR}/venv-reused/repo/.venv/yaml"
 run_case venv-reused 0 install-python-deps
 said venv-reused "✅ Python dependencies installed!"
 not_called venv-reused "python3 -m venv"
-called venv-reused "venv-python3 -m pip install --quiet PyYAML==6.0.2"
+called venv-reused "venv-python3 -m pip install --quiet --require-hashes -r .github/scripts/requirements.txt"
 not_called venv-reused "venv-python3 -m ensurepip"
 
 setup venv-no-pip
@@ -333,7 +333,7 @@ rm "${TEMP_DIR}/venv-no-pip/repo/.venv/yaml"
 run_case venv-no-pip 0 install-python-deps
 said venv-no-pip "✅ Python dependencies installed!"
 not_called venv-no-pip "python3 -m venv"
-called_in_order venv-no-pip "venv-python3 -m ensurepip" "venv-python3 -m pip install --quiet PyYAML==6.0.2"
+called_in_order venv-no-pip "venv-python3 -m ensurepip" "venv-python3 -m pip install --quiet --require-hashes -r .github/scripts/requirements.txt"
 
 setup venv-no-pip-unrepairable
 run_case venv-no-pip-unrepairable 0 install-python-deps
