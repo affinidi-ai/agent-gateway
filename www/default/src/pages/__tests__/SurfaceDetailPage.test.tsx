@@ -82,6 +82,7 @@ function MockSurfaceFormShell(props: any) {
   };
   return (
     <div>
+      {props.editorHeader}
       {props.topBanner}
       <output data-testid="meta-warnings">{(props.saveWarnings ?? []).join('|')}</output>
       <button onClick={() => setPublic(true)}>Turn on Public access</button>
@@ -213,7 +214,7 @@ describe('SurfaceDetailPage save warnings', () => {
       return surface;
     });
     renderAt(null);
-    fireEvent.click(await screen.findByTitle('Save changes'));
+    fireEvent.click(await screen.findByTestId('surface-save-button'));
     await waitFor(() => expect(keepOpenToast).toHaveBeenCalled());
 
     expect(screen.getByTestId('meta-warnings')).toHaveTextContent(updateWarning);
@@ -1133,5 +1134,93 @@ describe('SurfaceDetailPage drafts', () => {
     await waitFor(() => expect(leavePrompted()).toBe(true));
     expect(screen.queryByTestId('surface-draft-banner')).toBeNull();
     expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  describe('editor header', () => {
+    const header = () => screen.findByTestId('surface-editor-header');
+
+    it('shows the name, the saved state and Save and apply, with nothing unsaved', async () => {
+      renderDraftPage();
+
+      expect(await header()).toHaveTextContent('agent');
+      expect(screen.getByTestId('surface-editor-state')).toHaveTextContent('Ready');
+      expect(screen.getByTestId('surface-save-button')).toHaveTextContent('Save and apply');
+      expect(screen.queryByTestId('surface-editor-change-count')).toBeNull();
+      expect(screen.queryByTestId('surface-editor-kept')).toBeNull();
+      expect(screen.queryByTestId('surface-editor-discard-button')).toBeNull();
+      expect(screen.getAllByRole('button', { name: /save/i })).toHaveLength(1);
+    });
+
+    it('counts the unsaved changes, says where they are kept and keeps the count with the draft', async () => {
+      renderDraftPage();
+
+      await editAndKeep();
+
+      expect(screen.getByTestId('surface-editor-change-count')).toHaveTextContent(
+        '1 unsaved change'
+      );
+      expect(screen.getByTestId('surface-editor-kept')).toHaveTextContent(
+        'Kept in this browser only'
+      );
+      expect(readDraft('user-1', 's1')?.changeCount).toBe(1);
+    });
+
+    it('does not say the changes are kept when no draft can be kept', async () => {
+      renderDraftPage(null);
+
+      fireEvent.click(await screen.findByText('Turn on Public access'));
+
+      expect(await screen.findByTestId('surface-editor-change-count')).toHaveTextContent(
+        '1 unsaved change'
+      );
+      expect(screen.queryByTestId('surface-editor-kept')).toBeNull();
+    });
+
+    it.each([
+      ['Disabled', { status: 'disabled' }],
+      ['Draft', { access_point_status: 'not_ready' }],
+    ])('shows %s for the saved surface', async (state, saved) => {
+      (apiClient.getSurface as jest.Mock).mockImplementation(async (id: string) => ({
+        ...surface,
+        ...saved,
+        surface_id: id,
+      }));
+      renderDraftPage();
+
+      await header();
+
+      expect(screen.getByTestId('surface-editor-state')).toHaveTextContent(state);
+    });
+
+    it('returns to the last saved version on Discard changes and deletes the draft', async () => {
+      renderDraftPage();
+      await editAndKeep();
+
+      fireEvent.click(screen.getByTestId('surface-editor-discard-button'));
+      fireEvent.click(await screen.findByTestId('surface-draft-discard-confirm-confirm'));
+
+      await waitFor(() =>
+        expect(screen.getByTestId('access-point-public')).toHaveTextContent('undefined')
+      );
+      expect(screen.queryByTestId('surface-editor-change-count')).toBeNull();
+      await act(() => new Promise<void>(resolve => setTimeout(resolve, 0)));
+      expect(readDraft('user-1', 's1')).toBeNull();
+    });
+
+    it('clears the count after Save and apply', async () => {
+      jest
+        .spyOn(apiClient, 'updateSurface')
+        .mockImplementation(async (_id: string, payload: Partial<AgentSurface>) => ({
+          ...surface,
+          ...payload,
+        }));
+      renderDraftPage();
+      await editAndKeep();
+
+      fireEvent.click(screen.getByTestId('surface-save-button'));
+
+      await waitFor(() => expect(screen.queryByTestId('surface-editor-change-count')).toBeNull());
+      expect(screen.queryByTestId('surface-editor-kept')).toBeNull();
+    });
   });
 });

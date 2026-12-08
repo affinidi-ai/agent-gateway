@@ -22,6 +22,9 @@ import { useSurfaceBuilder } from '../components/surface-builder/hooks/useSurfac
 import { useSurfaceHistory } from '../components/surface-builder/hooks/useSurfaceHistory';
 import { useSaveShortcut } from '../components/surface-builder/hooks/useSaveShortcut';
 import { useSurfaceDraft } from '../components/surface-builder/hooks/useSurfaceDraft';
+import SurfaceEditorHeader from '../components/surface-builder/SurfaceEditorHeader';
+import { surfaceChanges } from '../components/surface-builder/surfaceChanges';
+import { surfaceState } from '../components/surface-builder/surfaceState';
 import { useDraftOwner } from '../context/DraftOwnerContext';
 import { formatDateTime } from '../utils/stringUtils';
 import SurfaceFormShell, {
@@ -234,6 +237,8 @@ const SurfaceDetailPage: React.FC = () => {
    * after they finish writing state.
    */
   const [rebaselineDirty, setRebaselineDirty] = useState(0);
+  // Bumped once `baselineRef` holds the new baseline, so what is counted against it is redrawn.
+  const [baselineVersion, setBaselineVersion] = useState(0);
   /**
    * Tracks which variant the canvas is currently rendering. Updated by
    * every code path that writes to `state.nodes` from a snapshot
@@ -1571,7 +1576,7 @@ const SurfaceDetailPage: React.FC = () => {
   };
 
   useSaveShortcut(() => {
-    if (saving || deleting || deleteAnchor || !canEdit) return;
+    if (saving || deleting || deleteAnchor || discardAnchor || !canEdit) return;
     const blocking = computeBlockingReason();
     if (blocking) {
       showBlockingToast(blocking);
@@ -1661,7 +1666,20 @@ const SurfaceDetailPage: React.FC = () => {
   useEffect(() => {
     if (rebaselineDirty === 0) return;
     baselineRef.current = currentSignatureRef.current;
+    setBaselineVersion(v => v + 1);
   }, [rebaselineDirty]);
+  const hasChangesToKeep = () =>
+    baselineRef.current !== null &&
+    withoutCanvasLayout(baselineRef.current) !== withoutCanvasLayout(currentSignatureRef.current);
+  const changeCount = useMemo(
+    () =>
+      !loading && hasChangesToKeep()
+        ? Math.max(1, surfaceChanges(baselineRef.current ?? '', currentSignature).count)
+        : 0,
+    // `hasChangesToKeep` reads the baseline and the signature through refs.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [loading, currentSignature, baselineVersion]
+  );
   // Called after the rebaseline effect above, so its effects run after it: a draft is put back
   // only once the loaded surface is the clean baseline, and its changes count against it.
   const draft = useSurfaceDraft({
@@ -1671,9 +1689,7 @@ const SurfaceDetailPage: React.FC = () => {
     loading,
     busy: saving || deleting,
     signature: currentSignature,
-    hasChanges: () =>
-      baselineRef.current !== null &&
-      withoutCanvasLayout(baselineRef.current) !== withoutCanvasLayout(currentSignatureRef.current),
+    hasChanges: hasChangesToKeep,
     capture: captureSnapshot,
     restore: snapshot => {
       applyRef.current(snapshot);
@@ -1681,6 +1697,7 @@ const SurfaceDetailPage: React.FC = () => {
       scheduleSnap('commit');
     },
     name,
+    changeCount,
   });
   deleteDraftRef.current = draft.deleteDraft;
   const isDirty =
@@ -1872,12 +1889,54 @@ const SurfaceDetailPage: React.FC = () => {
             ? 'Resolve element dependency errors before saving'
             : undefined;
 
+  const toggleDiscard = (anchor: HTMLElement) =>
+    setDiscardAnchor(prev => (prev === anchor ? null : anchor));
+
   return (
     <div className="container-fluid surface-page-fill">
+      {discardAnchor && (
+        <ConfirmPopover
+          anchor={discardAnchor}
+          testId="surface-draft-discard-confirm"
+          icon="fa-triangle-exclamation"
+          title="Discard changes?"
+          confirmLabel="Discard"
+          confirmVariant="danger"
+          onConfirm={handleDiscardDraft}
+          onCancel={() => setDiscardAnchor(null)}
+        >
+          <p className="mb-0">
+            Your unsaved changes are deleted, and the surface returns to its last saved version.
+          </p>
+        </ConfirmPopover>
+      )}
       <SurfaceFormShell
         mode="edit"
         canEdit={canEdit}
         builder={builder}
+        editorHeader={
+          surface ? (
+            <SurfaceEditorHeader
+              name={name || surface.name}
+              state={surfaceState(surface)}
+              changeCount={changeCount}
+              kept={draft.hasDraft}
+              busy={saving || deleting}
+              onDiscard={changeCount > 0 ? toggleDiscard : undefined}
+              save={
+                canEdit
+                  ? {
+                      testId: 'surface-save-button',
+                      onClick: handleSave,
+                      disabled: saving || deleting,
+                      saving,
+                      title: saveDisabledReason,
+                    }
+                  : undefined
+              }
+            />
+          ) : null
+        }
         topBanner={
           error || refusingRequests || draft.restoredFrom ? (
             <>
@@ -1897,10 +1956,7 @@ const SurfaceDetailPage: React.FC = () => {
                     className="btn btn-outline-secondary btn-sm"
                     data-testid="surface-draft-discard-button"
                     disabled={saving || deleting}
-                    onClick={e => {
-                      const button = e.currentTarget;
-                      setDiscardAnchor(prev => (prev === button ? null : button));
-                    }}
+                    onClick={e => toggleDiscard(e.currentTarget)}
                   >
                     Discard
                   </button>
@@ -1915,23 +1971,6 @@ const SurfaceDetailPage: React.FC = () => {
                     >
                       Save and apply
                     </button>
-                  )}
-                  {discardAnchor && (
-                    <ConfirmPopover
-                      anchor={discardAnchor}
-                      testId="surface-draft-discard-confirm"
-                      icon="fa-triangle-exclamation"
-                      title="Discard changes?"
-                      confirmLabel="Discard"
-                      confirmVariant="danger"
-                      onConfirm={handleDiscardDraft}
-                      onCancel={() => setDiscardAnchor(null)}
-                    >
-                      <p className="mb-0">
-                        Your unsaved changes are deleted, and the surface returns to its last saved
-                        version.
-                      </p>
-                    </ConfirmPopover>
                   )}
                 </div>
               )}
@@ -2033,18 +2072,6 @@ const SurfaceDetailPage: React.FC = () => {
             >
               <i className="fas fa-arrow-left" />
             </button>
-            {canEdit && (
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                data-testid="surface-save-button"
-                onClick={handleSave}
-                disabled={saving || deleting}
-                title={saveDisabledReason || (saving ? 'Saving…' : 'Save changes')}
-              >
-                {saving ? <i className="fas fa-spinner fa-spin" /> : <i className="fas fa-save" />}
-              </button>
-            )}
             {canDelete && (
               <button
                 type="button"

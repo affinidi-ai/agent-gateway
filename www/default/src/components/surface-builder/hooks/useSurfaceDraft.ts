@@ -31,6 +31,8 @@ export interface UseSurfaceDraftOptions {
   /** Puts a kept snapshot back into the editor. */
   restore: (snapshot: string) => void;
   name: string;
+  /** How many changes the draft holds, kept with it for the Surfaces list. */
+  changeCount?: number;
   /** Called after each change is kept. */
   onKept?: () => void;
 }
@@ -40,6 +42,8 @@ export interface UseSurfaceDraftResult {
   restoredFrom: string | null;
   /** False when this browser cannot keep the changes, so leaving the page loses them. */
   kept: boolean;
+  /** True while a draft of the surface is kept in this browser. */
+  hasDraft: boolean;
   /** Deletes the draft of the surface: after a save, a discard or a delete. */
   deleteDraft: () => void;
 }
@@ -83,12 +87,14 @@ export function useSurfaceDraft(options: UseSurfaceDraftOptions): UseSurfaceDraf
     null
   );
   const [writeFailed, setWriteFailed] = useState(false);
+  const [storedFor, setStoredFor] = useState<string | null>(null);
 
   const forget = useCallback(() => {
     keptSignatureRef.current = null;
     startedOnRef.current = null;
     setRestoredFrom(null);
     setWriteFailed(false);
+    setStoredFor(null);
   }, []);
 
   // Once per surface, when a new one opens or after a saved one first loads: put back its draft.
@@ -111,6 +117,7 @@ export function useSurfaceDraft(options: UseSurfaceDraftOptions): UseSurfaceDraf
       latest.current.restore(draft.snapshot);
       startedOnRef.current = draft.savedFingerprint;
       setRestoredFrom({ surfaceId, keptAt: draft.keptAt });
+      setStoredFor(surfaceId);
     }
     setSettled(n => n + 1);
   }, [isNew, loading, surfaceId, saved, owner, forget]);
@@ -146,12 +153,12 @@ export function useSurfaceDraft(options: UseSurfaceDraftOptions): UseSurfaceDraf
       name: current.name,
       snapshot,
       savedFingerprint: startedOnRef.current,
-      // Counted with the change marks on the canvas, in a later change.
-      changeCount: 0,
+      changeCount: current.changeCount ?? 0,
       keptAt: new Date().toISOString(),
     });
     keptSignatureRef.current = written ? signature : null;
     setWriteFailed(!written);
+    setStoredFor(written ? surfaceId : null);
     if (written) current.onKept?.();
   }, [isNew, owner, surfaceId, signature, loading, busy, settled, forget]);
 
@@ -180,6 +187,7 @@ export function useSurfaceDraft(options: UseSurfaceDraftOptions): UseSurfaceDraf
   return {
     restoredFrom: restoredFrom && restoredFrom.surfaceId === surfaceId ? restoredFrom.keptAt : null,
     kept,
+    hasDraft: storedFor !== null && storedFor === surfaceId,
     deleteDraft,
   };
 }

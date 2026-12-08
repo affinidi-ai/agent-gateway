@@ -140,6 +140,11 @@ export interface SurfaceFormShellProps {
    */
   topBanner?: React.ReactNode;
   /**
+   * Bar above `topBanner` with the surface name, its state and the save actions
+   * (`SurfaceEditorHeader`). It stays when the sidebar is collapsed and in fullscreen.
+   */
+  editorHeader?: React.ReactNode;
+  /**
    * Load state of the surface (`agent_surface`) policy-definition id set,
    * owned by the page via `useSurfacePolicyDefinitions`. Drives the canvas
    * "policy no longer configured" rings and the non-blocking load-error
@@ -332,6 +337,7 @@ const SurfaceFormShell: React.FC<SurfaceFormShellProps> = ({
   otherVariantSnapshots,
   onAddVariant,
   topBanner,
+  editorHeader,
   surfacePolicyLoadState,
   hasAttemptedSave,
   saveError,
@@ -1053,6 +1059,7 @@ const SurfaceFormShell: React.FC<SurfaceFormShellProps> = ({
               )}
             </aside>
             <div className="surface-form-main">
+              {editorHeader}
               {topBanner}
               {surfacePolicyWarning && (
                 <div className="alert alert-warning py-2 px-3 mb-2 d-flex align-items-start">

@@ -118,8 +118,8 @@ are the consumer; the convention is documented in
 | Canvas node   | `surface-node-<type>`, for example `surface-node-payment`                            |
 
 An indexed or per-row button keeps the `-button` suffix before the index or id, for example
-`payments-details-button-<id>`. On `/surfaces/<id>` the save button is `surface-save-button`,
-the banner for a refused save is `surface-error-alert`, and the delete button is
+`payments-details-button-<id>`. On `/surfaces/<id>` the header's **Save and apply** button is
+`surface-save-button` (`add-surface-create-button` on `/surfaces/new`, see _Drafts_), the banner for a refused save is `surface-error-alert`, and the delete button is
 `surface-delete-button`, which opens `surface-delete-confirm` with `surface-delete-confirm-name`,
 `surface-delete-confirm-confirm` and `surface-delete-confirm-cancel` (see _Surface delete_).
 
@@ -1089,8 +1089,9 @@ version until the draft is saved.
   - A successful save deletes the draft; a failed save keeps it and shows why in
     `surface-error-alert`. Deleting the surface deletes its draft, and a draft is deleted once
     nothing differs from the saved surface.
-  - **Discard** asks first (`surface-draft-discard-confirm`), then deletes the draft and reads the
-    saved surface again from the gateway. The question's text waits for the designer's wording.
+  - **Discard** in the banner and **Discard changes** in the header ask first
+    (`surface-draft-discard-confirm`), then delete the draft and read the saved surface again from
+    the gateway. The question's text waits for the designer's wording.
   - Back leaves without a question and keeps the draft. The page shows no "Leave site?" dialog
     and no Undo toast, unless the browser refuses the draft: then closing the tab asks first, as
     the changes are kept nowhere else. No banner says so; its wording waits for the designer.
@@ -1102,14 +1103,44 @@ version until the draft is saved.
     `/surfaces/new?draft=<id>` (replacing `?protocol=`), so a reload continues it.
   - Opening `/surfaces/new?draft=<id>` continues the signed-in user's draft with that id: the
     protocol picker is skipped, the Access Point is not seeded over it, the typed name comes back
-    (a generated one keeps following the protocol), and Create uses that id. An id that is not a
-    UUID, or not this user's draft, starts a new surface with the picker.
+    (a generated one keeps following the protocol), and **Save and apply** creates the surface
+    under that id. An id that is not a UUID, or not this user's draft, starts a new surface with
+    the picker.
   - The draft keeps every change until the surface is created, which deletes it, even when the
     changes are undone. A failed create keeps it. Back leaves without a question or Undo toast.
   - No banner shows on reopening: the banner speaks of a last saved version, which a new surface
     does not have.
-- The editor header, the Surfaces list and Sign Out do not use drafts yet. The policy editor
-  keeps `useDiscardWithUndo`.
+  - **Discard changes** asks first (`add-surface-discard-confirm`, the title "Discard changes?"
+    with no body; its wording waits for the designer), then deletes the draft and returns to
+    `/surfaces`.
+- **Editor header.** `SurfaceEditorHeader` fills the shell's `editorHeader` slot, one slim row
+  above the banners and the canvas (`surface-editor-header`), so it stays with the sidebar
+  collapsed and in fullscreen. It holds the only Save button; the sidebar's Manage section keeps
+  Back and Delete.
+  - The surface name, then a badge (`surface-editor-state`) with the state of the saved surface
+    (`surfaceState`, `surfaceState.ts`): **Disabled** when its status is `disabled`, **Draft**
+    when its Access Point is not ready for external access (`access_point_status`), otherwise
+    **Ready**. A surface never saved is **Draft**. Unsaved changes never change the badge.
+  - "N unsaved changes" (`surface-editor-change-count`, "1 unsaved change" for one) on a saved
+    surface while it differs from the saved one, then "Kept in this browser only"
+    (`surface-editor-kept`) while a draft is kept. A new surface shows only "Kept in this browser
+    only" once its draft starts, no count, as on the Surfaces list. "Kept in this browser only"
+    does not show while the browser refuses the draft or nobody is signed in with an id.
+  - **Discard changes** (`surface-editor-discard-button`) while there is something to discard,
+    then **Save and apply** (`surface-save-button` or `add-surface-create-button`, `btn-primary`
+    with `fa-save`, a spinner while saving), shown with `surfaces.edit`. Its title is the reason
+    Save is blocked, if any; on a new surface it is disabled while blocked, as before.
+  - The count (`surfaceChanges`, `surfaceChanges.ts`) compares the page's baseline signature with
+    the current one: each element added, removed or edited counts once, across all variants, with
+    elements built by `nodesFromSurface`. An Access Point, Managed Agent or Transit Point is
+    compared without the parts its child elements own (from the registry's payload paths and the
+    edge slots), so a Caller Context or Rate Limit edit counts once. Where elements sit, and their
+    place in the chain, is not a change. Name, description, tags, status, Issuer, signing and the
+    Config JSON text count one each; adding, removing or renaming variants counts one. A change
+    the comparison cannot place still shows as 1. The draft keeps the count (`changeCount`) for
+    the Surfaces list.
+- The Surfaces list and Sign Out do not use drafts yet. The policy editor keeps
+  `useDiscardWithUndo`.
 
 ### Policy input capture
 
@@ -2298,9 +2329,13 @@ Builder's canvas keys) never act behind it. Its `icon` is `fa-info-circle` (defa
 `testId`; the confirm and Cancel buttons are `<testId>-confirm` and `<testId>-cancel`. Its
 styles are the `.confirm-popover*` classes in `dashboard.css`.
 
-Two pages use it:
+A question that says it all passes no children and has no body.
+
+It is used for:
 
 - **Surface delete** (`surface-delete-confirm`), above.
+- **Surface drafts**: Discard on a saved surface (`surface-draft-discard-confirm`) and on a new
+  one (`add-surface-discard-confirm`); see _Drafts_.
 - **Policies list** (`policy-confirm-popover`), from a row's delete and Enforce globally
   actions: "Delete policy" with a red **Delete**, naming the policy and how many surfaces or
   gateways reference it, and "Enforce globally" with **Continue**, naming how many will enforce

@@ -2425,6 +2425,52 @@ body.dark-theme .card.surface-form-shell-fullscreen::backdrop {
   margin-bottom: 8px;
 }
 
+/* Editor header (`SurfaceEditorHeader`, the shell's `editorHeader` slot): one slim row
+   above the banners and the canvas, so Save stays in reach with the sidebar collapsed. */
+.surface-editor-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 0 0 auto;
+  min-width: 0;
+  padding-bottom: 8px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.08);
+}
+
+body.dark-theme .surface-editor-header {
+  border-bottom-color: rgba(255, 255, 255, 0.08);
+}
+
+.surface-editor-header__title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.surface-editor-header__name {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.surface-editor-header__changes {
+  display: flex;
+  gap: 6px;
+  color: var(--muted-text);
+  font-size: 0.875rem;
+  white-space: nowrap;
+}
+
+.surface-editor-header__actions {
+  display: flex;
+  gap: 8px;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
 .card.surface-form-shell-fullscreen > .card-body {
   flex: 1 1 auto;
   min-height: 0;

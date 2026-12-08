@@ -100,6 +100,7 @@ function MockSurfaceFormShell(props: any) {
         Set target
       </button>
       <output data-testid="access-point-notice">{props.accessPointNotice ?? ''}</output>
+      {props.editorHeader}
       {props.manageActions}
     </div>
   );
@@ -393,7 +394,7 @@ describe('AddSurfacePage create warnings', () => {
     });
     renderAt();
     await routeSeeded();
-    fireEvent.click(screen.getByTitle('Create surface'));
+    fireEvent.click(screen.getByTestId('add-surface-create-button'));
     await waitFor(() =>
       expect(keepOpenToast.mock.calls.length + successToast.mock.calls.length).toBe(1)
     );
@@ -613,5 +614,55 @@ describe('AddSurfacePage drafts', () => {
 
     expect(screen.queryByLabelText('Description')).toBeNull();
     expect(listDrafts('user-2')).toEqual([]);
+  });
+
+  describe('editor header', () => {
+    it('shows the name as Draft with Save and apply, and nothing kept yet', async () => {
+      renderDraftPage();
+      await routeSeeded();
+
+      const header = screen.getByTestId('surface-editor-header');
+      expect(header).toHaveTextContent('a2a_surface_1');
+      expect(screen.getByTestId('surface-editor-state')).toHaveTextContent('Draft');
+      expect(screen.getByTestId('add-surface-create-button')).toHaveTextContent('Save and apply');
+      expect(screen.queryByTestId('surface-editor-kept')).toBeNull();
+      expect(screen.queryByTestId('surface-editor-discard-button')).toBeNull();
+    });
+
+    it('says the draft is kept in this browser only, with no count', async () => {
+      renderDraftPage();
+      await routeSeeded();
+
+      editDescription();
+
+      expect(await screen.findByTestId('surface-editor-kept')).toHaveTextContent(
+        'Kept in this browser only'
+      );
+      expect(screen.queryByTestId('surface-editor-change-count')).toBeNull();
+    });
+
+    it('keeps the draft when Discard changes is cancelled', async () => {
+      renderDraftPage();
+      await routeSeeded();
+      editDescription();
+
+      fireEvent.click(await screen.findByTestId('surface-editor-discard-button'));
+      fireEvent.click(await screen.findByTestId('add-surface-discard-confirm-cancel'));
+
+      expect(screen.queryByTestId('add-surface-discard-confirm')).toBeNull();
+      expect(listDrafts('user-1')).toHaveLength(1);
+    });
+
+    it('deletes the draft on Discard changes and returns to the surfaces', async () => {
+      renderDraftPage();
+      await routeSeeded();
+      editDescription();
+
+      fireEvent.click(await screen.findByTestId('surface-editor-discard-button'));
+      fireEvent.click(await screen.findByTestId('add-surface-discard-confirm-confirm'));
+
+      expect(await screen.findByTestId('surfaces-list')).toBeInTheDocument();
+      expect(listDrafts('user-1')).toEqual([]);
+    });
   });
 });

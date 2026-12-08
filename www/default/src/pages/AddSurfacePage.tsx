@@ -51,6 +51,9 @@ import { showToast } from '../utils/toaster';
 import { saveWarningMessages } from '../components/surface-builder/elements/payment/saveWarnings';
 import { firstMissingAuthorityNode } from '../components/surface-builder/elements/missingAuthority';
 import { useAuthorityDids } from '../components/surface-builder/hooks/useAuthorityDids';
+import SurfaceEditorHeader from '../components/surface-builder/SurfaceEditorHeader';
+import { surfaceState } from '../components/surface-builder/surfaceState';
+import ConfirmPopover from '../components/shared/ConfirmPopover';
 import './SurfaceBuilder.css';
 
 const WELCOME_DISMISSED_KEY = 'surface-builder-welcome-dismissed';
@@ -148,6 +151,7 @@ const AddSurfacePage: React.FC = () => {
   const [signing, setSigning] = useState<SurfaceSigning | undefined>(undefined);
 
   const [saving, setSaving] = useState(false);
+  const [discardAnchor, setDiscardAnchor] = useState<HTMLElement | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [hasAttemptedSave, setHasAttemptedSave] = useState(false);
   const surfacePolicyLoadState = useSurfacePolicyDefinitions();
@@ -261,10 +265,10 @@ const AddSurfacePage: React.FC = () => {
    */
   const baselineRef = useRef<string | null>(null);
   /**
-   * Set to true the moment the user clicks Create successfully so the
-   * post-create `navigate('/surfaces')` doesn't trigger the prompt.
+   * Set once the surface is created or its draft discarded, so nothing is
+   * kept again while the page navigates away.
    */
-  const justCreatedRef = useRef(false);
+  const leavingRef = useRef(false);
   // Set from `useSurfaceDraft` and after `applyJsonPayloadToCanvas`, both declared further down.
   const deleteDraftRef = useRef<() => void>(() => {});
   const applyPayloadRef = useRef<(payload: unknown) => string | null>(() => null);
@@ -506,7 +510,7 @@ const AddSurfacePage: React.FC = () => {
           headerWarnings = warnings;
         },
       });
-      justCreatedRef.current = true;
+      leavingRef.current = true;
       deleteDraftRef.current();
       const serverWarnings = [...headerWarnings, ...saveWarningMessages(created?.warnings)];
       // Surface non-blocking structural warnings AFTER create. See
@@ -593,7 +597,7 @@ const AddSurfacePage: React.FC = () => {
     busy: saving,
     signature: currentSignature,
     hasChanges: () =>
-      !justCreatedRef.current &&
+      !leavingRef.current &&
       baselineRef.current !== null &&
       withoutNodePositions(baselineRef.current) !==
         withoutNodePositions(currentSignatureRef.current),
@@ -622,8 +626,16 @@ const AddSurfacePage: React.FC = () => {
   });
   deleteDraftRef.current = draft.deleteDraft;
 
+  // A surface never saved has no saved version to return to: its draft is deleted.
+  const handleDiscardDraft = () => {
+    setDiscardAnchor(null);
+    leavingRef.current = true;
+    draft.deleteDraft();
+    navigate('/surfaces');
+  };
+
   useSaveShortcut(() => {
-    if (saving) return;
+    if (saving || discardAnchor) return;
     const blocking = computeBlockingReason();
     if (blocking) {
       showBlockingToast(blocking);
@@ -894,6 +906,18 @@ const AddSurfacePage: React.FC = () => {
           {error}
         </div>
       )}
+      {discardAnchor && (
+        <ConfirmPopover
+          anchor={discardAnchor}
+          testId="add-surface-discard-confirm"
+          icon="fa-triangle-exclamation"
+          title="Discard changes?"
+          confirmLabel="Discard"
+          confirmVariant="danger"
+          onConfirm={handleDiscardDraft}
+          onCancel={() => setDiscardAnchor(null)}
+        />
+      )}
 
       <SurfaceFormShell
         mode="create"
@@ -941,6 +965,27 @@ const AddSurfacePage: React.FC = () => {
         accessPointNotice={accessPointNotice}
         accessPointChecksCallers={hasCallerAuthentication(draftPayload)}
         authorityDids={authorityDids}
+        editorHeader={
+          <SurfaceEditorHeader
+            name={name}
+            state={surfaceState(null)}
+            changeCount={0}
+            kept={draft.hasDraft}
+            busy={saving}
+            onDiscard={
+              draft.hasDraft
+                ? anchor => setDiscardAnchor(prev => (prev === anchor ? null : anchor))
+                : undefined
+            }
+            save={{
+              testId: 'add-surface-create-button',
+              onClick: handleCreate,
+              disabled: saving || !!saveDisabledReason,
+              saving,
+              title: saveDisabledReason,
+            }}
+          />
+        }
         manageActions={
           <div className="d-flex gap-2">
             <button
@@ -952,16 +997,6 @@ const AddSurfacePage: React.FC = () => {
               title="Back to surfaces"
             >
               <i className="fas fa-arrow-left" />
-            </button>
-            <button
-              type="button"
-              className="btn btn-success btn-sm"
-              data-testid="add-surface-create-button"
-              onClick={handleCreate}
-              disabled={saving || !!saveDisabledReason}
-              title={saveDisabledReason || (saving ? 'Creating…' : 'Create surface')}
-            >
-              {saving ? <i className="fas fa-spinner fa-spin" /> : <i className="fas fa-check" />}
             </button>
           </div>
         }
