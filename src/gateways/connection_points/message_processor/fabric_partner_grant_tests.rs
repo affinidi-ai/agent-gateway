@@ -1015,7 +1015,7 @@ async fn a_verified_partner_presentation_never_selects_a_grant() {
         return;
     }
     const CREDENTIAL_EXT: &str = crate::config::AFFINIDI_AGENT_IDENTITY_CREDENTIAL_EXTENSION;
-    let signed = crate::identity::test_helpers::signed_agent_presentation().await;
+    let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("did:web:receiver.example").await;
     super::init_vc_issuer(signed.issuer.clone(), None).await;
     let receiver = Receiver::start_trusting(
         |served| served.transit = surface("a2a", &served.target.endpoint, &["crm"]).transit,

@@ -21,9 +21,18 @@ const DELEGATED_KEY: &str = "maps-delegated-key";
 pub(crate) struct LegacyServer {
     pub(crate) url: String,
     session_posts: Arc<Mutex<Vec<(String, Value)>>>,
+    plain_posts: Arc<Mutex<Vec<Value>>>,
 }
 
 impl LegacyServer {
+    /// The bodies of the plain POSTs it refused with `404`, which the fallback follows.
+    pub(crate) fn refused_posts(&self) -> Vec<Value> {
+        self.plain_posts
+            .lock()
+            .unwrap()
+            .clone()
+    }
+
     /// The `tools/call` requests posted to the session endpoint, with the path each went to.
     pub(crate) fn tool_calls(&self) -> Vec<(String, Value)> {
         self.session_posts
@@ -59,9 +68,12 @@ pub(crate) async fn legacy_server_answering_sessions(
     let receiver = Arc::new(tokio::sync::Mutex::new(Some(receiver)));
     let session_posts = Arc::new(Mutex::new(Vec::new()));
     let recorded = session_posts.clone();
+    let plain_posts = Arc::new(Mutex::new(Vec::new()));
+    let refused = plain_posts.clone();
     let app = axum::Router::new().fallback(
         move |method: axum::http::Method, uri: axum::http::Uri, body: axum::body::Bytes| {
             let recorded = recorded.clone();
+            let refused = refused.clone();
             let events = events.clone();
             let receiver = receiver.clone();
             async move {
@@ -82,6 +94,12 @@ pub(crate) async fn legacy_server_answering_sessions(
                     .path()
                     .ends_with("/messages")
                 {
+                    if method == axum::http::Method::POST {
+                        refused
+                            .lock()
+                            .unwrap()
+                            .push(serde_json::from_slice(&body).unwrap_or(Value::Null));
+                    }
                     return StatusCode::NOT_FOUND.into_response();
                 }
                 let message: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -102,7 +120,11 @@ pub(crate) async fn legacy_server_answering_sessions(
         .unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await });
-    LegacyServer { url, session_posts }
+    LegacyServer {
+        url,
+        session_posts,
+        plain_posts,
+    }
 }
 
 /// The Access Point of an MCP surface whose Target is `target`, authenticating its callers by

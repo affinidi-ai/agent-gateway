@@ -820,8 +820,9 @@ fn write_canonical(
 
 /// What the request asks for, as one hex SHA-256: its method, its path and
 /// query as received, its surface variant and its body without any credential.
-/// A JSON-RPC body counts only through its `method` and `params`, so a retry
-/// under a new JSON-RPC `id` is the same request while a different tool,
+/// A JSON-RPC body counts only through its `method` and `params`, without the
+/// caller's identity proofs, so a retry under a new JSON-RPC `id` or with a
+/// newly signed presentation is the same request while a different tool,
 /// arguments or path is not.
 fn request_digest(
     method: &str,
@@ -844,6 +845,8 @@ fn request_digest(
             == Some("2.0")
     }) {
         Some(message) => {
+            let mut message = message.clone();
+            super::remove_caller_identity_proofs(&mut message);
             let mut canonical = Vec::new();
             canonical.extend_from_slice(b"{\"method\":");
             write_canonical(
@@ -869,7 +872,9 @@ fn request_digest(
 
 /// The idempotency key agent-pay is given for one credential on one request:
 /// stable across a client's retry of that request, different for any other
-/// request the same credential is presented with.
+/// request the same credential is presented with. The caller's identity
+/// proofs are not part of the request ([`request_digest`]), so a retry with a
+/// newly signed presentation keeps the key.
 fn idempotency_key(
     surface_id: &str,
     payment_surface_id: &str,
@@ -1222,6 +1227,7 @@ impl GateTransport for FabricTransport {
                     trace_id: &request.trace_id,
                     log_label: "payment-gate",
                     extra_body: Some(extra_body),
+                    peer_did: None,
                 },
             )
             .await
@@ -1801,9 +1807,10 @@ impl Receipt {
     }
 
     /// Gives the credential back after [`Self::commit`] when the request failed
-    /// before it reached its Target (an open circuit breaker, a refused
-    /// connection, a failed send), so the client can retry it within agent-pay's
-    /// replay window instead of paying again.
+    /// before it reached its Target (an open circuit breaker, a connection an
+    /// `http(s)` Target refused, a failed send, a tool call an owned MCP proxy
+    /// refused before sending it), so the client can retry it within
+    /// agent-pay's replay window instead of paying again.
     pub(crate) fn revoke(&self) {
         if let Some(claim) = &self.claim {
             claim.revoke();
@@ -2179,6 +2186,31 @@ impl Answer {
         match &self.kind {
             AnswerKind::Decision { decision, .. } => answer_status(decision, &self.shape),
             AnswerKind::Batch => StatusCode::BAD_REQUEST,
+        }
+    }
+
+    /// Releases the request's `presentations` when this answer is a `402`,
+    /// `429` or `503`, or a refusal of the payment itself (a reviewer's or a
+    /// delegated mandate's `403`), which take no money, so the caller can resend
+    /// them.
+    pub(crate) fn release_unpaid(
+        &self,
+        presentations: &crate::identity::ssi::vp_replay::Admitted,
+    ) {
+        let payment_refused = matches!(
+            &self.kind,
+            AnswerKind::Decision {
+                decision: PaymentDelegationDecision::Rejected { status: 403, .. },
+                ..
+            }
+        );
+        if payment_refused
+            || matches!(
+                self.status(),
+                StatusCode::PAYMENT_REQUIRED | StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+            )
+        {
+            presentations.release();
         }
     }
 
@@ -3703,6 +3735,26 @@ pub(crate) mod tests {
                 .unwrap()
                 .clone()
         }
+
+        /// The idempotency key of the last payment the gate was asked to take.
+        pub(crate) fn last_key(&self) -> String {
+            self.last().payment_context["correlation"]["idempotency_key"]
+                .as_str()
+                .expect("the payment carried an idempotency key")
+                .to_string()
+        }
+    }
+
+    /// Whether the payment claim on `key` is free, so its credential can pay
+    /// for a retry of the request.
+    pub(crate) fn payment_claim_free(key: &str) -> bool {
+        super::consumed::claim(key).is_ok()
+    }
+
+    /// Whether `key` paid for a request that was forwarded, so its credential
+    /// cannot pay for it again.
+    pub(crate) fn payment_forwarded(key: &str) -> bool {
+        super::consumed::claim(key).err() == Some(super::consumed::Unclaimable::Forwarded)
     }
 
     impl GateTransport for MockGate {
@@ -4562,6 +4614,33 @@ pub(crate) mod tests {
             ),
             "key order is not part of the request"
         );
+        let presenting = |presentation: &str| {
+            let mut body = request(json!(1), "premium_a", json!({"q": 1}));
+            body["params"]["_meta"] = json!({
+                crate::config::MCP_AGENT_IDENTITY_CREDENTIAL_KEY: {"verifiablePresentation": presentation},
+                crate::config::MCP_AGENT_IDENTITY_BINDING_KEY: {"verifiablePresentation": presentation},
+            });
+            body
+        };
+        assert_eq!(
+            key("POST", "/mcp", Some("gold"), &credential, presenting("first-presentation")),
+            key("POST", "/mcp", Some("gold"), &credential, presenting("newly-signed-presentation")),
+            "a retry with a newly signed presentation is the same request"
+        );
+        let a2a = |presentation: &str| {
+            json!({"jsonrpc": "2.0", "id": 1, "method": "message/send", "params": {"message": {
+                "role": "user", "parts": [{"kind": "text", "text": "hi"}],
+                "metadata": {
+                    crate::config::AFFINIDI_AGENT_IDENTITY_CREDENTIAL_EXTENSION: {"verifiablePresentation": presentation},
+                    crate::config::AFFINIDI_AGENT_IDENTITY_BINDING_EXTENSION: {"verifiablePresentation": presentation}
+                }
+            }}})
+        };
+        assert_eq!(
+            key("POST", "/mcp", Some("gold"), &credential, a2a("first-presentation")),
+            key("POST", "/mcp", Some("gold"), &credential, a2a("newly-signed-presentation")),
+            "an A2A retry with a newly signed presentation is the same request"
+        );
         for (label, other) in [
             ("tool", key("POST", "/mcp", Some("gold"), &credential, request(json!(1), "premium_b", json!({"q": 1})))),
             (
@@ -5381,6 +5460,364 @@ pub(crate) mod tests {
                 .unwrap()
                 .clone(),
             vec![("auth-d".to_string(), crate::payments_ledger::SettleAction::Void, Some(NOT_DELIVERED.to_string()))]
+        );
+    }
+
+    async fn admit_presentation(
+        presented: &crate::identity::ssi::vp_replay::Presented
+    ) -> Result<crate::identity::ssi::vp_replay::Admitted, crate::identity::ssi::vp_replay::VpRefusal> {
+        crate::identity::ssi::vp_replay::admit(
+            crate::identity::ssi::vp_replay::FLOW_ACCESS_POINT,
+            presented,
+            &crate::identity::ssi::vp_replay::ClaimBucket::Unauthenticated,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_payment_challenge_gives_the_presentation_back_and_the_resend_the_gate_accepts_is_dispatched() {
+        use crate::identity::ssi::vp_replay::{VpRefusal, fresh_presented};
+
+        let gateway = unique("gw-challenge-resend");
+        let gate = paid_gate().challenging(&[("payment-required", "eyJ4IjoxfQ==")], json!({"accepts": []}));
+        install_test_transport(&gateway, gate.clone());
+        let surface = mcp_surface(&gateway, json!({"require_all": true}));
+        let fabric = no_fabric();
+        let presented = fresh_presented("did:example:agent");
+        let admitted = admit_presentation(&presented)
+            .await
+            .expect("a first use");
+        assert_eq!(
+            admit_presentation(&presented)
+                .await
+                .err(),
+            Some(VpRefusal::Duplicate)
+        );
+
+        let unpaid = read(&surface, &HeaderMap::new(), &tool_call("t", json!({})));
+        let GateOutcome::Answered(answer) = charge(&unpaid, call(&surface, &fabric)).await else {
+            panic!("an unpaid call is answered with the challenge");
+        };
+        assert_eq!(answer.status(), StatusCode::PAYMENT_REQUIRED);
+        answer.release_unpaid(&admitted);
+
+        let _resent = admit_presentation(&presented)
+            .await
+            .expect("the same presentation is admitted again after the challenge");
+        let paid = read(&surface, &x402_headers(&unique("proof")), &tool_call("t", json!({})));
+        let _receipt = dispatched(&paid, call(&surface, &fabric)).await;
+
+        assert_eq!(gate.calls(), 2, "the challenge, then the payment the resend is dispatched with");
+        assert_eq!(
+            admit_presentation(&presented)
+                .await
+                .err(),
+            Some(VpRefusal::Duplicate),
+            "and is recorded again"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_an_answer_that_takes_no_money_gives_the_presentation_back() {
+        use crate::identity::ssi::vp_replay::{VpRefusal, fresh_presented};
+
+        let cases = [
+            (MockGate::answering(429, &[("retry-after", "9")], json!({"error": "rate_limited"})), None, 429, true),
+            (MockGate::answering(200, &[], json!({})).not_a_payment_gateway(), None, 503, true),
+            (MockGate::answering(503, &[], json!({})), Some("unconfirmed"), 503, true),
+            (MockGate::answering(409, &[], json!({"error": "idempotency_key_in_use"})), None, 409, false),
+            (MockGate::answering(403, &[], json!({"status": "rejected_by_oversight"})), Some("rejected"), 403, true),
+            (MockGate::answering(403, &[], json!({"error": "delegated_mandate_denied"})), Some("rejected"), 403, true),
+            (MockGate::answering(500, &[], json!({})), Some("unconfirmed"), 502, false),
+        ];
+        for (gate, credential, status, released) in cases {
+            let gateway = unique("gw-answered");
+            install_test_transport(&gateway, gate);
+            let surface = mcp_surface(&gateway, json!({"require_all": true}));
+            let fabric = no_fabric();
+            let presented = fresh_presented("did:example:agent");
+            let admitted = admit_presentation(&presented)
+                .await
+                .expect("a first use");
+            let headers = credential
+                .map(|credential| x402_headers(&unique(credential)))
+                .unwrap_or_default();
+
+            let intake = read(&surface, &headers, &tool_call("t", json!({})));
+            let GateOutcome::Answered(answer) = charge(&intake, call(&surface, &fabric)).await else {
+                panic!("{status}: the call is answered, not forwarded");
+            };
+            assert_eq!(answer.status().as_u16(), status);
+            answer.release_unpaid(&admitted);
+
+            let expected = if released {
+                None
+            } else {
+                Some(VpRefusal::Duplicate)
+            };
+            assert_eq!(
+                admit_presentation(&presented)
+                    .await
+                    .err(),
+                expected,
+                "{status}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_exit_before_the_target_was_reached_gives_back_the_payment_and_the_presentation() {
+        use crate::identity::ssi::vp_replay::fresh_presented;
+
+        let gateway = unique("gw-exit-before-target");
+        let gate = paid_gate();
+        install_test_transport(&gateway, gate.clone());
+        let surface = mcp_surface(&gateway, json!({"require_all": true}));
+        let fabric = no_fabric();
+        let presented = fresh_presented("did:example:agent");
+        let admitted = admit_presentation(&presented)
+            .await
+            .expect("a first use");
+        let proof = unique("proof");
+        let paid = read(&surface, &x402_headers(&proof), &tool_call("t", json!({})));
+        let GateOutcome::Paid(first) = charge(&paid, call(&surface, &fabric)).await else {
+            panic!("the call is paid");
+        };
+        let receipt = first.receipt;
+        receipt.commit().await;
+
+        crate::proxy::handler::give_back(Some(&receipt), &admitted);
+
+        assert!(
+            admit_presentation(&presented)
+                .await
+                .is_ok(),
+            "the presentation can be sent again"
+        );
+        let again = read(&surface, &x402_headers(&proof), &tool_call("t", json!({})));
+        assert!(
+            matches!(charge(&again, call(&surface, &fabric)).await, GateOutcome::Paid(_)),
+            "and so can the payment credential"
+        );
+        assert_eq!(gate.calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_exit_after_the_target_was_reached_keeps_the_payment_and_the_presentation_used() {
+        use crate::identity::ssi::vp_replay::{VpRefusal, fresh_presented};
+
+        let gateway = unique("gw-exit-after-target");
+        let gate = paid_gate().challenging(&[("payment-required", "eyJ4IjoxfQ==")], json!({"accepts": []}));
+        install_test_transport(&gateway, gate);
+        let surface = mcp_surface(&gateway, json!({"require_all": true}));
+        let fabric = no_fabric();
+        let presented = fresh_presented("did:example:agent");
+        let _admitted = admit_presentation(&presented)
+            .await
+            .expect("a first use");
+        let proof = unique("proof");
+        let paid = read(&surface, &x402_headers(&proof), &tool_call("t", json!({})));
+        let GateOutcome::Paid(first) = charge(&paid, call(&surface, &fabric)).await else {
+            panic!("the call is paid");
+        };
+        let receipt = first.receipt;
+        receipt.commit().await;
+
+        let failed = receipt
+            .attach_to_result(&ChannelProtocol::Mcp, Err(json_response(StatusCode::BAD_GATEWAY, json!({}))))
+            .await;
+
+        assert!(failed.is_err());
+        assert_eq!(
+            admit_presentation(&presented)
+                .await
+                .err(),
+            Some(VpRefusal::Duplicate)
+        );
+        let again = read(&surface, &x402_headers(&proof), &tool_call("t", json!({})));
+        assert!(
+            matches!(charge(&again, call(&surface, &fabric)).await, GateOutcome::Answered(_)),
+            "the credential that paid for a request the Target may have seen is not accepted again"
+        );
+    }
+
+    /// A `2026-07-28` call of `arguments` to the `item` tool of an owned MCP
+    /// proxy whose REST API is `base_url`, run as an Access Point runs it, and
+    /// how far it got.
+    async fn owned_modern_tool_call(
+        base_url: String,
+        arguments: Value,
+    ) -> (
+        Result<Response, Box<crate::mcp::request_validation::McpRequestValidationError>>,
+        crate::mcp_proxies::handlers::TransitCallProgress,
+    ) {
+        let proxy = crate::mcp_proxies::types::McpProxy::new(
+            "Items".into(),
+            String::new(),
+            base_url,
+            json!({
+                "openapi": "3.0.0", "info": {"title": "Items", "version": "1.0"}, "paths": {
+                    "/items/{id}": {"get": {
+                        "operationId": "item",
+                        "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+                        "responses": {"200": {"description": "OK"}}
+                    }}
+                }
+            })
+            .to_string(),
+            "/mcp".into(),
+            "/items".into(),
+        );
+        let surface: AgentSurface = serde_json::from_value(json!({
+            "surface_id": "owned-items", "name": "Owned items",
+            "access_point": {"listen_address": "https://gateway.example", "route": "/items", "protocol": "mcp"},
+            "target": {"endpoint": format!("proxy://{}", proxy.id)}
+        }))
+        .unwrap();
+        let body = json!({"jsonrpc": "2.0", "id": "owned", "method": "tools/list", "params": {"_meta": {
+            "io.modelcontextprotocol/protocolVersion": crate::mcp::MCP_MODERN_VERSION,
+            "io.modelcontextprotocol/clientCapabilities": {}
+        }}});
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "mcp-protocol-version",
+            crate::mcp::MCP_MODERN_VERSION
+                .parse()
+                .unwrap(),
+        );
+        headers.insert("mcp-method", HeaderValue::from_static("tools/list"));
+        let crate::mcp::request_validation::McpRequestClassification::Modern(mut request) =
+            crate::mcp::request_validation::validate_mcp_post(
+                &headers,
+                &serde_json::to_vec(&body).unwrap(),
+                crate::mcp::request_validation::LegacySessionEvidence::Absent,
+                crate::mcp::request_validation::MODERN_ONLY_POLICY,
+            )
+            .unwrap()
+        else {
+            panic!("a modern request");
+        };
+        request.method = "tools/call".to_string();
+        request.params = Some(json!({"name": "item", "arguments": arguments}));
+        let client = reqwest::Client::new();
+        let prepared = client
+            .post(format!("proxy://{}", proxy.id))
+            .body("{}")
+            .build()
+            .unwrap();
+        let progress = crate::mcp_proxies::handlers::TransitCallProgress::default();
+        let answered = crate::mcp_proxies::handlers::handle_modern_surface_http_request(
+            &proxy,
+            &surface,
+            &request,
+            prepared,
+            &client,
+            crate::mcp::request_validation::MODERN_ONLY_POLICY,
+            None,
+            Some(&progress),
+        )
+        .await;
+        (answered, progress)
+    }
+
+    #[tokio::test]
+    async fn a_tool_call_the_owned_mcp_proxy_refuses_before_sending_gives_back_the_payment_only() {
+        use crate::identity::ssi::vp_replay::{VpRefusal, fresh_presented};
+
+        let backend =
+            crate::component_tests::helpers::MockServer::start_with_response(json!({"value": "kept"}).to_string())
+                .await;
+        let gateway = unique("gw-owned-mcp-refused");
+        let gate = paid_gate();
+        install_test_transport(&gateway, gate.clone());
+        let surface = mcp_surface(&gateway, json!({"require_all": true}));
+        let fabric = no_fabric();
+        let presented = fresh_presented("did:example:agent");
+        let _admitted = admit_presentation(&presented)
+            .await
+            .expect("a first use");
+        let proof = unique("proof");
+        let paid = read(&surface, &x402_headers(&proof), &tool_call("item", json!({})));
+        let receipt = dispatched(&paid, call(&surface, &fabric)).await;
+
+        let (answered, progress) = owned_modern_tool_call(backend.url(), json!({})).await;
+
+        let refused = answered.expect_err("arguments the tool's schema refuses are refused");
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+        assert_eq!(refused.message, "Invalid tool arguments");
+        assert!(!progress.sent(), "nothing went out");
+        assert!(
+            backend
+                .last_request_rx
+                .borrow()
+                .is_none(),
+            "the REST API was not called"
+        );
+        crate::proxy::handler::revoke_unsent(&progress, Some(&receipt));
+
+        assert_eq!(
+            admit_presentation(&presented)
+                .await
+                .err(),
+            Some(VpRefusal::Duplicate),
+            "the presentation stays used"
+        );
+        let again = read(&surface, &x402_headers(&proof), &tool_call("item", json!({})));
+        assert_eq!(again.key, paid.key, "a retry keeps the idempotency key");
+        assert!(
+            matches!(charge(&again, call(&surface, &fabric)).await, GateOutcome::Paid(_)),
+            "the payment credential can pay for the retry"
+        );
+        assert_eq!(gate.calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_tool_call_the_owned_mcp_proxy_sent_keeps_the_payment_and_the_presentation_used() {
+        use crate::identity::ssi::vp_replay::{VpRefusal, fresh_presented};
+
+        let backend =
+            crate::component_tests::helpers::MockServer::start_with_response(json!({"value": "kept"}).to_string())
+                .await;
+        let gateway = unique("gw-owned-mcp-sent");
+        let gate = paid_gate().challenging(&[("payment-required", "eyJ4IjoxfQ==")], json!({"accepts": []}));
+        install_test_transport(&gateway, gate);
+        let surface = mcp_surface(&gateway, json!({"require_all": true}));
+        let fabric = no_fabric();
+        let presented = fresh_presented("did:example:agent");
+        let _admitted = admit_presentation(&presented)
+            .await
+            .expect("a first use");
+        let proof = unique("proof");
+        let paid = read(&surface, &x402_headers(&proof), &tool_call("item", json!({"id": "1"})));
+        let GateOutcome::Paid(first) = charge(&paid, call(&surface, &fabric)).await else {
+            panic!("the call is paid");
+        };
+        let receipt = first.receipt;
+        receipt.commit().await;
+
+        let (answered, progress) = owned_modern_tool_call(backend.url(), json!({"id": "1"})).await;
+
+        assert!(answered.is_ok(), "the call is answered");
+        assert!(progress.sent(), "the call went out");
+        assert!(
+            backend
+                .last_request_rx
+                .borrow()
+                .is_some(),
+            "the REST API was called"
+        );
+        crate::proxy::handler::revoke_unsent(&progress, Some(&receipt));
+
+        assert_eq!(
+            admit_presentation(&presented)
+                .await
+                .err(),
+            Some(VpRefusal::Duplicate)
+        );
+        let again = read(&surface, &x402_headers(&proof), &tool_call("item", json!({"id": "1"})));
+        assert!(
+            matches!(charge(&again, call(&surface, &fabric)).await, GateOutcome::Answered(_)),
+            "the credential that paid for a call the Target received is not accepted again"
         );
     }
 

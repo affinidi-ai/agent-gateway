@@ -387,7 +387,12 @@ output modes; `compatibility` is not a security bypass.
 
 Presented MCP binding and credential VPs are verified once at admission, before
 forwarding, using the existing signature, credential lifetime, holder/subject,
-and issuer checks. The extraction audit is emitted at that admission boundary,
+and issuer checks. A VP's proof `domain` must also name this gateway: an origin of
+the Access Point's inbound `external_urls`, or the receiving Connection Point DID on
+Fabric receive, whatever issuer signed it, and a missing, foreign or label `domain` is refused
+with `422` before forwarding. Each VP is claimed once, before payment and forwarding, and one
+already used, or in a proof format that cannot be keyed, is refused with `422` (see
+[Identity presentation receiver and single use](SOURCE_AUTH.md#identity-presentation-receiver-and-single-use)). The extraction audit is emitted at that admission boundary,
 not again when a later stage consumes the verified context. An outer `did` must agree with the verified holder. Missing
 or invalid proof is rejected with the existing HTTP `422` identity-problem
 response, never forwarded as gateway-issued identity. On Fabric receive, the
@@ -395,7 +400,9 @@ issuer must be one of the sending connection's issuers: the paired gateway's
 attested issuer DID or an issuer DID the operator trusts for that connection
 (see "Peer issuer DIDs" in `AGENTS.md`); a caller-supplied HTTP header is not a
 substitute.
-The verified context is reused so a challenge is not consumed twice.
+A request that verifies the same VP twice makes one claim. An MCP Transit Point verifies no
+caller VP: it is not the VP's receiver, so it passes the VP on to an http(s) destination for that
+destination to verify, and removes it before a `fabric://` hop.
 
 Extracting declaration data for policy is not cryptographic verification.
 Verified identity provenance remains separate. Configured raw identity payloads

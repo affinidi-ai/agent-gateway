@@ -1,6 +1,6 @@
 Feature: Identity bindings are audited
   The gateway that receives a request over fabric checks the identity
-  presentation the sending gateway attached when a surface policy relies on it.
+  presentation the sending gateway attached to every A2A request.
   The VP Audit Log records a presentation it can rely on, and records why when
   it cannot.
 
@@ -29,7 +29,7 @@ Feature: Identity bindings are audited
     And managed agent "bravo" did not receive a forwarded message
     And the VP Audit Log of gateway 2 records a failed identity binding because "no identity presentation was sent"
 
-  Scenario: A replayed identity presentation is recorded as a failed identity binding
+  Scenario: A copied identity presentation is not passed on and is recorded as a failed identity binding
     Given a fabric with 3 gateways
     And gateway 2 has an A2A surface "alpha" targeting managed agent "bravo"
     And gateway 1 has an A2A surface "charlie" targeting managed agent "delta"
@@ -43,4 +43,4 @@ Feature: Identity bindings are audited
     When managed agent "foxtrot" sends an A2A message/send request through Transit Point "tr2"
     Then the response status is 403
     And managed agent "bravo" did not receive a forwarded message
-    And the VP Audit Log of gateway 2 records a failed identity binding because "its identity presentation failed verification"
+    And the VP Audit Log of gateway 2 records a failed identity binding because "no identity presentation was sent"

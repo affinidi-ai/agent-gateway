@@ -377,6 +377,8 @@ Network topology and the surfaces served. The largest configuration file; the ex
 | `payment_gate` | `breaker_failures` (default `5`, 1 to 1000) consecutive failed calls to one agent-pay gateway open its circuit breaker for `breaker_open_secs` (default `30`, 1 to 3600); the gate then answers `503` at once. Read at startup. Opening and closing are logged and counted (see [`OBSERVABILITY.md`](OBSERVABILITY.md#settlement-breaker-and-ledger-metrics)). |
 | `payment_ledger` | `retention_days` (default `7`, 1 to 400): how long the payments ledger keeps its hourly segments. `max_size_mb` (default `2048`, 16 to 1,048,576): the oldest segments are deleted early while the ledger is larger. Neither deletes a segment holding a payment still awaiting capture or void. Read at startup; a value out of range is clamped and logged as a warning. See [Taking the payment](#taking-the-payment). |
 | `single_use_store` | Where single-use records are kept: `{"backend":"disk"}` (the default) or `{"backend":"dynamodb","table":"<name>"}`. Read at startup. See [Single-use store](#single-use-store). |
+| `presentation_replay` | The agent presentation replay record's limits on this node: `max_records` (default `250000`, 10,000 to 5,000,000) and `max_per_caller` (default `25000`, 1 to a tenth of `max_records`) within 420 seconds. Read at startup; a value out of range or an unknown key stops the gateway from starting. See [Single-use store](#single-use-store). |
+| `presentation_replay_store` | Where the proofs of admitted agent presentations are recorded: `{"backend":"single_use"}` (the default) follows `single_use_store`: on disk unless that names DynamoDB, `{"backend":"dynamodb","table":"<name>"}` a DynamoDB table of their own, as `sts.mcp_replay` does. Read at startup; a table name that is not 3 to 255 letters, digits, `_`, `-` or `.` stops the gateway from starting. See [Single-use store](#single-use-store). |
 | `client_ip` | `trusted_proxies`: proxy CIDRs whose `X-Forwarded-For` gives the client IP for the SAML, OIDC and CLI login limits and the STS token endpoint throttle, and whose `X-Forwarded-Host` and `X-Forwarded-Proto` (or `Forwarded` `host` and `proto`) STS discovery may use when no inbound `external_urls` is set (default empty, so the TCP peer is the client and forwarded headers are ignored). Behind a load balancer, list it here: until then every caller it forwards counts as one client for these limits. A listed proxy that passes a caller's own `X-Forwarded-Host`, `X-Forwarded-Proto` or `Forwarded` through unchanged lets that caller choose the URLs STS discovery advertises, so have it set or strip them, or set inbound `external_urls`. Each listed proxy must append the address it saw to `X-Forwarded-For` or overwrite it; `Forwarded` is read only when `X-Forwarded-For` is absent. Separate from `tls.client_auth.trusted_proxies`. |
 | `facilitator_mode` | x402 facilitator behaviour. `facilitator_via_fabric`, `facilitator_via_http` and `enable_test_endpoints` are ignored, and a warning is logged when any is set: a peer's fabric x402 verify and settle requests are refused with `facilitator_disabled`, and `/api/x402/*` and the x402 test endpoints are not served. x402 transactions already in the transaction store are kept as they are and do not settle. |
 | `cors` | Exact origins whose pages may call the gateway from a browser: the dashboard, and any surface. Read once, at startup. A surface can allow more origins for itself alone with `browser_origins` (see [Browser origins of a surface](#browser-origins-of-a-surface)). |
@@ -396,6 +398,12 @@ storage unencrypted.
 
 One listener can serve several Access Points, and one transit listener several Transit
 Points. A request is matched to its surface by route.
+
+An inbound listener's `external_urls` are also the receivers of the agent presentations sent to its
+Access Points: a presentation's proof `domain` must name the origin of one of them. Keep them
+complete, with every URL senders use, including one a proxy or load balancer in front of the gateway
+changes. With none listed, every presentation is refused (see [Identity presentation receiver and
+single use](SOURCE_AUTH.md#identity-presentation-receiver-and-single-use)).
 
 An outbound listener's `bind_address` and `external_urls` also decide whether its Transit
 Points are reachable from other hosts: a bind address other than loopback, or an external URL
@@ -481,7 +489,8 @@ longer than 256 bytes with `400`, so no challenge holds a larger one.
 Some things the gateway accepts must be accepted once only: a redeemed ID-JAG (by its issuer
 and `jti`, until its `exp`), an ID-JAG redeemed through `sts.mcp_issuer` when
 `sts.mcp_replay` is `embedded`, a processed Fabric envelope (by sender and message id, until
-the envelope expires), and the receipt of a voided payment authorization, so continuation
+the envelope expires), the proof of an admitted agent presentation (until its record expires, unless
+`presentation_replay_store` names a table of its own), and the receipt of a voided payment authorization, so continuation
 evidence recorded from it pays for no later round (for the longest an MCP continuation
 lives). The gateway records each in the single-use store, which `single_use_store` selects:
 
@@ -507,6 +516,38 @@ Every node also keeps the records it has seen in memory, so a duplicate is refus
 backend call. A record the store cannot write fails closed: the ID-JAG is not redeemed
 (`server_error`), and the Fabric envelope is refused (a `forward-request` is answered `503`).
 Voided payment evidence the store cannot read is treated as voided.
+
+The proofs of admitted agent presentations are recorded in this store too (the `agent-presentation`
+namespace, kept until the record expires), so a restart, and with `dynamodb` every node, refuses a
+copy (see [Identity presentation receiver and single
+use](SOURCE_AUTH.md#identity-presentation-receiver-and-single-use)). A proof the store cannot
+record is refused with `503`, and while a disk store does not hold its journals every claim is
+refused with `503`. Every admitted presentation costs one write (a journal append and sync on
+disk, a conditional put on DynamoDB under the `SingleUseAgentPresentation` item type, so the
+table needs `PutItem` and `DeleteItem` and `expires_at` as its TTL attribute), and a release
+forgets the proof in the background: the releasing node waits for it before accepting a resend,
+another node on `dynamodb` can still refuse a resend sent at once as a replay, and if the forget
+fails (logged) the proof stays recorded until its record expires, at most 540 seconds. `presentation_replay_store` gives the proofs a table of their own,
+for a separate capacity or IAM boundary. Their limits are counted per node and set by `presentation_replay`, read at startup:
+`max_records` (default 250,000, 10,000 to 5,000,000) records in total, of which a fifth is
+reserved for Access Points and a tenth each for Fabric requests, Fabric answers and the token
+exchange, the rest shared, and `max_per_caller` (default 25,000, 1 to a tenth of `max_records`)
+per authenticated caller (on each surface at an Access Point; the paired gateway on Fabric, its
+requests and its answers each counted apart; one shared count per flow for callers without one,
+node-wide on Fabric and the token exchange) within 420 seconds. At an Access Point, callers
+without an authenticated identity share one count per surface of the smaller of
+`max_per_caller` and `max_records / 100` (2,500 by default, `429` past it), and their records on
+all surfaces together are capped at `max_records / 10` (25,000 by default, half the Access Point
+reservation, `503` `limit_total` past it), which never takes room from the shared part. A value
+out of range, or an unknown key, stops the gateway from starting. Raise `max_per_caller` for a
+paired gateway whose requests or answers carry more than about 60 presentation proofs a second,
+and raise `max_records` with it (at least 10 × `max_per_caller`): an answer over it is refused
+with `502` after the Target acted. A
+flow past its reservation is admitted while the total has room beside the other flows' unused
+reservations (see [Identity presentation receiver and single
+use](SOURCE_AUTH.md#identity-presentation-receiver-and-single-use)). A restart keeps the proofs,
+and with the `dynamodb` backend, in `single_use_store` or in `presentation_replay_store`, so does
+every active node.
 
 ### Log redaction
 
@@ -1363,8 +1404,10 @@ only facts about the caller that agent-pay receives:
   surface id, the payment surface id, a digest of the request and the credential, each followed by
   a newline except the credential. The digest covers the HTTP method, the path and query as
   received, the surface variant and the body without any credential. A JSON-RPC body counts only
-  through its `method` and `params`, with object keys in sorted order, so a retry under a new
-  JSON-RPC `id` is the same request while another tool, other arguments or another path is not;
+  through its `method` and `params`, with object keys in sorted order and without the caller's
+  identity binding and identity credential (in MCP `_meta` or A2A message `metadata`), so a retry
+  under a new JSON-RPC `id`, or with a newly signed agent presentation, is the same request while
+  another tool, other arguments or another path is not;
   any other body counts as its bytes. `thid` (the egress trace id) and `trace_context` (the
   `traceparent`) complete it. The audit trail, the ledger and the credentials this gateway issues
   carry its own trace id, never the egress one.

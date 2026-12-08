@@ -186,8 +186,8 @@ pub fn verify_issuer_attestation_with_document(
 #[cfg(test)]
 mod attestation_identity_tests {
     use super::*;
-    use crate::identity::test_helpers::{MockIdentityStore, MockVpChallengeStore};
-    use crate::identity::{IdentityStore, VpChallengeStore};
+    use crate::identity::IdentityStore;
+    use crate::identity::test_helpers::MockIdentityStore;
     use crate::vta::context_signer::ContextSigner;
     use std::sync::Arc;
 
@@ -217,8 +217,7 @@ mod attestation_identity_tests {
             .expect("resolver");
         let dir = tempfile::tempdir().expect("tempdir");
         let identity_store = Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>;
-        let vp_challenge_store = Arc::new(MockVpChallengeStore::new()) as Arc<dyn VpChallengeStore>;
-        let issuer = VCIssuer::new(dir.path(), "example.com", identity_store, vp_challenge_store, None, None)
+        let issuer = VCIssuer::new(dir.path(), "example.com", identity_store, None, None)
             .await
             .expect("issuer");
         (dir, issuer)

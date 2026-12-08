@@ -1298,9 +1298,7 @@ mod tests {
     use super::{connection_auth_did_response, issuer_did_response};
     use crate::identity::FilesystemIdentityStore;
     use crate::identity::didwebvh::types::{LogEntry, LogParameters};
-    use crate::identity::{
-        IdentityStore, VpChallengeStore, vc_issuer::VCIssuer, vp_challenge_store::FilesystemVpChallengeStore,
-    };
+    use crate::identity::{IdentityStore, vc_issuer::VCIssuer};
     use std::sync::Arc;
 
     /// Build a VCIssuer with real filesystem stores in `base_dir`.
@@ -1313,12 +1311,7 @@ mod tests {
                 .await
                 .unwrap(),
         ) as Arc<dyn IdentityStore>;
-        let vp_store = Arc::new(
-            FilesystemVpChallengeStore::new(base_dir.join("vp_challenges"))
-                .await
-                .unwrap(),
-        ) as Arc<dyn VpChallengeStore>;
-        VCIssuer::new(base_dir.join("issuer"), "proxy.example.com", id_store, vp_store, None, None)
+        VCIssuer::new(base_dir.join("issuer"), "proxy.example.com", id_store, None, None)
             .await
             .unwrap()
     }

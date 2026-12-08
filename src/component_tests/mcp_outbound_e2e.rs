@@ -266,15 +266,8 @@ async fn outbound_mcp_canonical_metadata_and_modern_rejection() {
         calls
     );
 
-    for metadata in
-        [json!({"io.affinidi.fabric/agent-identity-credential": {"did": "did:example:unverified"}}), json!(null)]
-    {
-        let expected = if metadata.is_null() {
-            400
-        } else {
-            422
-        };
-        let response = reqwest::Client::new()
+    let send_with_metadata = |metadata: serde_json::Value| {
+        reqwest::Client::new()
             .post(format!(
                 "{}/outbound/smoke/target",
                 harness
@@ -282,21 +275,36 @@ async fn outbound_mcp_canonical_metadata_and_modern_rejection() {
                     .as_ref()
                     .unwrap()
             ))
-            .json(
-                &json!({"jsonrpc": "2.0", "id": "bad-transit", "method": "tools/list", "params": {"_meta": metadata}}),
-            )
+            .json(&json!({"jsonrpc": "2.0", "id": "transit", "method": "tools/list", "params": {"_meta": metadata}}))
             .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), expected);
-        assert_eq!(
-            harness
-                .mock
-                .request_count
-                .load(std::sync::atomic::Ordering::SeqCst),
-            calls
-        );
-    }
+    };
+    let request_count = || {
+        harness
+            .mock
+            .request_count
+            .load(std::sync::atomic::Ordering::SeqCst)
+    };
+
+    let malformed = send_with_metadata(json!(null))
+        .await
+        .unwrap();
+    assert_eq!(malformed.status(), 400);
+    assert_eq!(request_count(), calls, "malformed metadata is refused before the MCP server is called");
+
+    let presentation = json!({"did": "did:example:unverified"});
+    let unchecked = send_with_metadata(json!({"io.affinidi.fabric/agent-identity-credential": presentation}))
+        .await
+        .unwrap();
+    assert_eq!(unchecked.status(), 200, "a Transit Point does not check its managed agent's presentation");
+    assert_eq!(request_count(), calls + 1);
+    let received = harness
+        .mock
+        .last_request_rx
+        .borrow()
+        .clone()
+        .unwrap();
+    let forwarded: serde_json::Value = serde_json::from_str(&received.body).unwrap();
+    assert_eq!(forwarded["params"]["_meta"]["io.affinidi.fabric/agent-identity-credential"], presentation);
 }
 
 // ── meta target ───────────────────────────────────────────────────────────────

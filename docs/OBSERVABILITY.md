@@ -527,6 +527,38 @@ counted, except when the gateway dropped the signer's cached document to fetch i
 relationship; an `unresolvable` one, a DID host the gateway cannot reach. See
 [Peer issuer DIDs](FABRIC.md#peer-issuer-dids).
 
+## Presentation refusal metrics
+
+`agent_gateway_vp_presentation_refused_total{flow,reason}` is a Prometheus counter incremented once
+for each agent presentation refused. `flow` is where: `access_point`, `fabric_request`,
+`fabric_answer` or `sts` (the token exchange). `reason` is why: `replay` (already used),
+`domain_missing`, `domain_wrong` (another receiver, or a `domain` that is not a DID or an http(s)
+origin), `domain_label` (a reserved `urn:agent-gateway:label:` value or `urn:affinidi:audit-only`), `lifetime`,
+`store_unavailable`, `limit_total`, `limit_caller` (the authenticated caller, or the count callers
+without one share, is over its limit) or `suite` (a proof format
+whose signature can be encoded another way). `fabric_request` counts `replay`, `domain_*`, `store_unavailable`,
+`limit_total`, `limit_caller` and `suite`, and `lifetime` for an identity binding or identity
+credential presentation, once per presentation; on a request gateway policy refuses, only the
+presentation the caller identity stage checked (the identity credential presentation when the
+message's `extensions` names it, otherwise the identity binding presentation it names). At an Access Point a `lifetime` count is a presentation that
+failed verification. An MCP Access Point refuses it with `422` and a `request_rejected` record; an
+A2A or AP2 request goes on without a caller identity. On `fabric_answer` every
+count is an answer refused with `502`, a trusted answer for `domain_*`. Every count on
+`access_point` or `fabric_request` other than `lifetime`, a `lifetime` count on an MCP Access Point,
+and a `replay` on `fabric_answer`, is also
+a `request_rejected` record (reason `extension_rejected`) in the audit log; the other `fabric_answer`
+counts are `identity_binding_failed` records (`invalid`); the token exchange logs them only. See
+[Identity presentation receiver and single use](SOURCE_AUTH.md#identity-presentation-receiver-and-single-use).
+
+`agent_gateway_vp_proof_records` is a gauge of the presentation proof records this node holds,
+updated on every claim and release and every 60 seconds as expired records are dropped. It counts
+every flow together. The total limit is `presentation_replay.max_records` (250,000 by default),
+with a part reserved for each flow (a fifth for `access_point`, a tenth each for `fabric_request`,
+`fabric_answer` and `sts`) and the rest shared.
+A flow past its reservation is refused as `limit_total` once the total has no room beside the
+other flows' unused reservations. The limits and this gauge are per node: another active node
+counts only the proofs it recorded itself, though the proofs themselves are in the single-use store.
+
 ## Credential policy report
 
 At startup and on every configuration reload (including the reload that follows a surface
@@ -664,10 +696,26 @@ surface's id (see
 event names the Target (`target_endpoint`), `protocol` and `mcp_tool_name`. A
 `vp_injected` record of a Fabric request also carries `via_fabric: true`, with the DID of the
 agent its presentation is for as `agent_did`. `vp_injected` also records a presentation a gateway
-received over Fabric and verified: on the request, detail `request_path_fabric_received`, and on
-the answer to a `fabric://` Target or to a Transit Point whose destination is `fabric://`, detail
-`response_path_fabric_received`, whose `target_endpoint` is that Target or destination (see
-[`FABRIC.md`](FABRIC.md#peer-issuer-dids)).
+received over Fabric and verified: on the request, detail `request_path_fabric_received`, written
+only once the request is admitted (a replayed copy, a policy deny or another refusal before
+admission leaves none, though its `identity_binding_verified` record is still written), and on
+the answer to a `fabric://` Target or Transit Point destination, detail
+`response_path_fabric_received`, naming as `target_endpoint` and `protocol` the `fabric://`
+route that answered and the protocol it answered in (see
+[`FABRIC.md`](FABRIC.md#peer-issuer-dids)). A presentation signed for the Target is recorded as
+`vp_injected` only once a request carrying it may have reached the Target: for an HTTP Target,
+once an attempt got past the connection (a refused connection records nothing); for the owned MCP
+proxy, when the call runs, even if its backend then refuses the connection; and for a `fabric://`
+Target, once the message was handed to the mediator or the stream was dispatched. A
+request to the Target that is retried carries a newly signed presentation on each attempt and
+records one `vp_injected`, with the same detail as the first, for each attempt that may have
+reached the Target. A retry whose presentation cannot be signed is not sent. A request refused
+before it is sent (its own presentation not admitted, its payment refused, the circuit breaker
+already open, or on a Fabric send its Target authentication refused) writes no `vp_injected`
+record for the presentation signed for it, and its per-binding records are written without one.
+A Transit Point records `vp_injected` once its destination has answered the forwarded request, so a
+request its Trust Check, policy or tool gating refused, or that never went out, has no record; a
+request sent but never answered has none either, as on the Access Point's SSE fallback.
 
 **File size.** The VP Audit Log is rotated: once the live file reaches
 `[audit] vp_audit_log_max_bytes` (8 MiB by default) it is renamed to the next free position,
@@ -1062,9 +1110,9 @@ Reasons are fixed codes; no record carries a credential, token or validator mess
   gateway faults (a failed egress check task) are not recorded.
 - `identity_binding_verified` and `identity_binding_failed`: the outcome of checking the identity
   presentation (identity binding VP) a request carries, recorded wherever the gateway checks one:
-  A2A requests on the direct path, MCP requests at admission, Transit Point MCP requests, on
-  the fabric receive path when a surface policy relies on the presentation, and on the answer to a
-  `fabric://` Target. These record that a received presentation was checked; `vp_injected` records
+  A2A requests on the direct path, MCP requests at admission, every A2A request on the fabric
+  receive path, and the answer to a `fabric://` Target. A Transit Point checks no caller
+  presentation and records neither. These record that a received presentation was checked; `vp_injected` records
   the gateway creating one, or the presentation itself once a received one verified.
   - `identity_binding_verified`: the presentation verified and a trust anchor vouches for its
     issuer. Carries `agent_did`, `issuer_gateway` and the caller-context `assurance`; the record

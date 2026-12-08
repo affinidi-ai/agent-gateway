@@ -4,3 +4,4 @@ pub mod did_utils;
 pub mod vc_issuer;
 pub mod verifier;
 pub mod vp_issuer;
+pub mod vp_replay;

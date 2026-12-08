@@ -900,6 +900,29 @@ pub(crate) mod tests {
                 ..Self::default()
             })
         }
+
+        /// The action asked for each settlement, once `count` were asked for
+        /// or five seconds passed.
+        pub(crate) async fn actions_once(
+            &self,
+            count: usize,
+        ) -> Vec<SettleAction> {
+            let actions = || {
+                self.settled
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(_, action, _)| *action)
+                    .collect::<Vec<_>>()
+            };
+            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                while actions().len() < count {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            actions()
+        }
     }
 
     #[async_trait::async_trait]

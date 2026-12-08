@@ -76,7 +76,25 @@ VP (`urn:affinidi:params:oauth:token-type:vp`).
   `urn:affinidi:audit-only` (see
   [Who an identity presentation is for](SOURCE_AUTH.md#who-an-identity-presentation-is-for)),
   and the exchanged token's subject becomes the cryptographically-proven
-  credential-subject DID. Each proof in the VP must be signed with a key its
+  credential-subject DID. The VP's proof `domain` must name this gateway: its DID, the `id` of
+  its stored DID document, or one of the DIDs or http(s) origins that document also names it by
+  (`alsoKnownAs`); a
+  missing, empty, reserved-label (`urn:affinidi:audit-only` included) or other `domain` is
+  `invalid_grant`. Any other verification failure is `invalid_grant` ("VP subject_token could not
+  be verified"), its reason logged, not sent. A VP whose proof is in a format whose
+  signature can be encoded another way is `invalid_grant` too, counted as `suite`; the accepted
+  formats are listed under
+  [Identity presentation receiver and single use](SOURCE_AUTH.md#identity-presentation-receiver-and-single-use).
+  A VP is accepted once: a repeat is
+  `invalid_grant` ("VP subject_token was already used"), a client over its limit
+  (`presentation_replay.max_per_caller` VP proofs within 420 seconds, 25,000 by default) or a gateway
+  that cannot record the VP gets `temporarily_unavailable` (`429` or `503`, with `Retry-After`:
+  420 seconds for the client limit, 540 when the record has no room for the token exchange (past
+  its reservation, a tenth of the total, with no shared room left), 5 when it cannot record), and
+  the refusals are
+  logged and counted only (see
+  [Identity presentation receiver and single use](SOURCE_AUTH.md#identity-presentation-receiver-and-single-use)).
+  Each proof in the VP must be signed with a key its
   signer's DID document lists under the proof's purpose (`assertionMethod` for a
   credential, `assertionMethod` or `authentication` for the presentation); a VP
   that breaks this is refused like one with a bad signature (see
@@ -299,7 +317,8 @@ Per-connection controls:
 - `allowed_subject_token_types` — matched against the declared
   `subject_token_type`, except that an ID-JAG-typed token counts as `id-jag`.
 - `allowed_subject_audiences` — opt-in; when non-empty, a JWT subject token's
-  `aud` must include one, else `invalid_grant`. VP subjects are exempt.
+  `aud` must include one, else `invalid_grant`. VP subjects are exempt: a VP's proof `domain`
+  must name this gateway instead.
 - `max_ttl_secs`
 - `issue_id_jag`
 - `allow_impersonation`
@@ -343,8 +362,9 @@ and, while that many are active, refuse a new IP until a slot frees up.
 
 One `agent_gateway_sts_token_exchange_total{grant,result}` Prometheus counter per
 issuance (`grant ∈ token_exchange|jwt_bearer|other`; `result = denied` for any
-client-side rejection — bad client, target/scope/grant denial — and `error` only
-for a server fault; `track_sts_token_exchange`, which also observes the
+client-side rejection — bad client, target/scope/grant denial, a client over its
+limit (`429`) — and `error` for a server fault or a gateway-side unavailability
+(`503`, such as a replay record that cannot record); `track_sts_token_exchange`, which also observes the
 `agent_gateway_sts_token_exchange_duration_seconds{grant}` latency histogram)
 plus one structured `sts_audit` event per mint (`emit_issuance_audit`: client,
 subject, audience, issued token type, scope, actor, jti). A `server_error`

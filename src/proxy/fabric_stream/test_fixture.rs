@@ -129,7 +129,14 @@ impl OpenFixture {
                 extra: serde_json::Value::Null,
             },
         )
-        .with_context("agent_surface_storage_path", serde_json::json!(self.surfaces_path));
+        .with_context("agent_surface_storage_path", serde_json::json!(self.surfaces_path))
+        .with_context(
+            crate::gateways::connection_points::message_processor::CONNECTION_POINT_DID_CONTEXT_KEY,
+            serde_json::json!(
+                self.connection
+                    .connection_point_did
+            ),
+        );
         self.listener
             .stamp(&mut message);
         message

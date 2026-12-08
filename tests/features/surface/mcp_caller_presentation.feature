@@ -1,0 +1,35 @@
+Feature: MCP caller presentation
+  A caller's presentation in the identity metadata of an MCP request must name this gateway in
+  its proof's domain, and is accepted once. One that names another receiver, names none, or
+  names a label the gateway reserves for its answers is refused, and so is one sent again,
+  before the MCP server is called.
+
+  Background:
+    Given MCP surface "alpha" targets MCP server "bravo"
+    And MCP server "bravo" supports tool invocation
+    And the caller's DID document lists its key for assertions
+
+  Scenario: An MCP request carrying a presentation the gateway already accepted is refused
+    Given the gateway has accepted an MCP tool call with a presentation of a credential the caller issued itself
+    When the caller sends that presentation again in an MCP tool call
+    Then the response status is 422
+    And the response says only that the MCP identity presentation is invalid
+    And MCP server "bravo" received exactly 1 request
+
+  Scenario: An MCP request whose presentation names another gateway is refused
+    When the caller sends an MCP tool call with a presentation that names another gateway
+    Then the response status is 422
+    And the response says only that the MCP identity presentation is invalid
+    And MCP server "bravo" was not called
+
+  Scenario: An MCP request whose presentation names no receiver is refused
+    When the caller sends an MCP tool call with a presentation that names no receiver
+    Then the response status is 422
+    And the response says only that the MCP identity presentation is invalid
+    And MCP server "bravo" was not called
+
+  Scenario: An MCP request whose presentation names a reserved label is refused
+    When the caller sends an MCP tool call with a presentation that names a label the gateway reserves for its answers
+    Then the response status is 422
+    And the response says only that the MCP identity presentation is invalid
+    And MCP server "bravo" was not called

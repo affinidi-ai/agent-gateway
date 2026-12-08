@@ -53,7 +53,7 @@ pub(super) async fn ran_in_child(variable: &str) -> bool {
         .await
         .unwrap();
     assert!(
-        output.status.success(),
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed;"),
         "isolated {test_name} failed:\n{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
@@ -219,6 +219,10 @@ pub(super) fn forward_request(
         },
     )
     .with_context("agent_surface_storage_path", json!(root.join("agent_surfaces")))
+    .with_context(
+        crate::gateways::connection_points::message_processor::CONNECTION_POINT_DID_CONTEXT_KEY,
+        json!("did:web:receiver.example"),
+    )
 }
 
 /// The forward-response for `message`, dispatched as the listener dispatches a
@@ -533,7 +537,9 @@ async fn a_fabric_request_with_no_known_receiving_connection_point_is_refused() 
     let headers = json!({ "content-type": "application/json", "x-api-key": CALLER_KEY });
 
     let mut unaddressed = forward_request(root.path(), headers.clone(), a2a_body());
-    unaddressed.to_dids.clear();
+    unaddressed
+        .context
+        .remove(crate::gateways::connection_points::message_processor::CONNECTION_POINT_DID_CONTEXT_KEY);
     let response = forward_response(&unaddressed).await;
     assert_eq!(response["status"], 403, "{response}");
     assert!(target.received().is_empty(), "a refused request never reaches the Target");
@@ -1827,6 +1833,90 @@ async fn a_legacy_sse_session_endpoint_outside_the_base_path_gets_no_credential_
             }
         }
     }
+}
+
+/// A paid legacy MCP request carrying a credential the sender delegated, on a kept Legacy SSE
+/// session whose endpoint is outside the Target base path, is refused without being posted:
+/// the held payment is voided and the payment credential given back, and the caller's
+/// presentation stays used, so a resend of it is refused before it is charged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paid_request_refused_on_a_kept_legacy_sse_session_outside_the_base_path_gives_its_payment_back_only() {
+    if ran_in_child("ATG_FABRIC_RECEIVE_LEGACY_SSE_GIVE_BACK_CHILD").await {
+        return;
+    }
+    let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("did:web:receiver.example").await;
+    let server = crate::proxy::handler::legacy_sse_fallback_tests::legacy_server("/other-app/messages").await;
+    let mut paid = surface("mcp", &format!("{}/base", server.url), &[]);
+    paid.target.payment_policy = Some(
+        serde_json::from_value(super::mcp_receive_tests::paid_tools_through("legacy-sse-give-back-gate")).unwrap(),
+    );
+    let root = tempfile::tempdir().unwrap();
+    let strategies = Arc::new(
+        crate::jwt_bearer::storage::FileSystemJwtVerificationStrategyStore::new(root.path().join("strategies"))
+            .await
+            .unwrap(),
+    );
+    let _receiver = receiver_trusting(root.path(), &paid, strategies, vec![signed.issuer_did.clone()]).await;
+    super::init_vc_issuer(signed.issuer.clone(), None).await;
+    let (gate, settlement) =
+        super::mcp_receive_tests::holding_gate("legacy-sse-give-back-gate", std::time::Duration::ZERO);
+    let headers = json!({ "content-type": "application/json", "accept": "application/json, text/event-stream",
+        "mcp-protocol-version": crate::mcp::MCP_LEGACY_VERSION, "x-api-key": CALLER_KEY });
+
+    let opened = forward_response(&forward_request(
+        root.path(),
+        headers.clone(),
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "lookup", "arguments": {} } }),
+    ))
+    .await;
+    assert_eq!(opened["status"], 200, "a free call opens the Legacy SSE session: {opened}");
+    let posted = server.tool_calls().len();
+
+    let mut paid_headers = headers;
+    paid_headers["PAYMENT-SIGNATURE"] = json!("legacy-sse-proof");
+    let call = || {
+        let mut message = forward_request(
+            root.path(),
+            paid_headers.clone(),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "name": "paid_lookup", "arguments": {}, "_meta": {
+                    "calendar": "sender-grant",
+                    crate::config::MCP_AGENT_IDENTITY_CREDENTIAL_KEY: {
+                        "did": signed.holder_did, "verifiablePresentation": signed.presentation.to_string()
+                    }
+                }
+            } }),
+        );
+        message.message_body[crate::proxy::credential_delegation::DELEGATED_META_FIELDS] = json!(["calendar"]);
+        message
+    };
+
+    let response = forward_response(&call()).await;
+    assert_eq!(response["status"], 400, "{response}");
+    assert!(
+        response
+            .to_string()
+            .contains("target_path_refused"),
+        "{response}"
+    );
+    assert_eq!(server.tool_calls().len(), posted, "nothing is posted to the session");
+    assert_eq!(gate.calls(), 1);
+    assert_eq!(
+        settlement
+            .actions_once(1)
+            .await,
+        vec![crate::payments_ledger::SettleAction::Void],
+        "the held payment is voided"
+    );
+    assert!(
+        crate::proxy::handler::agent_pay_gate::tests::payment_claim_free(&gate.last_key()),
+        "the payment credential can pay for a retry"
+    );
+
+    let response = forward_response(&call()).await;
+    assert_eq!(response["status"], 422, "the presentation stays used: {response}");
+    assert_eq!(gate.calls(), 1, "the resend is refused before it is charged");
+    assert_eq!(server.tool_calls().len(), posted, "nothing is posted to the session");
 }
 
 /// The traffic mirror of a legacy MCP proxy tool call received over Fabric gets none of the

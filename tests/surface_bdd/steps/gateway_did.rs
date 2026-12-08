@@ -85,8 +85,7 @@ pub(crate) fn seed_gateway_did_without_assertion_multikey(vc_keys: &Path) {
         "issuer_config.json",
         json!({
             "proxy_did": LEGACY_GATEWAY_DID,
-            "signing_key": signing_key_json,
-            "is_vp_challenge_required": false
+            "signing_key": signing_key_json
         })
         .to_string(),
     );
