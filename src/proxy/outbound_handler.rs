@@ -1951,6 +1951,20 @@ fn mcp_id_before_body(ctx: &OutboundPipelineContext) -> Option<serde_json::Value
         .then_some(serde_json::Value::Null)
 }
 
+fn identity_schema_failure_message(
+    protocol: &ChannelProtocol,
+    error: &dyn std::fmt::Display,
+) -> String {
+    if *protocol == ChannelProtocol::Mcp {
+        format!(
+            "Identity schema validation failed: {error}. For MCP the identity schema describes the request _meta, \
+             so write it under the meta field (properties.agentIdentity), not at the top level"
+        )
+    } else {
+        format!("Identity schema validation failed: {error}")
+    }
+}
+
 /// [4] Agent Identity Resolution — extracts, validates, and resolves the
 /// protected agent's identity from the request body.
 ///
@@ -1970,20 +1984,6 @@ fn mcp_id_before_body(ctx: &OutboundPipelineContext) -> Option<serde_json::Value
 /// a JWT without the claim, `500` when misconfigured, with no identity carrier or
 /// a JWT caller with no VC issuer, `502` when a JWT caller's issuance fails and
 /// `503` when a store is unavailable.
-fn identity_schema_failure_message(
-    protocol: &ChannelProtocol,
-    error: &dyn std::fmt::Display,
-) -> String {
-    if *protocol == ChannelProtocol::Mcp {
-        format!(
-            "Identity schema validation failed: {error}. For MCP the identity schema describes the request _meta, \
-             so write it under the meta field (properties.agentIdentity), not at the top level"
-        )
-    } else {
-        format!("Identity schema validation failed: {error}")
-    }
-}
-
 async fn step_resolve_agent_identity(
     state: &OutboundProxyState,
     ctx: &mut OutboundPipelineContext,

@@ -27,6 +27,17 @@ Feature: Transit Point identity follows the Transit Point's protocol
     Then the response status is 200
     And MCP server "bravo" received a valid presentation from the managed agent
 
+  Scenario Outline: A request that holds no valid transit token is not given the fixed identity
+    Given Transit Point "alpha" takes the fixed identity named "Agent MCP Tools" version "1.0.0" from its transit token
+    When managed agent "example-agent" initializes MCP through Transit Point "alpha" <token>
+    Then the response status is 401
+    And MCP server "bravo" was not called
+
+    Examples:
+      | token                                         |
+      | without a transit token                       |
+      | with a transit token the gateway did not issue |
+
   Scenario: A Transit Point refuses a transit token identity while it requires no transit token
     When the operator sets Transit Point "alpha" to take a fixed identity from a transit token it does not require
     Then the admin API response status is 400

@@ -3763,6 +3763,31 @@ async fn managed_agent_initializes_mcp_through_transit_point_without_identity(
     send_mcp_request_through_transit_point_path_with_headers(world, &agent_name, &path, body, headers).await;
 }
 
+#[when(expr = "managed agent {string} initializes MCP through Transit Point {string} without a transit token")]
+async fn managed_agent_initializes_mcp_through_transit_point_without_token(
+    world: &mut SurfaceWorld,
+    agent_name: String,
+    transit_point: String,
+) {
+    let body = build_mcp_initialize_body(serde_json::json!("1"));
+    let path = transit_point_path(world, &transit_point);
+    send_mcp_request_through_transit_point_path_with_headers(world, &agent_name, &path, body, Vec::new()).await;
+}
+
+#[when(
+    expr = "managed agent {string} initializes MCP through Transit Point {string} with a transit token the gateway did not issue"
+)]
+async fn managed_agent_initializes_mcp_through_transit_point_with_foreign_token(
+    world: &mut SurfaceWorld,
+    agent_name: String,
+    transit_point: String,
+) {
+    let body = build_mcp_initialize_body(serde_json::json!("1"));
+    let path = transit_point_path(world, &transit_point);
+    let headers = vec![("x-transit-token".to_string(), "not-a-token-this-gateway-issued".to_string())];
+    send_mcp_request_through_transit_point_path_with_headers(world, &agent_name, &path, body, headers).await;
+}
+
 #[when(
     expr = "managed agent {string} invokes MCP tool {string} through Transit Point {string} with its transit token and header {string} set to {string}"
 )]
