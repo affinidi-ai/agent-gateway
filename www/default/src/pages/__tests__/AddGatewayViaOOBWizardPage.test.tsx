@@ -2,15 +2,31 @@ import React from 'react';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter, useNavigate } from 'react-router-dom';
 import AddGatewayViaOOBWizardPage from '../AddGatewayViaOOBWizardPage';
-import { apiClient } from '../../api';
+import { ApiError, apiClient } from '../../api';
+import { DID_METHODS_TIMEOUT_MS } from '../../utils/didMethods';
 
-jest.mock('../../api', () => ({ apiClient: { post: jest.fn(), get: jest.fn() } }));
+jest.mock('../../api', () => ({
+  ApiError: jest.requireActual('../../api').ApiError,
+  apiClient: { post: jest.fn(), get: jest.fn() },
+}));
 
 jest.mock(
   '../../components/gateway-add-via-oob/EnterDetailsStep',
   () =>
-    ({ onNext }: { onNext: (...args: string[]) => void }) => (
-      <button onClick={() => onNext('Partner', 'For the partner', 'peer', '')}>details</button>
+    ({
+      onNext,
+      didMethodSupport,
+      didMethodLoading,
+    }: {
+      onNext: (...args: string[]) => void;
+      didMethodSupport?: { did_host: string } | null;
+      didMethodLoading?: boolean;
+    }) => (
+      <>
+        <button onClick={() => onNext('Partner', 'For the partner', 'peer', '')}>details</button>
+        <span data-testid="stub-did-host">{didMethodSupport?.did_host ?? 'unknown'}</span>
+        <span data-testid="stub-did-loading">{String(didMethodLoading)}</span>
+      </>
     )
 );
 
@@ -62,6 +78,7 @@ const paused = {
 
 beforeEach(() => {
   post.mockReset().mockResolvedValue(paused);
+  (apiClient.get as jest.Mock).mockReset();
   mockConnectMounts.mockReset();
 });
 
@@ -123,6 +140,64 @@ test('continuing from Connections shows the DIDs at once, without testing the co
   expect(await screen.findByTestId('mediator-access-did-temporary')).toBeInTheDocument();
   expect(mockConnectMounts).not.toHaveBeenCalled();
   expect(post).not.toHaveBeenCalled();
+});
+
+test('the details step gets where the DIDs live', async () => {
+  (apiClient.get as jest.Mock).mockResolvedValue({
+    data: {
+      did_host: 'localhost:8976',
+      did_host_is_local: true,
+      did_host_is_loopback: true,
+      recommended: 'peer',
+    },
+  });
+  render(
+    <MemoryRouter>
+      <AddGatewayViaOOBWizardPage />
+    </MemoryRouter>
+  );
+
+  expect(await screen.findByText('localhost:8976')).toBeInTheDocument();
+  expect(screen.getByTestId('stub-did-loading')).toHaveTextContent('false');
+  expect(apiClient.get).toHaveBeenCalledWith('/connection-points/did-methods', {
+    timeout: DID_METHODS_TIMEOUT_MS,
+  });
+});
+
+test('the details step knows while the DID methods are still loading', async () => {
+  let answer: (value: unknown) => void = () => {};
+  (apiClient.get as jest.Mock).mockReturnValue(new Promise(resolve => (answer = resolve)));
+  render(
+    <MemoryRouter>
+      <AddGatewayViaOOBWizardPage />
+    </MemoryRouter>
+  );
+
+  expect(screen.getByTestId('stub-did-loading')).toHaveTextContent('true');
+  await act(async () => answer({ data: [] }));
+  expect(screen.getByTestId('stub-did-loading')).toHaveTextContent('false');
+  expect(screen.getByTestId('stub-did-host')).toHaveTextContent('unknown');
+});
+
+test('a DID method the mediator cannot reach shows the reason, not the DIDs to allow', async () => {
+  const message =
+    "did:web needs a public host: the mediator can't fetch it from localhost:8976 (400)";
+  post
+    .mockReset()
+    .mockRejectedValue(
+      new ApiError(
+        message,
+        400,
+        'did_method_unreachable',
+        JSON.stringify({ code: 'did_method_unreachable', message })
+      )
+    );
+  startPairing();
+
+  expect(await screen.findByRole('alert')).toHaveTextContent(message);
+  expect(screen.getByText('link')).toBeInTheDocument();
+  expect(mockConnectMounts).not.toHaveBeenCalled();
+  expect(screen.queryByTestId('mediator-access-explanation')).not.toBeInTheDocument();
 });
 
 test('a failure of the first try offers no Back to the DIDs to allow', async () => {

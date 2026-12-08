@@ -2,6 +2,8 @@
 mod bdd_support;
 #[path = "surface_bdd/steps/mod.rs"]
 mod steps;
+#[path = "surface_bdd/support.rs"]
+mod support;
 #[path = "surface_bdd/world.rs"]
 mod world;
 

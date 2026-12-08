@@ -3,7 +3,8 @@
 //! its listener connects without a live mediator socket. An installed mediator
 //! can first refuse the DID a set number of times, which the first-call retry
 //! has to ride out. An installed mediator admits every DID except those marked
-//! refused, which the mediator access check of a paused pairing reads.
+//! refused or unresolvable, which the mediator access check of a paused pairing
+//! reads.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -116,14 +117,49 @@ pub(crate) fn refuse(did: &str) {
 
 pub(crate) fn admit(did: &str) {
     refused_dids().remove(did);
+    unresolvable_dids().remove(did);
 }
 
-/// Whether an installed mediator admits `did`; `None` for any other mediator.
-pub(crate) fn admits(
+fn unresolvable_dids() -> &'static dashmap::DashSet<String> {
+    static UNRESOLVABLE: std::sync::OnceLock<dashmap::DashSet<String>> = std::sync::OnceLock::new();
+    UNRESOLVABLE.get_or_init(dashmap::DashSet::new)
+}
+
+/// Makes an installed mediator answer `did`'s authentication as a hosted mediator does
+/// when it can't fetch the DID's document: a `403` with its unpack failure.
+pub(crate) fn unresolvable(did: &str) {
+    unresolvable_dids().insert(did.to_string());
+}
+
+/// What a hosted mediator answers when it can't fetch the document of a did:webvh on
+/// localhost: a `403` carrying a DIDComm problem report, as JSON text in `message`, whose
+/// code says it can't unpack the message. The shape is a real mediator's answer.
+pub(crate) const UNRESOLVABLE_SENDER_BODY: &str = r#"{"sessionId":"","httpCode":403,"errorCode":32,"errorCodeStr":"DIDCommProblemReport","message":"{\"code\":\"e.p.message.unpack\",\"comment\":\"Failed to unpack message. Reason: {1}\",\"args\":[\"Couldn't decrypt message: authcrypt sender key binding failed: authcrypt requires the public key of sender did:webvh:QmScid:localhost%3A8451:connection-points:cp#key-2\"]}"}"#;
+
+/// How an installed mediator answers `did`'s authentication; `None` for any other
+/// mediator. A refused DID gets a plain `403`, an unresolvable one a `403` carrying
+/// [`UNRESOLVABLE_SENDER_BODY`].
+pub(crate) fn authentication(
     mediator_did: &str,
     did: &str,
-) -> Option<bool> {
-    outcomes()
-        .contains_key(mediator_did)
-        .then(|| !refused_dids().contains(did))
+) -> Option<Result<(), affinidi_messaging_sdk::errors::ATMError>> {
+    use affinidi_messaging_sdk::errors::{ATMError, HttpStatusError};
+
+    if !outcomes().contains_key(mediator_did) {
+        return None;
+    }
+    let body = if unresolvable_dids().contains(did) {
+        UNRESOLVABLE_SENDER_BODY
+    } else if refused_dids().contains(did) {
+        ""
+    } else {
+        return Some(Ok(()));
+    };
+    Some(Err(ATMError::HttpStatus(Box::new(HttpStatusError::from_parts(
+        "authentication request",
+        403,
+        None,
+        None,
+        body,
+    )))))
 }

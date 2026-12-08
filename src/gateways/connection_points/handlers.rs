@@ -716,6 +716,8 @@ pub struct CreateError {
     status: StatusCode,
     message: String,
     retry_after_secs: Option<u32>,
+    /// A structured answer, sent as JSON instead of `message`.
+    body: Option<serde_json::Value>,
 }
 
 impl From<(StatusCode, String)> for CreateError {
@@ -724,6 +726,18 @@ impl From<(StatusCode, String)> for CreateError {
             status,
             message,
             retry_after_secs: None,
+            body: None,
+        }
+    }
+}
+
+impl From<super::did_reach::DidMethodUnreachable> for CreateError {
+    fn from(refusal: super::did_reach::DidMethodUnreachable) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: refusal.message(),
+            retry_after_secs: None,
+            body: Some(refusal.to_json()),
         }
     }
 }
@@ -735,12 +749,16 @@ impl From<crate::mediators::handlers::DirectoryResolveError> for CreateError {
             status,
             message,
             retry_after_secs,
+            body: None,
         }
     }
 }
 
 impl IntoResponse for CreateError {
     fn into_response(self) -> axum::response::Response {
+        if let Some(body) = self.body {
+            return (self.status, Json(body)).into_response();
+        }
         match self.retry_after_secs {
             Some(secs) => {
                 (self.status, [(axum::http::header::RETRY_AFTER, secs.to_string())], self.message).into_response()
@@ -748,6 +766,30 @@ impl IntoResponse for CreateError {
             None => (self.status, self.message).into_response(),
         }
     }
+}
+
+/// The base endpoint of `mediator`, the DID document's service endpoint
+/// (authoritative scheme, host and port) before the `https://` URL derived from its
+/// DID, once a `did_method` DID on `did_domain` is known to be able to sign in to it.
+fn reachable_mediator_endpoint(
+    mediator: &crate::mediators::types::Mediator,
+    did_method: &ConnectionPointDidMethod,
+    did_domain: &str,
+) -> Result<String, CreateError> {
+    let endpoint = resolve_mediator_endpoint(&mediator.did, mediator.did_document.as_ref()).map_err(|e| {
+        error!("Failed to extract mediator URL: {}", e);
+        (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to extract mediator URL: {}", e))
+    })?;
+    super::did_reach::check_did_method_reach(did_method, did_domain, &[endpoint.as_str()]).map_err(|refusal| {
+        warn!(
+            did_method = refusal.did_method,
+            did_host = %refusal.did_host,
+            mediator_host = refusal.mediator_host.as_deref().unwrap_or("any"),
+            "Refusing a connection point whose DIDs the mediator can't resolve"
+        );
+        CreateError::from(refusal)
+    })?;
+    Ok(endpoint)
 }
 
 /// Create a new connection point (OOB invitation)
@@ -821,6 +863,12 @@ pub async fn create_connection_point<P: ConnectionPointStore + 'static, G: Gatew
         );
     }
 
+    let domain = &network_config.did.domain;
+    let did_method = req
+        .did_method
+        .take()
+        .unwrap_or_default();
+
     let via_directory = crate::event_hook::is_directory_mediator_id(&req.mediator_id);
     let mediator = if via_directory {
         match crate::mediators::handlers::resolve_directory_mediator(
@@ -835,6 +883,9 @@ pub async fn create_connection_point<P: ConnectionPointStore + 'static, G: Gatew
         {
             crate::mediators::handlers::DirectoryMediator::Stored(mediator) => mediator,
             crate::mediators::handlers::DirectoryMediator::Pending(pending) => {
+                // Refused before the directory mediator is stored, so a refusal leaves
+                // no mediator record behind.
+                reachable_mediator_endpoint(&pending, &did_method, domain)?;
                 crate::mediators::handlers::store_pending_directory_mediator_detached(
                     mediator_store.clone(),
                     notif_store.clone(),
@@ -881,25 +932,18 @@ pub async fn create_connection_point<P: ConnectionPointStore + 'static, G: Gatew
             .connection_points,
     );
 
+    // Before any DID is minted: a mediator elsewhere can't fetch a did:web or
+    // did:webvh document from a loopback DID domain, so such a DID could never sign
+    // in to it.
+    let mediator_url = reachable_mediator_endpoint(&mediator, &did_method, domain)?;
+
     info!("Generating unique DID for connection point '{}'", req.name);
-    let domain = &network_config.did.domain;
-
-    // Resolve the mediator's base endpoint, preferring the DID document's
-    // service endpoint (authoritative scheme/host/port) over the https:// URL
-    // derived from the DID string.
-    let mediator_url = resolve_mediator_endpoint(&mediator.did, mediator.did_document.as_ref()).map_err(|e| {
-        error!("Failed to extract mediator URL: {}", e);
-        (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to extract mediator URL: {}", e))
-    })?;
-
     let (connection_point_did, cp_secrets, did_document) = generate_connection_point_identity(
         &temp_cp_id,
         domain,
         storage_path,
         &mediator_url,
-        req.did_method
-            .as_ref()
-            .unwrap_or(&ConnectionPointDidMethod::Web),
+        &did_method,
         #[cfg(feature = "didwebvh")]
         log_storage.clone(),
         #[cfg(feature = "didwebvh")]
@@ -957,9 +1001,7 @@ pub async fn create_connection_point<P: ConnectionPointStore + 'static, G: Gatew
             domain,
             storage_path,
             &mediator_url,
-            req.did_method
-                .as_ref()
-                .unwrap_or(&ConnectionPointDidMethod::Web),
+            &did_method,
             #[cfg(feature = "didwebvh")]
             log_storage,
             #[cfg(feature = "didwebvh")]
@@ -1062,9 +1104,7 @@ pub async fn create_connection_point<P: ConnectionPointStore + 'static, G: Gatew
     connection_point.reserved_permanent = reserved_permanent;
 
     // Apply DID method preference
-    connection_point.did_method = req
-        .did_method
-        .unwrap_or_default();
+    connection_point.did_method = did_method;
 
     debug!("Creating connection point with ID: {}", connection_point.id);
 
@@ -1186,6 +1226,7 @@ pub async fn continue_connection_point<P: ConnectionPointStore + 'static, M: Med
     Extension(gateway_store): Extension<std::sync::Arc<crate::gateways::FileSystemGatewayStore>>,
     Extension(mediator_store): Extension<std::sync::Arc<M>>,
     Extension(bootstrap_config): Extension<std::sync::Arc<crate::config::BootstrapConfig>>,
+    Extension(network_config): Extension<std::sync::Arc<crate::config::NetworkConfig>>,
     Extension(listener_manager): Extension<std::sync::Arc<ConnectionPointListenerManager>>,
     Path(id): Path<String>,
     context: Option<Extension<PatTenantContext>>,
@@ -1239,7 +1280,7 @@ pub async fn continue_connection_point<P: ConnectionPointStore + 'static, M: Med
             .map_err(|e| {
                 ContinueError::Failed(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to load keys: {e}"))
             })?;
-        require_admitted(awaited, secrets, mediator.did_document.clone()).await?;
+        require_admitted(awaited, secrets, mediator.did_document.clone(), &network_config.did.domain).await?;
     }
     info!("✓ The mediator admits every DID of connection point {}", connection_point.id);
 
@@ -1325,6 +1366,11 @@ fn mediator_http_endpoint_from_document(doc: &serde_json::Value) -> Option<Strin
                 })
                 .collect(),
             serde_json::Value::String(s) => vec![s.as_str()],
+            serde_json::Value::Object(_) => endpoints
+                .get("uri")
+                .and_then(|u| u.as_str())
+                .into_iter()
+                .collect(),
             _ => Vec::new(),
         };
         for uri in uris {
@@ -2294,14 +2340,14 @@ mod tests {
 
         let served = log(cp_id).await;
         assert_eq!(served.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(served.into_body(), usize::MAX)
+        let body = axum::body::to_bytes(served.into_body(), 1024 * 1024)
             .await
             .unwrap();
         assert_eq!(body.as_ref(), b"{\"inside\":true}\n");
 
         let refused = log("../outside").await;
         assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
-        let body = axum::body::to_bytes(refused.into_body(), usize::MAX)
+        let body = axum::body::to_bytes(refused.into_body(), 1024 * 1024)
             .await
             .unwrap();
         let problem: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -3470,6 +3516,364 @@ mod tests {
         );
     }
 
+    /// What `POST /v1/connection-points` answered, and what it left behind.
+    struct CreateOutcome {
+        status: StatusCode,
+        body: serde_json::Value,
+        stored_points: usize,
+        key_files: usize,
+    }
+
+    /// Creates a paused Connection Point (no mediator call) on a gateway whose DID
+    /// domain is `did_domain`, through a stored mediator served at `mediator_endpoint`.
+    async fn create_through_mediator(
+        did_domain: &str,
+        mediator_endpoint: &str,
+        did_method: &str,
+    ) -> CreateOutcome {
+        use crate::gateways::connection_points::{ConnectionPointStore, FileSystemConnectionPointStore};
+        use crate::gateways::store::GatewayStore;
+        use crate::gateways::types::GatewayType;
+        use crate::mediators::{FileSystemMediatorStore, MediatorStore};
+        use axum::Extension;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let keys = dir.path().join("keys");
+        let gateways = Arc::new(
+            crate::gateways::FileSystemGatewayStore::new(
+                dir.path().join("gateways"),
+                Some("did:web:self.example".to_string()),
+            )
+            .await
+            .unwrap(),
+        );
+        let appliance = gateways
+            .list_all()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|gateway| gateway.gateway_type == GatewayType::SelfGateway)
+            .unwrap();
+        let points = Arc::new(
+            FileSystemConnectionPointStore::new(dir.path().join("points"))
+                .await
+                .unwrap(),
+        );
+        let mediators = Arc::new(
+            FileSystemMediatorStore::new(dir.path().join("mediators"))
+                .await
+                .unwrap(),
+        );
+        let host = url::Url::parse(mediator_endpoint)
+            .unwrap()
+            .host_str()
+            .unwrap()
+            .to_string();
+        let mediator_did = format!("did:web:{host}");
+        let mediator = crate::mediators::types::Mediator::new(
+            "Mediator".to_string(),
+            String::new(),
+            mediator_did.clone(),
+            Some(serde_json::json!({
+                "id": mediator_did,
+                "service": [{"serviceEndpoint": [{"uri": mediator_endpoint}]}],
+            })),
+        );
+        mediators
+            .create(&mediator)
+            .await
+            .unwrap();
+        let (vc_issuer, _issuer_dir) = crate::identity::test_helpers::test_vc_issuer().await;
+        let (listener_manager, _listener_dir) = crate::gateways::test_helpers::test_listener_manager(dir.path()).await;
+        let bootstrap: crate::config::BootstrapConfig = toml::from_str(&format!(
+            "backup_encryption_key = \"env://UNUSED\"\n[tls]\ncert_path = \"cert.pem\"\nkey_path = \"key.pem\"\n[storage_paths]\nconnection_points = {:?}\n",
+            keys.to_string_lossy()
+        ))
+        .unwrap();
+        let network: crate::config::NetworkConfig = serde_json::from_value(serde_json::json!({
+            "did": { "domain": did_domain },
+            "webauthn": { "rp_id": "localhost", "external_origin": "https://localhost" },
+            "integration": { "types": [], "categories": [] },
+            "listeners": [],
+            "routes": {},
+        }))
+        .unwrap();
+
+        let router = axum::Router::new()
+            .route(
+                "/v1/connection-points",
+                axum::routing::post(
+                    super::create_connection_point::<
+                        FileSystemConnectionPointStore,
+                        crate::gateways::FileSystemGatewayStore,
+                        FileSystemMediatorStore,
+                    >,
+                ),
+            )
+            .layer(Extension(points.clone()))
+            .layer(Extension(gateways))
+            .layer(Extension(mediators))
+            .layer(Extension(Arc::new(vc_issuer)))
+            .layer(Extension(Arc::new(crate::config::GatewayConfig::default_config())))
+            .layer(Extension(Arc::new(bootstrap)))
+            .layer(Extension(Arc::new(network)))
+            .layer(Extension(Arc::new(listener_manager)))
+            .layer(Extension(None::<Arc<crate::integrations::FileSystemNotificationStore>>))
+            .layer(Extension(None::<Arc<dyn crate::storage::DidLogStorage>>))
+            .layer(Extension(None::<Arc<dyn crate::identity::didwebvh::DidWebVhIdentityStore>>))
+            .layer(Extension(None::<Arc<crate::event_hook::EventHook>>))
+            .layer(Extension(None::<Arc<crate::event_hook::MediatorDirectory>>));
+        let request = serde_json::json!({
+            "gateway_id": appliance.id,
+            "mediator_id": mediator.id,
+            "name": "Local point",
+            "description": "",
+            "secret": "secret",
+            "did_method": did_method,
+            "await_mediator_access": true,
+        });
+        let response = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/connection-points")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(request.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        let stored_points = points
+            .list_all()
+            .await
+            .unwrap()
+            .len();
+        let key_files = std::fs::read_dir(&keys).map_or(0, |entries| entries.count());
+        CreateOutcome {
+            status,
+            body,
+            stored_points,
+            key_files,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_did_web_on_a_localhost_gateway_is_refused_for_a_hosted_mediator_before_anything_is_written() {
+        let refused = create_through_mediator("localhost:8451", "https://mediator.example.com", "web").await;
+
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+        assert_eq!(refused.body["code"], "did_method_unreachable");
+        assert_eq!(refused.body["did_method"], "web");
+        assert_eq!(refused.body["did_host"], "localhost:8451");
+        assert_eq!(refused.body["mediator_host"], "mediator.example.com");
+        assert_eq!(refused.stored_points, 0, "no connection point is stored");
+        assert_eq!(refused.key_files, 0, "no DID or key is written");
+    }
+
+    /// Resolvers fetch a did:web over HTTPS, and a `localhost` DID domain names the
+    /// gateway's HTTP listener, so even a local mediator can't resolve it.
+    #[tokio::test]
+    async fn a_did_web_on_a_localhost_gateway_is_refused_through_a_local_mediator() {
+        let refused = create_through_mediator("localhost:8451", "http://localhost:7037", "web").await;
+
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+        assert_eq!(refused.body["code"], "did_method_unreachable");
+        assert_eq!(refused.body["mediator_host"], serde_json::Value::Null);
+        assert_eq!(refused.stored_points, 0, "no connection point is stored");
+        assert_eq!(refused.key_files, 0, "no DID or key is written");
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn a_did_webvh_on_a_localhost_gateway_is_created_through_a_local_mediator() {
+        let created = create_through_mediator("localhost:8451", "http://localhost:7037", "webvh").await;
+
+        assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+        assert_eq!(created.body["connection_point"]["did_method"], "webvh");
+        assert_eq!(created.stored_points, 1);
+    }
+
+    #[tokio::test]
+    async fn a_did_peer_on_a_localhost_gateway_is_created_through_a_hosted_mediator() {
+        let created = create_through_mediator("localhost:8451", "https://mediator.example.com", "peer").await;
+
+        assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+        assert_eq!(created.body["connection_point"]["did_method"], "peer");
+        assert_eq!(created.stored_points, 1);
+    }
+
+    /// A mediator on the same private network may fetch the DID document, so a
+    /// private DID domain only defaults to did:peer and never refuses did:web.
+    #[tokio::test]
+    async fn a_did_web_on_a_private_gateway_is_created_through_a_hosted_mediator() {
+        let created = create_through_mediator("192.168.1.2:9000", "https://mediator.example.com", "web").await;
+
+        assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+        assert_eq!(created.body["connection_point"]["did_method"], "web");
+        assert_eq!(created.stored_points, 1);
+    }
+
+    #[tokio::test]
+    async fn a_did_web_through_a_hosted_directory_mediator_is_refused_before_its_record_is_stored() {
+        use crate::gateways::FileSystemConnectionPointStore;
+        use crate::gateways::connection_points::ConnectionPointStore;
+        use crate::gateways::store::GatewayStore;
+        use crate::gateways::types::GatewayType;
+        use crate::mediators::{FileSystemMediatorStore, MediatorStore};
+        use axum::Extension;
+        use tower::ServiceExt;
+
+        let did = "did:web:directory-reach.example";
+        crate::mediators::utils::test_documents::install(
+            did,
+            serde_json::json!({
+                "id": did,
+                "service": [{"serviceEndpoint": [{"uri": "https://mediator.example.com"}]}],
+            }),
+        );
+        let (url, _) = crate::event_hook::tests_support::serve(
+            200,
+            Box::leak(
+                serde_json::json!({"items": [{"did": did, "name": "Shared"}]})
+                    .to_string()
+                    .into_boxed_str(),
+            ),
+        )
+        .await;
+        let settings = crate::event_hook::EventHookSettings {
+            directory_url: Some(url),
+            ..crate::event_hook::EventHookSettings::default()
+        };
+        let directory = crate::event_hook::MediatorDirectory::new(&settings)
+            .await
+            .unwrap();
+        directory.entries().await;
+        let directory_id = crate::event_hook::DirectoryEntry {
+            did: did.into(),
+            name: "Shared".into(),
+        }
+        .id();
+
+        let dir = tempfile::tempdir().unwrap();
+        let keys = dir.path().join("keys");
+        let gateways = Arc::new(
+            crate::gateways::FileSystemGatewayStore::new(
+                dir.path().join("gateways"),
+                Some("did:web:self.example".to_string()),
+            )
+            .await
+            .unwrap(),
+        );
+        let appliance = gateways
+            .list_all()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|gateway| gateway.gateway_type == GatewayType::SelfGateway)
+            .unwrap();
+        let points = Arc::new(
+            FileSystemConnectionPointStore::new(dir.path().join("points"))
+                .await
+                .unwrap(),
+        );
+        let mediators = Arc::new(
+            FileSystemMediatorStore::new(dir.path().join("mediators"))
+                .await
+                .unwrap(),
+        );
+        let (vc_issuer, _issuer_dir) = crate::identity::test_helpers::test_vc_issuer().await;
+        let (listener_manager, _listener_dir) = crate::gateways::test_helpers::test_listener_manager(dir.path()).await;
+        let bootstrap: crate::config::BootstrapConfig = toml::from_str(&format!(
+            "backup_encryption_key = \"env://UNUSED\"\n[tls]\ncert_path = \"cert.pem\"\nkey_path = \"key.pem\"\n[storage_paths]\nconnection_points = {:?}\n",
+            keys.to_string_lossy()
+        ))
+        .unwrap();
+        let network: crate::config::NetworkConfig = serde_json::from_value(serde_json::json!({
+            "did": { "domain": "localhost:8451" },
+            "webauthn": { "rp_id": "localhost", "external_origin": "https://localhost" },
+            "integration": { "types": [], "categories": [] },
+            "listeners": [],
+            "routes": {},
+        }))
+        .unwrap();
+
+        let router = axum::Router::new()
+            .route(
+                "/v1/connection-points",
+                axum::routing::post(
+                    super::create_connection_point::<
+                        FileSystemConnectionPointStore,
+                        crate::gateways::FileSystemGatewayStore,
+                        FileSystemMediatorStore,
+                    >,
+                ),
+            )
+            .layer(Extension(points.clone()))
+            .layer(Extension(gateways))
+            .layer(Extension(mediators.clone()))
+            .layer(Extension(Arc::new(vc_issuer)))
+            .layer(Extension(Arc::new(crate::config::GatewayConfig::default_config())))
+            .layer(Extension(Arc::new(bootstrap)))
+            .layer(Extension(Arc::new(network)))
+            .layer(Extension(Arc::new(listener_manager)))
+            .layer(Extension(None::<Arc<crate::integrations::FileSystemNotificationStore>>))
+            .layer(Extension(None::<Arc<dyn crate::storage::DidLogStorage>>))
+            .layer(Extension(None::<Arc<dyn crate::identity::didwebvh::DidWebVhIdentityStore>>))
+            .layer(Extension(None::<Arc<crate::event_hook::EventHook>>))
+            .layer(Extension(Some(directory)));
+        let body = serde_json::json!({
+            "gateway_id": appliance.id,
+            "mediator_id": directory_id,
+            "name": "Local point",
+            "description": "",
+            "secret": "secret",
+            "did_method": "web",
+            "await_mediator_access": true,
+        });
+        let response = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/connection-points")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(&bytes));
+        let refused: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(refused["code"], "did_method_unreachable");
+        assert_eq!(refused["mediator_host"], "mediator.example.com");
+        assert!(
+            mediators
+                .list_all()
+                .await
+                .unwrap()
+                .is_empty(),
+            "a refused request stores no directory mediator record"
+        );
+        assert!(
+            points
+                .list_all()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(std::fs::read_dir(&keys).map_or(0, |entries| entries.count()), 0, "no DID or key is written");
+    }
+
     #[tokio::test]
     async fn a_token_denied_the_new_connection_point_id_is_refused_before_any_mediator_record_is_stored() {
         use crate::gateways::FileSystemConnectionPointStore;
@@ -3764,7 +4168,7 @@ mod tests {
             .await
             .unwrap();
         let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
             .await
             .unwrap();
         (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
@@ -3848,6 +4252,22 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(resumed["dids"], access["dids"]);
 
+        super::super::test_mediator::unresolvable(&permanent_did);
+        let (status, failed) =
+            call(&fixture.router, "POST", &format!("/v1/connection-points/{id}/continue"), None).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{failed}");
+        assert!(
+            fixture
+                .points
+                .get(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .awaiting_mediator_access,
+            "a DID the mediator can't resolve keeps the pause"
+        );
+
+        super::super::test_mediator::admit(&permanent_did);
         super::super::test_mediator::refuse(&permanent_did);
         let (status, refused) =
             call(&fixture.router, "POST", &format!("/v1/connection-points/{id}/continue"), None).await;

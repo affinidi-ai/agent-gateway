@@ -6,6 +6,8 @@ export interface MediatorOption {
   description?: string;
   did: string;
   provided?: boolean;
+  /** Whether the mediator's endpoint is on a local host; absent on older gateways. */
+  endpoint_is_local?: boolean;
 }
 
 /**

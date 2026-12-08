@@ -110,6 +110,9 @@ impl IntoResponse for ContinueError {
 enum Admission {
     Admitted,
     Refused,
+    /// The mediator can't fetch the DID's document, so it can't read anything the DID
+    /// sends. Admitting the DID would not help.
+    Unresolvable,
 }
 
 /// A mediator that does not admit a DID answers its authentication with `403` (on a live
@@ -117,12 +120,83 @@ enum Admission {
 /// denies it by ACL. Anything else, a socket timeout included, says nothing about
 /// admission: Continue answers that it could not check (`502`), not that the DID is
 /// refused, so a slow mediator never sends the operator to add DIDs it already admits.
+///
+/// A mediator that can't resolve the DID also answers `403`, as its failure to unpack
+/// the DID's message (see [`cannot_resolve_sender`]); that is not a refusal either.
 fn classify(result: Result<(), ATMError>) -> Result<Admission, String> {
     match result {
         Ok(()) => Ok(Admission::Admitted),
+        Err(error) if cannot_resolve_sender(&error) => Ok(Admission::Unresolvable),
         Err(error) if refuses_admission(&error) => Ok(Admission::Refused),
         Err(error) => Err(error.to_string()),
     }
+}
+
+/// The problem code a mediator answers with when it can't unpack a message.
+const UNPACK_ERROR_CODE: &str = "e.p.message.unpack";
+
+/// What the mediator's unpack failure says when it could not get the sender's key.
+const MISSING_SENDER_KEY: &str = "public key of sender";
+
+/// Whether the mediator refused to unpack the DID's message because it can't get the
+/// sender's public key, which it reads from the DID's document: e.g. a did:web or
+/// did:webvh on a host it can't reach. The mediator answers `403` with problem code
+/// `e.p.message.unpack` and a message naming the missing sender key.
+///
+/// Only a `403` (or an error that carries no HTTP status) counts: a `5xx` with the same
+/// text says the mediator failed, so Continue answers that it could not check. A JSON
+/// answer must carry the code as its problem code (see [`problem_code`]), not just
+/// somewhere in its text.
+fn cannot_resolve_sender(error: &ATMError) -> bool {
+    let Some(status) = error.http_status() else {
+        return names_unresolvable_sender(&error.to_string());
+    };
+    if status.status != 403 {
+        return false;
+    }
+    match serde_json::from_str::<serde_json::Value>(&status.body) {
+        Ok(body) => {
+            problem_code(&body).as_deref() == Some(UNPACK_ERROR_CODE)
+                && body
+                    .get("message")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|message| message.contains(MISSING_SENDER_KEY))
+        }
+        Err(_) => names_unresolvable_sender(&status.body) || names_unresolvable_sender(&error.to_string()),
+    }
+}
+
+/// The mediator's error type for an answer that carries a DIDComm problem report.
+const PROBLEM_REPORT_ERROR: &str = "DIDCommProblemReport";
+
+/// The problem code of a mediator's JSON error answer. The mediator sends a problem
+/// report as `errorCodeStr` `DIDCommProblemReport` with the report itself, as JSON text,
+/// in `message`; its `code` is the problem code. Any other answer names its code in
+/// `errorCodeStr`.
+fn problem_code(body: &serde_json::Value) -> Option<String> {
+    let error_code = body
+        .get("errorCodeStr")?
+        .as_str()?;
+    if error_code != PROBLEM_REPORT_ERROR {
+        return Some(error_code.to_string());
+    }
+    let report: serde_json::Value = serde_json::from_str(
+        body.get("message")?
+            .as_str()?,
+    )
+    .ok()?;
+    Some(
+        report
+            .get("code")?
+            .as_str()?
+            .to_string(),
+    )
+}
+
+/// Whether `text`, a mediator's answer that is not JSON, is its unpack failure for a
+/// sender key it could not get.
+fn names_unresolvable_sender(text: &str) -> bool {
+    text.contains(UNPACK_ERROR_CODE) && text.contains(MISSING_SENDER_KEY)
 }
 
 fn refuses_admission(error: &ATMError) -> bool {
@@ -145,14 +219,10 @@ async fn admission(
     mediator_document: Option<serde_json::Value>,
 ) -> Result<Admission, String> {
     #[cfg(test)]
-    if let Some(admitted) =
-        crate::gateways::connection_points::test_mediator::admits(&awaited.mediator_did, &awaited.did)
+    if let Some(answer) =
+        crate::gateways::connection_points::test_mediator::authentication(&awaited.mediator_did, &awaited.did)
     {
-        return Ok(if admitted {
-            Admission::Admitted
-        } else {
-            Admission::Refused
-        });
+        return classify(answer);
     }
 
     let client = crate::comm::didcomm::client::DIDCommClient::new_with_mediator_document(
@@ -183,17 +253,41 @@ async fn admission(
     classify(checked)
 }
 
+/// What Continue answers when the mediator can't resolve `did`, minted on this
+/// gateway's `did_domain`. Only a did:web or did:webvh on a local DID domain
+/// explains why, since a hosted mediator likely can't fetch a document served
+/// there, so only that DID gets the did:peer advice.
+fn unresolvable_message(
+    did: &str,
+    did_domain: &str,
+) -> String {
+    let fetched = did.starts_with("did:web:") || did.starts_with("did:webvh:");
+    let advice = if fetched && crate::url_validation::is_local_did_domain(did_domain) {
+        "A did:web or did:webvh on localhost or a local-network address can't be reached by a hosted mediator; use did:peer."
+    } else {
+        "Check that the DID's host is reachable from the mediator."
+    };
+    format!("The mediator can't resolve {did}: it can't fetch this DID's document. {advice}")
+}
+
 /// Fails with [`ContinueError::Refused`] while the mediator refuses `awaited`.
+/// `did_domain` is this gateway's DID domain, which words the answer when the
+/// mediator can't resolve the DID.
 pub async fn require_admitted(
     awaited: &AwaitedDid,
     secrets: Vec<Secret>,
     mediator_document: Option<serde_json::Value>,
+    did_domain: &str,
 ) -> Result<(), ContinueError> {
     match admission(awaited, secrets, mediator_document).await {
         Ok(Admission::Admitted) => Ok(()),
         Ok(Admission::Refused) => {
             tracing::info!(did = %awaited.did, role = awaited.role.as_str(), "The mediator does not admit this DID yet");
             Err(ContinueError::Refused(awaited.clone()))
+        }
+        Ok(Admission::Unresolvable) => {
+            tracing::warn!(did = %awaited.did, role = awaited.role.as_str(), "The mediator can't resolve this DID");
+            Err(ContinueError::Failed(StatusCode::BAD_GATEWAY, unresolvable_message(&awaited.did, did_domain)))
         }
         Err(error) => Err(ContinueError::Failed(
             StatusCode::BAD_GATEWAY,
@@ -305,6 +399,7 @@ pub async fn mediator_name<M: crate::mediators::MediatorStore>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gateways::connection_points::test_mediator::UNRESOLVABLE_SENDER_BODY;
 
     fn status_error(status: u16) -> ATMError {
         ATMError::HttpStatus(Box::new(affinidi_messaging_sdk::errors::HttpStatusError::new("account get", status)))
@@ -391,6 +486,179 @@ mod tests {
     }
 
     #[test]
+    fn a_mediator_that_cannot_resolve_the_sender_is_not_a_refusal() {
+        let unresolvable = ATMError::HttpStatus(Box::new(affinidi_messaging_sdk::errors::HttpStatusError::from_parts(
+            "authentication request",
+            403,
+            None,
+            None,
+            UNRESOLVABLE_SENDER_BODY,
+        )));
+        assert!(matches!(classify(Err(unresolvable)), Ok(Admission::Unresolvable)));
+
+        let retried = ATMError::from(affinidi_did_authentication::errors::DIDAuthError::RetriesExhausted {
+            attempts: 3,
+            last: Box::new(affinidi_did_authentication::errors::DIDAuthError::HttpStatus(Box::new(
+                affinidi_messaging_sdk::errors::HttpStatusError::from_parts(
+                    "authentication request",
+                    403,
+                    None,
+                    None,
+                    UNRESOLVABLE_SENDER_BODY,
+                ),
+            ))),
+        });
+        assert!(matches!(classify(Err(retried)), Ok(Admission::Unresolvable)));
+    }
+
+    fn body_error(
+        status: u16,
+        body: &str,
+    ) -> ATMError {
+        ATMError::HttpStatus(Box::new(affinidi_messaging_sdk::errors::HttpStatusError::from_parts(
+            "authentication request",
+            status,
+            None,
+            None,
+            body,
+        )))
+    }
+
+    #[test]
+    fn a_403_whose_json_carries_the_unpack_code_is_unresolvable() {
+        let body = serde_json::json!({
+            "httpCode": 403,
+            "errorCodeStr": "e.p.message.unpack",
+            "message": "authcrypt requires the public key of sender did:web:localhost%3A8451:connection-points:cp#key-2",
+        })
+        .to_string();
+
+        assert!(matches!(classify(Err(body_error(403, &body))), Ok(Admission::Unresolvable)));
+    }
+
+    #[test]
+    fn a_5xx_carrying_the_unpack_text_is_could_not_check() {
+        for status in [500, 502, 503] {
+            assert!(classify(Err(body_error(status, UNRESOLVABLE_SENDER_BODY))).is_err(), "{status}");
+            assert!(
+                classify(Err(body_error(status, "e.p.message.unpack: requires the public key of sender did:peer:2")))
+                    .is_err(),
+                "{status}"
+            );
+        }
+    }
+
+    /// A JSON answer whose error code is not the unpack failure is a refusal, even when
+    /// its message quotes the unpack text.
+    #[test]
+    fn a_403_json_with_another_code_quoting_the_unpack_text_stays_a_refusal() {
+        let body = serde_json::json!({
+            "errorCodeStr": "e.p.authentication.denied",
+            "message": "e.p.message.unpack: requires the public key of sender did:peer:2",
+        })
+        .to_string();
+
+        assert!(matches!(classify(Err(body_error(403, &body))), Ok(Admission::Refused)));
+    }
+
+    /// A problem report with another code is a refusal, even when its text names the
+    /// sender key.
+    #[test]
+    fn a_problem_report_with_another_code_stays_a_refusal() {
+        let report = serde_json::json!({
+            "code": "e.p.authorization.access_list.denied",
+            "comment": "requires the public key of sender did:peer:2 (e.p.message.unpack)",
+        })
+        .to_string();
+        let body = serde_json::json!({
+            "httpCode": 403,
+            "errorCodeStr": "DIDCommProblemReport",
+            "message": report,
+        })
+        .to_string();
+
+        assert!(matches!(classify(Err(body_error(403, &body))), Ok(Admission::Refused)));
+    }
+
+    #[test]
+    fn the_problem_code_is_read_from_a_problem_report() {
+        let body: serde_json::Value = serde_json::from_str(UNRESOLVABLE_SENDER_BODY).unwrap();
+        assert_eq!(problem_code(&body).as_deref(), Some("e.p.message.unpack"));
+
+        let flat = serde_json::json!({"errorCodeStr": "e.p.authentication.denied"});
+        assert_eq!(problem_code(&flat).as_deref(), Some("e.p.authentication.denied"));
+
+        let broken = serde_json::json!({"errorCodeStr": "DIDCommProblemReport", "message": "not json"});
+        assert_eq!(problem_code(&broken), None);
+    }
+
+    #[test]
+    fn a_403_that_is_not_json_is_read_as_text() {
+        let body = "e.p.message.unpack: Couldn't decrypt message: requires the public key of sender did:peer:2";
+
+        assert!(matches!(classify(Err(body_error(403, body))), Ok(Admission::Unresolvable)));
+    }
+
+    #[test]
+    fn another_403_body_stays_a_refusal() {
+        let refused = ATMError::HttpStatus(Box::new(affinidi_messaging_sdk::errors::HttpStatusError::from_parts(
+            "authentication request",
+            403,
+            None,
+            None,
+            r#"{"errorCodeStr":"e.p.authentication.denied","message":"DID is not allowed"}"#,
+        )));
+        assert!(matches!(classify(Err(refused)), Ok(Admission::Refused)));
+    }
+
+    #[test]
+    fn the_unresolvable_sender_is_read_from_the_mediator_answer() {
+        assert!(names_unresolvable_sender(UNRESOLVABLE_SENDER_BODY));
+        assert!(!names_unresolvable_sender("e.p.message.unpack: Couldn't decrypt message: invalid tag"));
+        assert!(!names_unresolvable_sender("requires the public key of sender did:peer:2"));
+    }
+
+    #[test]
+    fn the_unresolvable_message_on_a_local_did_domain_advises_did_peer() {
+        assert_eq!(
+            unresolvable_message("did:web:localhost%3A8451:connection-points:cp", "localhost:8451"),
+            "The mediator can't resolve did:web:localhost%3A8451:connection-points:cp: it can't fetch this DID's \
+             document. A did:web or did:webvh on localhost or a local-network address can't be reached by a hosted \
+             mediator; use did:peer."
+        );
+    }
+
+    #[test]
+    fn the_unresolvable_message_for_a_did_webvh_on_a_private_did_domain_advises_did_peer() {
+        assert!(
+            unresolvable_message("did:webvh:QmScid:192.168.1.2%3A9000:connection-points:cp", "192.168.1.2:9000")
+                .ends_with("use did:peer.")
+        );
+    }
+
+    #[test]
+    fn the_unresolvable_message_for_a_did_peer_on_a_local_did_domain_stays_neutral() {
+        let message = unresolvable_message("did:peer:2.Vz6Mk", "localhost:8451");
+        assert_eq!(
+            message,
+            "The mediator can't resolve did:peer:2.Vz6Mk: it can't fetch this DID's document. Check that the DID's \
+             host is reachable from the mediator."
+        );
+        assert!(!message.contains("use did:peer"));
+    }
+
+    #[test]
+    fn the_unresolvable_message_on_a_public_did_domain_stays_neutral() {
+        let message = unresolvable_message("did:web:gateway.example.com:connection-points:cp", "gateway.example.com");
+        assert_eq!(
+            message,
+            "The mediator can't resolve did:web:gateway.example.com:connection-points:cp: it can't fetch this DID's \
+             document. Check that the DID's host is reachable from the mediator."
+        );
+        assert!(!message.contains("did:peer"));
+    }
+
+    #[test]
     fn a_socket_timeout_is_could_not_check_not_a_refusal() {
         for reason in ["WebSocket is not active", "WebSocket isActive? command timed out"] {
             assert!(classify(Err(ATMError::TransportError(reason.to_string()))).is_err(), "{reason}");
@@ -402,7 +670,7 @@ mod tests {
         let response = ContinueError::Refused(awaited()).into_response();
 
         assert_eq!(response.status(), StatusCode::CONFLICT);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
             .await
             .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -421,15 +689,36 @@ mod tests {
         refused.did = format!("did:peer:2.{}", uuid::Uuid::new_v4());
         crate::gateways::connection_points::test_mediator::refuse(&refused.did);
 
-        let outcome = require_admitted(&refused, Vec::new(), None).await;
+        let outcome = require_admitted(&refused, Vec::new(), None, "test.local").await;
         assert!(matches!(outcome, Err(ContinueError::Refused(ref did)) if *did == refused));
 
         crate::gateways::connection_points::test_mediator::admit(&refused.did);
         assert!(
-            require_admitted(&refused, Vec::new(), None)
+            require_admitted(&refused, Vec::new(), None, "test.local")
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn require_admitted_answers_502_when_the_mediator_cannot_resolve_the_did() {
+        let mediator = "did:web:unresolving.mediator-access.example";
+        crate::gateways::connection_points::test_mediator::install(mediator, Err("unused".to_string()));
+        let mut unresolvable = awaited();
+        unresolvable.mediator_did = mediator.to_string();
+        unresolvable.did = format!("did:web:localhost%3A8451:connection-points:{}", uuid::Uuid::new_v4());
+        crate::gateways::connection_points::test_mediator::unresolvable(&unresolvable.did);
+
+        let outcome = require_admitted(&unresolvable, Vec::new(), None, "localhost:8451").await;
+
+        match outcome {
+            Err(ContinueError::Failed(status, message)) => {
+                assert_eq!(status, StatusCode::BAD_GATEWAY);
+                assert!(message.starts_with(&format!("The mediator can't resolve {}", unresolvable.did)), "{message}");
+                assert!(message.ends_with("use did:peer."), "{message}");
+            }
+            other => panic!("Expected a 502, got {other:?}"),
+        }
     }
 
     #[test]

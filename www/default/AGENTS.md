@@ -3469,6 +3469,61 @@ to it over `fabric://`) shows the gateway's message.
 | Detail surfaces, used by, health         | `payment-gateway-surfaces-refresh-button`, `-surfaces-error`, `-surfaces-empty`, `-surface-<id>`, `payment-gateway-surface-manifest-<id>-*`, `-used-by-<id>`, `-used-by-link-<id>`, `-used-by-empty`, `-used-by-error`, `-ping-button`, `-ping-result` |
 | Use as payment gateway                   | `gateways-use-as-payment-button-<id>` (Gateways tab), `gateway-use-as-payment-button` (edit page)                                                             |
 
+### DID method in the pairing wizards
+
+Create Connection Point (`gateway-create-connection-point/EnterDetailsStep.tsx`) and both
+Connect via OOB wizards (`gateway-add-via-oob/EnterDetailsStep.tsx`, gateway and payment) render
+**DID Method** with the shared `components/shared/DidMethodField.tsx`; the page reads the DID
+method support once through `useDidMethodSupport(endpoint)` (`utils/didMethods.ts`), which returns
+`{ support, loading }`. The gateway wizards read `GET /connection-points/did-methods`
+(`CONNECTION_POINT_DID_METHODS`, the default); the payment wizard reads
+`GET /payment-gateways/did-methods` (`PAYMENT_GATEWAY_DID_METHODS`), gated by the payment gateways
+view permission, which answers the same. The response is `{ did_host, did_host_is_local,
+did_host_is_loopback, did_web_unresolvable, recommended }`; an older gateway leaves out
+`did_web_unresolvable`, read as `false`. A did:web or did:webvh names a document the mediator has to
+fetch from `did_host`, so the field has two tiers:
+
+- **Loading:** until the request answers (`loading`, at most `DID_METHODS_TIMEOUT_MS`), the step
+  commits no default: the select shows "Checking which DID methods work here..." with
+  `aria-busy`, and **Next** (`wizard-next`) is disabled, so a fast Next can't save Web before the
+  recommendation arrives. A method the user picks meanwhile is kept.
+- **Default:** once it answers, the step starts on the server's `recommended` (`defaultDidMethod`),
+  which is `peer` when `did_host_is_local` is true and `web` otherwise; the UI doesn't re-derive it
+  from the flags. Only when the request failed (an older gateway, no access, a timeout or another
+  shape) does it start on **Web (did:web)**, as before. A method the user picked, or one saved
+  before Back, is kept unless it is disabled.
+- **Loopback** (`did_host_is_loopback`: `localhost`, `*.localhost`, `127/8`, `::1`, or the
+  unspecified `0.0.0.0` and `::`; the API refuses did:web and did:webvh with a hosted mediator):
+  when the chosen mediator has
+  `endpoint_is_local: false`, **Web** and **WebVH** are disabled, the value switches to Peer, and
+  the reason (`did-method-local-host-reason`, "This gateway runs on {did_host}, so a hosted
+  mediator can't fetch …") shows under the help text. The reason shows whenever an option is
+  disabled, so the switch is never silent; picking a local mediator, or none, brings the picked
+  method back. With a local mediator they stay enabled with no reason, except as below.
+- **`localhost` name** (`did_web_unresolvable`): the gateway serves its DIDs there over plain HTTP
+  and a did:web is always fetched over HTTPS, so the API refuses did:web for every mediator.
+  **Web** is disabled whatever the mediator, a picked Web switches to Peer, and its own reason
+  (`did-method-web-reason`, "This gateway serves its DIDs on {did_host} over plain HTTP, …")
+  shows, unless the hosted-mediator reason already does. **WebVH** follows the loopback rule.
+- **Private** (`did_host_is_local` but not loopback: a private, link-local, CGNAT or `*.local`
+  domain; the API never refuses it, since a mediator on the same network might reach it): **Web**
+  and **WebVH** stay enabled and nothing switches. While one of them is selected and the mediator
+  isn't known to be local, the softer reason shows: "This gateway's DIDs are on {did_host}, a
+  private address a hosted mediator usually can't reach. Use did:peer unless …".
+- Connect via OOB: the inviter's mediator isn't known until the link is accepted, so the reason
+  (certain or soft, by tier) shows whenever Web or WebVH is selected, even with a local mediator of
+  one's own picked. A hosted mediator of one's own (`wizard-oob-acceptor-mediator`) on a loopback
+  host disables them with the reason, as above.
+- The reason joins the select's `aria-describedby`. The gateway still checks: a
+  `400 did_method_unreachable` shows its `message` as an error on the step that posted (the page
+  alert on Create Connection Point's details and Add Gateway's link step, `wizard-oob-connect-error`
+  in the payment wizard), never the mediator access step.
+
+| Element | Test id |
+| --- | --- |
+| DID method select | `connection-point-did-method-select` (Create Connection Point), `wizard-oob-did-method-select` (both OOB wizards); value `""` while loading |
+| Reason (both tiers) | `did-method-local-host-reason` |
+
 ### Mediator access step
 
 A mediator in `explicit_allow` mode refuses DIDs its administrator has not added, so both peer
@@ -3488,7 +3543,9 @@ of the step bar too.
   Connection Point then calls `POST /connection-points/{id}/continue` behind its saving
   spinner; Add Gateway moves to the connect step, which calls `POST /gateways/{id}/continue`.
   Success goes on as before; a `409 mediator_access_refused` opens the step without a
-  refusal message. Any other failure of that first try in Create Connection Point shows
+  refusal message. A `502` whose message says the mediator can't resolve a DID (a did:web or
+  did:webvh it can't fetch) is an error like any other (`first-try-error`,
+  `wizard-oob-connect-error`, `mediator-access-error`), never the step or a refusal. Any other failure of that first try in Create Connection Point shows
   "Connection Point Saved, Not Connected Yet" with the error, **Continue Later** and
   **Try Again** (`first-try-retry-button`), not the step: nothing says the DIDs were refused.
 - The card header is "Add These DIDs to the DIDComm Mediator's Allow List" (`fa-user-shield`).

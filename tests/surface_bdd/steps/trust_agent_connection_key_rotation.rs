@@ -3,7 +3,7 @@ use reqwest::Method;
 use serde_json::{Value, json};
 
 use crate::bdd_support::custom_trust_agent::{AnswerSigner, CustomTrustAgent, custom_trust_agent_did};
-use crate::steps::credential_save::send;
+use crate::support::send;
 use crate::world::SurfaceWorld;
 
 const NAME: &str = "Custom VTA";

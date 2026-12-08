@@ -131,8 +131,7 @@ async fn operator_creates_provider_with_consent_confirmation(
             "jwt_verification_strategy_id": "callers"
         }
     });
-    let response =
-        crate::steps::credential_save::send(world, Method::POST, "/v1/credential-providers", Some(&body)).await;
+    let response = crate::support::send(world, Method::POST, "/v1/credential-providers", Some(&body)).await;
     world.admin_response = Some(response);
 }
 
@@ -142,7 +141,7 @@ pub(crate) const CALLERS_STRATEGY_ID: &str = "bdd-jwt-strategy";
 
 #[when("the operator deletes the JWT verification strategy that confirms the callers")]
 async fn operator_deletes_confirming_strategy(world: &mut SurfaceWorld) {
-    let response = crate::steps::credential_save::send(
+    let response = crate::support::send(
         world,
         Method::DELETE,
         &format!("/v1/jwt-verification-strategies/{CALLERS_STRATEGY_ID}"),
@@ -157,7 +156,7 @@ async fn operator_deletes_confirming_strategy(world: &mut SurfaceWorld) {
 const ENTRA_ISSUER: &str = "https://login.microsoftonline.com/bdd-tenant/v2.0";
 
 async fn confirming_strategy(world: &mut SurfaceWorld) -> serde_json::Value {
-    let read = crate::steps::credential_save::send(
+    let read = crate::support::send(
         world,
         Method::GET,
         &format!("/v1/jwt-verification-strategies/{CALLERS_STRATEGY_ID}"),
@@ -174,7 +173,7 @@ async fn operator_changes_confirming_strategy_issuer_to_entra(world: &mut Surfac
     let body = serde_json::json!({
         "name": stored["name"], "expected_issuer": ENTRA_ISSUER, "jwks_source": stored["jwks_source"]
     });
-    let response = crate::steps::credential_save::send(
+    let response = crate::support::send(
         world,
         Method::PUT,
         &format!("/v1/jwt-verification-strategies/{CALLERS_STRATEGY_ID}"),
@@ -196,7 +195,7 @@ async fn confirming_strategy_keeps_its_issuer(world: &mut SurfaceWorld) {
 
 #[then("the JWT verification strategy that confirms the callers is still listed")]
 async fn confirming_strategy_is_still_listed(world: &mut SurfaceWorld) {
-    let listed = crate::steps::credential_save::send(world, Method::GET, "/v1/jwt-verification-strategies", None).await;
+    let listed = crate::support::send(world, Method::GET, "/v1/jwt-verification-strategies", None).await;
     assert_eq!(listed.status, 200, "list the JWT verification strategies: {}", listed.body);
     let ids: Vec<&str> = listed
         .body

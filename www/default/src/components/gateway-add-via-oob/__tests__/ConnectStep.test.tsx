@@ -112,6 +112,38 @@ describe('ConnectStep', () => {
     expect(mockedPost).toHaveBeenCalledWith('/gateways/gw-1/continue', {});
   });
 
+  it('shows a mediator that cannot resolve the DIDs as an error, not a refusal', async () => {
+    mockedPost.mockRejectedValue(
+      new ApiError(
+        "The mediator can't resolve did:webvh:localhost%3A8976:tmp: DID document not found (502)",
+        502,
+        undefined,
+        JSON.stringify({
+          message:
+            "The mediator can't resolve did:webvh:localhost%3A8976:tmp: DID document not found",
+        })
+      )
+    );
+    const onRefused = jest.fn();
+    render(
+      <ConnectStep
+        continueGatewayId="gw-1"
+        onRefused={onRefused}
+        oobLink="https://mediator.example.com/oob?_oobid=abc"
+        secret="secret"
+        name="Partner"
+        description=""
+        onConnected={jest.fn()}
+        onCancel={jest.fn()}
+      />
+    );
+
+    expect(await screen.findByTestId('wizard-oob-connect-error')).toHaveTextContent(
+      "The mediator can't resolve did:webvh:localhost%3A8976:tmp"
+    );
+    expect(onRefused).not.toHaveBeenCalled();
+  });
+
   it.each(['succeeds', 'is refused'])(
     'calls nothing back when Continue %s after the step has left the screen',
     async outcome => {

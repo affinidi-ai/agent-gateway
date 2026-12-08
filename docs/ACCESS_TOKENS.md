@@ -466,7 +466,10 @@ update tokens only with a non-empty subset of its own scopes.
 Resource-scoped PAT routing is fail-closed for unknown nested tenant-resource
 paths: only an audited allowlist of handler-enforced actions may proceed. The surface
 `agent-card` and `agent-card/refresh` actions are on it and check the surface id against the PAT
-pattern. Mediator
+pattern. `GET /v1/connection-points/did-methods` is on it too: it returns only gateway-wide data
+(the DID domain), so it needs no per-resource check. `GET /v1/payment-gateways/did-methods`
+returns the same data; like every `/v1/payment-gateways` route it is outside the resource-path
+check. Mediator
 trust-ping, Issuer Trust Registry retry, and Trust Registry record-list/reconnect/check-access
 enforce owning-record tenancy plus canonical scope, and record-list and check-access then talk
 over that registry's own connection, never another one serving the same registry DID; an
