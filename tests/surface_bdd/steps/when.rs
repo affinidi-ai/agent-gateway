@@ -1734,18 +1734,6 @@ async fn operator_sets_transit_point_protocol(
     record_admin_response(world, response);
 }
 
-#[when(expr = "the operator points Transit Point {string} at {string}")]
-async fn operator_points_transit_point_at(
-    world: &mut SurfaceWorld,
-    transit_point: String,
-    target_endpoint: String,
-) {
-    let response =
-        send_transit_point_edit(world, &transit_point, &[("target_endpoint", serde_json::json!(target_endpoint))])
-            .await;
-    record_admin_response(world, response);
-}
-
 /// The surface saved with a new variant `variant` whose copy of
 /// `transit_point` sets `listen_path`, whatever the appliance answered.
 #[when(expr = "the operator adds variant {string} in which Transit Point {string} has listen_path {string}")]
