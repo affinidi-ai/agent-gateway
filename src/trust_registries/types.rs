@@ -92,8 +92,8 @@ pub struct TrustRegistry {
     pub connection_status: TrustRegistryConnectionStatus,
 
     /// Whether the registry itself has approved a connection point's setup
-    /// message. Set once and never cleared; a record stored before it existed
-    /// reads as not approved.
+    /// message. Set by `setup/approved`, cleared by a rejection the registry's
+    /// own DID sends; a record stored before it existed reads as not approved.
     #[serde(default)]
     pub registry_approved: bool,
 
@@ -165,6 +165,15 @@ impl TrustRegistry {
                 registry
             }
         }
+    }
+
+    /// Whether a reconnect of this registry waits for the registry to answer a
+    /// probe before it shows Connected again: a connection point the registry
+    /// approved earlier that shows Connecting.
+    pub fn awaits_confirmation(&self) -> bool {
+        self.transport == RegistryTransportKind::ConnectionPoint
+            && self.registry_approved
+            && self.connection_status == TrustRegistryConnectionStatus::Connecting
     }
 
     /// The DID queries and records for this registry are addressed to: its

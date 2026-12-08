@@ -308,8 +308,10 @@ stored status. A rejection sent by the registry's own DID withdraws the approval
 registry's mediator relays, such as a queue limit, does not.
 
 A reconnect does not repeat the setup messages. After a reconnect from the API, and when the
-gateway starts, a connection that shows Connecting and was approved is sent one tr-admin request,
-a read of one record, and becomes Connected when the registry answers it. A public trust query
+gateway starts, a connection that shows Connecting and was approved is sent a tr-admin request, a
+read of one record, and becomes Connected when the registry answers it. An unanswered request is
+sent again after 10 and 30 seconds, and no more once the record changes or three have gone
+unanswered. A public trust query
 does not count, because the registry answers it whether or not it approved this connection. A
 connection the registry never approved, or whose approval was withdrawn, stays as it is, and so
 does a registry that got stuck at Connecting before this record existed: it becomes Connected when

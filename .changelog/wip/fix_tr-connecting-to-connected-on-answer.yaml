@@ -11,7 +11,8 @@ changes:
         its setup approval. The gateway now records that the registry approved the
         connection (registry_approved). After a reconnect from the API, and when
         the gateway starts, it reads one record from an approved Connecting
-        registry and marks it Connected when the registry answers. A rejection
+        registry, up to three times, and marks it Connected when the registry
+        answers. A rejection
         from the registry's own DID withdraws the approval. A registry the
         operator never approved, or one that got stuck at Connecting before this
         release, stays as it is until the registry approves again or the

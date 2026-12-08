@@ -910,22 +910,16 @@ pub async fn reconnect_trust_registry<S: TrustRegistryStore + 'static>(
         })?
         .ok_or_else(|| (StatusCode::NOT_FOUND, "Trust registry not found".to_string()))?;
 
-    if should_probe_after_reconnect(&current) {
+    if current.awaits_confirmation() {
         let probing = listener_mgr.clone();
         tokio::spawn(async move {
             probing
-                .probe_connection(&id)
+                .confirm_reconnected(&id)
                 .await
         });
     }
 
     Ok(Json(current))
-}
-
-fn should_probe_after_reconnect(tr: &TrustRegistry) -> bool {
-    tr.transport == RegistryTransportKind::ConnectionPoint
-        && tr.connection_status == TrustRegistryConnectionStatus::Connecting
-        && tr.registry_approved
 }
 
 /// Set up again a registry whose setup never connected and save its new
@@ -1603,7 +1597,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_connecting_connection_point_the_registry_approved_is_probed_after_a_reconnect() {
+    fn only_a_connecting_connection_point_the_registry_approved_awaits_confirmation() {
         use TrustRegistryConnectionStatus::*;
         let registry = |transport, status, approved| {
             let mut tr = TrustRegistry::new("r".into(), String::new(), String::new(), DidMethod::Peer);
@@ -1612,12 +1606,12 @@ mod tests {
             tr.registry_approved = approved;
             tr
         };
-        assert!(should_probe_after_reconnect(&registry(RegistryTransportKind::ConnectionPoint, Connecting, true)));
-        assert!(!should_probe_after_reconnect(&registry(RegistryTransportKind::ConnectionPoint, Connecting, false)));
+        assert!(registry(RegistryTransportKind::ConnectionPoint, Connecting, true).awaits_confirmation());
+        assert!(!registry(RegistryTransportKind::ConnectionPoint, Connecting, false).awaits_confirmation());
         for status in [Connected, AwaitingApproval, Failed] {
-            assert!(!should_probe_after_reconnect(&registry(RegistryTransportKind::ConnectionPoint, status, true)));
+            assert!(!registry(RegistryTransportKind::ConnectionPoint, status, true).awaits_confirmation());
         }
-        assert!(!should_probe_after_reconnect(&registry(RegistryTransportKind::AdminDid, Connecting, true)));
+        assert!(!registry(RegistryTransportKind::AdminDid, Connecting, true).awaits_confirmation());
     }
 
     #[test]
@@ -2210,11 +2204,8 @@ mod tests {
         crate::trust_registries::test_builds::script_replies(&registry.id, vec![reply]);
 
         manager
-            .probe_connection(&registry.id)
+            .confirm_reconnected(&registry.id)
             .await;
-
-        let sent = crate::trust_registries::test_builds::sent(&registry.id);
-        assert_eq!(sent.len(), 1, "one request is sent");
         store
             .get(&registry.id)
             .await
@@ -2225,6 +2216,72 @@ mod tests {
 
     fn list_records_reply() -> (&'static str, serde_json::Value) {
         (LIST_RECORDS_RESPONSE, serde_json::json!({ "count": 0, "records": [], "capped": false }))
+    }
+
+    #[tokio::test]
+    async fn a_probe_is_retried_until_the_registry_answers() {
+        let (store, registry, manager, _dir) =
+            stored_connection_point_registry(TrustRegistryConnectionStatus::Connecting, true).await;
+        crate::trust_registries::test_builds::install(
+            &registry.id,
+            vec![crate::trust_registries::test_builds::Outcome::Connect],
+        );
+        let refusal = (PROBLEM_REPORT, serde_json::json!({ "code": "e.p.limits.queue.peer", "comment": "busy" }));
+        crate::trust_registries::test_builds::script_replies(&registry.id, vec![refusal, list_records_reply()]);
+
+        manager
+            .confirm_reconnected(&registry.id)
+            .await;
+
+        assert_eq!(crate::trust_registries::test_builds::sent(&registry.id).len(), 2, "answered on the second try");
+        let stored = store
+            .get(&registry.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.connection_status, TrustRegistryConnectionStatus::Connected);
+    }
+
+    #[tokio::test]
+    async fn a_probe_stops_after_three_unanswered_attempts() {
+        let refusal = (PROBLEM_REPORT, serde_json::json!({ "code": "e.p.limits.queue.peer", "comment": "busy" }));
+        let (store, registry, manager, _dir) =
+            stored_connection_point_registry(TrustRegistryConnectionStatus::Connecting, true).await;
+        crate::trust_registries::test_builds::install(
+            &registry.id,
+            vec![crate::trust_registries::test_builds::Outcome::Connect],
+        );
+        crate::trust_registries::test_builds::script_replies(&registry.id, vec![refusal]);
+
+        manager
+            .confirm_reconnected(&registry.id)
+            .await;
+
+        assert_eq!(crate::trust_registries::test_builds::sent(&registry.id).len(), 3);
+        let stored = store
+            .get(&registry.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.connection_status, TrustRegistryConnectionStatus::Connecting);
+    }
+
+    #[tokio::test]
+    async fn no_probe_is_sent_for_a_registry_that_does_not_await_confirmation() {
+        for (status, approved) in [
+            (TrustRegistryConnectionStatus::Connecting, false),
+            (TrustRegistryConnectionStatus::Failed, true),
+            (TrustRegistryConnectionStatus::Connected, true),
+        ] {
+            let (_store, registry, manager, _dir) = stored_connection_point_registry(status, approved).await;
+            crate::trust_registries::test_builds::script_replies(&registry.id, vec![list_records_reply()]);
+
+            manager
+                .confirm_reconnected(&registry.id)
+                .await;
+
+            assert!(crate::trust_registries::test_builds::sent(&registry.id).is_empty(), "nothing is sent");
+        }
     }
 
     #[tokio::test]

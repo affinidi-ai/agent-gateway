@@ -215,12 +215,6 @@ async fn record_approval_of_connected(
     }
 }
 
-fn awaiting_confirmation(tr: &TrustRegistry) -> bool {
-    tr.transport == RegistryTransportKind::ConnectionPoint
-        && tr.registry_approved
-        && tr.connection_status == TrustRegistryConnectionStatus::Connecting
-}
-
 /// A reconnect does not make the registry send `setup/approved` again, so a
 /// connection point that was approved before stays `Connecting` although it
 /// works. The registry's answer to a read of its records, a tr-admin request
@@ -239,12 +233,12 @@ pub(super) async fn confirm_connected_after_probe(
         .get(trust_registry_id)
         .await
     {
-        Ok(Some(tr)) if awaiting_confirmation(&tr) => {
+        Ok(Some(tr)) if tr.awaits_confirmation() => {
             let confirmed = store
                 .modify(
                     trust_registry_id,
                     Box::new(|tr| {
-                        if awaiting_confirmation(tr) {
+                        if tr.awaits_confirmation() {
                             tr.connection_status = TrustRegistryConnectionStatus::Connected;
                             tr.updated_at = chrono::Utc::now();
                         }
@@ -271,9 +265,9 @@ pub(super) async fn confirm_connected_after_probe(
 }
 
 /// A rejection sent by the registry's own DID withdraws its approval, so a later
-/// reconnect does not show the registry as Connected on a query answer alone. A
-/// refusal the mediator relays, such as a queue limit, says nothing about the
-/// registry's approval and leaves it.
+/// reconnect is not confirmed by a probe answer. A refusal the mediator relays,
+/// such as a queue limit, says nothing about the registry's approval and leaves
+/// it.
 async fn withdraw_approval(
     connection: &TrustRegistryConnection,
     store: &Option<Arc<dyn TrustRegistryStore>>,
