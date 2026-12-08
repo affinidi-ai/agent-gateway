@@ -2575,8 +2575,14 @@ async fn caller_sends_streaming_message(world: &mut SurfaceWorld) {
         .await
         .expect("the event stream ends");
     world.a2a_stream_ended = raw.is_ok();
+    let raw = raw.unwrap_or_default();
+    // A refusal the gateway answers instead of a stream is one JSON body.
+    let refusal = (!headers
+        .get("content-type")
+        .is_some_and(|value| value.starts_with("text/event-stream")))
+    .then(|| serde_json::from_str::<serde_json::Value>(&raw).ok())
+    .flatten();
     world.a2a_stream_events = raw
-        .unwrap_or_default()
         .split("\n\n")
         .map(crate::bdd_support::sse_client::parse_sse_frame)
         .filter(|(_, data)| !data.is_empty())
@@ -2585,11 +2591,13 @@ async fn caller_sends_streaming_message(world: &mut SurfaceWorld) {
     world.caller_response = Some(RecordedResponse {
         status,
         headers,
-        body: world
-            .a2a_stream_events
-            .first()
-            .cloned()
-            .unwrap_or_default(),
+        body: refusal.unwrap_or_else(|| {
+            world
+                .a2a_stream_events
+                .first()
+                .cloned()
+                .unwrap_or_default()
+        }),
     });
     record_mock_observation(world).await;
 }

@@ -29,6 +29,14 @@ Feature: Compressed A2A answers an Access Point checks
     When the caller sends a request to the surface with header "accept-encoding" set to "gzip"
     Then the response status is 502
     And the response says the Target's answer is compressed
+    And managed agent "bravo" received header "accept-encoding" with value "identity"
+
+  Scenario: An Access Point refuses a streamed answer compressed although it asked for an uncompressed one
+    Given managed agent "bravo" streams gzip-compressed events even when not asked
+    When the caller sends a streaming message to the surface
+    Then the response status is 502
+    And the response says the Target's answer is compressed
+    And managed agent "bravo" received header "accept-encoding" with value "identity"
 
   Scenario: An Access Point that reads no answer passes the caller's accepted encodings on
     When the caller sends a request to the surface with header "accept-encoding" set to "gzip"

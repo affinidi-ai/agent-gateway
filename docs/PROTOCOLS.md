@@ -595,7 +595,8 @@ status. Other A2A requests on a direct path keep the caller's `Accept-Encoding`,
 compressed answers pass through unchanged, except streaming methods, requests to a Target that
 binds a grant, and requests on a surface whose response policy or extension inspection reads the
 answer, which ask for `identity` too; on such a surface a buffered answer compressed all the same
-is answered with `502` (`Upstream response is compressed`); over Fabric the sending gateway asks for an
+is answered with `502` (`Upstream response is compressed`), and so is an event stream compressed
+all the same on such a surface or for a streaming method; over Fabric the sending gateway asks for an
 uncompressed answer on every buffered request and the receiving gateway on every request it
 forwards, framed streams included (see [`FABRIC.md`](FABRIC.md#fabric-receive-pipeline)).
 
@@ -728,6 +729,8 @@ stream ends when the Target's does, so a terminal state (`TASK_STATE_COMPLETED`,
 (`TASK_STATE_INPUT_REQUIRED`, `TASK_STATE_AUTH_REQUIRED`) reaches the caller as the Target sent it,
 and a clean end adds nothing. For a streaming method the Gateway asks the Target for an uncompressed
 body (`Accept-Encoding: identity`) and sends the call once, whatever the surface's `retry` policy.
+An event stream compressed all the same is not parsed: the caller gets `502` (`Upstream response is
+compressed`).
 The Target must send its response headers within the request timeout, or the caller gets HTTP `504`,
 and the call is bounded by `[a2a] stream_max_lifetime_secs` on top of the request timeout; the
 stream's own limits are in [Upstream Response Bounds](#upstream-response-bounds).

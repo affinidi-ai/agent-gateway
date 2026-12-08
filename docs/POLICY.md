@@ -1083,7 +1083,9 @@ them, as error answers (`input.response.is_error`, true for a status of `400` or
 JSON body with a non-null `error`, such as a JSON-RPC error sent with `200`, on every path), so
 a policy that denies by default refuses them with its own `403`. Such a policy should allow the answers its callers need, for example by
 `input.response.status_code`, to keep a peer's payment challenge (`402`), its retry hint
-(`429`) or a payment it holds for review (a `202` that carries a body). A refusal by the sending surface does not void a payment the receiving surface already
+(`429`) or a payment it holds for review (a `202` that carries a body), and on an MCP surface the
+empty `202` an MCP server gives a forwarded notification or client answer (`status_code` `202`,
+`body` `null`), without which an MCP client's handshake fails. A refusal by the sending surface does not void a payment the receiving surface already
 captured for the answer. A denied answer is refused with `403 response_policy_denied`,
 or, on an MCP Proxy Target, with a JSON-RPC `-32000` error that carries the deny reason. A
 denied modern MCP result ends its stream when the Target answered with an event stream, and is
