@@ -1977,6 +1977,7 @@ const SurfaceDetailPage: React.FC = () => {
 
   const changedSince = savedSince?.kind === 'changed' || draft.changedSinceStart;
   const deletedSince = savedSince?.kind === 'deleted' ? savedSince.message : null;
+  const draftBannerShown = deletedSince !== null || changedSince || draft.restoredFrom !== null;
 
   return (
     <div className="container-fluid surface-page-fill">
@@ -1993,9 +1994,9 @@ const SurfaceDetailPage: React.FC = () => {
               changeCount={changeCount}
               kept={draft.hasDraft}
               busy={saving || deleting}
-              onDiscard={changeCount > 0 ? toggleDiscard : undefined}
+              onDiscard={changeCount > 0 && !draftBannerShown ? toggleDiscard : undefined}
               save={
-                canEdit
+                canEdit && !draftBannerShown
                   ? {
                       testId: 'surface-save-button',
                       onClick: handleSave,

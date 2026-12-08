@@ -1129,7 +1129,10 @@ version until the draft is saved.
   - **Discard changes** (`surface-editor-discard-button`) while there is something to discard,
     then **Save and apply** (`surface-save-button` or `add-surface-create-button`, `btn-primary`
     with `fa-save`, a spinner while saving), shown with `surfaces.edit`. Its title is the reason
-    Save is blocked, if any; on a new surface it is disabled while blocked, as before.
+    Save is blocked, if any; on a new surface it is disabled while blocked, as before. Neither
+    shows while `surface-draft-banner`, `surface-changed-since-banner` or
+    `surface-deleted-since-banner` is shown: the banner's own buttons take their place, so each
+    action is offered once, and the header keeps the count.
   - The count (`surfaceChanges`, `surfaceChanges.ts`) compares the page's baseline signature with
     the current one: each element added, removed or edited counts once, across all variants, with
     elements built by `nodesFromSurface`. An Access Point, Managed Agent or Transit Point is

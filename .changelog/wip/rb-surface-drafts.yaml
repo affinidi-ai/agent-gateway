@@ -14,7 +14,8 @@ changes:
         unless the browser refuses to keep the draft. A header above the canvas shows the surface
         name with its saved state (Ready, Draft or Disabled), how many changes are unsaved, that
         they are kept in this browser only, Discard changes, and Save and apply, which replaces
-        the Save and Create icons in the sidebar. Each added or edited element of a saved surface
+        the Save and Create icons in the sidebar. While a banner about the draft shows, its own
+        buttons replace the header's Discard changes and Save and apply. Each added or edited element of a saved surface
         carries a small mark on the canvas until it is saved or discarded. When the surface was
         saved by someone else since the draft started, the editor says so on open and before
         Save, and offers Discard my changes or Save anyway; when it was deleted, it offers only

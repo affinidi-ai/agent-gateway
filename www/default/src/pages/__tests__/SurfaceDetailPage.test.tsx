@@ -1,5 +1,5 @@
 import React from 'react';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import '@testing-library/jest-dom';
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import SurfaceDetailPage from '../SurfaceDetailPage';
@@ -1174,6 +1174,8 @@ describe('SurfaceDetailPage drafts', () => {
       );
       expect(screen.queryByTestId('surface-draft-banner')).toBeNull();
       expect(screen.getByTestId('access-point-public')).toHaveTextContent('true');
+      expect(screen.queryByTestId('surface-editor-discard-button')).toBeNull();
+      expect(screen.queryByTestId('surface-save-button')).toBeNull();
     });
 
     it('does not warn on open when nobody saved since the draft started', async () => {
@@ -1261,6 +1263,8 @@ describe('SurfaceDetailPage drafts', () => {
         "Surface 's1' not found"
       );
       expect(screen.queryByTestId('surface-changed-since-save-button')).toBeNull();
+      expect(screen.queryByTestId('surface-save-button')).toBeNull();
+      expect(screen.queryByTestId('surface-editor-discard-button')).toBeNull();
       expect(update).not.toHaveBeenCalled();
 
       fireEvent.click(screen.getByTestId('surface-deleted-since-discard-button'));
@@ -1390,6 +1394,18 @@ describe('SurfaceDetailPage drafts', () => {
       await reopenWithDraft();
 
       expect(screen.getByTestId('changed-node-ids')).toHaveTextContent(/^access-point$/);
+    });
+
+    it('leaves Discard and Save and apply to the return banner while it shows', async () => {
+      const banner = await reopenWithDraft();
+
+      expect(screen.getByTestId('surface-editor-change-count')).toHaveTextContent(
+        '1 unsaved change'
+      );
+      expect(screen.queryByTestId('surface-editor-discard-button')).toBeNull();
+      expect(screen.queryByTestId('surface-save-button')).toBeNull();
+      expect(within(banner).getByTestId('surface-draft-discard-button')).toBeInTheDocument();
+      expect(screen.getAllByRole('button', { name: 'Save and apply' })).toHaveLength(1);
     });
 
     it('clears the count after Save and apply', async () => {
