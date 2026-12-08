@@ -19,7 +19,7 @@ gateway_dir=$(cd "$(dirname "$0")/.." && pwd)
 vta_repo=${VTA_REPO:-${gateway_dir}/../verifiable-trust-infrastructure}
 port=${VTA_PORT:-3300}
 context=gateway
-capabilities=context-create,key-mint,sign-jws,sign-document
+capabilities="context-create,key-mint,sign-jws,sign-document"
 
 if [[ ! -d "${vta_repo}/vta-service" ]]; then
   echo "VTA_REPO=${vta_repo} is not a verifiable-trust-infrastructure checkout" >&2
