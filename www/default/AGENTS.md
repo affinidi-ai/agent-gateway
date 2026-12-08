@@ -1148,6 +1148,25 @@ version until the draft is saved.
   has no tooltip and is hidden from assistive technology; the header's count says the same in
   words. Removed elements have nothing to mark, and a new surface shows no marks, as it shows no
   count.
+- **Saved or deleted since editing started.** A draft keeps `savedSurfaceFingerprint` of the
+  saved surface it started on.
+  - Opening a surface whose draft started on an older save shows `surface-changed-since-banner`
+    in place of the return banner, with the draft's changes on the canvas: "This surface changed
+    since you started editing." then the designer's sentence '"Save anyway" replaces whatever
+    someone else saved in the meantime.', with **Discard my changes**
+    (`surface-changed-since-discard-button`, the same Discard question) and **Save anyway**
+    (`surface-changed-since-save-button`, shown with `surfaces.edit`).
+  - Every save from the page first reads the surface again and compares it with the save the
+    draft started on, or, without a kept draft, with the surface as last loaded or saved. When it
+    differs nothing is sent and the same banner shows; **Save anyway** saves without the check.
+    After a save the page's own answer is the new start, which matches a later read since the
+    gateway answers both with the stored record.
+  - A surface gone before Save (`404`) shows `surface-deleted-since-banner` with the gateway's
+    message and **Discard my changes** (`surface-deleted-since-discard-button`), and no Save
+    anyway. A surface gone on open shows the page's load error with Back to Surfaces and, only for
+    a `404` with a kept draft, **Discard my changes** (`surface-deleted-discard-button`). After
+    a surface is gone, Discard asks with no body, deletes the draft and returns to `/surfaces`.
+  - Who saved the surface and when is not shown: the gateway does not record it.
 - The Surfaces list and Sign Out do not use drafts yet. The policy editor keeps
   `useDiscardWithUndo`.
 

@@ -40,6 +40,10 @@ export interface UseSurfaceDraftOptions {
 export interface UseSurfaceDraftResult {
   /** When the draft this surface opened with was kept, until it is saved or discarded. */
   restoredFrom: string | null;
+  /** The draft this surface opened with started on a save that is no longer the latest. */
+  changedSinceStart: boolean;
+  /** Fingerprint of the saved surface the kept draft started on; null without one. */
+  startedOn: () => string | null;
   /** False when this browser cannot keep the changes, so leaving the page loses them. */
   kept: boolean;
   /** True while a draft of the surface is kept in this browser. */
@@ -83,9 +87,11 @@ export function useSurfaceDraft(options: UseSurfaceDraftOptions): UseSurfaceDraf
   signatureRef.current = signature;
 
   const [settled, setSettled] = useState(0);
-  const [restoredFrom, setRestoredFrom] = useState<{ surfaceId: string; keptAt: string } | null>(
-    null
-  );
+  const [restoredFrom, setRestoredFrom] = useState<{
+    surfaceId: string;
+    keptAt: string;
+    changedSinceStart: boolean;
+  } | null>(null);
   const [writeFailed, setWriteFailed] = useState(false);
   const [storedFor, setStoredFor] = useState<string | null>(null);
 
@@ -116,7 +122,14 @@ export function useSurfaceDraft(options: UseSurfaceDraftOptions): UseSurfaceDraf
     if (draft) {
       latest.current.restore(draft.snapshot);
       startedOnRef.current = draft.savedFingerprint;
-      setRestoredFrom({ surfaceId, keptAt: draft.keptAt });
+      setRestoredFrom({
+        surfaceId,
+        keptAt: draft.keptAt,
+        changedSinceStart:
+          draft.savedFingerprint !== null &&
+          saved !== null &&
+          draft.savedFingerprint !== savedSurfaceFingerprint(saved),
+      });
       setStoredFor(surfaceId);
     }
     setSettled(n => n + 1);
@@ -184,8 +197,13 @@ export function useSurfaceDraft(options: UseSurfaceDraftOptions): UseSurfaceDraf
     forget();
   }, [forget]);
 
+  const startedOn = useCallback(() => startedOnRef.current, []);
+  const restoredHere = restoredFrom && restoredFrom.surfaceId === surfaceId ? restoredFrom : null;
+
   return {
-    restoredFrom: restoredFrom && restoredFrom.surfaceId === surfaceId ? restoredFrom.keptAt : null,
+    restoredFrom: restoredHere ? restoredHere.keptAt : null,
+    changedSinceStart: restoredHere ? restoredHere.changedSinceStart : false,
+    startedOn,
     kept,
     hasDraft: storedFor !== null && storedFor === surfaceId,
     deleteDraft,

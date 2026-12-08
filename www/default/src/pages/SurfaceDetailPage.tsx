@@ -1,6 +1,6 @@
 import React, { useEffect, useState, useCallback, useRef, useReducer, useMemo } from 'react';
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
-import { AgentSurface, apiClient } from '../api';
+import { AgentSurface, ApiError, apiClient } from '../api';
 import { closeKeptToast, showToast } from '../utils/toaster';
 import { usePermissions } from '../context/PermissionsContext';
 import { usePageTitle } from '../context/PageTitleContext';
@@ -25,6 +25,7 @@ import { useSurfaceDraft } from '../components/surface-builder/hooks/useSurfaceD
 import SurfaceEditorHeader from '../components/surface-builder/SurfaceEditorHeader';
 import { surfaceChanges } from '../components/surface-builder/surfaceChanges';
 import { surfaceState } from '../components/surface-builder/surfaceState';
+import { readDraft, savedSurfaceFingerprint } from '../utils/surfaceDrafts';
 import { useDraftOwner } from '../context/DraftOwnerContext';
 import { formatDateTime } from '../utils/stringUtils';
 import SurfaceFormShell, {
@@ -74,6 +75,9 @@ import { firstMissingAuthorityNode } from '../components/surface-builder/element
 import { useAuthorityDids } from '../components/surface-builder/hooks/useAuthorityDids';
 import { withoutCanvasLayout } from '../utils/surfaceDirtySignature';
 import './SurfaceBuilder.css';
+
+/** The surface as the gateway has it now, against the save editing started on. */
+type SavedSince = { kind: 'changed' } | { kind: 'deleted'; message: string };
 
 interface DetailBuilderState {
   nodes: CanvasNode[];
@@ -151,9 +155,14 @@ const SurfaceDetailPage: React.FC = () => {
   const [deleteAnchor, setDeleteAnchor] = useState<HTMLElement | null>(null);
   const [discardAnchor, setDiscardAnchor] = useState<HTMLElement | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // The last load failed because the gateway has no such surface.
+  const [notFound, setNotFound] = useState(false);
+  // What the check before Save found; cleared by a save, a discard or another surface.
+  const [savedSince, setSavedSince] = useState<SavedSince | null>(null);
   const draftOwner = useDraftOwner();
   // Set from `useSurfaceDraft` below, which needs the dirty signature built further down.
   const deleteDraftRef = useRef<() => void>(() => {});
+  const draftStartedOnRef = useRef<() => string | null>(() => null);
   // `Warning` headers of the last save but the Access Point's, shown on the
   // Transit Points they name; the save toast lists them all.
   // A create that drew warnings sends them here in the route state. They are
@@ -650,6 +659,7 @@ const SurfaceDetailPage: React.FC = () => {
     try {
       setLoading(true);
       setError(null);
+      setNotFound(false);
       const data = await apiClient.getSurface(surfaceId);
       setSurface(data);
       setName(data.name);
@@ -762,6 +772,7 @@ const SurfaceDetailPage: React.FC = () => {
       if (activeNeededAutoLayout || hydration.didAutoLayout) bumpResetView();
     } catch (err: any) {
       setError(err.message || 'Failed to load surface');
+      setNotFound(err instanceof ApiError && err.status === 404);
     } finally {
       setLoading(false);
     }
@@ -1353,7 +1364,26 @@ const SurfaceDetailPage: React.FC = () => {
     }
   }, [variantSnapshots.variants, handleSwitchVariant, setState]);
 
-  const handleSave = async () => {
+  /**
+   * Reads the surface again and tells whether it was saved, or deleted, since editing started:
+   * since the save the kept draft started on, or the surface as last loaded or saved.
+   */
+  const checkSavedSince = async (): Promise<SavedSince | null> => {
+    if (!surfaceId || !surface) return null;
+    const startedOn = draftStartedOnRef.current() ?? savedSurfaceFingerprint(surface);
+    try {
+      const latest = await apiClient.getSurface(surfaceId);
+      return savedSurfaceFingerprint(latest) === startedOn ? null : { kind: 'changed' };
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        return { kind: 'deleted', message: err.message };
+      }
+      throw err;
+    }
+  };
+
+  // `anyway` saves over a save made since editing started, after the user was warned.
+  const saveSurface = async (anyway: boolean) => {
     if (!surfaceId || !surface) return;
     setHasAttemptedSave(true);
     const blocking = computeBlockingReason();
@@ -1424,6 +1454,13 @@ const SurfaceDetailPage: React.FC = () => {
         showBlockingToast({ message, variantId, nodeId: node?.id });
         return;
       }
+      if (!anyway) {
+        const since = await checkSavedSince();
+        if (since) {
+          setSavedSince(since);
+          return;
+        }
+      }
       payload.surface_id = surfaceId;
       payload.name = name;
       payload.description = description;
@@ -1474,6 +1511,7 @@ const SurfaceDetailPage: React.FC = () => {
       setSavedWarnings({ surfaceId, warnings: shownSaveWarnings(serverWarnings) });
       // Saved, so the gateway serves these changes and the draft holds nothing more.
       deleteDraftRef.current();
+      setSavedSince(null);
       setSurface(updated);
       setSaveCount(count => count + 1);
       setJsonOverride(null);
@@ -1574,6 +1612,8 @@ const SurfaceDetailPage: React.FC = () => {
       setSaving(false);
     }
   };
+  const handleSave = () => saveSurface(false);
+  const handleSaveAnyway = () => saveSurface(true);
 
   useSaveShortcut(() => {
     if (saving || deleting || deleteAnchor || discardAnchor || !canEdit) return;
@@ -1604,13 +1644,18 @@ const SurfaceDetailPage: React.FC = () => {
   useEffect(() => {
     setDeleteAnchor(null);
     setDiscardAnchor(null);
+    setSavedSince(null);
   }, [surfaceId]);
 
-  // Returns the surface to its last saved version, read again from the gateway.
+  // Returns the surface to its last saved version, read again from the gateway, or to the list
+  // when the surface is gone.
   const handleDiscardDraft = () => {
+    const gone = !surface || savedSince?.kind === 'deleted';
     setDiscardAnchor(null);
+    setSavedSince(null);
     deleteDraftRef.current();
-    void load();
+    if (gone) navigate('/surfaces');
+    else void load();
   };
 
   // Compare the current form + canvas state against the last
@@ -1703,6 +1748,7 @@ const SurfaceDetailPage: React.FC = () => {
     changeCount,
   });
   deleteDraftRef.current = draft.deleteDraft;
+  draftStartedOnRef.current = draft.startedOn;
   const isDirty =
     !loading &&
     !saving &&
@@ -1785,6 +1831,27 @@ const SurfaceDetailPage: React.FC = () => {
     wasDirtyRef.current = isDirty;
   }, [isDirty, currentSignature, DIRTY_DEBUG]);
 
+  const toggleDiscard = (anchor: HTMLElement) =>
+    setDiscardAnchor(prev => (prev === anchor ? null : anchor));
+  const discardConfirm = discardAnchor ? (
+    <ConfirmPopover
+      anchor={discardAnchor}
+      testId="surface-draft-discard-confirm"
+      icon="fa-triangle-exclamation"
+      title="Discard changes?"
+      confirmLabel="Discard"
+      confirmVariant="danger"
+      onConfirm={handleDiscardDraft}
+      onCancel={() => setDiscardAnchor(null)}
+    >
+      {surface && savedSince?.kind !== 'deleted' ? (
+        <p className="mb-0">
+          Your unsaved changes are deleted, and the surface returns to its last saved version.
+        </p>
+      ) : null}
+    </ConfirmPopover>
+  ) : null;
+
   if (loading) {
     return (
       <div
@@ -1801,15 +1868,31 @@ const SurfaceDetailPage: React.FC = () => {
   }
 
   if (error && !surface) {
+    // Deleted since a draft of it was kept: its changes can only be discarded.
+    const orphanDraft =
+      notFound && draftOwner !== null && surfaceId ? readDraft(draftOwner, surfaceId) : null;
     return (
       <div className="container-fluid">
+        {discardConfirm}
         <div className="alert alert-danger" role="alert">
           <i className="fas fa-exclamation-circle me-2" />
           {error}
         </div>
-        <button className="btn btn-secondary" onClick={() => navigate('/surfaces')}>
-          <i className="fas fa-arrow-left me-1" /> Back to Surfaces
-        </button>
+        <div className="d-flex gap-2">
+          <button className="btn btn-secondary" onClick={() => navigate('/surfaces')}>
+            <i className="fas fa-arrow-left me-1" /> Back to Surfaces
+          </button>
+          {orphanDraft && (
+            <button
+              type="button"
+              className="btn btn-outline-secondary"
+              data-testid="surface-deleted-discard-button"
+              onClick={e => toggleDiscard(e.currentTarget)}
+            >
+              Discard my changes
+            </button>
+          )}
+        </div>
       </div>
     );
   }
@@ -1892,27 +1975,12 @@ const SurfaceDetailPage: React.FC = () => {
             ? 'Resolve element dependency errors before saving'
             : undefined;
 
-  const toggleDiscard = (anchor: HTMLElement) =>
-    setDiscardAnchor(prev => (prev === anchor ? null : anchor));
+  const changedSince = savedSince?.kind === 'changed' || draft.changedSinceStart;
+  const deletedSince = savedSince?.kind === 'deleted' ? savedSince.message : null;
 
   return (
     <div className="container-fluid surface-page-fill">
-      {discardAnchor && (
-        <ConfirmPopover
-          anchor={discardAnchor}
-          testId="surface-draft-discard-confirm"
-          icon="fa-triangle-exclamation"
-          title="Discard changes?"
-          confirmLabel="Discard"
-          confirmVariant="danger"
-          onConfirm={handleDiscardDraft}
-          onCancel={() => setDiscardAnchor(null)}
-        >
-          <p className="mb-0">
-            Your unsaved changes are deleted, and the surface returns to its last saved version.
-          </p>
-        </ConfirmPopover>
-      )}
+      {discardConfirm}
       <SurfaceFormShell
         mode="edit"
         canEdit={canEdit}
@@ -1941,9 +2009,62 @@ const SurfaceDetailPage: React.FC = () => {
           ) : null
         }
         topBanner={
-          error || refusingRequests || draft.restoredFrom ? (
+          error || refusingRequests || draft.restoredFrom || savedSince ? (
             <>
-              {draft.restoredFrom && (
+              {deletedSince !== null && (
+                <div
+                  className="alert alert-danger surface-page-alert mb-2 d-flex align-items-center gap-2"
+                  role="alert"
+                  data-testid="surface-deleted-since-banner"
+                >
+                  <i className="fas fa-exclamation-circle" aria-hidden="true" />
+                  <span className="flex-grow-1">{deletedSince}</span>
+                  <button
+                    type="button"
+                    className="btn btn-outline-secondary btn-sm"
+                    data-testid="surface-deleted-since-discard-button"
+                    disabled={saving || deleting}
+                    onClick={e => toggleDiscard(e.currentTarget)}
+                  >
+                    Discard my changes
+                  </button>
+                </div>
+              )}
+              {deletedSince === null && changedSince && (
+                <div
+                  className="alert alert-warning surface-page-alert mb-2 d-flex align-items-center gap-2"
+                  role="alert"
+                  data-testid="surface-changed-since-banner"
+                >
+                  <i className="fas fa-triangle-exclamation" aria-hidden="true" />
+                  <span className="flex-grow-1">
+                    <strong>This surface changed since you started editing.</strong> &quot;Save
+                    anyway&quot; replaces whatever someone else saved in the meantime.
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-outline-secondary btn-sm"
+                    data-testid="surface-changed-since-discard-button"
+                    disabled={saving || deleting}
+                    onClick={e => toggleDiscard(e.currentTarget)}
+                  >
+                    Discard my changes
+                  </button>
+                  {canEdit && (
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      data-testid="surface-changed-since-save-button"
+                      disabled={saving || deleting}
+                      title={saveDisabledReason}
+                      onClick={handleSaveAnyway}
+                    >
+                      Save anyway
+                    </button>
+                  )}
+                </div>
+              )}
+              {draft.restoredFrom && !changedSince && deletedSince === null && (
                 <div
                   className="alert alert-info surface-page-alert mb-2 d-flex align-items-center gap-2"
                   role="status"
