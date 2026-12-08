@@ -1879,7 +1879,7 @@ const SurfaceDetailPage: React.FC = () => {
         canEdit={canEdit}
         builder={builder}
         topBanner={
-          error || refusingRequests || draft.restoredFrom || (!draft.kept && hasUnsavedConfig) ? (
+          error || refusingRequests || draft.restoredFrom ? (
             <>
               {draft.restoredFrom && (
                 <div
@@ -1933,17 +1933,6 @@ const SurfaceDetailPage: React.FC = () => {
                       </p>
                     </ConfirmPopover>
                   )}
-                </div>
-              )}
-              {!draft.kept && hasUnsavedConfig && (
-                <div
-                  className="alert alert-warning surface-page-alert mb-2"
-                  role="alert"
-                  data-testid="surface-draft-not-kept"
-                >
-                  <i className="fas fa-exclamation-triangle me-2" aria-hidden="true" />
-                  This browser cannot keep your changes, so they are lost if you leave this page.
-                  Save them first.
                 </div>
               )}
               {refusingRequests && (

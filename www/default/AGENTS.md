@@ -1090,15 +1090,26 @@ version until the draft is saved.
     `surface-error-alert`. Deleting the surface deletes its draft, and a draft is deleted once
     nothing differs from the saved surface.
   - **Discard** asks first (`surface-draft-discard-confirm`), then deletes the draft and reads the
-    saved surface again from the gateway.
+    saved surface again from the gateway. The question's text waits for the designer's wording.
   - Back leaves without a question and keeps the draft. The page shows no "Leave site?" dialog
-    and no Undo toast, unless the browser refuses the draft: then `surface-draft-not-kept` says
-    "This browser cannot keep your changes, so they are lost if you leave this page. Save them
-    first." and closing the tab asks first.
+    and no Undo toast, unless the browser refuses the draft: then closing the tab asks first, as
+    the changes are kept nowhere else. No banner says so; its wording waits for the designer.
   - The page stays mounted when the route moves to another surface; each surface keeps its own
     draft, looked up after that surface loads.
-- New surfaces, the editor header, the Surfaces list and Sign Out do not use drafts yet. The
-  policy editor keeps `useDiscardWithUndo`.
+- **New surfaces.** `/surfaces/new` uses the same hook with `isNew`:
+  - The first change, node positions aside (`withoutNodePositions`), starts a draft with no saved
+    fingerprint under the page's random surface id, and the address becomes
+    `/surfaces/new?draft=<id>` (replacing `?protocol=`), so a reload continues it.
+  - Opening `/surfaces/new?draft=<id>` continues the signed-in user's draft with that id: the
+    protocol picker is skipped, the Access Point is not seeded over it, the typed name comes back
+    (a generated one keeps following the protocol), and Create uses that id. An id that is not a
+    UUID, or not this user's draft, starts a new surface with the picker.
+  - The draft keeps every change until the surface is created, which deletes it, even when the
+    changes are undone. A failed create keeps it. Back leaves without a question or Undo toast.
+  - No banner shows on reopening: the banner speaks of a last saved version, which a new surface
+    does not have.
+- The editor header, the Surfaces list and Sign Out do not use drafts yet. The policy editor
+  keeps `useDiscardWithUndo`.
 
 ### Policy input capture
 

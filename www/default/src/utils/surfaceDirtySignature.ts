@@ -28,3 +28,18 @@ export function withoutCanvasLayout(signature: string): string {
     return signature;
   }
 }
+
+/**
+ * The new surface page's dirty signature (`{ nodes, ... }`) without node positions, so moving a
+ * node alone is not a change to keep, as on a saved surface (`withoutCanvasLayout`).
+ */
+export function withoutNodePositions(signature: string): string {
+  try {
+    const outer: unknown = JSON.parse(signature);
+    if (!isRecord(outer) || !Array.isArray(outer.nodes)) return signature;
+    for (const node of outer.nodes) if (isRecord(node)) delete node.position;
+    return JSON.stringify(outer);
+  } catch {
+    return signature;
+  }
+}

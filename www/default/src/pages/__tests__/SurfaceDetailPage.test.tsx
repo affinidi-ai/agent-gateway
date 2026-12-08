@@ -1122,7 +1122,7 @@ describe('SurfaceDetailPage drafts', () => {
     expect(screen.getByTestId('access-point-public')).toHaveTextContent('undefined');
   });
 
-  it('says changes are not kept, and asks before the tab closes, when the browser refuses them', async () => {
+  it('asks before the tab closes, with no banner, when the browser refuses the draft', async () => {
     jest.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
       throw new Error('QuotaExceededError');
     });
@@ -1130,9 +1130,8 @@ describe('SurfaceDetailPage drafts', () => {
 
     fireEvent.click(await screen.findByText('Turn on Public access'));
 
-    expect(await screen.findByTestId('surface-draft-not-kept')).toHaveTextContent(
-      'This browser cannot keep your changes, so they are lost if you leave this page. Save them first.'
-    );
-    expect(leavePrompted()).toBe(true);
+    await waitFor(() => expect(leavePrompted()).toBe(true));
+    expect(screen.queryByTestId('surface-draft-banner')).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 });

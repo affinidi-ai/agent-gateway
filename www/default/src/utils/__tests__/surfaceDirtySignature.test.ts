@@ -1,4 +1,4 @@
-import { withoutCanvasLayout } from '../surfaceDirtySignature';
+import { withoutCanvasLayout, withoutNodePositions } from '../surfaceDirtySignature';
 
 const signature = (canvas: unknown, extra: Record<string, unknown> = {}) =>
   JSON.stringify({
@@ -82,5 +82,32 @@ describe('withoutCanvasLayout', () => {
     expect(JSON.parse(JSON.parse(withoutCanvasLayout(noCanvas)).variantsSig).s.__base__).toEqual({
       target: {},
     });
+  });
+});
+
+describe('withoutNodePositions', () => {
+  const flatSignature = (nodes: unknown[], description = '') =>
+    JSON.stringify({ nodes, description });
+
+  it('ignores where nodes sit', () => {
+    const before = flatSignature([{ id: 'npc', config: { a: 1 }, position: { x: 1, y: 2 } }]);
+    const moved = flatSignature([{ id: 'npc', config: { a: 1 }, position: { x: 9, y: 9 } }]);
+
+    expect(withoutNodePositions(moved)).toBe(withoutNodePositions(before));
+  });
+
+  it('keeps every other change', () => {
+    const before = flatSignature([{ id: 'npc', config: { a: 1 }, position: { x: 1, y: 2 } }]);
+
+    expect(withoutNodePositions(flatSignature([{ id: 'npc', config: { a: 2 } }]))).not.toBe(
+      withoutNodePositions(before)
+    );
+    expect(
+      withoutNodePositions(flatSignature([{ id: 'npc', config: { a: 1 } }], 'edited'))
+    ).not.toBe(withoutNodePositions(before));
+  });
+
+  it('returns a signature it cannot read unchanged', () => {
+    expect(withoutNodePositions('not json')).toBe('not json');
   });
 });

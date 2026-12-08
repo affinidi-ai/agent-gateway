@@ -11,9 +11,14 @@ export interface UseSurfaceDraftOptions {
   /** Whose drafts (`useDraftOwner`); null keeps none. */
   owner: string | null;
   surfaceId: string | undefined;
-  /** The saved surface the editor shows. */
+  /**
+   * A surface that was never saved: its draft is looked up when the page opens, has no saved
+   * version, and stays until the surface is created or the draft is discarded.
+   */
+  isNew?: boolean;
+  /** The saved surface the editor shows; null for a new surface. */
   saved: AgentSurface | null;
-  /** True while the saved surface loads. */
+  /** True while the saved surface loads; false for a new surface. */
   loading: boolean;
   /** True while a save or a delete runs: the draft is then neither kept nor deleted. */
   busy: boolean;
@@ -26,6 +31,8 @@ export interface UseSurfaceDraftOptions {
   /** Puts a kept snapshot back into the editor. */
   restore: (snapshot: string) => void;
   name: string;
+  /** Called after each change is kept. */
+  onKept?: () => void;
 }
 
 export interface UseSurfaceDraftResult {
@@ -45,11 +52,16 @@ export interface UseSurfaceDraftResult {
  * the saved surface is kept, and the draft is deleted when nothing differs any more. Restoring
  * does not keep the draft again, so its time stays the time of the last change.
  *
+ * A new surface (`isNew`) looks its draft up when the page opens. Its first change starts the
+ * draft, which then keeps every change until the surface is created or the draft is discarded,
+ * even when the changes are undone.
+ *
  * When the browser refuses the draft, `kept` turns false and closing the tab asks first, as the
  * changes are kept nowhere else.
  */
 export function useSurfaceDraft(options: UseSurfaceDraftOptions): UseSurfaceDraftResult {
   const { owner, surfaceId, saved, loading, busy, signature } = options;
+  const isNew = options.isNew === true;
   const latest = useRef(options);
   latest.current = options;
 
@@ -79,16 +91,17 @@ export function useSurfaceDraft(options: UseSurfaceDraftOptions): UseSurfaceDraf
     setWriteFailed(false);
   }, []);
 
-  // Once per surface, after its first load: put back the draft kept for it.
+  // Once per surface, when a new one opens or after a saved one first loads: put back its draft.
   useEffect(() => {
-    if (loading) {
-      loadingForRef.current = surfaceId;
-      return;
+    if (!isNew) {
+      if (loading) {
+        loadingForRef.current = surfaceId;
+        return;
+      }
+      if (loadingForRef.current !== surfaceId) return;
+      if (!saved || saved.surface_id !== surfaceId) return;
     }
-    if (!surfaceId || loadingForRef.current !== surfaceId || decidedForRef.current === surfaceId) {
-      return;
-    }
-    if (!saved || saved.surface_id !== surfaceId) return;
+    if (!surfaceId || decidedForRef.current === surfaceId) return;
     decidedForRef.current = surfaceId;
     activeForRef.current = undefined;
     forget();
@@ -100,7 +113,7 @@ export function useSurfaceDraft(options: UseSurfaceDraftOptions): UseSurfaceDraf
       setRestoredFrom({ surfaceId, keptAt: draft.keptAt });
     }
     setSettled(n => n + 1);
-  }, [loading, surfaceId, saved, owner, forget]);
+  }, [isNew, loading, surfaceId, saved, owner, forget]);
 
   // The render after the lookup shows the restored state: that is what the draft holds.
   useEffect(() => {
@@ -109,16 +122,16 @@ export function useSurfaceDraft(options: UseSurfaceDraftOptions): UseSurfaceDraf
     keptSignatureRef.current = restoredRef.current ? signatureRef.current : null;
   }, [settled]);
 
-  // Keep every change, and delete the draft once nothing differs from the saved surface.
+  // Keep every change. A saved surface's draft is deleted once nothing differs from what was
+  // saved; a new surface's draft stays once started.
   useEffect(() => {
     const current = latest.current;
     if (!surfaceId || activeForRef.current !== surfaceId || current.loading || current.busy) {
       return;
     }
-    if (!current.hasChanges()) {
-      if (keptSignatureRef.current !== null && owner !== null) {
-        removeStoredDraft(owner, surfaceId);
-      }
+    const stored = keptSignatureRef.current !== null;
+    if (!current.hasChanges() && !(isNew && stored)) {
+      if (stored && owner !== null) removeStoredDraft(owner, surfaceId);
       forget();
       return;
     }
@@ -139,7 +152,8 @@ export function useSurfaceDraft(options: UseSurfaceDraftOptions): UseSurfaceDraf
     });
     keptSignatureRef.current = written ? signature : null;
     setWriteFailed(!written);
-  }, [owner, surfaceId, signature, loading, busy, settled, forget]);
+    if (written) current.onKept?.();
+  }, [isNew, owner, surfaceId, signature, loading, busy, settled, forget]);
 
   const kept = owner !== null && !writeFailed;
 
