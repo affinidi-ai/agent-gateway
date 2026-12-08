@@ -23,5 +23,11 @@ changes:
   changed: []
   fixed: []
   removed: []
-  security: []
+  security:
+    - timestamp: '2026-12-08T00:00:00Z'
+      title: Update serde_json to 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650
+      description: >-
+        serde_json 1.0.154 could overflow the stack while parsing a deeply nested value from
+        untrusted input, and skipped JSON validation when a RawValue was read from a map. Version
+        1.0.157 fixes both, and the Rust dependency audit passes again.
   breaking: []
