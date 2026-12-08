@@ -3,7 +3,7 @@ use reqwest::Method;
 
 use crate::bdd_support::config::single_surface_fixture::ControlKeyTrustAgentSetup;
 use crate::bdd_support::trust_agent::{Behaviour, MockTrustAgent};
-use crate::steps::credential_save::send;
+use crate::support::send;
 use crate::world::SurfaceWorld;
 
 async fn trust_agent(

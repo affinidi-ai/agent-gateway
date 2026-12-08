@@ -2,12 +2,16 @@ import React, { useEffect, useState } from 'react';
 import { apiClient } from '../../api';
 import { AppButton } from '../shared/AppButton';
 import { useOptionalPermissions } from '../../context/PermissionsContext';
+import DidMethodField from '../shared/DidMethodField';
+import { DidMethodSupport, effectiveDidMethod } from '../../utils/didMethods';
 
 interface Mediator {
   id: string;
   name: string;
   registered?: boolean;
   status: 'active' | 'disabled';
+  /** Whether the mediator's endpoint is on a local host; absent on older gateways. */
+  endpoint_is_local?: boolean;
 }
 
 export interface DetailsStepWording {
@@ -19,6 +23,7 @@ export interface DetailsStepWording {
   mediatorDefaultOption: string;
   mediatorLoadError: string;
   mediatorHelp: string;
+  didMethodHelp: string;
 }
 
 const DEFAULT_WORDING: DetailsStepWording = {
@@ -33,6 +38,7 @@ const DEFAULT_WORDING: DetailsStepWording = {
     "Your mediators could not be loaded, so only the inviter's mediator is offered.",
   mediatorHelp:
     "By default the permanent connection is homed on the inviter's mediator. Selecting one of your own active, registered mediators homes it there instead. Requests between gateways on different mediators arrive only when both mediators relay, which needs mediator v0.33.2 or later. Modern MCP requests are not relayed yet, so they reach only gateways on the same mediator.",
+  didMethodHelp: 'The DID method used to generate the identity for this connection.',
 };
 
 interface EnterDetailsStepProps {
@@ -45,8 +51,13 @@ interface EnterDetailsStepProps {
   onCancel: () => void;
   initialName?: string;
   initialDescription?: string;
+  /** The DID method picked earlier; empty when none was, so the default applies. */
   initialDidMethod?: string;
   initialAcceptorMediatorId?: string;
+  /** Where this gateway's DIDs live; `null` when unknown. */
+  didMethodSupport?: DidMethodSupport | null;
+  /** `didMethodSupport` is still loading: no default yet, and Next waits for it. */
+  didMethodLoading?: boolean;
   wording?: Partial<DetailsStepWording>;
 }
 
@@ -55,14 +66,16 @@ const EnterDetailsStep: React.FC<EnterDetailsStepProps> = ({
   onCancel,
   initialName = '',
   initialDescription = '',
-  initialDidMethod = 'web',
+  initialDidMethod = '',
   initialAcceptorMediatorId = '',
+  didMethodSupport = null,
+  didMethodLoading = false,
   wording: wordingOverrides,
 }) => {
   const wording = { ...DEFAULT_WORDING, ...wordingOverrides };
   const [name, setName] = useState(initialName);
   const [description, setDescription] = useState(initialDescription);
-  const [didMethod, setDidMethod] = useState(initialDidMethod);
+  const [pickedDidMethod, setPickedDidMethod] = useState(initialDidMethod);
   const [acceptorMediatorId, setAcceptorMediatorId] = useState(initialAcceptorMediatorId);
   const [mediators, setMediators] = useState<Mediator[]>([]);
   const [mediatorsLoadFailed, setMediatorsLoadFailed] = useState(false);
@@ -84,9 +97,26 @@ const EnterDetailsStep: React.FC<EnterDetailsStepProps> = ({
   }, [canViewMediators]);
 
   const registeredMediators = mediators.filter(m => m.registered && m.status === 'active');
+  // The inviter's mediator (the default) isn't known until the link is accepted.
+  const acceptorMediator = canViewMediators
+    ? registeredMediators.find(m => m.id === acceptorMediatorId)
+    : undefined;
+  const mediatorIsLocal = acceptorMediator
+    ? acceptorMediator.endpoint_is_local === true
+    : undefined;
+  const didMethod = effectiveDidMethod(
+    pickedDidMethod,
+    didMethodSupport,
+    mediatorIsLocal,
+    didMethodLoading
+  );
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+
+    // Next waits for the DID method support, so a default is never sent before the
+    // recommendation arrives; Enter must not get past that either.
+    if (didMethodLoading) return;
 
     if (!name.trim()) {
       setError(wording.nameRequired);
@@ -163,23 +193,17 @@ const EnterDetailsStep: React.FC<EnterDetailsStepProps> = ({
             </small>
           </div>
 
-          <div className="mb-3">
-            <label htmlFor="didMethod">DID Method</label>
-            <select
-              className="form-select"
-              id="didMethod"
-              value={didMethod}
-              onChange={e => setDidMethod(e.target.value)}
-              data-testid="wizard-oob-did-method-select"
-            >
-              <option value="web">Web (did:web)</option>
-              <option value="webvh">WebVH (did:webvh)</option>
-              <option value="peer">Peer (did:peer)</option>
-            </select>
-            <small className="form-text text-muted">
-              The DID method used to generate the identity for this connection.
-            </small>
-          </div>
+          <DidMethodField
+            value={didMethod}
+            onChange={setPickedDidMethod}
+            support={didMethodSupport}
+            loading={didMethodLoading}
+            mediatorIsLocal={mediatorIsLocal}
+            // The inviter's mediator also has to fetch the DID, and it isn't known yet.
+            otherMediatorUnknown
+            help={wording.didMethodHelp}
+            testId="wizard-oob-did-method-select"
+          />
 
           {canViewMediators && (
             <div className="mb-3">
@@ -236,6 +260,7 @@ const EnterDetailsStep: React.FC<EnterDetailsStepProps> = ({
               type="submit"
               variant="primary"
               size="md"
+              disabled={didMethodLoading}
               iconEnd={<i className="fas fa-arrow-right"></i>}
               data-testid="wizard-next"
             >

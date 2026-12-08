@@ -576,7 +576,7 @@ fn check_signature_covers_the_response(xml: &str) -> Result<()> {
             let attribute = attribute.context("Failed to read a SAML response attribute")?;
             let key = attribute.key.local_name();
             let value = attribute
-                .decode_and_unescape_value(reader.decoder())
+                .decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, reader.decoder())
                 .context("Failed to read a SAML response attribute")?
                 .into_owned();
             match key.as_ref() {

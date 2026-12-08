@@ -9,10 +9,11 @@ use crate::bdd_support::admin_client::{AdminApiClient, RecordedResponse};
 use crate::bdd_support::config;
 use crate::bdd_support::config::single_surface_fixture::{StoredApiKeyFixture, SurfaceSourceAuthConfig};
 use crate::bdd_support::gateway_process::{GatewayProcess, SURFACE_TEST_AUTH_TOKEN};
-use crate::steps::credential_save::{save_surface, send, stored_surface, surface_id};
+use crate::steps::credential_save::{save_surface, stored_surface, surface_id};
 use crate::steps::target_credential::before_the_gateway_starts;
 use crate::steps::then::gateway_log;
 use crate::steps::when::{build_primary_target_surface_payload, ensure_gateway_running};
+use crate::support::send;
 use crate::world::SurfaceWorld;
 
 /// The line the gateway logs when it has revoked the API keys of surfaces that no longer exist.

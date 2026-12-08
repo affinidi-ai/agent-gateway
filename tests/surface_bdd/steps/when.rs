@@ -525,6 +525,15 @@ async fn start_gateway_if_needed(world: &mut SurfaceWorld) {
     {
         egress_allowlist.push(issuer.clone());
     }
+    // Accepting an OOB invitation fetches it and the inviter's mediator DID from a
+    // loopback server, which egress refuses unless the allow-list names it.
+    if let Some(invitation) = &world.served_invitation {
+        egress_allowlist.push(
+            invitation
+                .origin()
+                .to_string(),
+        );
+    }
     if !egress_allowlist.is_empty() {
         gateway_env.insert("AG_BDD_EGRESS_ALLOWLIST".to_string(), egress_allowlist.join(","));
     }

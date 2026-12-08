@@ -3270,7 +3270,7 @@ pub async fn prepare_mcp_request(
         let mut headers = reqwest::header::HeaderMap::new();
         let name = reqwest::header::HeaderName::from_bytes(header_name.as_bytes())
             .map_err(|e| format!("Invalid target auth header name '{}': {}", header_name, e))?;
-        let mut value = reqwest::header::HeaderValue::from_str(header_value)
+        let mut value = reqwest::header::HeaderValue::from_bytes(header_value.as_bytes())
             .map_err(|e| format!("Invalid target auth header value: {}", e))?;
         // A credential, whatever header it goes in: never indexed by HPACK.
         value.set_sensitive(true);
@@ -5636,6 +5636,37 @@ mod tests {
                 .is_ok(),
             "a tool whose answers declare no file still prepares without a Target credential"
         );
+    }
+
+    #[tokio::test]
+    async fn a_non_ascii_target_credential_still_prepares_the_call() {
+        use serde_json::json;
+
+        let mut proxy = owned("credentialed", None);
+        proxy.base_url = "https://backend.example".into();
+        proxy.openapi_spec = json!({
+            "openapi": "3.0.0", "info": {"title": "Items", "version": "1"}, "paths": {
+                "/items": {"get": {"operationId": "list_items", "responses": {"200": {
+                    "description": "OK", "content": {"application/json": {"schema": {"type": "object"}}}
+                }}}}
+            }
+        })
+        .to_string();
+        let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+
+        let prepared = super::prepare_mcp_request(
+            &proxy,
+            list.clone(),
+            Some(("x-api-key".into(), "clé-secrète".into())),
+            "credentialed",
+        )
+        .await;
+        let refused =
+            super::prepare_mcp_request(&proxy, list, Some(("x-api-key".into(), "line\nbreak".into())), "credentialed")
+                .await;
+
+        assert!(prepared.is_ok(), "a credential with non-ASCII characters is sent as its bytes");
+        assert!(refused.is_err(), "a credential with a control character is still refused");
     }
 
     #[tokio::test]

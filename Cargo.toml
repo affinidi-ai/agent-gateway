@@ -25,7 +25,8 @@ http-body-util = "0.1.3"
 tokio-rustls = { version = "0.26.4", default-features = false, features = [
     "ring",
 ] }
-rustls = { version = "0.23.46", default-features = false, features = [
+# Below 0.23.48, which deprecates the ring provider this binary uses.
+rustls = { version = ">=0.23.46, <0.23.48", default-features = false, features = [
     "ring",
     "tls12",
 ] }
@@ -35,7 +36,7 @@ rustls-native-certs = "0.8.3"
 # Serialization
 strum = { version = "0.27", features = ["derive"] }
 serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.149"
+serde_json = "1.0.157"
 serde_json_canonicalizer = "0.3.2"
 serde_dynamo = { version = "4", features = ["aws-sdk-dynamodb+1"] }
 serde_urlencoded = "0.7"
@@ -169,7 +170,10 @@ jsonschema = "0.41.0"
 # `serde_json_canonicalizer` rather than `serde_jcs`: this binary builds
 # `serde_json` with `arbitrary_precision` (the alloy stack enables it), under
 # which `serde_jcs` panics on any number it is asked to serialise.
-didwebvh-rs = { version = "0.8.2", optional = true }
+#
+# Below 0.8.4: later releases move to `affinidi-data-integrity` 0.10 while
+# `VtaDiSigner` implements the 0.9 `Signer` trait.
+didwebvh-rs = { version = ">=0.8.3, <0.8.4", optional = true }
 
 # WebAuthn for passkey authentication
 webauthn-rs = "0.5"
@@ -180,7 +184,7 @@ url = "2.5.8"
 samael = "0.0.21"
 flate2 = "1.1.9"
 openssl = "0.10"
-quick-xml = { version = "0.39", features = ["serialize"] }
+quick-xml = { version = "0.41", features = ["serialize"] }
 
 # JWT / OIDC
 jsonwebtoken = { version = "10.3.0", features = ["rust_crypto"] }

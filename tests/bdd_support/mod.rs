@@ -21,6 +21,7 @@ pub mod mcp_metadata;
 pub mod mediator;
 pub mod mock_server;
 pub mod oidc;
+pub mod oob_invitation;
 pub mod passkey;
 pub mod policies;
 pub mod presentation_signer;

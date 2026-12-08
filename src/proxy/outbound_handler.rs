@@ -3152,7 +3152,10 @@ async fn transit_target_auth_header(
     .await
     {
         Ok(Some((name, value))) => {
-            match (axum::http::HeaderName::from_bytes(name.as_bytes()), axum::http::HeaderValue::from_str(&value)) {
+            match (
+                axum::http::HeaderName::from_bytes(name.as_bytes()),
+                axum::http::HeaderValue::from_bytes(value.as_bytes()),
+            ) {
                 (Ok(name), Ok(value)) => Ok(Some((name, value))),
                 _ => Err(refuse_unsendable_target_credential(ctx, target_auth)),
             }
