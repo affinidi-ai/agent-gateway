@@ -79,9 +79,6 @@ pub struct LegacySseExchange {
     /// The `message` event reply to each accepted POST, in order. A reply that
     /// is not JSON is kept as a JSON string.
     pub replies: Vec<Value>,
-    /// The body of the session POST the gateway refused, if one was. A body
-    /// that is not JSON is kept as a JSON string.
-    pub refused_post_body: Option<Value>,
     /// Why the event stream ended before the expected event, if it did.
     pub stream_error: Option<String>,
 }
@@ -150,11 +147,6 @@ pub async fn legacy_sse_session(
             .post_statuses
             .push(post_status.as_u16());
         if post_status != reqwest::StatusCode::ACCEPTED {
-            let text = post_resp
-                .text()
-                .await
-                .unwrap_or_default();
-            exchange.refused_post_body = Some(serde_json::from_str(&text).unwrap_or(Value::String(text)));
             break;
         }
         if body.get("id").is_none() {

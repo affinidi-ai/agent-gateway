@@ -203,6 +203,35 @@ async fn appliance_wide_policy_denies(
     .await;
 }
 
+#[given(expr = "an appliance-wide surface policy {string} denies every request with reason {string}")]
+async fn appliance_wide_policy_denies_with_reason(
+    world: &mut SurfaceWorld,
+    policy_name: String,
+    reason: String,
+) {
+    let rego = format!("package surface.policy\n\ndefault allow := false\n\ndeny_reason := {}\n", json!(reason));
+    enforce_appliance_wide_policy(world, "bdd-appliance-deny-with-reason", &policy_name, "Denies every request", &rego)
+        .await;
+}
+
+#[given(expr = "an appliance-wide gateway policy {string} denies every request with reason {string}")]
+async fn appliance_wide_gateway_policy_denies_with_reason(
+    world: &mut SurfaceWorld,
+    policy_name: String,
+    reason: String,
+) {
+    enforce_appliance_wide_policy_on_plane(
+        world,
+        "gateway",
+        "bdd-appliance-gateway-deny-with-reason",
+        &policy_name,
+        "Denies every request",
+        &crate::bdd_support::policies::build_gateway_deny_all_with_reason_policy(&reason),
+        false,
+    )
+    .await;
+}
+
 #[given(expr = "an appliance-wide surface policy {string} fails to evaluate")]
 async fn appliance_wide_policy_fails_to_evaluate(
     world: &mut SurfaceWorld,

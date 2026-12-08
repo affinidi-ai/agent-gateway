@@ -3794,7 +3794,14 @@ async fn proxy_charged_request(
             connection_guard
                 .decrement()
                 .await;
-            return Err(gateway_policy_refusal(&state.surface, &body_bytes, crate::policies::APPLIANCE_POLICY_REFUSAL));
+            return Err(answer_gateway_policy_refusal(
+                &state.surface,
+                &method,
+                &uri,
+                &body_bytes,
+                gateway_policy_refusal(&state.surface, &body_bytes, crate::policies::APPLIANCE_POLICY_REFUSAL),
+            )
+            .await);
         }
     }
 
@@ -3877,11 +3884,14 @@ async fn proxy_charged_request(
                 connection_guard
                     .decrement()
                     .await;
-                return Err(gateway_policy_refusal(
+                return Err(answer_gateway_policy_refusal(
                     &state.surface,
+                    &method,
+                    &uri,
                     &body_bytes,
-                    crate::policies::GATEWAY_POLICY_REFUSAL,
-                ));
+                    gateway_policy_refusal(&state.surface, &body_bytes, crate::policies::GATEWAY_POLICY_REFUSAL),
+                )
+                .await);
             }
             Err(e) => {
                 channel_warn!(config_id, "Gateway policy evaluation error (denying request): {}", e);
@@ -3905,11 +3915,14 @@ async fn proxy_charged_request(
                 connection_guard
                     .decrement()
                     .await;
-                return Err(gateway_policy_refusal(
+                return Err(answer_gateway_policy_refusal(
                     &state.surface,
+                    &method,
+                    &uri,
                     &body_bytes,
-                    crate::policies::GATEWAY_POLICY_REFUSAL,
-                ));
+                    gateway_policy_refusal(&state.surface, &body_bytes, crate::policies::GATEWAY_POLICY_REFUSAL),
+                )
+                .await);
             }
         }
     }
@@ -4965,7 +4978,7 @@ async fn proxy_charged_request(
                     connection_guard
                         .decrement()
                         .await;
-                    return Err(deny);
+                    return Err(refuse_on_legacy_sse_session(&session_id, &body_bytes, deny).await);
                 }
             };
 
@@ -11678,6 +11691,70 @@ fn surface_policy_refusal(
 /// The plain `403` a surface policy refusal answers outside an MCP JSON-RPC request.
 fn surface_policy_forbidden(message: &str) -> Response {
     (StatusCode::FORBIDDEN, axum::Json(serde_json::json!({"error": "Forbidden", "message": message}))).into_response()
+}
+
+/// The live Legacy SSE session a message POST is sent on, on an MCP surface whose Legacy SSE
+/// sessions this gateway holds itself (a `proxy://` or `fabric://` Target).
+async fn held_legacy_sse_session(
+    surface: &crate::config::agent_surface::AgentSurface,
+    method: &axum::http::Method,
+    uri: &axum::http::Uri,
+) -> Option<String> {
+    let endpoint = surface
+        .target
+        .endpoint
+        .as_str();
+    if surface.channel_protocol() != crate::config::ChannelProtocol::Mcp
+        || method != axum::http::Method::POST
+        || !uri
+            .path()
+            .contains("/mcp/messages")
+        || !(endpoint.starts_with("proxy://") || endpoint.starts_with("fabric://"))
+    {
+        return None;
+    }
+    let session_id = crate::mcp::sse_server::extract_session_id(uri.query())?;
+    CHANNEL_SSE_SESSION_MGR
+        .session_exists(&session_id)
+        .await
+        .then_some(session_id)
+}
+
+/// A refusal of a Legacy SSE message POST, answered as the session answers every message: the
+/// refusal goes on `session_id` (nothing for a notification) and the POST gets `202`.
+async fn refuse_on_legacy_sse_session(
+    session_id: &str,
+    body_bytes: &[u8],
+    refusal: Response,
+) -> Response {
+    let request: serde_json::Value = serde_json::from_slice(body_bytes).unwrap_or_default();
+    if request.get("id").is_some() {
+        let status = refusal.status();
+        let body = axum::body::to_bytes(refusal.into_body(), 1024 * 1024)
+            .await
+            .unwrap_or_default();
+        let message =
+            legacy_sse_refusal_message(status, &String::from_utf8_lossy(&body), &request, || "Forbidden".to_string());
+        CHANNEL_SSE_SESSION_MGR
+            .send_response(session_id, &message)
+            .await;
+    }
+    StatusCode::ACCEPTED.into_response()
+}
+
+/// `refusal` as the answer to a request a gateway-level policy refused: on the request's Legacy
+/// SSE session when it is a message POST on one, otherwise as it is.
+async fn answer_gateway_policy_refusal(
+    surface: &crate::config::agent_surface::AgentSurface,
+    method: &axum::http::Method,
+    uri: &axum::http::Uri,
+    body_bytes: &[u8],
+    refusal: Response,
+) -> Response {
+    match held_legacy_sse_session(surface, method, uri).await {
+        Some(session_id) => refuse_on_legacy_sse_session(&session_id, body_bytes, refusal).await,
+        None => refusal,
+    }
 }
 
 /// Evaluate the gateway caller rule, appliance-wide first and then the gateway's own,

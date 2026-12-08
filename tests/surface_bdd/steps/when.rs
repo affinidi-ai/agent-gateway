@@ -1528,14 +1528,9 @@ async fn send_over_legacy_sse_session_and_record(
             .stream_headers
             .clone(),
         body: exchange
-            .refused_post_body
-            .clone()
-            .or_else(|| {
-                exchange
-                    .replies
-                    .last()
-                    .cloned()
-            })
+            .replies
+            .last()
+            .cloned()
             .unwrap_or(serde_json::Value::Null),
     });
     world.sse_endpoint_path = exchange.endpoint_path;

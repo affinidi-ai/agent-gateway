@@ -1004,14 +1004,9 @@ async fn send_over_one_legacy_sse_session(
         .get("content-type")
         .cloned();
     world.response_body = exchange
-        .refused_post_body
-        .clone()
-        .or_else(|| {
-            exchange
-                .replies
-                .last()
-                .cloned()
-        });
+        .replies
+        .last()
+        .cloned();
     world.response_text = None;
     let mut replies = exchange.replies.into_iter();
     world.legacy_sse_exchange = bodies

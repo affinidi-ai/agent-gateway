@@ -21,9 +21,10 @@ gateway deny is final. Using the wrong package name fails closed.
 There are exactly two policy planes — **Gateway** (appliance-to-appliance) and
 **Agent Surface**. Legacy `package channel.policy` is auto-migrated to
 `surface.policy` at boot. Deny reason: `data.surface.policy.deny_reason` /
-`data.gateway.policy.deny_reason`. A Transit Point's own policy and a surface policy refusing a
-request reached over Fabric send their deny reason to the caller, so it must not include `input`
-data the caller should not see. A gateway policy's `deny_reason` never reaches a caller, on the
+`data.gateway.policy.deny_reason`. A Transit Point's own policy, a surface policy refusing a
+request reached over Fabric, and an Access Point or surface policy refusing a single MCP JSON-RPC
+request on any path send their deny reason to the caller, so it must not include `input` data the
+caller should not see. A gateway policy's `deny_reason` never reaches a caller, on the
 direct path or over Fabric; it is recorded in the audit only. A gateway policy may also define
 `data.gateway.policy.caller_deny`, evaluated once the caller's identity is resolved; see
 [Gateway caller rule](#gateway-caller-rule).
@@ -31,15 +32,17 @@ direct path or over Fabric; it is recorded in the audit only. A gateway policy m
 A gateway-level (appliance-wide or per-gateway, the [gateway caller rule](#gateway-caller-rule)
 included), Access Point or surface policy that refuses a single JSON-RPC request on an MCP surface
 answers it with an MCP error under the request's id, on every path: a direct request, the sending
-gateway of a `fabric://` surface (before anything crosses Fabric), a `proxy://` MCP Proxy (on a Legacy
-SSE session, as the answer to the refused message POST), and Fabric receive, whose answer the sending
-gateway relays to its caller on the legacy and modern (`2026-07-28`) paths alike. A `tools/call`, with or without `"jsonrpc": "2.0"`, gets the tool policy error (`200`,
+gateway of a `fabric://` surface (before anything crosses Fabric), a `proxy://` MCP Proxy, and Fabric
+receive, whose answer the sending gateway relays to its caller on the legacy and modern
+(`2026-07-28`) paths alike. On a Legacy SSE session of a `proxy://` or `fabric://` surface the
+refusal is a message on the session and the refused message POST gets `202`, as every message on
+the session does; a refused notification gets no session message. A `tools/call`, with or without `"jsonrpc": "2.0"`, gets the tool policy error (`200`,
 `-32001`, `Tool '<name>' is not allowed by policy`); any other method gets `403` with `-32001`
 and `Request blocked by appliance-wide policy`, `Request blocked by gateway policy` or `Agent
 trust policy denied the request`. An id that is not a string or an integer is answered as
-`null` (a `2026-07-28` request with such an id is refused at admission, before policy). A JSON-RPC
-notification, a `tools/call` included, gets `403` and an error with no id, as an HTTP transport
-answers a notification it does not accept. On a surface with MCP tool policies, a `tools/call`
+`null` (a `2026-07-28` request with such an id is refused at admission, before policy). On Fabric
+receive, a JSON-RPC notification, a `tools/call` included, gets `403` and an error with no id, as an
+HTTP transport answers a notification it does not accept. There, on a surface with MCP tool policies, a `tools/call`
 notification that gateway policy and the caller rule allow is refused before the surface policy
 runs, with `400` and a `-32600` error with no id, since a tool call needs an id to be checked and
 answered; any other notification passes the tool policies, as on direct requests, and reaches the
