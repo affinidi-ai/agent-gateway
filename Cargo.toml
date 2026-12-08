@@ -171,9 +171,9 @@ jsonschema = "0.41.0"
 # `serde_json` with `arbitrary_precision` (the alloy stack enables it), under
 # which `serde_jcs` panics on any number it is asked to serialise.
 #
-# Below 0.8.6, which moves to `affinidi-data-integrity` 0.10 while
+# Below 0.8.4: later releases move to `affinidi-data-integrity` 0.10 while
 # `VtaDiSigner` implements the 0.9 `Signer` trait.
-didwebvh-rs = { version = ">=0.8.3, <0.8.6", optional = true }
+didwebvh-rs = { version = ">=0.8.3, <0.8.4", optional = true }
 
 # WebAuthn for passkey authentication
 webauthn-rs = "0.5"
