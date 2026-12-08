@@ -184,7 +184,7 @@ url = "2.5.8"
 samael = "0.0.21"
 flate2 = "1.1.9"
 openssl = "0.10"
-quick-xml = { version = "0.41", features = ["serialize"] }
+quick-xml = { version = "0.42", features = ["serialize"] }
 
 # JWT / OIDC
 jsonwebtoken = { version = "10.3.0", features = ["rust_crypto"] }
