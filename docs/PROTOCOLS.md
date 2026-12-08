@@ -903,19 +903,24 @@ gateway authenticates, since the suite sends no credentials.
 
 A Transit Point's `protocol` (`a2a`, `ap2`, `mcp` or `http`) is the protocol of its destination,
 whatever protocol its surface speaks, and one surface can hold Transit Points of different
-protocols. Everything that reads the managed agent's request body on a Transit Point (Agent Identity and
-policy input) reads it as that protocol writes it; Workload Binding reads the transit token and
-the caller's credential, not the body: `params._meta` (or top-level
-`_meta`) for MCP, `message.metadata` and the identity extension for A2A and AP2. The Access
-Point reads identity through the same functions for the same protocol. An MCP identity schema is
+protocols. Agent Identity and policy input read the managed agent's request body as that protocol
+writes it: `params._meta` (or top-level `_meta`) for MCP, `message.metadata` and the identity
+extension for A2A and AP2. Workload Binding reads the transit token and the caller's credential,
+not the body. The Access Point and a Transit Point read an MCP identity through the same
+functions; an A2A identity is read by the same extension rules on each. An MCP identity schema is
 written under the identity's meta field (`properties.agentIdentity`), as the Access Point reads
-it, and the Transit Point reads it the same way.
+it; a schema written at the top level fails with `422` and a message saying to move it under the
+meta field.
 
-A Transit Point whose destination fixes a protocol must speak it: an `a2a-proxy://` destination
-needs `a2a` or `ap2`, and a `proxy://` MCP Proxy destination needs `mcp`. A save with another
-protocol is refused with `400`, naming the Transit Point, its protocol and the destination. A
-`fabric://` or HTTP destination does not reveal its protocol, so the configured one is trusted
-there; a request whose body speaks another protocol is refused with `422` at runtime.
+A Transit Point whose destination fixes a protocol must speak it: a `proxy://` MCP Proxy
+destination needs `mcp`. A save with another protocol is refused with `400`, naming the Transit
+Point, its protocol and the destination. A `fabric://` or HTTP(S) destination does not reveal its
+protocol, so the configured one is trusted there and a request whose body speaks another protocol
+is refused with `422` at runtime. The check runs when a surface is saved, not when a stored one
+is loaded, so a stored mismatch is refused at its next save.
+
+Response policy input still carries the surface's protocol in `SurfaceContext.protocol`, whatever
+a Transit Point speaks.
 
 ## Target Credential Scope
 

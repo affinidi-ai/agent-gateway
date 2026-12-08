@@ -3726,19 +3726,13 @@ pub enum TrustCheckValidationError {
         source: HeaderMetadataMappingValidationError,
     },
     #[error(
-        "transit point '{alias}' speaks {protocol} but its target {target_endpoint} is an {target_kind}; \
-         set the Transit Point protocol to {expected}"
+        "transit point '{alias}' speaks {protocol} but its target {target_endpoint} is an MCP proxy; \
+         set the Transit Point protocol to mcp"
     )]
-    TransitPointProtocolMismatch {
-        alias: String,
-        protocol: TransitProtocol,
-        target_endpoint: String,
-        target_kind: &'static str,
-        expected: &'static str,
-    },
+    TransitPointProtocolMismatch { alias: String, protocol: TransitProtocol, target_endpoint: String },
     #[error(
         "transit point '{alias}' takes its identity from its transit token, so require_transit_token \
-         must be true and its fields must not be empty or named credential_type"
+         must be true and its fields must have plain names (not empty, padded or credential_type)"
     )]
     TransitPointTransitTokenIdentityInvalid { alias: String },
     #[error(
@@ -4624,7 +4618,8 @@ impl AgentSurface {
         };
         for tp in &transit.points {
             if let Some(crate::source_auth::ManagedIdentityConfig::FromTransitToken { fields }) = &tp.managed_identity
-                && (!tp.require_transit_token || fields.is_empty() || fields.contains_key("credential_type"))
+                && (!tp.require_transit_token
+                    || !crate::source_auth::ManagedIdentityConfig::transit_token_fields_are_valid(fields))
             {
                 return Err(TrustCheckValidationError::TransitPointTransitTokenIdentityInvalid {
                     alias: tp.alias.clone(),
@@ -4640,20 +4635,11 @@ impl AgentSurface {
         };
         for tp in &transit.points {
             let endpoint = tp.target_endpoint.trim();
-            let (target_kind, accepted, expected) = if endpoint.starts_with("a2a-proxy://") {
-                ("A2A proxy", &[TransitProtocol::A2a, TransitProtocol::Ap2][..], "a2a or ap2")
-            } else if endpoint.starts_with("proxy://") {
-                ("MCP proxy", &[TransitProtocol::Mcp][..], "mcp")
-            } else {
-                continue;
-            };
-            if !accepted.contains(&tp.protocol) {
+            if endpoint.starts_with("proxy://") && tp.protocol != TransitProtocol::Mcp {
                 return Err(TrustCheckValidationError::TransitPointProtocolMismatch {
                     alias: tp.alias.clone(),
                     protocol: tp.protocol.clone(),
                     target_endpoint: tp.target_endpoint.clone(),
-                    target_kind,
-                    expected,
                 });
             }
         }
@@ -5824,7 +5810,6 @@ mod tests {
         for (protocol, endpoint) in [
             ("mcp", "proxy://tools"),
             ("a2a", "a2a-proxy://worker"),
-            ("ap2", "a2a-proxy://worker"),
             ("mcp", "http://127.0.0.1:8082"),
             ("a2a", "http://127.0.0.1:8082"),
             ("a2a", "fabric://peer/surface"),
@@ -5847,21 +5832,13 @@ mod tests {
             error,
             "transit point 'partner' speaks a2a but its target proxy://tools is an MCP proxy; set the Transit Point protocol to mcp"
         );
-        let error = surface("mcp", "a2a-proxy://worker")
-            .validate_transit_protocols_match_targets()
-            .unwrap_err()
-            .to_string();
-        assert_eq!(
-            error,
-            "transit point 'partner' speaks mcp but its target a2a-proxy://worker is an A2A proxy; set the Transit Point protocol to a2a or ap2"
-        );
         assert!(
             surface("http", "proxy://tools")
                 .validate_transit_protocols_match_targets()
                 .is_err()
         );
         assert!(
-            surface("mcp", "a2a-proxy://worker")
+            surface("a2a", "proxy://tools")
                 .validate()
                 .is_err()
         );
@@ -5895,7 +5872,7 @@ mod tests {
                 .validate_transit_token_identities()
                 .is_ok()
         );
-        let expected = "transit point 'partner' takes its identity from its transit token, so require_transit_token must be true and its fields must not be empty or named credential_type";
+        let expected = "transit point 'partner' takes its identity from its transit token, so require_transit_token must be true and its fields must have plain names (not empty, padded or credential_type)";
         assert_eq!(
             surface(false, bound)
                 .validate_transit_token_identities()
@@ -5917,6 +5894,17 @@ mod tests {
                 .to_string(),
             expected
         );
+
+        for name in ["", " name", "name "] {
+            assert_eq!(
+                surface(true, json!({"type": "from_transit_token", "fields": {name: "x"}}))
+                    .validate_transit_token_identities()
+                    .unwrap_err()
+                    .to_string(),
+                expected,
+                "field name {name:?}"
+            );
+        }
 
         let mut slotted = surface(true, bound_json());
         slotted

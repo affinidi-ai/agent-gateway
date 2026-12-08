@@ -607,7 +607,9 @@ pub async fn resolve_agent_identity_for_slot(
             crate::source_auth::ManagedIdentityConfig::FromMtls { .. } => "from_mtls",
             crate::source_auth::ManagedIdentityConfig::FromApiKey { .. } => "from_api_key",
             crate::source_auth::ManagedIdentityConfig::Static { .. } => "static",
-            crate::source_auth::ManagedIdentityConfig::FromTransitToken { .. } => "from_transit_token",
+            crate::source_auth::ManagedIdentityConfig::FromTransitToken { .. } => {
+                crate::source_auth::ManagedIdentityConfig::FROM_TRANSIT_TOKEN_MODE
+            }
             crate::source_auth::ManagedIdentityConfig::FromJwtClaim { .. } => {
                 unreachable!("FromJwtClaim is resolved before the credential-derived path")
             }
@@ -1233,8 +1235,9 @@ pub fn extract_a2a_identity_from_agent_card(agent_card: &JsonValue) -> Result<Js
 /// `meta_field` is resolved by the caller from channel config
 /// (e.g. `"agentIdentity"` for requests, `"serverIdentity"` for responses).
 ///
-/// Returns the identity wrapped as `{ meta_field: payload }` to preserve
-/// the field name for downstream validation and flattening.
+/// Returns the identity payload as found under `meta_field`; use
+/// [`extract_wrapped_mcp_identity`] for the form the identity schema and rules
+/// are written against.
 pub fn extract_mcp_identity(
     json: &JsonValue,
     meta_field: &str,
@@ -1259,7 +1262,15 @@ pub fn extract_wrapped_mcp_identity(
     json: &JsonValue,
     meta_field: &str,
 ) -> Result<JsonValue, IdentityExtractionError> {
-    extract_mcp_identity(json, meta_field).map(|payload| serde_json::json!({ meta_field: payload }))
+    extract_mcp_identity(json, meta_field).map(|payload| wrap_mcp_identity(payload, meta_field))
+}
+
+/// Wrap an identity payload read from `_meta` as `{ meta_field: payload }`.
+pub fn wrap_mcp_identity(
+    payload: JsonValue,
+    meta_field: &str,
+) -> JsonValue {
+    serde_json::json!({ meta_field: payload })
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────────

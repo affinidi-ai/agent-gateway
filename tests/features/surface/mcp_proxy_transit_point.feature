@@ -18,3 +18,10 @@ Feature: A Transit Point to an MCP proxy
     When managed agent "alpha" calls an unknown tool through Transit Point "tools"
     Then the MCP response carries a JSON-RPC error for an unknown tool
     And the VP Audit Log records no forwarded Transit Point request
+
+  Scenario: A Transit Point whose protocol does not match its MCP proxy target is refused
+    Given A2A surface "example-surface" is defined for route "/example" with managed agent "example-agent" as its target
+    And Transit Point "tools" routes to an MCP proxy endpoint backed by REST API "weather"
+    When the operator sets the protocol of Transit Point "tools" to "a2a"
+    Then the admin API response status is 400
+    And the admin API error response mentions "transit point 'tools' speaks a2a but its target proxy://"

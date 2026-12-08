@@ -22,6 +22,12 @@ describe('Agent Identity from a transit token', () => {
     });
   });
 
+  it('writes field names without surrounding whitespace', () => {
+    expect(
+      identityConfigToWire({ type: 'from_transit_token', transit_fields: [[' name ', ' agent ']] })
+    ).toEqual({ type: 'from_transit_token', fields: { name: ' agent ' } });
+  });
+
   it('reads a stored identity back into the panel fields', () => {
     const def = registry.get('identity');
     expect(

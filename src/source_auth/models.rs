@@ -800,6 +800,20 @@ pub enum ManagedIdentityConfig {
 }
 
 impl ManagedIdentityConfig {
+    /// The mode name `FromTransitToken` carries in logs, metrics and the
+    /// compatibility view.
+    pub const FROM_TRANSIT_TOKEN_MODE: &'static str = "from_transit_token";
+
+    /// Whether `fields` can name a transit token identity: at least one field,
+    /// each name non-empty and free of surrounding whitespace, and none
+    /// shadowing `credential_type`, which the gateway sets itself.
+    pub fn transit_token_fields_are_valid(fields: &std::collections::BTreeMap<String, String>) -> bool {
+        !fields.is_empty()
+            && fields
+                .keys()
+                .all(|name| !name.is_empty() && name.trim() == name && name != "credential_type")
+    }
+
     /// How a caller DID derived through this mode counts in policy input.
     /// Only `FromJwtClaim` binds the DID to the credential authenticated on
     /// the request; every other mode reads stored configuration or the

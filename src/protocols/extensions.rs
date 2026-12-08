@@ -349,8 +349,10 @@ pub async fn inspect_message_extensions(
 
         if metadata.is_some() {
             info!(channel = ctx.channel_name, meta_field = %meta_field, "_meta field found in request");
-            if let Ok(wrapped_identity) =
-                crate::proxy::backend_identity::extract_wrapped_mcp_identity(&body_json, meta_field)
+            if let Some(wrapped_identity) = metadata
+                .as_ref()
+                .and_then(|meta| meta.get(crate::mcp::meta::canonical_key(meta_field)))
+                .map(|payload| crate::proxy::backend_identity::wrap_mcp_identity(payload.clone(), meta_field))
             {
                 info!(channel = ctx.channel_name, meta_field = %meta_field, "Found identity in MCP request");
 

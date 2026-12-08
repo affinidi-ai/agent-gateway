@@ -125,7 +125,7 @@ pub(crate) fn managed_identity_into_identity_injection(
             out.static_did = Some(did.clone());
         }
         Some(ManagedIdentityConfig::FromTransitToken { .. }) => {
-            out.identity_type = Some("from_transit_token".to_string());
+            out.identity_type = Some(ManagedIdentityConfig::FROM_TRANSIT_TOKEN_MODE.to_string());
         }
         Some(ManagedIdentityConfig::FromJwtClaim { claim, namespace_claims }) => {
             out.identity_type = Some("from_jwt_claim".to_string());

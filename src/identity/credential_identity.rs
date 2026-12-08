@@ -185,8 +185,8 @@ pub enum CredentialIdentityError {
     #[error("invalid static DID: {0}")]
     InvalidStaticDid(String),
 
-    #[error("from_transit_token identity has no fields")]
-    TransitTokenFieldsMissing,
+    #[error("from_transit_token identity fields are empty, unnamed, padded or named credential_type")]
+    TransitTokenFieldsInvalid,
 
     #[error("failed to parse certificate PEM for '{certificate_id}': {source}")]
     CertificateParse {
@@ -242,7 +242,7 @@ impl CredentialIdentityError {
             | Self::CertificateWrongKind { .. }
             | Self::CertificateParse { .. }
             | Self::InvalidStaticDid(_)
-            | Self::TransitTokenFieldsMissing
+            | Self::TransitTokenFieldsInvalid
             | Self::JwtClaimsUnavailable
             | Self::JwtClaimMissing(_)
             | Self::ApiKeyCallerMissing
@@ -265,7 +265,7 @@ impl CredentialIdentityError {
             Self::SecretNotFound(_) => "secret_not_found",
             Self::ApiKeyIdMissing => "api_key_id_missing",
             Self::InvalidStaticDid(_) => "invalid_static_did",
-            Self::TransitTokenFieldsMissing => "transit_token_fields_missing",
+            Self::TransitTokenFieldsInvalid => "transit_token_fields_invalid",
             Self::StoreLookup(_) => "store_lookup_failed",
             Self::JwtClaimsUnavailable => "jwt_claims_unavailable",
             Self::JwtClaimMissing(_) => "jwt_claim_missing",
@@ -951,8 +951,8 @@ fn build_api_key_identity_fields(
 fn transit_token_identity(
     fields: &std::collections::BTreeMap<String, String>
 ) -> Result<CredentialIdentity, CredentialIdentityError> {
-    if fields.is_empty() {
-        return Err(CredentialIdentityError::TransitTokenFieldsMissing);
+    if !ManagedIdentityConfig::transit_token_fields_are_valid(fields) {
+        return Err(CredentialIdentityError::TransitTokenFieldsInvalid);
     }
     let mut identity_fields = HashMap::new();
     identity_fields.insert("credential_type".to_string(), json!("transit_token"));
@@ -1126,10 +1126,15 @@ mod tests {
         assert_eq!(hash.len(), 64);
         assert_eq!(hash, derived(&[("version", "1.0.0"), ("name", "Agent MCP Client")]).1);
         assert_ne!(hash, derived(&[("name", "Agent MCP Client"), ("version", "2.0.0")]).1);
-        assert!(matches!(
-            transit_token_identity(&fields(&[])),
-            Err(CredentialIdentityError::TransitTokenFieldsMissing)
-        ));
+        for invalid in [&[][..], &[("credential_type", "api_key")][..], &[("", "x")][..], &[(" name", "x")][..]] {
+            assert!(
+                matches!(
+                    transit_token_identity(&fields(invalid)),
+                    Err(CredentialIdentityError::TransitTokenFieldsInvalid)
+                ),
+                "{invalid:?}"
+            );
+        }
     }
 
     #[tokio::test]

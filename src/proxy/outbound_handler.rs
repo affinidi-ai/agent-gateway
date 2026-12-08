@@ -1970,6 +1970,20 @@ fn mcp_id_before_body(ctx: &OutboundPipelineContext) -> Option<serde_json::Value
 /// a JWT without the claim, `500` when misconfigured, with no identity carrier or
 /// a JWT caller with no VC issuer, `502` when a JWT caller's issuance fails and
 /// `503` when a store is unavailable.
+fn identity_schema_failure_message(
+    protocol: &ChannelProtocol,
+    error: &dyn std::fmt::Display,
+) -> String {
+    if *protocol == ChannelProtocol::Mcp {
+        format!(
+            "Identity schema validation failed: {error}. For MCP the identity schema describes the request _meta, \
+             so write it under the meta field (properties.agentIdentity), not at the top level"
+        )
+    } else {
+        format!("Identity schema validation failed: {error}")
+    }
+}
+
 async fn step_resolve_agent_identity(
     state: &OutboundProxyState,
     ctx: &mut OutboundPipelineContext,
@@ -2071,7 +2085,9 @@ async fn step_resolve_agent_identity(
         crate::source_auth::ManagedIdentityConfig::FromMtls { .. } => "from_mtls",
         crate::source_auth::ManagedIdentityConfig::FromApiKey { .. } => "from_api_key",
         crate::source_auth::ManagedIdentityConfig::Static { .. } => "static",
-        crate::source_auth::ManagedIdentityConfig::FromTransitToken { .. } => "from_transit_token",
+        crate::source_auth::ManagedIdentityConfig::FromTransitToken { .. } => {
+            crate::source_auth::ManagedIdentityConfig::FROM_TRANSIT_TOKEN_MODE
+        }
         crate::source_auth::ManagedIdentityConfig::FromJwtClaim { .. } => {
             unreachable!("from_jwt_claim is skipped on the outbound path")
         }
@@ -2344,10 +2360,9 @@ async fn step_resolve_agent_identity(
                     error = %e,
                     "Outbound identity schema validation failed"
                 );
-                OutboundPipelineError::IdentityResolutionFailed(IdentityResolutionFailure::ExtensionMissing(format!(
-                    "Identity schema validation failed: {}",
-                    e
-                )))
+                OutboundPipelineError::IdentityResolutionFailed(IdentityResolutionFailure::ExtensionMissing(
+                    identity_schema_failure_message(protocol, &e),
+                ))
             })?;
     }
 
@@ -2362,10 +2377,9 @@ async fn step_resolve_agent_identity(
                     error = %e,
                     "Outbound identity schema validation failed"
                 );
-                OutboundPipelineError::IdentityResolutionFailed(IdentityResolutionFailure::ExtensionMissing(format!(
-                    "Identity schema validation failed: {}",
-                    e
-                )))
+                OutboundPipelineError::IdentityResolutionFailed(IdentityResolutionFailure::ExtensionMissing(
+                    identity_schema_failure_message(protocol, &e),
+                ))
             })?;
 
         let identity_fields = selector.extract_identity_fields(&raw_payload);
@@ -15050,6 +15064,17 @@ mod tests {
         assert_eq!(record.origin, Some(crate::identity::IdentityOrigin::ExternalCaller));
         assert_eq!(count("ob-shared-key-name", "ok_cached"), 1);
         assert_eq!(count("ob-shared-key", "ok_cached"), 0);
+    }
+
+    #[test]
+    fn an_mcp_identity_schema_failure_says_to_write_the_schema_under_the_meta_field() {
+        let mcp = identity_schema_failure_message(&ChannelProtocol::Mcp, &"missing name");
+        assert!(mcp.starts_with("Identity schema validation failed: missing name."), "{mcp}");
+        assert!(mcp.contains("properties.agentIdentity"), "{mcp}");
+        assert_eq!(
+            identity_schema_failure_message(&ChannelProtocol::A2a, &"missing name"),
+            "Identity schema validation failed: missing name"
+        );
     }
 
     fn transit_token_identity() -> crate::source_auth::ManagedIdentityConfig {

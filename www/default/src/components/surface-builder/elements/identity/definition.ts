@@ -303,7 +303,12 @@ export function identityConfigToWire(ic: Record<string, any> | undefined): any |
       value.namespace_claims = ic.namespace_claims;
   }
   if (ic.type === 'from_transit_token') {
-    value.fields = Object.fromEntries(Array.isArray(ic.transit_fields) ? ic.transit_fields : []);
+    value.fields = Object.fromEntries(
+      (Array.isArray(ic.transit_fields) ? ic.transit_fields : []).map(([name, fieldValue]) => [
+        name.trim(),
+        fieldValue,
+      ])
+    );
     return value;
   }
   if (ic.meta_field) value.meta_field = ic.meta_field;

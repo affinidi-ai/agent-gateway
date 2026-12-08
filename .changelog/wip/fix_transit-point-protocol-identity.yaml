@@ -3,7 +3,7 @@ changes:
   added:
     - timestamp: '2026-12-07T00:00:00Z'
       title: Add a fixed identity bound to a Transit Point's transit token
-      description: A Transit Point's Agent Identity can present a fixed set of identity fields to every holder of its transit token (`from_transit_token`), so a managed agent gets a verifiable identity on agent-to-MCP calls without sending identity metadata. A save needs `require_transit_token` and at least one field.
+      description: A Transit Point's Agent Identity can present a fixed set of identity fields to every holder of its transit token (`from_transit_token`), so a managed agent gets a verifiable identity on agent-to-MCP calls without sending identity metadata. A save needs `require_transit_token` and at least one field with a plain name.
   changed:
     - timestamp: '2026-12-07T00:00:01Z'
       title: Offer both Transit Point types on every A2A, AP2 and MCP surface
@@ -13,7 +13,7 @@ changes:
       description: The Access Point and a Transit Point now share one function for reading and wrapping an MCP request's identity metadata, so the same MCP request is read the same way on both.
     - timestamp: '2026-12-07T00:00:03Z'
       title: Refuse a Transit Point whose protocol disagrees with its destination
-      description: Saving a Transit Point that speaks MCP to an `a2a-proxy://` destination, or A2A, AP2 or HTTP to a `proxy://` MCP Proxy destination, is refused with a message naming the Transit Point, its protocol and the destination, in place of a runtime 422.
+      description: Saving a Transit Point that speaks A2A, AP2 or HTTP to a `proxy://` MCP Proxy destination is refused with a message naming the Transit Point, its protocol and the destination, in place of a runtime 422.
   fixed: []
   removed: []
   security: []

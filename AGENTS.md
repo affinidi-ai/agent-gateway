@@ -181,7 +181,7 @@ Builder_ in
 
 The Surface Builder palette offers the A2A Transit Point and the MCP Transit Point on A2A, AP2 and
 MCP surfaces alike, so one surface can hold both; a Transit Point's protocol is its target's, and
-a save refuses one that disagrees with an `a2a-proxy://` or `proxy://` target; existing Transit
+a save refuses one that disagrees with a `proxy://` MCP Proxy target; existing Transit
 Points stay editable; see _Surface Builder_ in
 [`www/default/AGENTS.md`](www/default/AGENTS.md#surface-builder).
 

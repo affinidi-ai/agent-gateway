@@ -21,11 +21,6 @@ Feature: Transit Point identity follows the Transit Point's protocol
     Then the response status is 422
     And MCP server "bravo" was not called
 
-  Scenario: A Transit Point whose protocol does not match its A2A proxy target is refused
-    When the operator points Transit Point "alpha" at "a2a-proxy://worker"
-    Then the admin API response status is 400
-    And the admin API error response mentions "transit point 'alpha' speaks mcp but its target a2a-proxy://worker is an A2A proxy; set the Transit Point protocol to a2a or ap2"
-
   Scenario: An MCP Transit Point presents the fixed identity bound to its transit token
     Given Transit Point "alpha" takes the fixed identity named "Agent MCP Tools" version "1.0.0" from its transit token
     When managed agent "example-agent" initializes MCP through Transit Point "alpha" with its transit token and no identity
@@ -35,4 +30,4 @@ Feature: Transit Point identity follows the Transit Point's protocol
   Scenario: A Transit Point refuses a transit token identity while it requires no transit token
     When the operator sets Transit Point "alpha" to take a fixed identity from a transit token it does not require
     Then the admin API response status is 400
-    And the admin API error response mentions "takes its identity from its transit token, so require_transit_token must be true and its fields must not be empty"
+    And the admin API error response mentions "takes its identity from its transit token, so require_transit_token must be true and its fields must have plain names"

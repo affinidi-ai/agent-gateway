@@ -1724,6 +1724,16 @@ async fn operator_sets_transit_token_identity_without_transit_token(
     record_admin_response(world, response);
 }
 
+#[when(expr = "the operator sets the protocol of Transit Point {string} to {string}")]
+async fn operator_sets_transit_point_protocol(
+    world: &mut SurfaceWorld,
+    transit_point: String,
+    protocol: String,
+) {
+    let response = send_transit_point_edit(world, &transit_point, &[("protocol", serde_json::json!(protocol))]).await;
+    record_admin_response(world, response);
+}
+
 #[when(expr = "the operator points Transit Point {string} at {string}")]
 async fn operator_points_transit_point_at(
     world: &mut SurfaceWorld,
