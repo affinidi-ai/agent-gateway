@@ -32,8 +32,13 @@ use crate::{channel_debug, channel_error, channel_info, channel_warn};
 mod a2a_stream;
 pub(crate) mod agent_card;
 pub(crate) mod agent_pay_gate;
+mod policy_refusal;
 mod response_policy;
 pub(crate) mod surface_payment;
+
+use policy_refusal::{
+    answer_gateway_policy_refusal, gateway_policy_refusal, refuse_on_legacy_sse_session, surface_policy_refusal,
+};
 
 use response_policy::{
     DirectRequest, DirectResponsePolicy, DirectToolsListRequest, direct_caller_identity, filter_direct_tools_list,
@@ -11646,117 +11651,6 @@ impl GatewayCallerRefusal {
     }
 }
 
-/// The answer to a request a policy refused on `surface`: on an MCP surface, the MCP error
-/// [`crate::mcp::policy_refusal_answer`] gives a single JSON-RPC request, `message` followed by
-/// `deny_reason`; otherwise `plain`.
-fn policy_refusal(
-    surface: &crate::config::agent_surface::AgentSurface,
-    body_bytes: &[u8],
-    message: &str,
-    deny_reason: Option<&str>,
-    plain: impl FnOnce() -> Response,
-) -> Response {
-    if surface.channel_protocol() == crate::config::ChannelProtocol::Mcp
-        && let Some(response) = crate::mcp::policy_refusal_response(body_bytes, message, deny_reason)
-    {
-        return response;
-    }
-    plain()
-}
-
-/// The answer to a request a gateway-level policy, the gateway caller rule or the appliance-wide
-/// Agent Surface plane refused with `message`, which carries no reason.
-fn gateway_policy_refusal(
-    surface: &crate::config::agent_surface::AgentSurface,
-    body_bytes: &[u8],
-    message: &str,
-) -> Response {
-    policy_refusal(surface, body_bytes, message, None, || create_error_response(StatusCode::FORBIDDEN, message))
-}
-
-/// The answer to a request an Access Point or surface policy refused, followed on an MCP surface
-/// by the policy's own `deny_reason`; a request that is not a single MCP JSON-RPC request gets
-/// the plain `403` with `plain_message`.
-fn surface_policy_refusal(
-    surface: &crate::config::agent_surface::AgentSurface,
-    body_bytes: &[u8],
-    deny_reason: Option<&str>,
-    plain_message: &str,
-) -> Response {
-    policy_refusal(surface, body_bytes, crate::policies::SURFACE_POLICY_REFUSAL, deny_reason, || {
-        surface_policy_forbidden(plain_message)
-    })
-}
-
-/// The plain `403` a surface policy refusal answers outside an MCP JSON-RPC request.
-fn surface_policy_forbidden(message: &str) -> Response {
-    (StatusCode::FORBIDDEN, axum::Json(serde_json::json!({"error": "Forbidden", "message": message}))).into_response()
-}
-
-/// The live Legacy SSE session a message POST is sent on, on an MCP surface whose Legacy SSE
-/// sessions this gateway holds itself (a `proxy://` or `fabric://` Target).
-async fn held_legacy_sse_session(
-    surface: &crate::config::agent_surface::AgentSurface,
-    method: &axum::http::Method,
-    uri: &axum::http::Uri,
-) -> Option<String> {
-    let endpoint = surface
-        .target
-        .endpoint
-        .as_str();
-    if surface.channel_protocol() != crate::config::ChannelProtocol::Mcp
-        || method != axum::http::Method::POST
-        || !uri
-            .path()
-            .contains("/mcp/messages")
-        || !(endpoint.starts_with("proxy://") || endpoint.starts_with("fabric://"))
-    {
-        return None;
-    }
-    let session_id = crate::mcp::sse_server::extract_session_id(uri.query())?;
-    CHANNEL_SSE_SESSION_MGR
-        .session_exists(&session_id)
-        .await
-        .then_some(session_id)
-}
-
-/// A refusal of a Legacy SSE message POST, answered as the session answers every message: the
-/// refusal goes on `session_id` (nothing for a notification) and the POST gets `202`.
-async fn refuse_on_legacy_sse_session(
-    session_id: &str,
-    body_bytes: &[u8],
-    refusal: Response,
-) -> Response {
-    let request: serde_json::Value = serde_json::from_slice(body_bytes).unwrap_or_default();
-    if request.get("id").is_some() {
-        let status = refusal.status();
-        let body = axum::body::to_bytes(refusal.into_body(), 1024 * 1024)
-            .await
-            .unwrap_or_default();
-        let message =
-            legacy_sse_refusal_message(status, &String::from_utf8_lossy(&body), &request, || "Forbidden".to_string());
-        CHANNEL_SSE_SESSION_MGR
-            .send_response(session_id, &message)
-            .await;
-    }
-    StatusCode::ACCEPTED.into_response()
-}
-
-/// `refusal` as the answer to a request a gateway-level policy refused: on the request's Legacy
-/// SSE session when it is a message POST on one, otherwise as it is.
-async fn answer_gateway_policy_refusal(
-    surface: &crate::config::agent_surface::AgentSurface,
-    method: &axum::http::Method,
-    uri: &axum::http::Uri,
-    body_bytes: &[u8],
-    refusal: Response,
-) -> Response {
-    match held_legacy_sse_session(surface, method, uri).await {
-        Some(session_id) => refuse_on_legacy_sse_session(&session_id, body_bytes, refusal).await,
-        None => refusal,
-    }
-}
-
 /// Evaluate the gateway caller rule, appliance-wide first and then the gateway's own,
 /// recording each decision it makes. `Err` names the policy that refused the request.
 pub(crate) async fn enforce_gateway_caller_rule(
@@ -18902,8 +18796,6 @@ pub(crate) fn compute_transit_token_caller_context(
 mod fabric_send_policy_tests;
 #[cfg(test)]
 pub(crate) mod legacy_sse_fallback_tests;
-#[cfg(test)]
-mod mcp_policy_refusal_tests;
 #[cfg(test)]
 mod request_forwarded_tests;
 #[cfg(test)]
