@@ -89,14 +89,14 @@ async fn held_legacy_sse_session(
 }
 
 /// A refusal of a Legacy SSE message POST, answered as the session answers every message: the
-/// refusal goes on `session_id` (nothing for a notification) and the POST gets `202`.
+/// refusal goes on `session_id` (nothing for a JSON-RPC notification) and the POST gets `202`.
 pub(super) async fn refuse_on_legacy_sse_session(
     session_id: &str,
     body_bytes: &[u8],
     refusal: Response,
 ) -> Response {
     let request: serde_json::Value = serde_json::from_slice(body_bytes).unwrap_or_default();
-    if request.get("id").is_some() {
+    if crate::mcp::json_rpc_request_id(body_bytes) != Some(None) {
         let status = refusal.status();
         let body = axum::body::to_bytes(refusal.into_body(), 1024 * 1024)
             .await
@@ -110,9 +110,34 @@ pub(super) async fn refuse_on_legacy_sse_session(
     StatusCode::ACCEPTED.into_response()
 }
 
-/// `refusal` as the answer to a request a gateway-level policy refused: on the request's Legacy
-/// SSE session when it is a message POST on one, otherwise as it is.
-pub(super) async fn answer_gateway_policy_refusal(
+/// Whether a request is a Legacy SSE message POST the gateway passes to an `http(s)` Target that
+/// holds the session itself, read as the forward path reads a Legacy SSE transport path.
+fn targets_legacy_sse_message(
+    surface: &AgentSurface,
+    method: &axum::http::Method,
+    uri: &axum::http::Uri,
+    modern_request: bool,
+) -> bool {
+    let endpoint = surface
+        .target
+        .endpoint
+        .as_str();
+    surface.channel_protocol() == crate::config::ChannelProtocol::Mcp
+        && method == axum::http::Method::POST
+        && !modern_request
+        && !endpoint.starts_with("proxy://")
+        && !endpoint.starts_with("fabric://")
+        && uri
+            .path()
+            .contains("/messages")
+}
+
+/// `refusal` as the answer to a request a gateway-level policy, the gateway caller rule or an
+/// Access Point with no policy manager refused: on the request's Legacy SSE session when it is a
+/// message POST on one this gateway holds; with `403` in place of a tool error's `200` when the
+/// Target holds the session, since a Legacy SSE client reads only the stream and would not see
+/// an accepted POST's body; otherwise as it is.
+pub(super) async fn answer_policy_refusal(
     surface: &AgentSurface,
     method: &axum::http::Method,
     uri: &axum::http::Uri,
@@ -120,10 +145,15 @@ pub(super) async fn answer_gateway_policy_refusal(
     body_bytes: &[u8],
     refusal: Response,
 ) -> Response {
-    match held_legacy_sse_session(surface, method, uri, modern_request).await {
-        Some(session_id) => refuse_on_legacy_sse_session(&session_id, body_bytes, refusal).await,
-        None => refusal,
+    if let Some(session_id) = held_legacy_sse_session(surface, method, uri, modern_request).await {
+        return refuse_on_legacy_sse_session(&session_id, body_bytes, refusal).await;
     }
+    if targets_legacy_sse_message(surface, method, uri, modern_request) && refusal.status().is_success() {
+        let (mut parts, body) = refusal.into_parts();
+        parts.status = StatusCode::FORBIDDEN;
+        return Response::from_parts(parts, body);
+    }
+    refusal
 }
 
 #[cfg(test)]
@@ -229,9 +259,17 @@ mod tests {
         router: crate::state::MultiSurfaceProxyState,
         body: &Value,
     ) -> (axum::http::StatusCode, Value) {
+        post_to(router, "/mcp", body).await
+    }
+
+    async fn post_to(
+        router: crate::state::MultiSurfaceProxyState,
+        path: &str,
+        body: &Value,
+    ) -> (axum::http::StatusCode, Value) {
         let request = axum::http::Request::builder()
             .method("POST")
-            .uri("/mcp")
+            .uri(path)
             .header("content-type", "application/json")
             .header("accept", "application/json, text/event-stream")
             .body(axum::body::Body::from(body.to_string()))
@@ -393,6 +431,83 @@ mod tests {
         assert_eq!(super::held_legacy_sse_session(&fabric, &post, &uri, true).await, Some(session_id.clone()));
         assert_eq!(super::held_legacy_sse_session(&proxy, &post, &uri, true).await, None);
         assert_eq!(super::held_legacy_sse_session(&proxy, &axum::http::Method::GET, &uri, false).await, None);
+    }
+
+    #[test]
+    fn a_tool_call_refused_on_a_legacy_sse_session_the_target_holds_keeps_a_403() {
+        run_on_large_stack(async {
+            let (router, _policy) = router_with_gateway_policy(GATEWAY_DENY_WITH_REASON).await;
+
+            let (status, body) = post_to(router, "/mcp/mcp/messages/?session_id=held-by-target", &tool_call()).await;
+
+            assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
+            assert_eq!(body, mcp_error(json!("call-7"), "Tool 'get_news' is not allowed by policy"));
+        });
+    }
+
+    #[test]
+    fn a_direct_notification_is_acknowledged_before_the_surface_policy_runs() {
+        run_on_large_stack(async {
+            for notification in [
+                json!({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "get_news", "arguments": {}}}),
+                json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}}),
+            ] {
+                let (router, _policy) =
+                    router_with_request_policy(surface("mcp", "http://127.0.0.1:9/mcp"), DENY_WITH_REASON).await;
+
+                let (status, body) = post(router, &notification).await;
+
+                assert_eq!(status, axum::http::StatusCode::NO_CONTENT, "{notification}: {body}");
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn a_refused_session_message_goes_on_the_session_unless_it_is_a_notification() {
+        use crate::proxy::handler::fabric_send_tests::next_event;
+
+        let (session_id, stream) = super::CHANNEL_SSE_SESSION_MGR
+            .create_session()
+            .await
+            .unwrap();
+        let mut events =
+            crate::mcp::sse_server::build_legacy_sse_response(session_id.clone(), stream, "/mcp").into_body();
+        assert_eq!(
+            next_event(&mut events)
+                .await
+                .0,
+            "endpoint"
+        );
+        let mcp = surface("mcp", "proxy://tools");
+        let refuse = |body: &Value| {
+            let bytes = body.to_string().into_bytes();
+            let refusal = super::gateway_policy_refusal(&mcp, &bytes, crate::policies::GATEWAY_POLICY_REFUSAL);
+            let session_id = session_id.clone();
+            async move { super::refuse_on_legacy_sse_session(&session_id, &bytes, refusal).await }
+        };
+
+        let notification = json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}});
+        let tool_call_without_envelope = json!({"method": "tools/call", "params": {"name": "get_news"}});
+        for body in [&notification, &tool_call_without_envelope, &tools_list()] {
+            assert_eq!(refuse(body).await.status(), axum::http::StatusCode::ACCEPTED, "{body}");
+        }
+
+        let mut messages = Vec::new();
+        for _ in 0..2 {
+            let (name, data) = next_event(&mut events).await;
+            assert_eq!(name, "message");
+            messages.push(serde_json::from_str::<Value>(&data).unwrap());
+        }
+        assert_eq!(
+            messages,
+            [
+                mcp_error(Value::Null, "Tool 'get_news' is not allowed by policy"),
+                mcp_error(json!(2), "Request blocked by gateway policy")
+            ]
+        );
+        super::CHANNEL_SSE_SESSION_MGR
+            .remove_session(&session_id)
+            .await;
     }
 
     #[test]

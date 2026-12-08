@@ -35,15 +35,22 @@ every path: a direct request, the sending gateway of a `fabric://` surface (befo
 Fabric), a `proxy://` MCP Proxy, and Fabric receive, whose answer the sending gateway relays to its
 caller on the legacy and modern (`2026-07-28`) paths alike. The [gateway caller
 rule](#gateway-caller-rule) answers the same way on the paths where it runs, which leave out
-some, such as MCP session-revision requests to a `proxy://` MCP Proxy. On a Legacy SSE session of a `proxy://` or `fabric://` surface the
-refusal is a message on the session and the refused message POST gets `202`, as every message on
-the session does; a refused notification gets no session message. A `tools/call`, with or without `"jsonrpc": "2.0"`, gets the tool policy error (`200`,
+some, such as MCP session-revision requests to a `proxy://` MCP Proxy. On a Legacy SSE session of
+a `proxy://` or `fabric://` surface the refusal is a message on the session and the refused message
+POST gets `202`, as every message on the session does; a refused JSON-RPC notification gets no
+session message, and a refused body that is not a JSON-RPC request gets a `-32603` error message,
+since the session carries only JSON-RPC. On a Legacy SSE session the Target holds itself (an
+`http(s)` Target), a message POST refused by a gateway-level policy, the gateway caller rule or an
+Access Point with no policy manager keeps a `403`, with the same JSON-RPC body, since a Legacy SSE
+client reads only the stream. A `tools/call`, with or without `"jsonrpc": "2.0"`, gets the tool policy error (`200`,
 `-32001`, `Tool '<name>' is not allowed by policy`); any other method gets `403` with `-32001`
 and `Request blocked by appliance-wide policy`, `Request blocked by gateway policy` or `Agent
 trust policy denied the request`. An id that is not a string or an integer is answered as
 `null` (a `2026-07-28` request with such an id is refused at admission, before policy). On Fabric
-receive, a JSON-RPC notification, a `tools/call` included, gets `403` and an error with no id, as an
-HTTP transport answers a notification it does not accept. There, on a surface with MCP tool policies, a `tools/call`
+receive and on a `proxy://` MCP Proxy, a refused JSON-RPC notification, a `tools/call` included,
+gets `403` and an error with no id, as an HTTP transport answers a notification it does not
+accept. A notification sent directly to an Access Point at an MCP session revision is answered
+`204` before the surface policy runs, so no refusal reaches it. On Fabric receive, on a surface with MCP tool policies, a `tools/call`
 notification that gateway policy and the caller rule allow is refused before the surface policy
 runs, with `400` and a `-32600` error with no id, since a tool call needs an id to be checked and
 answered; any other notification passes the tool policies, as on direct requests, and reaches the

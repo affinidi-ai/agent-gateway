@@ -37,7 +37,7 @@ mod response_policy;
 pub(crate) mod surface_payment;
 
 use policy_refusal::{
-    answer_gateway_policy_refusal, gateway_policy_refusal, refuse_on_legacy_sse_session, surface_policy_refusal,
+    answer_policy_refusal, gateway_policy_refusal, refuse_on_legacy_sse_session, surface_policy_refusal,
 };
 
 use response_policy::{
@@ -3799,7 +3799,7 @@ async fn proxy_charged_request(
             connection_guard
                 .decrement()
                 .await;
-            return Err(answer_gateway_policy_refusal(
+            return Err(answer_policy_refusal(
                 &state.surface,
                 &method,
                 &uri,
@@ -3890,7 +3890,7 @@ async fn proxy_charged_request(
                 connection_guard
                     .decrement()
                     .await;
-                return Err(answer_gateway_policy_refusal(
+                return Err(answer_policy_refusal(
                     &state.surface,
                     &method,
                     &uri,
@@ -3922,7 +3922,7 @@ async fn proxy_charged_request(
                 connection_guard
                     .decrement()
                     .await;
-                return Err(answer_gateway_policy_refusal(
+                return Err(answer_policy_refusal(
                     &state.surface,
                     &method,
                     &uri,
@@ -5969,7 +5969,15 @@ async fn proxy_charged_request(
         connection_guard
             .decrement()
             .await;
-        return Err(gateway_policy_refusal(&state.surface, &body_bytes, refusal.message()));
+        return Err(answer_policy_refusal(
+            &state.surface,
+            &method,
+            &uri,
+            modern_request.is_some(),
+            &body_bytes,
+            gateway_policy_refusal(&state.surface, &body_bytes, refusal.message()),
+        )
+        .await);
     }
 
     // ── Identity binding VP: minted later ────────────────────────────────
@@ -6353,12 +6361,15 @@ async fn proxy_charged_request(
             connection_guard
                 .decrement()
                 .await;
-            return Err(surface_policy_refusal(
+            return Err(answer_policy_refusal(
                 &state.surface,
+                &method,
+                &uri,
+                modern_request.is_some(),
                 &body_bytes,
-                None,
-                crate::policies::SURFACE_POLICY_REFUSAL,
-            ));
+                surface_policy_refusal(&state.surface, &body_bytes, None, crate::policies::SURFACE_POLICY_REFUSAL),
+            )
+            .await);
         };
         let (inbound_policy_name, inbound_policy_version, inbound_policy_hash) = policy_manager
             .resolve_policy_decision_evidence(inbound_policy_def_id)
@@ -32884,7 +32895,7 @@ mod fabric_send_tests {
     }
 
     /// The next event of a legacy SSE stream: its name and data.
-    async fn next_event(body: &mut axum::body::Body) -> (String, String) {
+    pub(super) async fn next_event(body: &mut axum::body::Body) -> (String, String) {
         use http_body_util::BodyExt;
 
         let frame = tokio::time::timeout(std::time::Duration::from_secs(5), body.frame())

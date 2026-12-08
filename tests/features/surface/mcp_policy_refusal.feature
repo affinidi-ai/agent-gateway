@@ -64,6 +64,16 @@ Feature: MCP policy refusals
     And the response does not say "outside business hours"
     And MCP server "bravo" was not called
 
+  Scenario: An MCP caller refused by an appliance-wide gateway policy gets an MCP error without the policy's reason
+    Given an appliance-wide gateway policy "BDD appliance-wide gateway deny" denies every request with reason "partner not admitted"
+    When the caller asks the MCP surface for available tools
+    Then the response status is 403
+    And the MCP response is a JSON-RPC error with code -32001
+    And the MCP response id matches the request id
+    And the response says "Request blocked by appliance-wide policy"
+    And the response does not say "partner not admitted"
+    And MCP server "bravo" was not called
+
   Scenario: A tool call refused by an appliance-wide gateway policy gets the tool policy error without the policy's reason
     Given an appliance-wide gateway policy "BDD appliance-wide gateway deny" denies every request with reason "partner not admitted"
     When the caller invokes MCP tool "get_news"

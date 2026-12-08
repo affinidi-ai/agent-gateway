@@ -14,7 +14,12 @@ changes:
         now answer as Fabric receive does: a refused tools/call gets 200 with the tool policy
         error, and any other method 403 with a -32001 error under the request id. On a Legacy SSE
         session of a proxy:// or fabric:// surface the refusal arrives as a message on the session
-        and the message POST gets 202, as every message does. Only an Access Point or surface
+        and the message POST gets 202, as every message does; on a fabric:// surface a refusal by
+        the sending gateway's caller rule, Access Point or surface policy is now that -32001
+        error instead of -32603 "Fabric forwarding failed". On a Legacy SSE session an http(s)
+        Target holds itself, a message POST refused by a gateway-level policy, the gateway caller
+        rule or an Access Point with no policy manager keeps its 403, now with the JSON-RPC body,
+        since the client reads only the stream. Only an Access Point or surface
         policy's own deny_reason follows the message. A refused tools/call no longer carries the
         gateway's own text (policy evaluation error, no policy is loaded for this channel) or the
         appliance-wide surface policy's reason; the gateway records them in the audit only. A2A
@@ -33,9 +38,12 @@ changes:
         for 2026-07-28 requests, the only ones it judges there); an Access Point policy on a
         gateway with no policy manager, on the direct path and the sending gateway of a fabric://
         surface; and the sending gateway's own surface policy on a fabric:// surface, when it
-        refuses or fails to evaluate. A Legacy SSE message POST that a gateway-level policy
-        refuses on a proxy:// or fabric:// surface, or that an Access Point or surface policy
-        refuses on a proxy:// MCP Proxy, now gets 202 with the error on the session, where the POST
-        itself was answered with a 403 (or a 200 for a tools/call the surface policy refused). A client or monitor that recognises a refused tool call by its 403 must
-        read the JSON-RPC error instead. Any other refused method keeps its 403, now with a
-        JSON-RPC body.
+        refuses or fails to evaluate. A message POST on a Legacy SSE session the Target holds
+        itself keeps its 403. On a proxy:// MCP Proxy, a refused tools/call notification (one with
+        no id) moves the other way, from 200 to 403 with an error that has no id, as an HTTP
+        transport answers a notification it does not accept. A Legacy SSE message POST that a gateway-level policy refuses on a
+        proxy:// or fabric:// surface, or that an Access Point or surface policy refuses on a
+        proxy:// MCP Proxy, now gets 202 with the error on the session, where the POST itself was
+        answered with a 403 (or a 200 for a tools/call the surface policy refused). A client or
+        monitor that recognises a refused tool call by its 403 must read the JSON-RPC error
+        instead. Any other refused method keeps its 403, now with a JSON-RPC body.

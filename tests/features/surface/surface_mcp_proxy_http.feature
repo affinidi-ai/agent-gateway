@@ -145,7 +145,8 @@ Feature: Routing through a proxy:// MCP target
   Scenario: A caller in a Legacy SSE session refused by the surface policy on a proxy:// MCP target gets an MCP error with the reason on the session
     Given the surface has a request policy that allows only GET requests and denies the rest with reason "listing tools is not allowed"
     When the caller asks the MCP surface for available tools over Legacy SSE
-    Then the MCP response is a JSON-RPC error with code -32001
+    Then the response status is 200
+    And the MCP response is a JSON-RPC error with code -32001
     And the MCP response id matches the request id
     And the response says "Agent trust policy denied the request: listing tools is not allowed"
     And REST API "bravo" was not called
@@ -153,7 +154,8 @@ Feature: Routing through a proxy:// MCP target
   Scenario: A tool call in a Legacy SSE session refused by the surface policy on a proxy:// MCP target gets the tool policy error with the reason on the session
     Given the surface has a request policy that allows only GET requests and denies the rest with reason "tool calls are not allowed"
     When the caller invokes the MCP tool "get_weather" for city "Paris" over Legacy SSE
-    Then the MCP response is a JSON-RPC error with code -32001
+    Then the response status is 200
+    And the MCP response is a JSON-RPC error with code -32001
     And the MCP response id matches the request id
     And the response says "Tool 'get_weather' is not allowed by policy: tool calls are not allowed"
     And REST API "bravo" was not called
@@ -161,7 +163,8 @@ Feature: Routing through a proxy:// MCP target
   Scenario: A caller in a Legacy SSE session refused by the gateway policy on a proxy:// MCP target gets an MCP error on the session without the reason
     Given the gateway has a Gateway-level policy that allows only GET requests and rejects the rest with reason "partner not admitted"
     When the caller asks the MCP surface for available tools over Legacy SSE
-    Then the MCP response is a JSON-RPC error with code -32001
+    Then the response status is 200
+    And the MCP response is a JSON-RPC error with code -32001
     And the MCP response id matches the request id
     And the response says "Request blocked by gateway policy"
     And the response does not say "partner not admitted"
@@ -170,7 +173,8 @@ Feature: Routing through a proxy:// MCP target
   Scenario: A tool call in a Legacy SSE session refused by the gateway policy on a proxy:// MCP target gets the tool policy error on the session without the reason
     Given the gateway has a Gateway-level policy that allows only GET requests and rejects the rest with reason "partner not admitted"
     When the caller invokes the MCP tool "get_weather" for city "Paris" over Legacy SSE
-    Then the MCP response is a JSON-RPC error with code -32001
+    Then the response status is 200
+    And the MCP response is a JSON-RPC error with code -32001
     And the MCP response id matches the request id
     And the response says "Tool 'get_weather' is not allowed by policy"
     And the response does not say "partner not admitted"
