@@ -5853,7 +5853,11 @@ async fn proxy_charged_request(
             return Err(refuse_presentation(&audit_facts));
         }
         Err(e) => {
-            warn!(channel = channel_name, error = %e, "Identity binding VP present but invalid");
+            warn!(
+                channel = channel_name,
+                error = %crate::audit::request_events::capped_identity_binding_detail(&e.to_string()),
+                "Identity binding VP present but invalid"
+            );
             None // Continue without binding context — OPA can decide
         }
     };
@@ -12374,7 +12378,11 @@ async fn handle_fabric_request_inner(
             }));
         }
         Err(e) => {
-            channel_warn!(config_id, "Identity binding VP present but invalid error={}", e);
+            channel_warn!(
+                config_id,
+                "Identity binding VP present but invalid error={}",
+                crate::audit::request_events::capped_identity_binding_detail(&e.to_string())
+            );
             None
         }
     };

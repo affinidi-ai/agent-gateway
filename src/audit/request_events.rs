@@ -464,8 +464,21 @@ pub fn identity_binding_verified(
     })
 }
 
+/// The longest `error_detail` an `identity_binding_failed` record keeps of the
+/// verifier's diagnostic, which a peer's presentation can make arbitrarily long.
+pub const IDENTITY_BINDING_DETAIL_MAX_CHARS: usize = 256;
+
+/// The first [`IDENTITY_BINDING_DETAIL_MAX_CHARS`] characters of `error`.
+pub fn capped_identity_binding_detail(error: &str) -> String {
+    error
+        .chars()
+        .take(IDENTITY_BINDING_DETAIL_MAX_CHARS)
+        .collect()
+}
+
 /// The identity check did not produce a binding to rely on. `error_detail` is
-/// a short diagnostic and never carries signed VP material.
+/// a short diagnostic, kept to its first [`IDENTITY_BINDING_DETAIL_MAX_CHARS`]
+/// characters, and never carries signed VP material.
 pub fn identity_binding_failed(
     facts: &RequestFacts<'_>,
     outcome: crate::audit::events::IdentityBindingFailure,
@@ -478,7 +491,7 @@ pub fn identity_binding_failed(
             outcome,
             agent_did: agent_did.map(str::to_string),
             issuer_gateway: issuer_gateway.map(str::to_string),
-            error_detail: error_detail.map(str::to_string),
+            error_detail: error_detail.map(capped_identity_binding_detail),
         })
     })
 }
@@ -869,6 +882,35 @@ mod tests {
                 assert_eq!(client_ip.as_deref(), Some("203.0.113.7"));
             }
             other => panic!("expected AuthFailed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_identity_binding_keeps_at_most_256_characters_of_its_diagnostic() {
+        let diagnostic = "é".repeat(IDENTITY_BINDING_DETAIL_MAX_CHARS + 144);
+        let ((), events) = crate::audit::producer::capture(async {
+            identity_binding_failed(
+                &facts(),
+                crate::audit::events::IdentityBindingFailure::Invalid,
+                None,
+                None,
+                Some(&diagnostic),
+            );
+        })
+        .await;
+
+        match &events[..] {
+            [event] => match &event.event {
+                DelegationAuditAction::IdentityBindingFailed { error_detail, .. } => {
+                    let kept = error_detail
+                        .as_deref()
+                        .expect("a diagnostic is kept");
+                    assert_eq!(kept.chars().count(), IDENTITY_BINDING_DETAIL_MAX_CHARS);
+                    assert!(diagnostic.starts_with(kept));
+                }
+                other => panic!("expected IdentityBindingFailed, got {other:?}"),
+            },
+            other => panic!("expected one record, got {other:?}"),
         }
     }
 
