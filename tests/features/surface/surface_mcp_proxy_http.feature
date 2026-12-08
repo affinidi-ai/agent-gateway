@@ -158,6 +158,15 @@ Feature: Routing through a proxy:// MCP target
     And the response says "Tool 'get_weather' is not allowed by policy: tool calls are not allowed"
     And REST API "bravo" was not called
 
+  Scenario: A caller in a Legacy SSE session refused by the gateway policy on a proxy:// MCP target gets an MCP error on the session without the reason
+    Given the gateway has a Gateway-level policy that allows only GET requests and rejects the rest with reason "partner not admitted"
+    When the caller asks the MCP surface for available tools over Legacy SSE
+    Then the MCP response is a JSON-RPC error with code -32001
+    And the MCP response id matches the request id
+    And the response says "Request blocked by gateway policy"
+    And the response does not say "partner not admitted"
+    And REST API "bravo" was not called
+
   Scenario: A tool call in a Legacy SSE session refused by the gateway policy on a proxy:// MCP target gets the tool policy error on the session without the reason
     Given the gateway has a Gateway-level policy that allows only GET requests and rejects the rest with reason "partner not admitted"
     When the caller invokes the MCP tool "get_weather" for city "Paris" over Legacy SSE

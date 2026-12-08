@@ -1,7 +1,7 @@
 Feature: MCP policy refusals
   A policy that refuses an MCP request answers it with a JSON-RPC error under the request's id.
-  Only a surface policy's own reason reaches the caller: a Gateway-level refusal, the gateway
-  caller rule, an appliance-wide policy and a policy that fails to evaluate add none.
+  Only an Access Point or surface policy's own reason reaches the caller: a Gateway-level refusal,
+  the gateway caller rule, an appliance-wide policy and a policy that fails to evaluate add none.
 
   Background:
     Given MCP surface "alpha" targets MCP server "bravo"

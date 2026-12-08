@@ -29,12 +29,13 @@ direct path or over Fabric; it is recorded in the audit only. A gateway policy m
 `data.gateway.policy.caller_deny`, evaluated once the caller's identity is resolved; see
 [Gateway caller rule](#gateway-caller-rule).
 
-A gateway-level (appliance-wide or per-gateway, the [gateway caller rule](#gateway-caller-rule)
-included), Access Point or surface policy that refuses a single JSON-RPC request on an MCP surface
-answers it with an MCP error under the request's id, on every path: a direct request, the sending
-gateway of a `fabric://` surface (before anything crosses Fabric), a `proxy://` MCP Proxy, and Fabric
-receive, whose answer the sending gateway relays to its caller on the legacy and modern
-(`2026-07-28`) paths alike. On a Legacy SSE session of a `proxy://` or `fabric://` surface the
+A gateway-level (appliance-wide or per-gateway), Access Point or surface policy that refuses a
+single JSON-RPC request on an MCP surface answers it with an MCP error under the request's id, on
+every path: a direct request, the sending gateway of a `fabric://` surface (before anything crosses
+Fabric), a `proxy://` MCP Proxy, and Fabric receive, whose answer the sending gateway relays to its
+caller on the legacy and modern (`2026-07-28`) paths alike. The [gateway caller
+rule](#gateway-caller-rule) answers the same way on the paths where it runs, which leave out
+some, such as MCP session-revision requests to a `proxy://` MCP Proxy. On a Legacy SSE session of a `proxy://` or `fabric://` surface the
 refusal is a message on the session and the refused message POST gets `202`, as every message on
 the session does; a refused notification gets no session message. A `tools/call`, with or without `"jsonrpc": "2.0"`, gets the tool policy error (`200`,
 `-32001`, `Tool '<name>' is not allowed by policy`); any other method gets `403` with `-32001`

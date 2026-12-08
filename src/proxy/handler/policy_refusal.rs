@@ -58,22 +58,26 @@ fn surface_policy_forbidden(message: &str) -> Response {
 }
 
 /// The live Legacy SSE session a message POST is sent on, on an MCP surface whose Legacy SSE
-/// sessions this gateway holds itself (a `proxy://` or `fabric://` Target).
+/// sessions this gateway holds itself, as the surface's own Legacy SSE handling reads it: a
+/// `fabric://` Target at any revision, a `proxy://` Target only for a request that is not
+/// `modern_request` (`2026-07-28`).
 async fn held_legacy_sse_session(
     surface: &AgentSurface,
     method: &axum::http::Method,
     uri: &axum::http::Uri,
+    modern_request: bool,
 ) -> Option<String> {
     let endpoint = surface
         .target
         .endpoint
         .as_str();
+    let holds_sessions = endpoint.starts_with("fabric://") || (endpoint.starts_with("proxy://") && !modern_request);
     if surface.channel_protocol() != crate::config::ChannelProtocol::Mcp
         || method != axum::http::Method::POST
         || !uri
             .path()
             .contains("/mcp/messages")
-        || !(endpoint.starts_with("proxy://") || endpoint.starts_with("fabric://"))
+        || !holds_sessions
     {
         return None;
     }
@@ -112,10 +116,11 @@ pub(super) async fn answer_gateway_policy_refusal(
     surface: &AgentSurface,
     method: &axum::http::Method,
     uri: &axum::http::Uri,
+    modern_request: bool,
     body_bytes: &[u8],
     refusal: Response,
 ) -> Response {
-    match held_legacy_sse_session(surface, method, uri).await {
+    match held_legacy_sse_session(surface, method, uri, modern_request).await {
         Some(session_id) => refuse_on_legacy_sse_session(&session_id, body_bytes, refusal).await,
         None => refusal,
     }
@@ -369,6 +374,25 @@ mod tests {
             assert_eq!(status, axum::http::StatusCode::OK, "{body}");
             assert_eq!(body, mcp_error(json!("call-7"), "Tool 'get_news' is not allowed by policy"));
         });
+    }
+
+    #[tokio::test]
+    async fn a_message_post_is_on_a_held_session_as_the_surfaces_own_legacy_sse_handling_reads_it() {
+        let (session_id, _stream) = super::CHANNEL_SSE_SESSION_MGR
+            .create_session()
+            .await
+            .unwrap();
+        let uri: axum::http::Uri = format!("/mcp/mcp/messages/?session_id={session_id}")
+            .parse()
+            .unwrap();
+        let post = axum::http::Method::POST;
+        let proxy = surface("mcp", "proxy://tools");
+        let fabric = surface("mcp", "fabric://did:web:peer.example/tools");
+
+        assert_eq!(super::held_legacy_sse_session(&proxy, &post, &uri, false).await, Some(session_id.clone()));
+        assert_eq!(super::held_legacy_sse_session(&fabric, &post, &uri, true).await, Some(session_id.clone()));
+        assert_eq!(super::held_legacy_sse_session(&proxy, &post, &uri, true).await, None);
+        assert_eq!(super::held_legacy_sse_session(&proxy, &axum::http::Method::GET, &uri, false).await, None);
     }
 
     #[test]

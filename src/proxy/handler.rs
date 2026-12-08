@@ -3803,6 +3803,7 @@ async fn proxy_charged_request(
                 &state.surface,
                 &method,
                 &uri,
+                modern_request.is_some(),
                 &body_bytes,
                 gateway_policy_refusal(&state.surface, &body_bytes, crate::policies::APPLIANCE_POLICY_REFUSAL),
             )
@@ -3893,6 +3894,7 @@ async fn proxy_charged_request(
                     &state.surface,
                     &method,
                     &uri,
+                    modern_request.is_some(),
                     &body_bytes,
                     gateway_policy_refusal(&state.surface, &body_bytes, crate::policies::GATEWAY_POLICY_REFUSAL),
                 )
@@ -3924,6 +3926,7 @@ async fn proxy_charged_request(
                     &state.surface,
                     &method,
                     &uri,
+                    modern_request.is_some(),
                     &body_bytes,
                     gateway_policy_refusal(&state.surface, &body_bytes, crate::policies::GATEWAY_POLICY_REFUSAL),
                 )
