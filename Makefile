@@ -105,8 +105,14 @@ DEPS := jq mdbook plantuml pre-commit gitleaks shellcheck
 # it is, with a warning to remove it, as is one whose python3 is not in a virtual environment (no pyvenv.cfg),
 # so pip never installs into another interpreter's site-packages, and one
 # without pip gets it from ensurepip, which removes nothing. `override` so a command-line VENV cannot point the pip install below at
-# another directory.
+# another directory. Every target tests VENV_OWNED before running anything in
+# the venv, and treats one that fails it as absent: lint-changelog and
+# CHANGELOG_PY fall back to the python3 on PATH.
 override VENV := .venv
+VENV_OWNED = { [ -O "$(VENV)" ] && [ -O "$(VENV)/bin" ]; }
+VENV_FOREIGN = { [ -d "$(VENV)/bin" ] && ! $(VENV_OWNED); }
+VENV_HAS_YAML = { $(VENV_OWNED) && [ -x "$(VENV)/bin/python3" ] && "$(VENV)/bin/python3" -c 'import yaml' >/dev/null 2>&1; }
+VENV_ISOLATED = "$(VENV)/bin/python3" -c 'import sys; sys.exit(sys.prefix == sys.base_prefix)' >/dev/null 2>&1
 PYTHON_REQUIREMENTS := .github/scripts/requirements.txt
 COVERAGE_THRESHOLD ?= 37
 WWW_DIR ?= www/default
@@ -195,18 +201,16 @@ install-python-deps: ## Install the Python packages the changelog tooling needs,
 		exit 0; \
 	fi; \
 	kept=0; \
-	foreign=0; \
 	if [ ! -e "$(VENV)" ] && [ ! -L "$(VENV)" ]; then python3 -m venv $(VENV) || true; fi; \
-	if [ -d "$(VENV)/bin" ] && ! { [ -O "$(VENV)" ] && [ -O "$(VENV)/bin" ]; }; then \
+	if $(VENV_FOREIGN); then \
 		kept=1; \
-		foreign=1; \
 		echo "$(YELLOW)⚠️  $(VENV) is not owned by you, so nothing in it was run and it was left as it is.$(NC)"; \
 		echo "$(YELLOW)   Remove it with 'rm -rf $(VENV)', then re-run 'make install-python-deps'.$(NC)"; \
 	elif { [ -e "$(VENV)" ] || [ -L "$(VENV)" ]; } && ! "$(VENV)/bin/python3" -c 'import sys' >/dev/null 2>&1; then \
 		kept=1; \
 		echo "$(YELLOW)⚠️  $(VENV) has no working python3, so it was left as it is.$(NC)"; \
 		echo "$(YELLOW)   Remove it with 'rm -rf $(VENV)', then re-run 'make install-python-deps'.$(NC)"; \
-	elif [ -x "$(VENV)/bin/python3" ] && ! "$(VENV)/bin/python3" -c 'import sys; sys.exit(sys.prefix == sys.base_prefix)' >/dev/null 2>&1; then \
+	elif [ -x "$(VENV)/bin/python3" ] && ! $(VENV_ISOLATED); then \
 		kept=1; \
 		echo "$(YELLOW)⚠️  $(VENV)/bin/python3 does not run in a virtual environment, so $(VENV) was left as it is.$(NC)"; \
 		echo "$(YELLOW)   Remove it with 'rm -rf $(VENV)', then re-run 'make install-python-deps'.$(NC)"; \
@@ -222,7 +226,7 @@ install-python-deps: ## Install the Python packages the changelog tooling needs,
 			echo "$(YELLOW)   Remove it with 'rm -rf $(VENV)', then re-run 'make install-python-deps'.$(NC)"; \
 		fi; \
 	fi; \
-	if [ "$$foreign" = 0 ] && "$(VENV)/bin/python3" -c 'import yaml' >/dev/null 2>&1; then \
+	if $(VENV_HAS_YAML); then \
 		echo "$(GREEN)✅ Python dependencies installed!$(NC)"; \
 	elif [ "$$kept" = 1 ] && python3 -c 'import yaml' >/dev/null 2>&1; then \
 		echo "$(YELLOW)   'make lint-changelog' falls back to the python3 on PATH, which has PyYAML, so it still works.$(NC)"; \
@@ -238,7 +242,12 @@ install-python-deps: ## Install the Python packages the changelog tooling needs,
 	fi
 
 python-deps-lock: ## Regenerate the hash-pinned .github/scripts/requirements.txt from requirements.in, in .venv
-	@[ -x "$(VENV)/bin/python3" ] || { echo "$(RED)❌ $(VENV) not found. Run 'make install-python-deps' first.$(NC)"; exit 1; }
+	@if $(VENV_FOREIGN); then \
+		echo "$(RED)❌ $(VENV) is not owned by you, so nothing in it was run. Remove it with 'rm -rf $(VENV)', then run 'make install-python-deps'.$(NC)"; \
+		exit 1; \
+	fi; \
+	[ -x "$(VENV)/bin/python3" ] && $(VENV_OWNED) || { echo "$(RED)❌ $(VENV) not found. Run 'make install-python-deps' first.$(NC)"; exit 1; }; \
+	$(VENV_ISOLATED) || { echo "$(RED)❌ $(VENV)/bin/python3 does not run in a virtual environment, so nothing was installed. Remove it with 'rm -rf $(VENV)', then run 'make install-python-deps'.$(NC)"; exit 1; }
 	@"$(VENV)/bin/python3" -m pip install --quiet pip-tools
 	@"$(VENV)/bin/python3" -m piptools compile --quiet --generate-hashes --strip-extras \
 		--output-file $(PYTHON_REQUIREMENTS) .github/scripts/requirements.in
@@ -325,7 +334,7 @@ install-deps: ## Install all local development dependencies (macOS)
 	python_ok=1; \
 	venv_ok=1; \
 	$(MAKE) install-python-deps || python_ok=0; \
-	if ! "$(VENV)/bin/python3" -c 'import yaml' >/dev/null 2>&1; then \
+	if ! $(VENV_HAS_YAML); then \
 		venv_ok=0; \
 		if ! python3 -c 'import yaml' >/dev/null 2>&1; then python_ok=0; fi; \
 	fi; \
@@ -362,11 +371,17 @@ install-deps: ## Install all local development dependencies (macOS)
 		$(SKIP_HOOKS_NOTICE); \
 	fi; \
 	kept=0; \
-	if command -v python3 >/dev/null 2>&1 && python3 -c 'import ensurepip' >/dev/null 2>&1 \
-		&& { [ -e "$(VENV)" ] || [ -L "$(VENV)" ]; } && ! "$(VENV)/bin/python3" -c 'import sys' >/dev/null 2>&1; then kept=1; fi; \
+	foreign=0; \
+	if ! command -v python3 >/dev/null 2>&1 || ! python3 -c 'import ensurepip' >/dev/null 2>&1; then :; \
+	elif $(VENV_FOREIGN); then foreign=1; \
+	elif { [ -e "$(VENV)" ] || [ -L "$(VENV)" ]; } && ! "$(VENV)/bin/python3" -c 'import sys' >/dev/null 2>&1; then kept=1; fi; \
 	if [ "$$python_ok" = 0 ] && [ "$$kept" = 1 ]; then \
 		echo ""; \
 		echo "$(YELLOW)⚠️  Python dependencies were NOT installed: $(VENV) has no working python3, so it was left as it is.$(NC)"; \
+		echo "$(YELLOW)   Remove it with 'rm -rf $(VENV)', then re-run 'make install-python-deps'.$(NC)"; \
+	elif [ "$$python_ok" = 0 ] && [ "$$foreign" = 1 ]; then \
+		echo ""; \
+		echo "$(YELLOW)⚠️  Python dependencies were NOT installed: $(VENV) is not owned by you, so nothing in it was run.$(NC)"; \
 		echo "$(YELLOW)   Remove it with 'rm -rf $(VENV)', then re-run 'make install-python-deps'.$(NC)"; \
 	elif [ "$$python_ok" = 0 ]; then \
 		echo ""; \
@@ -376,6 +391,10 @@ install-deps: ## Install all local development dependencies (macOS)
 		echo ""; \
 		if [ "$$kept" = 1 ]; then \
 			echo "$(YELLOW)⚠️  $(VENV) has no working python3, so it was left as it is; see the warning above.$(NC)"; \
+			echo "$(YELLOW)   'make lint-changelog' falls back to the python3 on PATH, which has PyYAML, so it still works.$(NC)"; \
+			echo "$(YELLOW)   Remove it with 'rm -rf $(VENV)', then re-run 'make install-python-deps'.$(NC)"; \
+		elif [ "$$foreign" = 1 ]; then \
+			echo "$(YELLOW)⚠️  $(VENV) is not owned by you, so nothing in it was run; see the warning above.$(NC)"; \
 			echo "$(YELLOW)   'make lint-changelog' falls back to the python3 on PATH, which has PyYAML, so it still works.$(NC)"; \
 			echo "$(YELLOW)   Remove it with 'rm -rf $(VENV)', then re-run 'make install-python-deps'.$(NC)"; \
 		else \
@@ -713,7 +732,7 @@ shellcheck: ## Lint all Bash scripts with ShellCheck (fails on warnings)
 
 lint-changelog: ## Validate changelog fragments like CI, requiring the current branch's fragment (needs PyYAML: run 'make install-python-deps')
 	@echo "$(BLUE)📝 Validating changelog fragments...$(NC)"
-	@if [ -x "$(VENV)/bin/python3" ] && "$(VENV)/bin/python3" -c 'import yaml' >/dev/null 2>&1; then py="$(VENV)/bin/python3"; else py="python3"; fi; \
+	@if $(VENV_HAS_YAML); then py="$(VENV)/bin/python3"; else py="python3"; fi; \
 	command -v "$$py" >/dev/null 2>&1 || { \
 		echo "$(RED)❌ python3 not found. Install it (brew install python3), then run 'make install-python-deps'$(NC)"; \
 		exit 1; \
@@ -847,8 +866,8 @@ CI_BASE ?= origin/main
 # Clippy builds into a target directory of its own, so it runs beside the tests
 # instead of waiting on the lock of theirs.
 CI_CLIPPY_TARGET_DIR ?= target/ci-clippy
-# The venv's python3 only when it can import PyYAML, as lint-changelog chooses.
-CHANGELOG_PY = $(if $(shell [ -x "$(VENV)/bin/python3" ] && "$(VENV)/bin/python3" -c 'import yaml' >/dev/null 2>&1 && echo yes),$(VENV)/bin/python3,python3)
+# The venv's python3 only when you own it and it can import PyYAML, as lint-changelog chooses.
+CHANGELOG_PY = $(if $(shell $(VENV_HAS_YAML) && echo yes),$(VENV)/bin/python3,python3)
 # The command that runs the surface suite; ci-suites points it at the test binary it built.
 SURFACE_BDD_RUN ?= cargo test --test surface_bdd
 

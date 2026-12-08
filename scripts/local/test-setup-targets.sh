@@ -1,6 +1,6 @@
 #!/bin/bash
 # Tests for `make install-deps`, `make install-git-hooks`,
-# `make install-python-deps` and `make lint-changelog`: each case copies the
+# `make install-python-deps`, `make python-deps-lock` and `make lint-changelog`: each case copies the
 # Makefile into a fresh git repository, runs the target with stand-ins for brew,
 # rustup, cargo, pre-commit and python3 on a PATH that holds nothing else of
 # note, and checks the exit status, what it printed and what the stand-ins were
@@ -92,6 +92,8 @@ case "$*" in
             exit "${STUB_PIP_EXIT}"
         fi
         : >"${venv}/yaml" ;;
+    "-m piptools compile "*) ;;
+    ".github/scripts/changelog.py check"*) ;;
     *) exit 2 ;;
 esac
 EOF
@@ -404,6 +406,36 @@ said deps-no-venv-dangling "python3 cannot create virtual environments, skipping
 said deps-no-venv-dangling "Python dependencies were NOT installed; see the warning above."
 said_times deps-no-venv-dangling 0 "Remove it with 'rm -rf .venv'"
 not_said deps-no-venv-dangling "has no working python3"
+
+setup lock
+run_case lock 0 install-python-deps
+: >"${TEMP_DIR}/lock.calls"
+run_case lock 0 python-deps-lock
+called_in_order lock "venv-python3 -m pip install --quiet pip-tools" \
+    "venv-python3 -m piptools compile --quiet --generate-hashes --strip-extras --output-file .github/scripts/requirements.txt .github/scripts/requirements.in"
+said lock "regenerated; review its hashes and commit it."
+
+setup lock-no-venv
+run_case lock-no-venv 2 python-deps-lock
+said lock-no-venv ".venv not found. Run 'make install-python-deps' first."
+not_called lock-no-venv "venv-python3"
+
+setup lock-not-isolated
+run_case lock-not-isolated 0 install-python-deps
+: >"${TEMP_DIR}/lock-not-isolated/repo/.venv/notvenv"
+: >"${TEMP_DIR}/lock-not-isolated.calls"
+run_case lock-not-isolated 2 python-deps-lock
+said lock-not-isolated ".venv/bin/python3 does not run in a virtual environment, so nothing was installed."
+not_called lock-not-isolated "venv-python3 -m pip"
+not_called lock-not-isolated "venv-python3 -m piptools"
+
+setup changelog-venv
+committed changelog-venv -B main
+run_case changelog-venv 0 install-python-deps
+: >"${TEMP_DIR}/changelog-venv.calls"
+run_case changelog-venv 0 lint-changelog
+called changelog-venv "venv-python3 .github/scripts/changelog.py check"
+not_called changelog-venv "python3 .github/scripts/changelog.py"
 
 setup changelog-branch
 committed changelog-branch -b feat/thing
