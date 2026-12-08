@@ -2,7 +2,15 @@ branch: feat/pls-fix-cargo-audit
 changes:
   added: []
   changed: []
-  fixed: []
+  fixed:
+    - timestamp: '2026-12-08T00:00:00Z'
+      title: Keep sending Target credentials that contain non-ASCII characters
+      description: >-
+        http 1.6 rejects non-ASCII characters when a header value is built from
+        a string, so a Target credential such as a static secret holding an
+        accented character was refused as misconfigured. The gateway now builds
+        the credential header from its bytes, and the Target receives it
+        unchanged as before.
   removed: []
   security:
     - timestamp: '2026-12-08T00:00:00Z'

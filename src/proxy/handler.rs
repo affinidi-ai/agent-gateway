@@ -1450,7 +1450,7 @@ pub(crate) fn replace_request_header(
     name: &str,
     value: &str,
 ) -> reqwest::RequestBuilder {
-    match (axum::http::HeaderName::from_bytes(name.as_bytes()), axum::http::HeaderValue::from_str(value)) {
+    match (axum::http::HeaderName::from_bytes(name.as_bytes()), axum::http::HeaderValue::from_bytes(value.as_bytes())) {
         (Ok(name), Ok(value)) => request.headers(HeaderMap::from_iter([(name, value)])),
         _ => request.header(name, value),
     }
