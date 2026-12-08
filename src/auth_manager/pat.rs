@@ -85,6 +85,8 @@ pub enum PathScope {
     Unscoped,
 }
 
+const APPLIANCE_WIDE_FAMILIES: &[&str] = &["dashboard", "identities"];
+
 const HANDLER_ENFORCED_FAMILIES: &[&str] = &["secrets", "api-keys", "certificates", "agents"];
 
 fn classify_special_family(
@@ -106,6 +108,7 @@ fn classify_special_family(
         | ("agents", [_])
         | ("agents", [_, "agent-card"]) => Some(PathScope::HandlerEnforced),
         ("secrets" | "certificates" | "api-keys" | "agents", _) => Some(PathScope::DenyScoped),
+        ("dashboard" | "identities", _) => Some(PathScope::DenyScoped),
         ("delegation-vault", ["connects"]) | ("delegation-vault", ["connects", _, "complete"]) => {
             Some(PathScope::HandlerEnforced)
         }
@@ -182,6 +185,7 @@ pub fn classify_resource_path(path: &str) -> PathScope {
             if HANDLER_ENFORCED_FAMILIES.contains(&candidate)
                 || ResourceKind::from_path_family(candidate).is_some()
                 || candidate == "sts"
+                || APPLIANCE_WIDE_FAMILIES.contains(&candidate)
             {
                 family = Some((candidate, index + 2));
                 break;
@@ -246,6 +250,21 @@ pub fn classify_resource_path(path: &str) -> PathScope {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appliance_wide_reads_are_closed_to_scoped_tokens() {
+        for path in [
+            "/api/v1/dashboard/stats",
+            "/v1/dashboard/delta",
+            "/v1/dashboard/surface/s1/metrics",
+            "/v1/dashboard/metrics/hierarchical",
+            "/v1/dashboard/system-metrics",
+            "/v1/identities",
+            "/v1/identities/by-hash/abc/rotations",
+        ] {
+            assert_eq!(classify_resource_path(path), PathScope::DenyScoped, "{path}");
+        }
+    }
 
     #[test]
     fn classifies_scoped_and_unscoped_routes() {

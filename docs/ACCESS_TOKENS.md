@@ -214,6 +214,12 @@ means appliance-global, for backward compatibility.
 
 A tenant PAT sees same-tenant records plus global ones (except agent-keyed vault tokens and the
 records of `/api/v1/delegation-audit` and `/v1/audit`, [below](#delegation-vault-tokens)).
+The dashboard routes (`/v1/dashboard/*`, which carry every surface's metrics, identities and last
+request bodies) and the identity routes (`/v1/identities*`) span every tenant, so they are read
+only by a dashboard session or an access token with no tenant, resource pattern or required
+headers. A tenant or resource-scoped token answers `404`; a token scoped by required headers alone
+answers `403`.
+
 Dashboard sessions remain appliance-wide. A record that belongs to another tenant answers `404` on read and on every
 write (update, delete, trigger, reconnect, retry and the other record actions), with the same
 body as a missing record, so its ID cannot be probed. A record whose ID falls outside the PAT's
