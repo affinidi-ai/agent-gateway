@@ -175,7 +175,8 @@ fn request_headers(
             }
             let name =
                 HeaderName::from_bytes(name.as_bytes()).with_context(|| format!("Invalid header name {name}"))?;
-            let value = HeaderValue::from_str(value).with_context(|| format!("Invalid value for header {name}"))?;
+            let value = HeaderValue::from_bytes(value.as_bytes())
+                .with_context(|| format!("Invalid value for header {name}"))?;
             headers.insert(name, value);
         }
     }
@@ -331,6 +332,27 @@ mod tests {
         let headers = request_headers(&configuration, "1700000000", "{}").expect("headers");
 
         assert!(values(&headers, "x-webhook-signature-256").is_empty());
+    }
+
+    #[test]
+    fn a_custom_header_with_non_ascii_characters_is_sent_as_its_bytes() {
+        let configuration = json!({"headers": {"X-Tenant": "café"}});
+
+        let headers = request_headers(&configuration, "1700000000", "{}").expect("headers");
+
+        assert_eq!(
+            headers
+                .get("x-tenant")
+                .map(HeaderValue::as_bytes),
+            Some("café".as_bytes())
+        );
+    }
+
+    #[test]
+    fn a_custom_header_with_a_control_character_is_refused() {
+        let configuration = json!({"headers": {"X-Tenant": "a\nb"}});
+
+        assert!(request_headers(&configuration, "1700000000", "{}").is_err());
     }
 
     #[test]
