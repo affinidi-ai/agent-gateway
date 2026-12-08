@@ -1671,15 +1671,18 @@ const SurfaceDetailPage: React.FC = () => {
   const hasChangesToKeep = () =>
     baselineRef.current !== null &&
     withoutCanvasLayout(baselineRef.current) !== withoutCanvasLayout(currentSignatureRef.current);
-  const changeCount = useMemo(
+  const changes = useMemo(
     () =>
       !loading && hasChangesToKeep()
-        ? Math.max(1, surfaceChanges(baselineRef.current ?? '', currentSignature).count)
-        : 0,
+        ? surfaceChanges(baselineRef.current ?? '', currentSignature)
+        : null,
     // `hasChangesToKeep` reads the baseline and the signature through refs.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [loading, currentSignature, baselineVersion]
   );
+  // A change the comparison cannot place on an element still counts.
+  const changeCount = changes ? Math.max(1, changes.count) : 0;
+  const changedNodeIds = changes?.changedElementIds[activeSnapshotId];
   // Called after the rebaseline effect above, so its effects run after it: a draft is put back
   // only once the loaded surface is the clean baseline, and its changes count against it.
   const draft = useSurfaceDraft({
@@ -2044,6 +2047,7 @@ const SurfaceDetailPage: React.FC = () => {
         legacyAccessPoint={legacyAccessPoint}
         apiKeyStatuses={apiKeyStatuses}
         authorityDids={authorityDids}
+        changedNodeIds={changedNodeIds}
         variantsWithoutResponseAuth={variantsMissingResponseAuth.map(v => v.alias)}
         onCopyResponseAuthToVariants={canEdit ? copyResponseAuthToVariants : undefined}
         surfaceId={surface?.surface_id}

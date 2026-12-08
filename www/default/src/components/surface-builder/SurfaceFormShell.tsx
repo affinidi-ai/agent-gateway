@@ -182,6 +182,8 @@ export interface SurfaceFormShellProps {
   apiKeyStatuses?: ApiKeyStatuses;
   /** DIDs of the Authorities register; `null` while it loads or when it could not be loaded. */
   authorityDids?: ReadonlySet<string> | null;
+  /** Ids of the elements on the canvas that differ from the saved surface. */
+  changedNodeIds?: readonly string[];
   /** Aliases of the variants whose own http(s) Target has no Response authentication. */
   variantsWithoutResponseAuth?: readonly string[];
   /** Gives those variants the base's Response authentication, without saving. */
@@ -350,6 +352,7 @@ const SurfaceFormShell: React.FC<SurfaceFormShellProps> = ({
   accessPointChecksCallers,
   apiKeyStatuses,
   authorityDids,
+  changedNodeIds,
   variantsWithoutResponseAuth,
   onCopyResponseAuthToVariants,
 }) => {
@@ -881,6 +884,7 @@ const SurfaceFormShell: React.FC<SurfaceFormShellProps> = ({
         accessPointChecksCallers,
         apiKeyStatuses,
         authorityDids,
+        changedNodeIds,
         variantsWithoutResponseAuth,
         onCopyResponseAuthToVariants,
         onConfigureAuthentication: handleConfigureAuthentication,

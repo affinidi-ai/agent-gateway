@@ -18,6 +18,7 @@ import type { DerivedEdge, SlotDirection } from './elements/edges/types';
 import type { DependencyNode } from './elements/types';
 import { isSyntheticFabricNodeId } from './elements/synthesizeFabric';
 import { syncTrustCheckReviewBadge } from './elements/trust-check/reviewBadge';
+import { CHANGE_MARK_CLASS, changeMarkTransform, syncChangeMark } from './changeMark';
 import { fetchRoutingConfig } from './elements/access-point/defaults';
 import {
   POLICY_UNCONFIGURED_DASH,
@@ -761,6 +762,7 @@ function applyNodeGeometry(
   g.select('.node-incomplete-reason').attr('dy', r + (d.label && d.label.length > 0 ? 30 : 16));
   g.select('.node-icon').attr('font-size', `${Math.round(r * iconScale)}px`);
   g.select('.node-protocol-badge').attr('transform', `translate(${r}, 0)`);
+  g.select(`.${CHANGE_MARK_CLASS}`).attr('transform', changeMarkTransform(r));
   g.select('.node-resize-handle')
     .attr('cx', r * 0.7)
     .attr('cy', r * 0.7);
@@ -1001,6 +1003,11 @@ const SurfaceCanvas: React.FC<SurfaceCanvasProps> = ({
   useEffect(() => {
     authorityDidsRef.current = authorityDids;
   }, [authorityDids]);
+  const changedNodeIds = surfaceMeta?.changedNodeIds;
+  const changedNodes = useMemo(() => new Set(changedNodeIds ?? []), [changedNodeIds]);
+  // Read by the rebuild and the lightweight update, which redraw node groups.
+  const changedNodesRef = useRef(changedNodes);
+  changedNodesRef.current = changedNodes;
   const lastSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
   // Captured on every rebuild so the surfaceSize-prop effect (driven by
   // undo/redo, where the parent reverts state.surfaceSize) can re-apply
@@ -3473,6 +3480,7 @@ const SurfaceCanvas: React.FC<SurfaceCanvasProps> = ({
         nodes.find(n => n.id === d.id),
         d.radius
       );
+      syncChangeMark(this, d.type !== 'surface' && changedNodesRef.current.has(d.id), d.radius);
     });
 
     // Type label above nodes
@@ -4620,6 +4628,11 @@ const SurfaceCanvas: React.FC<SurfaceCanvasProps> = ({
         n,
         d3Node?.radius || n.radius || NODE_RADIUS[n.type] || 30
       );
+      syncChangeMark(
+        nodeG.node() as Element | null,
+        n.type !== 'surface' && changedNodesRef.current.has(n.id),
+        d3Node?.radius || n.radius || NODE_RADIUS[n.type] || 30
+      );
 
       // Sync the incomplete-reason text under the node label. Always
       // reposition `dy` (not only on insert) so resizes and label
@@ -4650,6 +4663,19 @@ const SurfaceCanvas: React.FC<SurfaceCanvasProps> = ({
       }
     });
   }, [nodes, surfaceName, protocol, routingReady, surfacePolicyIds, apiKeyStatuses, authorityDids]);
+
+  // ─── Change marks ───────────────────────────────────────────────────
+  // Marks each element that differs from the saved surface. Runs on its own
+  // when the page's change list moves (an edit, Undo, a save, a variant
+  // switch), so the graph is not redrawn.
+  useEffect(() => {
+    if (!svgRef.current) return;
+    d3.select(svgRef.current)
+      .selectAll<SVGGElement, D3Node>('.node')
+      .each(function (d) {
+        syncChangeMark(this, d.type !== 'surface' && changedNodes.has(d.id), d.radius);
+      });
+  }, [changedNodes]);
 
   // ─── Single-selection highlight ─────────────────────────────────────
   // Mirror `selectedNodeId` onto a `.node-single-selected` class so the

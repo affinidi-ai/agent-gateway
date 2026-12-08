@@ -81,6 +81,8 @@ export interface SurfaceMetaValue {
   apiKeyStatuses?: ApiKeyStatuses;
   /** DIDs of the Authorities register; `null` while it loads or when it could not be loaded. */
   authorityDids?: ReadonlySet<string> | null;
+  /** Ids of the elements on the canvas that differ from the saved surface; marked on the canvas. */
+  changedNodeIds?: readonly string[];
   /** Aliases of the variants whose own http(s) Target has no Response authentication; set in the base view only. */
   variantsWithoutResponseAuth?: readonly string[];
   /** Gives those variants the base's Response authentication `value`, without saving. */

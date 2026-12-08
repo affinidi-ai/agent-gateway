@@ -14,7 +14,8 @@ changes:
         unless the browser refuses to keep the draft. A header above the canvas shows the surface
         name with its saved state (Ready, Draft or Disabled), how many changes are unsaved, that
         they are kept in this browser only, Discard changes, and Save and apply, which replaces
-        the Save and Create icons in the sidebar. The passkey sign-in check now also returns the
+        the Save and Create icons in the sidebar. Each added or edited element of a saved surface
+        carries a small mark on the canvas until it is saved or discarded. The passkey sign-in check now also returns the
         user id, as SAML and OIDC already did.
   changed: []
   fixed: []

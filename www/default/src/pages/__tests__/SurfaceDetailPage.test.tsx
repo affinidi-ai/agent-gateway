@@ -84,6 +84,7 @@ function MockSurfaceFormShell(props: any) {
     <div>
       {props.editorHeader}
       {props.topBanner}
+      <output data-testid="changed-node-ids">{(props.changedNodeIds ?? []).join(',')}</output>
       <output data-testid="meta-warnings">{(props.saveWarnings ?? []).join('|')}</output>
       <button onClick={() => setPublic(true)}>Turn on Public access</button>
       <button onClick={() => setPublic(false)}>Close Access Point</button>
@@ -1207,6 +1208,25 @@ describe('SurfaceDetailPage drafts', () => {
       expect(readDraft('user-1', 's1')).toBeNull();
     });
 
+    it('marks the changed element on the canvas until the change is discarded', async () => {
+      renderDraftPage();
+      await header();
+      expect(screen.getByTestId('changed-node-ids')).toBeEmptyDOMElement();
+
+      await editAndKeep();
+      expect(screen.getByTestId('changed-node-ids')).toHaveTextContent(/^access-point$/);
+
+      fireEvent.click(screen.getByTestId('surface-editor-discard-button'));
+      fireEvent.click(await screen.findByTestId('surface-draft-discard-confirm-confirm'));
+      await waitFor(() => expect(screen.getByTestId('changed-node-ids')).toBeEmptyDOMElement());
+    });
+
+    it('marks the changed elements of a restored draft', async () => {
+      await reopenWithDraft();
+
+      expect(screen.getByTestId('changed-node-ids')).toHaveTextContent(/^access-point$/);
+    });
+
     it('clears the count after Save and apply', async () => {
       jest
         .spyOn(apiClient, 'updateSurface')
@@ -1221,6 +1241,7 @@ describe('SurfaceDetailPage drafts', () => {
 
       await waitFor(() => expect(screen.queryByTestId('surface-editor-change-count')).toBeNull());
       expect(screen.queryByTestId('surface-editor-kept')).toBeNull();
+      expect(screen.getByTestId('changed-node-ids')).toBeEmptyDOMElement();
     });
   });
 });

@@ -165,6 +165,13 @@ body.dark-theme .canvas-grid-dot {
   fill: #ffffff;
 }
 
+/* Mark on an element with unsaved changes (`changeMark.ts`), across from the review badge. */
+.node-change-mark circle {
+  fill: var(--accent-blue);
+  stroke: #ffffff;
+  stroke-width: 1.5;
+}
+
 .surface-canvas-topbar .surface-variants-widget,
 .surface-canvas-topbar .surface-variants-widget-wrapper,
 .surface-canvas-topbar .surface-toolbar-widget,

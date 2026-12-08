@@ -1139,6 +1139,15 @@ version until the draft is saved.
     Config JSON text count one each; adding, removing or renaming variants counts one. A change
     the comparison cannot place still shows as 1. The draft keeps the count (`changeCount`) for
     the Surfaces list.
+- **Change marks.** On a saved surface each element of the visible variant that was added or
+  edited carries a small blue dot at its top-left (`changeMark.ts`, class `node-change-mark`,
+  `surface-node-change-mark`), across from the Trust Check review badge. The page passes the ids
+  from `surfaceChanges` for the variant on the canvas (`changedNodeIds`, through
+  `SurfaceMetaContext`); the canvas syncs the dots on a rebuild, on its lightweight update and
+  when the list moves, so they follow edits, Undo, a save, Discard and a variant switch. The dot
+  has no tooltip and is hidden from assistive technology; the header's count says the same in
+  words. Removed elements have nothing to mark, and a new surface shows no marks, as it shows no
+  count.
 - The Surfaces list and Sign Out do not use drafts yet. The policy editor keeps
   `useDiscardWithUndo`.
 
