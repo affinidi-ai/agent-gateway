@@ -300,15 +300,23 @@ A request carries only the fields of its transport; any other field, a missing o
 that is not a DID is refused with `400` before anything is stored. TRQP queries are the same on
 both transports.
 
-A `connection_point` connection moves from Connecting to Awaiting approval to Connected only on
-setup messages sent by that registry's own DID, and never moves back. The gateway records that the
-registry approved it, and marks a Connected registry stored before that record existed when the
-gateway starts. After a reconnect, which does not repeat the setup messages, a connection that was
-approved before and shows Connecting becomes Connected when that registry answers one of the
-gateway's own queries. A reconnect from the API sends one such query, a read of one record, so the
-answer does not wait for traffic. A connection the registry never approved stays as it is. A
-rejection from the registry or its mediator marks the connection Failed, and it stays Failed until
-an operator reconnects it. Messages about the connection from any other sender are ignored. An `admin_did`
+A `connection_point` connection moves from Connecting to Awaiting approval to Connected on setup
+messages sent by that registry's own DID, and never moves back on them. The gateway records that
+the registry approved it (`registry_approved` in the registry's response). When the registry's
+reader starts, a Connected registry stored before that record existed is marked, trusting its
+stored status. A rejection sent by the registry's own DID withdraws the approval; a refusal the
+registry's mediator relays, such as a queue limit, does not.
+
+A reconnect does not repeat the setup messages. After a reconnect from the API, and when the
+gateway starts, a connection that shows Connecting and was approved is sent one tr-admin request,
+a read of one record, and becomes Connected when the registry answers it. A public trust query
+does not count, because the registry answers it whether or not it approved this connection. A
+connection the registry never approved, or whose approval was withdrawn, stays as it is, and so
+does a registry that got stuck at Connecting before this record existed: it becomes Connected when
+the registry approves again, or when the connection is created again.
+A rejection from the registry or its mediator marks the connection Failed, and it stays Failed
+until an operator reconnects it. Messages about the connection from any other sender are ignored.
+An `admin_did`
 connection ignores setup messages: only an access check moves it to Connected.
 
 An `admin_did` registry's `registry_did` and `mediator_did` must each be a `did:web` or

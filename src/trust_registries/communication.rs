@@ -1083,6 +1083,10 @@ impl TrustRegistryListenerManager {
                 Ok(_) => {
                     info!("🔗 Trust registry: reconnected to '{}'", tr.id);
                     reconnected += 1;
+                    if tr.connection_status == TrustRegistryConnectionStatus::Connecting {
+                        self.probe_connection(&tr.id)
+                            .await;
+                    }
                 }
                 Err(e) => warn!("Trust registry: reconnect failed for '{}': {}", tr.id, e),
             }
@@ -2108,18 +2112,35 @@ impl TrustRegistryListenerManager {
         .await
     }
 
-    /// Ask the registry for one record over its stored connection, so that its
-    /// answer reaches the stream reader. The answer is not used here.
+    /// Ask the registry for one record over its stored connection. A connection
+    /// point the registry approved before that shows Connecting becomes
+    /// Connected when the registry answers: only an approved connection is
+    /// served this tr-admin request.
     pub async fn probe_connection(
         &self,
         trust_registry_id: &str,
     ) {
         let page = RecordPage { cursor: None, limit: Some(1) };
-        if let Err(e) = self
+        match self
             .list_records_page(RegistryAddress::Stored(trust_registry_id), page, self.default_timeout)
             .await
         {
-            debug!("Trust registry '{}' did not answer the probe after a reconnect: {}", trust_registry_id, e);
+            Ok(_) => {
+                let store = self
+                    .store
+                    .read()
+                    .await
+                    .clone();
+                let ws_state = self
+                    .ws_state
+                    .read()
+                    .await
+                    .clone();
+                super::reader::confirm_connected_after_probe(trust_registry_id, &store, &ws_state).await;
+            }
+            Err(e) => {
+                debug!(error = ?e, "Trust registry '{}' did not answer the probe after a reconnect", trust_registry_id);
+            }
         }
     }
 
