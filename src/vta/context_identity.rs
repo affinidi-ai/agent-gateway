@@ -671,6 +671,8 @@ pub(crate) mod mock {
         /// caller that stops at the first `nextCursor` would miss it.
         pub paged_listing: Arc<Mutex<bool>>,
         pub list_requests: Arc<Mutex<Vec<Value>>>,
+        /// Answer like a trust agent release that serves `keys/list/0.1` only.
+        pub older_release: Arc<Mutex<bool>>,
     }
 
     impl MockContextVta {
@@ -705,6 +707,7 @@ pub(crate) mod mock {
                 refuse_signing: Arc::new(Mutex::new(false)),
                 paged_listing: Arc::new(Mutex::new(false)),
                 list_requests: Arc::new(Mutex::new(Vec::new())),
+                older_release: Arc::new(Mutex::new(false)),
             }
         }
 
@@ -725,7 +728,7 @@ pub(crate) mod mock {
 
         pub(crate) async fn spawn(&self) -> String {
             let app = Router::new()
-                .route("/trust-tasks", post(handle))
+                .route("/trust-tasks", post(handle_release))
                 .with_state(self.clone());
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
@@ -757,6 +760,40 @@ pub(crate) mod mock {
                 .expect("build client"),
             )
         }
+    }
+
+    /// What a release that serves `keys/list/0.1` only answers `keys/list/0.2`
+    /// with, as `vta-service` builds it.
+    async fn handle_release(
+        State(vta): State<MockContextVta>,
+        Json(body): Json<Value>,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        let type_uri = body["type"]
+            .as_str()
+            .unwrap_or_default();
+        if *vta
+            .older_release
+            .lock()
+            .unwrap()
+            && type_uri == TASK_KEYS_LIST
+        {
+            let refusal = json!({
+                "type": "https://trusttasks.org/spec/trust-task-error/0.5",
+                "payload": {
+                    "code": "unsupportedVersion",
+                    "inResponseTo": { "typeUri": type_uri },
+                    "details": {
+                        "requestedType": type_uri,
+                        "servedVersions": ["https://trusttasks.org/spec/keys/list/0.1"],
+                    },
+                },
+            });
+            return (axum::http::StatusCode::UNPROCESSABLE_ENTITY, Json(refusal)).into_response();
+        }
+        handle(State(vta), Json(body))
+            .await
+            .into_response()
     }
 
     async fn handle(
@@ -1273,6 +1310,31 @@ mod tests {
         assert_eq!(requests.len(), 2, "both pages must be read");
         assert_eq!(requests[1]["cursor"], json!("page-2"), "the cursor must be passed back unchanged");
         assert_eq!(requests[0]["status"], json!("active"));
+    }
+
+    /// A trust agent older than the gateway supports is named as such: the
+    /// task it does not serve, what it serves instead, and the oldest release
+    /// that works.
+    #[tokio::test]
+    async fn a_trust_agent_that_does_not_serve_the_key_listing_is_named_as_too_old() {
+        let vta = MockContextVta::new("gw/ctx", "ctx-issuer");
+        *vta.older_release
+            .lock()
+            .unwrap() = true;
+        let url = vta.spawn().await;
+        let resolver = ContextIdentityResolver::new(vta.client(&url), "gw/ctx".to_string());
+
+        let err = resolver
+            .identity()
+            .await
+            .expect_err("a trust agent that cannot list the context's keys gives it no identity")
+            .to_string();
+
+        assert_eq!(
+            err,
+            "listing the keys of context `gw/ctx`: VTA returned HTTP 422 (unsupportedVersion): the trust agent \
+             does not serve keys/list/0.2 (it serves keys/list/0.1); this gateway needs VTA 0.79.0 or later"
+        );
     }
 
     #[tokio::test]

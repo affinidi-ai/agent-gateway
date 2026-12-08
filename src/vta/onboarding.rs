@@ -27,6 +27,10 @@ use serde_json::Value;
 
 use super::error::VtaError;
 
+/// The oldest trust agent release the gateway works with: the first that can
+/// grant `context-create`. Every release from it on serves `keys/list/0.2`.
+pub const MIN_VTA_VERSION: &str = "0.79.0";
+
 /// The role the gateway is granted on a trust agent it is a client of.
 pub const GRANT_ROLE: &str = "initiator";
 
@@ -35,15 +39,16 @@ pub const GRANT_ROLE: &str = "initiator";
 /// capability is not among them because no gateway code path calls `keys/sign`.
 pub const GRANT_CAPABILITIES: [&str; 4] = ["context-create", "key-mint", "sign-jws", "sign-document"];
 
-/// The exact one-consent-step grant command the customer runs on their VTA to
-/// authorize the gateway's control DID with a **sign/issue-only** role scoped to
-/// a single context. Printed by the gateway; run by the customer (who holds VTA
-/// admin) — the gateway never holds admin itself.
+/// The exact one-consent-step grant command the customer runs against their VTA
+/// to authorize the gateway's control DID with a **sign/issue-only** role scoped
+/// to a single context. Printed by the gateway; run with `pnm` by the customer
+/// (who holds VTA admin) — the gateway never holds admin itself. `vta` is the
+/// trust agent's server binary, present only on its own host.
 pub fn grant_command(
     control_did: &str,
     context_id: &str,
 ) -> String {
-    format!("vta import-did --did {control_did} --role application --context {context_id} --label agent-gateway")
+    format!("pnm acl create --did {control_did} --role application --contexts {context_id} --label agent-gateway")
 }
 
 /// The grant command for a gateway that also provisions its own per-surface
@@ -59,10 +64,12 @@ pub fn grant_command(
 /// creation remains super-admin-only, and the caller must reach the parent — so
 /// it means "a subtree under the context named here", never "create anywhere".
 ///
-/// **Why `acl create` and not `import-did`.** `import-did` takes no
-/// `--capabilities` flag at all, so the command this used to print was refused
-/// by the CLI outright — an operator could not have run it. `acl create` is the
-/// one that accepts capabilities, and spells contexts `--contexts`.
+/// **Why `pnm acl create`.** The operator grants from `pnm`, which reaches the
+/// trust agent over the network; `vta` is the trust agent's server binary. Its
+/// `acl create` accepts capabilities and spells contexts `--contexts`;
+/// `import-did` takes no `--capabilities` flag at all. `context-create` needs
+/// VTA [`MIN_VTA_VERSION`] and `pnm` 0.58.0: an older `pnm` refuses it as an
+/// unknown capability.
 ///
 /// **Why `initiator` and not `application`.** Provisioning mints a key inside
 /// the context it created, which needs `key-mint`, and the VTA derives that
@@ -89,7 +96,7 @@ pub fn grant_command_with_provisioning(
     context_id: &str,
 ) -> String {
     format!(
-        "vta acl create --did {control_did} --role {GRANT_ROLE} --contexts {context_id} \
+        "pnm acl create --did {control_did} --role {GRANT_ROLE} --contexts {context_id} \
          --capabilities {} --label agent-gateway",
         GRANT_CAPABILITIES.join(",")
     )
@@ -376,6 +383,20 @@ mod tests {
         assert!(command.contains("--capabilities context-create,key-mint,sign-jws,sign-document "), "{command}");
         assert!(!command.contains(",sign,"), "raw sign is not granted: {command}");
     }
+
+    #[test]
+    fn the_signing_only_grant_is_a_pnm_command_scoped_to_one_context() {
+        let command = grant_command("did:key:zGateway", "acme");
+        assert_eq!(
+            command,
+            "pnm acl create --did did:key:zGateway --role application --contexts acme --label agent-gateway"
+        );
+    }
+
+    #[test]
+    fn the_minimum_trust_agent_release_is_the_first_that_grants_context_create() {
+        assert_eq!(MIN_VTA_VERSION, "0.79.0");
+    }
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
     /// The provisioning grant must confer every capability the provisioning and
@@ -389,8 +410,8 @@ mod tests {
     fn the_provisioning_grant_can_actually_provision() {
         let command = grant_command_with_provisioning("did:key:zGateway", "acme");
         assert!(
-            command.starts_with("vta acl create"),
-            "`import-did` takes no --capabilities flag, so the CLI refuses it outright: {command}"
+            command.starts_with("pnm acl create "),
+            "the operator grants from `pnm`; `vta` is the trust agent's own server binary: {command}"
         );
         assert!(
             command.contains("--role initiator"),
@@ -423,7 +444,7 @@ mod tests {
     fn grant_command_is_scoped_and_not_admin() {
         let cmd = grant_command("did:key:z6MkGateway", "ctx-gateway");
         assert!(cmd.contains("--role application"), "sign/issue role, not admin: {cmd}");
-        assert!(cmd.contains("--context ctx-gateway"), "bound to one context: {cmd}");
+        assert!(cmd.contains("--contexts ctx-gateway"), "bound to one context: {cmd}");
         assert!(!cmd.contains("admin"), "never grants admin: {cmd}");
     }
 

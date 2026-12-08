@@ -187,6 +187,11 @@ async fn surface_signs_through_the_trust_agent(world: &mut SurfaceWorld) {
     assert_eq!(saved.status, 200, "saving the surface signing through the trust agent: {}", saved.body);
 }
 
+#[given("that trust agent is a release older than the gateway supports")]
+async fn trust_agent_is_an_older_release(world: &mut SurfaceWorld) {
+    agent(world).become_older_release();
+}
+
 #[given("the trust agent can no longer be reached")]
 async fn trust_agent_can_no_longer_be_reached(world: &mut SurfaceWorld) {
     agent(world).stop();

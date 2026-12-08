@@ -245,6 +245,7 @@ make npm-test
 | `make test` | All Rust tests. `make test test=<filter>` narrows by name. |
 | `make test-unit` | The binary's tests only |
 | `make test-policies` | The OPA policy engine tests |
+| `make test-vta-live` | The live trust agent tests, against a throwaway VTA built from `VTA_REPO` ([`TRUST_AGENT_SIGNING.md`](../TRUST_AGENT_SIGNING.md#testing-against-a-real-trust-agent)) |
 | `make test-all` | Rust, frontend, and dashboard tests |
 | `make test-rust-ci` | Coverage plus `surface_bdd`, against the coverage threshold |
 | `make ci-happy-full` | The blocking CI jobs as CI runs them, side by side; `make ci-happy-quick` runs only the checks ([`DEVELOPMENT.md`](DEVELOPMENT.md#full-local-preflight)) |

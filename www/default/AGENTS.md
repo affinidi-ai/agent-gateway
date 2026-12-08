@@ -3187,8 +3187,9 @@ with the shared navigation test ids (`wizard-next`, `wizard-back`, `wizard-cance
    `-endpoint-input`, `-did-input`, `-context-input`, all required: the grant is scoped to the one
    context, so it is asked for up front). **Create and pair** posts the connection (always over
    HTTPS) and puts no key material in the form; a refusal shows in `wizard-trust-agent-error`.
-2. **Grant Access** (`wizard-step-grant`) shows the `vta acl create` command to run on your own
-   agent. It grants the `initiator` role in that one context with four capabilities, never
+2. **Grant Access** (`wizard-step-grant`) shows the `pnm acl create` command to run against your
+   own agent, and says to run it with `pnm` 0.58.0 or later against a VTA at 0.79.0 or later, the
+   first releases with `context-create`. It grants the `initiator` role in that one context with four capabilities, never
    administration, and the copy names them: `context-create`, `key-mint`, `sign-jws` and
    `sign-document`. No copy calls the grant "sign-only": Verify says it checks the grant covers
    one context without administration, and an over-privileged grant is told to re-grant the

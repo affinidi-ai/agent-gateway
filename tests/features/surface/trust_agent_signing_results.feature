@@ -72,6 +72,18 @@ Feature: What the gateway signs through a trust agent verifies against the trust
     Then the response status is 200
     And the agent card carries a presentation whose credential the trust agent context issued
 
+  Scenario: An agent card whose trust agent is older than the gateway supports is refused without naming the trust agent's context
+    Given A2A surface "orders" is defined for route "/orders" with managed agent "bravo" as its target
+    And the surface has managed identity enabled
+    And managed agent "bravo" publishes the agent-identity extension on its agent card
+    And the operator has connected a trust agent that signs as its context "ledger" with key "ledger-key"
+    And the surface signs through that trust agent
+    And that trust agent is a release older than the gateway supports
+    When the caller fetches the agent card for surface "orders"
+    Then the response status is 502
+    And the response body does not contain "ledger"
+    And the response body does not contain "keys/list"
+
   Scenario: A token the trust agent signed is still accepted after Gateway signing moves off it
     Given the operator has connected a trust agent that signs as its context "orders" with key "orders-key"
     And the gateway signs through that trust agent by default
