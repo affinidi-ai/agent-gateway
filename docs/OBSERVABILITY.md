@@ -238,6 +238,25 @@ A rising `circuit_open` or `error` rate means signing through the trust agent is
 the surfaces that sign through it fail closed. A non-zero quota rate means a looping caller or a
 quota set too low.
 
+## Trust registry mediator limit metric
+
+`agent_gateway_trust_registry_mediator_limited_total{trust_registry_id,reason}` is a Prometheus
+counter incremented each time the mediator between the gateway and a trust registry limits that
+connection. The registry stays Connected through these, so this counter, and the warning logged
+with each one ("the mediator is limiting traffic to trust registry …"), is where it shows that
+trust checks fail because of the mediator's limits rather than the registry's answers.
+
+| `reason` | Counted when |
+| --- | --- |
+| `queue_full` | The mediator refuses a message because the recipient's queue is full (a code containing `.limits.queue`) |
+| `rate_limited` | The mediator refuses a message for another limit (any other code containing `.limits.`) |
+| `forward_abandoned` | The mediator dropped a message after its forwarding retries (`e.p.me.res.forwarding.abandoned`) |
+| `retryable` | A Trust Tasks refusal marked `retryable` |
+| `forward_timeout` | A query could not be handed to the mediator before its deadline, as when the mediator slows a websocket that sends over its rate |
+
+A non-zero rate means the mediator's rate or queue limits are too low for the trust check
+traffic: raise them, move to a larger mediator, or reduce the Trust Checks per request.
+
 ## Consent confirmation link metric
 
 `agent_gateway_consent_confirmation_links_total{provider_id,surface_id,outcome,reason}` is a

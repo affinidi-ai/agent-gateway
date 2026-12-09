@@ -256,6 +256,19 @@ lazy_static! {
         counter
     };
 
+    /// A mediator limiting a trust registry connection (labeled by trust_registry_id, reason).
+    /// `reason` = `queue_full` | `rate_limited` | `forward_abandoned` | `retryable` | `forward_timeout`.
+    pub static ref TRUST_REGISTRY_MEDIATOR_LIMITED: IntCounterVec = {
+        let opts = Opts::new(
+            names::TRUST_REGISTRY_MEDIATOR_LIMITED_TOTAL,
+            "Times a mediator limited a trust registry connection \
+             (reason = queue_full|rate_limited|forward_abandoned|retryable|forward_timeout)",
+        );
+        let counter = IntCounterVec::new(opts, &["trust_registry_id", "reason"]).unwrap();
+        REGISTRY.register(Box::new(counter.clone())).unwrap();
+        counter
+    };
+
     /// Trust Check element latency in seconds (labeled by trust_registry_id, query_type).
     /// Skipped for `TEMPLATE_RESOLUTION_FAILED` stage failures since no network call fires.
     pub static ref TRUST_CHECK_DURATION: HistogramVec = {
@@ -986,6 +999,18 @@ pub fn track_trust_check(
             .with_label_values(&[trust_registry_id, query_type])
             .observe(d);
     }
+}
+
+/// Track a mediator limiting the trust registry connection `trust_registry_id`.
+///
+/// `reason` = `queue_full` | `rate_limited` | `forward_abandoned` | `retryable` | `forward_timeout`
+pub fn track_trust_registry_mediator_limited(
+    trust_registry_id: &str,
+    reason: &str,
+) {
+    TRUST_REGISTRY_MEDIATOR_LIMITED
+        .with_label_values(&[trust_registry_id, reason])
+        .inc();
 }
 
 /// Track an STS token-exchange issuance outcome.
