@@ -29,4 +29,11 @@ changes:
         bare payload hash keep their DID on the surface that uses it; otherwise a tenant caller's
         DID differs from the one it had when its fields matched another tenant's or the
         appliance's agent.
+    - timestamp: '2026-12-09T09:00:00Z'
+      title: Update quick-xml and bound SAML sign-in requests against XML denial of service
+      description: >-
+        The unauthenticated SAML sign-in endpoint parsed attacker-supplied XML with a quick-xml
+        version affected by RUSTSEC-2026-0194 and RUSTSEC-2026-0195. samael is updated to 0.0.22
+        and quick-xml to 0.41, both advisory ignores are removed, and a SAML request body or
+        response over the size limit is refused before it is parsed.
   breaking: []
