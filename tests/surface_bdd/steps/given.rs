@@ -4599,7 +4599,6 @@ fn managed_agent_streams_gzip_compressed_events(
     world: &mut SurfaceWorld,
     agent_name: String,
 ) {
-    use std::io::Write;
     world
         .actors
         .expect_target_kind(&agent_name, TargetActorKind::ManagedAgent);
@@ -4607,16 +4606,7 @@ fn managed_agent_streams_gzip_compressed_events(
         "kind": "message", "messageId": "msg-gzip-stream", "role": "agent",
         "parts": [{"kind": "text", "text": "a compressed event"}]
     }});
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    encoder
-        .write_all(format!("event: message\ndata: {event}\n\n").as_bytes())
-        .unwrap();
-    let compressed = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, encoder.finish().unwrap());
-    let mut response = MockResponse::streamed(serde_json::Value::String(compressed), MockStream::Bytes);
-    response
-        .headers
-        .insert("content-encoding".to_string(), "gzip".to_string());
-    set_target_response_for_actor(world, &agent_name, response);
+    set_target_response_for_actor(world, &agent_name, gzip_compressed_events(&event));
 }
 
 /// The gzip mock for "when asked" (only when the request accepts gzip) or

@@ -1761,8 +1761,8 @@ async fn a_legacy_sse_session_endpoint_outside_the_target_base_path_gets_no_dele
 }
 
 /// On a kept Legacy SSE session, a request the session accepted and never answered may have
-/// run: the sending gateway gets `502`, and the request is neither posted plainly nor sent
-/// again on a new session.
+/// run: the sending gateway gets `502`, and the request is posted once on the session and not
+/// sent again on a new one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_whose_answer_a_kept_legacy_sse_session_lost_is_not_sent_again() {
     if ran_in_child("ATG_FABRIC_RECEIVE_LEGACY_SSE_LOST_ANSWER_CHILD").await {
@@ -1783,10 +1783,11 @@ async fn a_request_whose_answer_a_kept_legacy_sse_session_lost_is_not_sent_again
     assert_eq!(lost.load(std::sync::atomic::Ordering::SeqCst), 1, "the request was posted once");
 }
 
-/// With a Legacy SSE session already open, a notification is answered `202` and not posted on
-/// it, where a cancellation would name another caller's request, and a request that carries an
-/// `Mcp-Session-Id` is not sent on it either: the MCP server's `404` for an ended session reaches
-/// the sending gateway.
+/// With a Legacy SSE session already open, a request still tries the plain POST first, as on
+/// the direct path, and goes through the session only after the `404`. A notification is
+/// answered `202` and not posted on it, where a cancellation would name another caller's
+/// request, and a request that carries an `Mcp-Session-Id` is not sent on it either: the MCP
+/// server's `404` for an ended session reaches the sending gateway.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_kept_legacy_sse_session_takes_only_requests_outside_an_mcp_session() {
     if ran_in_child("ATG_FABRIC_RECEIVE_LEGACY_SSE_REQUESTS_ONLY_CHILD").await {
@@ -1801,6 +1802,10 @@ async fn a_kept_legacy_sse_session_takes_only_requests_outside_an_mcp_session() 
 
     let opened = forward_response(&forward_request(root.path(), headers.clone(), call.clone())).await;
     assert_eq!(opened["status"], 200, "a first call opens the Legacy SSE session: {opened}");
+    let again = forward_response(&forward_request(root.path(), headers.clone(), call.clone())).await;
+    assert_eq!(again["status"], 200, "{again}");
+    assert_eq!(server.refused_posts().len(), 2, "the second call also tried the plain POST first");
+    assert_eq!(server.tool_calls().len(), 2, "and then went through the kept session");
     let cancelled = forward_response(&forward_request(
         root.path(),
         headers.clone(),
@@ -1815,7 +1820,7 @@ async fn a_kept_legacy_sse_session_takes_only_requests_outside_an_mcp_session() 
     assert_eq!(ended["status"], 404, "{ended}");
     let methods = server.posted_methods();
     assert!(!methods.contains(&"notifications/cancelled".to_string()), "{methods:?}");
-    assert_eq!(server.tool_calls().len(), 1, "only the first call went through the session");
+    assert_eq!(server.tool_calls().len(), 2, "only the two calls went through the session");
 }
 
 /// How a sending gateway names the `_meta` fields it put a delegated credential into, and the
@@ -1894,7 +1899,8 @@ async fn a_legacy_sse_session_endpoint_outside_the_base_path_gets_no_credential_
 }
 
 /// A paid legacy MCP request carrying a credential the sender delegated, on a kept Legacy SSE
-/// session whose endpoint is outside the Target base path, is refused without being posted:
+/// session whose endpoint is outside the Target base path, is refused without being posted on
+/// the session (the Target refused its plain POST with `404`, so nothing ran):
 /// the held payment is voided and the payment credential given back, and the caller's
 /// presentation stays used, so a resend of it is refused before it is charged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
