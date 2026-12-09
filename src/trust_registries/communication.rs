@@ -60,6 +60,13 @@ const WS_READY_RETRY_DELAY: Duration = Duration::from_millis(300);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Longest wait for a build requested by a manual, startup or promotion reconnect.
 const RECONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// When a reconnected connection point that waits for confirmation is probed:
+/// at once, then twice more while the mediator may still be busy.
+#[cfg(not(test))]
+const CONFIRMATION_DELAYS: [Duration; 3] = [Duration::ZERO, Duration::from_secs(10), Duration::from_secs(30)];
+#[cfg(test)]
+const CONFIRMATION_DELAYS: [Duration; 3] = [Duration::ZERO; 3];
 /// Longest a build may run, covering the first-call repeat on a listed mediator;
 /// a build still running then is aborted and fails, and the clients it has not
 /// installed are shut down.
@@ -1045,6 +1052,7 @@ impl TrustRegistryListenerManager {
         };
 
         let mut reconnected = 0usize;
+        let mut awaiting_confirmation = Vec::new();
         for tr in registries {
             if !matches!(
                 tr.connection_status,
@@ -1083,10 +1091,20 @@ impl TrustRegistryListenerManager {
                 Ok(_) => {
                     info!("🔗 Trust registry: reconnected to '{}'", tr.id);
                     reconnected += 1;
+                    if tr.awaits_confirmation() {
+                        awaiting_confirmation.push(tr.id.clone());
+                    }
                 }
                 Err(e) => warn!("Trust registry: reconnect failed for '{}': {}", tr.id, e),
             }
         }
+
+        futures::future::join_all(
+            awaiting_confirmation
+                .iter()
+                .map(|id| self.confirm_reconnected(id)),
+        )
+        .await;
 
         reconnected
     }
@@ -2106,6 +2124,82 @@ impl TrustRegistryListenerManager {
             .await
         })
         .await
+    }
+
+    /// After a reconnect, probe an approved connection point that shows
+    /// Connecting until the registry answers and it is marked Connected, or the
+    /// attempts in [`CONFIRMATION_DELAYS`] run out. It stops as soon as the
+    /// record no longer waits for confirmation (confirmed, failed again,
+    /// deleted), or the node is no longer active.
+    pub async fn confirm_reconnected(
+        &self,
+        trust_registry_id: &str,
+    ) {
+        for delay in CONFIRMATION_DELAYS {
+            tokio::time::sleep(delay).await;
+            if !self.is_active()
+                || !self
+                    .awaits_confirmation(trust_registry_id)
+                    .await
+            {
+                return;
+            }
+            if self
+                .probe_connection(trust_registry_id)
+                .await
+            {
+                return;
+            }
+        }
+        debug!("Trust registry '{}' did not answer a probe after a reconnect; it stays Connecting", trust_registry_id);
+    }
+
+    async fn awaits_confirmation(
+        &self,
+        trust_registry_id: &str,
+    ) -> bool {
+        let store = self
+            .store
+            .read()
+            .await
+            .clone();
+        let Some(store) = store else {
+            return false;
+        };
+        matches!(store.get(trust_registry_id).await, Ok(Some(tr)) if tr.awaits_confirmation())
+    }
+
+    /// Ask the registry for one record over its stored connection, a tr-admin
+    /// request only an approved connection is served, and confirm the
+    /// connection when the answer is read. Returns whether it was answered.
+    async fn probe_connection(
+        &self,
+        trust_registry_id: &str,
+    ) -> bool {
+        let page = RecordPage { cursor: None, limit: Some(1) };
+        match self
+            .list_records_page(RegistryAddress::Stored(trust_registry_id), page, self.default_timeout)
+            .await
+        {
+            Ok(_) => {
+                let store = self
+                    .store
+                    .read()
+                    .await
+                    .clone();
+                let ws_state = self
+                    .ws_state
+                    .read()
+                    .await
+                    .clone();
+                super::reader::confirm_connected_after_probe(trust_registry_id, &store, &ws_state).await;
+                true
+            }
+            Err(e) => {
+                debug!(error = ?e, "Trust registry '{}' did not answer the probe after a reconnect", trust_registry_id);
+                false
+            }
+        }
     }
 
     async fn list_records_page(
