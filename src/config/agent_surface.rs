@@ -3731,6 +3731,11 @@ pub enum TrustCheckValidationError {
     )]
     TransitPointProtocolMismatch { alias: String, protocol: TransitProtocol, target_endpoint: String },
     #[error(
+        "transit point '{alias}' cannot target {target_endpoint}: a Transit Point does not forward to an A2A \
+         proxy; point it at the agent's https:// or fabric:// address instead"
+    )]
+    TransitPointA2aProxyTarget { alias: String, target_endpoint: String },
+    #[error(
         "transit point '{alias}' takes its identity from its transit token, so require_transit_token \
          must be true and its fields must have plain names (not empty, padded or credential_type)"
     )]
@@ -4635,6 +4640,12 @@ impl AgentSurface {
         };
         for tp in &transit.points {
             let endpoint = tp.target_endpoint.trim();
+            if endpoint.starts_with(A2A_PROXY_ENDPOINT_PREFIX) {
+                return Err(TrustCheckValidationError::TransitPointA2aProxyTarget {
+                    alias: tp.alias.clone(),
+                    target_endpoint: tp.target_endpoint.clone(),
+                });
+            }
             if endpoint.starts_with("proxy://") && tp.protocol != TransitProtocol::Mcp {
                 return Err(TrustCheckValidationError::TransitPointProtocolMismatch {
                     alias: tp.alias.clone(),
@@ -5809,7 +5820,6 @@ mod tests {
 
         for (protocol, endpoint) in [
             ("mcp", "proxy://tools"),
-            ("a2a", "a2a-proxy://worker"),
             ("mcp", "http://127.0.0.1:8082"),
             ("a2a", "http://127.0.0.1:8082"),
             ("a2a", "fabric://peer/surface"),
@@ -5842,6 +5852,25 @@ mod tests {
                 .validate()
                 .is_err()
         );
+
+        for protocol in ["a2a", "ap2", "mcp", "http"] {
+            let error = surface(protocol, "a2a-proxy://worker")
+                .validate_transit_protocols_match_targets()
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                error,
+                "transit point 'partner' cannot target a2a-proxy://worker: a Transit Point does not forward to an A2A \
+                 proxy; point it at the agent's https:// or fabric:// address instead",
+                "{protocol}"
+            );
+            assert!(
+                surface(protocol, "a2a-proxy://worker")
+                    .validate()
+                    .is_err(),
+                "{protocol}"
+            );
+        }
     }
 
     #[test]

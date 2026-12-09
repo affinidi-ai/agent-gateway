@@ -914,7 +914,8 @@ meta field.
 
 A Transit Point whose destination fixes a protocol must speak it: a `proxy://` MCP Proxy
 destination needs `mcp`. A save with another protocol is refused with `400`, naming the Transit
-Point, its protocol and the destination. A `fabric://` or HTTP(S) destination does not reveal its
+Point, its protocol and the destination. A Transit Point does not forward to an A2A proxy, so a
+save with an `a2a-proxy://` destination is refused with `400` whatever its protocol. A `fabric://` or HTTP(S) destination does not reveal its
 protocol, so the configured one is trusted there and a request whose body speaks another protocol
 is refused with `422` at runtime. The check runs when a surface is saved, not when a stored one
 is loaded, so a stored mismatch is refused at its next save.

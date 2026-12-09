@@ -13,7 +13,7 @@ changes:
       description: The Access Point and a Transit Point now share one function for reading and wrapping an MCP request's identity metadata, so the same MCP request is read the same way on both.
     - timestamp: '2026-12-07T00:00:03Z'
       title: Refuse a Transit Point whose protocol disagrees with its destination
-      description: Saving a Transit Point that speaks A2A, AP2 or HTTP to a `proxy://` MCP Proxy destination is refused with a message naming the Transit Point, its protocol and the destination, in place of a runtime 422.
+      description: Saving a Transit Point that speaks A2A, AP2 or HTTP to a `proxy://` MCP Proxy destination is refused with a message naming the Transit Point, its protocol and the destination, in place of a runtime 422. A Transit Point with an `a2a-proxy://` destination, which a Transit Point does not forward to, is refused at save too.
   fixed: []
   removed: []
   security: []

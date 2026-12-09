@@ -200,7 +200,7 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
   DIDComm surface, or one with no protocol yet, is offered neither. A Transit Point's
   protocol is its target's, not the surface's, and Save refuses one that disagrees with a
   target that fixes a protocol (a `proxy://` MCP Proxy target needs MCP; `fabric://` and
-  HTTP(S) targets fix none). Transit Points already on a surface keep rendering and editing.
+  HTTP(S) targets fix none; a Transit Point does not forward to an `a2a-proxy://` target, so Save refuses one). Transit Points already on a surface keep rendering and editing.
   Metadata Extraction, Extension Validation, Extension Rules and MCP Tool Gating stay offered
   by the surface's protocol: they act on the surface's own Access Point and Target, not on a
   Transit Point.
