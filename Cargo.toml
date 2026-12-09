@@ -181,7 +181,7 @@ webauthn-rs-proto = "0.5"
 url = "2.5.8"
 
 # SAML authentication
-samael = "0.0.21"
+samael = "0.0.22"
 flate2 = "1.1.9"
 openssl = "0.10"
 quick-xml = { version = "0.41", features = ["serialize"] }

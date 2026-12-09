@@ -790,6 +790,10 @@ keys set to `null` are not reported. Only key names are logged, each cut to 64 c
 startup continues.
 `idp_metadata_url` and `graph_api.note` are ignored and not reported.
 
+The SAML endpoints are reached before any signature is checked, so they bound what they read: a
+request body over 784 KiB is refused with `413`, and a `SAMLResponse` over 256 KiB, encoded or
+decoded, is refused as a failed sign-in before any of it is parsed.
+
 The page the ACS (`/saml/acs`) returns after a successful sign-in hands the session token to the
 dashboard from one inline script. It writes the token and the return target as JSON string
 literals with `<`, `>`, `&`, U+2028 and U+2029 escaped, and is served with a per-response

@@ -584,6 +584,7 @@ pub async fn create_identity_api_router(
                             .route("/saml/acs", post(crate::auth::saml::saml_acs))
                             .route("/saml/metadata", get(crate::auth::saml::saml_metadata))
                             .route("/saml/logout", post(crate::auth::saml::saml_logout))
+                            .layer(axum::extract::DefaultBodyLimit::max(crate::auth::saml::MAX_SAML_BODY_BYTES))
                             .layer(Extension(metric_store.clone()))
                             .with_state(saml_state_arc.clone()),
                     )
