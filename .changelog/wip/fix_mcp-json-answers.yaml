@@ -35,8 +35,8 @@ changes:
         policy, as for forwarded requests. agent-pay never charges a notifications/ method or an
         answer, require_all included. Any other method sent without an id is no notification and
         is answered 204 by the gateway, as before, and a message with a method of any type is
-        not taken for an answer. fabric:// and proxy:// Targets answer as before. Upgrade note: a response policy that denies by default must allow the empty 202
-        (status_code 202, body null), or MCP clients cannot finish their handshake.
+        not taken for an answer. fabric:// and proxy:// Targets answer as before. See the
+        breaking entry for response policies that deny by default.
     - timestamp: '2026-12-07T15:00:00Z'
       title: Fall back to Legacy SSE only for a request a Legacy SSE server refused
       description: >-
@@ -67,9 +67,7 @@ changes:
         address the gateway resolves for its login limits: the TCP peer, or X-Forwarded-For only
         from a peer in client_ip.trusted_proxies. The subscriptions/listen limit of a caller
         without an identity uses it too, so behind a trusted proxy it counts each forwarded client
-        rather than the proxy. Upgrade note: behind a load balancer, list it in
-        client_ip.trusted_proxies, or a tool policy that reads source_ip sees the balancer's
-        address.
+        rather than the proxy. See the breaking entry for load balancers.
     - timestamp: '2026-12-07T15:00:00Z'
       title: Refuse a compressed answer a response policy would read
       description: >-
@@ -82,7 +80,7 @@ changes:
         caller as a 200 with a broken stream.
   breaking:
     - timestamp: '2026-12-09T15:00:00Z'
-      title: Deny-by-default response policies must allow an MCP notification's empty 202
+      title: Allow an MCP notification's empty 202 in deny-by-default response policies
       description: >-
         Legacy MCP notifications now reach the HTTP MCP server, and its empty 202 meets the
         surface's response policy. A policy that denies by default refuses it, and MCP clients

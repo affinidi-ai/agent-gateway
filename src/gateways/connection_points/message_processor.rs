@@ -7445,6 +7445,11 @@ async fn process_charged_forward_request(
                     }
                     Err(crate::mcp::sse_transport::LegacySseError::Compressed) => {
                         channel_warn!(config_id, "GW2: Legacy SSE session stream is compressed although none was accepted");
+                        // The Target refused the plain POST with 404 or 405 and the
+                        // session could not be read, so nothing was posted to it.
+                        if let Some((receipt, _)) = gate_receipt.as_ref() {
+                            receipt.revoke();
+                        }
                         return ForwardRefusal::from(crate::proxy::upstream_body::UpstreamBodyError::Compressed)
                             .into_forward_response()
                             .await;

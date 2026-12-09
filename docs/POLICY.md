@@ -1104,7 +1104,8 @@ an uncompressed one, `Accept-Encoding: identity` in place of the caller's value,
 Point and on a Transit Point. An answer compressed all the same is refused with `502`
 (`Upstream response is compressed` on an Access Point) rather than passed on unchecked. Without a
 response policy the caller's `Accept-Encoding` is kept only when nothing else reads the answer:
-MCP surfaces, A2A streaming methods and extension inspection ask for `identity` too (see
+MCP surfaces, A2A streaming methods, agent cards, a Target bound by consent, extension inspection
+on an Access Point and Fabric receive, for example, ask for `identity` too (see
 [`PROTOCOLS.md`](PROTOCOLS.md)).
 
 A Transit Point's response policy gets `input.transit`, `input.extension_identity` while the
