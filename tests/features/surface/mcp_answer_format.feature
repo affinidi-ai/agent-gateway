@@ -60,6 +60,14 @@ Feature: MCP answers in the MCP server's own format
     And the response does not include header "content-encoding"
     And MCP server "bravo" received header "accept-encoding" with value "identity"
 
+  Scenario: An MCP server that streams a compressed answer although not asked is refused
+    Given MCP surface "alpha" targets MCP server "bravo"
+    And MCP server "bravo" streams its tool results as gzip-compressed events even when not asked
+    When the caller invokes MCP tool "echo" accepting "application/json, text/event-stream" and gzip-compressed answers
+    Then the response status is 502
+    And the response says the Target's answer is compressed
+    And MCP server "bravo" received header "accept-encoding" with value "identity"
+
   Scenario: A tool the surface gates out stays hidden when the MCP server compresses its tool catalog
     Given MCP surface "alpha" targets MCP server "bravo"
     And MCP server "bravo" compresses its tool catalog when asked

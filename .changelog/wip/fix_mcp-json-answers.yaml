@@ -19,7 +19,8 @@ changes:
         gzip-compressed answer as SSE text while keeping Content-Encoding gzip, so clients such as
         VS Code failed with "incorrect header check", and a compressed tools/list skipped tool
         gating. The Access Point now sends Accept-Encoding identity in place of the caller's value,
-        and refuses a buffered answer compressed all the same with 502.
+        and refuses an answer compressed all the same with 502, an event stream
+        included.
     - timestamp: '2026-12-07T15:00:00Z'
       title: Forward legacy MCP notifications and client answers to the MCP server
       description: >-

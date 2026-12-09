@@ -1064,12 +1064,14 @@ gets an `Mcp-Session-Id` when the MCP server sent none, whatever its format.
 A direct MCP Access Point reads every answer it buffers, so it asks the MCP server for an
 uncompressed one: `Accept-Encoding: identity` in place of the caller's value. A buffered answer
 whose `Content-Encoding` names anything but `identity` all the same is refused with `502`
-"Upstream response is compressed", rather than passed on with a body and framing that do not match.
+"Upstream response is compressed", rather than passed on with a body and framing that do not match,
+and so is such an event stream, before any of it reaches the caller.
 
 An MCP server that serves only the Legacy SSE transport refuses a plain `POST` with `404` or `405`.
 The Gateway then sends the message through a Legacy SSE session it opens itself (`GET /sse`), on
 the direct path and on Fabric receive, but only a request (a `method` and an `id`) that carries
-no `Mcp-Session-Id`. That session is shared by every caller of the surface and gives each request
+no `Mcp-Session-Id`. Every request tries the plain `POST` first, a kept session included, so the
+rule holds for each one. That session is shared by every caller of the surface and gives each request
 its own id, so a notification or a client's answer refused that way is taken with `202` and not
 posted on it, where a cancellation or an answer naming an id would reach another caller's
 request. The session's answer, a `tools/list` included, follows the caller's `Accept` as a

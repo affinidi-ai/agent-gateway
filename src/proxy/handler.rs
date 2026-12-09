@@ -9159,6 +9159,20 @@ async fn proxy_charged_request(
                 .unwrap_or("");
 
             if crate::mcp::sse_transport::is_sse_content_type(upstream_ct) {
+                // The gateway asked for an uncompressed answer and reads every
+                // event, so a compressed event stream is refused before any of it
+                // reaches the caller.
+                if crate::proxy::upstream_body::is_compressed(upstream_response.headers()) {
+                    warn!(channel = channel_name, "Upstream MCP event stream is compressed although none was accepted");
+                    connection_guard
+                        .decrement()
+                        .await;
+                    return Err(upstream_body_failure_response(
+                        &state.surface,
+                        &crate::proxy::upstream_body::UpstreamBodyError::Compressed,
+                        &body_bytes,
+                    ));
+                }
                 if crate::mcp::is_tools_list_request(&body_bytes) {
                     info!(
                         channel = channel_name,
@@ -9176,14 +9190,9 @@ async fn proxy_charged_request(
                         reqwest::header::CONTENT_TYPE,
                         reqwest::header::HeaderValue::from_static("application/json"),
                     );
-                    let buffered = if crate::proxy::upstream_body::is_compressed(upstream_response.headers()) {
-                        Err(crate::mcp::sse_transport::SseConsumeError::Body(
-                            crate::proxy::upstream_body::UpstreamBodyError::Compressed,
-                        ))
-                    } else {
+                    let buffered =
                         crate::mcp::sse_transport::consume_sse_response(upstream_response, &body_bytes, body_limits)
-                            .await
-                    };
+                            .await;
                     match buffered {
                         Ok(json) => break 'acquire_body (sse_status, sse_headers, bytes::Bytes::from(json), true),
                         Err(e) => {

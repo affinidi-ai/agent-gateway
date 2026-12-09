@@ -4552,6 +4552,34 @@ fn mcp_server_supports_initialization(
     set_target_response_for_actor(world, &server_name, build_mcp_initialize_fixture(serde_json::json!(1)));
 }
 
+#[given(expr = "MCP server {string} streams its tool results as gzip-compressed events even when not asked")]
+fn mcp_server_streams_gzip_compressed_tool_results(
+    world: &mut SurfaceWorld,
+    server_name: String,
+) {
+    world
+        .actors
+        .expect_target_kind(&server_name, TargetActorKind::McpServer);
+    let event = build_mcp_tools_call_fixture(serde_json::json!(1));
+    set_target_response_for_actor(world, &server_name, gzip_compressed_events(&event));
+}
+
+/// One SSE `message` event carrying `event`, gzip-compressed, labelled
+/// `text/event-stream` with `Content-Encoding: gzip`.
+fn gzip_compressed_events(event: &serde_json::Value) -> MockResponse {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder
+        .write_all(format!("event: message\ndata: {event}\n\n").as_bytes())
+        .unwrap();
+    let compressed = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, encoder.finish().unwrap());
+    let mut response = MockResponse::streamed(serde_json::Value::String(compressed), MockStream::Bytes);
+    response
+        .headers
+        .insert("content-encoding".to_string(), "gzip".to_string());
+    response
+}
+
 #[given(regex = r#"^MCP server \"([^\"]+)\" compresses its tool results (when asked|even when not asked)$"#)]
 fn mcp_server_compresses_its_tool_results(
     world: &mut SurfaceWorld,
