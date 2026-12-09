@@ -23,9 +23,10 @@ use crate::bdd_support::mcp_consent::{ConsentRequest, complete_consent, open_con
 use crate::bdd_support::oidc::{OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_ISSUER, OidcProvider};
 use crate::bdd_support::policies::{
     build_gateway_connection_presentation_caller_rule_policy, build_gateway_deny_all_policy,
-    build_gateway_deny_unverified_source_auth_policy, build_gateway_verified_caller_rule_policy, build_mcp_tool_allow_policy,
-    build_surface_deny_target_trust_check_errors_policy, build_surface_identity_binding_issuer_policy,
-    build_surface_require_agent_did_policy, build_transit_point_partner_policy,
+    build_gateway_deny_unverified_source_auth_policy, build_gateway_verified_caller_rule_policy,
+    build_mcp_tool_allow_policy, build_surface_deny_target_trust_check_errors_policy,
+    build_surface_identity_binding_issuer_policy, build_surface_require_agent_did_policy,
+    build_transit_point_partner_policy,
 };
 use crate::world::{FabricLink, G2gWorld, McpCaller, TransitPointLink, trust_issuer_on_connection};
 

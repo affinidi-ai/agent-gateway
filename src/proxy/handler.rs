@@ -6351,7 +6351,12 @@ async fn proxy_charged_request(
             connection_guard
                 .decrement()
                 .await;
-            return Err(surface_policy_refusal_plain_on_legacy_sse(&state.surface, &body_bytes, None, legacy_sse_message));
+            return Err(surface_policy_refusal_plain_on_legacy_sse(
+                &state.surface,
+                &body_bytes,
+                None,
+                legacy_sse_message,
+            ));
         };
         let (inbound_policy_name, inbound_policy_version, inbound_policy_hash) = policy_manager
             .resolve_policy_decision_evidence(inbound_policy_def_id)
@@ -12838,7 +12843,12 @@ async fn handle_fabric_request_inner(
             connection_guard
                 .decrement()
                 .await;
-            return Err(surface_policy_refusal_plain_on_legacy_sse(&state.surface, &body_bytes, None, legacy_sse_message));
+            return Err(surface_policy_refusal_plain_on_legacy_sse(
+                &state.surface,
+                &body_bytes,
+                None,
+                legacy_sse_message,
+            ));
         };
         let (inbound_policy_name, inbound_policy_version, inbound_policy_hash) = policy_manager
             .resolve_policy_decision_evidence(inbound_policy_def_id)

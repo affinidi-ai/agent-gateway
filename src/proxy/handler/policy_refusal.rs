@@ -381,14 +381,25 @@ mod tests {
         assert!(!super::legacy_sse_message(&proxy, &post, &uri, true));
         assert!(!super::legacy_sse_message(&proxy, &axum::http::Method::GET, &uri, false));
         assert!(!super::legacy_sse_message(&surface("mcp", "http://127.0.0.1:9/mcp"), &post, &uri, false));
-        assert!(!super::legacy_sse_message(&proxy, &post, &"/mcp/mcp/messages/".parse().unwrap(), false));
+        assert!(!super::legacy_sse_message(
+            &proxy,
+            &post,
+            &"/mcp/mcp/messages/"
+                .parse()
+                .unwrap(),
+            false
+        ));
     }
 
     #[tokio::test]
     async fn a_legacy_sse_message_keeps_the_answers_it_had_before() {
         let mcp = surface("mcp", "proxy://tools");
-        let call = tool_call().to_string().into_bytes();
-        let list = tools_list().to_string().into_bytes();
+        let call = tool_call()
+            .to_string()
+            .into_bytes();
+        let list = tools_list()
+            .to_string()
+            .into_bytes();
         let plain = |message: &str| json!({"error": "Forbidden", "message": message});
         let answer = |response: axum::response::Response| async move {
             let status = response.status();
@@ -415,7 +426,10 @@ mod tests {
                 true
             ))
             .await,
-            (axum::http::StatusCode::OK, mcp_error(json!("call-7"), "Tool 'get_news' is not allowed by policy: no news today"))
+            (
+                axum::http::StatusCode::OK,
+                mcp_error(json!("call-7"), "Tool 'get_news' is not allowed by policy: no news today")
+            )
         );
         assert_eq!(
             answer(super::surface_policy_refusal(&mcp, &list, None, crate::policies::SURFACE_POLICY_REFUSAL, true))
