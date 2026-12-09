@@ -23,19 +23,6 @@ Feature: Gateway-level policies control fabric callers
     And the response says "Agent trust policy denied the request: listing tools is not allowed"
     And MCP server "bravo" did not receive a forwarded MCP request
 
-  Scenario: An MCP caller in a Legacy SSE session refused by the sending gateway's own Gateway-level policy gets an MCP error on the session without the reason
-    Given a fabric with 2 gateways
-    And gateway 2 has an MCP surface "alpha" targeting MCP server "bravo"
-    And gateway 1 has an MCP surface "charlie" forwarding over fabric to gateway 2 surface "alpha"
-    And gateway 1 has a Gateway-level policy that allows only GET requests and rejects the rest with reason "partner not admitted"
-    When the caller asks gateway 1 MCP surface "charlie" for available tools twice over one Legacy SSE session
-    Then the response status is 200
-    And the MCP response is a JSON-RPC error with code -32001
-    And the MCP response id matches the request id
-    And the response says "Request blocked by gateway policy"
-    And the response does not say "partner not admitted"
-    And MCP server "bravo" did not receive a forwarded MCP request
-
   Scenario: A tool call refused by the Gateway-level policy over fabric gets the tool policy error without the policy's reason
     Given a fabric with 2 gateways
     And gateway 2 has an MCP surface "alpha" targeting MCP server "bravo"

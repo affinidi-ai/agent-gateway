@@ -4445,12 +4445,6 @@ async fn mcp_tool_call_with_city_argument_without_then_with_valid_api_key(
     send_json_request_and_record(world, body, vec![header]).await;
 }
 
-#[when("the caller asks the MCP surface for available tools over Legacy SSE")]
-async fn caller_asks_mcp_surface_for_available_tools_over_legacy_sse(world: &mut SurfaceWorld) {
-    let body = build_mcp_list_tools_body_with_id(serde_json::json!("mcp-tools-list-sse"));
-    send_over_legacy_sse_session_and_record(world, vec![body]).await;
-}
-
 #[when(expr = "the caller invokes the MCP tool {string} for city {string} over Legacy SSE")]
 async fn mcp_tool_call_with_city_argument_over_legacy_sse(
     world: &mut SurfaceWorld,

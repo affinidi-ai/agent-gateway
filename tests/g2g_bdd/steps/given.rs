@@ -23,8 +23,7 @@ use crate::bdd_support::mcp_consent::{ConsentRequest, complete_consent, open_con
 use crate::bdd_support::oidc::{OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_ISSUER, OidcProvider};
 use crate::bdd_support::policies::{
     build_gateway_connection_presentation_caller_rule_policy, build_gateway_deny_all_policy,
-    build_gateway_deny_unverified_source_auth_policy, build_gateway_get_only_with_reason_policy,
-    build_gateway_verified_caller_rule_policy, build_mcp_tool_allow_policy,
+    build_gateway_deny_unverified_source_auth_policy, build_gateway_verified_caller_rule_policy, build_mcp_tool_allow_policy,
     build_surface_deny_target_trust_check_errors_policy, build_surface_identity_binding_issuer_policy,
     build_surface_require_agent_did_policy, build_transit_point_partner_policy,
 };
@@ -846,20 +845,6 @@ pub async fn gateway_rejects_all_fabric_callers_with_reason(
         .topology
         .gateway_policies
         .insert(gw_index, format!("{}deny_reason := {reason}\n", build_gateway_deny_all_policy()));
-}
-
-#[given(
-    expr = "gateway {int} has a Gateway-level policy that allows only GET requests and rejects the rest with reason {string}"
-)]
-pub async fn gateway_allows_only_get_requests(
-    world: &mut G2gWorld,
-    gw_index: usize,
-    reason: String,
-) {
-    world
-        .topology
-        .gateway_policies
-        .insert(gw_index, build_gateway_get_only_with_reason_policy(&reason));
 }
 
 #[given(regex = r"^gateway (\d+) has a Gateway-level policy that denies unverified callers$")]

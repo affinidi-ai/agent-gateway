@@ -3211,23 +3211,6 @@ fn surface_has_deny_all_request_policy_with_reason(
         Some(RequestPolicyFixture::new("bdd-deny-all-with-reason", "BDD deny-all surface policy with a reason", rego));
 }
 
-#[given(
-    expr = "the surface has a request policy that allows only GET requests and denies the rest with reason {string}"
-)]
-fn surface_has_get_only_request_policy_with_reason(
-    world: &mut SurfaceWorld,
-    reason: String,
-) {
-    let rego = format!(
-        "package surface.policy\n\ndefault allow := false\n\nallow if {{\n    input.http.method == \"GET\"\n}}\n\ndeny_reason := {}\n",
-        serde_json::json!(reason)
-    );
-    world
-        .surface_config
-        .request_policy =
-        Some(RequestPolicyFixture::new("bdd-get-only-with-reason", "BDD GET-only surface policy with a reason", rego));
-}
-
 #[given("the surface has a request policy that allows all requests")]
 fn surface_has_allow_all_request_policy(world: &mut SurfaceWorld) {
     let rego = "package surface.policy\n\ndefault allow := true\n".to_string();

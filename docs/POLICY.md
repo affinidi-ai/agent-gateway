@@ -35,14 +35,16 @@ every path: a direct request, the sending gateway of a `fabric://` surface (befo
 Fabric), a `proxy://` MCP Proxy, and Fabric receive, whose answer the sending gateway relays to its
 caller on the legacy and modern (`2026-07-28`) paths alike. The [gateway caller
 rule](#gateway-caller-rule) answers the same way on the paths where it runs, which leave out
-some, such as MCP session-revision requests to a `proxy://` MCP Proxy. On a Legacy SSE session of
-a `proxy://` or `fabric://` surface the refusal is a message on the session and the refused message
-POST gets `202`, as every message on the session does; a refused JSON-RPC notification gets no
-session message, and a refused body that is not a JSON-RPC request gets a `-32603` error message,
-since the session carries only JSON-RPC. On a Legacy SSE session the Target holds itself (an
-`http(s)` Target), a message POST refused by a gateway-level policy, the gateway caller rule or an
-Access Point with no policy manager keeps a `403`, with the same JSON-RPC body, since a Legacy SSE
-client reads only the stream. A `tools/call`, with or without `"jsonrpc": "2.0"`, gets the tool policy error (`200`,
+some, such as MCP session-revision requests to a `proxy://` MCP Proxy. A message POST on a Legacy
+SSE session this gateway holds (a `proxy://` MCP Proxy at a session revision, or a `fabric://`
+surface) is the exception and is answered on the POST as before: a `tools/call` an Access Point or
+surface policy refuses with its decision gets the tool policy error with `200`, and any other
+refusal a plain `403`. On a `fabric://` surface the session then carries that tool policy error,
+or a `-32603` `Fabric forwarding failed` message for a plain `403`; on a `proxy://` MCP Proxy the
+session carries nothing, so a client that reads only the stream does not see the refusal. A
+message POST on a Legacy SSE session an `http(s)` Target holds is not told apart from other
+requests and gets the answers below, so a refused `tools/call` there gets `200`, which such a
+client does not see either. A `tools/call`, with or without `"jsonrpc": "2.0"`, gets the tool policy error (`200`,
 `-32001`, `Tool '<name>' is not allowed by policy`); any other method gets `403` with `-32001`
 and `Request blocked by appliance-wide policy`, `Request blocked by gateway policy` or `Agent
 trust policy denied the request`. An id that is not a string or an integer is answered as

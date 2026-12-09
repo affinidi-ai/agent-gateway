@@ -37,7 +37,7 @@ mod response_policy;
 pub(crate) mod surface_payment;
 
 use policy_refusal::{
-    answer_policy_refusal, gateway_policy_refusal, refuse_on_legacy_sse_session, surface_policy_refusal,
+    gateway_policy_refusal, legacy_sse_message, surface_policy_refusal, surface_policy_refusal_plain_on_legacy_sse,
 };
 
 use response_policy::{
@@ -3747,6 +3747,7 @@ async fn proxy_charged_request(
     // caller; the gateway caller rule (`caller_deny`) runs after identity
     // resolution and sees the caller, but not trust check results.
     let mut trust_check_results: Option<crate::trust_registry_verification::TrustCheckResultsContext> = None;
+    let legacy_sse_message = legacy_sse_message(&state.surface, &method, &uri, modern_request.is_some());
 
     // ── Appliance-wide (global) gateway policy ───────────────────────────────
     // Enforced deny-overrides ahead of the per-gateway policy on every direct
@@ -3799,15 +3800,12 @@ async fn proxy_charged_request(
             connection_guard
                 .decrement()
                 .await;
-            return Err(answer_policy_refusal(
+            return Err(gateway_policy_refusal(
                 &state.surface,
-                &method,
-                &uri,
-                modern_request.is_some(),
                 &body_bytes,
-                gateway_policy_refusal(&state.surface, &body_bytes, crate::policies::APPLIANCE_POLICY_REFUSAL),
-            )
-            .await);
+                crate::policies::APPLIANCE_POLICY_REFUSAL,
+                legacy_sse_message,
+            ));
         }
     }
 
@@ -3890,15 +3888,12 @@ async fn proxy_charged_request(
                 connection_guard
                     .decrement()
                     .await;
-                return Err(answer_policy_refusal(
+                return Err(gateway_policy_refusal(
                     &state.surface,
-                    &method,
-                    &uri,
-                    modern_request.is_some(),
                     &body_bytes,
-                    gateway_policy_refusal(&state.surface, &body_bytes, crate::policies::GATEWAY_POLICY_REFUSAL),
-                )
-                .await);
+                    crate::policies::GATEWAY_POLICY_REFUSAL,
+                    legacy_sse_message,
+                ));
             }
             Err(e) => {
                 channel_warn!(config_id, "Gateway policy evaluation error (denying request): {}", e);
@@ -3922,15 +3917,12 @@ async fn proxy_charged_request(
                 connection_guard
                     .decrement()
                     .await;
-                return Err(answer_policy_refusal(
+                return Err(gateway_policy_refusal(
                     &state.surface,
-                    &method,
-                    &uri,
-                    modern_request.is_some(),
                     &body_bytes,
-                    gateway_policy_refusal(&state.surface, &body_bytes, crate::policies::GATEWAY_POLICY_REFUSAL),
-                )
-                .await);
+                    crate::policies::GATEWAY_POLICY_REFUSAL,
+                    legacy_sse_message,
+                ));
             }
         }
     }
@@ -4337,6 +4329,7 @@ async fn proxy_charged_request(
                     mcp_continuations: mcp_continuations.clone(),
                     payment: payment.as_ref(),
                     agent_context: agent_context.as_ref(),
+                    legacy_sse_message,
                 },
             ))
             .await;
@@ -4610,6 +4603,7 @@ async fn proxy_charged_request(
                 mcp_continuations,
                 payment: payment.as_ref(),
                 agent_context: agent_context.as_ref(),
+                legacy_sse_message,
             },
         ))
         .await;
@@ -4918,6 +4912,7 @@ async fn proxy_charged_request(
                 mcp_context.as_ref(),
                 payment_context.as_ref(),
                 &trace_id,
+                legacy_sse_message,
             )
             .await
             {
@@ -4978,6 +4973,7 @@ async fn proxy_charged_request(
                 mcp_context.as_ref(),
                 payment_context.as_ref(),
                 &trace_id,
+                legacy_sse_message,
             )
             .await
             {
@@ -4986,7 +4982,7 @@ async fn proxy_charged_request(
                     connection_guard
                         .decrement()
                         .await;
-                    return Err(refuse_on_legacy_sse_session(&session_id, &body_bytes, deny).await);
+                    return Err(deny);
                 }
             };
 
@@ -5084,6 +5080,7 @@ async fn proxy_charged_request(
                 mcp_context.as_ref(),
                 payment_context.as_ref(),
                 &trace_id,
+                legacy_sse_message,
             )
             .await
             {
@@ -5215,6 +5212,7 @@ async fn proxy_charged_request(
                 mcp_context.as_ref(),
                 payment_context.as_ref(),
                 &trace_id,
+                legacy_sse_message,
             )
             .await
             {
@@ -5969,15 +5967,7 @@ async fn proxy_charged_request(
         connection_guard
             .decrement()
             .await;
-        return Err(answer_policy_refusal(
-            &state.surface,
-            &method,
-            &uri,
-            modern_request.is_some(),
-            &body_bytes,
-            gateway_policy_refusal(&state.surface, &body_bytes, refusal.message()),
-        )
-        .await);
+        return Err(gateway_policy_refusal(&state.surface, &body_bytes, refusal.message(), legacy_sse_message));
     }
 
     // ── Identity binding VP: minted later ────────────────────────────────
@@ -6361,15 +6351,7 @@ async fn proxy_charged_request(
             connection_guard
                 .decrement()
                 .await;
-            return Err(answer_policy_refusal(
-                &state.surface,
-                &method,
-                &uri,
-                modern_request.is_some(),
-                &body_bytes,
-                surface_policy_refusal(&state.surface, &body_bytes, None, crate::policies::SURFACE_POLICY_REFUSAL),
-            )
-            .await);
+            return Err(surface_policy_refusal_plain_on_legacy_sse(&state.surface, &body_bytes, None, legacy_sse_message));
         };
         let (inbound_policy_name, inbound_policy_version, inbound_policy_hash) = policy_manager
             .resolve_policy_decision_evidence(inbound_policy_def_id)
@@ -6429,6 +6411,7 @@ async fn proxy_charged_request(
                         .authored_reason
                         .as_deref(),
                     crate::policies::SURFACE_POLICY_REFUSAL,
+                    legacy_sse_message,
                 ));
             }
             Err(e) => {
@@ -6462,6 +6445,7 @@ async fn proxy_charged_request(
                     &body_bytes,
                     None,
                     crate::policies::SURFACE_POLICY_REFUSAL,
+                    legacy_sse_message,
                 ));
             }
         }
@@ -6522,7 +6506,12 @@ async fn proxy_charged_request(
             connection_guard
                 .decrement()
                 .await;
-            return Err(gateway_policy_refusal(&state.surface, &body_bytes, crate::policies::APPLIANCE_POLICY_REFUSAL));
+            return Err(gateway_policy_refusal(
+                &state.surface,
+                &body_bytes,
+                crate::policies::APPLIANCE_POLICY_REFUSAL,
+                legacy_sse_message,
+            ));
         }
     }
 
@@ -6597,6 +6586,7 @@ async fn proxy_charged_request(
                 &body_bytes,
                 None,
                 "OPA policy enforcement is enabled but no policy is loaded for this channel",
+                legacy_sse_message,
             ));
         };
         let channel_opa_def_id = state
@@ -6660,6 +6650,7 @@ async fn proxy_charged_request(
                         .authored_reason
                         .as_deref(),
                     crate::policies::SURFACE_POLICY_REFUSAL,
+                    legacy_sse_message,
                 ));
             }
             Err(e) => {
@@ -6689,6 +6680,7 @@ async fn proxy_charged_request(
                     &body_bytes,
                     None,
                     crate::policies::SURFACE_POLICY_REFUSAL,
+                    legacy_sse_message,
                 ));
             }
         }
@@ -12137,6 +12129,9 @@ struct FabricSend<'a> {
     mcp_continuations: Option<Arc<crate::mcp::continuations::config::ContinuationRuntime>>,
     payment: Option<&'a agent_pay_gate::Intake>,
     agent_context: Option<&'a crate::surface_context::AgentContext>,
+    /// Whether the request is a message POST on a Legacy SSE session this gateway holds, whose
+    /// policy refusals keep the answers that transport carried before.
+    legacy_sse_message: bool,
 }
 
 /// Handle requests through the fabric:// protocol by forwarding via gateway
@@ -12188,6 +12183,7 @@ async fn handle_fabric_request_inner(
         mcp_continuations,
         payment,
         agent_context,
+        legacy_sse_message,
     } = request;
     let egress_trace_id = outgoing_trace
         .trace_id()
@@ -12734,7 +12730,7 @@ async fn handle_fabric_request_inner(
         connection_guard
             .decrement()
             .await;
-        return Err(gateway_policy_refusal(&state.surface, &body_bytes, refusal.message()));
+        return Err(gateway_policy_refusal(&state.surface, &body_bytes, refusal.message(), legacy_sse_message));
     }
 
     // Access-Point Inbound OPA Policy check (fabric:// path).
@@ -12842,12 +12838,7 @@ async fn handle_fabric_request_inner(
             connection_guard
                 .decrement()
                 .await;
-            return Err(surface_policy_refusal(
-                &state.surface,
-                &body_bytes,
-                None,
-                crate::policies::SURFACE_POLICY_REFUSAL,
-            ));
+            return Err(surface_policy_refusal_plain_on_legacy_sse(&state.surface, &body_bytes, None, legacy_sse_message));
         };
         let (inbound_policy_name, inbound_policy_version, inbound_policy_hash) = policy_manager
             .resolve_policy_decision_evidence(inbound_policy_def_id)
@@ -12907,6 +12898,7 @@ async fn handle_fabric_request_inner(
                         .authored_reason
                         .as_deref(),
                     crate::policies::SURFACE_POLICY_REFUSAL,
+                    legacy_sse_message,
                 ));
             }
             Err(e) => {
@@ -12940,6 +12932,7 @@ async fn handle_fabric_request_inner(
                     &body_bytes,
                     None,
                     crate::policies::SURFACE_POLICY_REFUSAL,
+                    legacy_sse_message,
                 ));
             }
         }
@@ -13123,13 +13116,13 @@ async fn handle_fabric_request_inner(
                     connection_guard
                         .decrement()
                         .await;
-                    return Err(surface_policy_refusal(
+                    return Err(surface_policy_refusal_plain_on_legacy_sse(
                         &state.surface,
                         &body_bytes,
                         decision
                             .authored_reason
                             .as_deref(),
-                        crate::policies::SURFACE_POLICY_REFUSAL,
+                        legacy_sse_message,
                     ));
                 }
                 Err(e) => {
@@ -13153,11 +13146,11 @@ async fn handle_fabric_request_inner(
                     connection_guard
                         .decrement()
                         .await;
-                    return Err(surface_policy_refusal(
+                    return Err(surface_policy_refusal_plain_on_legacy_sse(
                         &state.surface,
                         &body_bytes,
                         None,
-                        crate::policies::SURFACE_POLICY_REFUSAL,
+                        legacy_sse_message,
                     ));
                 }
             }
@@ -16645,6 +16638,7 @@ async fn evaluate_mcp_proxy_opa_policies(
     mcp_context: Option<&crate::surface_context::McpContext>,
     payment_context: Option<&crate::surface_context::PaymentContext>,
     trace_id: &str,
+    legacy_sse_message: bool,
 ) -> Result<crate::surface_context::PolicyInput, Response> {
     let mut policy_input = crate::surface_context::PolicyInput::new(
         method,
@@ -16771,6 +16765,7 @@ async fn evaluate_mcp_proxy_opa_policies(
                 body_bytes,
                 None,
                 crate::policies::SURFACE_POLICY_REFUSAL,
+                legacy_sse_message,
             ));
         };
         let (inbound_policy_name, inbound_policy_version, inbound_policy_hash) = policy_manager
@@ -16826,6 +16821,7 @@ async fn evaluate_mcp_proxy_opa_policies(
                         .authored_reason
                         .as_deref(),
                     crate::policies::SURFACE_POLICY_REFUSAL,
+                    legacy_sse_message,
                 ));
             }
             Err(e) => {
@@ -16855,6 +16851,7 @@ async fn evaluate_mcp_proxy_opa_policies(
                     body_bytes,
                     None,
                     crate::policies::SURFACE_POLICY_REFUSAL,
+                    legacy_sse_message,
                 ));
             }
         }
@@ -16901,6 +16898,7 @@ async fn evaluate_mcp_proxy_opa_policies(
                 body_bytes,
                 None,
                 "OPA policy enforcement is enabled but no policy is loaded for this channel",
+                legacy_sse_message,
             ));
         };
         let channel_opa_def_id = state
@@ -16959,6 +16957,7 @@ async fn evaluate_mcp_proxy_opa_policies(
                         .authored_reason
                         .as_deref(),
                     crate::policies::SURFACE_POLICY_REFUSAL,
+                    legacy_sse_message,
                 ));
             }
             Err(e) => {
@@ -16984,6 +16983,7 @@ async fn evaluate_mcp_proxy_opa_policies(
                     body_bytes,
                     None,
                     crate::policies::SURFACE_POLICY_REFUSAL,
+                    legacy_sse_message,
                 ));
             }
         }
@@ -26387,6 +26387,7 @@ allow if {
                 None,
                 None,
                 "trace-mcp-proxy",
+                false,
             )
             .await
             .unwrap()
@@ -29641,6 +29642,7 @@ mod fabric_send_tests {
                 mcp_continuations: None,
                 payment: None,
                 agent_context: None,
+                legacy_sse_message: false,
             },
         ))
         .await;
@@ -29728,6 +29730,7 @@ mod fabric_send_tests {
                 mcp_continuations: None,
                 payment: None,
                 agent_context: None,
+                legacy_sse_message: false,
             },
         )))
         .await;
@@ -29842,6 +29845,7 @@ mod fabric_send_tests {
                 mcp_continuations: None,
                 payment: None,
                 agent_context: None,
+                legacy_sse_message: false,
             },
         ))
         .await;
@@ -31386,6 +31390,7 @@ mod fabric_send_tests {
                 mcp_continuations: None,
                 payment: None,
                 agent_context: None,
+                legacy_sse_message: false,
             },
         )))
         .await
@@ -31462,6 +31467,7 @@ mod fabric_send_tests {
                 mcp_continuations: None,
                 payment: None,
                 agent_context: None,
+                legacy_sse_message: false,
             },
         )))
         .await;
@@ -31526,6 +31532,7 @@ mod fabric_send_tests {
                 mcp_continuations: None,
                 payment: None,
                 agent_context: None,
+                legacy_sse_message: false,
             },
         )))
         .await;
@@ -31701,6 +31708,7 @@ mod fabric_send_tests {
                 mcp_continuations: None,
                 payment: None,
                 agent_context: None,
+                legacy_sse_message: false,
             },
         ))
         .await;
@@ -31796,6 +31804,7 @@ mod fabric_send_tests {
                 mcp_continuations: None,
                 payment: None,
                 agent_context: None,
+                legacy_sse_message: false,
             },
         ))
         .await;
@@ -31858,6 +31867,7 @@ mod fabric_send_tests {
                 mcp_continuations: None,
                 payment: None,
                 agent_context: None,
+                legacy_sse_message: false,
             },
         )
         .await;
@@ -31970,6 +31980,7 @@ mod fabric_send_tests {
                 mcp_continuations: None,
                 payment: None,
                 agent_context: None,
+                legacy_sse_message: false,
             },
         )))
         .await;
@@ -32895,7 +32906,7 @@ mod fabric_send_tests {
     }
 
     /// The next event of a legacy SSE stream: its name and data.
-    pub(super) async fn next_event(body: &mut axum::body::Body) -> (String, String) {
+    async fn next_event(body: &mut axum::body::Body) -> (String, String) {
         use http_body_util::BodyExt;
 
         let frame = tokio::time::timeout(std::time::Duration::from_secs(5), body.frame())
@@ -33495,6 +33506,7 @@ mod fabric_send_tests {
                 mcp_continuations: None,
                 payment: None,
                 agent_context: None,
+                legacy_sse_message: false,
             },
         ))
         .await;
@@ -33683,6 +33695,7 @@ mod fabric_send_tests {
                     mcp_continuations: None,
                     payment: None,
                     agent_context: None,
+                    legacy_sse_message: false,
                 },
             ))
             .await;
