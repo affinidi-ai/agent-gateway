@@ -1071,7 +1071,8 @@ An MCP server that serves only the Legacy SSE transport refuses a plain `POST` w
 The Gateway then sends the message through a Legacy SSE session it opens itself (`GET /sse`), on
 the direct path and on Fabric receive, but only a request (a `method` and an `id`) that carries
 no `Mcp-Session-Id`. Every request tries the plain `POST` first, a kept session included, so the
-rule holds for each one. That session is shared by every caller of the surface and gives each request
+rule holds for each one. The session stream is asked for `Accept-Encoding: identity`, and one
+compressed all the same is refused with `502` (`Upstream response is compressed`). That session is shared by every caller of the surface and gives each request
 its own id, so a notification or a client's answer refused that way is taken with `202` and not
 posted on it, where a cancellation or an answer naming an id would reach another caller's
 request. The session's answer, a `tools/list` included, follows the caller's `Accept` as a
@@ -1111,7 +1112,7 @@ Harness section of [`MCP_METADATA.md`](MCP_METADATA.md).
 | Modern POST body with duplicate keys, keys differing only in case, or a case-variant field the gateway reads | HTTP `400`, `-32600` (legacy: HTTP `200`, `-32600`) |
 | PUT, PATCH or an extension method on an Access Point, Transit Point or Fabric receive | HTTP `405`, `Allow: POST, GET, DELETE, HEAD, OPTIONS` |
 | A body on any method but POST, on an Access Point, Transit Point or Fabric receive | HTTP `400`, `-32600` |
-| Legacy notification, or a client's answer to a request from the MCP server, to an HTTP Target | Forwarded; the MCP server's status, normally `202`, reaches the caller, except a `404` or `405` outside a session from a Legacy SSE-only server, which the Gateway answers `202` without posting the message on its shared session. A method other than `notifications/…` sent without an `id` is no notification: the Gateway answers it `204` and does not forward it. An answer to the Gateway's own `elicitation/create` is taken with `202` and not forwarded. A `fabric://` Target answers a notification `204` and a `proxy://` MCP Proxy answers it itself |
+| Legacy notification, or a client's answer to a request from the MCP server, to an HTTP Target | Forwarded; the MCP server's status, normally `202`, reaches the caller, except a `404` or `405` outside a session from a Legacy SSE-only server, which the Gateway answers `202` without posting the message on its shared session. A method other than `notifications/…` sent without an `id` is no notification: the Gateway answers it `204` and does not forward it. An answer to the Gateway's own `elicitation/create` is taken with `202` and not forwarded. Over a `fabric://` Target the sending Gateway answers a notification `204` itself and does not send it to the peer; a `proxy://` MCP Proxy answers it itself |
 | Legacy `initialize` asking for a session revision | Forwarded unchanged, so the upstream negotiates the revision |
 | Legacy `initialize` asking for a revision the endpoint does not serve | Forwarded asking for `2024-11-05`, so the session settles on a revision the endpoint serves |
 

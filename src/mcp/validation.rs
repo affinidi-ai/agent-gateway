@@ -55,7 +55,7 @@ pub fn expects_no_reply(body: &[u8]) -> bool {
 pub fn message_expects_no_reply(message: &JsonValue) -> bool {
     let has_method = message
         .get("method")
-        .is_some_and(JsonValue::is_string);
+        .is_some();
     let notification_method = message
         .get("method")
         .and_then(JsonValue::as_str)
@@ -326,6 +326,25 @@ pub async fn inject_vp_into_mcp_request(
 
 #[cfg(test)]
 mod tests {
+    /// Only a `notifications/…` method without an `id`, or an answer with no `method` at all,
+    /// expects no reply: a message with a `method` of any type is checked and charged as a
+    /// request would be.
+    #[test]
+    fn only_a_notification_or_a_methodless_answer_expects_no_reply() {
+        for (body, expected) in [
+            (r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, true),
+            (r#"{"jsonrpc":"2.0","id":1,"result":{}}"#, true),
+            (r#"{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"no"}}"#, true),
+            (r#"{"jsonrpc":"2.0","method":"tools/call"}"#, false),
+            (r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}"#, false),
+            (r#"{"jsonrpc":"2.0","id":1,"method":123,"result":{}}"#, false),
+            (r#"{"jsonrpc":"2.0","id":1,"method":null,"result":{}}"#, false),
+            ("not json", false),
+        ] {
+            assert_eq!(super::expects_no_reply(body.as_bytes()), expected, "{body}");
+        }
+    }
+
     #[tokio::test]
     async fn canonical_request_injection_preserves_metadata_and_proof() {
         let (issuer, _temporary, did) = issuer_with_did().await;

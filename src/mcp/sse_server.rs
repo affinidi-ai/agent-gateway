@@ -264,6 +264,12 @@ pub fn client_wants_sse(headers: &axum::http::HeaderMap) -> bool {
         .is_some_and(|accept| accept.contains("text/event-stream"))
 }
 
+/// Whether a JSON answer goes to the client as one SSE `message` event: it takes
+/// an event stream and not JSON. Every other client gets the JSON as it is.
+pub fn answers_as_event_stream(headers: &axum::http::HeaderMap) -> bool {
+    client_wants_sse(headers) && !client_accepts_json(headers)
+}
+
 /// Whether the client accepts a JSON answer. The most specific range that
 /// covers JSON decides, across every `Accept` field: `application/json`, then
 /// `application/*`, then `*/*`, and it accepts JSON when its quality is above

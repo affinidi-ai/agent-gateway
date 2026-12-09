@@ -1102,8 +1102,10 @@ Fabric is.
 The gateway does not decompress, so a Target whose answer a response policy reads is asked for
 an uncompressed one, `Accept-Encoding: identity` in place of the caller's value, on an Access
 Point and on a Transit Point. An answer compressed all the same is refused with `502`
-(`Upstream response is compressed` on an Access Point) rather than passed on unchecked. A surface
-or Transit Point without a response policy keeps the caller's `Accept-Encoding`.
+(`Upstream response is compressed` on an Access Point) rather than passed on unchecked. Without a
+response policy the caller's `Accept-Encoding` is kept only when nothing else reads the answer:
+MCP surfaces, A2A streaming methods and extension inspection ask for `identity` too (see
+[`PROTOCOLS.md`](PROTOCOLS.md)).
 
 A Transit Point's response policy gets `input.transit`, `input.extension_identity` while the
 managed agent has an identity, and `input.source_auth` when the Transit Point authenticated a

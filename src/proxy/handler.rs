@@ -5018,11 +5018,7 @@ async fn proxy_charged_request(
         }
 
         // POST with Accept: text/event-stream → Streamable HTTP
-        if method == "POST"
-            && crate::mcp::sse_server::client_wants_sse(&headers)
-            && !crate::mcp::sse_server::client_accepts_json(&headers)
-            && !body_bytes.is_empty()
-        {
+        if method == "POST" && crate::mcp::sse_server::answers_as_event_stream(&headers) && !body_bytes.is_empty() {
             // Enforce inbound + surface OPA policies
             let policy_input = match evaluate_mcp_proxy_opa_policies(
                 &state,
@@ -8860,15 +8856,15 @@ async fn proxy_charged_request(
     drop(_process_span.enter());
 
     // ── SSE fallback for MCP channels (Legacy SSE upstreams) ───────────────
-    // Legacy SSE servers reject direct POST to '/' with 400/404/405.
-    // When that happens, retry the JSON-RPC body through a persistent SSE
-    // session (GET /sse → session → POST /mcp/messages).
-    // Only trigger for the channel root path — NOT for /sse or /messages
-    // paths which are part of Legacy SSE transport itself.
+    // A legacy POST to an HTTP Target, outside the Legacy SSE transport's own
+    // `/sse` and `/messages` paths, may go through a persistent Legacy SSE
+    // session (GET /sse → session → POST messages) when the Target refused it
+    // as a Legacy SSE-only server does: `falls_back_to_legacy_sse` and
+    // `acknowledges_for_legacy_sse` say when.
     let request_path = uri.path();
     let is_sse_transport_path =
         request_path.ends_with("/sse") || request_path.contains("/messages") || request_path.contains("/mcp/messages");
-    if state
+    let legacy_sse_eligible = state
         .surface
         .channel_protocol()
         == crate::config::ChannelProtocol::Mcp
@@ -8885,7 +8881,8 @@ async fn proxy_charged_request(
             .target
             .endpoint
             .starts_with("proxy://")
-        && !bound_target
+        && !bound_target;
+    if legacy_sse_eligible
         && crate::mcp::sse_transport::acknowledges_for_legacy_sse(
             upstream_response
                 .status()
@@ -8899,24 +8896,7 @@ async fn proxy_charged_request(
             .await;
         return Ok(StatusCode::ACCEPTED.into_response());
     }
-    if state
-        .surface
-        .channel_protocol()
-        == crate::config::ChannelProtocol::Mcp
-        && method == "POST"
-        && modern_request.is_none()
-        && !is_sse_transport_path
-        && !state
-            .surface
-            .target
-            .endpoint
-            .starts_with("fabric://")
-        && !state
-            .surface
-            .target
-            .endpoint
-            .starts_with("proxy://")
-        && !bound_target
+    if legacy_sse_eligible
         && crate::mcp::sse_transport::falls_back_to_legacy_sse(
             upstream_response
                 .status()
@@ -9059,9 +9039,7 @@ async fn proxy_charged_request(
                 }
                 // The session's answer follows the caller's `Accept`, as a plain POST's does: one
                 // SSE event only for a caller that takes an event stream and not JSON.
-                let (content_type, json_response) = if crate::mcp::sse_server::client_wants_sse(&headers)
-                    && !crate::mcp::sse_server::client_accepts_json(&headers)
-                {
+                let (content_type, json_response) = if crate::mcp::sse_server::answers_as_event_stream(&headers) {
                     ("text/event-stream", crate::mcp::sse_server::wrap_json_as_sse_event(&json_response))
                 } else {
                     ("application/json", json_response)
@@ -9077,6 +9055,17 @@ async fn proxy_charged_request(
                     .decrement()
                     .await;
                 return Ok(crate::proxy::response_auth::refuse(failure, &audit_facts, &body_bytes));
+            }
+            Err(crate::mcp::sse_transport::LegacySseError::Compressed) => {
+                warn!(surface = %channel_name, "The Legacy SSE session stream is compressed although none was accepted");
+                connection_guard
+                    .decrement()
+                    .await;
+                return Ok(upstream_body_failure_response(
+                    &state.surface,
+                    &crate::proxy::upstream_body::UpstreamBodyError::Compressed,
+                    &body_bytes,
+                ));
             }
             Err(crate::mcp::sse_transport::LegacySseError::OutsideTargetBase) => {
                 crate::proxy::credential_destination::refuse_outside_base(&audit_facts, None, None);
@@ -10385,7 +10374,7 @@ async fn proxy_charged_request(
             Some(with_receipt) => bytes::Bytes::from(with_receipt),
             None => response_body,
         };
-        let wraps_as_sse = upstream_answered_sse || !crate::mcp::sse_server::client_accepts_json(&headers);
+        let wraps_as_sse = upstream_answered_sse || crate::mcp::sse_server::answers_as_event_stream(&headers);
         let (response_body, sse_override_content_type, mcp_session_id) = if client_wants_streamable_sse
             && status.is_success()
             && upstream_is_json

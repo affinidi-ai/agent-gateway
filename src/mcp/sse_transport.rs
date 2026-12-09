@@ -185,6 +185,7 @@ pub async fn connect_legacy_sse(
     let response = client
         .get(sse_url)
         .header(ACCEPT, CT_EVENT_STREAM)
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
         .send()
         .await?;
 
@@ -846,6 +847,10 @@ pub enum LegacySseError {
     /// have acted on it, so it is not sent again.
     #[error("{0}")]
     AnswerLost(String),
+    /// The session stream came back compressed although the gateway asked for
+    /// an uncompressed one, so its events cannot be read.
+    #[error("the Legacy SSE session stream is compressed")]
+    Compressed,
 }
 
 impl From<String> for LegacySseError {
@@ -1038,6 +1043,7 @@ impl UpstreamSseSession {
             client
                 .get(&sse_url)
                 .header(ACCEPT, CT_EVENT_STREAM)
+                .header(reqwest::header::ACCEPT_ENCODING, "identity")
                 .send()
                 .await,
             check,
@@ -1047,6 +1053,10 @@ impl UpstreamSseSession {
 
         if !response.status().is_success() {
             return Err(format!("SSE endpoint returned {}", response.status()).into());
+        }
+        // The gateway reads every event of the session, and does not decompress.
+        if crate::proxy::upstream_body::is_compressed(response.headers()) {
+            return Err(LegacySseError::Compressed);
         }
 
         let mut byte_stream = response.bytes_stream();
@@ -1529,7 +1539,9 @@ pub async fn send_via_persistent_sse(
         .await
     {
         Ok(resp) => Ok(resp),
-        Err(e @ (LegacySseError::Unauthenticated(_) | LegacySseError::AnswerLost(_))) => Err(e),
+        Err(e @ (LegacySseError::Unauthenticated(_) | LegacySseError::AnswerLost(_) | LegacySseError::Compressed)) => {
+            Err(e)
+        }
         Err(e) if !session.is_alive() => {
             tracing::warn!(
                 channel = channel_name,
@@ -1557,6 +1569,50 @@ pub async fn send_via_persistent_sse(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The session stream is asked for uncompressed, and one compressed all the same is refused
+    /// as [`LegacySseError::Compressed`]: its events cannot be read.
+    #[tokio::test]
+    async fn a_compressed_legacy_sse_session_stream_is_refused() {
+        let asked = Arc::new(Mutex::new(None::<String>));
+        let app = axum::Router::new().route(
+            "/sse",
+            axum::routing::get({
+                let asked = asked.clone();
+                move |headers: axum::http::HeaderMap| async move {
+                    *asked.lock().await = headers
+                        .get(reqwest::header::ACCEPT_ENCODING)
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_string);
+                    (
+                        [
+                            (axum::http::header::CONTENT_TYPE, CT_EVENT_STREAM),
+                            (axum::http::header::CONTENT_ENCODING, "gzip"),
+                        ],
+                        vec![0x1f_u8, 0x8b, 0x08, 0x00],
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let outcome = UpstreamSseSession::connect(
+            &reqwest::Client::new(),
+            &format!("http://{address}"),
+            "test",
+            1024 * 1024,
+            None,
+            None,
+        )
+        .await;
+
+        assert!(matches!(outcome, Err(LegacySseError::Compressed)), "{:?}", outcome.err());
+        assert_eq!(asked.lock().await.as_deref(), Some("identity"));
+    }
 
     /// Two callers sharing an upstream session with the same JSON-RPC id each
     /// get their own response, with their own id, even when the upstream

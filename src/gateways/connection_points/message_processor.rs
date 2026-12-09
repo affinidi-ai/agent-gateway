@@ -7344,8 +7344,9 @@ async fn process_charged_forward_request(
             // Legacy SSE transport. Retry by connecting via GET /sse, obtaining a
             // session endpoint, and posting the request to that endpoint. A
             // notification or answer refused that way is taken with 202 instead.
-            if surface_protocol == crate::config::ChannelProtocol::Mcp
-                && modern_request.is_none()
+            let legacy_sse_eligible =
+                surface_protocol == crate::config::ChannelProtocol::Mcp && modern_request.is_none();
+            if legacy_sse_eligible
                 && crate::mcp::sse_transport::acknowledges_for_legacy_sse(
                     status,
                     &body_bytes,
@@ -7360,8 +7361,7 @@ async fn process_charged_forward_request(
                     }),
                 };
             }
-            if surface_protocol == crate::config::ChannelProtocol::Mcp
-                && modern_request.is_none()
+            if legacy_sse_eligible
                 && crate::mcp::sse_transport::falls_back_to_legacy_sse(status, &body_bytes, in_legacy_session)
             {
                 channel_info!(
@@ -7442,6 +7442,12 @@ async fn process_charged_forward_request(
                     Err(crate::mcp::sse_transport::LegacySseError::AnswerLost(reason)) => {
                         channel_warn!(config_id, "GW2: Persistent SSE session lost the answer: {}", reason);
                         return legacy_sse_answer_lost();
+                    }
+                    Err(crate::mcp::sse_transport::LegacySseError::Compressed) => {
+                        channel_warn!(config_id, "GW2: Legacy SSE session stream is compressed although none was accepted");
+                        return ForwardRefusal::from(crate::proxy::upstream_body::UpstreamBodyError::Compressed)
+                            .into_forward_response()
+                            .await;
                     }
                     Err(e) => {
                         channel_warn!(config_id, "GW2: Persistent SSE session also failed: {}", e);

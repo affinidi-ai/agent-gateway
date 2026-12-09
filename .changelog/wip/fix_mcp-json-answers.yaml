@@ -20,7 +20,8 @@ changes:
         VS Code failed with "incorrect header check", and a compressed tools/list skipped tool
         gating. The Access Point now sends Accept-Encoding identity in place of the caller's value,
         and refuses an answer compressed all the same with 502, an event stream
-        included.
+        included. A Legacy SSE session stream is asked for identity too, and refused with 502 when
+        compressed.
     - timestamp: '2026-12-07T15:00:00Z'
       title: Forward legacy MCP notifications and client answers to the MCP server
       description: >-
@@ -33,8 +34,8 @@ changes:
         meet the gateway and surface policies, and the MCP server's answer meets the response
         policy, as for forwarded requests. agent-pay never charges a notifications/ method or an
         answer, require_all included. Any other method sent without an id is no notification and
-        is answered 204 by the gateway, as before. fabric:// and proxy:// Targets answer as
-        before. Upgrade note: a response policy that denies by default must allow the empty 202
+        is answered 204 by the gateway, as before, and a message with a method of any type is
+        not taken for an answer. fabric:// and proxy:// Targets answer as before. Upgrade note: a response policy that denies by default must allow the empty 202
         (status_code 202, body null), or MCP clients cannot finish their handshake.
     - timestamp: '2026-12-07T15:00:00Z'
       title: Fall back to Legacy SSE only for a request a Legacy SSE server refused
@@ -61,10 +62,12 @@ changes:
       title: Read an MCP tool policy's source_ip from trusted proxies only
       description: >-
         input.request.source_ip in an MCP tool policy, and the source address of connection
-        metrics, took the leftmost X-Forwarded-For value from any caller, so a caller could choose
-        the address a tool policy saw. Both now use the client address the gateway resolves for
-        its login limits: the TCP peer, or X-Forwarded-For only from a peer in
-        client_ip.trusted_proxies. Upgrade note: behind a load balancer, list it in
+        metrics and of an agent card fetch, took the leftmost X-Forwarded-For value from any
+        caller, so a caller could choose the address a tool policy saw. They now use the client
+        address the gateway resolves for its login limits: the TCP peer, or X-Forwarded-For only
+        from a peer in client_ip.trusted_proxies. The subscriptions/listen limit of a caller
+        without an identity uses it too, so behind a trusted proxy it counts each forwarded client
+        rather than the proxy. Upgrade note: behind a load balancer, list it in
         client_ip.trusted_proxies, or a tool policy that reads source_ip sees the balancer's
         address.
     - timestamp: '2026-12-07T15:00:00Z'
@@ -77,4 +80,17 @@ changes:
         refuses one compressed all the same with 502. An A2A event stream compressed all the same,
         which the Access Point could not parse, is refused with 502 too instead of reaching the
         caller as a 200 with a broken stream.
-  breaking: []
+  breaking:
+    - timestamp: '2026-12-09T15:00:00Z'
+      title: Deny-by-default response policies must allow an MCP notification's empty 202
+      description: >-
+        Legacy MCP notifications now reach the HTTP MCP server, and its empty 202 meets the
+        surface's response policy. A policy that denies by default refuses it, and MCP clients
+        cannot finish their handshake. Allow status_code 202 with body null before upgrading.
+    - timestamp: '2026-12-09T15:00:00Z'
+      title: List load balancers in client_ip.trusted_proxies for tool policy source_ip
+      description: >-
+        An MCP tool policy's source_ip no longer takes X-Forwarded-For from any caller. Behind a
+        load balancer not listed in client_ip.trusted_proxies it is the balancer's address, so a
+        tool policy that allows or denies by source_ip matches the balancer. List the balancer
+        before upgrading.
