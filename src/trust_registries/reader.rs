@@ -69,13 +69,12 @@ pub(crate) async fn run(
             Ok(None) => {
                 // Timeout or a transient disconnect. The SDK reconnects the
                 // socket in the background; re-check the connection and retry.
+                connection.liveness.forget();
                 continue;
             }
             Err(e) => {
                 warn!("TR reader: stream error for '{}': {:?}", trust_registry_id, e);
-                connection
-                    .fail_all_waiters()
-                    .await;
+                stream_lost(&connection).await;
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         }
@@ -95,6 +94,15 @@ pub(crate) async fn run(
     info!("TR reader: stopped for '{}'", trust_registry_id);
 }
 
+/// Fail the queries waiting on `connection` and have the next one check its
+/// websocket, which the SDK reconnects in the background.
+async fn stream_lost(connection: &TrustRegistryConnection) {
+    connection
+        .fail_all_waiters()
+        .await;
+    connection.liveness.forget();
+}
+
 /// Route one inbound message: demux query responses by `thid`, otherwise drive
 /// connection-setup status transitions.
 async fn handle_message(
@@ -103,6 +111,7 @@ async fn handle_message(
     store: &Option<Arc<dyn TrustRegistryStore>>,
     ws_state: &Option<WsState>,
 ) {
+    connection.liveness.heard();
     let thid = message
         .thid
         .clone()
@@ -178,6 +187,32 @@ async fn handle_refusal(
     store: &Option<Arc<dyn TrustRegistryStore>>,
     ws_state: &Option<WsState>,
 ) {
+    let (code, comment) = refusal_reason(message, refusal);
+    if is_warning(&code) {
+        if code == DUPLICATE_CHANNEL {
+            connection.liveness.forget();
+        }
+        warn!(
+            code = ?for_log(&code, 128),
+            comment = ?for_log(&comment, 256),
+            "TR reader: warning for '{}', keeping its status and its queries",
+            connection.trust_registry_id
+        );
+        return;
+    }
+    if let Some(reason) = mediator_limit(message, refusal) {
+        crate::metrics::backends::prometheus::track_trust_registry_mediator_limited(
+            &connection.trust_registry_id,
+            reason,
+        );
+        warn!(
+            code = ?for_log(&code, 128),
+            reason,
+            "TR reader: the mediator is limiting traffic to trust registry '{}'; its trust checks may \
+             fail until the load drops. Check the mediator's rate and queue limits",
+            connection.trust_registry_id
+        );
+    }
     let result = PollResult {
         msg_type: message.typ.clone(),
         body: message.body.clone(),
@@ -202,8 +237,15 @@ async fn handle_refusal(
         );
         return;
     }
+    if is_transient(message, refusal) && is_connected(connection, store).await {
+        debug!(
+            comment = ?for_log(&comment, 256),
+            "TR reader: passing refusal for '{}', keeping its status",
+            connection.trust_registry_id
+        );
+        return;
+    }
     // Not a reply to a query → the registry rejected the gateway.
-    let (code, comment) = refusal_reason(message, refusal);
     error!(
         code = ?for_log(&code, 128),
         comment = ?for_log(&comment, 256),
@@ -211,6 +253,81 @@ async fn handle_refusal(
         connection.trust_registry_id
     );
     update_status(connection, TrustRegistryConnectionStatus::Failed, store, ws_state).await;
+}
+
+/// Whether a refusal reports a passing transport condition rather than the
+/// registry turning the gateway away: a DIDComm warning (`w.` sorter, such as
+/// the mediator closing a superseded websocket), a mediator limit, a forward
+/// the mediator gave up on, or a Trust Tasks refusal its sender marks
+/// retryable.
+fn is_transient(
+    message: &DIDCommMessage,
+    refusal: Option<&TrustTaskRefusal>,
+) -> bool {
+    if refusal.is_some_and(|refusal| refusal.retryable) {
+        return true;
+    }
+    let (code, _) = refusal_reason(message, refusal);
+    is_warning(&code) || code.contains(".limits.") || code == FORWARDING_ABANDONED
+}
+
+/// A DIDComm warning (`w.` sorter) refuses nothing, whatever the status.
+fn is_warning(code: &str) -> bool {
+    code.starts_with("w.")
+}
+
+/// The mediator's code for a message it dropped after its forwarding retries ran out.
+const FORWARDING_ABANDONED: &str = "e.p.me.res.forwarding.abandoned";
+
+/// The mediator's warning on a websocket it closes because another one for the
+/// same DID replaced it.
+const DUPLICATE_CHANNEL: &str = "w.websocket.duplicate-channel";
+
+/// Whether the registry is Connected. Only a working connection can wait out
+/// a refused message: before approval, a refused setup is never answered.
+async fn is_connected(
+    connection: &TrustRegistryConnection,
+    store: &Option<Arc<dyn TrustRegistryStore>>,
+) -> bool {
+    let Some(store) = store else {
+        return true;
+    };
+    may_wait_out(
+        store
+            .get(&connection.trust_registry_id)
+            .await,
+    )
+}
+
+/// Whether a registry read as `read` waits out a passing refusal: it is
+/// Connected, or its record cannot be read just now, which says nothing about
+/// the connection.
+fn may_wait_out(read: anyhow::Result<Option<TrustRegistry>>) -> bool {
+    match read {
+        Ok(Some(registry)) => registry.connection_status == TrustRegistryConnectionStatus::Connected,
+        Ok(None) => false,
+        Err(_) => true,
+    }
+}
+
+/// Why the mediator limited the connection, as a metric label, when a refusal
+/// reports a mediator limit rather than a warning or a rejection.
+fn mediator_limit(
+    message: &DIDCommMessage,
+    refusal: Option<&TrustTaskRefusal>,
+) -> Option<&'static str> {
+    let (code, _) = refusal_reason(message, refusal);
+    if code.contains(".limits.queue") {
+        Some("queue_full")
+    } else if code.contains(".limits.") {
+        Some("rate_limited")
+    } else if code == FORWARDING_ABANDONED {
+        Some("forward_abandoned")
+    } else if refusal.is_some_and(|refusal| refusal.retryable) {
+        Some("retryable")
+    } else {
+        None
+    }
 }
 
 /// The threads a `trust-task-error` names in its own correlators: its
@@ -412,6 +529,7 @@ mod tests {
             transport: crate::trust_registries::transport::RegistryTransport::ConnectionPoint,
             client: crate::trust_registries::test_builds::offline_client().await,
             response_waiters: Arc::new(Mutex::new(HashMap::new())),
+            liveness: Default::default(),
         };
         (connection, Some(Arc::new(store) as Arc<dyn TrustRegistryStore>), dir)
     }
@@ -729,6 +847,256 @@ mod tests {
 
             assert_eq!(status_of(&store, &connection).await, TrustRegistryConnectionStatus::Failed);
         }
+    }
+
+    fn problem_report_coded(
+        code: &str,
+        from: &str,
+    ) -> DIDCommMessage {
+        DIDCommMessage::build(
+            uuid::Uuid::new_v4().to_string(),
+            MSG_TYPE_PROBLEM_REPORT.to_string(),
+            serde_json::json!({ "code": code, "comment": "transient" }),
+        )
+        .thid(uuid::Uuid::new_v4().to_string())
+        .from(from.to_string())
+        .finalize()
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_channel_warning_from_the_mediator_keeps_a_connected_registry() {
+        let (connection, store, _dir) = registry_with(TrustRegistryConnectionStatus::Connected).await;
+        let mediator = connection
+            .mediator_did
+            .clone();
+
+        handle_message(problem_report_coded("w.websocket.duplicate-channel", &mediator), &connection, &store, &None)
+            .await;
+
+        assert_eq!(status_of(&store, &connection).await, TrustRegistryConnectionStatus::Connected);
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_channel_warning_makes_the_next_query_check_the_websocket() {
+        let (connection, store, _dir) = registry_with(TrustRegistryConnectionStatus::Connected).await;
+        let mediator = connection
+            .mediator_did
+            .clone();
+        connection.liveness.heard();
+
+        handle_message(problem_report_coded("w.websocket.duplicate-channel", &mediator), &connection, &store, &None)
+            .await;
+
+        assert!(
+            !connection
+                .liveness
+                .heard_within(Duration::from_secs(3600)),
+            "the mediator closes the socket it sends this warning on"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_warning_on_a_query_thread_is_not_that_query_answer() {
+        let (connection, store, _dir) = registry_with(TrustRegistryConnectionStatus::Connected).await;
+        let mediator = connection
+            .mediator_did
+            .clone();
+        connection.liveness.heard();
+        let thread = super::super::communication::new_request_thread();
+        let (waiter, mut answer) = tokio::sync::oneshot::channel();
+        connection
+            .response_waiters
+            .lock()
+            .await
+            .insert(thread.clone(), waiter);
+        let mut warning = problem_report_coded("w.websocket.duplicate-channel", &mediator);
+        warning.thid = Some(thread);
+
+        handle_message(warning, &connection, &store, &None).await;
+
+        assert!(answer.try_recv().is_err(), "the query still waits for its own answer");
+        assert!(
+            !connection
+                .liveness
+                .heard_within(Duration::from_secs(3600)),
+            "the mediator closes the socket it sends this warning on"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stream_error_makes_the_next_query_check_the_websocket() {
+        let (connection, _store, _dir) = registry_with(TrustRegistryConnectionStatus::Connected).await;
+        connection.liveness.heard();
+
+        stream_lost(&connection).await;
+
+        assert!(
+            !connection
+                .liveness
+                .heard_within(Duration::from_secs(3600))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_warning_before_the_setup_is_approved_keeps_the_status() {
+        for status in [TrustRegistryConnectionStatus::Connecting, TrustRegistryConnectionStatus::AwaitingApproval] {
+            let (connection, store, _dir) = registry_with(status.clone()).await;
+            let mediator = connection
+                .mediator_did
+                .clone();
+
+            handle_message(
+                problem_report_coded("w.websocket.duplicate-channel", &mediator),
+                &connection,
+                &store,
+                &None,
+            )
+            .await;
+
+            assert_eq!(status_of(&store, &connection).await, status, "a warning refuses nothing");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn any_message_the_websocket_delivers_marks_the_connection_heard_from() {
+        let (connection, store, _dir) = registry_with(TrustRegistryConnectionStatus::Connected).await;
+        let quiet = Duration::from_secs(3600);
+        tokio::time::advance(quiet).await;
+        assert!(
+            !connection
+                .liveness
+                .heard_within(quiet)
+        );
+
+        handle_message(sent_by(problem_report("thid-anything"), Some(STRANGER)), &connection, &store, &None).await;
+
+        assert!(
+            connection
+                .liveness
+                .heard_within(Duration::from_secs(1))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_mediator_limit_is_counted_for_the_registry_it_limits() {
+        let (connection, store, _dir) = registry_with(TrustRegistryConnectionStatus::Connected).await;
+        let mediator = connection
+            .mediator_did
+            .clone();
+        let counted = |reason: &str| {
+            crate::metrics::backends::prometheus::TRUST_REGISTRY_MEDIATOR_LIMITED
+                .with_label_values(&[
+                    connection
+                        .trust_registry_id
+                        .as_str(),
+                    reason,
+                ])
+                .get()
+        };
+
+        handle_message(problem_report_coded("e.p.limits.queue.peer", &mediator), &connection, &store, &None).await;
+        handle_message(problem_report_coded("e.p.limits.rate", &mediator), &connection, &store, &None).await;
+        handle_message(problem_report_coded("e.p.me.res.forwarding.abandoned", &mediator), &connection, &store, &None)
+            .await;
+
+        assert_eq!(counted("queue_full"), 1);
+        assert_eq!(counted("rate_limited"), 1);
+        assert_eq!(counted("forward_abandoned"), 1);
+    }
+
+    #[test]
+    fn a_registry_whose_record_cannot_be_read_waits_out_a_passing_refusal() {
+        assert!(may_wait_out(Err(anyhow::anyhow!("store briefly unreadable"))));
+        assert!(!may_wait_out(Ok(None)), "a deleted registry has nothing to keep");
+    }
+
+    #[tokio::test]
+    async fn a_limit_refusal_from_the_mediator_or_the_registry_keeps_a_connected_registry() {
+        for code in ["e.p.limits.queue.peer", "e.p.limits.rate"] {
+            for from in ["did:example:mediator", REGISTRY] {
+                let (connection, store, _dir) = registry_with(TrustRegistryConnectionStatus::Connected).await;
+
+                handle_message(problem_report_coded(code, from), &connection, &store, &None).await;
+
+                assert_eq!(
+                    status_of(&store, &connection).await,
+                    TrustRegistryConnectionStatus::Connected,
+                    "{code} from {from}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_passing_refusal_before_the_setup_is_approved_marks_the_registry_failed() {
+        for status in [TrustRegistryConnectionStatus::Connecting, TrustRegistryConnectionStatus::AwaitingApproval] {
+            let (connection, store, _dir) = registry_with(status.clone()).await;
+            let mediator = connection
+                .mediator_did
+                .clone();
+
+            handle_message(problem_report_coded("e.p.limits.queue.peer", &mediator), &connection, &store, &None).await;
+
+            assert_eq!(
+                status_of(&store, &connection).await,
+                TrustRegistryConnectionStatus::Failed,
+                "a setup refused while {status:?} is never approved, so the operator must reconnect"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_forward_the_mediator_abandoned_keeps_a_connected_registry() {
+        let (connection, store, _dir) = registry_with(TrustRegistryConnectionStatus::Connected).await;
+        let mediator = connection
+            .mediator_did
+            .clone();
+
+        handle_message(problem_report_coded("e.p.me.res.forwarding.abandoned", &mediator), &connection, &store, &None)
+            .await;
+
+        assert_eq!(status_of(&store, &connection).await, TrustRegistryConnectionStatus::Connected);
+    }
+
+    #[tokio::test]
+    async fn a_forward_the_next_hop_refused_marks_the_registry_failed() {
+        for code in ["e.p.me.res.forwarding.refused", "e.p.me.res.forwarding.endpoint-not-permitted"] {
+            let (connection, store, _dir) = registry_with(TrustRegistryConnectionStatus::Connected).await;
+            let mediator = connection
+                .mediator_did
+                .clone();
+
+            handle_message(problem_report_coded(code, &mediator), &connection, &store, &None).await;
+
+            assert_eq!(status_of(&store, &connection).await, TrustRegistryConnectionStatus::Failed, "{code}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retryable_trust_task_error_keeps_a_connected_registry() {
+        let (connection, store, _dir) = registry_with(TrustRegistryConnectionStatus::Connected).await;
+        let mut refusal = trust_task_error("thid-transient");
+        refusal.body["payload"]["retryable"] = serde_json::json!(true);
+
+        handle_message(refusal, &connection, &store, &None).await;
+
+        assert_eq!(status_of(&store, &connection).await, TrustRegistryConnectionStatus::Connected);
+    }
+
+    #[test]
+    fn only_warnings_limits_and_retryable_refusals_are_transient() {
+        let report = |code: &str| problem_report_coded(code, REGISTRY);
+        assert!(is_transient(&report("w.websocket.duplicate-channel"), None));
+        assert!(is_transient(&report("e.p.limits.queue.peer"), None));
+        assert!(!is_transient(&report("e.p.rejected"), None));
+        assert!(!is_transient(&report("e.p.msg.forbidden"), None));
+        assert!(!is_transient(&report("waiting"), None), "a code is a warning only by its `w.` sorter");
+
+        let document = trust_task_error("thid");
+        let mut refusal = TrustTaskRefusal::from_document(&document.body).expect("a trust-task-error");
+        assert!(!is_transient(&document, Some(&refusal)));
+        refusal.retryable = true;
+        assert!(is_transient(&document, Some(&refusal)));
     }
 
     #[tokio::test]

@@ -447,6 +447,10 @@ pub struct G2gWorld {
     pub agent_traffic_baseline: HashMap<String, AgentTraffic>,
     /// The operator's open dashboard WebSocket on one gateway, by gateway index.
     pub dashboard_sockets: HashMap<usize, DashboardSocket>,
+    /// The trust registry stand-in a gateway reaches through its connection point.
+    pub trust_registry_stub: Option<crate::bdd_support::trust_registry_stub::TrustRegistryStub>,
+    /// The id the gateway stored that trust registry under.
+    pub trust_registry_id: Option<String>,
 }
 
 /// The Access Point request counts `GET /v1/agents/{id}` reports for an agent.
@@ -506,6 +510,8 @@ impl G2gWorld {
             relayed_transit_point_calls: None,
             agent_traffic_baseline: HashMap::new(),
             dashboard_sockets: HashMap::new(),
+            trust_registry_stub: None,
+            trust_registry_id: None,
         }
     }
 

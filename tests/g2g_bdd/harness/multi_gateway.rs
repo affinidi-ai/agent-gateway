@@ -145,6 +145,9 @@ pub struct GatewayPlan {
     pub fabric_receive_only: Option<McpVersion>,
     /// Modern MCP consent for the gateway's surfaces with delegated credentials.
     pub modern_consent: Option<ModernConsentFixture>,
+    /// Whether the gateway accepts a connection point invitation at a loopback
+    /// address, as a trust registry stand-in on the scenario mediator has.
+    pub local_oob: bool,
 }
 
 impl GatewayPlan {
@@ -1362,6 +1365,9 @@ async fn spawn_node(
     }
     if !egress_allowlist.is_empty() {
         extra_env.insert("AG_BDD_EGRESS_ALLOWLIST".to_string(), egress_allowlist.join(","));
+    }
+    if plan.local_oob {
+        extra_env.insert("AG_ALLOW_LOCAL_OOB".to_string(), "true".to_string());
     }
     match &plan.fabric_receive_only {
         None => {}

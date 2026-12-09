@@ -303,8 +303,31 @@ both transports.
 A `connection_point` connection moves from Connecting to Awaiting approval to Connected only on
 setup messages sent by that registry's own DID, and never moves back. A rejection from the
 registry or its mediator marks the connection Failed, and it stays Failed until an operator
-reconnects it. Messages about the connection from any other sender are ignored. An `admin_did`
-connection ignores setup messages: only an access check moves it to Connected.
+reconnects it. A DIDComm warning (a code starting `w.`, such as the mediator closing a websocket
+another one replaced) is never a rejection or a query's answer, and leaves the status as it is. On a Connected
+registry a report of a passing condition is not a rejection either and leaves it Connected: a
+mediator limit (a code containing `.limits.`, such as a full queue), a message the mediator
+dropped after its forwarding retries (`e.p.me.res.forwarding.abandoned`), or a Trust Tasks
+refusal marked `retryable`. Before the setup is approved such a report marks it Failed, since a
+refused setup is never answered. Messages about the connection from any other sender are
+ignored. An `admin_did` connection ignores setup messages: only an access check moves it to
+Connected.
+
+A query checks its connection with a status request before sending when nothing has been heard
+on the connection's websocket yet, when it has delivered nothing for 30 seconds, when its
+stream failed or disconnected, when an earlier query could not be forwarded or timed out with
+nothing delivered since it was sent, or after the mediator warned that it closed the websocket
+for a duplicate one; while answers keep arriving it sends at once. A connection that turns out
+stale is rebuilt once per query, or moved to a replacement another build already installed. A
+rebuild closes the stale connection once the registry's keys are loaded, before it opens the
+new websocket. When a rebuild fails, the background retry under `[reconnect_policy]` rebuilds
+it. Until that retry is due a query starts no rebuild of its own: it fails at once as
+`TRUST_REGISTRY_UNREACHABLE`, naming when the next attempt is. A stale connection a rebuild
+failed before closing stays installed, and the retry keeps it, ending the backoff, when its
+websocket has delivered something within the last 30 seconds. Each rebuild opens a new
+mediator websocket, so this keeps a mediator that throttles new websockets from refusing the
+gateway for as long as traffic lasts. While the mediator limits a Connected registry it stays
+Connected; see the mediator limit metric in [`OBSERVABILITY.md`](OBSERVABILITY.md#trust-registry-mediator-limit-metric).
 
 An `admin_did` registry's `registry_did` and `mediator_did` must each be a `did:web` or
 `did:peer`; a `did:web` with a port (`did:web:registry.example%3A8443`) is read from that
