@@ -34,8 +34,18 @@
 //!
 //! ## Why the update key is allowed to live here
 //!
-//! The update key is the control key itself, on this host, which means a
-//! compromise can rewrite this document. That is a deliberate, bounded trade:
+//! The log is signed with Ed25519 update keys held on this host, with key
+//! pre-rotation: every entry commits, as `nextKeyHashes`, the SHA-256 hash of
+//! the one key that may sign the next entry, and that key's seed is kept
+//! beside the log (encrypted at rest like the other seeds) until it signs.
+//! Each update key signs exactly one entry, and its public key is published
+//! only in the entry it signs, so no published key can sign a later entry. A
+//! log written before pre-rotation turns it on at its next entry, signed by
+//! the key that signed it before (the control key, or the Ed25519 update key
+//! an ML-DSA-87 control key carries).
+//!
+//! The next update key is still on this host, which means a compromise can
+//! rewrite this document. That is a deliberate, bounded trade:
 //!
 //! - the **sole relying party** is the trust agent, and the operator holds a
 //!   kill switch over it — revoking the access entry ends the access whatever
@@ -57,8 +67,10 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use crate::identity::didwebvh::base_url_for_domain;
+use zeroize::Zeroizing;
+
 use crate::vta::VtaError;
-use crate::vta::control_key::ControlKey;
+use crate::vta::control_key::{ControlKey, ed25519_seed_multibase, push_hex};
 
 /// Path segment the auth DID lives under, in both the identifier and the URL.
 pub const AUTH_DID_PATH_SEGMENT: &str = "vta-auth";
@@ -68,6 +80,11 @@ const AUTH_DID_DIR: &str = "vta_auth";
 
 /// Subdirectory holding one log per managed connection.
 const CONNECTION_DIR: &str = "connections";
+
+/// The secret file, beside a log, holding the seed of the update key the log
+/// committed to last, and while an entry is being published the seed of the
+/// key it commits to next.
+const UPDATE_KEYS_FILE: &str = "update_keys";
 
 /// Where the appliance's own auth DID log lives, given the issuer storage root.
 pub fn auth_did_dir(issuer_storage: &Path) -> PathBuf {
@@ -182,11 +199,18 @@ async fn ensure_did_at(
     let placeholder = format!("did:webvh:{{SCID}}:{domain_encoded}:{path_segments}");
     let document = auth_did_document(&placeholder, &control_key.public_key_multibase());
 
-    let private_jwk = control_key_jwk(control_key);
+    let next = Zeroizing::new(rand::random::<[u8; 32]>());
+    write_update_seeds(&dir, &[&next]).await?;
+    let private_jwk = ed25519_jwk(&control_key.log_signing_seed());
     let base_url = base_url_for_domain(domain);
-    let created = crate::identity::didwebvh::create::create_webvh_did(&private_jwk, document, &base_url)
-        .await
-        .map_err(|e| VtaError::Config(format!("[vta] create auth DID: {e}")))?;
+    let created = crate::identity::didwebvh::create::create_webvh_did_committing(
+        &private_jwk,
+        document,
+        &base_url,
+        Some(update_key_hash(&next)?),
+    )
+    .await
+    .map_err(|e| VtaError::Config(format!("[vta] create auth DID: {e}")))?;
 
     crate::storage::did_artifacts::write_did_log_raw(&dir, &created.log_entry_json)
         .await
@@ -206,19 +230,14 @@ async fn ensure_did_at(
     Ok(created.final_did)
 }
 
-/// The key that signs the log, as an Ed25519 JWK: the control key itself, or
-/// the update key an ML-DSA-87 control key carries, because a `did:webvh` log
-/// is signed with `eddsa-jcs-2022`.
-///
-/// `create_webvh_did` needs the private half to sign the birth entry, and it
-/// takes a JWK. The seed is the Ed25519 private scalar seed, which is exactly
-/// what the JWK `d` member carries.
-fn control_key_jwk(control_key: &ControlKey) -> Value {
+/// An Ed25519 update key as a private JWK, which is what the `did:webvh`
+/// signer takes: a log is signed with `eddsa-jcs-2022`. The seed is the
+/// Ed25519 private scalar seed, exactly what the JWK `d` member carries.
+fn ed25519_jwk(seed: &[u8; 32]) -> Value {
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
-    let seed = control_key.log_signing_seed();
-    let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let signing = ed25519_dalek::SigningKey::from_bytes(seed);
     let public = signing
         .verifying_key()
         .to_bytes();
@@ -228,6 +247,42 @@ fn control_key_jwk(control_key: &ControlKey) -> Value {
         "x": URL_SAFE_NO_PAD.encode(public),
         "d": URL_SAFE_NO_PAD.encode(seed.as_slice()),
     })
+}
+
+/// The `nextKeyHashes` entry committing to the update key with `seed`.
+fn update_key_hash(seed: &[u8; 32]) -> Result<String, VtaError> {
+    affinidi_secrets_resolver::secrets::Secret::base58_hash_string(&ed25519_seed_multibase(seed))
+        .map_err(|e| VtaError::Config(format!("[vta] auth DID hash the next update key: {e}")))
+}
+
+/// The update key seeds kept beside the log in `dir`; none for a log that
+/// predates key pre-rotation.
+async fn read_update_seeds(dir: &Path) -> Result<Vec<Zeroizing<[u8; 32]>>, VtaError> {
+    let stored = crate::encryption::secret_file::read_secret_file(&dir.join(UPDATE_KEYS_FILE))
+        .await
+        .map_err(|e| VtaError::Config(format!("[vta] auth DID read the update keys: {e}")))?;
+    let Some(stored) = stored.map(Zeroizing::new) else {
+        return Ok(Vec::new());
+    };
+    stored
+        .split_whitespace()
+        .map(|hex| super::decode_hex_seed(hex).map(Zeroizing::new))
+        .collect()
+}
+
+/// Replace the update key seeds kept beside the log in `dir` with `seeds`.
+async fn write_update_seeds(
+    dir: &Path,
+    seeds: &[&[u8; 32]],
+) -> Result<(), VtaError> {
+    let mut stored = Zeroizing::new(String::with_capacity(seeds.len() * 65));
+    for seed in seeds {
+        push_hex(&mut stored, seed.as_slice());
+        stored.push('\n');
+    }
+    crate::encryption::secret_file::write_secret_file(&dir.join(UPDATE_KEYS_FILE), &stored)
+        .await
+        .map_err(|e| VtaError::Config(format!("[vta] auth DID store the update keys: {e}")))
 }
 
 /// The DID of the log already on disk, if there is one.
@@ -375,15 +430,19 @@ async fn after_version_time(previous: &Value) {
 }
 
 /// Append an entry that makes the document declare exactly `keys` for
-/// authentication, lets exactly `update_keys` update it next, and is signed by
-/// `signer` (one of the previous entry's update keys). Returns `false`, and
-/// writes nothing, when the log already says that.
+/// authentication. Returns `false`, and writes nothing, when it already does.
+///
+/// The entry is signed by the update key the log committed to last, reveals it
+/// as the entry's only `updateKeys`, and commits to a fresh key for the next
+/// entry. The fresh seed is stored before the entry that commits to it is
+/// published, beside the signing seed, so a crash at any point leaves the seed
+/// the log commits to on disk. A log without a commitment is signed by
+/// `legacy_signer`'s log key, and this entry turns pre-rotation on.
 async fn append_key_entry(
     dir: &Path,
     did: &str,
-    signer: &ControlKey,
+    legacy_signer: &ControlKey,
     keys: &[DeclaredKey],
-    update_keys: &[String],
 ) -> Result<bool, VtaError> {
     let config = |what: &str, e: String| VtaError::Config(format!("[vta] auth DID {what}: {e}"));
     let raw = crate::storage::did_artifacts::read_did_log_raw(dir)
@@ -395,23 +454,7 @@ async fn append_key_entry(
         .last()
         .ok_or_else(|| config("read the log", "it has no entries".to_string()))?;
 
-    if declared_keys(&raw) == keys
-        && last["parameters"]["updateKeys"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str())
-                    .collect::<Vec<_>>()
-            })
-            .as_deref()
-            == Some(
-                update_keys
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>()
-                    .as_slice(),
-            )
-    {
+    if declared_keys(&raw) == keys {
         return Ok(false);
     }
 
@@ -423,6 +466,44 @@ async fn append_key_entry(
     let state = crate::identity::didwebvh::handlers::build_webvh_state(did, &lines)
         .await
         .map_err(|e| config("load the log", e))?;
+    let committed: Option<Vec<String>> = state
+        .log_entries()
+        .last()
+        .and_then(|entry| {
+            entry
+                .validated_parameters
+                .next_key_hashes
+                .as_ref()
+        })
+        .map(|hashes| {
+            hashes
+                .iter()
+                .map(|h| h.as_str().to_string())
+                .collect()
+        });
+
+    let (signer, pre_rotated) = match committed {
+        Some(hashes) => {
+            let mut matching = None;
+            for seed in read_update_seeds(dir).await? {
+                if hashes.contains(&update_key_hash(&seed)?) {
+                    matching = Some(seed);
+                    break;
+                }
+            }
+            let seed = matching.ok_or_else(|| {
+                config("sign the entry", "no stored update key matches the key the log committed to".to_string())
+            })?;
+            (seed, true)
+        }
+        None => (legacy_signer.log_signing_seed(), false),
+    };
+    let next = Zeroizing::new(rand::random::<[u8; 32]>());
+    if pre_rotated {
+        write_update_seeds(dir, &[&signer, &next]).await?;
+    } else {
+        write_update_seeds(dir, &[&next]).await?;
+    }
 
     let mut document = last["state"].clone();
     document["verificationMethod"] = json!(
@@ -441,7 +522,7 @@ async fn append_key_entry(
             .collect::<Vec<_>>()
     );
 
-    let secret = crate::vta::local::VtaDiSigner::from_jwk(&control_key_jwk(signer))
+    let secret = crate::vta::local::VtaDiSigner::from_jwk(&ed25519_jwk(&signer))
         .map_err(|e| config("build the signing key", e.log_detail().to_string()))?;
 
     after_version_time(last).await;
@@ -449,13 +530,8 @@ async fn append_key_entry(
         didwebvh_rs::prelude::UpdateDIDConfig::<crate::vta::local::VtaDiSigner, crate::vta::local::VtaDiSigner>::builder_generic()
             .state(state)
             .signing_key(secret)
-            .update_keys(
-                update_keys
-                    .iter()
-                    .cloned()
-                    .map(didwebvh_rs::Multibase::new)
-                    .collect(),
-            )
+            .update_keys(vec![didwebvh_rs::Multibase::new(ed25519_seed_multibase(&signer))])
+            .next_key_hashes(vec![didwebvh_rs::Multibase::new(update_key_hash(&next)?)])
             .document(document)
             .build()
             .map_err(|e| config("build the update", e.to_string()))?,
@@ -466,13 +542,15 @@ async fn append_key_entry(
     crate::storage::did_artifacts::append_did_log_raw(dir, &raw, &entry)
         .await
         .map_err(|e| config("publish the entry", e.to_string()))?;
+    if let Err(e) = write_update_seeds(dir, &[&next]).await {
+        tracing::warn!(error = %e.log_detail(), "the spent update key stays stored beside the auth DID log until its next entry");
+    }
     Ok(true)
 }
 
-/// Add `next` as `next_fragment` beside the keys already declared, with an
-/// entry signed by `signer` (the current key). The update keys of both may
-/// update the DID until the overlap ends. `false` when `next` is already
-/// declared.
+/// Add `next` as `next_fragment` beside the keys already declared. `signer`
+/// (the current key) signs only a log that predates key pre-rotation. `false`
+/// when `next` is already declared.
 pub async fn introduce_key(
     dir: &Path,
     did: &str,
@@ -496,13 +574,13 @@ pub async fn introduce_key(
         fragment: next_fragment.to_string(),
         multibase: next_multibase,
     });
-    let update_keys = vec![signer.update_key_multibase(), next.update_key_multibase()];
-    append_key_entry(dir, did, signer, &keys, &update_keys).await
+    append_key_entry(dir, did, signer, &keys).await
 }
 
-/// Leave only `keep_fragment` declared, and let only `signer` update the DID
-/// next. Used to retire the old key (signed by the new one) and to roll back
-/// (signed by the old one). `false` when the log already says so.
+/// Leave only `keep_fragment` declared. Used to retire the old key and to roll
+/// back; `signer` signs only a log that predates key pre-rotation, and must be
+/// one of the keys its last entry lets update it. `false` when the log already
+/// says so.
 pub async fn keep_only_key(
     dir: &Path,
     did: &str,
@@ -520,8 +598,7 @@ pub async fn keep_only_key(
     if kept.is_empty() {
         return Err(VtaError::Config(format!("[vta] auth DID does not declare `{keep_fragment}`")));
     }
-    let update_keys = vec![signer.update_key_multibase()];
-    append_key_entry(dir, did, signer, &kept, &update_keys).await
+    append_key_entry(dir, did, signer, &kept).await
 }
 
 #[cfg(test)]
@@ -780,22 +857,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_introduce_entry_is_signed_by_the_current_key_and_hands_updates_to_both() {
-        let (_s, dir, did, old) = born(33).await;
-        let new = ControlKey::from_seed([34u8; 32]);
-
-        introduce_key(&dir, &did, &old, "key-2", &new)
-            .await
-            .expect("introduce");
-
-        let entry = last_entry(&log_of(&dir).await);
-        let old_mb = old.public_key_multibase();
-        assert_eq!(signed_by(&entry), format!("did:key:{old_mb}#{old_mb}"));
-        assert_eq!(entry["parameters"]["updateKeys"], json!([old_mb, new.public_key_multibase()]));
-    }
-
-    #[tokio::test]
-    async fn retiring_leaves_only_the_new_key_and_is_signed_by_it() {
+    async fn retiring_leaves_only_the_new_key() {
         let (_s, dir, did, old) = born(35).await;
         let new = ControlKey::from_seed([36u8; 32]);
         introduce_key(&dir, &did, &old, "key-2", &new)
@@ -816,14 +878,10 @@ mod tests {
                 multibase: new.public_key_multibase()
             }]
         );
-        let entry = last_entry(&raw);
-        let new_mb = new.public_key_multibase();
-        assert_eq!(signed_by(&entry), format!("did:key:{new_mb}#{new_mb}"));
-        assert_eq!(entry["parameters"]["updateKeys"], json!([new_mb]));
     }
 
     #[tokio::test]
-    async fn rolling_back_leaves_only_the_old_key_and_is_signed_by_it() {
+    async fn rolling_back_leaves_only_the_old_key() {
         let (_s, dir, did, old) = born(37).await;
         let new = ControlKey::from_seed([38u8; 32]);
         introduce_key(&dir, &did, &old, "key-2", &new)
@@ -843,8 +901,222 @@ mod tests {
                 multibase: old.public_key_multibase()
             }]
         );
-        let old_mb = old.public_key_multibase();
-        assert_eq!(signed_by(&last_entry(&raw)), format!("did:key:{old_mb}#{old_mb}"));
+    }
+
+    /// The multibase key an entry's proof names (`did:key:{mb}#{mb}`).
+    fn signing_key_of(entry: &Value) -> String {
+        let vm = signed_by(entry);
+        vm.rsplit_once('#')
+            .map(|(_, mb)| mb.to_string())
+            .expect("a did:key verification method")
+    }
+
+    fn next_key_hashes_of(entry: &Value) -> Vec<String> {
+        entry["parameters"]["nextKeyHashes"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn hash_of(multibase: &str) -> String {
+        affinidi_secrets_resolver::secrets::Secret::base58_hash_string(multibase).expect("hash")
+    }
+
+    /// Each entry is signed by the one update key the entry before committed
+    /// to, reveals only that key, commits to a fresh one, and no update key
+    /// signs twice or is published before it signs.
+    #[tokio::test]
+    async fn every_entry_is_signed_by_the_update_key_the_entry_before_committed_to() {
+        let (_s, dir, did, old) = born(51).await;
+        let new = ControlKey::from_seed([52u8; 32]);
+        introduce_key(&dir, &did, &old, "key-2", &new)
+            .await
+            .expect("introduce");
+        keep_only_key(&dir, &did, &new, "key-2")
+            .await
+            .expect("retire");
+
+        let raw = log_of(&dir).await;
+        assert!(resolves(&dir, &did).await);
+        let entries: Vec<Value> = log_entries(&raw);
+        assert_eq!(entries.len(), 3);
+        let lines: Vec<&str> = raw.lines().collect();
+        let mut seen = Vec::new();
+        for (k, entry) in entries
+            .iter()
+            .enumerate()
+            .skip(1)
+        {
+            let signer = signing_key_of(entry);
+            assert_eq!(next_key_hashes_of(&entries[k - 1]), vec![hash_of(&signer)], "signed by the committed key");
+            assert_eq!(entry["parameters"]["updateKeys"], json!([signer]), "reveals only the key that signs");
+            assert!(!seen.contains(&signer), "an update key signs once");
+            assert!(
+                !lines[..k]
+                    .iter()
+                    .any(|line| line.contains(&signer)),
+                "the key was not published before it signed"
+            );
+            assert_ne!(signer, old.public_key_multibase());
+            assert_ne!(signer, new.public_key_multibase());
+            seen.push(signer);
+        }
+        for entry in &entries {
+            assert_eq!(next_key_hashes_of(entry).len(), 1, "every entry commits the next key: {entry}");
+        }
+        assert_eq!(
+            read_update_seeds(&dir)
+                .await
+                .expect("seeds")
+                .len(),
+            1,
+            "only the next key is kept"
+        );
+    }
+
+    /// The trust agent's resolver refuses an entry signed by a key the log
+    /// did not commit to, even one the log lists in `updateKeys`.
+    #[tokio::test]
+    async fn an_entry_signed_by_a_key_the_log_did_not_commit_to_is_refused() {
+        let (_s, dir, did, old) = born(53).await;
+        let raw = log_of(&dir).await;
+        let mut lines: Vec<String> = raw
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            last_entry(&raw)["parameters"]["updateKeys"],
+            json!([old.public_key_multibase()]),
+            "the birth entry was signed by the control key"
+        );
+        let state = crate::identity::didwebvh::handlers::build_webvh_state(&did, &lines)
+            .await
+            .expect("state");
+        let uncommitted =
+            crate::vta::local::VtaDiSigner::from_jwk(&ed25519_jwk(&old.log_signing_seed())).expect("signer");
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let attempt = didwebvh_rs::prelude::update_did(
+            didwebvh_rs::prelude::UpdateDIDConfig::<crate::vta::local::VtaDiSigner, crate::vta::local::VtaDiSigner>::builder_generic()
+                .state(state)
+                .signing_key(uncommitted)
+                .update_keys(vec![didwebvh_rs::Multibase::new(old.public_key_multibase())])
+                .next_key_hashes(vec![didwebvh_rs::Multibase::new(hash_of(&old.public_key_multibase()))])
+                .document(last_entry(&raw)["state"].clone())
+                .build()
+                .expect("config"),
+        )
+        .await;
+        if let Ok(updated) = attempt {
+            lines.push(serde_json::to_string(updated.log_entry()).expect("entry"));
+            assert!(
+                crate::identity::didwebvh::handlers::build_webvh_state(&did, &lines)
+                    .await
+                    .is_err(),
+                "a resolver refuses the uncommitted signer"
+            );
+        }
+    }
+
+    /// The next seed is stored before the entry that commits to it is
+    /// published, and the spent one is dropped only after: a crash between
+    /// the steps leaves a log that can still be updated.
+    #[tokio::test]
+    async fn a_restart_between_storing_and_publishing_keeps_the_log_updatable() {
+        let (_s, dir, did, old) = born(55).await;
+        let committed = read_update_seeds(&dir)
+            .await
+            .expect("seeds");
+        let [committed] = committed.as_slice() else { panic!("one committed seed") };
+        let abandoned = Zeroizing::new([56u8; 32]);
+        write_update_seeds(&dir, &[committed, &abandoned])
+            .await
+            .expect("stored before publishing");
+
+        let new = ControlKey::from_seed([57u8; 32]);
+        introduce_key(&dir, &did, &old, "key-2", &new)
+            .await
+            .expect("introduce after a crash before publishing");
+        let next = read_update_seeds(&dir)
+            .await
+            .expect("seeds");
+        let [next] = next.as_slice() else { panic!("one next seed") };
+        write_update_seeds(&dir, &[committed, next])
+            .await
+            .expect("spent key not yet dropped");
+
+        keep_only_key(&dir, &did, &new, "key-2")
+            .await
+            .expect("retire after a crash before dropping the spent key");
+
+        assert!(resolves(&dir, &did).await);
+    }
+
+    #[tokio::test]
+    async fn without_its_committed_update_key_a_log_is_not_updated() {
+        let (_s, dir, did, old) = born(58).await;
+        write_update_seeds(&dir, &[&Zeroizing::new([59u8; 32])])
+            .await
+            .expect("wrong seed");
+        let before = log_of(&dir).await;
+
+        let err = introduce_key(&dir, &did, &old, "key-2", &ControlKey::from_seed([60u8; 32]))
+            .await
+            .expect_err("refused");
+
+        assert!(
+            err.log_detail()
+                .contains("update key"),
+            "{}",
+            err.log_detail()
+        );
+        assert_eq!(log_of(&dir).await, before);
+    }
+
+    /// A log written before pre-rotation turns it on at its next entry, which
+    /// the key it already trusts signs; the entry after is signed by the
+    /// committed key.
+    #[tokio::test]
+    async fn a_log_without_pre_rotation_turns_it_on_at_its_next_entry() {
+        let storage = tempfile::tempdir().expect("tempdir");
+        let dir = connection_auth_did_dir(storage.path(), "legacy").expect("dir");
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .expect("dir");
+        let old = ControlKey::from_seed([61u8; 32]);
+        let document = auth_did_document("did:webvh:{SCID}:example.com:vta-auth:legacy", &old.public_key_multibase());
+        let created = crate::identity::didwebvh::create::create_webvh_did(
+            &ed25519_jwk(&old.log_signing_seed()),
+            document,
+            &base_url_for_domain("example.com"),
+        )
+        .await
+        .expect("a log without pre-rotation");
+        crate::storage::did_artifacts::write_did_log_raw(&dir, &created.log_entry_json)
+            .await
+            .expect("write");
+        let did = created.final_did;
+        let new = ControlKey::from_seed([62u8; 32]);
+
+        introduce_key(&dir, &did, &old, "key-2", &new)
+            .await
+            .expect("introduce");
+        let raw = log_of(&dir).await;
+        assert_eq!(signing_key_of(&last_entry(&raw)), old.public_key_multibase());
+        assert_eq!(next_key_hashes_of(&last_entry(&raw)).len(), 1, "pre-rotation is on");
+        keep_only_key(&dir, &did, &new, "key-2")
+            .await
+            .expect("retire");
+
+        let raw = log_of(&dir).await;
+        assert!(resolves(&dir, &did).await);
+        let entries = log_entries(&raw);
+        let [_, introduced, retired] = entries.as_slice() else { panic!("three entries") };
+        assert_eq!(next_key_hashes_of(introduced), vec![hash_of(&signing_key_of(retired))]);
     }
 
     #[tokio::test]
@@ -1396,82 +1668,6 @@ mod live_tests {
     const ROTATE_PORT: u16 = 4569;
     const ROTATE_CONN: &str = "live-rotate-webvh";
 
-    /// Append a log entry to the connection's `did.jsonl` that declares `keys`
-    /// for authentication, hands updates to `update_keys`, and is signed by
-    /// `signer`, the way a rotation would.
-    async fn append_rotation_entry(
-        dir: &Path,
-        did: &str,
-        signer: &ControlKey,
-        keys: &[(&str, &ControlKey)],
-        update_keys: &[&ControlKey],
-    ) {
-        // A webvh entry's versionTime (whole seconds) must be later than the last one's.
-        tokio::time::sleep(Duration::from_millis(1100)).await;
-        let path = dir.join("did.jsonl");
-        let raw = tokio::fs::read_to_string(&path)
-            .await
-            .expect("log");
-        let lines: Vec<&str> = raw
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .collect();
-        let mut state = didwebvh_rs::DIDWebVHState::default();
-        state
-            .resolve_log(did, &lines.join("\n"), None)
-            .await
-            .expect("the current log resolves");
-        let last: Value = serde_json::from_str(
-            lines
-                .last()
-                .expect("an entry"),
-        )
-        .expect("json");
-        let mut doc = last["state"].clone();
-        doc["verificationMethod"] = json!(
-            keys.iter()
-                .map(|(id, key)| json!({
-                    "id": format!("{did}#{id}"),
-                    "type": "Multikey",
-                    "controller": did,
-                    "publicKeyMultibase": key.public_key_multibase(),
-                }))
-                .collect::<Vec<_>>()
-        );
-        doc["authentication"] = json!(
-            keys.iter()
-                .map(|(id, _)| format!("{did}#{id}"))
-                .collect::<Vec<_>>()
-        );
-        let secret = crate::vta::local::VtaDiSigner::from_jwk(&control_key_jwk(signer)).expect("secret");
-        let result = didwebvh_rs::prelude::update_did(
-            didwebvh_rs::prelude::UpdateDIDConfig::<crate::vta::local::VtaDiSigner, crate::vta::local::VtaDiSigner>::builder_generic()
-                .state(state)
-                .signing_key(secret)
-                .update_keys(
-                    update_keys
-                        .iter()
-                        .map(|k| didwebvh_rs::Multibase::new(k.public_key_multibase()))
-                        .collect(),
-                )
-                .document(doc)
-                .build()
-                .expect("update config"),
-        )
-        .await
-        .expect("update the DID");
-        let entry = serde_json::to_string(result.log_entry()).expect("entry json");
-        let updated = format!("{}\n{}\n", lines.join("\n"), entry);
-        let mut check = didwebvh_rs::DIDWebVHState::default();
-        check
-            .resolve_log(did, updated.trim_end(), None)
-            .await
-            .expect("the new log still resolves locally");
-        tokio::fs::write(&path, updated)
-            .await
-            .expect("write");
-    }
-
     fn client_for(
         url: &str,
         vta_did: &str,
@@ -1564,7 +1760,9 @@ mod live_tests {
             .expect("the published key authenticates");
 
         eprintln!("2. publish an entry declaring #key-1 and #key-2, updates by both, signed by the old key");
-        append_rotation_entry(&dir, &did, &old, &[("key-1", &old), ("key-2", &new)], &[&old, &new]).await;
+        introduce_key(&dir, &did, &old, "key-2", &new)
+            .await
+            .expect("introduce the new key");
         let introduced = std::time::Instant::now();
 
         eprintln!("3. the new key, #key-2, signs in (the VTA may still have the old document cached)");
@@ -1603,7 +1801,9 @@ mod live_tests {
             .expect("the newest session answers");
 
         eprintln!("6. retire #key-1: only #key-2, updates by the new key, signed by the new key");
-        append_rotation_entry(&dir, &did, &new, &[("key-2", &new)], &[&new]).await;
+        keep_only_key(&dir, &did, &new, "key-2")
+            .await
+            .expect("retire the old key");
         let gone = until("old key #key-1 after retire", false, limit, || {
             let c = client_for(&url, &vta_did, &old, &did, "#key-1");
             Box::pin(async move { c.authenticate().await })

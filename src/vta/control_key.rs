@@ -97,6 +97,11 @@ impl std::fmt::Debug for ControlKey {
     }
 }
 
+/// The multibase public key of the Ed25519 key with `seed`.
+pub(crate) fn ed25519_seed_multibase(seed: &[u8; 32]) -> String {
+    ed25519_multibase(&SigningKey::from_bytes(seed))
+}
+
 fn ed25519_multibase(key: &SigningKey) -> String {
     let mut prefixed = Vec::with_capacity(2 + 32);
     prefixed.extend_from_slice(&ED25519_PUB_MULTICODEC);
@@ -106,7 +111,7 @@ fn ed25519_multibase(key: &SigningKey) -> String {
 
 /// Append `bytes` as lowercase hex with no intermediate allocation, so a seed
 /// written into a [`Zeroizing`] buffer leaves no unwiped copy behind.
-fn push_hex(
+pub(crate) fn push_hex(
     out: &mut String,
     bytes: &[u8],
 ) {
@@ -257,23 +262,15 @@ impl ControlKey {
         out
     }
 
-    /// The Ed25519 seed of the key that signs this identity's `did:webvh` log
-    /// entries: the control key itself for Ed25519, its update key for
+    /// The Ed25519 seed of the key that signs the birth entry of this
+    /// identity's `did:webvh` log, and every entry of a log that predates key
+    /// pre-rotation: the control key itself for Ed25519, its update key for
     /// ML-DSA-87. Handle as a secret.
     pub fn log_signing_seed(&self) -> Zeroizing<[u8; 32]> {
         Zeroizing::new(match &self.material {
             Material::Ed25519(signing) => signing.to_bytes(),
             Material::MlDsa87 { update, .. } => update.to_bytes(),
         })
-    }
-
-    /// The multibase public key of [`log_signing_seed`](Self::log_signing_seed),
-    /// as a `did:webvh` log names it in `updateKeys`.
-    pub fn update_key_multibase(&self) -> String {
-        match &self.material {
-            Material::Ed25519(signing) => ed25519_multibase(signing),
-            Material::MlDsa87 { update, .. } => ed25519_multibase(update),
-        }
     }
 
     /// Re-point this key at a **stable** identifier whose lifetime is
@@ -453,7 +450,7 @@ mod tests {
         let restored = ControlKey::from_stored(&stored).expect("read back");
         assert_eq!(restored.algorithm(), ControlKeyAlgorithm::MlDsa87);
         assert_eq!(restored.public_key_multibase(), key.public_key_multibase());
-        assert_eq!(restored.update_key_multibase(), key.update_key_multibase());
+        assert_eq!(*restored.log_signing_seed(), *key.log_signing_seed());
     }
 
     /// The setting never decides how a stored key is read: an Ed25519 seed stays
@@ -514,7 +511,6 @@ mod tests {
     #[test]
     fn the_update_key_of_an_ml_dsa_87_key_is_ed25519() {
         let key = ControlKey::ml_dsa_87_from_seeds([19u8; 32], [20u8; 32]);
-        assert_eq!(key.update_key_multibase(), ControlKey::from_seed([20u8; 32]).public_key_multibase());
         assert_eq!(*key.log_signing_seed(), [20u8; 32]);
         assert!(!format!("{key:?}").contains("20"), "no key material in Debug");
     }

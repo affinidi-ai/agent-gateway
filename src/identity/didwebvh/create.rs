@@ -35,6 +35,17 @@ pub(crate) async fn create_webvh_did(
     did_document: serde_json::Value,
     base_url: &str,
 ) -> Result<WebVhCreateResult> {
+    create_webvh_did_committing(ed25519_private_jwk, did_document, base_url, None).await
+}
+
+/// [`create_webvh_did`], with the birth entry committing `next_key_hash` as
+/// its `nextKeyHashes` when given, which turns on key pre-rotation.
+pub(crate) async fn create_webvh_did_committing(
+    ed25519_private_jwk: &serde_json::Value,
+    did_document: serde_json::Value,
+    base_url: &str,
+    next_key_hash: Option<String>,
+) -> Result<WebVhCreateResult> {
     let auth_signer = crate::vta::local::VtaDiSigner::from_jwk(ed25519_private_jwk)
         .map_err(|e| anyhow::anyhow!("Failed to build the signing key: {}", e.log_detail()))?;
     let multibase_pubkey = auth_signer
@@ -43,6 +54,7 @@ pub(crate) async fn create_webvh_did(
 
     let parameters = Parameters {
         update_keys: Some(std::sync::Arc::new(vec![didwebvh_rs::Multibase::new(multibase_pubkey.clone())])),
+        next_key_hashes: next_key_hash.map(|hash| std::sync::Arc::new(vec![didwebvh_rs::Multibase::new(hash)])),
         ..Default::default()
     };
 

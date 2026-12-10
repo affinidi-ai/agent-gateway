@@ -14,8 +14,17 @@ changes:
         may not support ML-DSA-87; the gateway never falls back to Ed25519. An ML-DSA-87 sign-in
         needs a trust agent that verifies mldsa87-jcs-2024: against an older one, set
         control_key_algorithm = "ed25519" before the key is minted.
+  security:
+    - timestamp: '2026-12-10T22:00:00Z'
+      title: Pre-rotate the update keys of control-key did:webvh logs
+      description: >-
+        Every did:webvh log the gateway publishes for a trust agent control key now commits, in
+        each entry, to the SHA-256 hash of the one Ed25519 update key that may sign the next
+        entry (nextKeyHashes). Each update key signs once and is published only in the entry it
+        signs, so no published key can rewrite the log. The next seed is stored beside the log,
+        owner-only and encrypted at rest, before the entry committing to it is published. Logs
+        written before turn pre-rotation on at their next entry.
   changed: []
   fixed: []
   removed: []
-  security: []
   breaking: []
