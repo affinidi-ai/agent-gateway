@@ -17,6 +17,7 @@ use tracing::{debug, info, warn};
 use crate::jwt_bearer::{
     errors::{JwtBearerError, JwtBearerResult},
     jwks::JwksClient,
+    ml_dsa,
     models::{AudienceClaim, JwksSource, JwtVerificationStrategy},
 };
 
@@ -84,15 +85,24 @@ impl JwtBearerVerifier {
             return Err(JwtBearerError::InvalidAudience);
         }
 
-        // 1. Decode header to get kid and algorithm
-        let header: Header = decode_header(token)
-            .map_err(|e| JwtBearerError::InvalidToken(format!("Failed to decode JWT header: {}", e)))?;
-
+        // 1. Read the header for kid and algorithm
+        let header = protected_header(token)?;
         let kid = header
-            .kid
-            .clone()
-            .unwrap_or_default();
+            .get("kid")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
         debug!(strategy_id = %strategy.id, kid = %kid, "Validating JWT");
+        let classical = match header
+            .get("alg")
+            .and_then(Value::as_str)
+        {
+            Some(ml_dsa::ALG) => None,
+            _ => Some(
+                decode_header(token)
+                    .map_err(|e| JwtBearerError::InvalidToken(format!("Failed to decode JWT header: {}", e)))?,
+            ),
+        };
 
         // 2. Fetch the matching JWK from the configured source
         let jwk = match &strategy.jwks_source {
@@ -104,57 +114,10 @@ impl JwtBearerVerifier {
             JwksSource::Static { jwks } => crate::jwt_bearer::jwks::get_static_key(jwks, &kid)?,
         };
 
-        // 4. Build the decoding key from the JWK
-        let decoding_key = decoding_key_from_jwk(&jwk)?;
-
-        // 5. Build validation
-        let algorithm = algorithm_from_jwk(&jwk, &header)?;
-
-        let mut validation = Validation::new(algorithm);
-
-        // Delegate iss validation to jsonwebtoken.
-        validation.set_issuer(&[strategy
-            .expected_issuer
-            .as_str()]);
-
-        let mut required_spec_claims = vec!["iss", "exp"];
-
-        // A save refuses an empty list; one stored before that rule skips the
-        // audience check, so a token minted for another service of the same
-        // issuer is accepted.
-        if !audience_claim.is_aud() {
-            validation.validate_aud = false;
-        } else if audiences.is_empty() {
-            warn!(
-                strategy_id = %strategy.id,
-                "No audience allow-list configured: a token minted for another service of the same issuer will be accepted"
-            );
-            validation.validate_aud = false;
-        } else {
-            validation.set_audience(audiences);
-            required_spec_claims.push("aud");
-        }
-
-        validation.set_required_spec_claims(&required_spec_claims);
-        // A token is not valid before its `nbf` (RFC 7519 section 4.1.5);
-        // jsonwebtoken checks it only when asked, with the same leeway as `exp`.
-        validation.validate_nbf = true;
-
-        // 6. Decode and verify signature + exp + nbf + iss + aud
-        let token_data = decode::<Value>(token, &decoding_key, &validation).map_err(|e| {
-            use jsonwebtoken::errors::ErrorKind;
-            match e.kind() {
-                ErrorKind::ExpiredSignature => JwtBearerError::ExpiredToken,
-                ErrorKind::ImmatureSignature => JwtBearerError::InvalidToken("JWT is not valid yet (nbf)".to_string()),
-                ErrorKind::InvalidIssuer => JwtBearerError::InvalidIssuer,
-                ErrorKind::MissingRequiredClaim(claim) if claim == "iss" => JwtBearerError::InvalidIssuer,
-                ErrorKind::InvalidAudience => JwtBearerError::InvalidAudience,
-                ErrorKind::MissingRequiredClaim(claim) if claim == "aud" => JwtBearerError::InvalidAudience,
-                _ => JwtBearerError::InvalidToken(format!("JWT verification failed: {}", e)),
-            }
-        })?;
-
-        let claims = token_data.claims;
+        let claims = match classical {
+            Some(classical) => verify_with_jsonwebtoken(token, &classical, &jwk, strategy, audiences, audience_claim)?,
+            None => verify_ml_dsa_87(token, &header, &jwk, &strategy.expected_issuer, audiences, audience_claim)?,
+        };
         if !audience_claim.is_aud() {
             let matched = claims
                 .get(audience_claim.as_str())
@@ -176,6 +139,175 @@ impl JwtBearerVerifier {
         );
 
         Ok(claims)
+    }
+}
+
+/// The decoded protected header of a compact JWS.
+fn protected_header(token: &str) -> JwtBearerResult<Value> {
+    let header = token
+        .split('.')
+        .next()
+        .ok_or_else(|| JwtBearerError::InvalidToken("Failed to decode JWT header".to_string()))?;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(header)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .filter(Value::is_object)
+        .ok_or_else(|| JwtBearerError::InvalidToken("Failed to decode JWT header: not base64url JSON".to_string()))
+}
+
+/// Verify a token under a classical algorithm with `jsonwebtoken`: signature,
+/// `exp`, `nbf`, `iss` and, when asked, `aud`.
+fn verify_with_jsonwebtoken(
+    token: &str,
+    header: &Header,
+    jwk: &crate::jwt_bearer::jwks::Jwk,
+    strategy: &JwtVerificationStrategy,
+    audiences: &[String],
+    audience_claim: AudienceClaim,
+) -> JwtBearerResult<Claims> {
+    let decoding_key = decoding_key_from_jwk(jwk)?;
+    let algorithm = algorithm_from_jwk(jwk, header)?;
+
+    let mut validation = Validation::new(algorithm);
+
+    // Delegate iss validation to jsonwebtoken.
+    validation.set_issuer(&[strategy
+        .expected_issuer
+        .as_str()]);
+
+    let mut required_spec_claims = vec!["iss", "exp"];
+
+    // A save refuses an empty list; one stored before that rule skips the
+    // audience check, so a token minted for another service of the same
+    // issuer is accepted.
+    if !audience_claim.is_aud() {
+        validation.validate_aud = false;
+    } else if audiences.is_empty() {
+        warn!(
+            strategy_id = %strategy.id,
+            "No audience allow-list configured: a token minted for another service of the same issuer will be accepted"
+        );
+        validation.validate_aud = false;
+    } else {
+        validation.set_audience(audiences);
+        required_spec_claims.push("aud");
+    }
+
+    validation.set_required_spec_claims(&required_spec_claims);
+    // A token is not valid before its `nbf` (RFC 7519 section 4.1.5);
+    // jsonwebtoken checks it only when asked, with the same leeway as `exp`.
+    validation.validate_nbf = true;
+
+    decode::<Value>(token, &decoding_key, &validation)
+        .map(|token_data| token_data.claims)
+        .map_err(|e| {
+            use jsonwebtoken::errors::ErrorKind;
+            match e.kind() {
+                ErrorKind::ExpiredSignature => JwtBearerError::ExpiredToken,
+                ErrorKind::ImmatureSignature => JwtBearerError::InvalidToken("JWT is not valid yet (nbf)".to_string()),
+                ErrorKind::InvalidIssuer => JwtBearerError::InvalidIssuer,
+                ErrorKind::MissingRequiredClaim(claim) if claim == "iss" => JwtBearerError::InvalidIssuer,
+                ErrorKind::InvalidAudience => JwtBearerError::InvalidAudience,
+                ErrorKind::MissingRequiredClaim(claim) if claim == "aud" => JwtBearerError::InvalidAudience,
+                _ => JwtBearerError::InvalidToken(format!("JWT verification failed: {}", e)),
+            }
+        })
+}
+
+/// Leeway on `exp` and `nbf`, as `jsonwebtoken` applies by default.
+const CLOCK_LEEWAY_SECS: i64 = 60;
+
+/// Verify an `ML-DSA-87` token: the key must be an `ML-DSA-87` `AKP` key, the
+/// header may mark nothing critical, and the registered claims are checked by
+/// the same rules as [`verify_with_jsonwebtoken`].
+fn verify_ml_dsa_87(
+    token: &str,
+    header: &Value,
+    jwk: &crate::jwt_bearer::jwks::Jwk,
+    expected_issuer: &str,
+    audiences: &[String],
+    audience_claim: AudienceClaim,
+) -> JwtBearerResult<Claims> {
+    if header.get("crit").is_some() {
+        return Err(JwtBearerError::InvalidToken("JWT header marks members critical".to_string()));
+    }
+    let public_key = ml_dsa::public_key_of(jwk)?;
+    ml_dsa::verify_compact(token, &public_key)?;
+    let claims = token
+        .split('.')
+        .nth(1)
+        .and_then(|payload| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(payload)
+                .ok()
+        })
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .filter(Value::is_object)
+        .ok_or_else(|| JwtBearerError::InvalidToken("JWT payload is not a JSON object".to_string()))?;
+    let now = chrono::Utc::now().timestamp();
+    check_registered_claims(
+        &claims,
+        expected_issuer,
+        audience_claim
+            .is_aud()
+            .then_some(audiences),
+        now,
+    )?;
+    Ok(claims)
+}
+
+/// `exp` (required), `nbf`, `iss` (required, equal to `expected_issuer`) and,
+/// with a non-empty `audiences`, `aud` (required, one of them).
+fn check_registered_claims(
+    claims: &Value,
+    expected_issuer: &str,
+    audiences: Option<&[String]>,
+    now: i64,
+) -> JwtBearerResult<()> {
+    let exp = claims
+        .get("exp")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| JwtBearerError::InvalidToken("JWT verification failed: missing or invalid exp".to_string()))?;
+    if exp < now.saturating_sub(CLOCK_LEEWAY_SECS) {
+        return Err(JwtBearerError::ExpiredToken);
+    }
+    match claims.get("nbf") {
+        None => {}
+        Some(nbf) => match nbf.as_i64() {
+            Some(nbf) if nbf <= now.saturating_add(CLOCK_LEEWAY_SECS) => {}
+            Some(_) => return Err(JwtBearerError::InvalidToken("JWT is not valid yet (nbf)".to_string())),
+            None => return Err(JwtBearerError::InvalidToken("JWT verification failed: invalid nbf".to_string())),
+        },
+    }
+    if claims
+        .get("iss")
+        .and_then(Value::as_str)
+        != Some(expected_issuer)
+    {
+        return Err(JwtBearerError::InvalidIssuer);
+    }
+    let Some(audiences) = audiences.filter(|audiences| !audiences.is_empty()) else {
+        return Ok(());
+    };
+    let accepted = |value: &Value| {
+        value
+            .as_str()
+            .is_some_and(|aud| {
+                audiences
+                    .iter()
+                    .any(|a| a == aud)
+            })
+    };
+    let matched = match claims.get("aud") {
+        Some(Value::Array(values)) => values.iter().any(accepted),
+        Some(value) => accepted(value),
+        None => false,
+    };
+    if matched {
+        Ok(())
+    } else {
+        Err(JwtBearerError::InvalidAudience)
     }
 }
 
@@ -727,6 +859,7 @@ BNGV7kU9kiKxYO6H5k+Yb+kp
             crv: None,
             x: None,
             y: None,
+            public_key: None,
         };
         JwtVerificationStrategy {
             principal_claim: None,
@@ -900,5 +1033,127 @@ BNGV7kU9kiKxYO6H5k+Yb+kp
     fn extract_bearer_with_scheme_empty_token_is_missing() {
         assert!(matches!(extract_bearer_with_scheme(Some("Bearer  "), "Bearer"), Err(JwtBearerError::MissingToken)));
         assert!(matches!(extract_bearer_with_scheme(Some("   "), ""), Err(JwtBearerError::MissingToken)));
+    }
+
+    // ── ML-DSA-87 ─────────────────────────────────────────────────────────────
+
+    const ML_DSA_ISSUER: &str = "did:webvh:QmScid:gateway.example.com:issuer";
+
+    fn ml_dsa_kid() -> String {
+        format!("{ML_DSA_ISSUER}#key-0")
+    }
+
+    fn ml_dsa_strategy(public_key: &[u8]) -> JwtVerificationStrategy {
+        let jwk: crate::jwt_bearer::jwks::Jwk =
+            serde_json::from_value(crate::jwt_bearer::ml_dsa::public_jwk(public_key, &ml_dsa_kid())).expect("AKP JWK");
+        JwtVerificationStrategy {
+            principal_claim: None,
+            id: "ml-dsa-strategy".to_string(),
+            tenant_id: None,
+            name: "ML-DSA-87 issuer".to_string(),
+            expected_issuer: ML_DSA_ISSUER.to_string(),
+            jwks_source: JwksSource::Static { jwks: vec![jwk] },
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    fn ml_dsa_claims() -> Value {
+        json!({ "iss": ML_DSA_ISSUER, "sub": "user-1", "aud": "https://api.example.com", "exp": now_secs() + 600 })
+    }
+
+    async fn validate_ml_dsa(
+        token: &str,
+        public_key: &[u8],
+    ) -> JwtBearerResult<Claims> {
+        JwtBearerVerifier::new(Arc::new(JwksClient::new()))
+            .validate(token, &ml_dsa_strategy(public_key), &["https://api.example.com".to_string()], AudienceClaim::Aud)
+            .await
+    }
+
+    #[tokio::test]
+    async fn test_ml_dsa_87_token_verifies_under_its_akp_key() {
+        use crate::jwt_bearer::ml_dsa::test_key::{key, sign};
+        let (seed, public) = key(11);
+        let token = sign(&seed, &json!({ "alg": "ML-DSA-87", "typ": "JWT", "kid": ml_dsa_kid() }), &ml_dsa_claims());
+        let claims = validate_ml_dsa(&token, &public)
+            .await
+            .expect("an ML-DSA-87 token signed by the published key verifies");
+        assert_eq!(claims["sub"], "user-1");
+    }
+
+    #[tokio::test]
+    async fn test_ml_dsa_87_token_with_a_forged_signature_is_refused() {
+        use crate::jwt_bearer::ml_dsa::test_key::{key, sign};
+        let (_, public) = key(11);
+        let (other_seed, _) = key(12);
+        let token = sign(&other_seed, &json!({ "alg": "ML-DSA-87", "kid": ml_dsa_kid() }), &ml_dsa_claims());
+        let result = validate_ml_dsa(&token, &public).await;
+        assert!(matches!(result, Err(JwtBearerError::InvalidToken(_))), "got {result:?}");
+    }
+
+    #[tokio::test]
+    async fn test_a_token_whose_alg_does_not_match_its_ml_dsa_87_key_is_refused() {
+        use crate::jwt_bearer::ml_dsa::test_key::{key, sign};
+        let (seed, public) = key(11);
+        let ed = crate::jwt_bearer::test_utils::sign_ed25519_jwt(&ml_dsa_claims(), &ml_dsa_kid());
+        for token in [
+            ed,
+            sign(&seed, &json!({ "alg": "none", "kid": ml_dsa_kid() }), &ml_dsa_claims()),
+            sign(&seed, &json!({ "alg": "ML-DSA-65", "kid": ml_dsa_kid() }), &ml_dsa_claims()),
+            sign(&seed, &json!({ "alg": "ML-DSA-87", "kid": ml_dsa_kid(), "crit": ["exp"] }), &ml_dsa_claims()),
+        ] {
+            let result = validate_ml_dsa(&token, &public).await;
+            assert!(matches!(result, Err(JwtBearerError::InvalidToken(_))), "got {result:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_an_ml_dsa_87_token_is_refused_under_a_classical_key() {
+        use crate::jwt_bearer::ml_dsa::test_key::{key, sign};
+        let (seed, _) = key(11);
+        let token = sign(&seed, &json!({ "alg": "ML-DSA-87", "kid": "key-1" }), &ml_dsa_claims());
+        let mut strategy = make_static_strategy("key-1");
+        strategy.expected_issuer = ML_DSA_ISSUER.to_string();
+        let result = JwtBearerVerifier::new(Arc::new(JwksClient::new()))
+            .validate(&token, &strategy, &["https://api.example.com".to_string()], AudienceClaim::Aud)
+            .await;
+        assert!(matches!(result, Err(JwtBearerError::InvalidToken(_))), "got {result:?}");
+    }
+
+    #[tokio::test]
+    async fn test_ml_dsa_87_token_claims_are_checked_like_any_other() {
+        use crate::jwt_bearer::ml_dsa::test_key::{key, sign};
+        let (seed, public) = key(11);
+        let header = json!({ "alg": "ML-DSA-87", "kid": ml_dsa_kid() });
+        let with = |patch: Value| {
+            let mut claims = ml_dsa_claims();
+            for (name, value) in patch
+                .as_object()
+                .expect("object")
+            {
+                if value.is_null() {
+                    claims
+                        .as_object_mut()
+                        .unwrap()
+                        .remove(name);
+                } else {
+                    claims[name] = value.clone();
+                }
+            }
+            sign(&seed, &header, &claims)
+        };
+        let expired = validate_ml_dsa(&with(json!({ "exp": now_secs() - 3600 })), &public).await;
+        assert!(matches!(expired, Err(JwtBearerError::ExpiredToken)), "got {expired:?}");
+        let no_exp = validate_ml_dsa(&with(json!({ "exp": null })), &public).await;
+        assert!(matches!(no_exp, Err(JwtBearerError::InvalidToken(_))), "got {no_exp:?}");
+        let early = validate_ml_dsa(&with(json!({ "nbf": now_secs() + 3600 })), &public).await;
+        assert!(matches!(early, Err(JwtBearerError::InvalidToken(_))), "got {early:?}");
+        let issuer = validate_ml_dsa(&with(json!({ "iss": "did:webvh:other:example.com" })), &public).await;
+        assert!(matches!(issuer, Err(JwtBearerError::InvalidIssuer)), "got {issuer:?}");
+        let audience = validate_ml_dsa(&with(json!({ "aud": ["https://other.example.com"] })), &public).await;
+        assert!(matches!(audience, Err(JwtBearerError::InvalidAudience)), "got {audience:?}");
+        let listed = validate_ml_dsa(&with(json!({ "aud": ["x", "https://api.example.com"] })), &public).await;
+        assert!(listed.is_ok(), "got {listed:?}");
     }
 }

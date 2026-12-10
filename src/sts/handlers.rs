@@ -400,16 +400,17 @@ impl StsSubjectVerifier for JwtBearerSubjectVerifier {
                 .map(VerifiedAssertion::issued_by_this_gateway);
         }
 
-        // A VTA-signed token claims the `did:key` of the key that signed it, so
-        // a surface mapped to its own key, or a key retired by a rotation,
-        // claims a different issuer than the appliance's current one. It is
-        // still ours when that key is one this gateway publishes.
-        if iss.starts_with("did:key:")
+        // A VTA-signed token claims the `did:key` of the key that signed it, or
+        // for an ML-DSA-87 key the `did:webvh` the key is a method of, so a
+        // surface mapped to its own key, or a key retired by a rotation, claims
+        // a different issuer than the appliance's current one. It is still ours
+        // when that key is one this gateway publishes.
+        if (iss.starts_with("did:key:") || iss.starts_with("did:webvh:"))
             && let Ok(jwks) = self
                 .self_authority
                 .issuer_jwks()
                 .await
-            && jwks_publishes_did_key(&jwks, &iss)
+            && (jwks_publishes_did_key(&jwks, &iss) || jwks_publishes_method_of(&jwks, &iss))
         {
             return self
                 .verify_local_jwt(token, &iss)
@@ -1928,6 +1929,27 @@ fn jwks_publishes_did_key(
                 k.get("x")
                     .and_then(Value::as_str)
                     == Some(x.as_str())
+            })
+        })
+}
+
+/// Whether `jwks` publishes a key whose `kid` is a verification method of
+/// `did` (a `did:webvh`), as an ML-DSA-87 trust agent key is.
+fn jwks_publishes_method_of(
+    jwks: &Value,
+    did: &str,
+) -> bool {
+    if !did.starts_with("did:webvh:") {
+        return false;
+    }
+    let prefix = format!("{did}#");
+    jwks.get("keys")
+        .and_then(Value::as_array)
+        .is_some_and(|keys| {
+            keys.iter().any(|k| {
+                k.get("kid")
+                    .and_then(Value::as_str)
+                    .is_some_and(|kid| kid.len() > prefix.len() && kid.starts_with(&prefix))
             })
         })
 }
@@ -4638,6 +4660,22 @@ mod tests {
         assert!(!jwks_publishes_did_key(&other, &did), "a key we do not publish is not ours");
         assert!(!jwks_publishes_did_key(&published, "did:web:example.com"), "only a did:key can be matched");
         assert!(!jwks_publishes_did_key(&published, "did:key:not-multibase!"));
+    }
+
+    #[test]
+    fn a_did_webvh_issuer_is_ours_only_when_one_of_its_methods_is_published() {
+        let did = "did:webvh:QmScid:gateway.example.com:orders";
+        let published =
+            json!({ "keys": [{ "kty": "AKP", "alg": "ML-DSA-87", "pub": "AA", "kid": format!("{did}#key-0") }] });
+        assert!(jwks_publishes_method_of(&published, did));
+        assert!(
+            !jwks_publishes_method_of(&published, "did:webvh:QmScid:gateway.example.com"),
+            "a prefix DID is not ours"
+        );
+        assert!(!jwks_publishes_method_of(&published, "did:webvh:QmOther:gateway.example.com:orders"));
+        let bare = json!({ "keys": [{ "kty": "AKP", "kid": format!("{did}#") }] });
+        assert!(!jwks_publishes_method_of(&bare, did), "a kid with no fragment names no method");
+        assert!(!jwks_publishes_method_of(&published, "did:web:gateway.example.com"), "only a did:webvh is matched");
     }
 
     #[test]

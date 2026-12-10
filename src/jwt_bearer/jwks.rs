@@ -167,6 +167,10 @@ pub struct Jwk {
     pub x: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub y: Option<String>,
+
+    /// `AKP` public key (RFC 9964), base64url.
+    #[serde(rename = "pub", skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
 }
 
 /// Response from a JWKS endpoint.
@@ -1904,6 +1908,7 @@ mod tests {
             crv: None,
             x: None,
             y: None,
+            public_key: None,
         }
     }
 

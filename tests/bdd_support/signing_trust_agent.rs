@@ -5,7 +5,10 @@
 //! session token scoped to that context, the key and context reads, and
 //! `keys/sign-jws` and `keys/sign-document` the way the real agent does, so
 //! what the gateway hands out verifies against the key only this mock holds.
-//! Stopping it leaves the gateway with an agent it cannot reach.
+//! Stopping it leaves the gateway with an agent it cannot reach. It can also
+//! hold an ML-DSA-87 token key, named as a verification method of a
+//! `did:webvh` the way a trust agent names such keys, and signing
+//! `keys/sign-jws` with `alg: ML-DSA-87`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,6 +32,46 @@ struct Agent {
     signing: SigningKey,
     public_multibase: String,
     older_release: AtomicBool,
+    ml_dsa_token_key: Option<MlDsaTokenKey>,
+}
+
+#[derive(Debug)]
+struct MlDsaTokenKey {
+    key_id: String,
+    seed: [u8; 32],
+    public: Vec<u8>,
+}
+
+impl MlDsaTokenKey {
+    fn record(
+        &self,
+        context_id: &str,
+    ) -> Value {
+        let mut multicodec = vec![0x92, 0x24];
+        multicodec.extend_from_slice(&self.public);
+        json!({
+            "keyId": self.key_id, "keyType": "mldsa87", "status": "active",
+            "publicKey": multibase::encode(multibase::Base::Base58Btc, &multicodec), "contextId": context_id,
+        })
+    }
+
+    fn sign_jws(
+        &self,
+        request: &Value,
+    ) -> Value {
+        let mut header = request["header"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        header.insert("alg".to_string(), json!("ML-DSA-87"));
+        let input = format!(
+            "{}.{}",
+            b64(&serde_json::to_vec(&Value::Object(header)).expect("header")),
+            b64(&serde_json::to_vec(&request["payload"]).expect("payload")),
+        );
+        let signature = affinidi_crypto::ml_dsa::sign_ml_dsa_87(&self.seed, input.as_bytes()).expect("ML-DSA-87 sign");
+        json!({ "jws": format!("{input}.{}", b64(&signature)), "alg": "ML-DSA-87", "keyId": self.key_id })
+    }
 }
 
 impl Agent {
@@ -207,7 +250,26 @@ async fn trust_tasks(
         {
             return older_release_refusal(task);
         }
-        return answer(json!({ "keys": [agent.key_record()] }));
+        let mut keys = vec![agent.key_record()];
+        keys.extend(
+            agent
+                .ml_dsa_token_key
+                .iter()
+                .map(|key| key.record(&agent.context_id)),
+        );
+        return answer(json!({ "keys": keys }));
+    }
+    if let Some(key) = agent
+        .ml_dsa_token_key
+        .as_ref()
+        .filter(|key| request["keyId"] == key.key_id)
+    {
+        if task.contains("keys/show") {
+            return answer(json!({ "key": key.record(&agent.context_id) }));
+        }
+        if task.contains("keys/sign-jws") {
+            return answer(key.sign_jws(request));
+        }
     }
     if task.contains("keys/show") && request["keyId"] == agent.key_id {
         return answer(json!({ "key": agent.key_record() }));
@@ -226,6 +288,35 @@ impl SigningTrustAgent {
         context_id: &str,
         key_id: &str,
     ) -> Self {
+        Self::spawn(context_id, key_id, None).await
+    }
+
+    /// An agent whose context also holds an ML-DSA-87 token key, the method
+    /// `#key-0` of a `did:webvh`; [`Self::key_id`] names that key.
+    pub async fn start_with_ml_dsa_87_token_key(context_id: &str) -> Self {
+        let did = format!("did:webvh:QmMockTrustAgentScid:trust-agent.example.com:{context_id}");
+        let mut seed = [0u8; 32];
+        seed.copy_from_slice(
+            &uuid::Uuid::new_v4()
+                .as_bytes()
+                .repeat(2),
+        );
+        let public = affinidi_crypto::ml_dsa::generate_ml_dsa_87(Some(&seed))
+            .public_bytes
+            .clone();
+        let key = MlDsaTokenKey {
+            key_id: format!("{did}#key-0"),
+            seed,
+            public,
+        };
+        Self::spawn(context_id, &format!("{context_id}-ed25519"), Some(key)).await
+    }
+
+    async fn spawn(
+        context_id: &str,
+        key_id: &str,
+        ml_dsa_token_key: Option<MlDsaTokenKey>,
+    ) -> Self {
         let mut seed = [0u8; 32];
         seed[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
         seed[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
@@ -242,6 +333,7 @@ impl SigningTrustAgent {
             public_multibase: multibase::encode(multibase::Base::Base58Btc, &multicodec),
             signing,
             older_release: AtomicBool::new(false),
+            ml_dsa_token_key,
         });
         let app = Router::new()
             .route("/health", get(health))
@@ -278,8 +370,36 @@ impl SigningTrustAgent {
         &self.agent.context_id
     }
 
+    /// The key that signs tokens: the ML-DSA-87 one when the agent holds it.
     pub fn key_id(&self) -> &str {
-        &self.agent.key_id
+        self.agent
+            .ml_dsa_token_key
+            .as_ref()
+            .map_or(&self.agent.key_id, |key| &key.key_id)
+    }
+
+    /// The raw public key of the ML-DSA-87 token key.
+    pub fn ml_dsa_87_public_key(&self) -> &[u8] {
+        &self
+            .agent
+            .ml_dsa_token_key
+            .as_ref()
+            .expect("the agent holds an ML-DSA-87 token key")
+            .public
+    }
+
+    /// Whether a compact JWS was signed by the ML-DSA-87 token key.
+    pub fn signed_ml_dsa_87_jws(
+        &self,
+        jws: &str,
+    ) -> bool {
+        let Some((input, signature)) = jws.rsplit_once('.') else {
+            return false;
+        };
+        let Ok(signature) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(signature) else {
+            return false;
+        };
+        affinidi_crypto::ml_dsa::verify_ml_dsa_87(self.ml_dsa_87_public_key(), input.as_bytes(), &signature).is_ok()
     }
 
     /// The DID the context signs as: the `did:key` of the key it holds.

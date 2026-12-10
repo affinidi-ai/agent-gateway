@@ -11,7 +11,7 @@ const CONNECTION: &str = "Signing trust agent";
 const AGENT_IDENTITY_CREDENTIAL_URI: &str = "https://fabric.affinidi.io/extensions/agent-identity-credential/v1";
 const AGENT_IDENTITY_BINDING_URI: &str = "https://fabric.affinidi.io/extensions/agent-identity-binding/v1";
 
-fn agent(world: &SurfaceWorld) -> &SigningTrustAgent {
+pub(crate) fn agent(world: &SurfaceWorld) -> &SigningTrustAgent {
     world
         .signing_trust_agent
         .as_ref()
@@ -35,7 +35,7 @@ fn decode_segment(segment: &str) -> Value {
     serde_json::from_slice(&bytes).expect("a JSON JWT segment")
 }
 
-fn jwt_parts(jwt: &str) -> (Value, Value) {
+pub(crate) fn jwt_parts(jwt: &str) -> (Value, Value) {
     let parts: Vec<&str> = jwt.split('.').collect();
     assert_eq!(parts.len(), 3, "not a compact JWT: {jwt}");
     (decode_segment(parts[0]), decode_segment(parts[1]))
@@ -88,15 +88,34 @@ async fn operator_has_connected_a_signing_trust_agent(
 ) {
     crate::steps::when::ensure_gateway_running(world).await;
     let agent = SigningTrustAgent::start(&context_id, &key_id).await;
-    let body = json!({
-        "name": CONNECTION,
-        "enabled": true,
-        "transport": "https",
-        "endpoint": agent.url,
-        "vta_did": agent.context_did(),
-        "default_context_id": context_id,
-        "control_identity": "did_key",
+    let control = json!({ "control_identity": "did_key", "control_key_algorithm": "ed25519" });
+    connect_signing_trust_agent(world, agent, control).await;
+}
+
+/// Add, pair and verify a connection to `agent`, which signs from then on,
+/// with the control identity and key algorithm `control` names.
+pub(crate) async fn connect_signing_trust_agent(
+    world: &mut SurfaceWorld,
+    agent: SigningTrustAgent,
+    control: Value,
+) {
+    let context_id = agent.context_id().to_string();
+    let mut body = json!({
+    "name": CONNECTION,
+    "enabled": true,
+    "transport": "https",
+    "endpoint": agent.url,
+    "vta_did": agent.context_did(),
+    "default_context_id": context_id,
     });
+    body.as_object_mut()
+        .expect("an object")
+        .extend(
+            control
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+        );
     let created = send(world, Method::POST, "/v1/vta/connections", Some(&body)).await;
     assert_eq!(created.status, 201, "creating the connection: {}", created.body);
     let id = created.body["id"]
@@ -219,7 +238,7 @@ async fn verifier_reads_published_token_keys(world: &mut SurfaceWorld) {
     });
 }
 
-fn issued_token(world: &SurfaceWorld) -> String {
+pub(crate) fn issued_token(world: &SurfaceWorld) -> String {
     let body = &world
         .caller_response
         .as_ref()

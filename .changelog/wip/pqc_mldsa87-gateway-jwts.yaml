@@ -1,0 +1,20 @@
+branch: pqc/mldsa87-gateway-jwts
+changes:
+  added:
+    - timestamp: '2026-12-10T23:30:00Z'
+      title: ⭐ Issue and check ML-DSA-87 tokens through a trust agent
+      description: >-
+        A trust agent key that is ML-DSA-87 now signs the gateway's access tokens, ID-JAGs,
+        MCP access tokens and payment receipts with alg ML-DSA-87 (RFC 9964), on a connection
+        whose control_key_algorithm is mldsa87; one set to ed25519 refuses the key and keeps
+        every token EdDSA. Such a key must
+        be a did:webvh verification method, so tokens carry that short id as kid and the
+        did:webvh as iss instead of a 3.5 KB did:key; a token is about 7 KB and fits the 16 KiB
+        header limits. The JWKS publishes the key as an AKP JWK, and the gateway's own token
+        checks accept exactly the algorithm of the key a token names, refusing none, another
+        algorithm or a forged signature.
+  changed: []
+  fixed: []
+  removed: []
+  security: []
+  breaking: []

@@ -793,6 +793,7 @@ dependencies = [
 name = "agent-gateway"
 version = "1.0.11"
 dependencies = [
+ "affinidi-crypto 0.5.1",
  "affinidi-data-integrity 0.10.1",
  "affinidi-did-authentication",
  "affinidi-did-common 0.4.10",

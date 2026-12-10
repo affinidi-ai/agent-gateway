@@ -135,6 +135,8 @@ affinidi-did-common = "0.4.10"
 # every other suite — see `src/identity/ssi/di_jcs.rs`. The same version as
 # `didwebvh-rs` and `trust-tasks-proof` use, so their `Signer` is this one.
 affinidi-data-integrity = { version = "0.10.0", features = ["ml-dsa"] }
+# Verifies ML-DSA-87 JWS signatures; the copy `affinidi-data-integrity` uses.
+affinidi-crypto = { version = "0.5.1", features = ["ml-dsa"] }
 # Supplies the `KeyType` that `affinidi-data-integrity`'s resolver trait returns.
 # Must track the version *that* crate uses (0.7.x). Stored secrets are the 0.5
 # `Secret` from `affinidi-tdk-common` (`did-peer` pulls a 0.4 too), so

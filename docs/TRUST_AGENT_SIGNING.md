@@ -127,7 +127,7 @@ DID.
 
 | Artifact | Issuer when a trust agent signs |
 | --- | --- |
-| STS access token, ID-JAG, MCP access token, payment receipt (`keys/sign-jws/0.1`) | `iss` is the `did:key` of the trust agent key that signed; `kid` is that key's record id; `alg` is set by the trust agent from the key record |
+| STS access token, ID-JAG, MCP access token, payment receipt (`keys/sign-jws/0.1`) | `iss` is the `did:key` of the trust agent key that signed, or for an ML-DSA-87 key the `did:webvh` the key is a verification method of (see [ML-DSA-87 token keys](#ml-dsa-87-token-keys)); `kid` is that key's record id; `alg` is set by the trust agent from the key record |
 | Agent identity credential, presentation, issuer attestation (`keys/sign-document/0.1`) | The DID of the context it was signed in: a `did:key` or a `did:webvh` (see [Context DIDs](#context-dids)) |
 
 A `did:key` is the public key written as a DID: it resolves with no hosting, nobody can repoint
@@ -164,6 +164,44 @@ peer that should accept it, add the context's DID to that connection with
 `POST /v1/gateways/{id}/trusted-issuers` (see
 [Peer issuer DIDs](FABRIC.md#peer-issuer-dids)).
 
+### ML-DSA-87 token keys
+
+A token key's type decides the algorithm of every token it signs (RFC 9964): an Ed25519 key signs
+`EdDSA`, an ML-DSA-87 key (`mldsa87`) signs `ML-DSA-87`. ML-DSA-87 tokens follow the same
+setting as the control key, `control_key_algorithm` (see
+[Control key algorithm](#control-key-algorithm)): a connection, or the `[vta]` block, whose control
+key is ML-DSA-87 signs tokens with an ML-DSA-87 key it names; one whose control key is Ed25519
+refuses such a key (it neither signs with it nor publishes it) and keeps every token `EdDSA`.
+
+An ML-DSA-87 `did:key` is about 3.5 KB, so the issuer would not fit a token. An ML-DSA-87 token key
+must therefore be a verification method of a `did:webvh`, which is how the trust agent names such
+a key (`{did}#key-N`): tokens carry `kid: {did}#key-N` and `iss: {did}`, never an embedded key, and
+a key with any other id refuses to sign. The DID's log must list the key for a verifier that
+resolves `iss`; the gateway does not resolve it.
+
+A connection's **Provision a signing key** still mints an Ed25519 key, since a key created alone
+is not a method of any `did:webvh`. Name an ML-DSA-87 key the trust agent holds in a `did:webvh`
+instead, by its `key_id`, with **Rotate** (`POST /v1/vta/connections/{id}/rotate`; given its
+`public_key`, the trust agent first signs with the key under it) or in a `signing` block.
+
+`/oauth2/jwks.json` publishes the key as an `AKP` JWK (`kty`, `alg: ML-DSA-87`, `pub`). The
+gateway's own checks (token exchange and ID-JAG redemption, the MCP Resource Server) accept
+exactly the algorithm of the key a token's `kid` selects: a token whose header names another
+algorithm, `none`, or a signature the key does not verify is refused.
+
+An ML-DSA-87 signature is 4,627 bytes, so a token is about 7 KB. Each kind of token fits where it
+travels:
+
+| Token | Where it travels | ML-DSA-87 |
+| --- | --- | --- |
+| STS access token | Token endpoint response body; then an `Authorization` header to the resource | Yes. About 7 KB of the 16 KiB MCP header limit; a proxy with an 8 KB header line (nginx `large_client_header_buffers` default) leaves under 1 KB for the rest |
+| MCP access token (`at+jwt`) | `Authorization` header to the gateway's MCP Resource Server, which takes tokens up to 16 KiB | Yes, with the same proxy caveat |
+| ID-JAG | Token endpoint response and the `jwt-bearer` form body | Yes |
+| Payment receipt | Stays in the VP Audit Log; only its fingerprint leaves | Yes |
+
+Two ML-DSA-87 tokens in one request's headers take about 14 KB of the 16 KiB default
+(`[mcp_http] max_header_bytes`); raise it where that happens.
+
 ## How the gateway signs through a trust agent
 
 Every Trust Task the gateway sends on the signing path is DI-signed by its control key, because
@@ -171,7 +209,7 @@ Every Trust Task the gateway sends on the signing path is DI-signed by its contr
 the proof says this request came from the key behind it.
 
 **Tokens** (`keys/sign-jws/0.1`). The gateway sends `keyId`, a header of `typ` and `kid` only,
-and the payload; it never sends `alg`, and the task refuses `alg`, `crit`, `b64`, `jwk`, `jku`
+and the payload; it never sends `alg`, which the trust agent sets from the key, and the task refuses `alg`, `crit`, `b64`, `jwk`, `jku`
 and `x5u` in the header. The trust agent echoes the `alg` and `keyId` it signed with, and both
 are checked against what was requested before the signature is attributed: a mismatch is
 refused. The payload is JCS-canonicalised by the trust agent, so the returned `jws` is used as

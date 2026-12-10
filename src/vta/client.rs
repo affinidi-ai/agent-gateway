@@ -141,6 +141,13 @@ impl VtaRestClient {
         (guard.0, Arc::clone(&guard.1))
     }
 
+    /// The algorithm of the control key this client currently signs in with.
+    pub fn control_key_algorithm(&self) -> crate::config::vta::ControlKeyAlgorithm {
+        self.current_control()
+            .1
+            .algorithm()
+    }
+
     /// The DID this client currently authenticates as.
     pub fn control_did(&self) -> String {
         self.current_control()

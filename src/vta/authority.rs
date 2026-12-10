@@ -33,11 +33,97 @@ const TASK_KEYS_SIGN_JWS: &str = "https://trusttasks.org/spec/keys/sign-jws/0.1"
 /// `keys/show/0.1` — read a key record (public key only; no secret material).
 const TASK_KEYS_SHOW: &str = "https://trusttasks.org/spec/keys/show/0.1";
 
-/// The JOSE algorithm the gateway's Ed25519 VTA key signs with. The VTA sets
-/// `alg` from the key record and echoes it; the gateway checks the returned
-/// value against this so a signature it is about to attribute to its own issuer
-/// DID cannot have been made under a different algorithm.
-const SIGNING_ALGORITHM: &str = "EdDSA";
+/// The public half of a token-signing key, read from the multibase public key
+/// the trust agent records: Ed25519 (`EdDSA`) or ML-DSA-87 (`ML-DSA-87`, RFC
+/// 9964). The trust agent sets `alg` from the key record, so the key alone
+/// decides the one algorithm a token it signs may name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TokenKey {
+    Ed25519([u8; 32]),
+    MlDsa87(Vec<u8>),
+}
+
+impl TokenKey {
+    fn from_multibase(public_key_mb: &str) -> Result<Self, VtaError> {
+        let (_base, bytes) = multibase::decode(public_key_mb)
+            .map_err(|e| VtaError::Protocol(format!("VTA public key is not multibase: {e}")))?;
+        if let Some(key) = bytes.strip_prefix(&[0xed, 0x01]) {
+            return key
+                .try_into()
+                .map(Self::Ed25519)
+                .map_err(|_| VtaError::Protocol("VTA signing key is not a 32-byte ed25519 key".to_string()));
+        }
+        match bytes.strip_prefix(&crate::jwt_bearer::ml_dsa::MULTICODEC) {
+            Some(key) if key.len() == crate::jwt_bearer::ml_dsa::PUBLIC_KEY_LEN => Ok(Self::MlDsa87(key.to_vec())),
+            _ => Err(VtaError::Protocol("VTA signing key is neither an ed25519 nor an ML-DSA-87 key".to_string())),
+        }
+    }
+
+    fn alg(&self) -> &'static str {
+        match self {
+            Self::Ed25519(_) => "EdDSA",
+            Self::MlDsa87(_) => crate::jwt_bearer::ml_dsa::ALG,
+        }
+    }
+
+    /// The verification JWK the OAuth JWKS endpoint serves for this key.
+    fn jwk(
+        &self,
+        kid: &str,
+    ) -> Value {
+        match self {
+            Self::Ed25519(key) => json!({
+                "kty": "OKP",
+                "crv": "Ed25519",
+                "x": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key),
+                "use": "sig",
+                "alg": "EdDSA",
+                "kid": kid,
+            }),
+            Self::MlDsa87(key) => crate::jwt_bearer::ml_dsa::public_jwk(key, kid),
+        }
+    }
+
+    fn verifies(
+        &self,
+        signing_input: &[u8],
+        signature: &[u8],
+    ) -> bool {
+        match self {
+            Self::Ed25519(key) => {
+                use ed25519_dalek::Verifier as _;
+                let Ok(key) = ed25519_dalek::VerifyingKey::from_bytes(key) else {
+                    return false;
+                };
+                ed25519_dalek::Signature::from_slice(signature).is_ok_and(|signature| {
+                    key.verify(signing_input, &signature)
+                        .is_ok()
+                })
+            }
+            Self::MlDsa87(key) => crate::jwt_bearer::ml_dsa::verifies(key, signing_input, signature),
+        }
+    }
+}
+
+/// The issuer DID tokens signed by `key_id` claim. An Ed25519 key claims its
+/// own `did:key`. An ML-DSA-87 `did:key` is about 3.5 KB, too long for a token,
+/// so an ML-DSA-87 key must be a `did:webvh` verification method
+/// (`{did}#key-N`, the id the trust agent gives such a key) and claims that DID.
+fn token_issuer_did(
+    key_id: &str,
+    public_key_mb: &str,
+) -> Result<String, VtaError> {
+    match TokenKey::from_multibase(public_key_mb)? {
+        TokenKey::Ed25519(_) => Ok(format!("did:key:{public_key_mb}")),
+        TokenKey::MlDsa87(_) => match key_id.split_once('#') {
+            Some((did, fragment)) if did.starts_with("did:webvh:") && !fragment.is_empty() => Ok(did.to_string()),
+            _ => Err(VtaError::Config(format!(
+                "ML-DSA-87 signing key `{key_id}` is not a did:webvh verification method (`did:webvh:…#key-N`); \
+                 tokens it signs need a short did:webvh issuer and kid"
+            ))),
+        },
+    }
+}
 
 /// The `keys/sign-jws` result body. Deserializing into a typed struct (rather
 /// than a free `Value`) makes the client unwrap the VTA's `#response`
@@ -72,9 +158,9 @@ struct KeyPublic {
 /// [`CredentialAuthority`] backed by a VTA.
 pub struct VtaCredentialAuthority {
     client: Arc<VtaRestClient>,
-    /// The `iss` the tokens claim is the `did:key` of the signing key itself,
-    /// derived from its public half (see [`Self::issuer_did`]). Cached once
-    /// resolved: a key's public half cannot change.
+    /// The `iss` the tokens claim, derived from the signing key (see
+    /// [`Self::issuer_did`]). Cached once resolved: a key's public half cannot
+    /// change.
     issuer_did_cache: RwLock<Option<String>>,
     /// The pinned VTA key record id that signs the gateway's tokens. The
     /// gateway names the key; the VTA holds it.
@@ -97,7 +183,8 @@ pub struct VtaCredentialAuthority {
     /// **verification stays a local public-key operation**.
     jwks_cache: RwLock<Option<Value>>,
     /// The signing key's public key read from the agent, so each returned
-    /// token is verified locally without asking again.
+    /// token is verified locally without asking again. Checked by
+    /// [`Self::token_key`] wherever it is read.
     public_key_cache: RwLock<Option<String>>,
     /// Optional, bounded, non-blocking audit sink for signing events.
     audit: Option<VtaAuditSink>,
@@ -172,10 +259,33 @@ impl VtaCredentialAuthority {
         self
     }
 
-    /// The signing key's multibase public key (`z6Mk…`), which is also the
-    /// method-specific id of its `did:key`. From the operator-supplied value
-    /// when present, else from the VTA via `keys/show`. Checked to be an
-    /// Ed25519 key before a DID is built from it.
+    /// The signing key's public half, refused when it is ML-DSA-87 and the
+    /// connection was not set up for ML-DSA-87: its control key, the one
+    /// `control_key_algorithm` chose, is not ML-DSA-87. EdDSA stays the
+    /// algorithm of every token until an operator opts in.
+    fn token_key(
+        &self,
+        public_key_mb: &str,
+    ) -> Result<TokenKey, VtaError> {
+        let key = TokenKey::from_multibase(public_key_mb)?;
+        if matches!(key, TokenKey::MlDsa87(_))
+            && self
+                .client
+                .control_key_algorithm()
+                != crate::config::vta::ControlKeyAlgorithm::MlDsa87
+        {
+            return Err(VtaError::Config(format!(
+                "signing key `{}` is ML-DSA-87, but this trust agent connection's control_key_algorithm is not \
+                 \"mldsa87\"; ML-DSA-87 tokens are issued only after opting in with it",
+                self.signing_key_id
+            )));
+        }
+        Ok(key)
+    }
+
+    /// The signing key's multibase public key (`z6Mk…` for Ed25519): the
+    /// operator-supplied value when present, else from the VTA via
+    /// `keys/show`. Checked by [`Self::token_key`] before a DID is built from it.
     async fn signing_key_public_multibase(&self) -> Result<String, VtaError> {
         let public_key = match &self.signing_key_public {
             Some(public_key) => public_key.clone(),
@@ -195,7 +305,7 @@ impl VtaCredentialAuthority {
                 result.key.public_key
             }
         };
-        ed25519_multibase_to_jwk(&public_key, &self.signing_key_id)?;
+        self.token_key(&public_key)?;
         if self
             .signing_key_public
             .is_none()
@@ -220,13 +330,17 @@ impl VtaCredentialAuthority {
         public_key: Option<&str>,
     ) -> Result<Value, VtaError> {
         if let Some(public_key) = public_key {
-            return ed25519_multibase_to_jwk(public_key, key_id);
+            return Ok(self
+                .token_key(public_key)?
+                .jwk(key_id));
         }
         let result: KeyShowResult = self
             .client
             .dispatch(TASK_KEYS_SHOW, json!({ "keyId": key_id }))
             .await?;
-        ed25519_multibase_to_jwk(&result.key.public_key, key_id)
+        Ok(self
+            .token_key(&result.key.public_key)?
+            .jwk(key_id))
     }
 
     /// Sign `claims` as a compact JWS via the VTA's `keys/sign-jws/0.1` task,
@@ -248,6 +362,9 @@ impl VtaCredentialAuthority {
         // asked to sign, so the limit bounds signatures rather than merely
         // reporting on them.
         self.quota.claim()?;
+        let public_key = self
+            .signing_key_public_multibase()
+            .await?;
         let request = json!({
             "keyId": self.signing_key_id,
             "header": { "typ": typ, "kid": self.signing_key_id },
@@ -256,9 +373,6 @@ impl VtaCredentialAuthority {
         let response: SignJwsResult = self
             .client
             .dispatch_signed(TASK_KEYS_SIGN_JWS, request)
-            .await?;
-        let public_key = self
-            .signing_key_public_multibase()
             .await?;
         verify_returned_token(
             &ReturnedToken {
@@ -328,10 +442,10 @@ pub(crate) struct ReturnedToken<'a> {
 }
 
 /// The one check every token a trust agent returns passes before it is
-/// published: it names the key `key_id` asked for under the gateway's
-/// algorithm, its protected header names `kid`, that algorithm and `typ`, its
-/// payload is `claims`, and `public_key` (the key's Ed25519 multibase public
-/// key) verifies its signature. Anything else is a contract or configuration
+/// published: it names the key `key_id` asked for under the algorithm of that
+/// key, its protected header names `kid`, that algorithm and `typ`, its
+/// payload is `claims`, and `public_key` (the key's multibase public key)
+/// verifies its signature. Anything else is a contract or configuration
 /// fault, never a token to sign on.
 pub(crate) fn verify_returned_token(
     returned: &ReturnedToken<'_>,
@@ -350,22 +464,25 @@ pub(crate) fn verify_returned_token(
             returned.key_id
         )));
     }
-    if returned.alg != SIGNING_ALGORITHM {
+    let key = TokenKey::from_multibase(public_key)?;
+    if returned.alg != key.alg() {
         return Err(VtaError::Protocol(format!(
-            "keys/sign-jws signed with `{}`; the key uses `{SIGNING_ALGORITHM}`",
-            returned.alg
+            "keys/sign-jws signed with `{}`; the key uses `{}`",
+            returned.alg,
+            key.alg()
         )));
     }
-    check_returned_jws(returned.jws, kid, typ, claims)?;
-    verify_jws_signature(returned.jws, public_key)
+    check_returned_jws(returned.jws, kid, key.alg(), typ, claims)?;
+    verify_jws_signature(returned.jws, &key)
 }
 
 /// Checks that the compact `jws` an agent returned is the token asked for: its
-/// protected header names `key_id`, the gateway's algorithm and `typ`, and its
+/// protected header names `key_id`, the key's algorithm `alg` and `typ`, and its
 /// payload is `claims`. Other header fields the agent adds are allowed.
 fn check_returned_jws(
     jws: &str,
     key_id: &str,
+    alg: &str,
     typ: &str,
     claims: &Value,
 ) -> Result<(), VtaError> {
@@ -381,7 +498,7 @@ fn check_returned_jws(
         return Err(VtaError::Protocol("keys/sign-jws returned a JWS that is not compact".to_string()));
     };
     let header = decode(header, "header")?;
-    for (field, expected) in [("kid", key_id), ("alg", SIGNING_ALGORITHM), ("typ", typ)] {
+    for (field, expected) in [("kid", key_id), ("alg", alg), ("typ", typ)] {
         if header
             .get(field)
             .and_then(Value::as_str)
@@ -400,71 +517,37 @@ fn check_returned_jws(
     Ok(())
 }
 
-/// Checks that the compact `jws` carries a signature the Ed25519 multibase
-/// public key `public_key_mb` verifies.
+/// Checks that the compact `jws` carries a signature `key` verifies.
 fn verify_jws_signature(
     jws: &str,
-    public_key_mb: &str,
+    key: &TokenKey,
 ) -> Result<(), VtaError> {
-    use ed25519_dalek::Verifier as _;
     let (signing_input, signature) = jws
         .rsplit_once('.')
         .ok_or_else(|| VtaError::Protocol("keys/sign-jws returned a JWS that is not compact".to_string()))?;
-    let (_base, bytes) = multibase::decode(public_key_mb)
-        .map_err(|e| VtaError::Protocol(format!("VTA public key is not multibase: {e}")))?;
-    let key_bytes: [u8; 32] = match bytes.as_slice() {
-        [0xed, 0x01, key @ ..] if key.len() >= 32 => key[..32]
-            .try_into()
-            .map_err(|_| VtaError::Protocol("VTA signing key is not an ed25519 multibase key".to_string()))?,
-        _ => return Err(VtaError::Protocol("VTA signing key is not an ed25519 multibase key".to_string())),
-    };
-    let key = ed25519_dalek::VerifyingKey::from_bytes(&key_bytes)
-        .map_err(|e| VtaError::Protocol(format!("VTA signing key is not a valid ed25519 key: {e}")))?;
     let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(signature)
-        .ok()
-        .and_then(|bytes| ed25519_dalek::Signature::from_slice(&bytes).ok())
-        .ok_or_else(|| VtaError::Protocol("keys/sign-jws returned a JWS without an ed25519 signature".to_string()))?;
-    key.verify(signing_input.as_bytes(), &signature)
-        .map_err(|_| {
-            VtaError::Protocol(
-                "keys/sign-jws returned a signature the recorded public key does not verify; the key id and public \
-                 key recorded for this connection are not the same key"
-                    .to_string(),
-            )
-        })
-}
-
-/// Convert an Ed25519 multibase public key (as the VTA records it, `z`-prefixed
-/// `0xed01 ++ pubkey`) into a verification JWK the OAuth JWKS endpoint serves.
-fn ed25519_multibase_to_jwk(
-    public_key_mb: &str,
-    kid: &str,
-) -> Result<Value, VtaError> {
-    let (_base, bytes) = multibase::decode(public_key_mb)
-        .map_err(|e| VtaError::Protocol(format!("VTA public key is not multibase: {e}")))?;
-    if bytes.len() < 34 || bytes[0] != 0xed || bytes[1] != 0x01 {
-        return Err(VtaError::Protocol("VTA signing key is not an ed25519 multibase key".to_string()));
+        .map_err(|_| VtaError::Protocol("keys/sign-jws returned a JWS whose signature is not base64url".to_string()))?;
+    if key.verifies(signing_input.as_bytes(), &signature) {
+        return Ok(());
     }
-    let x = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&bytes[2..34]);
-    Ok(json!({
-        "kty": "OKP",
-        "crv": "Ed25519",
-        "x": x,
-        "use": "sig",
-        "alg": "EdDSA",
-        "kid": kid,
-    }))
+    Err(VtaError::Protocol(
+        "keys/sign-jws returned a signature the recorded public key does not verify; the key id and public \
+         key recorded for this connection are not the same key"
+            .to_string(),
+    ))
 }
 
 #[async_trait]
 impl CredentialAuthority for VtaCredentialAuthority {
-    /// The `did:key` of the key that signs, so the claimed issuer is
-    /// self-certifying: its document is the signing key and nothing else, a
-    /// verifier resolves it with no hosting and no registry, and nobody — least
-    /// of all a compromised gateway, which holds no signing key — can point it
-    /// at another key. It is also unique to the key, so two gateways sharing a
-    /// VTA never claim the same issuer.
+    /// For an Ed25519 key, the `did:key` of the key that signs, so the claimed
+    /// issuer is self-certifying: its document is the signing key and nothing
+    /// else, a verifier resolves it with no hosting and no registry, and nobody
+    /// — least of all a compromised gateway, which holds no signing key — can
+    /// point it at another key. It is also unique to the key, so two gateways
+    /// sharing a VTA never claim the same issuer. For an ML-DSA-87 key, the
+    /// `did:webvh` whose verification method the key is (see
+    /// [`token_issuer_did`]).
     async fn issuer_did(&self) -> Result<String> {
         if let Some(did) = self
             .issuer_did_cache
@@ -477,7 +560,7 @@ impl CredentialAuthority for VtaCredentialAuthority {
         let public_key = self
             .signing_key_public_multibase()
             .await?;
-        let did = format!("did:key:{public_key}");
+        let did = token_issuer_did(&self.signing_key_id, &public_key)?;
         *self
             .issuer_did_cache
             .write()
@@ -1425,5 +1508,157 @@ mod live_tests {
             .verify(message, sig)
             .map_err(|_| anyhow::anyhow!("inbound assertion failed verification; refusing to sign"))?;
         auth.sign_token(claims).await
+    }
+}
+
+#[cfg(test)]
+mod ml_dsa_87_tests {
+    use super::*;
+    use crate::jwt_bearer::ml_dsa::test_key::{key, sign};
+
+    const DID: &str = "did:webvh:QmScid:gateway.example.com:vta-issuer:orders";
+
+    fn kid() -> String {
+        format!("{DID}#key-0")
+    }
+
+    fn multibase_of(public: &[u8]) -> String {
+        let mut prefixed = crate::jwt_bearer::ml_dsa::MULTICODEC.to_vec();
+        prefixed.extend_from_slice(public);
+        multibase::encode(multibase::Base::Base58Btc, &prefixed)
+    }
+
+    fn returned<'a>(
+        jws: &'a str,
+        key_id: &'a str,
+        alg: &'a str,
+    ) -> ReturnedToken<'a> {
+        ReturnedToken { jws, key_id, alg }
+    }
+
+    #[test]
+    fn test_an_ml_dsa_87_key_claims_its_did_webvh_and_publishes_an_akp_jwk() {
+        let (_, public) = key(21);
+        let mb = multibase_of(&public);
+        assert_eq!(token_issuer_did(&kid(), &mb).expect("a did:webvh method"), DID);
+        let jwk = TokenKey::from_multibase(&mb)
+            .expect("an ML-DSA-87 key")
+            .jwk(&kid());
+        assert_eq!(jwk["kty"], "AKP");
+        assert_eq!(jwk["alg"], "ML-DSA-87");
+        assert_eq!(jwk["kid"], json!(kid()));
+        assert_eq!(
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(jwk["pub"].as_str().unwrap())
+                .unwrap(),
+            public
+        );
+    }
+
+    fn authority_with_control_key(control: crate::vta::control_key::ControlKey) -> VtaCredentialAuthority {
+        let client = Arc::new(
+            VtaRestClient::new(
+                "http://127.0.0.1:1",
+                "did:webvh:vta.example",
+                Arc::new(control),
+                std::time::Duration::from_millis(50),
+                1,
+                None,
+            )
+            .expect("build client"),
+        );
+        let (_, public) = key(21);
+        VtaCredentialAuthority::new(client, kid(), None).with_signing_key_public(Some(multibase_of(&public)))
+    }
+
+    #[tokio::test]
+    async fn test_an_ml_dsa_87_token_key_is_used_only_after_opting_in_with_control_key_algorithm() {
+        use crate::identity::authority::CredentialAuthority;
+        use crate::vta::control_key::ControlKey;
+
+        let opted_in = authority_with_control_key(ControlKey::ml_dsa_87_from_seeds([1u8; 32], [2u8; 32]));
+        assert_eq!(
+            opted_in
+                .issuer_did()
+                .await
+                .expect("an issuer"),
+            DID
+        );
+        let jwks = opted_in
+            .issuer_jwks()
+            .await
+            .expect("a key set");
+        assert_eq!(jwks["keys"][0]["kty"], "AKP");
+
+        let not_opted_in = authority_with_control_key(ControlKey::from_seed([1u8; 32]));
+        let refused = not_opted_in
+            .issuer_did()
+            .await
+            .expect_err("no ML-DSA-87 issuer without opting in");
+        match refused.downcast_ref::<VtaError>() {
+            Some(VtaError::Config(detail)) => assert!(detail.contains("control_key_algorithm"), "{detail}"),
+            other => panic!("Expected a configuration refusal, got {other:?}"),
+        }
+        assert!(
+            not_opted_in
+                .issuer_jwks()
+                .await
+                .is_err(),
+            "nor an ML-DSA-87 key published"
+        );
+        assert!(
+            not_opted_in
+                .sign_token(&json!({ "sub": "a" }))
+                .await
+                .is_err(),
+            "nor a token signed, before the trust agent is asked"
+        );
+    }
+
+    #[test]
+    fn test_an_ml_dsa_87_key_that_is_not_a_did_webvh_method_has_no_issuer() {
+        let (_, public) = key(21);
+        let mb = multibase_of(&public);
+        for key_id in
+            ["gateway-jwt-1", "did:key:z6Mk#z6Mk", "did:webvh:QmScid:example.com#", "did:web:example.com#key-0"]
+        {
+            assert!(matches!(token_issuer_did(key_id, &mb), Err(VtaError::Config(_))), "{key_id}");
+        }
+    }
+
+    #[test]
+    fn test_a_returned_ml_dsa_87_token_is_accepted_under_its_key() {
+        let (seed, public) = key(21);
+        let claims = json!({ "sub": "a" });
+        let jws = sign(&seed, &json!({ "alg": "ML-DSA-87", "typ": "JWT", "kid": kid() }), &claims);
+        verify_returned_token(
+            &returned(&jws, &kid(), "ML-DSA-87"),
+            &kid(),
+            &kid(),
+            "JWT",
+            &claims,
+            &multibase_of(&public),
+        )
+        .expect("the agent's ML-DSA-87 token verifies");
+    }
+
+    #[test]
+    fn test_a_returned_token_under_another_alg_or_key_is_refused() {
+        let (seed, public) = key(21);
+        let (forger, _) = key(22);
+        let claims = json!({ "sub": "a" });
+        let mb = multibase_of(&public);
+        let header = |alg: &str| json!({ "alg": alg, "typ": "JWT", "kid": kid() });
+        let good = sign(&seed, &header("ML-DSA-87"), &claims);
+        let cases = [
+            (good.clone(), "EdDSA"),
+            (sign(&seed, &header("EdDSA"), &claims), "ML-DSA-87"),
+            (sign(&seed, &header("none"), &claims), "ML-DSA-87"),
+            (sign(&forger, &header("ML-DSA-87"), &claims), "ML-DSA-87"),
+        ];
+        for (jws, alg) in cases {
+            let result = verify_returned_token(&returned(&jws, &kid(), alg), &kid(), &kid(), "JWT", &claims, &mb);
+            assert!(matches!(result, Err(VtaError::Protocol(_))), "{alg}: {result:?}");
+        }
     }
 }
