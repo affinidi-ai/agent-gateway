@@ -24,4 +24,11 @@ changes:
         trust registry connection, the gateway read the DID document whole, however large the
         host served it. It now reads at most 256 KiB, within the short request timeout, and
         refuses a larger document.
+    - timestamp: '2026-12-10T14:00:00Z'
+      title: Update lettre and p521 for published advisories
+      description: >-
+        lettre is updated to 0.11.26, fixing the RustSec advisories for SMTP command and header
+        injection, path traversal in FileTransport and quadratic line-ending conversion, and p521
+        to 0.14.1, fixing the advisory for a private key leak through its prehash signing APIs.
+        serde is moved off the yanked 1.0.229.
   breaking: []
