@@ -21,10 +21,11 @@ lets the Gateway *ask* the trust agent to sign.
 There are two ways to replace a control key, one for each kind of ID. Neither is needed for the
 Gateway to sign with its own keys.
 
-A control key is Ed25519 or ML-DSA-87, a post-quantum signature. Every rotation of a key inside a
-`did:webvh` gives it a new ML-DSA-87 key, so rotating is also how an existing Gateway moves to
-ML-DSA-87. ML-DSA-87 is used only behind a `did:webvh`: its public key is too large for a
-`did:key`. A Gateway with no domain to publish a `did:webvh` under keeps its Ed25519 key.
+A control key is Ed25519 or ML-DSA-87, a post-quantum signature. A rotation keeps the algorithm
+(for the `[vta]` block, the configured `control_key_algorithm`) unless it asks for ML-DSA-87, so
+rotating is also how an existing Gateway moves to ML-DSA-87. ML-DSA-87 is used only behind a
+`did:webvh`: its public key is too large for a `did:key`. A Gateway with no domain to publish a
+`did:webvh` under keeps its Ed25519 key.
 
 ## Rotating a `did:key` control key (`acl/swap-key`)
 
@@ -136,17 +137,20 @@ entry is untouched. This is done by hand, from the **Rotate control key** action
 connection's row on Connections → Verifiable Trust Agent (or `POST /v1/vta/connections/{id}/control-key/rotate`).
 There is no schedule for it.
 
-1. The Gateway adds a new ML-DSA-87 key to the published document, beside the old one.
+1. The Gateway adds a new key to the published document, beside the old one: ML-DSA-87 when the
+   rotation asks for it (`{"algorithm": "mldsa87"}`), otherwise one like the old key.
 2. It signs in to the trust agent with the new key, through the connection it already has.
 3. It removes the old key and deletes its secret.
 
-The published document is changed with a separate Ed25519 **update key** that each ML-DSA-87 key
-carries, because a `did:webvh` log can only be signed with Ed25519. After the first rotation to
-ML-DSA-87, the update key is no longer the control key.
+The published document is changed with separate Ed25519 **update keys**, because a `did:webvh`
+log can only be signed with Ed25519. Each change is signed by an update key the previous change
+committed to only by its hash (pre-rotation), and that key is used once, so no public key anyone
+can read today can sign the next change.
 
 The `[vta]` block's own `did:webvh`, published at `/vta-auth/did.jsonl` when its key is kept in a
 file, rotates the same way, from the **Control key** card or `POST /v1/vta/control-key/rotate`, on
-demand or on the `control_key_rotation_days` schedule. If the trust agent refuses the new key, the
+demand or on the `control_key_rotation_days` schedule, to a key of `control_key_algorithm`
+(ML-DSA-87 unless set). If the trust agent refuses the new key, the
 old one is put back at once and stays the only one published. The key file and the published log
 are all the state it needs: if the Gateway stops halfway, the next start keeps whichever key is in
 the file and removes the other from the document. A key from `env://` or one made at each start
@@ -155,8 +159,9 @@ cannot be rotated (there is nowhere to keep the new key), nor can a `did:webvh` 
 
 ### Moving a `did:key` connection to a `did:webvh`
 
-A connection created through the API as a `did:key` moves to a `did:webvh` when it is rotated,
-**still without a new grant**:
+A connection created through the API as a `did:key` moves to a `did:webvh` when it is rotated to
+ML-DSA-87, **still without a new grant** (a rotation that asks for no algorithm is refused, since a
+`did:key` cannot hold an ML-DSA-87 key):
 
 1. The Gateway publishes a `did:webvh` for the connection with the current Ed25519 key as
    `#key-1` and a new ML-DSA-87 key as `#key-2`.
@@ -166,8 +171,11 @@ A connection created through the API as a `did:key` moves to a `did:webvh` when 
 3. It signs in with `#key-2`, then removes `#key-1` from the document.
 
 If the trust agent refuses to move the entry, the Gateway takes the `did:webvh` down and the
-connection keeps working as its `did:key`. If the answer is lost, the next attempt signs in as the
-`did:webvh` to find out whether the entry moved, and carries on or undoes the move accordingly.
+connection keeps working as its `did:key`. If the answer is lost, the Gateway signs in as the
+`did:key`: if that works, the entry did not move and the move is undone. If not, it signs in as the
+`did:webvh`: if that works, the move carries on. If neither works yet (the trust agent may not
+read the new `did:webvh` yet), it keeps the `did:webvh` published and asks again for a while,
+then waits for the next rotate request or restart, saying why on the connection.
 
 Normally this takes a few seconds and signing carries on throughout. If the trust agent refuses the
 new key, the Gateway keeps trying for a while (`[vta] connection_key_switch_timeout_secs`, 330

@@ -797,7 +797,14 @@ pub async fn create_connection(
 }
 
 /// A stored connection as the API shows it.
-fn present(mut connection: VtaConnection) -> VtaConnection {
+fn present(
+    mut connection: VtaConnection,
+    can_publish: bool,
+) -> VtaConnection {
+    connection
+        .control_key_state
+        .pqc_rotation_available =
+        Some(crate::vta::connection_key_rotation::pqc_rotation_available(&connection, can_publish));
     // A rotation under way names the secrets-store entries of both keys; what
     // the page needs is the phase and the times.
     if let Some(rotation) = connection
@@ -811,6 +818,39 @@ fn present(mut connection: VtaConnection) -> VtaConnection {
             .clear();
     }
     connection
+}
+
+/// Body of a control-key rotation request. Every field is optional, and so is
+/// the body.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RotateControlKeyRequest {
+    /// The algorithm of the new key: `ed25519` or `mldsa87`. Absent keeps the
+    /// configured one.
+    #[serde(default)]
+    pub algorithm: Option<crate::config::vta::ControlKeyAlgorithm>,
+}
+
+/// The algorithm a rotation request names: none for an empty body, `400` for
+/// one that does not parse.
+fn requested_algorithm(
+    body: &[u8]
+) -> Result<Option<crate::config::vta::ControlKeyAlgorithm>, axum::response::Response> {
+    if body
+        .iter()
+        .all(u8::is_ascii_whitespace)
+    {
+        return Ok(None);
+    }
+    serde_json::from_slice::<RotateControlKeyRequest>(body)
+        .map(|request| request.algorithm)
+        .map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                ErrorBody::json("the body may only name an algorithm: {\"algorithm\": \"ed25519\" | \"mldsa87\"}"),
+            )
+                .into_response()
+        })
 }
 
 /// `GET /v1/vta/connections` — list connections.
@@ -838,9 +878,10 @@ pub async fn list_connections(
     match state.store.list().await {
         Ok(mut connections) => {
             connections.retain(|connection| connection_allowed(connection, &context, &scope));
+            let can_publish = state.key_rotator.is_some();
             let connections: Vec<VtaConnection> = connections
                 .into_iter()
-                .map(present)
+                .map(|connection| present(connection, can_publish))
                 .collect();
             (StatusCode::OK, Json(connections)).into_response()
         }
@@ -876,7 +917,7 @@ pub async fn get_connection(
     }
     match state.store.get(&id).await {
         Ok(Some(connection)) if connection_allowed(&connection, &context, &scope) => {
-            (StatusCode::OK, Json(present(connection))).into_response()
+            (StatusCode::OK, Json(present(connection, state.key_rotator.is_some()))).into_response()
         }
         Ok(_) => not_found().into_response(),
         Err(e) => {
@@ -1972,6 +2013,7 @@ pub async fn rotate_control_key(
     Extension(rbac_config): Extension<Arc<RbacConfig>>,
     pat: Option<Extension<PatContext>>,
     context: Option<Extension<PatTenantContext>>,
+    body: axum::body::Bytes,
 ) -> axum::response::Response {
     if let Err(e) = require_permission(
         &user_id,
@@ -1992,8 +2034,13 @@ pub async fn rotate_control_key(
         )
             .into_response();
     }
+    let algorithm = match requested_algorithm(&body) {
+        Ok(algorithm) => algorithm,
+        Err(refused) => return refused,
+    };
     let result =
-        crate::vta::control_key_live::rotate_now(crate::vta::control_key_live::Trigger::Api, Some(&user_id)).await;
+        crate::vta::control_key_live::rotate_now(crate::vta::control_key_live::Trigger::Api, Some(&user_id), algorithm)
+            .await;
     match &result {
         Ok(report) => security_records::control_key_rotated(
             security_records::actor(),
@@ -2056,6 +2103,7 @@ fn rotation_start_refusal(error: crate::vta::connection_key_rotation::StartError
                 .to_string(),
         ),
         E::NotUsable(reason) => (StatusCode::CONFLICT, format!("{reason}; connect it before rotating its key")),
+        E::Unsupported(reason) => (StatusCode::CONFLICT, reason),
         E::InProgress(view) => return (StatusCode::CONFLICT, Json(*view)).into_response(),
         E::Busy => (StatusCode::CONFLICT, "this connection is being worked on right now".to_string()),
         E::Failed(e) => {
@@ -2067,9 +2115,11 @@ fn rotation_start_refusal(error: crate::vta::connection_key_rotation::StartError
 }
 
 /// `POST /v1/vta/connections/{id}/control-key/rotate` — replace the key the
-/// gateway signs in to a connection with by a new ML-DSA-87 key, keeping the
-/// connection's `did:webvh`, so nothing changes on the trust agent. A connection
-/// on a `did:key` first moves its grant to a `did:webvh` with `acl/swap-key`.
+/// gateway signs in to a connection with by a new key, keeping the connection's
+/// `did:webvh`, so nothing changes on the trust agent. The new key has the
+/// algorithm of the current one unless the body names one
+/// (`{"algorithm": "mldsa87"}`). A connection on a `did:key` rotates only to
+/// ML-DSA-87, first moving its grant to a `did:webvh` with `acl/swap-key`.
 ///
 /// Answers `200` with the finished rotation, `202` while it is still under way
 /// (it carries on in the background), and `502` when the trust agent refused
@@ -2083,6 +2133,7 @@ pub async fn rotate_connection_control_key(
     pat: Option<Extension<PatContext>>,
     context: Option<Extension<PatTenantContext>>,
     scope: Option<Extension<PatResourceScope>>,
+    body: axum::body::Bytes,
 ) -> axum::response::Response {
     let loaded = match load_for_pairing(
         &user_id,
@@ -2100,6 +2151,10 @@ pub async fn rotate_connection_control_key(
     {
         Ok(connection) => connection,
         Err(e) => return e,
+    };
+    let algorithm = match requested_algorithm(&body) {
+        Ok(algorithm) => algorithm,
+        Err(refused) => return refused,
     };
     if crate::server::mode::is_standby() {
         return (
@@ -2119,7 +2174,7 @@ pub async fn rotate_connection_control_key(
             .into_response();
     };
     if let Err(e) = rotator
-        .start(&id, Some(&user_id))
+        .start(&id, Some(&user_id), algorithm)
         .await
     {
         if matches!(e, crate::vta::connection_key_rotation::StartError::InProgress(_)) {
@@ -2286,9 +2341,10 @@ pub async fn key_inventory(
             // inventory must not become a way to enumerate connections the
             // caller cannot otherwise see.
             connections.retain(|connection| connection_allowed(connection, &context, &scope));
+            let can_publish = state.key_rotator.is_some();
             connections
                 .into_iter()
-                .map(present)
+                .map(|connection| present(connection, can_publish))
                 .collect::<Vec<_>>()
         }
         Err(e) => {
@@ -2807,10 +2863,27 @@ mod tests {
             moving_from: None,
         });
 
-        let shown = serde_json::to_string(&present(connection)).unwrap();
+        let shown = serde_json::to_string(&present(connection, true)).unwrap();
 
         assert!(!shown.contains("vta-control-key"), "{shown}");
         assert!(shown.contains("#key-2"), "{shown}");
+    }
+
+    #[test]
+    fn a_rotation_request_names_an_algorithm_or_nothing() {
+        use crate::config::vta::ControlKeyAlgorithm;
+        assert_eq!(requested_algorithm(b"").ok(), Some(None));
+        assert_eq!(requested_algorithm(b"{}").ok(), Some(None));
+        assert_eq!(requested_algorithm(br#"{"algorithm":"mldsa87"}"#).ok(), Some(Some(ControlKeyAlgorithm::MlDsa87)));
+        assert_eq!(requested_algorithm(br#"{"algorithm":"ed25519"}"#).ok(), Some(Some(ControlKeyAlgorithm::Ed25519)));
+        for refused in [&br#"{"algorithm":"mldsa44"}"#[..], br#"{"other":1}"#, b"not json"] {
+            assert_eq!(
+                requested_algorithm(refused)
+                    .err()
+                    .map(|r| r.status()),
+                Some(StatusCode::BAD_REQUEST)
+            );
+        }
     }
 
     #[test]

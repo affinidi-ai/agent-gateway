@@ -161,6 +161,18 @@ async fn operator_has_rotated(world: &mut SurfaceWorld) {
     assert_eq!(response.status, 200, "{}", response.body);
 }
 
+#[given("the operator has rotated the custom connection's control key to ML-DSA-87")]
+async fn operator_has_rotated_to_ml_dsa_87(world: &mut SurfaceWorld) {
+    let id = connection_id(world);
+    let response =
+        send(world, Method::POST, &format!("/v1/vta/connections/{id}/control-key/rotate"), Some(&to_ml_dsa_87())).await;
+    assert_eq!(response.status, 200, "{}", response.body);
+}
+
+fn to_ml_dsa_87() -> Value {
+    json!({ "algorithm": "mldsa87" })
+}
+
 #[given(expr = "human user {string} lacks permission to manage keys on the custom connection")]
 async fn human_user_lacks_permission(
     world: &mut SurfaceWorld,
@@ -173,6 +185,14 @@ async fn human_user_lacks_permission(
 async fn operator_rotates(world: &mut SurfaceWorld) {
     let id = connection_id(world);
     let response = send(world, Method::POST, &format!("/v1/vta/connections/{id}/control-key/rotate"), None).await;
+    world.admin_response = Some(response);
+}
+
+#[when("the operator rotates the custom connection's control key to ML-DSA-87")]
+async fn operator_rotates_to_ml_dsa_87(world: &mut SurfaceWorld) {
+    let id = connection_id(world);
+    let response =
+        send(world, Method::POST, &format!("/v1/vta/connections/{id}/control-key/rotate"), Some(&to_ml_dsa_87())).await;
     world.admin_response = Some(response);
 }
 
@@ -410,6 +430,79 @@ async fn only_an_ml_dsa_87_key(world: &mut SurfaceWorld) {
         .await;
     assert_eq!(keys.len(), 1, "{keys:?}");
     assert!(is_ml_dsa_87(&keys[0].1), "{keys:?}");
+}
+
+#[then("the trust agent finds only a new Ed25519 key published for that DID")]
+async fn only_a_new_ed25519_key(world: &mut SurfaceWorld) {
+    let did = world
+        .trust_agent_connections
+        .get(DID_KEY)
+        .cloned()
+        .expect("the granted DID");
+    let keys = agent(world)
+        .published_keys(&did)
+        .await;
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    assert_eq!(keys[0].0, "key-2", "{keys:?}");
+    assert!(keys[0].1.starts_with("z6Mk"), "an Ed25519 key: {keys:?}");
+}
+
+#[then("the custom connection offers a rotation to ML-DSA-87")]
+async fn offers_a_rotation_to_ml_dsa_87(world: &mut SurfaceWorld) {
+    let custom = body(world)
+        .as_array()
+        .expect("a list")
+        .iter()
+        .find(|c| c["name"] == NAME)
+        .cloned()
+        .expect("the custom connection");
+    assert_eq!(custom["control_key_state"]["pqc_rotation_available"], true, "{custom}");
+}
+
+#[then("the published DID commits to its next update key without revealing it")]
+async fn commits_to_its_next_update_key(world: &mut SurfaceWorld) {
+    let did = body(world)["control_did"]
+        .as_str()
+        .expect("the connection's DID")
+        .to_string();
+    let log = agent(world)
+        .published_log(&did)
+        .await;
+    let entries: Vec<Value> = log
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("an entry"))
+        .collect();
+    let mut committed: Vec<String> = vec![];
+    for entry in &entries {
+        let parameters = &entry["parameters"];
+        if let Some(hashes) = parameters["nextKeyHashes"].as_array() {
+            committed = hashes
+                .iter()
+                .filter_map(|h| h.as_str())
+                .map(str::to_string)
+                .collect();
+        }
+        if let Some(keys) = parameters["updateKeys"].as_array() {
+            for key in keys
+                .iter()
+                .filter_map(|k| k.as_str())
+            {
+                assert!(!committed.contains(&key.to_string()), "a hash, not the key itself, is committed");
+            }
+        }
+    }
+    let last = &entries
+        .last()
+        .expect("a log entry")["parameters"];
+    let next = last["nextKeyHashes"]
+        .as_array()
+        .expect("the last entry commits to the next update key");
+    assert_eq!(next.len(), 1, "{last}");
+    let update_keys = last["updateKeys"]
+        .as_array()
+        .expect("updateKeys");
+    assert!(!update_keys.contains(&next[0]), "the next key is not revealed before it signs: {last}");
 }
 
 #[then("the published DID can be updated only by an Ed25519 key it does not authenticate with")]

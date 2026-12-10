@@ -157,6 +157,10 @@ pub struct ControlKeyState {
     /// redacted: never VTA internals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// Whether a rotation to ML-DSA-87 can be attempted now, filled in only
+    /// when the API shows the connection; never stored.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub pqc_rotation_available: Option<bool>,
 }
 
 impl ControlKeyState {

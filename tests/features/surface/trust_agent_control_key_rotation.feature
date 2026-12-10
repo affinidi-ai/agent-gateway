@@ -1,10 +1,11 @@
 Feature: The gateway rotates the control key it uses with its trust agent
   The gateway authenticates to the trust agent in its [vta] block with a control key it keeps
   in a file. An operator can rotate it at any time, and the gateway can do it on its own on a
-  schedule. Behind a did:key, the gateway moves its access entry to a new did:key. Behind the
-  did:webvh the gateway publishes, the DID stays and the key inside it is replaced by a new
-  ML-DSA-87 key. Only the control key changes: the signing keys, the issuer and the gateway's
-  connection stay as they were.
+  schedule. Behind a did:key, the gateway moves its access entry to a new Ed25519 did:key.
+  Behind the did:webvh the gateway publishes, the DID stays and the key inside it is replaced
+  by a new key of the configured algorithm, ML-DSA-87 unless the operator set another. Only
+  the control key changes: the signing keys, the issuer and the gateway's connection stay as
+  they were.
 
   Scenario: An operator rotates the control key and the trust agent knows the gateway by the new key
     Given a trust agent that knows the gateway by its control did:key
@@ -52,6 +53,18 @@ Feature: The gateway rotates the control key it uses with its trust agent
     Then the admin API response status is 200
     And the gateway keeps its did:webvh
     And the gateway's did:webvh declares only a new ML-DSA-87 key, which the trust agent took
+
+  Scenario: The status offers a rotation to ML-DSA-87 behind the published did:webvh
+    Given a trust agent that knows the gateway by its published did:webvh
+    When the operator reads the trust agent status
+    Then the status offers a rotation to ML-DSA-87
+
+  Scenario: A control did:key does not offer a rotation to ML-DSA-87 and refuses one
+    Given a trust agent that knows the gateway by its control did:key
+    When the operator rotates the control key to ML-DSA-87
+    Then the admin API response status is 409
+    And the trust agent was asked to move nothing
+    And the status does not offer a rotation to ML-DSA-87
 
   Scenario: A new key the trust agent refuses inside the did:webvh is rolled back to the old key
     Given a trust agent that knows the gateway by its published did:webvh
