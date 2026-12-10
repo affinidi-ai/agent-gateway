@@ -219,13 +219,18 @@ pub async fn authenticate_handler(
         variant_id: state.variant_id.as_deref(),
         tenant_id: None,
     };
-    let claimed = claimed_challenge(&req.challenge_response);
-    let opened = match claimed
-        .as_deref()
-        .map(|token| challenge::open(token, &req.did, &view, chrono::Utc::now()))
-    {
-        Some(Ok(opened)) => Some(opened),
-        Some(Err(ChallengeRefusal::Expired)) => {
+    let Some(claimed) = claimed_challenge(&req.challenge_response) else {
+        warn!(did = %req.did, "DID Auth answer names no challenge");
+        crate::metrics::backends::prometheus::track_didauth_authenticate(
+            &state.surface_id,
+            "challenge_mismatch",
+            Some(start.elapsed().as_secs_f64()),
+        );
+        return challenge_mismatch();
+    };
+    let opened = match challenge::open(&claimed, &req.did, &view, chrono::Utc::now()) {
+        Ok(opened) => opened,
+        Err(ChallengeRefusal::Expired) => {
             crate::metrics::backends::prometheus::track_didauth_authenticate(
                 &state.surface_id,
                 "expired",
@@ -241,7 +246,7 @@ pub async fn authenticate_handler(
             )
                 .into_response();
         }
-        Some(Err(ChallengeRefusal::Unknown)) => {
+        Err(ChallengeRefusal::Unknown) => {
             warn!(did = %req.did, "DID Auth answer names no challenge issued for this DID here");
             crate::metrics::backends::prometheus::track_didauth_authenticate(
                 &state.surface_id,
@@ -250,30 +255,20 @@ pub async fn authenticate_handler(
             );
             return challenge_mismatch();
         }
-        None => None,
     };
 
     let resolver = crate::gateways::did_cache::shared_resolver();
-    let verify_result = verify_challenge_response(
-        &req.did,
-        &req.challenge_response,
-        claimed
-            .as_deref()
-            .unwrap_or(""),
-        &state.config,
-        resolver,
-    )
-    .await;
+    let verify_result =
+        verify_challenge_response(&req.did, &req.challenge_response, &claimed, &state.config, resolver).await;
 
     let duration = start.elapsed().as_secs_f64();
 
     match verify_result {
         Ok(verified) => {
-            if !opened.is_some_and(|opened| {
-                state
-                    .session_store
-                    .answer_challenge(&opened.nonce, opened.expires_at)
-            }) {
+            if !state
+                .session_store
+                .answer_challenge(&opened.nonce, opened.expires_at)
+            {
                 warn!(did = %req.did, "DID Auth challenge already used");
                 crate::metrics::backends::prometheus::track_didauth_authenticate(
                     &state.surface_id,
@@ -543,7 +538,7 @@ mod tests {
         let attacker = SigningKey::from_bytes(&[42u8; 32]);
         let forged = signed_challenge(&attacker, &did, &challenge);
         assert_eq!(authenticate_status(&state, &did, forged).await, StatusCode::UNAUTHORIZED);
-        assert_eq!(authenticate_status(&state, &did, "garbage".to_string()).await, StatusCode::BAD_REQUEST);
+        assert_eq!(authenticate_status(&state, &did, "garbage".to_string()).await, StatusCode::UNAUTHORIZED);
 
         let genuine = signed_challenge(&key, &did, &challenge);
         assert_eq!(authenticate_status(&state, &did, genuine).await, StatusCode::OK);
@@ -596,6 +591,17 @@ mod tests {
         }
         let answer = signed_challenge(&key, &did, &first);
         assert_eq!(authenticate_status(&state, &did, answer).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_names_no_challenge_is_refused_without_resolving_the_did() {
+        let state = handler_state("surface-1");
+        let did = "did:web:never-resolved.invalid";
+        for answer in ["a.eyJ9.c", "a.e30.c", "garbage"] {
+            let started = std::time::Instant::now();
+            assert_eq!(authenticate_status(&state, did, answer.to_string()).await, StatusCode::UNAUTHORIZED);
+            assert!(started.elapsed() < std::time::Duration::from_millis(500), "{answer} reached the resolver");
+        }
     }
 
     #[tokio::test]

@@ -10,8 +10,20 @@ use sha2::Sha256;
 
 use super::sessions::SessionView;
 
-const KEY_LABEL: &[u8] = b"didauth-challenge-v1";
 const PREFIX: &str = "v1";
+
+/// The key that signs challenges. It is random and lives as long as the process, so a challenge
+/// never outlives a restart: an answer captured before one cannot be replayed after it, and the
+/// answered-nonce set, which is in memory, never has to remember anything older than the key.
+fn key() -> &'static [u8; 32] {
+    static KEY: std::sync::LazyLock<[u8; 32]> = std::sync::LazyLock::new(|| {
+        let mut key = [0u8; 32];
+        key[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        key[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        key
+    });
+    &KEY
+}
 
 #[derive(Serialize, Deserialize)]
 struct Claims {
@@ -36,8 +48,7 @@ pub enum ChallengeRefusal {
 }
 
 fn mac(payload: &[u8]) -> Hmac<Sha256> {
-    let key = crate::identity::credential_identity::derived_key(KEY_LABEL);
-    let mut mac = Hmac::<Sha256>::new_from_slice(&key).expect("HMAC key");
+    let mut mac = Hmac::<Sha256>::new_from_slice(key()).expect("HMAC key");
     mac.update(payload);
     mac
 }

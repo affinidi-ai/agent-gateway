@@ -26,12 +26,13 @@ changes:
       description: >-
         A DID Auth challenge was used up before its signature was checked, so anyone who knew a
         DID could make its sign-in fail, and the challenge store grew without limit for
-        anonymous callers. A challenge is now a token the gateway signs and does not store: it
-        names the DID, surface, variant and expiry, any number are valid at once, and it is
-        recorded as answered only after a verified answer. Challenges in flight during an
-        upgrade are not accepted afterwards, and without AG_IDENTITY_HASH_PEPPER a restart
-        invalidates them. didauth_challenge_throttle in the network configuration optionally
-        limits challenge requests per client address.
+        anonymous callers. A challenge is now a token the gateway signs with a key that lasts
+        one process and does not store: it names the DID, surface, variant and expiry, any
+        number are valid at once, and it is recorded as answered only after a verified answer.
+        Challenges in flight during an upgrade or a restart are not accepted afterwards, so a
+        captured answer cannot be replayed after one, and an answer that names no challenge is
+        refused before the DID is resolved. didauth_throttle in the network configuration
+        optionally limits challenge requests and answers per client address.
   breaking:
     - timestamp: '2026-12-08T09:30:00Z'
       title: Refuse tenant and scoped access tokens on dashboard and identity routes
