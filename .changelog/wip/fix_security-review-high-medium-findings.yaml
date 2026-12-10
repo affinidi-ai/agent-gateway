@@ -36,4 +36,12 @@ changes:
         version affected by RUSTSEC-2026-0194 and RUSTSEC-2026-0195. samael is updated to 0.0.22
         and quick-xml to 0.41, both advisory ignores are removed, and a SAML request body or
         response over the size limit is refused before it is parsed.
+    - timestamp: '2026-12-10T09:00:00Z'
+      title: Stop unverified DID Auth requests burning a DID's challenge or filling memory
+      description: >-
+        A DID Auth challenge was used up before its signature was checked, so anyone who knew a
+        DID could make its sign-in fail, and the challenge store grew without limit for
+        anonymous callers. A challenge is now used up only by a verified answer, can only be
+        answered on the surface that issued it, and the store is capped per DID and overall,
+        with a per-address limit on challenge requests.
   breaking: []

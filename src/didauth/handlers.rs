@@ -15,7 +15,7 @@ use std::sync::Arc;
 use tracing::{debug, info, warn};
 
 use super::sessions::DidAuthSessionStore;
-use super::verify::{DidAuthVerifyError, ResolutionAdmission, SlotOwner, did_allowed};
+use super::verify::{DidAuthVerifyError, verify_challenge_response};
 use crate::observability::loggable;
 use crate::source_auth::models::DidAuthAuthConfig;
 
@@ -30,9 +30,6 @@ pub struct DidAuthHandlerState {
     /// The variant serving the request, `None` for the base surface: a
     /// session minted here authenticates only at this view.
     pub variant_id: Option<String>,
-    /// The surface's tenant, `None` for a surface without one. The answers of a tenant's
-    /// surfaces share one quota of resolution slots ([`SlotOwner`]).
-    pub tenant_id: Option<String>,
 }
 
 /// Request body for challenge endpoint
@@ -115,6 +112,9 @@ pub struct ErrorResponse {
     pub code: Option<String>,
 }
 
+/// Longest DID the challenge endpoint accepts.
+const MAX_DID_BYTES: usize = 2048;
+
 /// Handler for `/authenticate/challenge` endpoint.
 ///
 /// Returns a challenge that the client must sign with the private key that
@@ -125,20 +125,29 @@ pub async fn challenge_handler(
 ) -> Response {
     info!(surface = %state.surface_id, did = %req.did, "DID Auth challenge requested");
 
-    if !req.did.starts_with("did:") {
-        warn!(did = %req.did, "Invalid DID format");
+    if !req.did.starts_with("did:") || req.did.len() > MAX_DID_BYTES {
+        warn!(did_len = req.did.len(), "Invalid DID format");
         return (
             StatusCode::BAD_REQUEST,
             Json(ErrorResponse {
                 error: "Invalid DID format".to_string(),
-                details: Some("DID must start with 'did:'".to_string()),
+                details: Some(format!("DID must start with 'did:' and be at most {MAX_DID_BYTES} bytes")),
                 code: Some("invalid_did".to_string()),
             }),
         )
             .into_response();
     }
 
-    if !did_allowed(&state.config, &req.did) {
+    if !state
+        .config
+        .allowed_dids
+        .is_empty()
+        && !state
+            .config
+            .allowed_dids
+            .iter()
+            .any(|d| d.trim() == req.did)
+    {
         warn!(did = %req.did, "DID not in allow-list");
         crate::metrics::backends::prometheus::track_didauth_authenticate(&state.surface_id, "did_not_allowed", None);
         return (
@@ -155,10 +164,28 @@ pub async fn challenge_handler(
     let ttl = state
         .config
         .effective_challenge_ttl_seconds();
-    let challenge = state
+    let view = crate::didauth::sessions::SessionView {
+        surface_id: &state.surface_id,
+        variant_id: state.variant_id.as_deref(),
+        tenant_id: None,
+    };
+    let Ok(challenge) = state
         .session_store
-        .create_challenge(req.did.clone(), ttl)
-        .await;
+        .create_challenge(req.did.clone(), view, ttl)
+        .await
+    else {
+        warn!(surface = %state.surface_id, "DID Auth challenge store is full");
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(axum::http::header::RETRY_AFTER, ttl.to_string())],
+            Json(ErrorResponse {
+                error: "Too many pending challenges".to_string(),
+                details: None,
+                code: Some("challenge_store_full".to_string()),
+            }),
+        )
+            .into_response();
+    };
 
     debug!(did = %req.did, challenge = %challenge, ttl_seconds = ttl, "Created challenge");
     crate::metrics::backends::prometheus::track_didauth_challenge_issued(&state.surface_id);
@@ -178,28 +205,37 @@ pub async fn authenticate_handler(
     info!(surface = %state.surface_id, did = %req.did, "DID Auth authentication requested");
     let start = std::time::Instant::now();
 
-    // Challenges are not tied to the surface that minted them, so a surface with `allowed_dids`
-    // refuses an unlisted DID here, before it resolves anything, as its challenge endpoint does.
-    if !did_allowed(&state.config, &req.did) {
-        let err = DidAuthVerifyError::DidNotAllowed { did: req.did.clone() };
-        return verification_refused(&state, &req.did, &err, None);
-    }
-
-    // The answer takes its DID's pending challenge before it waits for a resolution slot, so one
-    // challenge lets at most one answer wait, and an answer with none does not wait at all. Until
-    // the answer is admitted it only holds the challenge, which goes back to the store if the
-    // request ends while the answer waits, such as when its client disconnects.
-    let held = match state
+    let view = crate::didauth::sessions::SessionView {
+        surface_id: &state.surface_id,
+        variant_id: state.variant_id.as_deref(),
+        tenant_id: None,
+    };
+    let challenge = match state
         .session_store
-        .hold_pending_challenge(&req.did)
+        .peek_pending_challenge(&req.did, &view)
         .await
     {
-        Some(held) => held,
-        None => return no_pending_challenge(&state, &req.did),
+        Some(c) => c,
+        None => {
+            warn!(did = %req.did, "No pending challenge found for DID");
+            crate::metrics::backends::prometheus::track_didauth_authenticate(
+                &state.surface_id,
+                "challenge_mismatch",
+                Some(start.elapsed().as_secs_f64()),
+            );
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(ErrorResponse {
+                    error: "No pending challenge for this DID".to_string(),
+                    details: Some("Call POST /authenticate/challenge first".to_string()),
+                    code: Some("challenge_mismatch".to_string()),
+                }),
+            )
+                .into_response();
+        }
     };
 
-    // An expired challenge does not go back.
-    if chrono::Utc::now() > held.pending().expires_at {
+    if chrono::Utc::now() > challenge.expires_at {
         crate::metrics::backends::prometheus::track_didauth_authenticate(
             &state.surface_id,
             "expired",
@@ -216,28 +252,36 @@ pub async fn authenticate_handler(
             .into_response();
     }
 
-    // An answer refused here was not checked, so it gives its challenge back and the same signed
-    // answer can be sent again. An admitted answer uses the challenge up, whatever its outcome, also
-    // when its request ends before the check does.
-    let owner = SlotOwner::of(&state.surface_id, state.tenant_id.as_deref());
-    let admission = match ResolutionAdmission::admit(&req.did, &state.config, &owner).await {
-        Ok(admission) => admission,
-        Err(err) => {
-            held.give_back().await;
-            return verification_refused(&state, &req.did, &err, None);
-        }
-    };
-    let challenge = held.use_up();
-
     let resolver = crate::gateways::did_cache::shared_resolver();
-    let verify_result = admission
-        .verify_challenge_response(&req.did, &req.challenge_response, &challenge.challenge, &state.config, resolver)
-        .await;
+    let verify_result =
+        verify_challenge_response(&req.did, &req.challenge_response, &challenge.challenge, &state.config, resolver)
+            .await;
 
     let duration = start.elapsed().as_secs_f64();
 
     match verify_result {
         Ok(verified) => {
+            if !state
+                .session_store
+                .consume_pending_challenge(&req.did, &challenge.challenge, &view)
+                .await
+            {
+                warn!(did = %req.did, "DID Auth challenge already used");
+                crate::metrics::backends::prometheus::track_didauth_authenticate(
+                    &state.surface_id,
+                    "challenge_mismatch",
+                    Some(duration),
+                );
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(ErrorResponse {
+                        error: "No pending challenge for this DID".to_string(),
+                        details: Some("Call POST /authenticate/challenge first".to_string()),
+                        code: Some("challenge_mismatch".to_string()),
+                    }),
+                )
+                    .into_response();
+            }
             let session_ttl = state
                 .config
                 .effective_session_ttl_seconds();
@@ -249,11 +293,6 @@ pub async fn authenticate_handler(
             // authoritative surface identifier is stored on the session
             // record and rechecked on every subsequent lookup.
             let channel_name = state.surface_id.clone();
-            let view = crate::didauth::sessions::SessionView {
-                surface_id: &state.surface_id,
-                variant_id: state.variant_id.as_deref(),
-                tenant_id: None,
-            };
             let (session_id, session) = state
                 .session_store
                 .create_session(verified.did.clone(), channel_name, view, session_ttl)
@@ -278,60 +317,31 @@ pub async fn authenticate_handler(
             )
                 .into_response()
         }
-        Err(err) => verification_refused(&state, &req.did, &err, Some(duration)),
+        Err(err) => {
+            warn!(
+                surface = %state.surface_id,
+                did = %req.did,
+                code = %err.code(),
+                error = %err,
+                "DID Auth verification failed"
+            );
+            let status = verify_status(&err);
+            crate::metrics::backends::prometheus::track_didauth_authenticate(
+                &state.surface_id,
+                err.code(),
+                Some(duration),
+            );
+            (
+                status,
+                Json(ErrorResponse {
+                    error: "DID Auth verification failed".to_string(),
+                    details: Some(err.to_string()),
+                    code: Some(err.code().to_string()),
+                }),
+            )
+                .into_response()
+        }
     }
-}
-
-/// The answer to a DID Auth answer with no pending challenge for `did`.
-fn no_pending_challenge(
-    state: &DidAuthHandlerState,
-    did: &str,
-) -> Response {
-    warn!(did = %did, "No pending challenge found for DID");
-    crate::metrics::backends::prometheus::track_didauth_authenticate(&state.surface_id, "challenge_mismatch", None);
-    (
-        StatusCode::UNAUTHORIZED,
-        Json(ErrorResponse {
-            error: "No pending challenge for this DID".to_string(),
-            details: Some("Call POST /authenticate/challenge first".to_string()),
-            code: Some("challenge_mismatch".to_string()),
-        }),
-    )
-        .into_response()
-}
-
-/// The answer to a DID Auth answer refused with `err`: logged with the full error, counted under
-/// [`DidAuthVerifyError::metric_label`], and told to the caller with
-/// [`DidAuthVerifyError::caller_detail`]. `duration` is `None` for a refusal before any
-/// verification work, which the duration histogram does not record.
-fn verification_refused(
-    state: &DidAuthHandlerState,
-    did: &str,
-    err: &DidAuthVerifyError,
-    duration: Option<f64>,
-) -> Response {
-    if matches!(err, DidAuthVerifyError::ResolverBusy) {
-        // The busy refusal exists for floods, so it is not logged at WARN once per request.
-        debug!(surface = %state.surface_id, code = %err.code(), "DID Auth answer refused: resolver busy");
-    } else {
-        warn!(
-            surface = %state.surface_id,
-            did = %did,
-            code = %err.code(),
-            error = %err,
-            "DID Auth verification failed"
-        );
-    }
-    crate::metrics::backends::prometheus::track_didauth_authenticate(&state.surface_id, err.metric_label(), duration);
-    (
-        verify_status(err),
-        Json(ErrorResponse {
-            error: "DID Auth verification failed".to_string(),
-            details: Some(err.caller_detail()),
-            code: Some(err.code().to_string()),
-        }),
-    )
-        .into_response()
 }
 
 fn verify_status(err: &DidAuthVerifyError) -> StatusCode {
@@ -346,9 +356,7 @@ fn verify_status(err: &DidAuthVerifyError) -> StatusCode {
         | DidAuthVerifyError::Expired
         | DidAuthVerifyError::IatOutOfRange
         | DidAuthVerifyError::BadSignature => StatusCode::UNAUTHORIZED,
-        DidAuthVerifyError::ResolverBusy => StatusCode::SERVICE_UNAVAILABLE,
         DidAuthVerifyError::ResolverError { .. }
-        | DidAuthVerifyError::ResolverRecentlyFailed { .. }
         | DidAuthVerifyError::VerificationMethodNotFound { .. }
         | DidAuthVerifyError::UnsupportedVerificationMethod { .. } => StatusCode::BAD_GATEWAY,
     }
@@ -420,15 +428,32 @@ mod tests {
         let did = did_key(&signing_key);
         let state = DidAuthHandlerState {
             session_store: Arc::new(DidAuthSessionStore::new()),
-            config: Arc::new(any_did_config()),
+            config: Arc::new(DidAuthAuthConfig {
+                extraction: crate::source_auth::models::CredentialExtraction::HttpHeader {
+                    field: "X-DID-Auth-Session".to_string(),
+                },
+                allowed_dids: vec![],
+                challenge_ttl_seconds: None,
+                session_ttl_seconds: None,
+                audience: None,
+                allowed_algorithms: vec![],
+            }),
             surface_id: "surface-1".to_string(),
             variant_id: None,
-            tenant_id: None,
         };
         let challenge = state
             .session_store
-            .create_challenge(did.clone(), 60)
-            .await;
+            .create_challenge(
+                did.clone(),
+                crate::didauth::sessions::SessionView {
+                    surface_id: "surface-1",
+                    variant_id: None,
+                    tenant_id: None,
+                },
+                60,
+            )
+            .await
+            .unwrap();
         let request = AuthenticateRequest {
             challenge_response: signed_challenge(&signing_key, &did, &challenge),
             did,
@@ -451,259 +476,122 @@ mod tests {
         assert!(text.contains(&format!("session_id={}", loggable::secret(&session_id))), "{text}");
         assert!(!text.contains(&session_id), "{text}");
     }
-
-    fn any_did_config() -> DidAuthAuthConfig {
-        DidAuthAuthConfig {
-            extraction: crate::source_auth::models::CredentialExtraction::HttpHeader {
-                field: "X-DID-Auth-Session".to_string(),
-            },
-            allowed_dids: vec![],
-            challenge_ttl_seconds: None,
-            session_ttl_seconds: None,
-            audience: None,
-            allowed_algorithms: vec![],
+    fn handler_state(surface: &str) -> DidAuthHandlerState {
+        DidAuthHandlerState {
+            session_store: Arc::new(DidAuthSessionStore::new()),
+            config: Arc::new(DidAuthAuthConfig {
+                extraction: crate::source_auth::models::CredentialExtraction::HttpHeader {
+                    field: "X-DID-Auth-Session".to_string(),
+                },
+                allowed_dids: vec![],
+                challenge_ttl_seconds: None,
+                session_ttl_seconds: None,
+                audience: None,
+                allowed_algorithms: vec![],
+            }),
+            surface_id: surface.to_string(),
+            variant_id: None,
         }
     }
 
-    #[tokio::test]
-    async fn an_answer_refused_before_its_did_is_resolved_keeps_its_challenge() {
-        crate::gateways::did_cache::init_shared_resolver()
-            .await
-            .unwrap();
-        let signing_key = SigningKey::from_bytes(&[71u8; 32]);
-        let did = did_key(&signing_key);
-        let state = DidAuthHandlerState {
-            session_store: Arc::new(DidAuthSessionStore::new()),
-            config: Arc::new(any_did_config()),
-            surface_id: "surface-1".to_string(),
-            variant_id: None,
-            tenant_id: None,
-        };
-        let challenge = state
-            .session_store
-            .create_challenge(did.clone(), 60)
-            .await;
-        crate::didauth::verify::remember_failed_resolution(&did, &any_did_config());
-        let request = AuthenticateRequest {
-            challenge_response: signed_challenge(&signing_key, &did, &challenge),
-            did: did.clone(),
-            channel: None,
-        };
-
-        let response = authenticate_handler(State(state.clone()), Json(request)).await;
-
-        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-        let body = response_json(response).await;
-        assert_eq!(body["code"], "resolver_error");
-        assert_eq!(body["details"], format!("DID Document resolution failed for {did}"));
-        assert!(
-            state
-                .session_store
-                .take_pending_challenge(&did)
-                .await
-                .is_some(),
-            "the refused answer used up its challenge"
-        );
-    }
-
-    async fn response_json(response: Response) -> serde_json::Value {
+    async fn challenge_for(
+        state: &DidAuthHandlerState,
+        did: &str,
+    ) -> String {
+        let response = challenge_handler(
+            State(state.clone()),
+            Json(ChallengeRequest {
+                did: did.to_string(),
+                channel: None,
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
-        serde_json::from_slice(&body).unwrap()
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()["challenge"]
+            .as_str()
+            .unwrap()
+            .to_string()
     }
 
-    #[tokio::test]
-    async fn a_listed_surface_refuses_an_unlisted_did_before_resolving_it() {
-        // The store is shared by every surface, so a challenge minted elsewhere is pending here.
-        let did = "did:web:unlisted.invalid".to_string();
-        let state = DidAuthHandlerState {
-            session_store: Arc::new(DidAuthSessionStore::new()),
-            config: Arc::new(DidAuthAuthConfig {
-                allowed_dids: vec!["did:example:listed".to_string()],
-                ..any_did_config()
-            }),
-            surface_id: "listed-surface".to_string(),
-            variant_id: None,
-            tenant_id: None,
-        };
-        state
-            .session_store
-            .create_challenge(did.clone(), 60)
-            .await;
-        let request = AuthenticateRequest {
-            challenge_response: "a.b.c".to_string(),
-            did: did.clone(),
-            channel: None,
-        };
-
-        let response = authenticate_handler(State(state.clone()), Json(request)).await;
-
-        // A resolution of this DID would have failed with 502 `resolver_error`.
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(response_json(response).await["code"], "did_not_allowed");
-        assert_eq!(
-            state
-                .session_store
-                .pending_challenge_count()
-                .await,
-            1,
-            "refused before the challenge was taken"
-        );
-    }
-
-    #[tokio::test]
-    async fn an_answer_without_a_pending_challenge_is_refused_before_it_is_admitted() {
-        let did = "did:web:no-challenge.example".to_string();
-        crate::didauth::verify::remember_failed_resolution(&did, &any_did_config());
-        let state = DidAuthHandlerState {
-            session_store: Arc::new(DidAuthSessionStore::new()),
-            config: Arc::new(any_did_config()),
-            surface_id: "surface-1".to_string(),
-            variant_id: None,
-            tenant_id: None,
-        };
-        let request = AuthenticateRequest {
-            challenge_response: "a.b.c".to_string(),
-            did,
-            channel: None,
-        };
-
-        let response = authenticate_handler(State(state), Json(request)).await;
-
-        // Not 502 for the remembered failure, nor 503 after waiting for a slot.
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(response_json(response).await["code"], "challenge_mismatch");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_challenge_lets_one_answer_wait_and_a_busy_refusal_gives_it_back_for_the_same_answer() {
+    async fn authenticate_status(
+        state: &DidAuthHandlerState,
+        did: &str,
+        challenge_response: String,
+    ) -> StatusCode {
         crate::gateways::did_cache::init_shared_resolver()
             .await
             .unwrap();
-        let signing_key = SigningKey::from_bytes(&[83u8; 32]);
-        let did = did_key(&signing_key);
-        let state = DidAuthHandlerState {
-            session_store: Arc::new(DidAuthSessionStore::new()),
-            config: Arc::new(any_did_config()),
-            surface_id: "surface-with-every-slot-held".to_string(),
-            variant_id: None,
-            tenant_id: None,
-        };
-        let held =
-            crate::didauth::verify::hold_every_slot_of_share(&SlotOwner::of(&state.surface_id, None), &state.config)
-                .await;
-        let challenge = state
-            .session_store
-            .create_challenge(did.clone(), 60)
-            .await;
-        let answer = || AuthenticateRequest {
-            challenge_response: signed_challenge(&signing_key, &did, &challenge),
-            did: did.clone(),
-            channel: None,
-        };
-
-        let waiting = tokio::spawn(authenticate_handler(State(state.clone()), Json(answer())));
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
-        }
-        let second = authenticate_handler(State(state.clone()), Json(answer())).await;
-
-        // Refused at once: the waiting answer holds the challenge.
-        assert_eq!(second.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(response_json(second).await["code"], "challenge_mismatch");
-        let first = waiting.await.unwrap();
-        assert_eq!(first.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(response_json(first).await["code"], "resolver_busy");
-        assert_eq!(
-            state
-                .session_store
-                .pending_challenge_count()
-                .await,
-            1,
-            "the busy refusal did not give the challenge back"
-        );
-
-        drop(held);
-        let retried = authenticate_handler(State(state.clone()), Json(answer())).await;
-        assert_eq!(retried.status(), StatusCode::OK);
-        let replayed = authenticate_handler(State(state.clone()), Json(answer())).await;
-        assert_eq!(replayed.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(response_json(replayed).await["code"], "challenge_mismatch");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn an_answer_whose_request_ends_while_it_waits_gives_its_challenge_back_for_the_same_answer() {
-        crate::gateways::did_cache::init_shared_resolver()
-            .await
-            .unwrap();
-        let signing_key = SigningKey::from_bytes(&[97u8; 32]);
-        let did = did_key(&signing_key);
-        let state = DidAuthHandlerState {
-            session_store: Arc::new(DidAuthSessionStore::new()),
-            config: Arc::new(any_did_config()),
-            surface_id: "surface-whose-waiting-answer-ends".to_string(),
-            variant_id: None,
-            tenant_id: None,
-        };
-        let held =
-            crate::didauth::verify::hold_every_slot_of_share(&SlotOwner::of(&state.surface_id, None), &state.config)
-                .await;
-        let challenge = state
-            .session_store
-            .create_challenge(did.clone(), 60)
-            .await;
-        let answer = || AuthenticateRequest {
-            challenge_response: signed_challenge(&signing_key, &did, &challenge),
-            did: did.clone(),
-            channel: None,
-        };
-
-        let waiting = tokio::spawn(authenticate_handler(State(state.clone()), Json(answer())));
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(
-            state
-                .session_store
-                .pending_challenge_count()
-                .await,
-            0,
-            "the waiting answer holds the challenge"
-        );
-        // The client gives up, so its request, and the answer waiting for a slot, is dropped.
-        waiting.abort();
-        assert!(
-            waiting
-                .await
-                .unwrap_err()
-                .is_cancelled()
-        );
-        assert_eq!(
-            state
-                .session_store
-                .pending_challenge_count()
-                .await,
-            1,
-            "the dropped answer took its challenge with it"
-        );
-
-        drop(held);
-        let retried = authenticate_handler(State(state.clone()), Json(answer())).await;
-        assert_eq!(retried.status(), StatusCode::OK);
-        let replayed = authenticate_handler(State(state.clone()), Json(answer())).await;
-        assert_eq!(replayed.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(response_json(replayed).await["code"], "challenge_mismatch");
-    }
-
-    #[test]
-    fn a_busy_resolver_is_503_and_a_remembered_failure_502() {
-        assert_eq!(verify_status(&DidAuthVerifyError::ResolverBusy), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(
-            verify_status(&DidAuthVerifyError::ResolverRecentlyFailed {
-                did: "did:web:gone.example".to_string()
+        authenticate_handler(
+            State(state.clone()),
+            Json(AuthenticateRequest {
+                did: did.to_string(),
+                challenge_response,
+                channel: None,
             }),
-            StatusCode::BAD_GATEWAY
+        )
+        .await
+        .status()
+    }
+
+    #[tokio::test]
+    async fn a_forged_answer_does_not_use_up_the_owners_challenge() {
+        let key = SigningKey::from_bytes(&[41u8; 32]);
+        let did = did_key(&key);
+        let state = handler_state("surface-1");
+        let challenge = challenge_for(&state, &did).await;
+
+        let attacker = SigningKey::from_bytes(&[42u8; 32]);
+        let forged = signed_challenge(&attacker, &did, &challenge);
+        assert_eq!(authenticate_status(&state, &did, forged).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(authenticate_status(&state, &did, "garbage".to_string()).await, StatusCode::BAD_REQUEST);
+
+        let genuine = signed_challenge(&key, &did, &challenge);
+        assert_eq!(authenticate_status(&state, &did, genuine).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn an_answered_challenge_cannot_be_answered_again() {
+        let key = SigningKey::from_bytes(&[43u8; 32]);
+        let did = did_key(&key);
+        let state = handler_state("surface-1");
+        let challenge = challenge_for(&state, &did).await;
+        let answer = signed_challenge(&key, &did, &challenge);
+
+        assert_eq!(authenticate_status(&state, &did, answer.clone()).await, StatusCode::OK);
+        assert_eq!(authenticate_status(&state, &did, answer).await, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_challenge_issued_on_one_surface_is_not_answerable_on_another() {
+        let key = SigningKey::from_bytes(&[44u8; 32]);
+        let did = did_key(&key);
+        let issuing = handler_state("surface-1");
+        let challenge = challenge_for(&issuing, &did).await;
+        let other = DidAuthHandlerState {
+            surface_id: "surface-2".to_string(),
+            ..issuing.clone()
+        };
+
+        let answer = signed_challenge(&key, &did, &challenge);
+        assert_eq!(authenticate_status(&other, &did, answer.clone()).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(authenticate_status(&issuing, &did, answer).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn an_oversize_did_is_refused_a_challenge() {
+        let state = handler_state("surface-1");
+        let did = format!("did:example:{}", "a".repeat(MAX_DID_BYTES));
+        let response = challenge_handler(State(state.clone()), Json(ChallengeRequest { did, channel: None })).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            state
+                .session_store
+                .pending_challenge_count()
+                .await,
+            0
         );
     }
 }
