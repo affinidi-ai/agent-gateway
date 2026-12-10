@@ -1296,7 +1296,14 @@ endpoints itself, so the gateway cannot pin those connections. It vets them inst
 registry is added and each time its connection is built (`vet_admin_did_route` in
 [`src/trust_registries/communication.rs`](../src/trust_registries/communication.rs)):
 
-- Both DIDs must be a `did:web` (its document fetched through the Strict guard) or a `did:peer`.
+- Both DIDs must be a `did:web` (its document fetched through the Strict guard), a `did:webvh`
+  or a `did:peer`. A `did:webvh`'s log (`did.jsonl`), and its witness proofs
+  (`did-witness.json`) when the log names witnesses, are fetched through the Strict guard and
+  verified before the document is used: the SCID, the hash chain, each entry's proof and the
+  witness threshold. A log that does not verify, a missing `did-witness.json` and a deactivated
+  DID are refused. A `did:webvh` is accepted only in a build with the `didwebvh` feature (on by
+  default). A `did:web` document is read up to 256 KiB, and a `did:webvh`'s log or witness proofs
+  up to 1 MiB each; a larger one is refused.
 - The mediator's document must list a DIDComm endpoint, and every endpoint must be `http`,
   `https`, `ws` or `wss` with a host the Strict policy allows at every address it resolves to
   (`egress::vet_strict`).

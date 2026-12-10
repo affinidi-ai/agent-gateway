@@ -3615,6 +3615,27 @@ fn did_web_document_url(did: &str) -> String {
     }
 }
 
+/// The most of a did:web document the gateway reads.
+const MAX_DID_DOCUMENT_BYTES: usize = 256 * 1024;
+
+/// The most of a did:webvh's log or witness proofs the gateway reads. A log grows by an entry
+/// with every update, so it is allowed more than a single document.
+#[cfg(feature = "didwebvh")]
+const MAX_DID_WEBVH_FILE_BYTES: usize = 1024 * 1024;
+
+/// The body of a DID file answered by a host the DID names, refused once it passes `max_bytes`
+/// or the short request timeout.
+async fn read_did_file(
+    response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<bytes::Bytes, String> {
+    let limits =
+        crate::proxy::upstream_body::UpstreamBodyLimits::new(max_bytes, None, crate::http_client::SHORT_TIMEOUT_SECS);
+    crate::proxy::upstream_body::read_bounded(response, limits)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Resolve a did:web to its DID document via HTTPS.
 async fn resolve_did_web_document(did: &str) -> Result<serde_json::Value, TrustRegistryError> {
     resolve_did_web_document_inner(did, skip_outbound_url_validation(), bdd_egress_allowlist().as_deref()).await
@@ -3641,9 +3662,12 @@ async fn resolve_did_web_document_inner(
         )));
     }
 
-    response
-        .json()
+    let body = read_did_file(response, MAX_DID_DOCUMENT_BYTES)
         .await
+        .map_err(|e| {
+            TrustRegistryError::ConnectionError(format!("Failed to read DID document for '{}': {}", did, e))
+        })?;
+    serde_json::from_slice(&body)
         .map_err(|e| TrustRegistryError::ConnectionError(format!("Failed to parse DID document for '{}': {}", did, e)))
 }
 
@@ -3683,7 +3707,7 @@ async fn resolve_did_webvh_document_inner(
 }
 
 /// One file of a did:webvh (`did.jsonl`, `did-witness.json`), fetched through
-/// the strict egress guard.
+/// the strict egress guard and read up to [`MAX_DID_WEBVH_FILE_BYTES`].
 #[cfg(feature = "didwebvh")]
 async fn fetch_did_webvh_file(
     url: &didwebvh_rs::url::WebVHURL,
@@ -3698,10 +3722,10 @@ async fn fetch_did_webvh_file(
     if !response.status().is_success() {
         return Err(format!("its {file} was answered with status {}", response.status()));
     }
-    response
-        .text()
+    let body = read_did_file(response, MAX_DID_WEBVH_FILE_BYTES)
         .await
-        .map_err(|e| format!("its {file} could not be read: {e}"))
+        .map_err(|e| format!("its {file} could not be read: {e}"))?;
+    String::from_utf8(body.to_vec()).map_err(|_| format!("its {file} is not UTF-8"))
 }
 
 /// Resolve a did:peer to its DID document (self-describing, no network call).
@@ -5094,6 +5118,21 @@ mod tests {
     ) {
         let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{log}", log.len());
         serve_every_request(listener, Box::leak(response.into_boxed_str()));
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn a_did_webvh_log_over_the_size_limit_is_refused() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let (did, log, _) = local_did_webvh(&listener, "https://1.2.3.4/").await;
+        serve_did_log(listener, format!("{log}{}", "\n".repeat(MAX_DID_WEBVH_FILE_BYTES)));
+
+        match resolve_did_webvh_document_inner(&did, true, None).await {
+            Err(reason) => assert!(reason.contains(&format!("exceeds {MAX_DID_WEBVH_FILE_BYTES} bytes")), "{reason}"),
+            Ok(_) => panic!("a log over the size limit must be refused"),
+        }
     }
 
     #[cfg(feature = "didwebvh")]

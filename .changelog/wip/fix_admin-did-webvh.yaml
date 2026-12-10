@@ -8,9 +8,18 @@ changes:
       description: >-
         An admin_did trust registry accepted only did:web and did:peer for its registry and
         mediator DIDs, so a registry whose mediator is known only by its did:webvh could not be
-        added. Both may now be a did:webvh, in the Add Trust Registry form and the API. The gateway fetches the DID's log, and its witness
-        proofs when the log names witnesses, through the same strict egress check as a did:web
-        document, verifies the log, and refuses a log that does not verify or a deactivated DID.
+        added. Both may now be a did:webvh, in the Add Trust Registry form and the API. The
+        gateway fetches the DID's log, and its witness proofs when the log names witnesses,
+        through the same strict egress check as a did:web document, reads each up to 1 MiB,
+        verifies the log, and refuses a log that does not verify, a missing witness proof file
+        or a deactivated DID.
   removed: []
-  security: []
+  security:
+    - timestamp: '2026-12-10T11:00:00Z'
+      title: Read a trust registry's did:web document up to 256 KiB
+      description: >-
+        When it vets an admin_did trust registry or its mediator, or resolves a did:web for a
+        trust registry connection, the gateway read the DID document whole, however large the
+        host served it. It now reads at most 256 KiB, within the short request timeout, and
+        refuses a larger document.
   breaking: []
