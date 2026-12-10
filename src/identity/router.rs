@@ -3393,6 +3393,8 @@ pub fn create_didwebvh_router(
             .route("/v1/identities/{id}/policy", put(crate::identity::didwebvh::update_policy_config))
             .route("/v1/identities/{id}/policy", get(crate::identity::didwebvh::get_policy_config));
 
+        let management =
+            management.layer(axum::middleware::from_fn(crate::auth_manager::middleware::require_appliance_wide));
         let management = match rbac {
             Some((storage, rbac_config)) => management.layer(crate::auth_manager::middleware::require_feature(
                 storage,

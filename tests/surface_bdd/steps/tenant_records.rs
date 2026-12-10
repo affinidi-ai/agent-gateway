@@ -571,6 +571,16 @@ async fn header_scoped_token_reads_dashboard_statistics(world: &mut SurfaceWorld
     send_with_token(world, TokenScope::RequiredHeadersAlone(HEADER_TENANT), Method::GET, DASHBOARD_STATS_PATH).await;
 }
 
+#[when("an access token scoped by required headers alone lists the identities")]
+async fn header_scoped_token_lists_identities(world: &mut SurfaceWorld) {
+    send_with_token(world, TokenScope::RequiredHeadersAlone(HEADER_TENANT), Method::GET, "/v1/identities").await;
+}
+
+#[when("an appliance-wide access token lists the identities")]
+async fn appliance_wide_token_lists_identities(world: &mut SurfaceWorld) {
+    send_with_token(world, TokenScope::ApplianceWide, Method::GET, "/v1/identities").await;
+}
+
 #[when(expr = "a token of tenant {string} lists the identities")]
 async fn tenant_lists_identities(
     world: &mut SurfaceWorld,

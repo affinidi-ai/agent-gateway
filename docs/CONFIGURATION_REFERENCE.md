@@ -792,8 +792,8 @@ startup continues.
 `idp_metadata_url` and `graph_api.note` are ignored and not reported.
 
 The SAML endpoints are reached before any signature is checked, so they bound what they read: a
-request body over 784 KiB is refused with `413`, and a `SAMLResponse` over 256 KiB, encoded or
-decoded, is refused as a failed sign-in before any of it is parsed.
+request body over 784 KiB is refused with `413`, and a `SAMLResponse` over 256 KiB is refused as
+a failed sign-in before any of it is parsed.
 
 The page the ACS (`/saml/acs`) returns after a successful sign-in hands the session token to the
 dashboard from one inline script. It writes the token and the return target as JSON string
