@@ -34,13 +34,13 @@ describe('EnterOobUrlStep', () => {
     fill('Registry DID *', 'https://registry.example');
     fireEvent.click(screen.getByTestId('wizard-next'));
     expect(screen.getByTestId('trust-registry-details-error')).toHaveTextContent(
-      'Registry DID must be a did:web or did:peer'
+      'Registry DID must be a did:web, did:webvh or did:peer'
     );
 
     fill('Registry DID *', 'did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK');
     fireEvent.click(screen.getByTestId('wizard-next'));
     expect(screen.getByTestId('trust-registry-details-error')).toHaveTextContent(
-      'Registry DID must be a did:web or did:peer'
+      'Registry DID must be a did:web, did:webvh or did:peer'
     );
 
     fill('Registry DID *', ' did:web:registry.example ');
@@ -53,7 +53,7 @@ describe('EnterOobUrlStep', () => {
     fill('Mediator DID *', 'did:example:mediator');
     fireEvent.click(screen.getByTestId('wizard-next'));
     expect(screen.getByTestId('trust-registry-details-error')).toHaveTextContent(
-      'Mediator DID must be a did:web or did:peer'
+      'Mediator DID must be a did:web, did:webvh or did:peer'
     );
 
     fill('Mediator DID *', 'did:web:mediator.example');
@@ -65,6 +65,34 @@ describe('EnterOobUrlStep', () => {
         transport: 'admin_did',
         registryDid: 'did:web:registry.example',
         mediatorDid: 'did:web:mediator.example',
+      })
+    );
+  });
+
+  it('accepts a did:webvh registry and mediator for an admin DID', () => {
+    const onNext = jest.fn();
+    render(<EnterOobUrlStep onNext={onNext} onCancel={jest.fn()} />);
+
+    fill('Name *', 'Registry');
+    fireEvent.change(screen.getByTestId('trust-registry-transport-select'), {
+      target: { value: 'admin_did' },
+    });
+    fill(
+      'Registry DID *',
+      'did:webvh:QmcBJSvnNLxCApSvnkYXDwYeTt7iDT7CVyz7z3tZgP5HBe:registry.example'
+    );
+    fill(
+      'Mediator DID *',
+      'did:webvh:QmcBJSvnNLxCApSvnkYXDwYeTt7iDT7CVyz7z3tZgP5HBe:mediator.example'
+    );
+    fireEvent.click(screen.getByTestId('wizard-next'));
+
+    expect(screen.queryByTestId('trust-registry-details-error')).not.toBeInTheDocument();
+    expect(onNext).toHaveBeenCalledWith(
+      expect.objectContaining({
+        transport: 'admin_did',
+        registryDid: 'did:webvh:QmcBJSvnNLxCApSvnkYXDwYeTt7iDT7CVyz7z3tZgP5HBe:registry.example',
+        mediatorDid: 'did:webvh:QmcBJSvnNLxCApSvnkYXDwYeTt7iDT7CVyz7z3tZgP5HBe:mediator.example',
       })
     );
   });

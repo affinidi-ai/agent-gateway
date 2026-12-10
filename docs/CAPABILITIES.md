@@ -321,11 +321,12 @@ until an operator reconnects it. Messages about the connection from any other se
 An `admin_did`
 connection ignores setup messages: only an access check moves it to Connected.
 
-An `admin_did` registry's `registry_did` and `mediator_did` must each be a `did:web` or
-`did:peer`; a `did:web` with a port (`did:web:registry.example%3A8443`) is read from that
-port. The mediator's document must list a DIDComm endpoint, and every endpoint it lists
-must be an address the strict egress policy allows; each DIDComm endpoint the registry's
-document lists must be the mediator DID or such an address (see
+An `admin_did` registry's `registry_did` and `mediator_did` must each be a `did:web`,
+`did:webvh` or `did:peer`; a `did:web` with a port (`did:web:registry.example%3A8443`) is read
+from that port. A `did:webvh`'s log is fetched like a `did:web` document and must verify, and a
+deactivated `did:webvh` is refused. The mediator's document must list a DIDComm endpoint, and
+every endpoint it lists must be an address the strict egress policy allows; each DIDComm
+endpoint the registry's document lists must be the mediator DID or such an address (see
 [`POLICY.md`](POLICY.md#trust-registry-mediators)). Otherwise the request is refused with `400`
 (`mediator_did: …` or `registry_did: …`) and nothing is stored. The checks run again whenever
 the connection is built.

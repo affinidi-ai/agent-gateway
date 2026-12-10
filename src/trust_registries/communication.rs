@@ -3338,8 +3338,8 @@ pub(crate) async fn vet_admin_did_route(
     })
 }
 
-/// The DID document of `mediator_did`, refused unless it is a did:web or
-/// did:peer whose document lists a DIDComm endpoint, and every endpoint it
+/// The DID document of `mediator_did`, refused unless it is a did:web, did:webvh
+/// or did:peer whose document lists a DIDComm endpoint, and every endpoint it
 /// lists is an address the strict egress policy allows. The messaging SDK
 /// connects to those endpoints itself, so they are vetted before it is handed
 /// the DID. `AG_ALLOW_LOCAL_OOB` lifts the address check for local development,
@@ -3348,8 +3348,8 @@ pub(crate) async fn vet_mediator_did(mediator_did: &str) -> Result<serde_json::V
     vet_mediator_did_inner(mediator_did, skip_outbound_url_validation(), bdd_egress_allowlist().as_deref()).await
 }
 
-/// The DID document of `registry_did`, refused unless it is a did:web or
-/// did:peer, and each DIDComm endpoint it lists is `mediator_did` or an address
+/// The DID document of `registry_did`, refused unless it is a did:web, did:webvh
+/// or did:peer, and each DIDComm endpoint it lists is `mediator_did` or an address
 /// the strict egress policy allows. A message to the registry is routed by its
 /// document, so an endpoint naming another DID would have the messaging SDK
 /// resolve that DID outside the egress guard.
@@ -3423,13 +3423,18 @@ async fn vet_registry_did_inner(
     Ok(document)
 }
 
-/// The document of a did:web, fetched through the strict egress guard, or of a
-/// did:peer, read from the DID itself. No other method is resolved.
+/// The document of a did:web or a did:webvh, fetched through the strict egress
+/// guard (a did:webvh's log verified first), or of a did:peer, read from the DID
+/// itself. No other method is resolved.
 async fn resolve_for_vetting(
     did: &str,
     skip_guard: bool,
     exact_allowlist: Option<&str>,
 ) -> Result<serde_json::Value, String> {
+    #[cfg(feature = "didwebvh")]
+    if did.starts_with("did:webvh:") {
+        return resolve_did_webvh_document_inner(did, skip_guard, exact_allowlist).await;
+    }
     if did.starts_with("did:web:") {
         resolve_did_web_document_inner(did, skip_guard, exact_allowlist)
             .await
@@ -3437,7 +3442,7 @@ async fn resolve_for_vetting(
     } else if did.starts_with("did:peer:") {
         resolve_did_peer_document(did).map_err(|e| e.to_string())
     } else {
-        Err("only did:web and did:peer DIDs are resolved".to_string())
+        Err("only did:web, did:webvh and did:peer DIDs are resolved".to_string())
     }
 }
 
@@ -3640,6 +3645,63 @@ async fn resolve_did_web_document_inner(
         .json()
         .await
         .map_err(|e| TrustRegistryError::ConnectionError(format!("Failed to parse DID document for '{}': {}", did, e)))
+}
+
+/// The current document of a did:webvh. Its log (and its witness proofs, when
+/// the log names witnesses) is fetched through the strict egress guard, as a
+/// did:web's document is, then verified with didwebvh-rs: the SCID, the hash
+/// chain, every entry's proof and authorisation, and the witness threshold. A
+/// deactivated DID is refused.
+#[cfg(feature = "didwebvh")]
+async fn resolve_did_webvh_document_inner(
+    did: &str,
+    skip_guard: bool,
+    exact_allowlist: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    use didwebvh_rs::DIDWebVHState;
+    use didwebvh_rs::prelude::LogEntryMethods;
+
+    let url = didwebvh_rs::url::WebVHURL::parse_did_url(did).map_err(|e| format!("not a did:webvh: {e}"))?;
+    let log = fetch_did_webvh_file(&url, "did.jsonl", skip_guard, exact_allowlist).await?;
+    let entries = DIDWebVHState::parse_log_entries(&log).map_err(|e| format!("its log does not parse: {e}"))?;
+    let witness_proofs = if DIDWebVHState::needs_witness_proofs(&entries) {
+        Some(fetch_did_webvh_file(&url, "did-witness.json", skip_guard, exact_allowlist).await?)
+    } else {
+        None
+    };
+    let mut state = DIDWebVHState::default();
+    let (entry, metadata) = state
+        .resolve_log(did, &log, witness_proofs.as_deref())
+        .await
+        .map_err(|e| format!("its log does not verify: {e}"))?;
+    if metadata.deactivated {
+        return Err("it is deactivated".to_string());
+    }
+    entry
+        .get_did_document()
+        .map_err(|e| format!("its document cannot be read: {e}"))
+}
+
+/// One file of a did:webvh (`did.jsonl`, `did-witness.json`), fetched through
+/// the strict egress guard.
+#[cfg(feature = "didwebvh")]
+async fn fetch_did_webvh_file(
+    url: &didwebvh_rs::url::WebVHURL,
+    file: &str,
+    skip_guard: bool,
+    exact_allowlist: Option<&str>,
+) -> Result<String, String> {
+    let file_url = url
+        .get_http_url(Some(file))
+        .map_err(|e| format!("no URL for its {file}: {e}"))?;
+    let response = guarded_oob_get_inner(file_url.as_str(), false, skip_guard, exact_allowlist).await?;
+    if !response.status().is_success() {
+        return Err(format!("its {file} was answered with status {}", response.status()));
+    }
+    response
+        .text()
+        .await
+        .map_err(|e| format!("its {file} could not be read: {e}"))
 }
 
 /// Resolve a did:peer to its DID document (self-describing, no network call).
@@ -4979,6 +5041,161 @@ mod tests {
             .expect("AG_ALLOW_LOCAL_OOB admits a local mediator");
     }
 
+    /// A did:webvh hosted at `listener`'s port on this machine, whose document
+    /// lists `endpoint` as its DIDComm endpoint: the DID, its one-entry log and
+    /// its update key.
+    #[cfg(feature = "didwebvh")]
+    async fn local_did_webvh(
+        listener: &TcpListener,
+        endpoint: &str,
+    ) -> (String, String, didwebvh_rs::prelude::Secret) {
+        use didwebvh_rs::prelude::{CreateDIDConfig, KeyType, Parameters, create_did, generate_did_key};
+
+        let port = listener
+            .local_addr()
+            .unwrap()
+            .port();
+        let (_, update_key) = generate_did_key(KeyType::Ed25519).unwrap();
+        let parameters = Parameters {
+            update_keys: Some(std::sync::Arc::new(vec![didwebvh_rs::Multibase::new(
+                update_key
+                    .get_public_keymultibase()
+                    .unwrap(),
+            )])),
+            ..Default::default()
+        };
+        let document = json!({
+            "@context": ["https://www.w3.org/ns/did/v1"],
+            "id": "{DID}",
+            "service": [{ "id": "{DID}#didcomm", "type": "DIDCommMessaging", "serviceEndpoint": [{ "uri": endpoint }] }],
+        });
+        let created = create_did(
+            CreateDIDConfig::builder()
+                .address(format!("http://localhost:{port}/"))
+                .authorization_key(update_key.clone())
+                .did_document(document)
+                .parameters(parameters)
+                // A minute ago, so an entry a test adds now has a later versionTime.
+                .version_time((chrono::Utc::now() - chrono::Duration::minutes(1)).fixed_offset())
+                .build()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let log = serde_json::to_string(created.log_entry()).unwrap();
+        (created.did().to_string(), log, update_key)
+    }
+
+    /// Serves `log` as the answer to every request to `listener`.
+    #[cfg(feature = "didwebvh")]
+    fn serve_did_log(
+        listener: TcpListener,
+        log: String,
+    ) {
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{log}", log.len());
+        serve_every_request(listener, Box::leak(response.into_boxed_str()));
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn a_did_webvh_mediator_is_vetted_from_its_verified_log() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let (did, log, _) = local_did_webvh(&listener, "https://1.2.3.4/").await;
+        serve_did_log(listener, log);
+
+        let document = vet_mediator_did_inner(&did, true, None)
+            .await
+            .expect("a did:webvh mediator whose log verifies is accepted");
+        assert_eq!(document["id"], json!(did));
+        assert_eq!(didcomm_service_endpoints(&document), vec!["https://1.2.3.4/".to_string()]);
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn a_did_webvh_registry_reached_through_its_did_webvh_mediator_is_accepted() {
+        let mediator = "did:webvh:QmcBJSvnNLxCApSvnkYXDwYeTt7iDT7CVyz7z3tZgP5HBe:mediator.example";
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let (registry, log, _) = local_did_webvh(&listener, mediator).await;
+        serve_did_log(listener, log);
+
+        let document = vet_registry_did_inner(&registry, mediator, true, None)
+            .await
+            .expect("a registry reached through the mediator DID is accepted");
+        assert_eq!(didcomm_service_endpoints(&document), vec![mediator.to_string()]);
+        let another = "did:webvh:QmcBJSvnNLxCApSvnkYXDwYeTt7iDT7CVyz7z3tZgP5HBe:other-mediator.example";
+        match vet_registry_did_inner(&registry, another, true, None).await {
+            Err(TrustRegistryError::ConnectionError(reason)) => assert_eq!(reason, REGISTRY_DID_REFUSED),
+            other => panic!("a registry reached through another mediator must be refused, got {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn a_did_webvh_whose_log_does_not_verify_is_refused() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let (did, log, _) = local_did_webvh(&listener, "https://1.2.3.4/").await;
+        serve_did_log(listener, log.replace("https://1.2.3.4/", "https://5.6.7.8/"));
+
+        match vet_mediator_did_inner(&did, true, None).await {
+            Err(TrustRegistryError::ConnectionError(reason)) => assert_eq!(reason, MEDIATOR_REFUSED),
+            other => panic!("a tampered log must be refused, got {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn a_deactivated_did_webvh_is_refused() {
+        use didwebvh_rs::prelude::{UpdateDIDConfig, update_did};
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let (did, log, update_key) = local_did_webvh(&listener, "https://1.2.3.4/").await;
+        let mut state = didwebvh_rs::DIDWebVHState::default();
+        state
+            .resolve_log(&did, &log, None)
+            .await
+            .unwrap();
+        let deactivation = update_did(
+            UpdateDIDConfig::builder()
+                .state(state)
+                .signing_key(update_key)
+                .deactivate(true)
+                .build()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let log = format!("{log}\n{}", serde_json::to_string(deactivation.log_entry()).unwrap());
+        serve_did_log(listener, log);
+
+        match vet_mediator_did_inner(&did, true, None).await {
+            Err(TrustRegistryError::ConnectionError(reason)) => assert_eq!(reason, MEDIATOR_REFUSED),
+            other => panic!("a deactivated did:webvh must be refused, got {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn a_did_webvh_on_an_internal_address_is_refused_by_the_egress_guard() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let (did, log, _) = local_did_webvh(&listener, "https://1.2.3.4/").await;
+        serve_did_log(listener, log);
+
+        match vet_mediator_did_inner(&did, false, None).await {
+            Err(TrustRegistryError::ConnectionError(reason)) => assert_eq!(reason, MEDIATOR_REFUSED),
+            other => panic!("a did:webvh on this machine must be refused without AG_ALLOW_LOCAL_OOB, got {other:?}"),
+        }
+    }
+
     #[test]
     fn every_didcomm_endpoint_of_a_document_is_listed() {
         let document = json!({
@@ -6244,6 +6461,15 @@ mod tests {
             .await
             .unwrap();
         let addr = listener.local_addr().unwrap();
+        serve_every_request(listener, response);
+        addr
+    }
+
+    /// Answers every request to `listener` with `response`. Loops for reuse.
+    fn serve_every_request(
+        listener: TcpListener,
+        response: &'static str,
+    ) {
         tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else {
@@ -6257,7 +6483,6 @@ mod tests {
                 let _ = sock.flush().await;
             }
         });
-        addr
     }
 
     #[tokio::test]

@@ -1,0 +1,16 @@
+branch: fix/admin-did-webvh
+changes:
+  added: []
+  changed: []
+  fixed:
+    - timestamp: '2026-12-09T08:33:40Z'
+      title: Connect to a trust registry by admin DID when its mediator is a did:webvh
+      description: >-
+        An admin_did trust registry accepted only did:web and did:peer for its registry and
+        mediator DIDs, so a registry whose mediator is known only by its did:webvh could not be
+        added. Both may now be a did:webvh, in the Add Trust Registry form and the API. The gateway fetches the DID's log, and its witness
+        proofs when the log names witnesses, through the same strict egress check as a did:web
+        document, verifies the log, and refuses a log that does not verify or a deactivated DID.
+  removed: []
+  security: []
+  breaking: []

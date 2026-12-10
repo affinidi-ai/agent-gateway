@@ -131,8 +131,8 @@ fn required_did(
         return Err(format!("{field} must not contain whitespace or control characters"));
     }
     crate::identity::credential_identity::validate_did(&did).map_err(|e| format!("{field}: {e}"))?;
-    if !(did.starts_with("did:web:") || did.starts_with("did:peer:")) {
-        return Err(format!("{field} must be a did:web or did:peer"));
+    if !(did.starts_with("did:web:") || did.starts_with("did:webvh:") || did.starts_with("did:peer:")) {
+        return Err(format!("{field} must be a did:web, did:webvh or did:peer"));
     }
     Ok(did)
 }
@@ -686,14 +686,33 @@ mod tests {
             Some(key.to_string()),
             Some("did:web:mediator.example".to_string()),
         );
-        assert_eq!(registry, Err("registry_did must be a did:web or did:peer".to_string()));
+        assert_eq!(registry, Err("registry_did must be a did:web, did:webvh or did:peer".to_string()));
         let mediator = RegistrySetup::from_request(
             RegistryTransportKind::AdminDid,
             None,
             Some("did:peer:2.Ez6LSregistry".to_string()),
             Some(key.to_string()),
         );
-        assert_eq!(mediator, Err("mediator_did must be a did:web or did:peer".to_string()));
+        assert_eq!(mediator, Err("mediator_did must be a did:web, did:webvh or did:peer".to_string()));
+    }
+
+    #[test]
+    fn test_setup_admin_did_accepts_a_did_webvh_registry_and_mediator() {
+        let registry = "did:webvh:QmcBJSvnNLxCApSvnkYXDwYeTt7iDT7CVyz7z3tZgP5HBe:registry.example";
+        let mediator = "did:webvh:QmcBJSvnNLxCApSvnkYXDwYeTt7iDT7CVyz7z3tZgP5HBe:mediator.example";
+        let setup = RegistrySetup::from_request(
+            RegistryTransportKind::AdminDid,
+            None,
+            Some(registry.to_string()),
+            Some(mediator.to_string()),
+        );
+        assert_eq!(
+            setup,
+            Ok(RegistrySetup::AdminDid {
+                registry_did: registry.to_string(),
+                mediator_did: mediator.to_string()
+            })
+        );
     }
 
     #[test]
