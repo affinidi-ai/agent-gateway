@@ -362,8 +362,14 @@ A trust agent answers a sign-in whose cryptosuite it does not have exactly as it
 that does not verify. When it refuses an ML-DSA-87 sign-in, verifying the connection fails with
 `VTA refused the ML-DSA-87 sign-in (HTTP …): this VTA may not support ML-DSA-87 control keys
 (mldsa87-jcs-2024), or has not granted this control DID`, the connection stays unusable, and the
-gateway never signs in with Ed25519 instead. Use an Ed25519 key with a trust agent that does not
-verify `mldsa87-jcs-2024`.
+gateway never signs in with Ed25519 instead.
+
+> **Check the trust agent first.** Because ML-DSA-87 is the default behind a `did:webvh`, a
+> gateway connecting to a trust agent that does not verify `mldsa87-jcs-2024` must set
+> `control_key_algorithm = "ed25519"` (`[vta]`) or `"control_key_algorithm": "ed25519"` (the
+> connection) before the key is minted. A key already minted keeps its algorithm, so changing the
+> setting afterwards does not help: add the connection again with Ed25519, or give `[vta]` a new
+> key in its `auth_key_source`.
 
 The trust agent resolves a published `did:webvh` on every authentication, so that path must be
 reachable from it and publicly resolvable: a trust agent's DID resolver blocks loopback and

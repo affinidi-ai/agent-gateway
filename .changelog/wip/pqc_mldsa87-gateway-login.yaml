@@ -11,7 +11,9 @@ changes:
         (ed25519 or mldsa87) on connection creation or in [vta]. Keys are stored with their
         algorithm, so existing Ed25519 keys are kept and never read as ML-DSA-87. A trust agent
         that refuses an ML-DSA-87 sign-in leaves the connection unusable with an error saying it
-        may not support ML-DSA-87; the gateway never falls back to Ed25519.
+        may not support ML-DSA-87; the gateway never falls back to Ed25519. An ML-DSA-87 sign-in
+        needs a trust agent that verifies mldsa87-jcs-2024: against an older one, set
+        control_key_algorithm = "ed25519" before the key is minted.
   changed: []
   fixed: []
   removed: []

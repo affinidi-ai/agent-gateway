@@ -70,6 +70,7 @@ enum Material {
     MlDsa87 {
         seed: Zeroizing<[u8; 32]>,
         secret: Box<affinidi_secrets_resolver::secrets::Secret>,
+        public_multibase: String,
         update: SigningKey,
     },
 }
@@ -103,12 +104,17 @@ fn ed25519_multibase(key: &SigningKey) -> String {
     multibase::encode(Base::Base58Btc, &prefixed)
 }
 
-fn hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
+/// Append `bytes` as lowercase hex with no intermediate allocation, so a seed
+/// written into a [`Zeroizing`] buffer leaves no unwiped copy behind.
+fn push_hex(
+    out: &mut String,
+    bytes: &[u8],
+) {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
     for byte in bytes {
-        out.push_str(&format!("{byte:02x}"));
+        out.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        out.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
     }
-    out
 }
 
 impl ControlKey {
@@ -137,10 +143,15 @@ impl ControlKey {
     ) -> Self {
         let seed = Zeroizing::new(seed);
         let secret = affinidi_secrets_resolver::secrets::Secret::generate_ml_dsa_87(None, Some(&seed));
+        let public_multibase = secret
+            .get_public_keymultibase()
+            .expect("an ML-DSA-87 key generated from a seed has a multikey encoding");
+        let update_seed = Zeroizing::new(update_seed);
         Self {
             material: Material::MlDsa87 {
                 seed,
                 secret: Box::new(secret),
+                public_multibase,
                 update: SigningKey::from_bytes(&update_seed),
             },
             did: String::new(),
@@ -196,13 +207,17 @@ impl ControlKey {
     /// as its bare hex seed, exactly as older releases wrote it, an ML-DSA-87
     /// key as `mldsa87:<seed>:<update seed>`. Handle as a secret.
     pub fn stored_value(&self) -> Zeroizing<String> {
-        Zeroizing::new(match &self.material {
-            Material::Ed25519(signing) => hex(&signing.to_bytes()),
+        let mut out = Zeroizing::new(String::with_capacity(ML_DSA_87_STORED_PREFIX.len() + 2 * 64 + 1));
+        match &self.material {
+            Material::Ed25519(signing) => push_hex(&mut out, Zeroizing::new(signing.to_bytes()).as_slice()),
             Material::MlDsa87 { seed, update, .. } => {
-                let update_seed = Zeroizing::new(update.to_bytes());
-                format!("{ML_DSA_87_STORED_PREFIX}{}:{}", hex(seed.as_slice()), hex(update_seed.as_slice()))
+                out.push_str(ML_DSA_87_STORED_PREFIX);
+                push_hex(&mut out, seed.as_slice());
+                out.push(':');
+                push_hex(&mut out, Zeroizing::new(update.to_bytes()).as_slice());
             }
-        })
+        }
+        out
     }
 
     /// The signature algorithm of this key.
@@ -237,7 +252,9 @@ impl ControlKey {
     /// The 32-byte Ed25519 seed, hex-encoded. Test-only.
     #[cfg(test)]
     pub fn seed_hex(&self) -> String {
-        hex(&self.seed_bytes())
+        let mut out = String::new();
+        push_hex(&mut out, &self.seed_bytes());
+        out
     }
 
     /// The Ed25519 seed of the key that signs this identity's `did:webvh` log
@@ -312,9 +329,7 @@ impl ControlKey {
     pub fn public_key_multibase(&self) -> String {
         match &self.material {
             Material::Ed25519(signing) => ed25519_multibase(signing),
-            Material::MlDsa87 { secret, .. } => secret
-                .get_public_keymultibase()
-                .unwrap_or_default(),
+            Material::MlDsa87 { public_multibase, .. } => public_multibase.clone(),
         }
     }
 }
