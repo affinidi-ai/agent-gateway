@@ -10,8 +10,8 @@ changes:
       description: >-
         A policy nested thousands of brackets deep could overflow the Rego parser's stack and
         abort the whole gateway, and a stored one did it again at every restart. Policies over
-        128 KiB or nested deeper than 64 levels of brackets and unary minus signs are now
-        refused when saved, simulated or assigned. A stored policy over those limits that
+        128 KiB, nested deeper than 64 levels of brackets and unary minus signs, or chaining more
+        than 500 operators in one expression are now refused when saved, simulated or assigned. A stored policy over those limits that
         compiled before this upgrade fails closed on load (a gateway policy denies every
         request for that gateway) until it is shortened and saved again.
     - timestamp: '2026-12-09T09:00:00Z'

@@ -151,44 +151,68 @@ pub const MAX_REGO_BYTES: usize = 128 * 1024;
 /// recurses without a depth limit and aborts the process on a stack overflow.
 pub const MAX_REGO_NESTING: usize = 64;
 
+/// Most operators one expression may chain. The parser builds `a + b + c ...` as a tree as deep as
+/// the chain is long, and evaluating or dropping that tree recurses to the same depth.
+pub const MAX_REGO_OPERATORS: usize = 500;
+
 fn too_deep() -> String {
     format!("Policy is nested too deeply: the limit is {MAX_REGO_NESTING} levels of brackets and unary minus signs")
 }
 
-/// Refuse a Rego body too large or too deeply nested to compile safely.
+fn too_many_operators() -> String {
+    format!("Policy chains too many operators in one expression: the limit is {MAX_REGO_OPERATORS}")
+}
+
+/// Refuse a Rego body too large, too deeply nested or with too long an operator chain to compile
+/// safely.
 ///
-/// Runs before any parse, so a hostile body is refused rather than aborting the
-/// process. Each bracket and each `-` in an unbroken run of them counts as a level, because
-/// the parser recurses on both. Brackets inside strings and comments do not count.
+/// Runs before any parse, so a hostile body is refused rather than aborting the process. Each
+/// bracket and each `-` in an unbroken run of them counts as a level, because the parser recurses
+/// on both, and the operators of one expression count together: the count starts again at a comma,
+/// a semicolon and a line break that ends a statement (one outside parentheses and square
+/// brackets). Brackets and operators inside strings and comments do not count, and a comment is
+/// whitespace.
 pub fn check_rego_complexity(policy: &str) -> Result<(), String> {
     if policy.len() > MAX_REGO_BYTES {
         return Err(format!("Policy is too large: the limit is {MAX_REGO_BYTES} bytes"));
     }
     let bytes = policy.as_bytes();
-    let (mut depth, mut negations, mut i) = (0usize, 0usize, 0usize);
+    let mut open: Vec<u8> = Vec::new();
+    let (mut negations, mut operators, mut i) = (0usize, 0usize, 0usize);
     while i < bytes.len() {
         match bytes[i] {
             b'-' => {
                 negations += 1;
-                if depth + negations > MAX_REGO_NESTING {
+                operators += 1;
+                if open.len() + negations > MAX_REGO_NESTING {
                     return Err(too_deep());
+                }
+                if operators > MAX_REGO_OPERATORS {
+                    return Err(too_many_operators());
                 }
                 i += 1;
                 continue;
             }
-            b' ' | b'\t' | b'\r' | b'\n' => {
+            b'\n' => {
+                if !matches!(open.last(), Some(b'(' | b'[')) {
+                    operators = 0;
+                }
                 i += 1;
                 continue;
             }
-            _ => negations = 0,
-        }
-        match bytes[i] {
+            b' ' | b'\t' | b'\r' => {
+                i += 1;
+                continue;
+            }
             b'#' => {
                 while i < bytes.len() && bytes[i] != b'\n' {
                     i += 1;
                 }
                 continue;
             }
+            _ => negations = 0,
+        }
+        match bytes[i] {
             b'"' => {
                 i += 1;
                 while i < bytes.len() && bytes[i] != b'"' && bytes[i] != b'\n' {
@@ -206,12 +230,21 @@ pub fn check_rego_complexity(policy: &str) -> Result<(), String> {
                 }
             }
             b'[' | b'(' | b'{' => {
-                depth += 1;
-                if depth > MAX_REGO_NESTING {
+                open.push(bytes[i]);
+                if open.len() > MAX_REGO_NESTING {
                     return Err(too_deep());
                 }
             }
-            b']' | b')' | b'}' => depth = depth.saturating_sub(1),
+            b']' | b')' | b'}' => {
+                open.pop();
+            }
+            b',' | b';' => operators = 0,
+            b'+' | b'*' | b'/' | b'%' | b'|' | b'&' | b'<' | b'>' | b'=' | b'!' => {
+                operators += 1;
+                if operators > MAX_REGO_OPERATORS {
+                    return Err(too_many_operators());
+                }
+            }
             _ => {}
         }
         i += 1;
@@ -1452,8 +1485,78 @@ mod tests {
     fn complexity_guard_accepts_ordinary_subtraction_and_short_negation() {
         let rego = "package surface.policy\nallow if { a - b - c - d == -1; x := - -2 }\n";
         assert_eq!(check_rego_complexity(rego), Ok(()));
-        let chained = format!("package surface.policy\nx := 1{}\n", " - 1".repeat(5000));
+        let chained = format!("package surface.policy\nx := 1{}\n", " - 1".repeat(MAX_REGO_OPERATORS / 2));
         assert_eq!(check_rego_complexity(&chained), Ok(()));
+    }
+
+    #[test]
+    fn complexity_guard_counts_unary_minus_signs_separated_by_comments() {
+        let rego = format!("package surface.policy\nallow if {{ x := {}1 }}", "- #\n".repeat(20_000));
+        let error = check_rego_complexity(&rego).unwrap_err();
+        assert!(error.contains("nested too deeply"), "{error}");
+    }
+
+    #[test]
+    fn complexity_guard_refuses_a_long_operator_chain_however_it_is_written() {
+        let operators = MAX_REGO_OPERATORS + 1;
+        let chains = [
+            format!("x := 1{}", " + 1".repeat(operators)),
+            format!("x := 1{}", " | 1".repeat(operators)),
+            format!("x := 1{}", " - 1".repeat(operators)),
+            format!("x := (1{})", " +\n 1".repeat(operators)),
+            format!("x := [1{}]", " + 1".repeat(operators)),
+        ];
+        for chain in chains {
+            let error = check_rego_complexity(&format!("package surface.policy\n{chain}\n")).unwrap_err();
+            assert!(error.contains("too many operators"), "{error}");
+        }
+    }
+
+    #[test]
+    fn complexity_guard_counts_operators_per_expression_not_per_policy() {
+        let statements = "x := 1 + 1 + 1\n".repeat(5000);
+        let items = format!("xs := [{}]\n", "1 + 1, ".repeat(5000));
+        let rego = format!("package surface.policy\nallow if {{\n{statements}}}\n{items}");
+        assert_eq!(check_rego_complexity(&rego), Ok(()));
+    }
+
+    #[test]
+    fn complexity_guard_ignores_operators_in_strings_and_comments() {
+        let rego = format!("package surface.policy\n# {}\nx := \"{}\"\n", "+".repeat(900), "|".repeat(900));
+        assert_eq!(check_rego_complexity(&rego), Ok(()));
+    }
+
+    #[test]
+    fn the_longest_allowed_operator_chain_compiles_evaluates_and_drops_on_a_small_stack() {
+        for operator in ["+", "|", "-", "*"] {
+            let term = if operator == "|" {
+                "{1}"
+            } else {
+                "1"
+            };
+            let chain = format!("{term}{}", format!(" {operator} {term}").repeat(MAX_REGO_OPERATORS - 2));
+            let rego =
+                format!("package surface.policy\ndefault allow := false\nallow if {{ x := {chain}; x != null }}\n");
+            let outcome = std::thread::Builder::new()
+                .stack_size(2 * 1024 * 1024)
+                .spawn(move || {
+                    let engine = crate::policies::opa::OpaEngine::new();
+                    engine.load_policy("chain", &rego)?;
+                    let decision = engine.evaluate(serde_json::json!({}));
+                    drop(engine);
+                    decision
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                })
+                .unwrap()
+                .join();
+            assert!(
+                outcome
+                    .expect("the chain overflowed the stack")
+                    .is_ok(),
+                "operator {operator}"
+            );
+        }
     }
 
     #[test]
