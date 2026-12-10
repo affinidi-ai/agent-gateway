@@ -734,6 +734,37 @@ pub async fn derive_credential_identity(
         .await
 }
 
+/// Keeps a `from_transit_token` identity of one tenant from resolving to the
+/// DID of another tenant's identity with the same fields: its hash also covers
+/// the surface's tenant. Every other mode, and a surface with no tenant, keeps
+/// the hash it was derived with.
+pub fn scope_transit_token_identity(
+    managed_identity: &ManagedIdentityConfig,
+    identity: CredentialIdentity,
+    tenant_id: Option<&str>,
+) -> CredentialIdentity {
+    match (managed_identity, identity, tenant_id.filter(|tenant| !tenant.is_empty())) {
+        (
+            ManagedIdentityConfig::FromTransitToken { .. },
+            CredentialIdentity::Derived {
+                identity_fields,
+                identity_hash,
+                credential_updated_at,
+            },
+            Some(tenant),
+        ) => CredentialIdentity::Derived {
+            identity_fields,
+            identity_hash: hash_credential(&[
+                ("credential_type", "transit_token"),
+                ("identity_hash", identity_hash.as_str()),
+                ("tenant_id", tenant),
+            ]),
+            credential_updated_at,
+        },
+        (_, identity, _) => identity,
+    }
+}
+
 /// The identity fields and hash of validated inbound JWT claims: the value of
 /// `claim` in the caller's verified token (the Entra Agent ID `oid` by
 /// default), namespaced by `namespace_claims` so the same object id under
@@ -1143,6 +1174,40 @@ mod tests {
                 ),
                 "{invalid:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_transit_token_identity_is_scoped_to_its_tenant() {
+        let fields: std::collections::BTreeMap<String, String> = [("name".to_string(), "Agent".to_string())]
+            .into_iter()
+            .collect();
+        let config = ManagedIdentityConfig::FromTransitToken { fields: fields.clone() };
+        let hash_for = |tenant: Option<&str>| match scope_transit_token_identity(
+            &config,
+            transit_token_identity(&fields).unwrap(),
+            tenant,
+        ) {
+            CredentialIdentity::Derived { identity_hash, .. } => identity_hash,
+            other => panic!("expected a derived identity, got {other:?}"),
+        };
+        let unscoped = hash_for(None);
+        let acme = hash_for(Some("acme"));
+        assert_ne!(acme, unscoped);
+        assert_ne!(acme, hash_for(Some("globex")));
+        assert_eq!(acme, hash_for(Some("acme")));
+        assert_eq!(unscoped, hash_for(Some("")));
+
+        let other_mode = ManagedIdentityConfig::Static {
+            did: "did:web:example.com".to_string(),
+        };
+        let bound = CredentialIdentity::Bound {
+            did: "did:web:example.com".to_string(),
+            identity_fields: HashMap::new(),
+        };
+        match scope_transit_token_identity(&other_mode, bound, Some("acme")) {
+            CredentialIdentity::Bound { did, .. } => assert_eq!(did, "did:web:example.com"),
+            other => panic!("expected the identity unchanged, got {other:?}"),
         }
     }
 

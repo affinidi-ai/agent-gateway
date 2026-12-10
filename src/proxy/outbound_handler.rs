@@ -2106,7 +2106,7 @@ async fn step_resolve_agent_identity(
             crate::proxy::handler::CALLER_IDENTITY_UNRESOLVED.to_string(),
         )));
     }
-    match crate::identity::credential_identity::derive_credential_identity(
+    let derived = crate::identity::credential_identity::derive_credential_identity(
         managed_identity,
         state
             .certificates_store
@@ -2114,7 +2114,18 @@ async fn step_resolve_agent_identity(
         state.secrets_store.as_ref(),
     )
     .await
-    {
+    .map(|resolved| {
+        resolved.map(|identity| {
+            crate::identity::credential_identity::scope_transit_token_identity(
+                managed_identity,
+                identity,
+                ctx.surface
+                    .tenant_id
+                    .as_deref(),
+            )
+        })
+    });
+    match derived {
         Ok(Some(crate::identity::credential_identity::CredentialIdentity::Bound { did, identity_fields })) => {
             debug!(
                 request_id = %ctx.trace_id,

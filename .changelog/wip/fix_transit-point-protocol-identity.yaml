@@ -3,7 +3,7 @@ changes:
   added:
     - timestamp: '2026-12-07T00:00:00Z'
       title: Add a fixed identity bound to a Transit Point's transit token
-      description: A Transit Point's Agent Identity can present a fixed set of identity fields to every holder of its transit token (`from_transit_token`), so a managed agent gets a verifiable identity on agent-to-MCP calls without sending identity metadata. A save needs `require_transit_token` and at least one field with a plain name; names and values may not hold a NUL character.
+      description: A Transit Point's Agent Identity can present a fixed set of identity fields to every holder of its transit token (`from_transit_token`), so a managed agent gets a verifiable identity on agent-to-MCP calls without sending identity metadata. A save needs `require_transit_token` and at least one field with a plain name; names and values may not hold a NUL character. The identity also covers the surface's tenant, so another tenant's Transit Point with the same fields does not get the same DID.
   changed:
     - timestamp: '2026-12-07T00:00:01Z'
       title: Offer both Transit Point types on every A2A, AP2 and MCP surface

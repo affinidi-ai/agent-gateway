@@ -2629,7 +2629,13 @@ no identity metadata is served. The identity counts as `unverified` in policy in
 configuration, not proven by the request.
 
 One identity applies to every holder of any valid transit token of the Transit Point; callers
-are not told apart.
+are not told apart. The identity hash also covers the surface's tenant, so the same fields on
+Transit Points of different tenants give different DIDs, while Transit Points of one tenant (and a
+surface with no tenant) that set the same fields share one.
+
+The fixed identity rides in an A2A message, so it is presented on requests that carry one. An A2A
+request with no message, such as `tasks/get` or `tasks/cancel`, is forwarded without it, as for
+every managed identity mode.
 
 A save is refused unless the Transit Point sets `require_transit_token` and `fields` has at
 least one entry, each with a plain name (not empty, not padded with whitespace, not
