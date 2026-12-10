@@ -5073,19 +5073,47 @@ mod tests {
         listener: &TcpListener,
         endpoint: &str,
     ) -> (String, String, didwebvh_rs::prelude::Secret) {
+        let (did, log, update_key, _) = local_did_webvh_with_witness(listener, endpoint, false).await;
+        (did, log, update_key)
+    }
+
+    /// [`local_did_webvh`], and when `witnessed`, a log that names one witness
+    /// (threshold 1) and that witness's proof for the entry, as `did-witness.json`
+    /// would serve it (`[]` otherwise).
+    #[cfg(feature = "didwebvh")]
+    async fn local_did_webvh_with_witness(
+        listener: &TcpListener,
+        endpoint: &str,
+        witnessed: bool,
+    ) -> (String, String, didwebvh_rs::prelude::Secret, String) {
         use didwebvh_rs::prelude::{CreateDIDConfig, KeyType, Parameters, create_did, generate_did_key};
+        use didwebvh_rs::witness::{Witness, Witnesses};
 
         let port = listener
             .local_addr()
             .unwrap()
             .port();
         let (_, update_key) = generate_did_key(KeyType::Ed25519).unwrap();
+        let (witness_did, witness_key) = generate_did_key(KeyType::Ed25519).unwrap();
+        let witness = witnessed.then(|| {
+            std::sync::Arc::new(Witnesses::Value {
+                threshold: 1,
+                witnesses: vec![Witness {
+                    id: didwebvh_rs::Multibase::new(
+                        witness_key
+                            .get_public_keymultibase()
+                            .unwrap(),
+                    ),
+                }],
+            })
+        });
         let parameters = Parameters {
             update_keys: Some(std::sync::Arc::new(vec![didwebvh_rs::Multibase::new(
                 update_key
                     .get_public_keymultibase()
                     .unwrap(),
             )])),
+            witness,
             ..Default::default()
         };
         let document = json!({
@@ -5101,13 +5129,15 @@ mod tests {
                 .parameters(parameters)
                 // A minute ago, so an entry a test adds now has a later versionTime.
                 .version_time((chrono::Utc::now() - chrono::Duration::minutes(1)).fixed_offset())
+                .witness_secret(witness_did, witness_key)
                 .build()
                 .unwrap(),
         )
         .await
         .unwrap();
         let log = serde_json::to_string(created.log_entry()).unwrap();
-        (created.did().to_string(), log, update_key)
+        let witness_proofs = serde_json::to_string(created.witness_proofs()).unwrap();
+        (created.did().to_string(), log, update_key, witness_proofs)
     }
 
     /// Serves `log` as the answer to every request to `listener`.
@@ -5118,6 +5148,106 @@ mod tests {
     ) {
         let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{log}", log.len());
         serve_every_request(listener, Box::leak(response.into_boxed_str()));
+    }
+
+    /// Serves `log` at `did.jsonl`, and `witness_proofs`, when given, at
+    /// `did-witness.json`. Any other request is answered `404`.
+    #[cfg(feature = "didwebvh")]
+    fn serve_did_webvh_files(
+        listener: TcpListener,
+        log: String,
+        witness_proofs: Option<String>,
+    ) {
+        const NOT_FOUND: &str = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let ok = |body: &str| {
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+        };
+        let log = ok(&log);
+        let witness_proofs = witness_proofs.map(|proofs| ok(&proofs));
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = [0u8; 2048];
+                let read = sock
+                    .read(&mut buf)
+                    .await
+                    .unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..read]);
+                let path = request
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default();
+                let response = if path.ends_with("/did.jsonl") {
+                    log.as_str()
+                } else if path.ends_with("/did-witness.json") {
+                    witness_proofs
+                        .as_deref()
+                        .unwrap_or(NOT_FOUND)
+                } else {
+                    NOT_FOUND
+                };
+                let _ = sock
+                    .write_all(response.as_bytes())
+                    .await;
+                let _ = sock.flush().await;
+            }
+        });
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn a_witnessed_did_webvh_is_vetted_with_its_witness_proofs() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let (did, log, _, witness_proofs) = local_did_webvh_with_witness(&listener, "https://1.2.3.4/", true).await;
+        assert!(log.contains("\"witness\""), "the log names its witness");
+        serve_did_webvh_files(listener, log, Some(witness_proofs));
+
+        let document = vet_mediator_did_inner(&did, true, None)
+            .await
+            .expect("a witnessed did:webvh whose witness proofs meet the threshold is accepted");
+        assert_eq!(didcomm_service_endpoints(&document), vec!["https://1.2.3.4/".to_string()]);
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn a_witnessed_did_webvh_without_its_witness_proofs_is_refused() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let (did, log, _, _) = local_did_webvh_with_witness(&listener, "https://1.2.3.4/", true).await;
+        serve_did_webvh_files(listener, log, None);
+
+        match resolve_did_webvh_document_inner(&did, true, None).await {
+            Err(reason) => assert!(reason.contains("did-witness.json") && reason.contains("404"), "{reason}"),
+            Ok(_) => panic!("a witnessed log without its did-witness.json must be refused"),
+        }
+        match vet_mediator_did_inner(&did, true, None).await {
+            Err(TrustRegistryError::ConnectionError(reason)) => assert_eq!(reason, MEDIATOR_REFUSED),
+            other => panic!("a witnessed log without its did-witness.json must be refused, got {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn a_witnessed_did_webvh_with_another_entrys_witness_proofs_is_refused() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let (did, log, _, _) = local_did_webvh_with_witness(&listener, "https://1.2.3.4/", true).await;
+        let other = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let (_, _, _, other_proofs) = local_did_webvh_with_witness(&other, "https://1.2.3.4/", true).await;
+        serve_did_webvh_files(listener, log, Some(other_proofs));
+
+        match resolve_did_webvh_document_inner(&did, true, None).await {
+            Err(reason) => assert!(reason.starts_with("its log does not verify"), "{reason}"),
+            Ok(_) => panic!("witness proofs for another entry must not meet the threshold"),
+        }
     }
 
     #[cfg(feature = "didwebvh")]
