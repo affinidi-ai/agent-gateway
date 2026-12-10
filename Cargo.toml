@@ -134,15 +134,16 @@ affinidi-did-common = "0.4.10"
 # at any released version (and does not implement upstream either). `ssi` keeps
 # every other suite — see `src/identity/ssi/di_jcs.rs`. The same version as
 # `didwebvh-rs` and `trust-tasks-proof` use, so their `Signer` is this one.
-affinidi-data-integrity = { version = "0.10.0", features = ["ml-dsa"] }
+affinidi-data-integrity = "0.10.0"
 # Supplies the `KeyType` that `affinidi-data-integrity`'s resolver trait returns.
-# Must track the version *that* crate uses (0.7.x) — `did-peer` pulls an older
-# 0.4 in parallel, and the two `KeyType`s are different types.
-affinidi-secrets-resolver = { version = "0.7.1", features = ["ml-dsa"] }
+# Must track the version *that* crate uses (0.7.x). Stored secrets are the 0.5
+# `Secret` from `affinidi-tdk-common` (`did-peer` pulls a 0.4 too), so
+# `AdminDidSigner::from_secrets` converts its key to this generation.
+affinidi-secrets-resolver = "0.7.1"
 # Signs the Trust Tasks a trust registry reached by admin DID accepts, with the
 # same `eddsa-jcs-2022` proof the registry's own client produces. Newer than the
 # copy `affinidi-messaging-sdk` uses, to share `affinidi-data-integrity` 0.10.
-trust-tasks-proof = { version = "0.46.0", default-features = false, features = ["affinidi", "ml-dsa"] }
+trust-tasks-proof = { version = "0.46.0", default-features = false, features = ["affinidi"] }
 ssi = "0.16.0"
 ssi-json-ld = "0.3.3"
 ssi-claims-core = "0.2.0"
