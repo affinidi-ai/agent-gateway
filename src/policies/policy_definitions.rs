@@ -1460,7 +1460,9 @@ mod tests {
     fn load_policy_refuses_a_long_run_of_unary_minus() {
         let engine = crate::policies::opa::OpaEngine::new();
         let rego = format!("package surface.policy\nallow if {{ x := {}1 }}", "- ".repeat(20_000));
-        let error = engine.load_policy("minus", &rego).unwrap_err();
+        let error = engine
+            .load_policy("minus", &rego)
+            .unwrap_err();
         assert!(error.contains("nested too deeply"), "{error}");
     }
 
