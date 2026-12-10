@@ -3442,7 +3442,7 @@ async fn resolve_for_vetting(
     } else if did.starts_with("did:peer:") {
         resolve_did_peer_document(did).map_err(|e| e.to_string())
     } else {
-        Err("only did:web, did:webvh and did:peer DIDs are resolved".to_string())
+        Err(format!("only {} is resolved", super::transport::ADMIN_DID_METHODS))
     }
 }
 
