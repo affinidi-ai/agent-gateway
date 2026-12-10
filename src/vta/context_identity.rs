@@ -5,8 +5,13 @@
 //! is recoverable from two reads the trust agent already answers: the context's
 //! `did`, and the key in that context whose public half the DID names. Nothing
 //! has to be *designated*, which is why there is no designation to keep in step.
+//! A context that signs as a `did:webvh` signs with the key its document lists
+//! under `assertionMethod`: Ed25519, or ML-DSA-87, whose public key is too large
+//! for a `did:key`.
 //!
-//! Signing a document goes through `keys/sign-document/0.1`. The trust agent
+//! Signing a document goes through `keys/sign-document`: `0.1` for an Ed25519
+//! key, `0.3` for an ML-DSA-87 one, the first version that signs with it. The
+//! key decides the cryptosuite, and the answer must carry exactly that one. The trust agent
 //! builds the proof itself and signs only as the DID the document names, only
 //! with a key that DID's own document lists for the requested proof purpose, so
 //! a request cannot point the signature at a key that is not the document's
@@ -21,6 +26,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
 
+use crate::identity::ssi::di_jcs::JcsSuite;
 use crate::vta::client::VtaRestClient;
 
 /// `vta/contexts/get/1.0`.
@@ -33,8 +39,11 @@ const TASK_CONTEXTS_GET: &str = "https://trusttasks.org/spec/vta/contexts/get/1.
 /// same public records.
 const TASK_KEYS_LIST: &str = "https://trusttasks.org/spec/keys/list/0.2";
 
-/// `keys/sign-document/0.1`.
+/// `keys/sign-document/0.1`, for an Ed25519 key.
 const TASK_KEYS_SIGN_DOCUMENT: &str = "https://trusttasks.org/spec/keys/sign-document/0.1";
+
+/// `keys/sign-document/0.3`, the first version that signs with an ML-DSA-87 key.
+const TASK_KEYS_SIGN_DOCUMENT_ML_DSA_87: &str = "https://trusttasks.org/spec/keys/sign-document/0.3";
 
 /// `keys/sign-jws/0.1`.
 const TASK_KEYS_SIGN_JWS: &str = "https://trusttasks.org/spec/keys/sign-jws/0.1";
@@ -119,14 +128,26 @@ pub(crate) async fn list_context_keys(
     bail!("the key listing of context `{context_id}` did not end within {KEY_LISTING_MAX_PAGES} pages")
 }
 
-/// The DID a context signs as, the key that DID is, its Ed25519 multibase
-/// public key, and the verification method a verifier resolves for it.
+/// The DID a context signs as, the key that DID is, its multibase public key,
+/// the verification method a verifier resolves for it, and the cryptosuite the
+/// key signs documents with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextIdentity {
     pub did: String,
     pub key_id: String,
     pub public_key: String,
     pub verification_method: String,
+    pub suite: JcsSuite,
+}
+
+impl ContextIdentity {
+    /// The `keys/sign-document` version that signs with this identity's key.
+    fn sign_document_task(&self) -> &'static str {
+        match self.suite {
+            JcsSuite::EddsaJcs2022 => TASK_KEYS_SIGN_DOCUMENT,
+            JcsSuite::MlDsa87Jcs2024 => TASK_KEYS_SIGN_DOCUMENT_ML_DSA_87,
+        }
+    }
 }
 
 /// Work out a context's identity from its record and a listing of its keys.
@@ -147,51 +168,63 @@ fn identity_from_records(
         .strip_prefix("did:key:")
         .ok_or_else(|| anyhow!("context `{context_id}` has DID `{did}`; only a did:key context signs through here"))?;
 
-    let backing = held_key_id(keys, public_key).ok_or_else(|| {
-        anyhow!("context `{context_id}` holds no active Ed25519 key for its DID `{did}`, so it cannot sign as itself")
-    })?;
+    let backing = held_key(keys, public_key)
+        .filter(|(_, suite)| *suite == JcsSuite::EddsaJcs2022)
+        .ok_or_else(|| {
+            anyhow!(
+                "context `{context_id}` holds no active Ed25519 key for its DID `{did}`, so it cannot sign as itself"
+            )
+        })?;
 
     Ok(ContextIdentity {
         did: did.to_string(),
-        key_id: backing,
+        key_id: backing.0,
         public_key: public_key.to_string(),
         verification_method: format!("{did}#{public_key}"),
+        suite: backing.1,
     })
 }
 
-/// The id of the active Ed25519 key with `public_key` in a listing of a context's keys: the only
-/// kind of key a context signs as.
-fn held_key_id(
+/// The id of the active key with `public_key` in a listing of a context's keys,
+/// and the suite it signs with: an Ed25519 or ML-DSA-87 key, the only kinds a
+/// context signs as.
+fn held_key(
     keys: &Value,
     public_key: &str,
-) -> Option<String> {
+) -> Option<(String, JcsSuite)> {
     keys.get("keys")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .find(|key| {
+        .filter(|key| {
             key.get("publicKey")
                 .and_then(Value::as_str)
                 == Some(public_key)
-                && key
-                    .get("keyType")
-                    .and_then(Value::as_str)
-                    == Some("ed25519")
                 && key
                     .get("status")
                     .and_then(Value::as_str)
                     == Some("active")
         })
-        .and_then(|key| {
-            key.get("keyId")
-                .and_then(Value::as_str)
+        .find_map(|key| {
+            let suite = match key
+                .get("keyType")
+                .and_then(Value::as_str)?
+            {
+                "ed25519" => JcsSuite::EddsaJcs2022,
+                "mldsa87" => JcsSuite::MlDsa87Jcs2024,
+                _ => return None,
+            };
+            let key_id = key
+                .get("keyId")
+                .and_then(Value::as_str)?;
+            Some((key_id.to_string(), suite))
         })
-        .map(str::to_string)
 }
 
 /// Work out the identity of a context that signs as `did` (a `did:webvh`) from
 /// that DID's current document and a listing of the context's keys: the first
-/// `assertionMethod` whose key is an active Ed25519 key the context holds.
+/// `assertionMethod` whose key is an active Ed25519 or ML-DSA-87 key the
+/// context holds.
 ///
 /// Fails closed when none is: a DID whose methods the context does not hold
 /// is not one it can sign as.
@@ -210,7 +243,7 @@ fn webvh_identity_from_document(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let held = |public_key: &str| held_key_id(keys, public_key);
+    let held = |public_key: &str| held_key(keys, public_key);
     for entry in document
         .get("assertionMethod")
         .and_then(Value::as_array)
@@ -248,17 +281,19 @@ fn webvh_identity_from_document(
         else {
             continue;
         };
-        if let Some(key_id) = held(public_key) {
+        if let Some((key_id, suite)) = held(public_key) {
             return Ok(ContextIdentity {
                 did: did.to_string(),
                 key_id,
                 public_key: public_key.to_string(),
                 verification_method: id,
+                suite,
             });
         }
     }
     bail!(
-        "context `{context_id}` signs as `{did}`, but no assertionMethod of it is an active Ed25519 key the context holds"
+        "context `{context_id}` signs as `{did}`, but no assertionMethod of it is an active Ed25519 or ML-DSA-87 key \
+         the context holds"
     )
 }
 
@@ -316,8 +351,9 @@ fn verify_signed_document(
     if proof_member("proofPurpose") != Some(purpose) {
         bail!("the proof carries purpose {:?}, not `{purpose}`", proof_member("proofPurpose"));
     }
-    if proof_member("cryptosuite") != Some("eddsa-jcs-2022") {
-        bail!("the proof uses cryptosuite {:?}, not `eddsa-jcs-2022`", proof_member("cryptosuite"));
+    let suite = identity.suite.name();
+    if proof_member("cryptosuite") != Some(suite) {
+        bail!("the proof uses cryptosuite {:?}, not `{suite}`", proof_member("cryptosuite"));
     }
     if proof_member("proofValue").is_none() {
         bail!("the proof carries no `proofValue`");
@@ -557,7 +593,7 @@ impl ContextIdentityResolver {
         }
         let result: SignDocumentResult = self
             .client
-            .dispatch_signed(TASK_KEYS_SIGN_DOCUMENT, request)
+            .dispatch_signed(identity.sign_document_task(), request)
             .await
             .map_err(|e| anyhow!("signing a document as context `{}`: {e}", self.context_id))?;
         verify_signed_document(&identity, &document, purpose, challenge, domain, &result)
@@ -972,13 +1008,341 @@ pub(crate) mod mock {
         }
         Json(json!({ "error": "unexpected task" }))
     }
+
+    /// What the ML-DSA-87 mock has been asked, and what it holds.
+    #[derive(Default)]
+    pub(crate) struct MlDsa87State {
+        pub did: Option<String>,
+        pub log: Option<String>,
+        pub key_minted: bool,
+        /// Every `keys/create` request, as sent.
+        pub key_requests: Vec<Value>,
+        /// Every `webvh/dids/create` request, as sent.
+        pub webvh_requests: Vec<Value>,
+        /// The `type` of every `keys/sign-document` request.
+        pub sign_tasks: Vec<String>,
+        /// Sign with a key other than the context's, keeping everything else.
+        pub forge: bool,
+    }
+
+    /// A trust agent holding one context whose `did:webvh` signs with an
+    /// ML-DSA-87 key, as `vta-service` serves `keys/sign-document/0.3`: the
+    /// `mldsa87-jcs-2024` proof over `SHA-512(JCS(config)) || SHA-512(JCS(document))`,
+    /// carrying the document's `@context`. Older versions refuse the key with
+    /// `keyTypeUnsupported`, and an internal ML-DSA-87 key is refused.
+    #[derive(Clone)]
+    pub(crate) struct MockMlDsa87ContextVta {
+        pub context_id: String,
+        pub key_id: String,
+        signing: Arc<crate::vta::control_key::ControlKey>,
+        pub state: Arc<Mutex<MlDsa87State>>,
+    }
+
+    impl MockMlDsa87ContextVta {
+        /// A context with no DID and no key yet.
+        pub(crate) fn empty(
+            context_id: &str,
+            key_id: &str,
+        ) -> Self {
+            let mut seed = [0u8; 32];
+            seed[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+            seed[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+            Self {
+                context_id: context_id.to_string(),
+                key_id: key_id.to_string(),
+                signing: Arc::new(crate::vta::control_key::ControlKey::ml_dsa_87_from_seeds(seed, [3u8; 32])),
+                state: Arc::new(Mutex::new(MlDsa87State::default())),
+            }
+        }
+
+        /// A context that already signs as a `did:webvh` listing its ML-DSA-87 key.
+        pub(crate) async fn with_did(
+            context_id: &str,
+            key_id: &str,
+        ) -> Self {
+            let vta = Self::empty(context_id, key_id);
+            let document = crate::vta::context_did::ml_dsa_87_context_document(&vta.public_key());
+            let (did, log) = create_webvh(document, "https://vta.example/ctx").await;
+            {
+                let mut state = vta.state.lock().unwrap();
+                state.key_minted = true;
+                state.did = Some(did);
+                state.log = Some(log);
+            }
+            vta
+        }
+
+        pub(crate) fn public_key(&self) -> String {
+            self.signing
+                .public_key_multibase()
+        }
+
+        pub(crate) fn did(&self) -> String {
+            self.state
+                .lock()
+                .unwrap()
+                .did
+                .clone()
+                .expect("the context has a DID")
+        }
+
+        pub(crate) fn verification_method(&self) -> String {
+            format!("{}#key-0", self.did())
+        }
+
+        pub(crate) fn forge(&self) {
+            self.state
+                .lock()
+                .unwrap()
+                .forge = true;
+        }
+
+        pub(crate) async fn spawn(&self) -> String {
+            let app = Router::new()
+                .route("/trust-tasks", post(handle_ml_dsa_87))
+                .with_state(self.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener
+                .local_addr()
+                .expect("addr");
+            tokio::spawn(async move {
+                axum::serve(listener, app)
+                    .await
+                    .expect("serve");
+            });
+            format!("http://{addr}")
+        }
+
+        /// A client that signs in with `control`.
+        pub(crate) fn client(
+            &self,
+            url: &str,
+            control: crate::vta::control_key::ControlKey,
+        ) -> Arc<VtaRestClient> {
+            Arc::new(
+                VtaRestClient::new(
+                    url,
+                    "did:webvh:vta.example",
+                    Arc::new(control),
+                    std::time::Duration::from_secs(5),
+                    4,
+                    None,
+                )
+                .expect("build client"),
+            )
+        }
+    }
+
+    /// A `did:webvh` publishing `document` at `url`, its log signed by a fresh
+    /// Ed25519 update key: the DID and its one-line log.
+    async fn create_webvh(
+        document: Value,
+        url: &str,
+    ) -> (String, String) {
+        use didwebvh_rs::prelude::{CreateDIDConfig, KeyType, Parameters, create_did, generate_did_key};
+        let (_, update_key) = generate_did_key(KeyType::Ed25519).expect("an update key");
+        let parameters = Parameters {
+            update_keys: Some(Arc::new(vec![didwebvh_rs::Multibase::new(
+                update_key
+                    .get_public_keymultibase()
+                    .expect("a multibase key"),
+            )])),
+            ..Default::default()
+        };
+        let config = CreateDIDConfig::builder()
+            .address(url)
+            .authorization_key(update_key)
+            .did_document(document)
+            .parameters(parameters)
+            .build()
+            .expect("a did:webvh config");
+        let created = create_did(config)
+            .await
+            .expect("a did:webvh");
+        let log = serde_json::to_string(created.log_entry()).expect("a log entry");
+        (created.did().to_string(), log)
+    }
+
+    fn refusal(code: &str) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        let body = json!({
+            "type": "https://trusttasks.org/spec/trust-task-error/0.5",
+            "payload": { "code": code, "message": code },
+        });
+        (axum::http::StatusCode::UNPROCESSABLE_ENTITY, Json(body)).into_response()
+    }
+
+    async fn handle_ml_dsa_87(
+        State(vta): State<MockMlDsa87ContextVta>,
+        Json(body): Json<Value>,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        let type_uri = body["type"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let payload = body
+            .get("payload")
+            .cloned()
+            .unwrap_or_default();
+        let envelope = |payload: Value| Json(json!({ "id": "urn:uuid:envelope", "payload": payload })).into_response();
+        if type_uri.contains("auth/challenge") {
+            return Json(json!({ "challenge": "c", "sessionId": "s" })).into_response();
+        }
+        if type_uri.contains("auth/authenticate") {
+            return Json(json!({
+                "session": { "id": "s", "subject": body["issuer"] },
+                "tokens": { "accessToken": "tok", "tokenType": "Bearer", "expiresIn": 3600 }
+            }))
+            .into_response();
+        }
+        let key_record = || {
+            json!({
+                "keyId": vta.key_id, "keyType": "mldsa87", "status": "active",
+                "publicKey": vta.public_key(), "contextId": vta.context_id,
+            })
+        };
+        if type_uri.contains("contexts/create") {
+            return envelope(json!({ "id": vta.context_id }));
+        }
+        if type_uri.contains("contexts/get") {
+            let mut record = json!({ "id": vta.context_id, "name": "ctx" });
+            if let Some(did) = &vta.state.lock().unwrap().did {
+                record["did"] = json!(did);
+            }
+            return envelope(record);
+        }
+        if type_uri.contains("dids/list") {
+            let did = vta
+                .state
+                .lock()
+                .unwrap()
+                .did
+                .clone();
+            let dids: Vec<Value> = did
+                .into_iter()
+                .map(|did| json!({ "did": did, "contextId": vta.context_id }))
+                .collect();
+            return envelope(json!({ "dids": dids }));
+        }
+        if type_uri.contains("webvh/dids/get") {
+            let log = vta
+                .state
+                .lock()
+                .unwrap()
+                .log
+                .clone()
+                .unwrap_or_default();
+            return envelope(json!({ "log": log, "record": { "logEntryCount": 1 } }));
+        }
+        if type_uri.contains("keys/create") {
+            let mut state = vta.state.lock().unwrap();
+            state
+                .key_requests
+                .push(payload.clone());
+            if payload["keyType"] != "mldsa87" || payload["internal"] == json!(true) {
+                return refusal("keys:invalidArgument");
+            }
+            if payload["keyId"] != json!(vta.key_id) {
+                return refusal("keys:invalidArgument");
+            }
+            state.key_minted = true;
+            return envelope(json!({ "key": key_record() }));
+        }
+        if type_uri.contains("keys/list") {
+            let keys = if vta
+                .state
+                .lock()
+                .unwrap()
+                .key_minted
+            {
+                vec![key_record()]
+            } else {
+                Vec::new()
+            };
+            return envelope(json!({ "keys": keys }));
+        }
+        if type_uri.contains("webvh/dids/create") {
+            vta.state
+                .lock()
+                .unwrap()
+                .webvh_requests
+                .push(payload.clone());
+            let Some(document) = payload
+                .get("didDocument")
+                .cloned()
+            else {
+                return refusal("invalidArgument");
+            };
+            let url = payload["url"]
+                .as_str()
+                .unwrap_or("https://vta.example/ctx")
+                .to_string();
+            let (did, log) = create_webvh(document, &url).await;
+            let mut state = vta.state.lock().unwrap();
+            state.did = Some(did.clone());
+            state.log = Some(log.clone());
+            return envelope(json!({ "did": did, "logEntry": log }));
+        }
+        if type_uri.contains("keys/sign-document") {
+            vta.state
+                .lock()
+                .unwrap()
+                .sign_tasks
+                .push(type_uri.clone());
+            if !type_uri.ends_with("/0.3") {
+                return refusal("keys/sign-document:keyTypeUnsupported");
+            }
+            if payload["keyId"] != json!(vta.key_id) {
+                return refusal("keys:notFound");
+            }
+            let mut document = payload["document"].clone();
+            let mut config = json!({
+                "type": "DataIntegrityProof",
+                "cryptosuite": "mldsa87-jcs-2024",
+                "created": "2026-01-01T00:00:00Z",
+                "verificationMethod": vta.verification_method(),
+                "proofPurpose": payload["proofPurpose"].as_str().unwrap_or("assertionMethod"),
+            });
+            if let Some(context) = document.get("@context") {
+                config["@context"] = context.clone();
+            }
+            for member in ["challenge", "domain"] {
+                if let Some(value) = payload[member].as_str() {
+                    config[member] = json!(value);
+                }
+            }
+            let forger = crate::vta::control_key::ControlKey::ml_dsa_87_from_seeds([42u8; 32], [43u8; 32]);
+            let forge = vta
+                .state
+                .lock()
+                .unwrap()
+                .forge;
+            let signer: &dyn crate::vta::control_key::SignerKeyProvider = if forge {
+                &forger
+            } else {
+                vta.signing.as_ref()
+            };
+            let proof = crate::identity::ssi::di_jcs::ml_dsa_87_jcs_proof(&document, config, signer).await;
+            document["proof"] = proof.clone();
+            return envelope(json!({
+                "document": document,
+                "proof": proof,
+                "keyId": vta.key_id,
+                "signerDid": vta.did(),
+            }));
+        }
+        Json(json!({ "error": "unexpected task" })).into_response()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::Ordering;
 
-    use super::mock::MockContextVta;
+    use super::mock::{MockContextVta, MockMlDsa87ContextVta};
     use super::*;
 
     fn credential(did: &str) -> Value {
@@ -1362,6 +1726,127 @@ mod tests {
             vta.sign_calls
                 .load(Ordering::SeqCst),
             2
+        );
+    }
+
+    /// A context that signs as a `did:webvh` listing an ML-DSA-87 key signs
+    /// through `keys/sign-document/0.3`, and what comes back carries an
+    /// `mldsa87-jcs-2024` proof that verifies under that key.
+    #[tokio::test]
+    async fn an_ml_dsa_87_context_signs_with_mldsa87_jcs_2024_through_sign_document_0_3() {
+        let vta = MockMlDsa87ContextVta::with_did("gw/ctx", "ctx-issuer-mldsa87").await;
+        let url = vta.spawn().await;
+        let resolver = ContextIdentityResolver::new(
+            vta.client(&url, crate::vta::control_key::ControlKey::from_seed([7u8; 32])),
+            "gw/ctx".to_string(),
+        )
+        .with_hosted_logs(None);
+
+        let identity = resolver
+            .identity()
+            .await
+            .expect("identity");
+        assert_eq!(identity.suite, JcsSuite::MlDsa87Jcs2024);
+        assert_eq!(identity.key_id, "ctx-issuer-mldsa87");
+        assert_eq!(identity.verification_method, vta.verification_method());
+
+        let signed = resolver
+            .sign_document(credential(&vta.did()), PURPOSE_ASSERTION_METHOD, Some("nonce-1"), Some("verifier.example"))
+            .await
+            .expect("signed");
+        assert_eq!(signed["proof"]["cryptosuite"], json!("mldsa87-jcs-2024"));
+        assert_eq!(signed["proof"]["@context"], credential(&vta.did())["@context"]);
+        let mut unsigned = signed.clone();
+        let proof = unsigned
+            .as_object_mut()
+            .and_then(|members| members.remove("proof"))
+            .expect("a proof");
+        crate::identity::ssi::di_jcs::verify_jcs_proof_with_key(&unsigned, &proof, &vta.public_key())
+            .expect("the proof verifies under the context's ML-DSA-87 key");
+        assert_eq!(
+            vta.state
+                .lock()
+                .unwrap()
+                .sign_tasks,
+            vec![TASK_KEYS_SIGN_DOCUMENT_ML_DSA_87.to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_forged_ml_dsa_87_proof_from_the_trust_agent_is_refused() {
+        let vta = MockMlDsa87ContextVta::with_did("gw/ctx", "ctx-issuer-mldsa87").await;
+        vta.forge();
+        let url = vta.spawn().await;
+        let resolver = ContextIdentityResolver::new(
+            vta.client(&url, crate::vta::control_key::ControlKey::from_seed([7u8; 32])),
+            "gw/ctx".to_string(),
+        )
+        .with_hosted_logs(None);
+
+        let err = resolver
+            .sign_document(credential(&vta.did()), PURPOSE_ASSERTION_METHOD, None, None)
+            .await
+            .expect_err("a proof from another key is not the context's");
+        assert!(
+            err.to_string()
+                .contains("does not verify under the context's key"),
+            "{err}"
+        );
+    }
+
+    /// The suite is the key's: an ML-DSA-87 identity accepts nothing but
+    /// `mldsa87-jcs-2024`, and an Ed25519 one nothing but `eddsa-jcs-2022`.
+    #[test]
+    fn a_proof_in_a_suite_other_than_the_keys_is_refused() {
+        let identity = |suite| ContextIdentity {
+            did: WEBVH.to_string(),
+            key_id: "k".to_string(),
+            public_key: "z".to_string(),
+            verification_method: format!("{WEBVH}#key-0"),
+            suite,
+        };
+        let document = credential(WEBVH);
+        for (suite, claimed) in
+            [(JcsSuite::MlDsa87Jcs2024, "eddsa-jcs-2022"), (JcsSuite::EddsaJcs2022, "mldsa87-jcs-2024")]
+        {
+            let proof = json!({
+                "type": "DataIntegrityProof",
+                "cryptosuite": claimed,
+                "verificationMethod": format!("{WEBVH}#key-0"),
+                "proofPurpose": PURPOSE_ASSERTION_METHOD,
+                "proofValue": "z1",
+            });
+            let mut secured = document.clone();
+            secured["proof"] = proof.clone();
+            let result = SignDocumentResult {
+                document: secured,
+                proof,
+                key_id: "k".to_string(),
+                signer_did: WEBVH.to_string(),
+            };
+            let err =
+                verify_signed_document(&identity(suite), &document, PURPOSE_ASSERTION_METHOD, None, None, &result)
+                    .expect_err("a weaker or other suite");
+            assert!(
+                err.to_string()
+                    .contains(&format!("not `{}`", suite.name())),
+                "{err}"
+            );
+        }
+    }
+
+    /// An ML-DSA-87 key backs a `did:webvh`, never a context's `did:key`.
+    #[test]
+    fn an_ml_dsa_87_key_is_never_a_did_key_identity() {
+        let context = json!({ "did": "did:key:zMlDsa" });
+        let keys = json!({ "keys": [
+            { "keyId": "k", "keyType": "mldsa87", "status": "active", "publicKey": "zMlDsa" },
+        ]});
+        let err = identity_from_records("ctx", &context, &keys).expect_err("no ML-DSA-87 did:key");
+        assert!(
+            err.to_string()
+                .contains("no active Ed25519 key"),
+            "{err}"
         );
     }
 

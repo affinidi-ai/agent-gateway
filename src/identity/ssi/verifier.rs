@@ -18,10 +18,10 @@ use ssi::verification_methods::{AnyMethod, ControllerProvider, ProofPurpose};
 use super::context::create_signature_environment;
 use super::vp_issuer::VP_LIFETIME_MINUTES;
 
-/// The one cryptosuite `ssi` cannot parse, and the one the Verifiable Trust
-/// Agent produces. Its presence on a proof is what routes that proof to
-/// `affinidi-data-integrity` instead.
-const JCS_CRYPTOSUITE: &str = "eddsa-jcs-2022";
+/// The JCS cryptosuites, which `ssi` cannot parse and the Verifiable Trust
+/// Agent produces. Naming one on a proof is what routes that proof to
+/// [`super::di_jcs`] instead.
+const JCS_CRYPTOSUITES: &str = "eddsa-jcs-2022 or mldsa87-jcs-2024";
 
 #[allow(dead_code)]
 pub struct VcVerificationResult {
@@ -439,7 +439,8 @@ fn without_proof(document: &Value) -> Value {
 }
 
 /// Check every proof on `document` against `expected_controller`, and verify
-/// any `eddsa-jcs-2022` proofs. Returns whether the document carried one.
+/// any `eddsa-jcs-2022` or `mldsa87-jcs-2024` proofs. Returns whether the
+/// document carried one.
 ///
 /// This is the **only** place the binding decision is made, for every
 /// cryptosuite. That the proof's `verificationMethod` must be a method of the
@@ -448,7 +449,7 @@ fn without_proof(document: &Value) -> Value {
 /// whichever library checks the signature.
 ///
 /// Signature checking is the only thing that dispatches by suite:
-/// - `eddsa-jcs-2022` → `affinidi-data-integrity`, here, because `ssi`
+/// - `eddsa-jcs-2022` and `mldsa87-jcs-2024` → [`super::di_jcs`], here, because `ssi`
 ///   implements no JCS cryptosuite at any released version.
 /// - everything else → `ssi` at the call site, which owns `eddsa-rdfc-2022` and
 ///   the legacy suites and whose JSON-LD loader carries this gateway's own
@@ -459,7 +460,7 @@ fn without_proof(document: &Value) -> Value {
 /// signature has already been checked here, and the bindings for every proof
 /// on the document were checked above regardless.
 ///
-/// A document that mixes `eddsa-jcs-2022` with any other suite is refused:
+/// A document that mixes a JCS suite with any other suite is refused:
 /// skipping the `ssi` pass would leave its other proofs with only their binding
 /// checked, so an unsigned proof could carry a forged `challenge` or `domain`.
 async fn check_bindings_and_jcs_proofs(
@@ -472,18 +473,13 @@ async fn check_bindings_and_jcs_proofs(
 ) -> Result<bool> {
     let proofs = proofs_of(document, what)?;
     let unsigned = without_proof(document);
-    let is_jcs = |proof: &Value| {
-        proof
-            .get("cryptosuite")
-            .and_then(|c| c.as_str())
-            == Some(JCS_CRYPTOSUITE)
-    };
+    let is_jcs = |proof: &Value| super::di_jcs::JcsSuite::of(proof).is_some();
     let jcs_proofs = proofs
         .iter()
         .filter(|proof| is_jcs(proof))
         .count();
     if jcs_proofs > 0 && jcs_proofs != proofs.len() {
-        anyhow::bail!("{what} mixes {JCS_CRYPTOSUITE} proofs with other cryptosuites");
+        anyhow::bail!("{what} mixes {JCS_CRYPTOSUITES} proofs with other cryptosuites");
     }
     let mut any_jcs = false;
 
@@ -514,7 +510,7 @@ async fn check_bindings_and_jcs_proofs(
     Ok(any_jcs)
 }
 
-/// Refuses, and counts, an `eddsa-jcs-2022` proof that declares a purpose outside `allowed`; that
+/// Refuses, and counts, a JCS proof that declares a purpose outside `allowed`; that
 /// its key is listed under the purpose it declares is checked when the proof is verified.
 fn ensure_jcs_proof_purpose(
     proof: &Value,
@@ -2129,6 +2125,58 @@ mod tests {
         assert_eq!(result.credentials[0].issuer_did, issuer_did);
         assert_eq!(result.credentials[0].subject_did, f.holder_did);
         assert_eq!(result.credentials[0].identity_fields["region"], json!("eu"));
+    }
+
+    /// A credential carrying an `mldsa87-jcs-2024` proof by its issuer's
+    /// ML-DSA-87 key, as a trust agent context signs one through
+    /// `keys/sign-document/0.3`.
+    async fn ml_dsa_87_credential(
+        subject_did: &str,
+        key: &crate::vta::control_key::ControlKey,
+        signer: &crate::vta::control_key::ControlKey,
+    ) -> Value {
+        let did = format!("did:key:{}", key.public_key_multibase());
+        let mut credential = unsigned_agent_vc(subject_did, &did);
+        let config = json!({
+            "@context": credential["@context"],
+            "type": "DataIntegrityProof",
+            "cryptosuite": "mldsa87-jcs-2024",
+            "created": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "verificationMethod": format!("{did}#{}", key.public_key_multibase()),
+            "proofPurpose": "assertionMethod",
+        });
+        credential["proof"] = crate::identity::ssi::di_jcs::ml_dsa_87_jcs_proof(&credential, config, signer).await;
+        credential
+    }
+
+    #[tokio::test]
+    async fn verifies_an_ml_dsa_87_credential_inside_an_rdfc_presentation() {
+        let f = fixture().await;
+        let issuer = crate::vta::control_key::ControlKey::ml_dsa_87_from_seeds([31u8; 32], [32u8; 32]);
+        let vc = ml_dsa_87_credential(&f.holder_did, &issuer, &issuer).await;
+        let vp = present(&f.holder_key, &f.holder_did, vec![vc]).await;
+
+        let result = verify(&f, &vp)
+            .await
+            .expect("an ML-DSA-87 credential in an RDFC presentation must verify");
+
+        assert_eq!(result.credentials.len(), 1);
+        assert_eq!(result.credentials[0].issuer_did, format!("did:key:{}", issuer.public_key_multibase()));
+        assert_eq!(result.credentials[0].identity_fields["region"], json!("eu"));
+    }
+
+    #[tokio::test]
+    async fn rejects_an_ml_dsa_87_credential_with_a_forged_proof() {
+        let f = fixture().await;
+        let issuer = crate::vta::control_key::ControlKey::ml_dsa_87_from_seeds([31u8; 32], [32u8; 32]);
+        let forger = crate::vta::control_key::ControlKey::ml_dsa_87_from_seeds([33u8; 32], [34u8; 32]);
+        let vc = ml_dsa_87_credential(&f.holder_did, &issuer, &forger).await;
+        let vp = present(&f.holder_key, &f.holder_did, vec![vc]).await;
+
+        let Err(err) = verify(&f, &vp).await else {
+            panic!("a proof the issuer's key did not make must be refused");
+        };
+        assert!(err.contains("mldsa87-jcs-2024 proof verification failed"), "{err}");
     }
 
     /// A JCS credential proof must declare `assertionMethod`, as a credential proof of any other

@@ -214,22 +214,29 @@ are checked against what was requested before the signature is attributed: a mis
 refused. The payload is JCS-canonicalised by the trust agent, so the returned `jws` is used as
 it is.
 
-**Credentials** (`keys/sign-document/0.1`, [`src/vta/context_identity.rs`](../src/vta/context_identity.rs)).
+**Credentials** (`keys/sign-document`, [`src/vta/context_identity.rs`](../src/vta/context_identity.rs)).
 The gateway builds the credential with the same builder the local issuer uses and names the
-context's DID as its `issuer`. The trust agent builds the `eddsa-jcs-2022` proof and signs only
-as the DID the document names, with a key that DID's document lists for the requested
-relationship. The gateway checks the answer against what it asked for (key, signer, verification
-method, purpose, challenge and domain, and that the document is exactly what it sent) before
-attributing anything to the context.
+context's DID as its `issuer`. The trust agent builds the proof and signs only as the DID the
+document names, with a key that DID's document lists for the requested relationship. The key
+decides the cryptosuite: an Ed25519 key signs `eddsa-jcs-2022` through `keys/sign-document/0.1`,
+and an ML-DSA-87 key signs `mldsa87-jcs-2024` (SHA-512 hash data, base58btc `proofValue`, the
+document's `@context` copied into the proof) through `keys/sign-document/0.3`, the first version
+that signs with it. The gateway checks the answer against what it asked for (key, signer,
+verification method, purpose, challenge and domain, the cryptosuite of the context's key and no
+other, and that the document is exactly what it sent) and verifies the proof under the context's
+key before attributing anything to the context.
 
 **Presentations** of an agent whose key lives in the trust agent are signed in the agent's own
-context with `keys/sign-document/0.1`. That task reads the signer from `issuer` or `controller`,
+context with `keys/sign-document`, chosen by the context's key as above. That task reads the signer from `issuer` or `controller`,
 so the presentation carries both `holder` and `controller`, set to the same agent DID: the
 trust agent signs only as that DID, with a key its document lists under `authentication`, and the
 gateway's verifier, which reads `holder`, is unchanged. The extra `controller` member is the
 only visible difference from a presentation the gateway signs itself. A challenge and a domain
 are bound into the proof when the caller supplies them, and the gateway's verifier
-([`src/identity/ssi/di_jcs.rs`](../src/identity/ssi/di_jcs.rs)) checks `eddsa-jcs-2022` itself.
+([`src/identity/ssi/di_jcs.rs`](../src/identity/ssi/di_jcs.rs)) checks `eddsa-jcs-2022` and
+`mldsa87-jcs-2024` itself, each only under a key of its own type (Ed25519, ML-DSA-87). The
+presentation replay check keys an `mldsa87-jcs-2024` proof by its signature, as it does an
+`eddsa-jcs-2022` one.
 The gateway refuses to sign if the context's DID is not the holder the presentation names. The
 same agent's JWTs (`sign-jwt` in the agents API, the AP2 presentation) are signed in its context
 too.
@@ -308,11 +315,23 @@ for the whole deployment by `[vta] context_did_method`:
   (`webvh/dids/rotate-keys`, an administrator's task) without changing the DID, so peers keep
   working.
 
+When the gateway signs in to the trust agent with an ML-DSA-87 control key
+(`control_key_algorithm = "mldsa87"`, see [Control key algorithm](#control-key-algorithm)), a
+`did:webvh` context it creates signs with ML-DSA-87: the gateway first mints an `mldsa87` key in
+the context (`keys/create`, derived from the trust agent's seed, since the trust agent mints no
+internal ML-DSA-87 key), then asks for the `did:webvh` with a document that lists only that key,
+under `assertionMethod` and `authentication`. The trust agent still signs the log with an Ed25519
+update key of its own. An Ed25519 control key leaves the document to the trust agent, as before.
+Such a context signs credentials and presentations only: the gateway checks a token the trust
+agent returns against an Ed25519 key, so a token asked of an ML-DSA-87 context is refused.
+A `did:key` context is always Ed25519: an ML-DSA-87 `did:key` is longer than a DID resolver or
+`keys/sign-document/0.3` accepts.
+
 With `did_webvh` the log must be reachable by every verifier: `context_did_hosting = "gateway"`
 serves it at `/vta-issuer/{token}/did.jsonl` (the token is a digest of the trust agent and the
 context), and `"vta_server"` publishes it through a webvh server registered on the trust agent
 (`context_did_server_id`). The gateway signs as a context's `did:webvh` with the
-`assertionMethod` of its verified log whose key the context holds; before each signature it
+`assertionMethod` of its verified log whose key the context holds, Ed25519 or ML-DSA-87; before each signature it
 checks whether the log grew, and re-reads it and republishes the hosted copy when it did. A
 context whose record names no DID signs as its `did:webvh` only when that is the only one it
 holds.

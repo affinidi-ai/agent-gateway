@@ -1,0 +1,18 @@
+branch: pqc/mldsa87-gateway-vcs-vps
+changes:
+  added:
+    - timestamp: '2026-12-10T23:30:00Z'
+      title: ⭐ Issue and check ML-DSA-87 credentials and presentations through a trust agent
+      description: >-
+        A trust agent context that signs as a did:webvh listing an ML-DSA-87 key now issues the
+        gateway's credentials and presentations with mldsa87-jcs-2024 proofs, through
+        keys/sign-document 0.3; Ed25519 contexts keep eddsa-jcs-2022 through 0.1. The gateway
+        verifies each answer under the context's key and accepts only the cryptosuite of that
+        key. A gateway that signs in with an ML-DSA-87 control key gives each did:webvh context it
+        creates an ML-DSA-87 key; did:key contexts stay Ed25519. The credential verifier and the
+        presentation replay check accept mldsa87-jcs-2024 proofs, each only under an ML-DSA-87 key.
+  changed: []
+  fixed: []
+  removed: []
+  security: []
+  breaking: []

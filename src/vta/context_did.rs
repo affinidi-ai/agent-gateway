@@ -263,14 +263,40 @@ pub async fn webvh_log_entries(
         .ok_or_else(|| VtaError::Protocol(format!("the trust agent returned no log length for `{did}`")))
 }
 
+/// The document of a context `did:webvh` that signs with an ML-DSA-87 key the
+/// context holds, `public_key` (multibase). The trust agent fills in `{DID}`
+/// and signs the log with an Ed25519 update key of its own, which the document
+/// does not list: only the ML-DSA-87 key signs as the DID.
+pub fn ml_dsa_87_context_document(public_key: &str) -> Value {
+    json!({
+        "@context": ["https://www.w3.org/ns/did/v1", "https://www.w3.org/ns/cid/v1"],
+        "id": "{DID}",
+        "verificationMethod": [{
+            "id": "{DID}#key-0",
+            "type": "Multikey",
+            "controller": "{DID}",
+            "publicKeyMultibase": public_key,
+        }],
+        "authentication": ["{DID}#key-0"],
+        "assertionMethod": ["{DID}#key-0"],
+    })
+}
+
 /// Have the trust agent create the `did:webvh` of `context_id`, and publish its
 /// log when this gateway hosts it. Returns the DID.
+///
+/// `document`, when given, is the DID document to publish instead of the one
+/// the trust agent composes (see [`ml_dsa_87_context_document`]).
 pub async fn create_context_webvh(
     client: &VtaRestClient,
     context_id: &str,
     hosting: &Hosting,
+    document: Option<Value>,
 ) -> Result<String, VtaError> {
     let mut request = json!({ "contextId": context_id, "label": "agent-gateway context identity" });
+    if let Some(document) = document {
+        request["didDocument"] = document;
+    }
     let token = hosting_token(client.vta_did(), context_id);
     match hosting {
         Hosting::Gateway { domain, .. } => {

@@ -25,7 +25,7 @@ use async_trait::async_trait;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use crate::config::vta::ContextDidMethod;
+use crate::config::vta::{ContextDidMethod, ControlKeyAlgorithm};
 use crate::vta::VtaError;
 use crate::vta::client::VtaRestClient;
 use crate::vta::context_did::ContextDidPolicy;
@@ -59,6 +59,27 @@ const TASK_KEYS_CREATE: &str = "https://trusttasks.org/spec/keys/create/0.1";
 /// and minting another. The leaf is already a digest, so the id is unique
 /// across contexts without further qualification.
 const ISSUER_KEY_SUFFIX: &str = "-issuer";
+
+/// Suffix on the ML-DSA-87 issuer key minted for a context that signs as a
+/// `did:webvh`. Distinct from [`ISSUER_KEY_SUFFIX`], so a retry never adopts an
+/// Ed25519 key minted under the other name as the ML-DSA-87 one.
+const ML_DSA_87_ISSUER_KEY_SUFFIX: &str = "-issuer-mldsa87";
+
+/// The algorithm of a context's issuer key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IssuerKeyType {
+    Ed25519,
+    MlDsa87,
+}
+
+impl IssuerKeyType {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Ed25519 => "ed25519",
+            Self::MlDsa87 => "mldsa87",
+        }
+    }
+}
 
 /// Prefix on every generated leaf id, so a context this gateway created is
 /// recognisable in the VTA without consulting the gateway.
@@ -189,7 +210,10 @@ impl GatewayContextCreator {
     /// Under `context_did_method = "did_webvh"` the identity is instead a
     /// `did:webvh` the trust agent creates in the context (see
     /// [`crate::vta::context_did`]); the trust agent records it as the
-    /// context's DID when it creates it.
+    /// context's DID when it creates it. When the gateway signs in to the
+    /// trust agent with an ML-DSA-87 control key, that `did:webvh` signs with
+    /// an ML-DSA-87 key minted in the context first. A `did:key` context stays
+    /// Ed25519: an ML-DSA-87 key is too large for a `did:key`.
     ///
     /// Conditional on the current record, which is what makes a retry safe. It
     /// also has to be: the provisioning path is **write-once**, so re-sending a
@@ -218,14 +242,28 @@ impl GatewayContextCreator {
                 .await?
                 .is_none()
             {
-                crate::vta::context_did::create_context_webvh(&self.client, context_id, &policy.hosting).await?;
+                let document = match self
+                    .client
+                    .control_key_algorithm()
+                {
+                    ControlKeyAlgorithm::MlDsa87 => {
+                        let key_id = format!("{leaf}{ML_DSA_87_ISSUER_KEY_SUFFIX}");
+                        let public_key = self
+                            .ensure_issuer_key(context_id, &key_id, IssuerKeyType::MlDsa87)
+                            .await?;
+                        Some(crate::vta::context_did::ml_dsa_87_context_document(&public_key))
+                    }
+                    ControlKeyAlgorithm::Ed25519 => None,
+                };
+                crate::vta::context_did::create_context_webvh(&self.client, context_id, &policy.hosting, document)
+                    .await?;
             }
             return Ok(());
         }
 
         let key_id = format!("{leaf}{ISSUER_KEY_SUFFIX}");
         let public_key = self
-            .ensure_issuer_key(context_id, &key_id)
+            .ensure_issuer_key(context_id, &key_id, IssuerKeyType::Ed25519)
             .await?;
         self.configure(&TASK_CONTEXTS_UPDATE_DID, json!({ "id": context_id, "did": format!("did:key:{public_key}") }))
             .await
@@ -269,27 +307,31 @@ impl GatewayContextCreator {
     /// The public key of the context's issuer key, minting it if it is not
     /// already there.
     ///
-    /// The key is **internal**: its private half is never released, so the only
-    /// thing a gateway compromise can do with it is ask the VTA to sign — which
-    /// the VTA can refuse and revoke. That is the whole point of moving signing
-    /// here, so it is not an option the caller gets to set.
+    /// An Ed25519 key is **internal**: its private half is never released, so
+    /// the only thing a gateway compromise can do with it is ask the VTA to sign
+    /// — which the VTA can refuse and revoke. That is the whole point of moving
+    /// signing here, so it is not an option the caller gets to set. An ML-DSA-87
+    /// key is derived from the trust agent's seed instead, as the keys of a
+    /// `did:webvh` the trust agent composes are: it mints no internal ML-DSA
+    /// key. Its private half stays in the trust agent either way.
     async fn ensure_issuer_key(
         &self,
         context_id: &str,
         key_id: &str,
+        key_type: IssuerKeyType,
     ) -> Result<String, VtaError> {
+        let mut request = json!({
+            "keyType": key_type.as_str(),
+            "keyId": key_id,
+            "label": "gateway issuer",
+            "contextId": context_id,
+        });
+        if key_type == IssuerKeyType::Ed25519 {
+            request["internal"] = json!(true);
+        }
         let minted = self
             .client
-            .dispatch_signed::<serde_json::Value>(
-                TASK_KEYS_CREATE,
-                json!({
-                    "keyType": "ed25519",
-                    "keyId": key_id,
-                    "label": "gateway issuer",
-                    "contextId": context_id,
-                    "internal": true,
-                }),
-            )
+            .dispatch_signed::<serde_json::Value>(TASK_KEYS_CREATE, request)
             .await;
 
         let record = match minted {
@@ -524,6 +566,104 @@ fn already_configured(error: &VtaError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::vta::context_did::{ContextDidPolicy, Hosting};
+    use crate::vta::context_identity::mock::MockMlDsa87ContextVta;
+    use crate::vta::control_key::ControlKey;
+
+    const AGENT: &str = "agent:abc";
+
+    fn webvh_policy() -> Option<ContextDidPolicy> {
+        Some(ContextDidPolicy {
+            method: ContextDidMethod::DidWebvh,
+            hosting: Hosting::VtaServer {
+                server_id: "host-1".to_string(),
+            },
+        })
+    }
+
+    async fn ml_dsa_87_vta() -> (MockMlDsa87ContextVta, String) {
+        let leaf = leaf_id(AGENT);
+        let vta = MockMlDsa87ContextVta::empty(&format!("gw/{leaf}"), &format!("{leaf}{ML_DSA_87_ISSUER_KEY_SUFFIX}"));
+        let url = vta.spawn().await;
+        (vta, url)
+    }
+
+    /// A gateway that signs in with an ML-DSA-87 control key gives a new
+    /// `did:webvh` context an ML-DSA-87 key: minted in the context, then
+    /// published as the DID's only assertion and authentication method, so the
+    /// context signs `mldsa87-jcs-2024`.
+    #[tokio::test]
+    async fn an_ml_dsa_87_gateway_creates_a_did_webvh_context_that_signs_with_ml_dsa_87() {
+        let (vta, url) = ml_dsa_87_vta().await;
+        let client = vta.client(&url, ControlKey::ml_dsa_87_from_seeds([21u8; 32], [22u8; 32]));
+        let creator = GatewayContextCreator::new(Arc::clone(&client), "gw".to_string()).with_did_policy(webvh_policy());
+
+        let context_id = creator
+            .create_context(AGENT)
+            .await
+            .expect("created");
+        assert_eq!(context_id.as_str(), vta.context_id);
+
+        let (key_requests, webvh_requests) = {
+            let state = vta.state.lock().unwrap();
+            (state.key_requests.clone(), state.webvh_requests.clone())
+        };
+        assert_eq!(key_requests.len(), 1, "{key_requests:?}");
+        assert_eq!(key_requests[0]["keyType"], json!("mldsa87"));
+        assert_eq!(key_requests[0]["keyId"], json!(vta.key_id));
+        assert!(
+            key_requests[0]
+                .get("internal")
+                .is_none(),
+            "the trust agent mints no internal ML-DSA-87 key"
+        );
+        assert_eq!(webvh_requests.len(), 1, "{webvh_requests:?}");
+        let document = &webvh_requests[0]["didDocument"];
+        assert_eq!(document["verificationMethod"][0]["publicKeyMultibase"], json!(vta.public_key()));
+        assert_eq!(document["assertionMethod"], json!(["{DID}#key-0"]));
+        assert_eq!(document["authentication"], json!(["{DID}#key-0"]));
+        assert_eq!(webvh_requests[0]["serverId"], json!("host-1"));
+
+        let signer = crate::vta::context_identity::ContextIdentityResolver::new(client, vta.context_id.clone())
+            .with_hosted_logs(None);
+        let signed = signer
+            .sign_document(
+                json!({ "@context": ["https://www.w3.org/ns/credentials/v2"], "issuer": vta.did() }),
+                crate::vta::context_identity::PURPOSE_ASSERTION_METHOD,
+                None,
+                None,
+            )
+            .await
+            .expect("signed as the new context");
+        assert_eq!(signed["proof"]["cryptosuite"], json!("mldsa87-jcs-2024"));
+        assert_eq!(signed["proof"]["verificationMethod"], json!(vta.verification_method()));
+    }
+
+    /// An Ed25519 gateway mints no key and sends no document: the trust agent
+    /// composes the `did:webvh`, as before.
+    #[tokio::test]
+    async fn an_ed25519_gateway_leaves_the_did_webvh_to_the_trust_agent() {
+        let (vta, url) = ml_dsa_87_vta().await;
+        let creator = GatewayContextCreator::new(vta.client(&url, ControlKey::from_seed([23u8; 32])), "gw".to_string())
+            .with_did_policy(webvh_policy());
+
+        creator
+            .create_context(AGENT)
+            .await
+            .expect_err("this mock creates a did:webvh only from a document");
+
+        let state = vta.state.lock().unwrap();
+        assert!(state.key_requests.is_empty(), "{:?}", state.key_requests);
+        assert_eq!(state.webvh_requests.len(), 1, "{:?}", state.webvh_requests);
+        assert!(
+            state.webvh_requests[0]
+                .get("didDocument")
+                .is_none(),
+            "{:?}",
+            state.webvh_requests
+        );
+    }
 
     #[test]
     fn a_leaf_id_is_a_valid_context_slug() {
