@@ -1,0 +1,16 @@
+branch: pqc/mldsa87-deps-upgrade
+changes:
+  added: []
+  changed:
+    - timestamp: '2026-12-10T09:44:18Z'
+      title: Move did:webvh and Trust Task signing to affinidi-data-integrity 0.10
+      description: >-
+        The gateway now builds on `affinidi-data-integrity` 0.10, `affinidi-secrets-resolver` 0.7,
+        `didwebvh-rs` 0.9 and `trust-tasks-proof` 0.46, with the `ml-dsa` features of those crates
+        compiled in. These are the releases that can carry ML-DSA signatures. Nothing signs or accepts
+        ML-DSA yet: `did:webvh` log entries, Trust Tasks to an admin DID registry and `eddsa-jcs-2022`
+        verification keep their Ed25519 behaviour and output.
+  fixed: []
+  removed: []
+  security: []
+  breaking: []
