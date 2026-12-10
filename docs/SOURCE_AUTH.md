@@ -683,13 +683,17 @@ sequenceDiagram
 | `session_ttl_seconds` | 86400 | Capped at 86400. A session is a bearer token. Only the first caller-authentication method mints sessions, so the cap applies to the surface's first method and to each variant's own. A save that sets a value above the cap is refused; a stored value above it still loads, is named in a `WARN` at startup, and its sessions last 86400 seconds, and a save that keeps it is accepted. |
 | `allowed_algorithms` | `["EdDSA"]` | The verifier recognises `EdDSA` and `ES256`; a value outside that set is rejected at validation time |
 
-A challenge is used up only by a verified answer: a request with a bad signature leaves it pending,
-so a third party who knows a DID cannot burn that DID's sign-in. A challenge can only be answered on
-the surface and variant that issued it, and a second answer to the same challenge is refused. A DID
-holds at most 5 pending challenges per view (asking again drops the oldest), a DID is at most 2048
-bytes, the gateway holds at most 10,000 unexpired challenges (a further request gets `503` with
-`challenge_store_full` and a `Retry-After`), and one client address may ask for 30 challenges a
-minute before it gets `429` with a `Retry-After`.
+A challenge is a token the gateway signs with a key derived from the identity hash pepper
+(`AG_IDENTITY_HASH_PEPPER`; with no pepper configured the key lasts one process, so a restart
+invalidates challenges in flight). It names the DID, the surface and variant, its expiry and a
+nonce, so the gateway stores nothing when it issues one: any number of challenges for one DID are
+valid at once, and a request for a challenge cannot push out another caller's. The answer's JWS
+names the challenge it answers; the gateway checks that token, that it was issued for this DID on
+this surface and variant and has not expired, verifies the signature, and only then records the
+nonce as answered. A request with a bad signature uses nothing up, so a third party who knows a DID
+cannot burn that DID's sign-in, and a second answer to the same challenge is refused. A DID is at
+most 2048 bytes. The per-client-IP limit on challenge requests is the optional
+[`didauth_challenge_throttle`](CONFIGURATION_REFERENCE.md).
 
 `IAT_SKEW_SECONDS` is 120 ([`verify.rs`](../src/didauth/verify.rs)). A JWS is rejected
 when its `iat` is more than 120 seconds in the future. The backdating allowance is

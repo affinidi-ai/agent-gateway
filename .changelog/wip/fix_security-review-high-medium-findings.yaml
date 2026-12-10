@@ -38,11 +38,14 @@ changes:
         and quick-xml to 0.41, both advisory ignores are removed, and a SAML request body or
         response over the size limit is refused before it is parsed.
     - timestamp: '2026-12-10T09:00:00Z'
-      title: Stop unverified DID Auth requests burning a DID's challenge or filling memory
+      title: Issue DID Auth challenges as signed tokens so unverified requests cost nothing
       description: >-
         A DID Auth challenge was used up before its signature was checked, so anyone who knew a
         DID could make its sign-in fail, and the challenge store grew without limit for
-        anonymous callers. A challenge is now used up only by a verified answer, can only be
-        answered on the surface that issued it, and the store is capped per DID and overall,
-        with a per-address limit on challenge requests.
+        anonymous callers. A challenge is now a token the gateway signs and does not store: it
+        names the DID, surface, variant and expiry, any number are valid at once, and it is
+        recorded as answered only after a verified answer. Challenges in flight during an
+        upgrade are not accepted afterwards, and without AG_IDENTITY_HASH_PEPPER a restart
+        invalidates them. didauth_challenge_throttle in the network configuration optionally
+        limits challenge requests per client address.
   breaking: []
