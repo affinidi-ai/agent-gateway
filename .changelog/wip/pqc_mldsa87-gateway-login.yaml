@@ -1,0 +1,19 @@
+branch: pqc/mldsa87-gateway-login
+changes:
+  added:
+    - timestamp: '2026-12-10T16:00:00Z'
+      title: ⭐ Sign in to trust agents and sign Trust Tasks with ML-DSA-87 control keys
+      description: >-
+        A control key can be ML-DSA-87. The gateway then signs its sign-in and every Trust Task
+        with the mldsa87-jcs-2024 cryptosuite, and publishes the key in its did:webvh. New
+        did:webvh connections and a [vta] block that publishes a did:webvh get an ML-DSA-87 key
+        by default; did:key identities stay Ed25519. Choose with control_key_algorithm
+        (ed25519 or mldsa87) on connection creation or in [vta]. Keys are stored with their
+        algorithm, so existing Ed25519 keys are kept and never read as ML-DSA-87. A trust agent
+        that refuses an ML-DSA-87 sign-in leaves the connection unusable with an error saying it
+        may not support ML-DSA-87; the gateway never falls back to Ed25519.
+  changed: []
+  fixed: []
+  removed: []
+  security: []
+  breaking: []

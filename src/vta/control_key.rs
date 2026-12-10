@@ -1,5 +1,6 @@
-//! The gateway's **control key** — the Ed25519 `did:key` the gateway
-//! authenticates to the VTA with.
+//! The gateway's **control key** — the key the gateway authenticates to the
+//! VTA with: Ed25519 behind a `did:key` or a `did:webvh`, or ML-DSA-87 behind a
+//! `did:webvh` only.
 //!
 //! This is **not** an issuer/signing key: it only proves control of the
 //! gateway's auth identity when it signs the `auth/authenticate/0.3` Trust Task.
@@ -13,11 +14,17 @@
 use async_trait::async_trait;
 use ed25519_dalek::{Signer, SigningKey};
 use multibase::Base;
+use zeroize::Zeroizing;
 
 use super::error::VtaError;
+use crate::config::vta::ControlKeyAlgorithm;
 
 /// Multicodec prefix for an Ed25519 public key (`0xed`, varint `0x01`).
 const ED25519_PUB_MULTICODEC: [u8; 2] = [0xed, 0x01];
+
+/// How a stored ML-DSA-87 control key starts. A stored value without it is a
+/// bare Ed25519 seed, the only form older releases wrote.
+const ML_DSA_87_STORED_PREFIX: &str = "mldsa87:";
 
 /// Signing seam for the gateway's auth/control key.
 ///
@@ -28,19 +35,23 @@ const ED25519_PUB_MULTICODEC: [u8; 2] = [0xed, 0x01];
 /// custody hardens.
 #[async_trait]
 pub trait SignerKeyProvider: Send + Sync {
-    /// The control `did:key`.
+    /// The control DID.
     fn did(&self) -> &str;
 
-    /// The verification method the auth proof names (`did:key:z…#z…`).
+    /// The verification method the auth proof names (`did:key:z…#z…`, or
+    /// `{did}#key-N` under a `did:webvh`).
     fn verification_method(&self) -> &str;
 
-    /// Raw Ed25519 signature over `message` (pure EdDSA; the VTA verifies with
-    /// `verify_strict` over the same bytes). Async because a KMS/HSM signer
-    /// performs I/O.
+    /// The signature algorithm, which picks the proof's cryptosuite.
+    fn algorithm(&self) -> ControlKeyAlgorithm;
+
+    /// Raw signature over `message`: 64 bytes for Ed25519 (pure EdDSA; the VTA
+    /// verifies with `verify_strict`), 4,627 for ML-DSA-87. Async because a
+    /// KMS/HSM signer performs I/O.
     async fn sign(
         &self,
         message: &[u8],
-    ) -> Result<[u8; 64], VtaError>;
+    ) -> Result<Vec<u8>, VtaError>;
 }
 
 /// Where a client looks for a control key it was not told about: the one stored
@@ -51,9 +62,22 @@ pub trait ControlKeyReloader: Send + Sync {
     async fn reload(&self) -> Option<std::sync::Arc<dyn SignerKeyProvider>>;
 }
 
-/// An Ed25519 control key and its `did:key` identity.
+#[derive(Clone)]
+enum Material {
+    Ed25519(SigningKey),
+    /// The `did:webvh` log is signed with `eddsa-jcs-2022`, so an ML-DSA-87
+    /// control key carries the Ed25519 key that updates its log.
+    MlDsa87 {
+        seed: Zeroizing<[u8; 32]>,
+        secret: Box<affinidi_secrets_resolver::secrets::Secret>,
+        update: SigningKey,
+    },
+}
+
+/// A control key and the identity it authenticates as.
+#[derive(Clone)]
 pub struct ControlKey {
-    signing: SigningKey,
+    material: Material,
     did: String,
     verification_method: String,
 }
@@ -66,59 +90,173 @@ impl std::fmt::Debug for ControlKey {
     ) -> std::fmt::Result {
         f.debug_struct("ControlKey")
             .field("did", &self.did)
+            .field("algorithm", &self.algorithm())
             .field("signing", &"<redacted>")
             .finish()
     }
 }
 
+fn ed25519_multibase(key: &SigningKey) -> String {
+    let mut prefixed = Vec::with_capacity(2 + 32);
+    prefixed.extend_from_slice(&ED25519_PUB_MULTICODEC);
+    prefixed.extend_from_slice(&key.verifying_key().to_bytes());
+    multibase::encode(Base::Base58Btc, &prefixed)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
 impl ControlKey {
-    /// Build from a 32-byte Ed25519 seed (the private scalar seed).
+    /// Build an Ed25519 key from a 32-byte seed (the private scalar seed).
     pub fn from_seed(seed: [u8; 32]) -> Self {
         let signing = SigningKey::from_bytes(&seed);
-        let public = signing
-            .verifying_key()
-            .to_bytes();
-        let mut prefixed = Vec::with_capacity(2 + public.len());
-        prefixed.extend_from_slice(&ED25519_PUB_MULTICODEC);
-        prefixed.extend_from_slice(&public);
-        let mb = multibase::encode(Base::Base58Btc, &prefixed);
+        let mb = ed25519_multibase(&signing);
         let did = format!("did:key:{mb}");
         // A did:key names its verification method as `<did>#<multibase-key>`.
         let verification_method = format!("{did}#{mb}");
         Self {
-            signing,
+            material: Material::Ed25519(signing),
             did,
             verification_method,
         }
     }
 
-    /// Generate a fresh random control key (CSPRNG seed).
+    /// Build an ML-DSA-87 key from its 32-byte FIPS 204 seed, with the Ed25519
+    /// seed of the key that updates its `did:webvh` log.
+    ///
+    /// It has no identity until [`with_stable_did`](Self::with_stable_did)
+    /// gives it one: an ML-DSA-87 `did:key` is too large to authenticate as.
+    pub fn ml_dsa_87_from_seeds(
+        seed: [u8; 32],
+        update_seed: [u8; 32],
+    ) -> Self {
+        let seed = Zeroizing::new(seed);
+        let secret = affinidi_secrets_resolver::secrets::Secret::generate_ml_dsa_87(None, Some(&seed));
+        Self {
+            material: Material::MlDsa87 {
+                seed,
+                secret: Box::new(secret),
+                update: SigningKey::from_bytes(&update_seed),
+            },
+            did: String::new(),
+            verification_method: String::new(),
+        }
+    }
+
+    /// Generate a fresh random Ed25519 control key (CSPRNG seed).
     pub fn generate() -> Self {
         // `rand` (rand_core 0.9) and `ed25519-dalek` (rand_core 0.6) disagree on
         // the `RngCore` version, so seed via raw random bytes rather than
         // `SigningKey::generate`.
-        let seed: [u8; 32] = rand::random();
-        Self::from_seed(seed)
+        let seed = Zeroizing::new(rand::random::<[u8; 32]>());
+        Self::from_seed(*seed)
     }
 
-    /// The 32-byte Ed25519 seed (the private scalar seed). Handle as a secret.
-    ///
-    /// Exposed so the gateway can publish a `did:webvh` whose verification
-    /// method is this key — the document needs the public half, and the birth
-    /// entry has to be signed by the private one.
-    pub fn seed_bytes(&self) -> [u8; 32] {
-        self.signing.to_bytes()
-    }
-
-    /// The 32-byte seed, hex-encoded — for persisting the key at rest (through
-    /// the encrypted secret-file helper). Handle as a secret.
-    pub fn seed_hex(&self) -> String {
-        let seed = self.seed_bytes();
-        let mut out = String::with_capacity(64);
-        for byte in seed {
-            out.push_str(&format!("{byte:02x}"));
+    /// Generate a fresh random control key of `algorithm`.
+    pub fn generate_for(algorithm: ControlKeyAlgorithm) -> Self {
+        match algorithm {
+            ControlKeyAlgorithm::Ed25519 => Self::generate(),
+            ControlKeyAlgorithm::MlDsa87 => {
+                let seed = Zeroizing::new(rand::random::<[u8; 32]>());
+                let update_seed = Zeroizing::new(rand::random::<[u8; 32]>());
+                Self::ml_dsa_87_from_seeds(*seed, *update_seed)
+            }
         }
-        out
+    }
+
+    /// Read a key back from the form [`stored_value`](Self::stored_value)
+    /// wrote. The algorithm comes from the value, never from configuration: a
+    /// bare 64-character hex seed is Ed25519, `mldsa87:<seed>:<update seed>` is
+    /// ML-DSA-87, and anything else is refused.
+    pub fn from_stored(value: &str) -> Result<Self, VtaError> {
+        let value = value.trim();
+        if let Some(rest) = value.strip_prefix(ML_DSA_87_STORED_PREFIX) {
+            let (seed, update_seed) = rest
+                .split_once(':')
+                .ok_or_else(|| {
+                    VtaError::Config("[vta] an ML-DSA-87 control key must be stored with its update key".to_string())
+                })?;
+            let seed = Zeroizing::new(super::decode_hex_seed(seed)?);
+            let update_seed = Zeroizing::new(super::decode_hex_seed(update_seed)?);
+            return Ok(Self::ml_dsa_87_from_seeds(*seed, *update_seed));
+        }
+        if value.contains(':') {
+            return Err(VtaError::Config("[vta] the stored control key names an unknown algorithm".to_string()));
+        }
+        let seed = Zeroizing::new(super::decode_hex_seed(value)?);
+        Ok(Self::from_seed(*seed))
+    }
+
+    /// The key as it is persisted at rest, with its algorithm: an Ed25519 key
+    /// as its bare hex seed, exactly as older releases wrote it, an ML-DSA-87
+    /// key as `mldsa87:<seed>:<update seed>`. Handle as a secret.
+    pub fn stored_value(&self) -> Zeroizing<String> {
+        Zeroizing::new(match &self.material {
+            Material::Ed25519(signing) => hex(&signing.to_bytes()),
+            Material::MlDsa87 { seed, update, .. } => {
+                let update_seed = Zeroizing::new(update.to_bytes());
+                format!("{ML_DSA_87_STORED_PREFIX}{}:{}", hex(seed.as_slice()), hex(update_seed.as_slice()))
+            }
+        })
+    }
+
+    /// The signature algorithm of this key.
+    pub fn algorithm(&self) -> ControlKeyAlgorithm {
+        match self.material {
+            Material::Ed25519(_) => ControlKeyAlgorithm::Ed25519,
+            Material::MlDsa87 { .. } => ControlKeyAlgorithm::MlDsa87,
+        }
+    }
+
+    /// Refuse a key that has no identity to authenticate as: an ML-DSA-87 key
+    /// that was never given a `did:webvh`.
+    pub fn identified(self) -> Result<Self, VtaError> {
+        if self.did.is_empty() {
+            return Err(VtaError::Config(
+                "[vta] an ML-DSA-87 control key authenticates only as a did:webvh, and this one has none".to_string(),
+            ));
+        }
+        Ok(self)
+    }
+
+    /// The 32-byte Ed25519 seed. Test-only: production code persists a key
+    /// through [`stored_value`](Self::stored_value).
+    #[cfg(test)]
+    pub fn seed_bytes(&self) -> [u8; 32] {
+        match &self.material {
+            Material::Ed25519(signing) => signing.to_bytes(),
+            Material::MlDsa87 { .. } => panic!("an ML-DSA-87 key has no Ed25519 seed"),
+        }
+    }
+
+    /// The 32-byte Ed25519 seed, hex-encoded. Test-only.
+    #[cfg(test)]
+    pub fn seed_hex(&self) -> String {
+        hex(&self.seed_bytes())
+    }
+
+    /// The Ed25519 seed of the key that signs this identity's `did:webvh` log
+    /// entries: the control key itself for Ed25519, its update key for
+    /// ML-DSA-87. Handle as a secret.
+    pub fn log_signing_seed(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(match &self.material {
+            Material::Ed25519(signing) => signing.to_bytes(),
+            Material::MlDsa87 { update, .. } => update.to_bytes(),
+        })
+    }
+
+    /// The multibase public key of [`log_signing_seed`](Self::log_signing_seed),
+    /// as a `did:webvh` log names it in `updateKeys`.
+    pub fn update_key_multibase(&self) -> String {
+        match &self.material {
+            Material::Ed25519(signing) => ed25519_multibase(signing),
+            Material::MlDsa87 { update, .. } => ed25519_multibase(update),
+        }
     }
 
     /// Re-point this key at a **stable** identifier whose lifetime is
@@ -165,20 +303,19 @@ impl ControlKey {
     }
 
     /// The multibase public key this control key signs with, as a DID document
-    /// records it (`z…`, `0xed01 ++ pubkey`).
+    /// records it: `z6Mk…` (`0xed01 ++ pubkey`) for Ed25519, the ML-DSA-87
+    /// multikey for ML-DSA-87.
     ///
     /// Lets a caller check that the DID document a stable identifier resolves
     /// to actually declares *this* key, which is the difference between a
     /// rotation that was published and one that was only intended.
     pub fn public_key_multibase(&self) -> String {
-        let public = self
-            .signing
-            .verifying_key()
-            .to_bytes();
-        let mut prefixed = Vec::with_capacity(2 + public.len());
-        prefixed.extend_from_slice(&ED25519_PUB_MULTICODEC);
-        prefixed.extend_from_slice(&public);
-        multibase::encode(Base::Base58Btc, &prefixed)
+        match &self.material {
+            Material::Ed25519(signing) => ed25519_multibase(signing),
+            Material::MlDsa87 { secret, .. } => secret
+                .get_public_keymultibase()
+                .unwrap_or_default(),
+        }
     }
 }
 
@@ -192,14 +329,23 @@ impl SignerKeyProvider for ControlKey {
         &self.verification_method
     }
 
+    fn algorithm(&self) -> ControlKeyAlgorithm {
+        ControlKey::algorithm(self)
+    }
+
     async fn sign(
         &self,
         message: &[u8],
-    ) -> Result<[u8; 64], VtaError> {
-        Ok(self
-            .signing
-            .sign(message)
-            .to_bytes())
+    ) -> Result<Vec<u8>, VtaError> {
+        match &self.material {
+            Material::Ed25519(signing) => Ok(signing
+                .sign(message)
+                .to_bytes()
+                .to_vec()),
+            Material::MlDsa87 { secret, .. } => affinidi_data_integrity::signer::Signer::sign(secret.as_ref(), message)
+                .await
+                .map_err(|e| VtaError::Signing(format!("ML-DSA-87 signing failed: {e}"))),
+        }
     }
 }
 
@@ -252,7 +398,7 @@ mod tests {
             .unwrap();
         let vk = VerifyingKey::from_bytes(&pk_bytes).unwrap();
         let msg = b"hash-data-under-test";
-        let sig = Signature::from_bytes(&key.sign(msg).await.unwrap());
+        let sig = Signature::from_slice(&key.sign(msg).await.unwrap()).unwrap();
         vk.verify(msg, &sig)
             .expect("signature verifies under the did:key public key");
     }
@@ -273,6 +419,89 @@ mod tests {
             .collect();
         let restored = ControlKey::from_seed(bytes.try_into().unwrap());
         assert_eq!(restored.did(), key.did());
+    }
+
+    #[test]
+    fn an_ed25519_key_is_stored_as_its_bare_seed_as_before() {
+        let key = ControlKey::from_seed([11u8; 32]);
+        assert_eq!(key.stored_value().as_str(), key.seed_hex(), "older releases read this form");
+        let restored = ControlKey::from_stored(&key.stored_value()).expect("read back");
+        assert_eq!(restored.algorithm(), ControlKeyAlgorithm::Ed25519);
+        assert_eq!(restored.did(), key.did());
+    }
+
+    #[test]
+    fn an_ml_dsa_87_key_is_stored_with_its_algorithm_and_reads_back_as_the_same_key() {
+        let key = ControlKey::ml_dsa_87_from_seeds([12u8; 32], [13u8; 32]);
+        let stored = key.stored_value();
+        assert!(stored.starts_with("mldsa87:"), "the algorithm is stored with the key");
+        let restored = ControlKey::from_stored(&stored).expect("read back");
+        assert_eq!(restored.algorithm(), ControlKeyAlgorithm::MlDsa87);
+        assert_eq!(restored.public_key_multibase(), key.public_key_multibase());
+        assert_eq!(restored.update_key_multibase(), key.update_key_multibase());
+    }
+
+    /// The setting never decides how a stored key is read: an Ed25519 seed stays
+    /// Ed25519, whatever the configuration asks of new keys.
+    #[test]
+    fn a_stored_ed25519_seed_is_never_read_as_ml_dsa_87() {
+        let ed25519 = ControlKey::from_seed([14u8; 32]);
+        let restored = ControlKey::from_stored(&ed25519.seed_hex()).expect("read back");
+        assert_eq!(restored.algorithm(), ControlKeyAlgorithm::Ed25519);
+        assert_eq!(restored.public_key_multibase(), ed25519.public_key_multibase());
+        assert_ne!(
+            restored.public_key_multibase(),
+            ControlKey::ml_dsa_87_from_seeds([14u8; 32], [14u8; 32]).public_key_multibase()
+        );
+    }
+
+    #[test]
+    fn a_stored_value_with_an_unknown_or_incomplete_algorithm_is_refused() {
+        let seed = "0b".repeat(32);
+        for value in [format!("mldsa44:{seed}"), format!("mldsa87:{seed}"), format!("ed25519:{seed}"), "zz".repeat(32)]
+        {
+            assert!(ControlKey::from_stored(&value).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn an_ml_dsa_87_key_has_no_did_key_identity() {
+        let key = ControlKey::ml_dsa_87_from_seeds([15u8; 32], [16u8; 32]);
+        assert!(
+            key.clone()
+                .identified()
+                .is_err(),
+            "an ML-DSA-87 did:key is too large to authenticate as"
+        );
+        let named = key
+            .with_stable_did(WEBVH.to_string(), None)
+            .expect("a did:webvh")
+            .identified()
+            .expect("identified");
+        assert_eq!(named.verification_method(), format!("{WEBVH}#key-1"));
+        assert_eq!(SignerKeyProvider::algorithm(&named), ControlKeyAlgorithm::MlDsa87);
+    }
+
+    #[tokio::test]
+    async fn an_ml_dsa_87_signature_is_variable_length_and_its_key_is_an_ml_dsa_87_multikey() {
+        let key = ControlKey::ml_dsa_87_from_seeds([17u8; 32], [18u8; 32]);
+        let message = [7u8; 128];
+        let signature = SignerKeyProvider::sign(&key, &message)
+            .await
+            .expect("signed");
+        assert_eq!(signature.len(), 4627, "an ML-DSA-87 signature, not a 64-byte buffer");
+        let (_, public) = multibase::decode(key.public_key_multibase()).expect("multibase");
+        let public = affinidi_secrets_resolver::multicodec::MultiEncoded::new(&public).expect("multicodec");
+        assert_eq!(public.codec(), affinidi_secrets_resolver::multicodec::ML_DSA_87_PUB);
+        assert_eq!(public.data().len(), 2592);
+    }
+
+    #[test]
+    fn the_update_key_of_an_ml_dsa_87_key_is_ed25519() {
+        let key = ControlKey::ml_dsa_87_from_seeds([19u8; 32], [20u8; 32]);
+        assert_eq!(key.update_key_multibase(), ControlKey::from_seed([20u8; 32]).public_key_multibase());
+        assert_eq!(*key.log_signing_seed(), [20u8; 32]);
+        assert!(!format!("{key:?}").contains("20"), "no key material in Debug");
     }
 
     // ─── Stable `did:webvh` identifier ──────────────────────────

@@ -331,6 +331,40 @@ The `[vta]` block chooses with `control_did_method = "did_key" | "did_webvh"`. A
 configured `auth_did` (a DID you host yourself) wins, then the older `publish_auth_did` (`false`
 means `did_key`), otherwise `did_webvh`, published at `/vta-auth/did.jsonl`.
 
+#### Control key algorithm
+
+A new control key is ML-DSA-87 when it authenticates as a `did:webvh`, and Ed25519 when it
+authenticates as a `did:key`: an ML-DSA-87 public key is about 2.6 KB, so its `did:key` is too
+large for a trust agent's resolver and for request headers. An ML-DSA-87 key signs the sign-in and
+every Trust Task with the `mldsa87-jcs-2024` cryptosuite (ML-DSA-87 over JCS, SHA-512, `proofValue`
+in base58btc); an Ed25519 key signs `eddsa-jcs-2022` as before. Its DID document declares it as a
+`Multikey` at `{did}#key-N`. A `did:webvh` log is signed with `eddsa-jcs-2022`, so an ML-DSA-87
+control key carries a separate Ed25519 key that signs its log entries.
+
+- A connection created through the API takes `"control_key_algorithm": "ed25519" | "mldsa87"`.
+  Absent, it is `mldsa87` when the gateway publishes a `did:webvh` for the connection and
+  `ed25519` otherwise. `mldsa87` for a connection that would authenticate as a `did:key`
+  (`"control_identity": "did_key"`, or a gateway whose own DID names no domain) is refused with
+  `400` before a key is stored.
+- The `[vta]` block takes `control_key_algorithm = "ed25519" | "mldsa87"`. Absent, a key the
+  gateway mints is `mldsa87` when the block authenticates as a `did:webvh` it publishes or names in
+  `auth_did`, and `ed25519` otherwise. `mldsa87` with `control_did_method = "did_key"` stops
+  startup. An ML-DSA-87 key whose `did:webvh` cannot be published leaves the connector unable to
+  start, instead of authenticating as a `did:key`.
+
+The key is stored with its algorithm: an Ed25519 key as its bare 64-character hex seed, as before,
+and an ML-DSA-87 key as `mldsa87:<seed>:<log key seed>`, in the secrets store for a connection and
+in the `auth_key_source` file or variable for the `[vta]` block. The setting only chooses the
+algorithm of a key the gateway mints; a stored key is always read as the algorithm it was stored
+with, so changing the setting never changes an existing key.
+
+A trust agent answers a sign-in whose cryptosuite it does not have exactly as it answers a proof
+that does not verify. When it refuses an ML-DSA-87 sign-in, verifying the connection fails with
+`VTA refused the ML-DSA-87 sign-in (HTTP …): this VTA may not support ML-DSA-87 control keys
+(mldsa87-jcs-2024), or has not granted this control DID`, the connection stays unusable, and the
+gateway never signs in with Ed25519 instead. Use an Ed25519 key with a trust agent that does not
+verify `mldsa87-jcs-2024`.
+
 The trust agent resolves a published `did:webvh` on every authentication, so that path must be
 reachable from it and publicly resolvable: a trust agent's DID resolver blocks loopback and
 private hosts by default, and refuses before any signature is checked, so the failure looks like
@@ -478,6 +512,9 @@ answers `409` and drives that rotation again:
    call that took the old token a moment earlier is retried once.
 3. **Retire**: a log entry, signed by the new key, removes the old key, and the old seed is
    deleted.
+
+The new key has the algorithm of the key it replaces. For an ML-DSA-87 key, each log entry is
+signed by the Ed25519 key that key carries for its log.
 
 If the trust agent refuses the new key, the gateway retries (10 s, doubling to 60 s) until
 `[vta] connection_key_switch_timeout_secs` (default 330) has passed, then rolls back: the old key

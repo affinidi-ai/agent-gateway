@@ -623,8 +623,9 @@ impl VtaConnectionRegistry {
         }
     }
 
-    /// Resolve the connection's Ed25519 control-key seed from the secrets
-    /// store. Held by reference so key material never lands in a record file.
+    /// Resolve the connection's control key from the secrets store, in the
+    /// algorithm it was stored with. Held by reference so key material never
+    /// lands in a record file.
     async fn control_key(
         &self,
         connection: &VtaConnection,
@@ -642,8 +643,7 @@ impl VtaConnectionRegistry {
             .await
             .map_err(|e| VtaError::Config(format!("control key lookup failed: {e}")))?
             .ok_or_else(|| VtaError::Config(format!("control key `{secret_ref}` was not found")))?;
-        let seed = super::decode_hex_seed(secret.value.trim())?;
-        let key = ControlKey::from_seed(seed);
+        let key = ControlKey::from_stored(&secret.value)?;
         match connection
             .control_did
             .as_deref()
@@ -657,7 +657,7 @@ impl VtaConnectionRegistry {
                         .clone(),
                 )?,
             )),
-            None => Ok(Arc::new(key)),
+            None => Ok(Arc::new(key.identified()?)),
         }
     }
 }

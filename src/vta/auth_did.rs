@@ -206,7 +206,9 @@ async fn ensure_did_at(
     Ok(created.final_did)
 }
 
-/// The control key as an Ed25519 JWK.
+/// The key that signs the log, as an Ed25519 JWK: the control key itself, or
+/// the update key an ML-DSA-87 control key carries, because a `did:webvh` log
+/// is signed with `eddsa-jcs-2022`.
 ///
 /// `create_webvh_did` needs the private half to sign the birth entry, and it
 /// takes a JWK. The seed is the Ed25519 private scalar seed, which is exactly
@@ -215,7 +217,7 @@ fn control_key_jwk(control_key: &ControlKey) -> Value {
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
-    let seed = control_key.seed_bytes();
+    let seed = control_key.log_signing_seed();
     let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
     let public = signing
         .verifying_key()
@@ -224,7 +226,7 @@ fn control_key_jwk(control_key: &ControlKey) -> Value {
         "kty": "OKP",
         "crv": "Ed25519",
         "x": URL_SAFE_NO_PAD.encode(public),
-        "d": URL_SAFE_NO_PAD.encode(seed),
+        "d": URL_SAFE_NO_PAD.encode(seed.as_slice()),
     })
 }
 
@@ -467,16 +469,18 @@ async fn append_key_entry(
     Ok(true)
 }
 
-/// Add `next_multibase` as `next_fragment` beside the keys already declared,
-/// with an entry signed by `signer` (the current key). Both keys may update the
-/// DID until the overlap ends. `false` when `next_multibase` is already declared.
+/// Add `next` as `next_fragment` beside the keys already declared, with an
+/// entry signed by `signer` (the current key). The update keys of both may
+/// update the DID until the overlap ends. `false` when `next` is already
+/// declared.
 pub async fn introduce_key(
     dir: &Path,
     did: &str,
     signer: &ControlKey,
     next_fragment: &str,
-    next_multibase: &str,
+    next: &ControlKey,
 ) -> Result<bool, VtaError> {
+    let next_multibase = next.public_key_multibase();
     let raw = crate::storage::did_artifacts::read_did_log_raw(dir)
         .await
         .map_err(|e| VtaError::Config(format!("[vta] auth DID read the log: {e}")))?
@@ -490,9 +494,9 @@ pub async fn introduce_key(
     }
     keys.push(DeclaredKey {
         fragment: next_fragment.to_string(),
-        multibase: next_multibase.to_string(),
+        multibase: next_multibase,
     });
-    let update_keys = vec![signer.public_key_multibase(), next_multibase.to_string()];
+    let update_keys = vec![signer.update_key_multibase(), next.update_key_multibase()];
     append_key_entry(dir, did, signer, &keys, &update_keys).await
 }
 
@@ -516,7 +520,7 @@ pub async fn keep_only_key(
     if kept.is_empty() {
         return Err(VtaError::Config(format!("[vta] auth DID does not declare `{keep_fragment}`")));
     }
-    let update_keys = vec![signer.public_key_multibase()];
+    let update_keys = vec![signer.update_key_multibase()];
     append_key_entry(dir, did, signer, &kept, &update_keys).await
 }
 
@@ -749,7 +753,7 @@ mod tests {
         let (_s, dir, did, old) = born(31).await;
         let new = ControlKey::from_seed([32u8; 32]);
 
-        let done = introduce_key(&dir, &did, &old, "key-2", &new.public_key_multibase())
+        let done = introduce_key(&dir, &did, &old, "key-2", &new)
             .await
             .expect("introduce");
 
@@ -780,7 +784,7 @@ mod tests {
         let (_s, dir, did, old) = born(33).await;
         let new = ControlKey::from_seed([34u8; 32]);
 
-        introduce_key(&dir, &did, &old, "key-2", &new.public_key_multibase())
+        introduce_key(&dir, &did, &old, "key-2", &new)
             .await
             .expect("introduce");
 
@@ -794,7 +798,7 @@ mod tests {
     async fn retiring_leaves_only_the_new_key_and_is_signed_by_it() {
         let (_s, dir, did, old) = born(35).await;
         let new = ControlKey::from_seed([36u8; 32]);
-        introduce_key(&dir, &did, &old, "key-2", &new.public_key_multibase())
+        introduce_key(&dir, &did, &old, "key-2", &new)
             .await
             .expect("introduce");
 
@@ -822,7 +826,7 @@ mod tests {
     async fn rolling_back_leaves_only_the_old_key_and_is_signed_by_it() {
         let (_s, dir, did, old) = born(37).await;
         let new = ControlKey::from_seed([38u8; 32]);
-        introduce_key(&dir, &did, &old, "key-2", &new.public_key_multibase())
+        introduce_key(&dir, &did, &old, "key-2", &new)
             .await
             .expect("introduce");
 
@@ -847,7 +851,7 @@ mod tests {
     async fn no_entry_declares_assertion_method() {
         let (_s, dir, did, old) = born(39).await;
         let new = ControlKey::from_seed([40u8; 32]);
-        introduce_key(&dir, &did, &old, "key-2", &new.public_key_multibase())
+        introduce_key(&dir, &did, &old, "key-2", &new)
             .await
             .expect("introduce");
         keep_only_key(&dir, &did, &new, "key-2")
@@ -869,12 +873,12 @@ mod tests {
     async fn introducing_twice_is_a_no_op() {
         let (_s, dir, did, old) = born(41).await;
         let new = ControlKey::from_seed([42u8; 32]);
-        introduce_key(&dir, &did, &old, "key-2", &new.public_key_multibase())
+        introduce_key(&dir, &did, &old, "key-2", &new)
             .await
             .expect("introduce");
         let before = log_of(&dir).await;
 
-        let again = introduce_key(&dir, &did, &old, "key-2", &new.public_key_multibase())
+        let again = introduce_key(&dir, &did, &old, "key-2", &new)
             .await
             .expect("introduce again");
 
@@ -896,7 +900,7 @@ mod tests {
         let (_s, dir, did, old) = born(43).await;
         assert_eq!(next_key_fragment(&log_of(&dir).await), "key-2");
         let new = ControlKey::from_seed([44u8; 32]);
-        introduce_key(&dir, &did, &old, "key-2", &new.public_key_multibase())
+        introduce_key(&dir, &did, &old, "key-2", &new)
             .await
             .expect("introduce");
         keep_only_key(&dir, &did, &new, "key-2")
@@ -915,7 +919,7 @@ mod tests {
         let (_s, dir, did, old) = born(45).await;
         let new = ControlKey::from_seed([46u8; 32]);
 
-        introduce_key(&dir, &did, &old, "key-2", &new.public_key_multibase())
+        introduce_key(&dir, &did, &old, "key-2", &new)
             .await
             .expect("introduce right after the birth");
         keep_only_key(&dir, &did, &new, "key-2")

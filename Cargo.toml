@@ -134,12 +134,12 @@ affinidi-did-common = "0.4.10"
 # at any released version (and does not implement upstream either). `ssi` keeps
 # every other suite — see `src/identity/ssi/di_jcs.rs`. The same version as
 # `didwebvh-rs` and `trust-tasks-proof` use, so their `Signer` is this one.
-affinidi-data-integrity = "0.10.0"
+affinidi-data-integrity = { version = "0.10.0", features = ["ml-dsa"] }
 # Supplies the `KeyType` that `affinidi-data-integrity`'s resolver trait returns.
 # Must track the version *that* crate uses (0.7.x). Stored secrets are the 0.5
 # `Secret` from `affinidi-tdk-common` (`did-peer` pulls a 0.4 too), so
 # `AdminDidSigner::from_secrets` converts its key to this generation.
-affinidi-secrets-resolver = "0.7.1"
+affinidi-secrets-resolver = { version = "0.7.1", features = ["ml-dsa"] }
 # Signs the Trust Tasks a trust registry reached by admin DID accepts, with the
 # same `eddsa-jcs-2022` proof the registry's own client produces. Newer than the
 # copy `affinidi-messaging-sdk` uses, to share `affinidi-data-integrity` 0.10.
@@ -326,3 +326,10 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# dev branch only: remove when affinidi-data-integrity 0.10.1 is released
+[patch.crates-io]
+affinidi-crypto = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "3042682e5d8612f53804738c6366d0ceef6c8c9e" }
+affinidi-data-integrity = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "3042682e5d8612f53804738c6366d0ceef6c8c9e" }
+affinidi-encoding = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "3042682e5d8612f53804738c6366d0ceef6c8c9e" }
+affinidi-secrets-resolver = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "3042682e5d8612f53804738c6366d0ceef6c8c9e" }

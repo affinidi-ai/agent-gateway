@@ -71,6 +71,11 @@ pub async fn build_link_proof(
     now: u64,
     ttl_secs: u64,
 ) -> Result<String, VtaError> {
+    if new_key.algorithm() != crate::config::vta::ControlKeyAlgorithm::Ed25519 {
+        return Err(VtaError::Signing(
+            "an acl/swap-key link proof is an EdDSA JWS and needs an Ed25519 key".to_string(),
+        ));
+    }
     let header = json!({ "alg": "EdDSA", "typ": "JWT", "kid": new_key.verification_method() });
     let payload = json!({
         "iss": new_key.did(),
@@ -100,12 +105,23 @@ pub struct Rotated {
     pub new_did: String,
 }
 
+/// The Ed25519 seed stored at `path`. Only an Ed25519 `did:key` rotates this
+/// way, so a key stored with another algorithm is refused, never read as one.
 async fn read_seed(path: &Path) -> Result<Option<[u8; 32]>, VtaError> {
     match crate::encryption::secret_file::read_secret_file(path)
         .await
         .map_err(|e| VtaError::Config(format!("could not read a control key: {e}")))?
     {
-        Some(hex) => Ok(Some(super::decode_hex_seed(hex.trim())?)),
+        Some(stored) => {
+            let stored = zeroize::Zeroizing::new(stored);
+            if ControlKey::from_stored(&stored)?.algorithm() != crate::config::vta::ControlKeyAlgorithm::Ed25519 {
+                return Err(VtaError::Config(
+                    "the stored control key is not Ed25519; only an Ed25519 did:key rotates through acl/swap-key"
+                        .to_string(),
+                ));
+            }
+            Ok(Some(super::decode_hex_seed(stored.trim())?))
+        }
         None => Ok(None),
     }
 }
@@ -126,7 +142,7 @@ async fn write_seed(
     path: &Path,
     key: &ControlKey,
 ) -> Result<(), VtaError> {
-    crate::encryption::secret_file::write_secret_file(path, &key.seed_hex())
+    crate::encryption::secret_file::write_secret_file(path, &key.stored_value())
         .await
         .map_err(|e| VtaError::Config(format!("could not persist a control key: {e}")))
 }
@@ -267,7 +283,7 @@ async fn swap_to_new_key(
         )));
     }
 
-    let proof_of_life = client_for(config, vta_did, ControlKey::from_seed(new_key.seed_bytes()))?;
+    let proof_of_life = client_for(config, vta_did, new_key.clone())?;
     proof_of_life
         .authenticate()
         .await?;

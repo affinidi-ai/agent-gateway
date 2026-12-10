@@ -9,7 +9,11 @@
 //! the session it had, so a call on the old token answers `token superseded`.
 //! Its answer to authentication is signed by its own `did:key`, as the real
 //! one signs every answer, unless a scenario makes it sign as another DID or
-//! not at all.
+//! not at all. It verifies `eddsa-jcs-2022` and `mldsa87-jcs-2024` proofs, the
+//! latter through `affinidi-data-integrity` as the real one does, and can play
+//! a trust agent without ML-DSA-87, which refuses such a proof as it refuses a
+//! bad one. A `did:key` issuer is its own key. Every signed Trust Task's proof
+//! is checked the same way as the sign-in's.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -88,6 +92,8 @@ struct AgentState {
     refused: Vec<String>,
     answer_signer: AnswerSigner,
     unavailable: bool,
+    without_ml_dsa_87: bool,
+    proof_suites: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -119,8 +125,45 @@ fn jcs(value: &Value) -> String {
     serde_json_canonicalizer::to_string(value).expect("canonical JSON")
 }
 
-/// The `eddsa-jcs-2022` check the real trust agent makes.
+/// The check the real trust agent makes, in the proof's cryptosuite.
 fn proof_verifies(
+    document: &Value,
+    public_multibase: &str,
+    without_ml_dsa_87: bool,
+) -> bool {
+    match document["proof"]["cryptosuite"].as_str() {
+        Some("eddsa-jcs-2022") => eddsa_proof_verifies(document, public_multibase),
+        Some("mldsa87-jcs-2024") if !without_ml_dsa_87 => ml_dsa_87_proof_verifies(document, public_multibase),
+        _ => false,
+    }
+}
+
+fn ml_dsa_87_proof_verifies(
+    document: &Value,
+    public_multibase: &str,
+) -> bool {
+    use affinidi_secrets_resolver::multicodec::{ML_DSA_87_PUB, MultiEncoded};
+    let Ok(proof) = serde_json::from_value::<affinidi_data_integrity::DataIntegrityProof>(document["proof"].clone())
+    else {
+        return false;
+    };
+    let mut unsecured = document.clone();
+    unsecured
+        .as_object_mut()
+        .map(|o| o.remove("proof"));
+    let Ok((_, key)) = multibase::decode(public_multibase) else {
+        return false;
+    };
+    let Ok(key) = MultiEncoded::new(&key) else {
+        return false;
+    };
+    key.codec() == ML_DSA_87_PUB
+        && proof
+            .verify_with_public_key(&unsecured, key.data(), affinidi_data_integrity::VerifyOptions::new())
+            .is_ok()
+}
+
+fn eddsa_proof_verifies(
     document: &Value,
     public_multibase: &str,
 ) -> bool {
@@ -212,6 +255,20 @@ fn keys_declared(log: &str) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
+/// The keys `did` declares for authentication: its own key for a `did:key`,
+/// the published log's otherwise.
+async fn declared_keys_of(
+    root: &str,
+    did: &str,
+) -> Option<Vec<(String, String)>> {
+    if let Some(multibase) = did.strip_prefix("did:key:") {
+        return Some(vec![(multibase.to_string(), multibase.to_string())]);
+    }
+    fetch_log(root, did)
+        .await
+        .map(|log| keys_declared(&log))
+}
+
 async fn fetch_log(
     root: &str,
     did: &str,
@@ -255,6 +312,14 @@ async fn trust_tasks(
         return Json(json!({ "challenge": "c", "sessionId": "s" })).into_response();
     }
 
+    if let Some(suite) = body["proof"]["cryptosuite"].as_str() {
+        state
+            .lock()
+            .expect("mock state")
+            .proof_suites
+            .push(suite.to_string());
+    }
+
     if task.contains("auth/authenticate") {
         let (root, granted) = {
             let s = state
@@ -265,7 +330,7 @@ async fn trust_tasks(
         if !granted {
             return denied("permissionDenied");
         }
-        let Some(log) = fetch_log(
+        let Some(declared) = declared_keys_of(
             root.as_deref()
                 .unwrap_or_default(),
             &issuer,
@@ -283,7 +348,6 @@ async fn trust_tasks(
             .next()
             .unwrap_or_default()
             .to_string();
-        let declared = keys_declared(&log);
         let public = declared
             .iter()
             .find(|(f, _)| *f == fragment)
@@ -293,7 +357,7 @@ async fn trust_tasks(
             .expect("mock state");
         let accepted = public
             .as_deref()
-            .is_some_and(|mb| proof_verifies(&body, mb))
+            .is_some_and(|mb| proof_verifies(&body, mb, s.without_ml_dsa_87))
             && s.only_accepts
                 .as_deref()
                 .is_none_or(|only| only == fragment);
@@ -337,6 +401,34 @@ async fn trust_tasks(
         .cloned();
     if current.as_deref() != Some(bearer.as_str()) {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized: token superseded" }))).into_response();
+    }
+    if body.get("proof").is_some() {
+        let (root, without_ml_dsa_87) = {
+            let s = state
+                .lock()
+                .expect("mock state");
+            (s.gateway_root.clone(), s.without_ml_dsa_87)
+        };
+        let fragment = body["proof"]["verificationMethod"]
+            .as_str()
+            .and_then(|m| m.rsplit('#').next())
+            .unwrap_or_default()
+            .to_string();
+        let declared = declared_keys_of(
+            root.as_deref()
+                .unwrap_or_default(),
+            &issuer,
+        )
+        .await
+        .unwrap_or_default();
+        let verified = declared
+            .iter()
+            .find(|(f, _)| *f == fragment)
+            .is_some_and(|(_, mb)| proof_verifies(&body, mb, without_ml_dsa_87));
+        if !verified {
+            return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "payload": { "code": "proofInvalid" } })))
+                .into_response();
+        }
     }
     if task.contains("auth/whoami") {
         return Json(json!({ "payload": {
@@ -422,6 +514,24 @@ impl CustomTrustAgent {
             .lock()
             .expect("mock state")
             .unavailable = true;
+    }
+
+    /// Play a trust agent that has no `mldsa87-jcs-2024`: it refuses such a
+    /// proof with the answer it gives any proof it cannot verify.
+    pub fn without_ml_dsa_87(&self) {
+        self.state
+            .lock()
+            .expect("mock state")
+            .without_ml_dsa_87 = true;
+    }
+
+    /// The cryptosuite of every signed Trust Task the gateway sent, in order.
+    pub fn proof_suites(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .expect("mock state")
+            .proof_suites
+            .clone()
     }
 
     /// The DID an impostor signs its answers as.
