@@ -3,6 +3,8 @@ import { apiClient } from '../../api';
 import { AppButton } from '../../components/shared/AppButton';
 import { CopyButton } from '../../components/shared/CopyButton';
 import { showToast } from '../../utils/toaster';
+import { PqcRotatePrompt } from './PqcRotatePrompt';
+import { needsPqcRotation } from './vtaConnectionHelpers';
 import type { VtaControlKeyStatus } from './types';
 
 interface ControlKeyCardProps {
@@ -94,6 +96,14 @@ export const ControlKeyCard: React.FC<ControlKeyCardProps> = ({
           </code>
           <CopyButton text={controlKey.control_did} title="Copy the DID" />
         </div>
+        {canRotate && !confirming && needsPqcRotation(controlKey.control_key_algorithm) && (
+          <div className="mb-2">
+            <PqcRotatePrompt
+              onRotate={() => setConfirming(true)}
+              data-testid="vta-control-key-pqc-rotate"
+            />
+          </div>
+        )}
         <div className="small mb-1" data-testid="vta-control-key-rotated-at">
           {controlKey.rotated_at ? `Rotated ${when(controlKey.rotated_at)}` : 'Never rotated'}
         </div>

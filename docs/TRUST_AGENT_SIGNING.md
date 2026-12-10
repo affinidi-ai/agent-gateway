@@ -588,6 +588,12 @@ refused the `did:webvh` stays published, the rotation stays `swapping` with the 
 `connection_key_switch_timeout_secs` has passed; after that it is left for the next
 **Rotate control key** or restart. A rotation that is `swapping` cannot be cancelled.
 
+`GET /v1/vta/connections` reports, for a connection whose control key is in the secrets store,
+`control_key_state.control_key_algorithm`: the algorithm of that key (`ed25519` or `mldsa87`). It
+is derived when the connection is shown and never stored. When `pqc_rotation_available` is `true`
+and the algorithm is not `mldsa87`, the connection's row asks a key management editor to
+**Rotate key to be PQC safe**, which rotates with `{"algorithm": "mldsa87"}`.
+
 ### The `[vta]` block's control key
 
 The gateway rotates the `[vta]` block's control key while it runs when it holds that key in a file
@@ -637,8 +643,10 @@ Standby sharing storage leaves the pending key alone, since the Active node may 
 
 `vta_control_key_rotation.json`, beside the key file, records when the gateway began holding the
 key and when it last rotated. `GET /v1/vta/status` reports it as
-`control_key: {control_did, rotated_at?, next_rotation_at?, rotation_days}`, or `null` when the
-gateway holds no key it can rotate. A `did:webvh` rotation keeps `control_did`. Each rotation logs `vta_control_key_rotated` (old and new DID, what
+`control_key: {control_did, control_key_algorithm, rotated_at?, next_rotation_at?, rotation_days,
+pqc_rotation_available}`, or `null` when the gateway holds no key it can rotate;
+`control_key_algorithm` is the algorithm of the key it signs in with now (`ed25519` or `mldsa87`).
+A `did:webvh` rotation keeps `control_did`. Each rotation logs `vta_control_key_rotated` (old and new DID, what
 triggered it) on the `vta_audit` target. After restoring a backup taken before the last rotation,
 print the stored key's DID with `agent-gateway --vta-print-control-did`, grant that DID on the
 trust agent again, and start the gateway.

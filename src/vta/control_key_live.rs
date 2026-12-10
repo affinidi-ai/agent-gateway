@@ -57,6 +57,8 @@ async fn save_record(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ControlKeyStatus {
     pub control_did: String,
+    /// The algorithm of the key the gateway signs in with now.
+    pub control_key_algorithm: ControlKeyAlgorithm,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rotated_at: Option<DateTime<Utc>>,
     /// Absent when automatic rotation is off.
@@ -73,9 +75,11 @@ fn status_for(
     record: &Record,
     config: &VtaConfig,
     control_did: String,
+    control_key_algorithm: ControlKeyAlgorithm,
 ) -> ControlKeyStatus {
     ControlKeyStatus {
         control_did,
+        control_key_algorithm,
         rotated_at: record.rotated_at,
         next_rotation_at: control_key_schedule::next_due(
             record.rotated_at,
@@ -174,7 +178,7 @@ pub async fn register(
             record
         }
     };
-    set_status(Some(status_for(&record, &config, client.control_did())));
+    set_status(Some(status_for(&record, &config, client.control_did(), client.control_algorithm())));
     *LIVE
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(Live { client, config, storage, key }));
@@ -260,13 +264,14 @@ async fn record_rotation(
     storage: &Path,
     config: &VtaConfig,
     rotated: &control_rotation::Rotated,
+    algorithm: ControlKeyAlgorithm,
     now: DateTime<Utc>,
 ) -> Result<(), String> {
     let mut record = load_record(storage)
         .await
         .unwrap_or(Record { since: now, rotated_at: None });
     record.rotated_at = Some(now);
-    set_status(Some(status_for(&record, config, rotated.new_did.clone())));
+    set_status(Some(status_for(&record, config, rotated.new_did.clone(), algorithm)));
 
     // Written before the client signs in as the new DID, so the onboarding check
     // finds the record already current instead of flagging an off-schedule change.
@@ -327,7 +332,16 @@ async fn perform(
         RotateLiveError::Failed(e) => RotateNowError::Failed(e),
     })?;
     let now = Utc::now();
-    if let Err(e) = record_rotation(&live.storage, &live.config, &rotated, now).await {
+    if let Err(e) = record_rotation(
+        &live.storage,
+        &live.config,
+        &rotated,
+        live.client
+            .control_algorithm(),
+        now,
+    )
+    .await
+    {
         tracing::error!(
             target: "vta_audit",
             event = "vta_control_key_record_failed",
@@ -510,7 +524,8 @@ mod tests {
     #[test]
     fn the_status_counts_the_next_rotation_from_the_last_one_or_else_from_when_the_key_was_first_held() {
         let never = Record { since: at(0), rotated_at: None };
-        let status = status_for(&never, &config_with_days(30), "did:key:z6MkA".to_string());
+        let status =
+            status_for(&never, &config_with_days(30), "did:key:z6MkA".to_string(), ControlKeyAlgorithm::Ed25519);
         assert_eq!(status.control_did, "did:key:z6MkA");
         assert_eq!(status.rotated_at, None);
         assert_eq!(status.next_rotation_at, Some(at(30)));
@@ -521,9 +536,18 @@ mod tests {
             rotated_at: Some(at(10)),
         };
         assert_eq!(
-            status_for(&rotated, &config_with_days(30), "did:key:z6MkB".to_string()).next_rotation_at,
+            status_for(&rotated, &config_with_days(30), "did:key:z6MkB".to_string(), ControlKeyAlgorithm::Ed25519)
+                .next_rotation_at,
             Some(at(40))
         );
+    }
+
+    #[test]
+    fn the_status_names_the_control_key_algorithm_in_lowercase() {
+        let never = Record { since: at(0), rotated_at: None };
+        let status =
+            status_for(&never, &config_with_days(30), "did:key:z6MkA".to_string(), ControlKeyAlgorithm::Ed25519);
+        assert_eq!(serde_json::to_value(&status).unwrap()["control_key_algorithm"], "ed25519");
     }
 
     #[test]
@@ -532,7 +556,8 @@ mod tests {
             since: at(0),
             rotated_at: Some(at(10)),
         };
-        let status = status_for(&record, &config_with_days(0), "did:key:z6MkA".to_string());
+        let status =
+            status_for(&record, &config_with_days(0), "did:key:z6MkA".to_string(), ControlKeyAlgorithm::Ed25519);
         assert_eq!(status.next_rotation_at, None);
         assert_eq!(status.rotation_days, 0);
         assert_eq!(status.rotated_at, Some(at(10)));
@@ -549,7 +574,7 @@ mod tests {
             new_did: "did:key:z6MkNew".to_string(),
         };
 
-        record_rotation(dir.path(), &config_with_days(30), &rotated, at(20))
+        record_rotation(dir.path(), &config_with_days(30), &rotated, ControlKeyAlgorithm::Ed25519, at(20))
             .await
             .expect("record");
 

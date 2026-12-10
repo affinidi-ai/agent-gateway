@@ -29,6 +29,11 @@ Feature: The gateway rotates the control key it uses with its trust agent
     Then the status shows the control key was rotated just now
     And the next rotation is due in 90 days
 
+  Scenario: The trust agent status names the algorithm of the control key
+    Given a trust agent that knows the gateway by its control did:key
+    When the operator reads the trust agent status
+    Then the status names the control key's algorithm as "ed25519"
+
   Scenario: A rotation the trust agent refuses leaves the gateway on its current key
     Given a trust agent that refuses to move the gateway's access entry
     When the operator rotates the control key

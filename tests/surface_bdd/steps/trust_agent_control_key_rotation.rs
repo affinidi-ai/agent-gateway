@@ -201,6 +201,15 @@ async fn status_shows_rotated_just_now(world: &mut SurfaceWorld) {
     assert!(age < chrono::Duration::minutes(1) && age > chrono::Duration::minutes(-1), "{age}");
 }
 
+#[then(expr = "the status names the control key's algorithm as {string}")]
+async fn status_names_control_key_algorithm(
+    world: &mut SurfaceWorld,
+    algorithm: String,
+) {
+    let control_key = &status(world)["control_key"];
+    assert_eq!(control_key["control_key_algorithm"], algorithm.as_str(), "{control_key}");
+}
+
 #[then(expr = "the next rotation is due in {int} days")]
 async fn next_rotation_is_due_in_days(
     world: &mut SurfaceWorld,

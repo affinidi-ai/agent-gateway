@@ -1,4 +1,10 @@
-import type { PairingRecord, PairingState, VtaConnection, VtaTransport } from './types';
+import type {
+  ControlKeyAlgorithm,
+  PairingRecord,
+  PairingState,
+  VtaConnection,
+  VtaTransport,
+} from './types';
 
 /** Visual treatment for a pairing state. */
 export interface PairingPresentation {
@@ -76,6 +82,11 @@ export function canRotateControlKey(connection: VtaConnection): boolean {
     (connection.control_did ?? '').startsWith('did:webvh:') &&
     !connection.control_key_state?.rotation
   );
+}
+
+/** Whether a reported control key is classical, so rotating it would make it post-quantum safe. */
+export function needsPqcRotation(algorithm: ControlKeyAlgorithm | undefined): boolean {
+  return algorithm !== undefined && algorithm !== 'mldsa87';
 }
 
 export function isRotatingControlKey(connection: VtaConnection): boolean {

@@ -3143,7 +3143,10 @@ absent. **Rotate control key** (`vta-control-key-rotate`) is shown only with
 `key_management.edit`. It asks first (an inline confirmation, `vta-control-key-confirm` /
 `-cancel`) and then posts to `POST /v1/vta/control-key/rotate`; a `429` reads "Try again in N
 minutes" from `Retry-After`, any other refusal shows the gateway's message, and a success toasts
-the new DID and reloads. The card says rotation changes no signing key; keep that true.
+the new DID and reloads. The card says rotation changes no signing key; keep that true. Under the
+DID, while `control_key.control_key_algorithm` is present and not `mldsa87`, a key management
+editor sees **Rotate key to be PQC safe** (`vta-control-key-pqc-rotate`), which opens the same
+inline confirmation and is hidden while it is open.
 
 The table reads `GET /v1/vta/connections`:
 
@@ -3160,6 +3163,13 @@ The table reads `GET /v1/vta/connections`:
   a rollback) and **Cancel rotation** (`vta-row-rotate-cancel`, until the phase is `switched`),
   and the tab reads the connections again every 10 seconds. A `did:key` connection shows
   none of this: its key cannot change without a new grant.
+- Under the control key line, a row that offers **Rotate control key** and whose
+  `control_key_state.control_key_algorithm` is present and not `mldsa87` shows **Rotate key to
+  be PQC safe** (`vta-row-pqc-rotate`), which opens the row's rotate confirmation. Absent
+  algorithm, nothing is shown.
+- The **Rotate key to be PQC safe** line (`PqcRotatePrompt`, row and card) is a link button with
+  a warning triangle in `text-warning` small text, like the "Over-privileged grant" line; never an
+  amber `alert-warning` box.
 - The `vta-bootstrap` record is the `[vta]` configuration block's; the backend reports its
   pairing state, and the tab offers no Revoke on it (`canRevoke`) or Verify (`canVerify`), since
   the server refuses both. It has no row rotate button either: its control key is rotated from

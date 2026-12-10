@@ -217,7 +217,9 @@ no signing tier banner. The tab's Control key card, shown while `GET /v1/vta/sta
 reports a `control_key`, shows the key the gateway signs in to its trust agent with, when it was
 last rotated and when it is next due, and a Rotate control key button for key management editors.
 A connection added by hand with a `did:webvh` identity has a Rotate control key action on its
-row, with a rotation-under-way state and Cancel. **Revoke** needs `vta_connections.delete`: the
+row, with a rotation-under-way state and Cancel. Both show key management editors a warning line,
+**Rotate key to be PQC safe**, that opens the rotate confirmation while the reported
+`control_key_algorithm` is not `mldsa87`, and nothing while it is not reported. **Revoke** needs `vta_connections.delete`: the
 first click arms it with a toast, the next sends it, and a `409` naming what stops signing needs
 one more click to acknowledge. The connect wizard's grant step names the four capabilities the
 grant gives, never "sign-only", and says to run its `pnm acl create` command with `pnm` 0.58.0 or

@@ -796,15 +796,48 @@ pub async fn create_connection(
     }
 }
 
+/// Every connection in `connections` as the API shows it.
+async fn present_all(
+    state: &VtaConnectionAdminState,
+    connections: Vec<VtaConnection>,
+) -> Vec<VtaConnection> {
+    let mut shown = Vec::with_capacity(connections.len());
+    for connection in connections {
+        shown.push(present_one(state, connection).await);
+    }
+    shown
+}
+
+/// A stored connection as the API shows it, with what is derived from its
+/// stored key and this gateway.
+async fn present_one(
+    state: &VtaConnectionAdminState,
+    connection: VtaConnection,
+) -> VtaConnection {
+    let algorithm = match &state.registry {
+        Some(registry) => {
+            registry
+                .control_key_algorithm(&connection)
+                .await
+        }
+        None => None,
+    };
+    present(connection, state.key_rotator.is_some(), algorithm)
+}
+
 /// A stored connection as the API shows it.
 fn present(
     mut connection: VtaConnection,
     can_publish: bool,
+    algorithm: Option<crate::config::vta::ControlKeyAlgorithm>,
 ) -> VtaConnection {
     connection
         .control_key_state
         .pqc_rotation_available =
         Some(crate::vta::connection_key_rotation::pqc_rotation_available(&connection, can_publish));
+    connection
+        .control_key_state
+        .control_key_algorithm = algorithm;
     // A rotation under way names the secrets-store entries of both keys; what
     // the page needs is the phase and the times.
     if let Some(rotation) = connection
@@ -878,11 +911,7 @@ pub async fn list_connections(
     match state.store.list().await {
         Ok(mut connections) => {
             connections.retain(|connection| connection_allowed(connection, &context, &scope));
-            let can_publish = state.key_rotator.is_some();
-            let connections: Vec<VtaConnection> = connections
-                .into_iter()
-                .map(|connection| present(connection, can_publish))
-                .collect();
+            let connections = present_all(&state, connections).await;
             (StatusCode::OK, Json(connections)).into_response()
         }
         Err(e) => {
@@ -917,7 +946,7 @@ pub async fn get_connection(
     }
     match state.store.get(&id).await {
         Ok(Some(connection)) if connection_allowed(&connection, &context, &scope) => {
-            (StatusCode::OK, Json(present(connection, state.key_rotator.is_some()))).into_response()
+            (StatusCode::OK, Json(present_one(&state, connection).await)).into_response()
         }
         Ok(_) => not_found().into_response(),
         Err(e) => {
@@ -2341,11 +2370,7 @@ pub async fn key_inventory(
             // inventory must not become a way to enumerate connections the
             // caller cannot otherwise see.
             connections.retain(|connection| connection_allowed(connection, &context, &scope));
-            let can_publish = state.key_rotator.is_some();
-            connections
-                .into_iter()
-                .map(|connection| present(connection, can_publish))
-                .collect::<Vec<_>>()
+            present_all(&state, connections).await
         }
         Err(e) => {
             error!("Failed to list VTA connections for the key inventory: {}", e);
@@ -2863,7 +2888,7 @@ mod tests {
             moving_from: None,
         });
 
-        let shown = serde_json::to_string(&present(connection, true)).unwrap();
+        let shown = serde_json::to_string(&present(connection, true, None)).unwrap();
 
         assert!(!shown.contains("vta-control-key"), "{shown}");
         assert!(shown.contains("#key-2"), "{shown}");
@@ -2884,6 +2909,35 @@ mod tests {
                 Some(StatusCode::BAD_REQUEST)
             );
         }
+    }
+
+    #[test]
+    fn a_connection_holding_a_control_key_is_shown_with_its_algorithm_and_never_stores_it() {
+        use crate::config::vta::ControlKeyAlgorithm;
+        let mut connection = new_connection();
+        let shown = serde_json::to_value(present(connection.clone(), true, None)).unwrap();
+        assert!(
+            shown["control_key_state"]
+                .get("control_key_algorithm")
+                .is_none()
+        );
+
+        connection.control_key_ref = Some("vta-control-key-c".to_string());
+        let shown =
+            serde_json::to_value(present(connection.clone(), true, Some(ControlKeyAlgorithm::MlDsa87))).unwrap();
+        assert_eq!(shown["control_key_state"]["control_key_algorithm"], "mldsa87");
+
+        let reread: VtaConnection = serde_json::from_value(shown).unwrap();
+        assert_eq!(
+            reread
+                .control_key_state
+                .control_key_algorithm,
+            None
+        );
+        assert!(
+            serde_json::to_value(&connection).unwrap()["control_key_state"].is_null(),
+            "a stored record carries no algorithm"
+        );
     }
 
     #[test]

@@ -9,8 +9,10 @@ import {
   canRotateControlKey,
   isRotatingControlKey,
   isUsable,
+  needsPqcRotation,
   presentPairing,
 } from './vtaConnectionHelpers';
+import { PqcRotatePrompt } from './PqcRotatePrompt';
 import type { VtaConnection } from './types';
 
 interface VtaConnectionsListProps {
@@ -60,6 +62,7 @@ export const VtaConnectionsList: React.FC<VtaConnectionsListProps> = ({
             const hasWebvhIdentity = (connection.control_did ?? '').startsWith('did:webvh:');
             const keyState = connection.control_key_state;
             const rotating = isRotatingControlKey(connection);
+            const rotatable = canRotateKeys && canRotateControlKey(connection);
             return (
               <React.Fragment key={connection.id}>
                 <tr
@@ -102,6 +105,13 @@ export const VtaConnectionsList: React.FC<VtaConnectionsListProps> = ({
                             : 'Never rotated'}
                         </span>
                       </div>
+                    )}
+                    {rotatable && needsPqcRotation(keyState?.control_key_algorithm) && (
+                      <PqcRotatePrompt
+                        disabled={busyId === connection.id}
+                        onRotate={() => setConfirming(connection.id)}
+                        data-testid="vta-row-pqc-rotate"
+                      />
                     )}
                     {rotating && (
                       <div
@@ -154,7 +164,7 @@ export const VtaConnectionsList: React.FC<VtaConnectionsListProps> = ({
                         {busyId === connection.id ? 'Checking…' : 'Verify'}
                       </AppButton>
                     )}
-                    {canRotateKeys && canRotateControlKey(connection) && (
+                    {rotatable && (
                       <AppButton
                         variant="outline-secondary"
                         size="sm"
