@@ -99,12 +99,24 @@ fn set_status(status: Option<ControlKeyStatus>) {
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = status;
 }
 
-/// What the gateway needs to rotate: the running client, the `[vta]` block, and
-/// where the key material is kept.
+/// What the gateway needs to rotate: the running client, the `[vta]` block, the
+/// key and where its rotation record is kept.
 pub struct Live {
     client: Arc<VtaRestClient>,
     config: VtaConfig,
     storage: PathBuf,
+    key: super::RotatableKey,
+}
+
+/// Why the `[vta]` block's control key cannot be rotated, when it cannot.
+static UNROTATABLE: RwLock<Option<&'static str>> = RwLock::new(None);
+
+/// Remember why the `[vta]` block's control key cannot be rotated, so a request
+/// to rotate it says so.
+pub fn register_unrotatable(reason: &'static str) {
+    *UNROTATABLE
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(reason);
 }
 
 static LIVE: RwLock<Option<Arc<Live>>> = RwLock::new(None);
@@ -122,6 +134,7 @@ pub async fn register(
     client: Arc<VtaRestClient>,
     config: VtaConfig,
     storage: PathBuf,
+    key: super::RotatableKey,
 ) {
     let record = match load_record(&storage).await {
         Some(record) => record,
@@ -139,7 +152,7 @@ pub async fn register(
     set_status(Some(status_for(&record, &config, client.control_did())));
     *LIVE
         .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(Live { client, config, storage }));
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(Live { client, config, storage, key }));
 }
 
 /// The shortest time between two rotations asked for by a person.
@@ -179,6 +192,8 @@ impl Trigger {
 pub enum RotateNowError {
     /// This gateway holds no control key it can rotate.
     NotConfigured,
+    /// The `[vta]` block's control key cannot be rotated here, for this reason.
+    CannotRotate(&'static str),
     /// A standby gateway never rotates: the active one owns the key.
     Standby,
     /// Another rotation is running.
@@ -254,13 +269,18 @@ async fn perform(
         .vta_did
         .as_deref()
         .ok_or(RotateNowError::NotConfigured)?;
-    let key_path = super::rotatable_control_key_path(&live.config).ok_or(RotateNowError::NotConfigured)?;
-    let rotated = control_rotation::rotate_live(&live.client, &live.config, vta_did, &key_path)
-        .await
-        .map_err(|e| match e {
-            RotateLiveError::InProgress => RotateNowError::InProgress,
-            RotateLiveError::Failed(e) => RotateNowError::Failed(e),
-        })?;
+    let rotated = match &live.key {
+        super::RotatableKey::DidKey(key_path) => {
+            control_rotation::rotate_live(&live.client, &live.config, vta_did, key_path).await
+        }
+        super::RotatableKey::PublishedWebvh { path, did, auth_dir } => {
+            control_rotation::rotate_published_webvh(&live.client, auth_dir, did, path).await
+        }
+    }
+    .map_err(|e| match e {
+        RotateLiveError::InProgress => RotateNowError::InProgress,
+        RotateLiveError::Failed(e) => RotateNowError::Failed(e),
+    })?;
     let now = Utc::now();
     if let Err(e) = record_rotation(&live.storage, &live.config, &rotated, now).await {
         tracing::error!(
@@ -294,6 +314,13 @@ pub async fn rotate_now(
     user: Option<&str>,
 ) -> Result<Report, RotateNowError> {
     let live = live();
+    if live.is_none()
+        && let Some(reason) = *UNROTATABLE
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    {
+        return Err(RotateNowError::CannotRotate(reason));
+    }
     precondition(crate::server::mode::is_standby(), live.is_some())?;
     let live = live.ok_or(RotateNowError::NotConfigured)?;
     if trigger == Trigger::Api
@@ -317,6 +344,7 @@ pub async fn rotate_now(
 fn describe(error: &RotateNowError) -> String {
     match error {
         RotateNowError::NotConfigured => "no control key this gateway can rotate".to_string(),
+        RotateNowError::CannotRotate(reason) => (*reason).to_string(),
         RotateNowError::Standby => "this gateway is on standby".to_string(),
         RotateNowError::InProgress => "another rotation is running".to_string(),
         RotateNowError::TooSoon(seconds) => format!("the last rotation was too recent; retry in {seconds}s"),

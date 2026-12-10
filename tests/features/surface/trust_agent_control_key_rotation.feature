@@ -1,9 +1,10 @@
 Feature: The gateway rotates the control key it uses with its trust agent
-  The gateway authenticates to the trust agent in its [vta] block with a control did:key it
-  keeps in a file. An operator can move the gateway's access entry to a new key at any time,
-  and the gateway can do it on its own on a schedule. Only the control key changes: the
-  signing keys, the issuer and the gateway's connection stay as they were. A gateway whose
-  control identity is a published did:webvh has no did:key to rotate this way.
+  The gateway authenticates to the trust agent in its [vta] block with a control key it keeps
+  in a file. An operator can rotate it at any time, and the gateway can do it on its own on a
+  schedule. Behind a did:key, the gateway moves its access entry to a new did:key. Behind the
+  did:webvh the gateway publishes, the DID stays and the key inside it is replaced by a new
+  ML-DSA-87 key. Only the control key changes: the signing keys, the issuer and the gateway's
+  connection stay as they were.
 
   Scenario: An operator rotates the control key and the trust agent knows the gateway by the new key
     Given a trust agent that knows the gateway by its control did:key
@@ -45,7 +46,16 @@ Feature: The gateway rotates the control key it uses with its trust agent
     When human user "uma" tries to rotate the control key
     Then the admin API response status is 403
 
-  Scenario: A gateway whose control identity is a did:webvh refuses to rotate
+  Scenario: Rotating the key of the gateway's published did:webvh keeps the DID and gives it an ML-DSA-87 key
     Given a trust agent that knows the gateway by its published did:webvh
     When the operator rotates the control key
-    Then the admin API response status is 404
+    Then the admin API response status is 200
+    And the gateway keeps its did:webvh
+    And the gateway's did:webvh declares only a new ML-DSA-87 key, which the trust agent took
+
+  Scenario: A new key the trust agent refuses inside the did:webvh is rolled back to the old key
+    Given a trust agent that knows the gateway by its published did:webvh
+    And the trust agent does not take a new key inside the gateway's did:webvh
+    When the operator rotates the control key
+    Then the admin API response status is 502
+    And the gateway's did:webvh still declares only its first key, and the trust agent took no other

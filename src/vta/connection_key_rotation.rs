@@ -16,6 +16,14 @@
 //! A new key the trust agent refuses is retried until `give_up_at` (a trust agent
 //! behind a remote resolver can lag) and then rolled back: the old key is the
 //! only one left, signing never stopped, and nothing falls back to local signing.
+//!
+//! The new key is always ML-DSA-87, with its own Ed25519 key for the DID log.
+//! A connection that authenticates as a `did:key` first moves to a `did:webvh`:
+//! the gateway publishes one declaring the old key as `#key-1` and the new key
+//! as `#key-2`, then moves the grant to it with `acl/swap-key`, sent once with a
+//! link proof signed by `#key-1`. The swap is the introduce step; switch and
+//! retire follow as above. A swap the trust agent refuses takes the DID down
+//! and leaves the connection on its `did:key`.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -30,6 +38,7 @@ use super::connections::{ControlKeyRotation, RotationPhase, VtaConnection, VtaCo
 use super::control_key::{ControlKey, SignerKeyProvider};
 use super::error::VtaError;
 use super::registry::ConnectionClients;
+use crate::config::vta::ControlKeyAlgorithm;
 use crate::secrets::{CreateSecretRequest, SecretsStore};
 
 /// Time, so the retry waits do not need a real clock in tests.
@@ -118,8 +127,6 @@ pub enum StartError {
     ConfiguredBlock,
     /// Disabled, or not paired: nothing to rotate yet.
     NotUsable(String),
-    /// The connection authenticates as a `did:key`, whose identifier is its key.
-    NotWebvh,
     /// A rotation is already under way; carries its view.
     InProgress(Box<RotationView>),
     /// Another call is working on this connection right now.
@@ -340,13 +347,6 @@ impl ConnectionKeyRotator {
             let _ = rotation;
             return Err(StartError::InProgress(Box::new(view_of(&connection))));
         }
-        let Some(did) = connection
-            .control_did
-            .clone()
-            .filter(|d| d.starts_with("did:webvh:"))
-        else {
-            return Err(StartError::NotWebvh);
-        };
         if !connection.enabled {
             return Err(StartError::NotUsable("the connection is disabled".to_string()));
         }
@@ -357,26 +357,54 @@ impl ConnectionKeyRotator {
             .control_key_ref
             .clone()
             .ok_or_else(|| StartError::NotUsable("the connection has no control key".to_string()))?;
-
-        let dir = self
-            .publisher
-            .dir(id)
-            .map_err(StartError::Failed)?;
-        let raw = crate::storage::did_artifacts::read_did_log_raw(&dir)
-            .await
-            .map_err(|e| StartError::Failed(VtaError::Config(format!("read the auth DID log: {e}"))))?
-            .ok_or_else(|| StartError::Failed(VtaError::Config("the connection's DID is not published".to_string())))?;
-        let next_fragment = next_key_fragment(&raw);
-        let previous_vm = connection
-            .control_key_state
-            .verification_method
-            .clone()
-            .unwrap_or_else(|| "#key-1".to_string());
-        let algorithm = self
+        let current = self
             .plain_key(&key_ref)
             .await
-            .map_err(StartError::Failed)?
-            .algorithm();
+            .map_err(StartError::Failed)?;
+
+        let webvh = connection
+            .control_did
+            .clone()
+            .filter(|d| d.starts_with("did:webvh:"));
+        let (moving_from, next_fragment, previous_vm) = match webvh {
+            Some(_) => {
+                let dir = self
+                    .publisher
+                    .dir(id)
+                    .map_err(StartError::Failed)?;
+                let raw = crate::storage::did_artifacts::read_did_log_raw(&dir)
+                    .await
+                    .map_err(|e| StartError::Failed(VtaError::Config(format!("read the auth DID log: {e}"))))?
+                    .ok_or_else(|| {
+                        StartError::Failed(VtaError::Config("the connection's DID is not published".to_string()))
+                    })?;
+                let previous_vm = connection
+                    .control_key_state
+                    .verification_method
+                    .clone()
+                    .unwrap_or_else(|| "#key-1".to_string());
+                (None, next_key_fragment(&raw), previous_vm)
+            }
+            None => {
+                let from = current
+                    .clone()
+                    .identified()
+                    .map_err(StartError::Failed)?
+                    .did()
+                    .to_string();
+                // Nothing authenticates as a log left by a move that did not happen.
+                self.publisher
+                    .unpublish(id)
+                    .await
+                    .map_err(StartError::Failed)?;
+                (Some(from), "key-2".to_string(), "#key-1".to_string())
+            }
+        };
+        let did = connection
+            .control_did
+            .clone()
+            .unwrap_or_else(|| id.to_string());
+        let algorithm = ControlKeyAlgorithm::MlDsa87;
         let next_key = ControlKey::generate_for(algorithm);
         let next_key_ref = format!("vta-control-key-{id}-{next_fragment}");
         self.secrets
@@ -412,6 +440,7 @@ impl ConnectionKeyRotator {
             give_up_at: now
                 + chrono::Duration::from_std(self.switch_timeout).unwrap_or_else(|_| chrono::Duration::seconds(330)),
             attempts: 0,
+            moving_from,
         });
         self.save(connection.clone())
             .await
@@ -457,10 +486,18 @@ impl ConnectionKeyRotator {
                 return Ok(Outcome::NothingToDo);
             };
             let step = match rotation.phase {
+                RotationPhase::Prepared if rotation.moving_from.is_some() => {
+                    self.move_grant(connection, rotation)
+                        .await
+                }
                 RotationPhase::Prepared => self
                     .introduce(connection, rotation)
                     .await
                     .map(|_| None),
+                RotationPhase::Swapping => {
+                    self.settle_move(connection, rotation)
+                        .await
+                }
                 RotationPhase::Introduced => {
                     self.switch(connection, rotation)
                         .await
@@ -521,6 +558,198 @@ impl ConnectionKeyRotator {
             .control_key_state
             .rotation = Some(rotation);
         self.save(connection).await
+    }
+
+    /// Publish the `did:webvh` with the old key as `#key-1` and the new one
+    /// beside it, then move the grant to it with one `acl/swap-key`.
+    async fn move_grant(
+        &self,
+        mut connection: VtaConnection,
+        mut rotation: ControlKeyRotation,
+    ) -> Result<Option<Step>, VtaError> {
+        let from = rotation
+            .moving_from
+            .clone()
+            .unwrap_or_default();
+        let current = self
+            .plain_key(&rotation.previous_key_ref)
+            .await?;
+        let next = self
+            .plain_key(&rotation.next_key_ref)
+            .await?;
+        let did = self
+            .publisher
+            .publish(&connection.id, &current)
+            .await?;
+        let dir = self
+            .publisher
+            .dir(&connection.id)?;
+        introduce_key(&dir, &did, &current, fragment_of(&rotation.next_verification_method), &next).await?;
+        rotation.phase = RotationPhase::Swapping;
+        connection
+            .control_key_state
+            .rotation = Some(rotation.clone());
+        self.save(connection.clone())
+            .await?;
+        let linked = current.with_stable_did(
+            did.clone(),
+            Some(
+                rotation
+                    .previous_verification_method
+                    .clone(),
+            ),
+        )?;
+        match self
+            .clients
+            .swap_to(&connection.id, &from, &linked)
+            .await
+        {
+            Ok(()) => self
+                .moved(connection, rotation, did)
+                .await
+                .map(|_| None),
+            Err(e) if super::control_rotation::swap_refused(&e) => self
+                .undo_move(connection, &e)
+                .await
+                .map(|_| Some(Step::RolledBack)),
+            Err(e) => Err(VtaError::Config(format!(
+                "the trust agent did not answer the move to {did}; the next try finds out whether it happened: {}",
+                e.log_detail()
+            ))),
+        }
+    }
+
+    /// Find out whether a swap whose answer was lost moved the grant: the old
+    /// key signs in as the `did:webvh` only if it did.
+    async fn settle_move(
+        &self,
+        connection: VtaConnection,
+        rotation: ControlKeyRotation,
+    ) -> Result<Option<Step>, VtaError> {
+        let current = self
+            .plain_key(&rotation.previous_key_ref)
+            .await?;
+        let did = self
+            .publisher
+            .publish(&connection.id, &current)
+            .await?;
+        let as_webvh = current
+            .clone()
+            .with_stable_did(
+                did.clone(),
+                Some(
+                    rotation
+                        .previous_verification_method
+                        .clone(),
+                ),
+            )?;
+        match self
+            .clients
+            .switch_key(&connection.id, Arc::new(as_webvh))
+            .await
+        {
+            Ok(()) => self
+                .moved(connection, rotation, did)
+                .await
+                .map(|_| None),
+            Err(e @ VtaError::Http { status: 401 | 403, .. }) => {
+                if let Err(back) = self
+                    .clients
+                    .switch_key(&connection.id, Arc::new(current.identified()?))
+                    .await
+                {
+                    tracing::warn!(
+                        target: "vta_audit",
+                        connection_id = %connection.id,
+                        error = %back,
+                        "could not sign in as the did:key again after a move that did not happen",
+                    );
+                }
+                self.undo_move(connection, &e)
+                    .await
+                    .map(|_| Some(Step::RolledBack))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The grant is on the `did:webvh`: the connection authenticates as it with
+    /// the old key, `#key-1`, until it switches to the new one.
+    async fn moved(
+        &self,
+        mut connection: VtaConnection,
+        mut rotation: ControlKeyRotation,
+        did: String,
+    ) -> Result<(), VtaError> {
+        let from = rotation
+            .moving_from
+            .take()
+            .unwrap_or_default();
+        connection.control_did = Some(did.clone());
+        connection
+            .control_key_state
+            .verification_method = Some(
+            rotation
+                .previous_verification_method
+                .clone(),
+        );
+        rotation.phase = RotationPhase::Introduced;
+        connection
+            .control_key_state
+            .rotation = Some(rotation);
+        crate::vta::connections::modify(self.store.as_ref(), &connection.id, |stored| {
+            stored.control_did = connection.control_did;
+            stored.control_key_ref = connection.control_key_ref;
+            stored.control_key_state = connection.control_key_state;
+        })
+        .await
+        .map_err(|e| VtaError::Config(format!("VTA connection could not be saved: {e}")))?;
+        tracing::info!(
+            target: "vta_audit",
+            event = "vta_connection_control_did_moved",
+            connection_id = %connection.id,
+            previous_control_did = %from,
+            control_did = %did,
+            "a connection's grant moved from its did:key to a did:webvh",
+        );
+        Ok(())
+    }
+
+    /// The grant stayed on the `did:key`: take the unused `did:webvh` down and
+    /// drop the new key.
+    async fn undo_move(
+        &self,
+        mut connection: VtaConnection,
+        error: &VtaError,
+    ) -> Result<(), VtaError> {
+        let Some(rotation) = connection
+            .control_key_state
+            .rotation
+            .take()
+        else {
+            return Ok(());
+        };
+        self.publisher
+            .unpublish(&connection.id)
+            .await?;
+        connection
+            .control_key_state
+            .last_error = Some(
+            "the trust agent did not move the grant to the new DID; the connection still signs in as its did:key"
+                .to_string(),
+        );
+        self.save(connection.clone())
+            .await?;
+        self.delete_secret(&rotation.next_key_ref)
+            .await;
+        tracing::warn!(
+            target: "vta_audit",
+            event = "vta_connection_control_key_rotation_rolled_back",
+            connection_id = %connection.id,
+            error = %error.log_detail(),
+            "a move off a did:key was refused; the connection keeps its did:key",
+        );
+        Ok(())
     }
 
     async fn switch(
@@ -729,8 +958,14 @@ impl ConnectionKeyRotator {
             return Err(CancelError::NothingToCancel);
         };
         match rotation.phase {
-            RotationPhase::Switched => return Err(CancelError::TooLate),
+            RotationPhase::Switched | RotationPhase::Swapping => return Err(CancelError::TooLate),
             RotationPhase::Prepared => {
+                if rotation.moving_from.is_some() {
+                    self.publisher
+                        .unpublish(id)
+                        .await
+                        .map_err(CancelError::Failed)?;
+                }
                 connection
                     .control_key_state
                     .rotation = None;
@@ -995,6 +1230,20 @@ mod tests {
         switches: Mutex<Vec<String>>,
         transport_failures: Mutex<u32>,
         revoke_during_switch: Mutex<Option<Arc<FakeStore>>>,
+        refusal_status: Mutex<u16>,
+        swap_answer: Mutex<SwapAnswer>,
+        swaps: Mutex<Vec<(String, String)>>,
+    }
+
+    /// How the fake trust agent answers `acl/swap-key`.
+    #[derive(Clone, Copy)]
+    enum SwapAnswer {
+        Moves,
+        Refuses(u16),
+        /// Moves the grant, and the answer is lost behind this status.
+        MovesThenLost(u16),
+        /// Does not move the grant, and the answer is lost behind this status.
+        Lost(u16),
     }
 
     impl FakeClients {
@@ -1009,7 +1258,17 @@ mod tests {
                 switches: Mutex::new(vec![]),
                 transport_failures: Mutex::new(0),
                 revoke_during_switch: Mutex::new(None),
+                refusal_status: Mutex::new(422),
+                swap_answer: Mutex::new(SwapAnswer::Moves),
+                swaps: Mutex::new(vec![]),
             })
+        }
+
+        fn swaps(&self) -> Vec<(String, String)> {
+            self.swaps
+                .lock()
+                .unwrap()
+                .clone()
         }
 
         fn switches(&self) -> Vec<String> {
@@ -1069,9 +1328,45 @@ mod tests {
                 Ok(())
             } else {
                 Err(VtaError::Http {
-                    status: 422,
+                    status: *self
+                        .refusal_status
+                        .lock()
+                        .unwrap(),
                     body: r#"{"payload":{"code":"proofInvalid"}}"#.to_string(),
                 })
+            }
+        }
+
+        async fn swap_to(
+            &self,
+            _id: &str,
+            previous_did: &str,
+            new_key: &dyn SignerKeyProvider,
+        ) -> Result<(), VtaError> {
+            let link_proof = crate::vta::control_rotation::link_proof_now(new_key, "did:webvh:vta.example").await?;
+            assert!(!link_proof.is_empty());
+            let moved = || {
+                self.swaps
+                    .lock()
+                    .unwrap()
+                    .push((previous_did.to_string(), new_key.did().to_string()))
+            };
+            let lost = |status: u16| VtaError::Http { status, body: String::new() };
+            match *self
+                .swap_answer
+                .lock()
+                .unwrap()
+            {
+                SwapAnswer::Moves => {
+                    moved();
+                    Ok(())
+                }
+                SwapAnswer::Refuses(status) => Err(lost(status)),
+                SwapAnswer::MovesThenLost(status) => {
+                    moved();
+                    Err(lost(status))
+                }
+                SwapAnswer::Lost(status) => Err(lost(status)),
             }
         }
     }
@@ -1295,8 +1590,328 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let key = ControlKey::from_seed(crate::vta::decode_hex_seed(stored.value.trim()).unwrap());
+        let key = ControlKey::from_stored(&stored.value).unwrap();
+        assert_eq!(key.algorithm(), ControlKeyAlgorithm::MlDsa87);
         assert_eq!(declared_keys(&f.log().await)[0].multibase, key.public_key_multibase());
+    }
+
+    fn last_update_keys(log: &str) -> Vec<String> {
+        let last: serde_json::Value = serde_json::from_str(
+            log.lines()
+                .rfind(|l| !l.trim().is_empty())
+                .unwrap(),
+        )
+        .unwrap();
+        last["parameters"]["updateKeys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| {
+                k.as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// An Ed25519 connection rotates to ML-DSA-87, and the key that may update
+    /// the DID afterwards is the new key's own Ed25519 update key, not the
+    /// control key.
+    #[tokio::test]
+    async fn an_ed25519_connection_rotates_to_ml_dsa_87_with_a_separate_update_key() {
+        let f = fixture(&["key-1", "key-2"]).await;
+        f.rotator
+            .start(ID, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            f.rotator
+                .drive(ID)
+                .await
+                .unwrap(),
+            Outcome::Finished
+        );
+
+        let new = f
+            .rotator
+            .plain_key("vta-control-key-conn-r-key-2")
+            .await
+            .unwrap();
+        assert_eq!(new.algorithm(), ControlKeyAlgorithm::MlDsa87);
+        let log = f.log().await;
+        assert_eq!(declared_keys(&log)[0].multibase, new.public_key_multibase());
+        assert_eq!(last_update_keys(&log), vec![new.update_key_multibase()]);
+        assert_ne!(new.update_key_multibase(), new.public_key_multibase());
+        assert_eq!(
+            f.record()
+                .await
+                .control_did
+                .as_deref(),
+            Some(f.did.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn an_ml_dsa_87_connection_rotates_to_a_new_ml_dsa_87_key() {
+        let f = fixture(&["key-1", "key-2", "key-3"]).await;
+        for _ in 0..2 {
+            f.rotator
+                .start(ID, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                f.rotator
+                    .drive(ID)
+                    .await
+                    .unwrap(),
+                Outcome::Finished
+            );
+        }
+        let third = f
+            .rotator
+            .plain_key("vta-control-key-conn-r-key-3")
+            .await
+            .unwrap();
+        assert_eq!(third.algorithm(), ControlKeyAlgorithm::MlDsa87);
+        let keys = declared_keys(&f.log().await);
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].fragment, "key-3");
+        assert_eq!(keys[0].multibase, third.public_key_multibase());
+        assert_eq!(f.secrets.ids(), vec!["vta-control-key-conn-r-key-3".to_string()]);
+    }
+
+    /// A connection on its `did:key`: nothing published, no DID on the record.
+    async fn did_key_fixture(
+        accepted: &[&str],
+        swap: SwapAnswer,
+    ) -> Fixture {
+        let f = fixture(accepted).await;
+        f.rotator
+            .publisher
+            .unpublish(ID)
+            .await
+            .unwrap();
+        let mut record = f.record().await;
+        record.control_did = None;
+        f.store
+            .update(record)
+            .await
+            .unwrap();
+        *f.clients
+            .swap_answer
+            .lock()
+            .unwrap() = swap;
+        f
+    }
+
+    #[tokio::test]
+    async fn a_did_key_connection_moves_to_a_did_webvh_with_an_ml_dsa_87_key() {
+        let f = did_key_fixture(&["key-1", "key-2"], SwapAnswer::Moves).await;
+        let did_key = f
+            .old
+            .clone()
+            .identified()
+            .unwrap()
+            .did()
+            .to_string();
+
+        f.rotator
+            .start(ID, Some("ada"))
+            .await
+            .expect("start");
+        assert_eq!(
+            f.rotator
+                .drive(ID)
+                .await
+                .expect("drive"),
+            Outcome::Finished
+        );
+
+        let record = f.record().await;
+        let webvh = record
+            .control_did
+            .clone()
+            .expect("a did:webvh");
+        assert!(webvh.starts_with("did:webvh:"), "{webvh}");
+        assert_eq!(f.clients.swaps(), vec![(did_key, webvh.clone())], "one swap, signed as #key-1 of the new DID");
+        assert_eq!(
+            record
+                .control_key_state
+                .verification_method
+                .as_deref(),
+            Some("#key-2")
+        );
+        assert!(
+            record
+                .control_key_state
+                .rotation
+                .is_none()
+        );
+        let new = f
+            .rotator
+            .plain_key("vta-control-key-conn-r-key-2")
+            .await
+            .unwrap();
+        assert_eq!(new.algorithm(), ControlKeyAlgorithm::MlDsa87);
+        let log = f.log().await;
+        let keys = declared_keys(&log);
+        assert_eq!(keys.len(), 1, "the Ed25519 #key-1 is retired");
+        assert_eq!(keys[0].fragment, "key-2");
+        assert_eq!(keys[0].multibase, new.public_key_multibase());
+        assert_eq!(last_update_keys(&log), vec![new.update_key_multibase()]);
+        assert_eq!(f.clients.switches(), vec!["key-2".to_string()]);
+        assert_eq!(f.secrets.ids(), vec!["vta-control-key-conn-r-key-2".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_move_takes_the_did_down_and_keeps_the_did_key() {
+        let f = did_key_fixture(&["key-1", "key-2"], SwapAnswer::Refuses(403)).await;
+        f.rotator
+            .start(ID, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            f.rotator
+                .drive(ID)
+                .await
+                .unwrap(),
+            Outcome::RolledBack
+        );
+
+        let record = f.record().await;
+        assert_eq!(record.control_did, None, "still the did:key");
+        assert_eq!(
+            record
+                .control_key_ref
+                .as_deref(),
+            Some("vta-control-key-conn-r")
+        );
+        assert!(
+            record
+                .control_key_state
+                .rotation
+                .is_none()
+        );
+        assert!(
+            record
+                .control_key_state
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("did:key")),
+            "{:?}",
+            record
+                .control_key_state
+                .last_error
+        );
+        let dir = crate::vta::auth_did::connection_auth_did_dir(f.storage.path(), ID).unwrap();
+        assert!(!dir.exists(), "the unused did:webvh is taken down");
+        assert_eq!(f.secrets.ids(), vec!["vta-control-key-conn-r".to_string()], "the new key is dropped");
+        assert!(
+            f.clients
+                .switches()
+                .is_empty(),
+            "nothing signed in as the new DID"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_move_whose_answer_was_lost_is_finished_once_the_old_key_signs_in_as_the_new_did() {
+        let f = did_key_fixture(&["key-1", "key-2"], SwapAnswer::MovesThenLost(504)).await;
+        f.rotator
+            .start(ID, None)
+            .await
+            .unwrap();
+        assert!(
+            f.rotator
+                .drive(ID)
+                .await
+                .is_err(),
+            "the answer is unknown"
+        );
+        assert_eq!(
+            f.record()
+                .await
+                .control_key_state
+                .rotation
+                .map(|r| r.phase),
+            Some(RotationPhase::Swapping)
+        );
+        assert!(matches!(f.rotator.cancel(ID).await, Err(CancelError::TooLate)));
+
+        assert_eq!(
+            f.rotator
+                .drive(ID)
+                .await
+                .unwrap(),
+            Outcome::Finished
+        );
+        assert_eq!(f.clients.swaps().len(), 1, "the swap is sent once");
+        assert_eq!(f.clients.switches(), vec!["key-1".to_string(), "key-2".to_string()]);
+        assert!(
+            f.record()
+                .await
+                .control_did
+                .is_some_and(|d| d.starts_with("did:webvh:"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_move_whose_answer_was_lost_and_did_not_happen_is_undone() {
+        let f = did_key_fixture(&["key-2"], SwapAnswer::Lost(504)).await;
+        *f.clients
+            .refusal_status
+            .lock()
+            .unwrap() = 403;
+        f.rotator
+            .start(ID, None)
+            .await
+            .unwrap();
+        assert!(
+            f.rotator
+                .drive(ID)
+                .await
+                .is_err()
+        );
+
+        assert_eq!(
+            f.rotator
+                .drive(ID)
+                .await
+                .unwrap(),
+            Outcome::RolledBack
+        );
+        let record = f.record().await;
+        assert_eq!(record.control_did, None);
+        assert!(
+            record
+                .control_key_state
+                .rotation
+                .is_none()
+        );
+        assert_eq!(f.secrets.ids(), vec!["vta-control-key-conn-r".to_string()]);
+        assert_eq!(f.clients.swaps(), vec![]);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_move_before_the_swap_takes_the_did_down() {
+        let f = did_key_fixture(&["key-1", "key-2"], SwapAnswer::Moves).await;
+        f.rotator
+            .start(ID, None)
+            .await
+            .unwrap();
+        f.rotator
+            .cancel(ID)
+            .await
+            .expect("cancelled");
+        let record = f.record().await;
+        assert_eq!(record.control_did, None);
+        assert!(
+            record
+                .control_key_state
+                .rotation
+                .is_none()
+        );
+        assert_eq!(f.secrets.ids(), vec!["vta-control-key-conn-r".to_string()]);
     }
 
     /// A clock whose sleep waits until the test lets it go.
@@ -1556,7 +2171,7 @@ mod tests {
                     .await
                     .unwrap()
                     .unwrap();
-                let next = ControlKey::from_seed(crate::vta::decode_hex_seed(next_stored.value.trim()).unwrap());
+                let next = ControlKey::from_stored(&next_stored.value).unwrap();
                 let dir = crate::vta::auth_did::connection_auth_did_dir(f.storage.path(), ID).unwrap();
                 introduce_key(&dir, &f.did, &current, "key-2", &next)
                     .await
@@ -1690,7 +2305,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let next = ControlKey::from_seed(crate::vta::decode_hex_seed(next_stored.value.trim()).unwrap());
+        let next = ControlKey::from_stored(&next_stored.value).unwrap();
         let dir = crate::vta::auth_did::connection_auth_did_dir(f.storage.path(), ID).unwrap();
         introduce_key(&dir, &f.did, &ControlKey::from_seed(f.old.seed_bytes()), "key-2", &next)
             .await
@@ -1773,19 +2388,6 @@ mod tests {
         let f = fixture(&["key-1"]).await;
         let mut record = f.record().await;
 
-        record.control_did = Some("did:key:z6MkPlain".to_string());
-        f.store
-            .update(record.clone())
-            .await
-            .unwrap();
-        assert!(matches!(
-            f.rotator
-                .start(ID, None)
-                .await,
-            Err(StartError::NotWebvh)
-        ));
-
-        record.control_did = Some(f.did.clone());
         record.enabled = false;
         f.store
             .update(record.clone())

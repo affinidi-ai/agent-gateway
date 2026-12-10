@@ -172,6 +172,10 @@ impl ControlKeyState {
 pub enum RotationPhase {
     /// The new key is stored; nothing is published yet.
     Prepared,
+    /// A connection moving off its `did:key`: its `did:webvh` is published with
+    /// the old key and the new one, and `acl/swap-key` is being sent once to
+    /// move the grant to it.
+    Swapping,
     /// The new key is in the published DID document beside the old one.
     Introduced,
     /// The gateway signs in with the new key; the old one is still published.
@@ -192,6 +196,10 @@ pub struct ControlKeyRotation {
     pub give_up_at: DateTime<Utc>,
     #[serde(default)]
     pub attempts: u32,
+    /// The `did:key` the grant moves from, while a connection moves to a
+    /// `did:webvh`; cleared once the grant has moved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moving_from: Option<String>,
 }
 
 /// A key this connection publishes.

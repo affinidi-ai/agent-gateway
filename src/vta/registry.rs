@@ -674,6 +674,16 @@ pub trait ConnectionClients: Send + Sync {
         connection_id: &str,
         key: Arc<dyn SignerKeyProvider>,
     ) -> Result<(), VtaError>;
+
+    /// Move the access entry `connection_id`'s cached client signs in as, from
+    /// `previous_did` to the DID of `new_key`, with `acl/swap-key` sent once
+    /// through that client. `new_key` signs the link proof.
+    async fn swap_to(
+        &self,
+        connection_id: &str,
+        previous_did: &str,
+        new_key: &dyn SignerKeyProvider,
+    ) -> Result<(), VtaError>;
 }
 
 #[async_trait::async_trait]
@@ -690,6 +700,19 @@ impl ConnectionClients for VtaConnectionRegistry {
             .replace_control_key(key)
             .await;
         client.authenticate().await
+    }
+
+    async fn swap_to(
+        &self,
+        connection_id: &str,
+        previous_did: &str,
+        new_key: &dyn SignerKeyProvider,
+    ) -> Result<(), VtaError> {
+        let client = self
+            .client(connection_id)
+            .await?;
+        let link_proof = crate::vta::control_rotation::link_proof_now(new_key, client.vta_did()).await?;
+        crate::vta::control_rotation::send_swap(&client, previous_did, new_key.did(), link_proof).await
     }
 }
 

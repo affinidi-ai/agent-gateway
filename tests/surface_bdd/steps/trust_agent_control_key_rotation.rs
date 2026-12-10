@@ -44,6 +44,11 @@ async fn trust_agent_that_knows_a_webvh_gateway(world: &mut SurfaceWorld) {
     trust_agent(world, Behaviour::Accepting, "did_webvh").await;
 }
 
+#[given("the trust agent does not take a new key inside the gateway's did:webvh")]
+async fn trust_agent_does_not_take_a_new_key(world: &mut SurfaceWorld) {
+    agent(world).refuse_fragment("key-2");
+}
+
 #[given(expr = "the gateway is set to rotate its control key every {int} days")]
 async fn gateway_rotates_every_days(
     world: &mut SurfaceWorld,
@@ -213,4 +218,130 @@ async fn rotation_is_told_to_wait(world: &mut SurfaceWorld) {
         .parse()
         .expect("seconds");
     assert!((1..=600).contains(&wait), "{wait}");
+}
+
+/// The `(fragment, publicKeyMultibase)` of every key the gateway's published
+/// `[vta]` auth DID declares for authentication now.
+async fn published_keys(world: &SurfaceWorld) -> Vec<(String, String)> {
+    let port = world
+        .infra
+        .as_ref()
+        .expect("the gateway is running")
+        .gateway_port;
+    let log = reqwest::get(format!("http://127.0.0.1:{port}/vta-auth/did.jsonl"))
+        .await
+        .expect("the log is served")
+        .text()
+        .await
+        .expect("a log");
+    let last: serde_json::Value = serde_json::from_str(
+        log.lines()
+            .rfind(|l| !l.trim().is_empty())
+            .expect("an entry"),
+    )
+    .expect("an entry");
+    let authenticating: Vec<&str> = last["state"]["authentication"]
+        .as_array()
+        .expect("authentication")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    last["state"]["verificationMethod"]
+        .as_array()
+        .expect("verificationMethod")
+        .iter()
+        .filter(|m| {
+            m["id"]
+                .as_str()
+                .is_some_and(|id| authenticating.contains(&id))
+        })
+        .map(|m| {
+            (
+                m["id"]
+                    .as_str()
+                    .and_then(|id| id.rsplit('#').next())
+                    .unwrap_or_default()
+                    .to_string(),
+                m["publicKeyMultibase"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            )
+        })
+        .collect()
+}
+
+fn is_ml_dsa_87(multibase: &str) -> bool {
+    use affinidi_secrets_resolver::multicodec::{ML_DSA_87_PUB, MultiEncoded};
+    multibase::decode(multibase)
+        .ok()
+        .and_then(|(_, bytes)| {
+            MultiEncoded::new(&bytes)
+                .ok()
+                .map(|key| key.codec() == ML_DSA_87_PUB)
+        })
+        .unwrap_or(false)
+}
+
+#[then("the gateway keeps its did:webvh")]
+async fn keeps_its_did_webvh(world: &mut SurfaceWorld) {
+    let body = rotation(world);
+    let did = body["control_did"]
+        .as_str()
+        .expect("the control DID");
+    assert!(did.starts_with("did:webvh:"), "{body}");
+    assert_eq!(body["previous_control_did"], did, "{body}");
+    let agent = agent(world);
+    assert_eq!(
+        agent
+            .gateway_entry()
+            .as_deref(),
+        Some(did)
+    );
+    assert!(agent.swaps().is_empty(), "the access entry did not move");
+}
+
+#[then("the gateway's did:webvh declares only a new ML-DSA-87 key, which the trust agent took")]
+async fn declares_only_a_new_ml_dsa_87_key(world: &mut SurfaceWorld) {
+    let keys = published_keys(world).await;
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    assert_eq!(keys[0].0, "key-2", "{keys:?}");
+    assert!(is_ml_dsa_87(&keys[0].1), "{keys:?}");
+    assert_eq!(
+        agent(world)
+            .signed_in_as()
+            .last()
+            .map(String::as_str),
+        Some("key-2")
+    );
+}
+
+#[then("the gateway's did:webvh still declares only its first key, and the trust agent took no other")]
+async fn still_declares_only_its_first_key(world: &mut SurfaceWorld) {
+    let keys = published_keys(world).await;
+    assert_eq!(
+        keys.iter()
+            .map(|(f, _)| f.as_str())
+            .collect::<Vec<_>>(),
+        ["key-1"]
+    );
+    let status = send(world, Method::GET, "/v1/vta/status", None).await;
+    let did = status.body["control_key"]["control_did"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a control DID in {}", status.body))
+        .to_string();
+    let agent = agent(world);
+    assert_eq!(
+        agent
+            .gateway_entry()
+            .as_deref()
+            .unwrap_or(did.as_str()),
+        did
+    );
+    assert!(agent.refused_sign_ins() > 0, "the new key was tried");
+    assert!(
+        !agent
+            .signed_in_as()
+            .contains(&"key-2".to_string())
+    );
 }

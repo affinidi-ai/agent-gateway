@@ -1,0 +1,21 @@
+branch: pqc/mldsa87-rotate-to-pqc
+changes:
+  added:
+    - timestamp: '2026-12-10T20:00:00Z'
+      title: ⭐ Rotate a gateway's trust agent control key to ML-DSA-87
+      description: >-
+        Rotating the control key of a connection you added now always gives it a new ML-DSA-87
+        key inside the same did:webvh, so an Ed25519 connection moves to ML-DSA-87 without a new
+        grant; the DID is then updated with the new key's own Ed25519 update key, never with the
+        control key. A connection created as a did:key moves to a did:webvh on rotation: the
+        gateway publishes one with the current key and the new one, and moves the grant to it with
+        acl/swap-key signed by the current key; a refused move leaves the connection on its
+        did:key. The [vta] block's control key behind the did:webvh the gateway publishes can now
+        be rotated too, on demand or on its schedule, to a new ML-DSA-87 key in the same DID. A
+        gateway with no domain to publish under keeps its Ed25519 key, and a [vta] key from
+        env:// or generated at each start is refused with the reason.
+  changed: []
+  fixed: []
+  removed: []
+  security: []
+  breaking: []

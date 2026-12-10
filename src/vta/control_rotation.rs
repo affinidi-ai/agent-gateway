@@ -32,6 +32,14 @@
 //! schedule) swaps through the running connector's own client and then moves
 //! that client to the new key. The old DID never authenticates a second time,
 //! which would make the trust agent supersede the session in use.
+//!
+//! ## A `did:webvh` the gateway publishes
+//!
+//! [`rotate_published_webvh`] keeps the DID and replaces the key inside it with
+//! a new ML-DSA-87 key: introduce it beside the old one, sign in with it, then
+//! retire the old one. A refused sign-in puts the old key back. The key file
+//! and the log are the whole state: at start, [`super::auth_did::settle_to_key`]
+//! leaves the log declaring only the key in the file.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -230,8 +238,50 @@ impl Drop for Rotating {
 /// `403`). A `409` or `422` can answer a repeat of a swap already applied, and
 /// a `408`, `429` or any other status can come from something in front of the
 /// agent, so none of them proves the old key is still the live one.
-fn swap_refused(e: &VtaError) -> bool {
+pub(crate) fn swap_refused(e: &VtaError) -> bool {
     matches!(e, VtaError::Http { status: 400 | 401 | 403, .. })
+}
+
+/// Send `acl/swap-key` once through `client`, which is signed in as
+/// `previous_did`, and check the trust agent says the entry moved to `new_did`.
+pub(crate) async fn send_swap(
+    client: &VtaRestClient,
+    previous_did: &str,
+    new_did: &str,
+    link_proof: String,
+) -> Result<(), VtaError> {
+    let response: Value = client
+        .dispatch_signed_at_most_once(
+            TASK_ACL_SWAP_KEY,
+            json!({
+                "currentSubject": previous_did,
+                "newSubject": new_did,
+                "linkProof": link_proof,
+            }),
+        )
+        .await?;
+    let body = super::context_identity::payload_of(&response);
+    let moved_to = body
+        .get("entry")
+        .and_then(|e| e.get("subject"))
+        .and_then(Value::as_str);
+    if moved_to != Some(new_did) {
+        return Err(VtaError::Protocol(format!(
+            "the trust agent answered the swap with subject {moved_to:?}, not the new DID"
+        )));
+    }
+    Ok(())
+}
+
+/// The link proof for moving an access entry to `key`'s DID, valid from now.
+pub(crate) async fn link_proof_now(
+    key: &dyn SignerKeyProvider,
+    vta_did: &str,
+) -> Result<String, VtaError> {
+    let now = chrono::Utc::now()
+        .timestamp()
+        .max(0) as u64;
+    build_link_proof(key, vta_did, now, LINK_PROOF_TTL_SECS).await
 }
 
 /// Move the access entry that `client` authenticates as to a new key, through
@@ -249,38 +299,12 @@ async fn swap_to_new_key(
     // Before the swap, never after: a crash in between must lose nothing.
     write_seed(&pending_key_path(control_key_path), &new_key).await?;
 
-    let now = chrono::Utc::now()
-        .timestamp()
-        .max(0) as u64;
-    let link_proof = build_link_proof(&new_key, vta_did, now, LINK_PROOF_TTL_SECS).await?;
-    let response: Value = match client
-        .dispatch_signed_at_most_once(
-            TASK_ACL_SWAP_KEY,
-            json!({
-                "currentSubject": previous_did,
-                "newSubject": new_did,
-                "linkProof": link_proof,
-            }),
-        )
-        .await
-    {
-        Ok(response) => response,
-        Err(e) => {
-            if swap_refused(&e) {
-                remove_secret(&pending_key_path(control_key_path)).await;
-            }
-            return Err(e);
+    let link_proof = link_proof_now(&new_key, vta_did).await?;
+    if let Err(e) = send_swap(client, previous_did, &new_did, link_proof).await {
+        if swap_refused(&e) {
+            remove_secret(&pending_key_path(control_key_path)).await;
         }
-    };
-    let body = super::context_identity::payload_of(&response);
-    let moved_to = body
-        .get("entry")
-        .and_then(|e| e.get("subject"))
-        .and_then(Value::as_str);
-    if moved_to != Some(new_did.as_str()) {
-        return Err(VtaError::Protocol(format!(
-            "the trust agent answered the swap with subject {moved_to:?}, not the new DID"
-        )));
+        return Err(e);
     }
 
     let proof_of_life = client_for(config, vta_did, new_key.clone())?;
@@ -295,6 +319,85 @@ async fn swap_to_new_key(
         },
         new_key,
     ))
+}
+
+/// The control key stored at `path`, in the algorithm it was stored with.
+async fn read_key(path: &Path) -> Result<Option<ControlKey>, VtaError> {
+    match crate::encryption::secret_file::read_secret_file(path)
+        .await
+        .map_err(|e| VtaError::Config(format!("could not read a control key: {e}")))?
+    {
+        Some(stored) => ControlKey::from_stored(&zeroize::Zeroizing::new(stored)).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Drop a pending key that no rotation of a `did:webvh` the gateway publishes
+/// will use: those rotations settle from the key file and the log alone.
+pub async fn discard_pending(control_key_path: &Path) {
+    remove_secret(&pending_key_path(control_key_path)).await;
+}
+
+/// Replace the key inside the `did:webvh` the gateway publishes for its `[vta]`
+/// block with a new ML-DSA-87 key, through the running `client`. The DID, and
+/// the grant on the trust agent, stay as they are.
+pub async fn rotate_published_webvh(
+    client: &VtaRestClient,
+    auth_dir: &Path,
+    did: &str,
+    control_key_path: &Path,
+) -> Result<Rotated, RotateLiveError> {
+    use super::auth_did::{introduce_key, keep_only_key, next_key_fragment, settle_to_key};
+
+    let _running = Rotating::begin(control_key_path).ok_or(RotateLiveError::InProgress)?;
+    let current = read_key(control_key_path)
+        .await?
+        .ok_or_else(|| VtaError::Config("there is no control key to rotate".to_string()))?;
+    let current_fragment = settle_to_key(auth_dir, did, &current).await?;
+    let named = |key: &ControlKey, fragment: &str| -> Result<Arc<dyn SignerKeyProvider>, VtaError> {
+        Ok(Arc::new(
+            key.clone()
+                .with_stable_did(did.to_string(), Some(format!("#{fragment}")))?,
+        ))
+    };
+
+    let raw = crate::storage::did_artifacts::read_did_log_raw(auth_dir)
+        .await
+        .map_err(|e| VtaError::Config(format!("could not read the auth DID log: {e}")))?
+        .unwrap_or_default();
+    let next_fragment = next_key_fragment(&raw);
+    let next = ControlKey::generate_for(crate::config::vta::ControlKeyAlgorithm::MlDsa87);
+    let pending = pending_key_path(control_key_path);
+    write_seed(&pending, &next).await?;
+    if let Err(e) = introduce_key(auth_dir, did, &current, &next_fragment, &next).await {
+        remove_secret(&pending).await;
+        return Err(e.into());
+    }
+
+    client
+        .replace_control_key(named(&next, &next_fragment)?)
+        .await;
+    let switched = match client.authenticate().await {
+        Ok(()) => promote(control_key_path, &next).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = switched {
+        client
+            .replace_control_key(named(&current, &current_fragment)?)
+            .await;
+        if let Err(undo) = keep_only_key(auth_dir, did, &current, &current_fragment).await {
+            tracing::warn!(target: "vta_audit", "could not retire the new control key; the next start does: {}", undo.log_detail());
+        }
+        remove_secret(&pending).await;
+        return Err(e.into());
+    }
+    if let Err(e) = keep_only_key(auth_dir, did, &next, &next_fragment).await {
+        tracing::warn!(target: "vta_audit", "could not retire the previous control key; the next start does: {}", e.log_detail());
+    }
+    Ok(Rotated {
+        previous_did: did.to_string(),
+        new_did: did.to_string(),
+    })
 }
 
 /// Finds the control key stored for the bundled trust agent, finishing a
@@ -533,6 +636,10 @@ mod tests {
         auths: Vec<String>,
         challenges: Vec<String>,
         wrong_subject: bool,
+        /// The verification method fragment of every accepted sign-in.
+        methods: Vec<String>,
+        /// A fragment the mock refuses to sign in as.
+        refused_fragment: Option<String>,
     }
 
     /// The new subject's public key, read out of its did:key as the trust agent
@@ -607,10 +714,21 @@ mod tests {
             return Json(json!({ "challenge": "c", "sessionId": "s" })).into_response();
         }
         if task.contains("auth/authenticate") {
-            if !vta.allowed.contains(&issuer) {
+            let fragment = body["proof"]["verificationMethod"]
+                .as_str()
+                .and_then(|m| m.rsplit('#').next())
+                .unwrap_or_default()
+                .to_string();
+            if !vta.allowed.contains(&issuer)
+                || vta
+                    .refused_fragment
+                    .as_deref()
+                    == Some(fragment.as_str())
+            {
                 return denied();
             }
             vta.auths.push(issuer.clone());
+            vta.methods.push(fragment);
             return Json(json!({ "session": { "id": "s" }, "tokens": { "accessToken": "t", "expiresIn": 3600 } }))
                 .into_response();
         }
@@ -781,7 +899,176 @@ mod tests {
             auths: Vec::new(),
             challenges: Vec::new(),
             wrong_subject: false,
+            methods: Vec::new(),
+            refused_fragment: None,
         })))
+    }
+
+    /// A gateway that publishes its own `did:webvh` with an Ed25519 key as
+    /// `#key-1`, granted on the mock, and its client signed in as it.
+    async fn published_webvh_gateway(
+        mock: &Mock,
+        dir: &Path,
+        url: &str,
+    ) -> (PathBuf, ControlKey, String, VtaRestClient) {
+        let key = ControlKey::generate();
+        let did = super::super::auth_did::ensure_auth_did(dir, "gw.example", &key)
+            .await
+            .unwrap();
+        mock.0
+            .lock()
+            .unwrap()
+            .allowed
+            .push(did.clone());
+        let path = dir.join("vta_appliance_control_key");
+        write_seed(&path, &key)
+            .await
+            .unwrap();
+        let named = key
+            .clone()
+            .with_stable_did(did.clone(), Some("#key-1".to_string()))
+            .unwrap();
+        let client = client_for(&config(url), VTA, named).expect("client");
+        client
+            .authenticate()
+            .await
+            .unwrap();
+        (path, key, did, client)
+    }
+
+    #[tokio::test]
+    async fn a_published_did_webvh_gets_an_ml_dsa_87_key_and_keeps_its_did() {
+        let mock = new_mock();
+        let dir = tempfile::tempdir().unwrap();
+        let url = serve(&mock).await;
+        let (path, old, did, client) = published_webvh_gateway(&mock, dir.path(), &url).await;
+        let auth_dir = super::super::auth_did::auth_did_dir(dir.path());
+
+        let rotated = rotate_published_webvh(&client, &auth_dir, &did, &path)
+            .await
+            .expect("rotate");
+
+        assert_eq!((rotated.previous_did.as_str(), rotated.new_did.as_str()), (did.as_str(), did.as_str()));
+        assert_eq!(client.control_did(), did);
+        let current = read_key(&path)
+            .await
+            .unwrap()
+            .expect("a key");
+        assert_eq!(current.algorithm(), crate::config::vta::ControlKeyAlgorithm::MlDsa87);
+        let raw = crate::storage::did_artifacts::read_did_log_raw(&auth_dir)
+            .await
+            .unwrap()
+            .unwrap();
+        let keys = super::super::auth_did::declared_keys(&raw);
+        assert_eq!(keys.len(), 1, "{keys:?}");
+        assert_eq!(keys[0].fragment, "key-2");
+        assert_eq!(keys[0].multibase, current.public_key_multibase());
+        assert_ne!(keys[0].multibase, old.public_key_multibase());
+        assert_eq!(mock.0.lock().unwrap().methods, ["key-1", "key-2"], "signed in once as the new key");
+        assert!(
+            mock.0
+                .lock()
+                .unwrap()
+                .swaps
+                .is_empty(),
+            "the grant did not move"
+        );
+        assert!(
+            read_key(&pending_key_path(&path))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_ml_dsa_87_key_the_trust_agent_refuses_is_rolled_back_and_the_old_key_keeps_working() {
+        let mock = new_mock();
+        let dir = tempfile::tempdir().unwrap();
+        let url = serve(&mock).await;
+        let (path, old, did, client) = published_webvh_gateway(&mock, dir.path(), &url).await;
+        let auth_dir = super::super::auth_did::auth_did_dir(dir.path());
+        mock.0
+            .lock()
+            .unwrap()
+            .refused_fragment = Some("key-2".to_string());
+
+        let refused = rotate_published_webvh(&client, &auth_dir, &did, &path).await;
+
+        assert!(
+            matches!(refused, Err(RotateLiveError::Failed(VtaError::MlDsa87SignInRefused { status: 403, .. }))),
+            "{refused:?}"
+        );
+        let current = read_key(&path)
+            .await
+            .unwrap()
+            .expect("a key");
+        assert_eq!(current.public_key_multibase(), old.public_key_multibase(), "the old key stays");
+        let raw = crate::storage::did_artifacts::read_did_log_raw(&auth_dir)
+            .await
+            .unwrap()
+            .unwrap();
+        let keys = super::super::auth_did::declared_keys(&raw);
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].fragment, "key-1");
+        assert!(
+            read_key(&pending_key_path(&path))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        client
+            .authenticate()
+            .await
+            .expect("the old key still signs in");
+        assert_eq!(
+            mock.0
+                .lock()
+                .unwrap()
+                .methods
+                .last()
+                .map(String::as_str),
+            Some("key-1")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_ml_dsa_87_key_rotates_to_another_ml_dsa_87_key() {
+        let mock = new_mock();
+        let dir = tempfile::tempdir().unwrap();
+        let url = serve(&mock).await;
+        let (path, _, did, client) = published_webvh_gateway(&mock, dir.path(), &url).await;
+        let auth_dir = super::super::auth_did::auth_did_dir(dir.path());
+        rotate_published_webvh(&client, &auth_dir, &did, &path)
+            .await
+            .expect("to ML-DSA-87");
+        let first = read_key(&path)
+            .await
+            .unwrap()
+            .unwrap();
+
+        rotate_published_webvh(&client, &auth_dir, &did, &path)
+            .await
+            .expect("to another ML-DSA-87 key");
+
+        let second = read_key(&path)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.algorithm(), crate::config::vta::ControlKeyAlgorithm::MlDsa87);
+        assert_ne!(second.public_key_multibase(), first.public_key_multibase());
+        let raw = crate::storage::did_artifacts::read_did_log_raw(&auth_dir)
+            .await
+            .unwrap()
+            .unwrap();
+        let keys = super::super::auth_did::declared_keys(&raw);
+        assert_eq!(
+            keys,
+            vec![super::super::auth_did::DeclaredKey {
+                fragment: "key-3".to_string(),
+                multibase: second.public_key_multibase()
+            }]
+        );
     }
 
     #[tokio::test]

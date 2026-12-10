@@ -300,6 +300,46 @@ pub fn rotatable_control_key_path(config: &VtaConfig) -> Option<std::path::PathB
         .map(std::path::PathBuf::from)
 }
 
+/// The control key the `[vta]` block can rotate while the gateway runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RotatableKey {
+    /// A `did:key` held in a file, moved to a new key with `acl/swap-key`.
+    DidKey(std::path::PathBuf),
+    /// A key held in a file behind the `did:webvh` the gateway publishes,
+    /// replaced inside that DID by a new ML-DSA-87 key.
+    PublishedWebvh { path: std::path::PathBuf, did: String, auth_dir: std::path::PathBuf },
+}
+
+/// The key `[vta]` can rotate, or why it has none. `published_auth_dir` is
+/// where the gateway keeps the log of the `did:webvh` it published for this
+/// block at start, when it did; an `auth_did` the operator hosts is rotated
+/// off this host.
+pub fn rotatable_key(
+    config: &VtaConfig,
+    published_auth_dir: Option<&std::path::Path>,
+) -> Result<RotatableKey, &'static str> {
+    if let Some(path) = rotatable_control_key_path(config) {
+        return Ok(RotatableKey::DidKey(path));
+    }
+    let path = config
+        .auth_key_source
+        .as_deref()
+        .and_then(|source| source.strip_prefix("file://"))
+        .map(std::path::PathBuf::from);
+    match (config.auth_did.as_deref(), published_auth_dir, path) {
+        (Some(did), Some(auth_dir), Some(path)) if did.starts_with("did:webvh:") => Ok(RotatableKey::PublishedWebvh {
+            path,
+            did: did.to_string(),
+            auth_dir: auth_dir.to_path_buf(),
+        }),
+        (_, _, None) => {
+            Err("the control key comes from an environment variable or is generated at each start, so the gateway has \
+             nowhere to keep a new one")
+        }
+        _ => Err("the operator hosts this gateway's auth DID, so its key is rotated where that DID is published"),
+    }
+}
+
 /// Where to persist the onboarding record, encrypted at rest: alongside a
 /// `file://` control key (so key + grant travel together). `None` for
 /// ephemeral / `env://` keys, which are not persisted.
@@ -582,6 +622,29 @@ mod tests {
     fn a_did_key_control_key_in_a_file_is_rotatable() {
         let config = did_key_block("control_did_method = \"did_key\"\nauth_key_source = \"file:///keys/control\"");
         assert_eq!(rotatable_control_key_path(&config), Some(std::path::PathBuf::from("/keys/control")));
+    }
+
+    #[test]
+    fn a_file_key_behind_a_published_did_webvh_rotates_inside_it_and_others_say_why_not() {
+        let did = "did:webvh:Qm:gw.example:vta-auth";
+        let auth_dir = std::path::Path::new("/storage/vta_auth");
+        let published = did_key_block(&format!("auth_did = \"{did}\"\nauth_key_source = \"file:///keys/control\""));
+        assert_eq!(
+            rotatable_key(&published, Some(auth_dir)),
+            Ok(RotatableKey::PublishedWebvh {
+                path: std::path::PathBuf::from("/keys/control"),
+                did: did.to_string(),
+                auth_dir: auth_dir.to_path_buf(),
+            })
+        );
+        assert!(
+            rotatable_key(&published, None).is_err_and(|why| why.contains("operator hosts")),
+            "an auth DID the gateway did not publish is rotated where it is published"
+        );
+        let from_env = did_key_block(&format!("auth_did = \"{did}\"\nauth_key_source = \"env://CONTROL_SEED\""));
+        assert!(rotatable_key(&from_env, Some(auth_dir)).is_err_and(|why| why.contains("nowhere to keep a new one")));
+        let did_key = did_key_block("control_did_method = \"did_key\"\nauth_key_source = \"file:///keys/control\"");
+        assert_eq!(rotatable_key(&did_key, None), Ok(RotatableKey::DidKey(std::path::PathBuf::from("/keys/control"))));
     }
 
     #[test]

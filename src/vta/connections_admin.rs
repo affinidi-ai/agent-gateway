@@ -1938,8 +1938,9 @@ fn rotation_refusal(error: &crate::vta::control_key_live::RotateNowError) -> (St
     use crate::vta::control_key_live::RotateNowError as E;
     match error {
         E::NotConfigured => {
-            (StatusCode::NOT_FOUND, None, "this gateway holds no did:key control key it can rotate".to_string())
+            (StatusCode::NOT_FOUND, None, "this gateway holds no control key it can rotate".to_string())
         }
+        E::CannotRotate(reason) => (StatusCode::CONFLICT, None, (*reason).to_string()),
         E::InProgress => (StatusCode::CONFLICT, None, "a rotation is already running".to_string()),
         E::Standby => (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1959,8 +1960,9 @@ fn rotation_refusal(error: &crate::vta::control_key_live::RotateNowError) -> (St
     }
 }
 
-/// `POST /v1/vta/control-key/rotate` — move the gateway's access entry on its
-/// trust agent to a new control `did:key`, now.
+/// `POST /v1/vta/control-key/rotate` — rotate the control key of the `[vta]`
+/// block now: a `did:key` moves the gateway's access entry to a new `did:key`,
+/// and a `did:webvh` the gateway publishes gets a new ML-DSA-87 key inside it.
 ///
 /// Signing keys and issuer identities are untouched; only the key the gateway
 /// authenticates with changes. Needs key management edit rights.
@@ -2054,11 +2056,6 @@ fn rotation_start_refusal(error: crate::vta::connection_key_rotation::StartError
                 .to_string(),
         ),
         E::NotUsable(reason) => (StatusCode::CONFLICT, format!("{reason}; connect it before rotating its key")),
-        E::NotWebvh => (
-            StatusCode::CONFLICT,
-            "this connection authenticates as a did:key, whose identifier is its key; rotating it needs a new grant on the trust agent"
-                .to_string(),
-        ),
         E::InProgress(view) => return (StatusCode::CONFLICT, Json(*view)).into_response(),
         E::Busy => (StatusCode::CONFLICT, "this connection is being worked on right now".to_string()),
         E::Failed(e) => {
@@ -2070,8 +2067,9 @@ fn rotation_start_refusal(error: crate::vta::connection_key_rotation::StartError
 }
 
 /// `POST /v1/vta/connections/{id}/control-key/rotate` — replace the key the
-/// gateway signs in to a connection with, keeping the connection's `did:webvh`,
-/// so nothing changes on the trust agent.
+/// gateway signs in to a connection with by a new ML-DSA-87 key, keeping the
+/// connection's `did:webvh`, so nothing changes on the trust agent. A connection
+/// on a `did:key` first moves its grant to a `did:webvh` with `acl/swap-key`.
 ///
 /// Answers `200` with the finished rotation, `202` while it is still under way
 /// (it carries on in the background), and `502` when the trust agent refused
@@ -2114,7 +2112,8 @@ pub async fn rotate_connection_control_key(
         return (
             StatusCode::CONFLICT,
             ErrorBody::json(
-                "this gateway has no domain to publish a connection's DID under, so there is no key to rotate",
+                "this gateway has no domain to publish a did:webvh under, and an ML-DSA-87 control key needs one; \
+                 the connection keeps its Ed25519 key",
             ),
         )
             .into_response();
@@ -2805,6 +2804,7 @@ mod tests {
             started_at: chrono::Utc::now(),
             give_up_at: chrono::Utc::now(),
             attempts: 0,
+            moving_from: None,
         });
 
         let shown = serde_json::to_string(&present(connection)).unwrap();
@@ -2818,6 +2818,7 @@ mod tests {
         use crate::vta::control_key_live::RotateNowError as E;
         let cases = [
             (E::NotConfigured, StatusCode::NOT_FOUND, None),
+            (E::CannotRotate("nowhere to keep a new key"), StatusCode::CONFLICT, None),
             (E::InProgress, StatusCode::CONFLICT, None),
             (E::Standby, StatusCode::SERVICE_UNAVAILABLE, None),
             (E::TooSoon(420), StatusCode::TOO_MANY_REQUESTS, Some(420)),
@@ -2837,7 +2838,9 @@ mod tests {
             assert!(!message.contains("secret-internal-detail"), "{message}");
         }
         let (_, _, message) = rotation_refusal(&E::NotConfigured);
-        assert!(message.contains("did:key control key"), "{message}");
+        assert!(message.contains("no control key it can rotate"), "{message}");
+        let (_, _, message) = rotation_refusal(&E::CannotRotate("nowhere to keep a new key"));
+        assert_eq!(message, "nowhere to keep a new key");
     }
 
     #[tokio::test]

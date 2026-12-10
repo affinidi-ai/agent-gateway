@@ -323,9 +323,10 @@ pub struct VtaConfig {
     pub auth_did: Option<String>,
 
     /// Days between automatic rotations of the control key the gateway
-    /// authenticates to its trust agent with, through `acl/swap-key`. `0`
-    /// (the default) turns automatic rotation off. Applies only to a
-    /// `did:key` control key the gateway holds itself; read at startup.
+    /// authenticates to its trust agent with: through `acl/swap-key` for a
+    /// `did:key`, inside the DID for a `did:webvh` the gateway publishes. `0`
+    /// (the default) turns automatic rotation off. Applies only to a key the
+    /// gateway holds in a file; read at startup.
     #[serde(default = "default_control_key_rotation_days")]
     pub control_key_rotation_days: u32,
 

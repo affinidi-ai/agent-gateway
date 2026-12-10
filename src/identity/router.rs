@@ -257,6 +257,21 @@ async fn ensure_vta_auth_did(
 
     match crate::vta::auth_did::ensure_auth_did(&storage, &domain, &control_key).await {
         Ok(did) => {
+            match crate::vta::auth_did::settle_to_key(&crate::vta::auth_did::auth_did_dir(&storage), &did, &control_key)
+                .await
+            {
+                Ok(fragment) => config.auth_verification_method = Some(format!("#{fragment}")),
+                Err(e) => {
+                    tracing::warn!(error = %e.log_detail(), "the gateway's auth DID does not declare its control key")
+                }
+            }
+            if let Some(path) = config
+                .auth_key_source
+                .as_deref()
+                .and_then(|source| source.strip_prefix("file://"))
+            {
+                crate::vta::control_rotation::discard_pending(std::path::Path::new(path)).await;
+            }
             tracing::info!(auth_did = %did, "gateway will authenticate to its trust agent as this DID");
             config.auth_did = Some(did);
         }
@@ -1197,7 +1212,24 @@ pub async fn create_identity_api_router(
     // replacing it needs a fresh grant. Created once and adopted thereafter,
     // because this is the identity the operator's grant names.
     let sts_vta_config = ensure_appliance_vta_identity(sts_vta_config, &state.vc_issuer).await;
+    let operator_hosts_auth_did = sts_vta_config
+        .auth_did
+        .is_some();
     let sts_vta_config = ensure_vta_auth_did(sts_vta_config, &state.vc_issuer).await;
+    let published_auth_dir = if !operator_hosts_auth_did
+        && sts_vta_config
+            .auth_did
+            .is_some()
+    {
+        Some(crate::vta::auth_did::auth_did_dir(
+            &state
+                .vc_issuer
+                .get_storage_path()
+                .await,
+        ))
+    } else {
+        None
+    };
     install_context_did_policy(&sts_vta_config, &state.vc_issuer).await;
     let sts_secrets_store = secrets_store.clone();
     let sts_gateway_policy_manager = state
@@ -2687,18 +2719,27 @@ pub async fn create_identity_api_router(
     let di_vc_issuer = key_directory.di_vc_issuer();
     let agent_provisioner = key_directory.agent_provisioner();
     let vta_client_for_holder = key_directory.client();
-    if let Some(client) = &vta_client_for_holder
-        && let Some(key_path) = crate::vta::rotatable_control_key_path(&sts_vta_config)
-        && let Some(storage) = key_path.parent()
-    {
-        crate::vta::control_key_live::register(
-            std::sync::Arc::clone(client),
-            sts_vta_config.clone(),
-            storage.to_path_buf(),
-        )
-        .await;
-        if sts_vta_config.control_key_rotation_days > 0 {
-            crate::vta::control_key_live::spawn_schedule();
+    if let Some(client) = &vta_client_for_holder {
+        match crate::vta::rotatable_key(&sts_vta_config, published_auth_dir.as_deref()) {
+            Ok(key) => {
+                let key_path = match &key {
+                    crate::vta::RotatableKey::DidKey(path) => path.clone(),
+                    crate::vta::RotatableKey::PublishedWebvh { path, .. } => path.clone(),
+                };
+                if let Some(storage) = key_path.parent() {
+                    crate::vta::control_key_live::register(
+                        std::sync::Arc::clone(client),
+                        sts_vta_config.clone(),
+                        storage.to_path_buf(),
+                        key,
+                    )
+                    .await;
+                    if sts_vta_config.control_key_rotation_days > 0 {
+                        crate::vta::control_key_live::spawn_schedule();
+                    }
+                }
+            }
+            Err(reason) => crate::vta::control_key_live::register_unrotatable(reason),
         }
     }
 
