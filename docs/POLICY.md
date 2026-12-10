@@ -221,9 +221,13 @@ OPA enabled but no compiled policy (or no policy engine) denies its requests on 
 and fabric paths alike, recorded as decision `error`.
 
 Rego size and nesting: every compile site (save, simulate, assignment validation, boot and
-recompile) first refuses a policy over 128 KiB or with brackets nested deeper than 64 levels,
-because the Rego parser recurses without a limit and a stack overflow aborts the process. A
-stored policy over the limits fails closed on load like any other compile failure.
+recompile) first refuses a policy over 128 KiB or nested deeper than 64 levels, counting each
+bracket and each `-` in an unbroken run of unary minus signs as a level, because the Rego parser
+recurses without a limit on both and a stack overflow aborts the process. A stored policy over
+the limits that compiled before an upgrade fails closed on load like any other compile failure:
+a gateway policy denies every request for that gateway, a global assignment that is not
+monitor-only fails its plane closed appliance-wide, and the policy has to be shortened and saved
+again.
 
 Change-control endpoints: `GET /v1/policy-definitions[/{id}[/versions|/impact]]`,
 `POST /v1/policy-definitions/{id}/simulate` (dry-run), `GET`/`PUT

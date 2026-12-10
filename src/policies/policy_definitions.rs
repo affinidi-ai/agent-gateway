@@ -151,17 +151,37 @@ pub const MAX_REGO_BYTES: usize = 128 * 1024;
 /// recurses without a depth limit and aborts the process on a stack overflow.
 pub const MAX_REGO_NESTING: usize = 64;
 
+fn too_deep() -> String {
+    format!("Policy is nested too deeply: the limit is {MAX_REGO_NESTING} levels of brackets and unary minus signs")
+}
+
 /// Refuse a Rego body too large or too deeply nested to compile safely.
 ///
 /// Runs before any parse, so a hostile body is refused rather than aborting the
-/// process. Brackets inside strings and comments do not count.
+/// process. Each bracket and each `-` in an unbroken run of them counts as a level, because
+/// the parser recurses on both. Brackets inside strings and comments do not count.
 pub fn check_rego_complexity(policy: &str) -> Result<(), String> {
     if policy.len() > MAX_REGO_BYTES {
         return Err(format!("Policy is too large: the limit is {MAX_REGO_BYTES} bytes"));
     }
     let bytes = policy.as_bytes();
-    let (mut depth, mut i) = (0usize, 0usize);
+    let (mut depth, mut negations, mut i) = (0usize, 0usize, 0usize);
     while i < bytes.len() {
+        match bytes[i] {
+            b'-' => {
+                negations += 1;
+                if depth + negations > MAX_REGO_NESTING {
+                    return Err(too_deep());
+                }
+                i += 1;
+                continue;
+            }
+            b' ' | b'\t' | b'\r' | b'\n' => {
+                i += 1;
+                continue;
+            }
+            _ => negations = 0,
+        }
         match bytes[i] {
             b'#' => {
                 while i < bytes.len() && bytes[i] != b'\n' {
@@ -188,9 +208,7 @@ pub fn check_rego_complexity(policy: &str) -> Result<(), String> {
             b'[' | b'(' | b'{' => {
                 depth += 1;
                 if depth > MAX_REGO_NESTING {
-                    return Err(format!(
-                        "Policy is nested too deeply: the limit is {MAX_REGO_NESTING} levels of brackets"
-                    ));
+                    return Err(too_deep());
                 }
             }
             b']' | b')' | b'}' => depth = depth.saturating_sub(1),
@@ -1407,6 +1425,43 @@ mod tests {
         let rego = format!("package surface.policy\n# {}", "a".repeat(MAX_REGO_BYTES));
         let err = check_rego_complexity(&rego).unwrap_err();
         assert!(err.contains("too large"), "{err}");
+    }
+
+    #[test]
+    fn complexity_guard_refuses_a_long_run_of_unary_minus_without_brackets() {
+        let spaced = format!("package surface.policy\nallow if {{ x := {}1 }}", "- ".repeat(20_000));
+        let packed = format!("package surface.policy\nallow if {{ x := {}1 }}", "-".repeat(20_000));
+        for rego in [spaced, packed] {
+            let error = check_rego_complexity(&rego).unwrap_err();
+            assert!(error.contains("nested too deeply"), "{error}");
+        }
+    }
+
+    #[test]
+    fn complexity_guard_counts_unary_minus_inside_brackets_toward_the_same_limit() {
+        let rego = format!(
+            "package surface.policy\nallow if {{ x := {}{}1{} }}",
+            "[".repeat(MAX_REGO_NESTING - 1),
+            "- ".repeat(MAX_REGO_NESTING),
+            "]".repeat(MAX_REGO_NESTING - 1)
+        );
+        assert!(check_rego_complexity(&rego).is_err());
+    }
+
+    #[test]
+    fn complexity_guard_accepts_ordinary_subtraction_and_short_negation() {
+        let rego = "package surface.policy\nallow if { a - b - c - d == -1; x := - -2 }\n";
+        assert_eq!(check_rego_complexity(rego), Ok(()));
+        let chained = format!("package surface.policy\nx := 1{}\n", " - 1".repeat(5000));
+        assert_eq!(check_rego_complexity(&chained), Ok(()));
+    }
+
+    #[test]
+    fn load_policy_refuses_a_long_run_of_unary_minus() {
+        let engine = crate::policies::opa::OpaEngine::new();
+        let rego = format!("package surface.policy\nallow if {{ x := {}1 }}", "- ".repeat(20_000));
+        let error = engine.load_policy("minus", &rego).unwrap_err();
+        assert!(error.contains("nested too deeply"), "{error}");
     }
 
     #[test]
