@@ -1463,12 +1463,13 @@ mod tests {
     }
 
     /// The shared address space and mDNS names count only for a DID domain: a
-    /// mediator endpoint there is not local, and egress checks are unchanged.
+    /// mediator endpoint there is not local. Strict egress refuses the shared
+    /// address space as non-public, and still allows an mDNS name.
     #[test]
     fn a_shared_address_or_mdns_url_is_not_a_local_url() {
         assert!(!is_local_url("http://100.64.0.1:7037"));
         assert!(!is_local_url("http://mediator.local:7037"));
-        assert!(validate_webhook_url("https://100.64.0.1/hook").is_ok());
+        assert!(validate_webhook_url("https://100.64.0.1/hook").is_err());
         assert!(validate_webhook_url("https://mediator.local/hook").is_ok());
     }
 }
