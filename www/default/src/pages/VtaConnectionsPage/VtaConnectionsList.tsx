@@ -9,11 +9,11 @@ import {
   canRotateControlKey,
   isRotatingControlKey,
   isUsable,
-  needsPqcRotation,
+  offersPqcRotation,
   presentPairing,
 } from './vtaConnectionHelpers';
 import { PqcRotatePrompt } from './PqcRotatePrompt';
-import type { VtaConnection } from './types';
+import type { ControlKeyAlgorithm, VtaConnection } from './types';
 
 interface VtaConnectionsListProps {
   connections: VtaConnection[];
@@ -25,7 +25,8 @@ interface VtaConnectionsListProps {
   onOpen: (connection: VtaConnection) => void;
   onVerify: (connection: VtaConnection) => void;
   onRevoke: (connection: VtaConnection) => void;
-  onRotateKey: (connection: VtaConnection) => void;
+  /** Rotates to a key like the current one, or to `algorithm` when given. */
+  onRotateKey: (connection: VtaConnection, algorithm?: ControlKeyAlgorithm) => void;
   onCancelRotation: (connection: VtaConnection) => void;
 }
 
@@ -41,7 +42,11 @@ export const VtaConnectionsList: React.FC<VtaConnectionsListProps> = ({
   onRotateKey,
   onCancelRotation,
 }) => {
-  const [confirming, setConfirming] = useState<string | null>(null);
+  /** The row whose rotation is being confirmed, and the algorithm it asks for. */
+  const [confirming, setConfirming] = useState<{
+    id: string;
+    algorithm?: ControlKeyAlgorithm;
+  } | null>(null);
   return (
     <div className="table-responsive">
       <table className="table table-hover table-sm" width="100%" cellSpacing="0">
@@ -63,6 +68,7 @@ export const VtaConnectionsList: React.FC<VtaConnectionsListProps> = ({
             const keyState = connection.control_key_state;
             const rotating = isRotatingControlKey(connection);
             const rotatable = canRotateKeys && canRotateControlKey(connection);
+            const confirmingThis = confirming?.id === connection.id ? confirming : null;
             return (
               <React.Fragment key={connection.id}>
                 <tr
@@ -106,10 +112,10 @@ export const VtaConnectionsList: React.FC<VtaConnectionsListProps> = ({
                         </span>
                       </div>
                     )}
-                    {rotatable && needsPqcRotation(keyState?.control_key_algorithm) && (
+                    {canRotateKeys && offersPqcRotation(keyState) && (
                       <PqcRotatePrompt
                         disabled={busyId === connection.id}
-                        onRotate={() => setConfirming(connection.id)}
+                        onRotate={() => setConfirming({ id: connection.id, algorithm: 'mldsa87' })}
                         data-testid="vta-row-pqc-rotate"
                       />
                     )}
@@ -170,7 +176,7 @@ export const VtaConnectionsList: React.FC<VtaConnectionsListProps> = ({
                         size="sm"
                         className="me-2"
                         disabled={busyId === connection.id}
-                        onClick={() => setConfirming(connection.id)}
+                        onClick={() => setConfirming({ id: connection.id })}
                         data-testid="vta-row-rotate-control-key"
                       >
                         Rotate control key
@@ -200,15 +206,14 @@ export const VtaConnectionsList: React.FC<VtaConnectionsListProps> = ({
                     )}
                   </td>
                 </tr>
-                {confirming === connection.id && (
+                {confirmingThis && (
                   <tr data-testid="vta-row-rotate-confirm-row">
                     <td colSpan={6}>
                       <div className="alert alert-warning mb-0" role="alertdialog">
                         <p className="mb-2" data-testid="vta-row-rotate-confirm-text">
-                          The gateway adds a new key to this connection&apos;s DID, signs in with
-                          it, then removes the old one. The DID and the grant on the trust agent do
-                          not change. The trust agent may keep accepting the old key for up to its
-                          DID cache time (60 seconds by default) afterwards.
+                          {confirmingThis.algorithm === 'mldsa87'
+                            ? 'The gateway gives this connection a new ML-DSA-87 key, which is post-quantum safe, signs in with it, then removes the old one. The grant on the trust agent does not change. The trust agent must support ML-DSA-87 sign-in.'
+                            : "The gateway adds a new key to this connection's DID, signs in with it, then removes the old one. The DID and the grant on the trust agent do not change. The trust agent may keep accepting the old key for up to its DID cache time (60 seconds by default) afterwards."}
                         </p>
                         <AppButton
                           variant="primary"
@@ -216,7 +221,7 @@ export const VtaConnectionsList: React.FC<VtaConnectionsListProps> = ({
                           className="me-2"
                           onClick={() => {
                             setConfirming(null);
-                            onRotateKey(connection);
+                            onRotateKey(connection, confirmingThis.algorithm);
                           }}
                           data-testid="vta-row-rotate-confirm"
                         >

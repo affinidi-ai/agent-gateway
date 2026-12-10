@@ -3144,9 +3144,11 @@ absent. **Rotate control key** (`vta-control-key-rotate`) is shown only with
 `-cancel`) and then posts to `POST /v1/vta/control-key/rotate`; a `429` reads "Try again in N
 minutes" from `Retry-After`, any other refusal shows the gateway's message, and a success toasts
 the new DID and reloads. The card says rotation changes no signing key; keep that true. Under the
-DID, while `control_key.control_key_algorithm` is present and not `mldsa87`, a key management
-editor sees **Rotate key to be PQC safe** (`vta-control-key-pqc-rotate`), which opens the same
-inline confirmation and is hidden while it is open.
+DID, while `control_key.pqc_rotation_available` is `true` and `control_key.control_key_algorithm`
+is present and not `mldsa87` (`offersPqcRotation`), a key management editor sees **Rotate key to
+be PQC safe** (`vta-control-key-pqc-rotate`), which opens the same inline confirmation, worded for
+ML-DSA-87, and is hidden while it is open; confirming posts `{"algorithm": "mldsa87"}`. The plain
+button posts no body.
 
 The table reads `GET /v1/vta/connections`:
 
@@ -3163,10 +3165,12 @@ The table reads `GET /v1/vta/connections`:
   a rollback) and **Cancel rotation** (`vta-row-rotate-cancel`, until the phase is `switched`),
   and the tab reads the connections again every 10 seconds. A `did:key` connection shows
   none of this: its key cannot change without a new grant.
-- Under the control key line, a row that offers **Rotate control key** and whose
-  `control_key_state.control_key_algorithm` is present and not `mldsa87` shows **Rotate key to
-  be PQC safe** (`vta-row-pqc-rotate`), which opens the row's rotate confirmation. Absent
-  algorithm, nothing is shown.
+- Under the control key line, for a key management editor, a row whose `control_key_state`
+  has `pqc_rotation_available: true` and a `control_key_algorithm` present and not `mldsa87`
+  (`offersPqcRotation`) shows **Rotate key to be PQC safe** (`vta-row-pqc-rotate`), a `did:key`
+  connection included, since the server moves it to a `did:webvh`. It opens the row's rotate
+  confirmation, worded for ML-DSA-87, and confirming calls `onRotateKey(connection, 'mldsa87')`,
+  which posts `{"algorithm": "mldsa87"}`. The server decides availability; do not re-derive it.
 - The **Rotate key to be PQC safe** line (`PqcRotatePrompt`, row and card) is a link button with
   a warning triangle in `text-warning` small text, like the "Over-privileged grant" line; never an
   amber `alert-warning` box.

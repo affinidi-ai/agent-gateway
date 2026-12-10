@@ -99,7 +99,10 @@ describe('VtaConnectionsList', () => {
       );
 
       await userEvent.click(screen.getByTestId('vta-row-rotate-confirm'));
-      expect(onRotateKey).toHaveBeenCalledWith(expect.objectContaining({ id: 'customer-1' }));
+      expect(onRotateKey).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 'customer-1' }),
+        undefined
+      );
       expect(screen.queryByTestId('vta-row-rotate-confirm')).not.toBeInTheDocument();
     });
 
@@ -195,10 +198,11 @@ describe('VtaConnectionsList', () => {
   });
 
   describe('post-quantum rotation prompt', () => {
+    const offered = { control_key_algorithm: 'ed25519', pqc_rotation_available: true } as const;
     const classical = (overrides: Partial<VtaConnection> = {}) =>
-      webvh({ control_key_state: { control_key_algorithm: 'ed25519' }, ...overrides });
+      webvh({ control_key_state: { ...offered }, ...overrides });
 
-    it('asks to rotate a classical key and opens the rotate confirmation', async () => {
+    it('asks to rotate a classical key and rotates it to ML-DSA-87 once confirmed', async () => {
       const onRotateKey = jest.fn();
       const onOpen = jest.fn();
       renderList([classical()], { onRotateKey, onOpen });
@@ -208,15 +212,41 @@ describe('VtaConnectionsList', () => {
       expect(prompt).toHaveClass('text-warning');
 
       await userEvent.click(prompt);
-      expect(screen.getByTestId('vta-row-rotate-confirm-row')).toBeInTheDocument();
+      expect(screen.getByTestId('vta-row-rotate-confirm-text')).toHaveTextContent('ML-DSA-87');
       expect(onOpen).not.toHaveBeenCalled();
       expect(onRotateKey).not.toHaveBeenCalled();
+
+      await userEvent.click(screen.getByTestId('vta-row-rotate-confirm'));
+      expect(onRotateKey).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 'customer-1' }),
+        'mldsa87'
+      );
+    });
+
+    it('rotates without naming an algorithm from the plain button', async () => {
+      const onRotateKey = jest.fn();
+      renderList([classical()], { onRotateKey });
+
+      await userEvent.click(screen.getByTestId('vta-row-rotate-control-key'));
+      await userEvent.click(screen.getByTestId('vta-row-rotate-confirm'));
+      expect(onRotateKey).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 'customer-1' }),
+        undefined
+      );
+    });
+
+    it('offers it to a did:key connection the gateway says can move to ML-DSA-87', () => {
+      renderList([{ ...classical(), control_did: null }]);
+      expect(screen.getByTestId('vta-row-pqc-rotate')).toBeInTheDocument();
+      expect(screen.queryByTestId('vta-row-rotate-control-key')).not.toBeInTheDocument();
     });
 
     it('says nothing for an ML-DSA-87 key or when the algorithm is not reported', () => {
       renderList([
-        webvh({ control_key_state: { control_key_algorithm: 'mldsa87' } }),
-        webvh({ id: 'customer-2' }),
+        webvh({
+          control_key_state: { control_key_algorithm: 'mldsa87', pqc_rotation_available: true },
+        }),
+        webvh({ id: 'customer-2', control_key_state: { pqc_rotation_available: true } }),
       ]);
       expect(screen.queryByTestId('vta-row-pqc-rotate')).not.toBeInTheDocument();
     });
@@ -226,30 +256,12 @@ describe('VtaConnectionsList', () => {
       expect(screen.queryByTestId('vta-row-pqc-rotate')).not.toBeInTheDocument();
     });
 
-    it('says nothing where the key cannot be rotated from here', () => {
-      renderList([
-        { ...classical(), control_did: null },
-        classical({ id: 'vta-bootstrap', name: 'Bootstrap VTA' }),
-        classical({ id: 'customer-3', enabled: false }),
-      ]);
-      expect(screen.queryByTestId('vta-row-pqc-rotate')).not.toBeInTheDocument();
-    });
-
-    it('says nothing while a rotation is under way', () => {
+    it('says nothing where the gateway cannot rotate it to ML-DSA-87 now', () => {
       renderList([
         classical({
-          control_key_state: {
-            control_key_algorithm: 'ed25519',
-            rotation: {
-              phase: 'prepared',
-              previous_verification_method: '#key-1',
-              next_verification_method: '#key-2',
-              started_at: '2026-11-10T10:00:00Z',
-              give_up_at: '2026-11-10T10:05:30Z',
-              attempts: 0,
-            },
-          },
+          control_key_state: { control_key_algorithm: 'ed25519', pqc_rotation_available: false },
         }),
+        classical({ id: 'customer-3', control_key_state: { control_key_algorithm: 'ed25519' } }),
       ]);
       expect(screen.queryByTestId('vta-row-pqc-rotate')).not.toBeInTheDocument();
     });

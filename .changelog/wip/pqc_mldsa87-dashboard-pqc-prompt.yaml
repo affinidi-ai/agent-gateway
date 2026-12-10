@@ -6,10 +6,11 @@ changes:
       description: >-
         GET /v1/vta/status reports control_key.control_key_algorithm and GET /v1/vta/connections
         reports control_key_state.control_key_algorithm for a connection whose control key is in
-        the secrets store, both ed25519 today and derived from the key, never stored. While it is
-        not mldsa87, the Verifiable Trust Agent tab shows key management editors a "Rotate key to
-        be PQC safe" line on a rotatable connection row and on the Control key card, which opens
-        the rotate confirmation.
+        the secrets store (ed25519 or mldsa87), derived from the key and never stored. Where the
+        gateway reports pqc_rotation_available and the key is not mldsa87, the Verifiable Trust
+        Agent tab shows key management editors a "Rotate key to be PQC safe" line on the
+        connection row and on the Control key card; it opens the rotate confirmation and rotates
+        to ML-DSA-87.
   changed: []
   fixed: []
   removed: []

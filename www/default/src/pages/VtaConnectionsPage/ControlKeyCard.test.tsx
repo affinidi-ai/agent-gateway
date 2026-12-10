@@ -145,46 +145,80 @@ describe('ControlKeyCard', () => {
   });
 
   describe('post-quantum rotation prompt', () => {
-    it('asks to rotate a classical key and opens the rotate confirmation', async () => {
-      render(
-        <ControlKeyCard
-          controlKey={controlKey({ control_key_algorithm: 'ed25519' })}
-          canRotate
-          onRotated={jest.fn()}
-        />
-      );
+    const classical = controlKey({
+      control_key_algorithm: 'ed25519',
+      pqc_rotation_available: true,
+    });
+
+    it('asks to rotate a classical key and rotates it to ML-DSA-87 once confirmed', async () => {
+      mockFetch.mockReturnValueOnce(answer(200, { control_did: DID }));
+      const onRotated = jest.fn();
+      render(<ControlKeyCard controlKey={classical} canRotate onRotated={onRotated} />);
 
       const prompt = screen.getByTestId('vta-control-key-pqc-rotate');
       expect(prompt).toHaveTextContent('Rotate key to be PQC safe');
 
       await userEvent.click(prompt);
-      expect(screen.getByTestId('vta-control-key-confirm')).toBeInTheDocument();
+      expect(screen.getByTestId('vta-control-key-confirm-text')).toHaveTextContent('ML-DSA-87');
       expect(screen.queryByTestId('vta-control-key-pqc-rotate')).not.toBeInTheDocument();
       expect(mockFetch).not.toHaveBeenCalled();
+
+      await userEvent.click(screen.getByTestId('vta-control-key-confirm'));
+      await waitFor(() => expect(onRotated).toHaveBeenCalled());
+      expect(mockFetch).toHaveBeenCalledWith(
+        '/api/v1/vta/control-key/rotate',
+        expect.objectContaining({ method: 'POST', body: JSON.stringify({ algorithm: 'mldsa87' }) })
+      );
     });
 
-    it('says nothing for an ML-DSA-87 key or when the algorithm is not reported', () => {
+    it('rotates without naming an algorithm from the plain button', async () => {
+      mockFetch.mockReturnValueOnce(answer(200, { control_did: DID }));
+      const onRotated = jest.fn();
+      render(<ControlKeyCard controlKey={classical} canRotate onRotated={onRotated} />);
+
+      await userEvent.click(screen.getByTestId('vta-control-key-rotate'));
+      await userEvent.click(screen.getByTestId('vta-control-key-confirm'));
+      await waitFor(() => expect(onRotated).toHaveBeenCalled());
+      expect(mockFetch).toHaveBeenCalledWith('/api/v1/vta/control-key/rotate', { method: 'POST' });
+    });
+
+    it('says nothing for an ML-DSA-87 key, when the algorithm is not reported or when the gateway cannot rotate to ML-DSA-87', () => {
       const { rerender } = render(
         <ControlKeyCard
-          controlKey={controlKey({ control_key_algorithm: 'mldsa87' })}
+          controlKey={controlKey({
+            control_key_algorithm: 'mldsa87',
+            pqc_rotation_available: true,
+          })}
           canRotate
           onRotated={jest.fn()}
         />
       );
       expect(screen.queryByTestId('vta-control-key-pqc-rotate')).not.toBeInTheDocument();
 
-      rerender(<ControlKeyCard controlKey={controlKey()} canRotate onRotated={jest.fn()} />);
+      rerender(
+        <ControlKeyCard
+          controlKey={controlKey({ pqc_rotation_available: true })}
+          canRotate
+          onRotated={jest.fn()}
+        />
+      );
+      expect(screen.queryByTestId('vta-control-key-pqc-rotate')).not.toBeInTheDocument();
+
+      rerender(
+        <ControlKeyCard
+          controlKey={controlKey({
+            control_key_algorithm: 'ed25519',
+            pqc_rotation_available: false,
+          })}
+          canRotate
+          onRotated={jest.fn()}
+        />
+      );
       expect(screen.queryByTestId('vta-control-key-pqc-rotate')).not.toBeInTheDocument();
     });
 
     it('says nothing to someone who cannot edit key management', () => {
-      render(
-        <ControlKeyCard
-          controlKey={controlKey({ control_key_algorithm: 'ed25519' })}
-          canRotate={false}
-          onRotated={jest.fn()}
-        />
-      );
+      render(<ControlKeyCard controlKey={classical} canRotate={false} onRotated={jest.fn()} />);
       expect(screen.queryByTestId('vta-control-key-pqc-rotate')).not.toBeInTheDocument();
     });
   });

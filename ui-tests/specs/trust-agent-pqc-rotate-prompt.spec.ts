@@ -4,9 +4,11 @@ import { expect, test } from "../helpers/fixtures";
 const BASE_URL = process.env.AG_BASE_URL || "http://localhost:8080";
 
 const controlKey = (algorithm?: string) => ({
-  control_did: "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+  control_did: "did:webvh:QmScid:gw.example.com:vta-auth",
   rotation_days: 0,
-  ...(algorithm ? { control_key_algorithm: algorithm } : {}),
+  ...(algorithm
+    ? { control_key_algorithm: algorithm, pqc_rotation_available: true }
+    : {}),
 });
 
 const deployment = (algorithm?: string) => ({
@@ -15,7 +17,7 @@ const deployment = (algorithm?: string) => ({
   custody_claim: false,
   auto_provision_contexts: true,
   reserved_origins: [],
-  control_did_method: "did_key",
+  control_did_method: "did_webvh",
   control_key: controlKey(algorithm),
 });
 
@@ -71,11 +73,16 @@ const open = async (page: Page) => {
   await expect(page.getByTestId("vta-control-key-did")).toBeVisible();
 };
 
+const offered = {
+  control_key_algorithm: "ed25519",
+  pqc_rotation_available: true,
+};
+
 test.describe("Connections: rotate a classical control key to be PQC safe", () => {
   test("an Ed25519 control key is prompted on its row and on the control key card", async ({
     page,
   }) => {
-    await serve(page, { control_key_algorithm: "ed25519" }, "ed25519");
+    await serve(page, offered, "ed25519");
     await open(page);
 
     const rowPrompt = page.getByTestId("vta-row-pqc-rotate");
@@ -91,8 +98,42 @@ test.describe("Connections: rotate a classical control key to be PQC safe", () =
     await expect(cardPrompt).toHaveCount(0);
   });
 
+  test("confirming the row prompt rotates to ML-DSA-87", async ({ page }) => {
+    await serve(page, offered, "ed25519");
+    let sent: unknown = null;
+    await page.route(
+      /\/api\/v1\/vta\/connections\/custom-1\/control-key\/rotate$/,
+      (route) => {
+        sent = route.request().postDataJSON();
+        return route.fulfill({ status: 200, json: {} });
+      },
+    );
+    await open(page);
+
+    await page.getByTestId("vta-row-pqc-rotate").click();
+    await page.getByTestId("vta-row-rotate-confirm").click();
+    await expect.poll(() => sent).toEqual({ algorithm: "mldsa87" });
+  });
+
+  test("nothing is prompted where the gateway cannot rotate to ML-DSA-87 now", async ({
+    page,
+  }) => {
+    await serve(page, {
+      control_key_algorithm: "ed25519",
+      pqc_rotation_available: false,
+    });
+    await open(page);
+
+    await expect(page.getByTestId("vta-row-rotate-control-key")).toBeVisible();
+    await expect(page.getByTestId("vta-row-pqc-rotate")).toHaveCount(0);
+  });
+
   test("an ML-DSA-87 control key is not prompted", async ({ page }) => {
-    await serve(page, { control_key_algorithm: "mldsa87" }, "mldsa87");
+    await serve(
+      page,
+      { control_key_algorithm: "mldsa87", pqc_rotation_available: true },
+      "mldsa87",
+    );
     await open(page);
 
     await expect(page.getByTestId("vta-row-rotate-control-key")).toBeVisible();
@@ -113,7 +154,7 @@ test.describe("Connections: rotate a classical control key to be PQC safe", () =
 
   test("nothing is prompted without key_management.edit", async ({ page }) => {
     await withoutKeyManagement(page);
-    await serve(page, { control_key_algorithm: "ed25519" }, "ed25519");
+    await serve(page, offered, "ed25519");
     await open(page);
 
     await expect(page.getByTestId("vta-row-pqc-rotate")).toHaveCount(0);
@@ -125,6 +166,7 @@ test.describe("Connections: rotate a classical control key to be PQC safe", () =
   }) => {
     await serve(page, {
       control_key_algorithm: "ed25519",
+      pqc_rotation_available: false,
       rotation: {
         phase: "introduced",
         previous_verification_method: "#key-1",

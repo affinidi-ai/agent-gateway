@@ -84,9 +84,18 @@ export function canRotateControlKey(connection: VtaConnection): boolean {
   );
 }
 
-/** Whether a reported control key is classical, so rotating it would make it post-quantum safe. */
-export function needsPqcRotation(algorithm: ControlKeyAlgorithm | undefined): boolean {
-  return algorithm !== undefined && algorithm !== 'mldsa87';
+/**
+ * Whether to offer rotating a control key to ML-DSA-87: the gateway says the
+ * rotation can be attempted now and reports a key that is not ML-DSA-87.
+ */
+export function offersPqcRotation(
+  key: { pqc_rotation_available?: boolean; control_key_algorithm?: ControlKeyAlgorithm } | undefined
+): boolean {
+  return (
+    key?.pqc_rotation_available === true &&
+    key.control_key_algorithm !== undefined &&
+    key.control_key_algorithm !== 'mldsa87'
+  );
 }
 
 export function isRotatingControlKey(connection: VtaConnection): boolean {

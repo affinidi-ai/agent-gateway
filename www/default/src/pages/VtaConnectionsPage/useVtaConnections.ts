@@ -1,7 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
 import { apiClient } from '../../api';
 import { explainFailure } from './vtaConnectionHelpers';
-import type { NewVtaConnection, PairingPayload, VtaConnection, VtaDeploymentStatus } from './types';
+import type {
+  ControlKeyAlgorithm,
+  NewVtaConnection,
+  PairingPayload,
+  VtaConnection,
+  VtaDeploymentStatus,
+} from './types';
 
 const BASE = '/api/v1/vta/connections';
 
@@ -190,10 +196,16 @@ export function useVtaConnections(): VtaConnectionsState {
   );
 
   const rotateControlKey = useCallback(
-    async (connection: VtaConnection) => {
+    async (connection: VtaConnection, algorithm?: ControlKeyAlgorithm) => {
       const response = await apiClient.fetch(
         `${BASE}/${encodeURIComponent(connection.id)}/control-key/rotate`,
-        { method: 'POST' }
+        algorithm
+          ? {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ algorithm }),
+            }
+          : { method: 'POST' }
       );
       if (response.status !== 200 && response.status !== 202) {
         throw new Error(await readError(response, connection.endpoint));

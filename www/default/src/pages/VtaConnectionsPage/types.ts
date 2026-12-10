@@ -55,6 +55,8 @@ export interface ControlKeyState {
   verification_method?: string;
   /** Absent when the gateway does not report it. */
   control_key_algorithm?: ControlKeyAlgorithm;
+  /** Whether a rotation to ML-DSA-87 can be attempted now; derived by the gateway. */
+  pqc_rotation_available?: boolean;
   rotated_at?: string;
   rotation?: ControlKeyRotation;
   last_error?: string;
@@ -142,6 +144,8 @@ export interface VtaControlKeyStatus {
   control_did: string;
   /** Absent when the gateway does not report it. */
   control_key_algorithm?: ControlKeyAlgorithm;
+  /** Whether a rotation to ML-DSA-87 can be attempted now; derived by the gateway. */
+  pqc_rotation_available?: boolean;
   /** When the control key last moved to a new one; absent until it has. */
   rotated_at?: string;
   /** When it is next due; absent when automatic rotation is off. */
