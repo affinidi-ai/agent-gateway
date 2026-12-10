@@ -114,9 +114,9 @@ pub struct NetworkConfig {
     #[serde(default)]
     pub passkey_login_throttle: crate::config::types::LoginThrottleConfig,
 
-    /// Per-client-IP limit on asking a DID Auth surface for a challenge.
+    /// Per-client-IP limit on asking a DID Auth surface for a challenge and on answering one.
     #[serde(default)]
-    pub didauth_challenge_throttle: crate::config::types::LoginThrottleConfig,
+    pub didauth_throttle: crate::config::types::LoginThrottleConfig,
 
     /// Proxies trusted to report the caller's address for per-client-IP limits.
     #[serde(default)]
@@ -1018,33 +1018,33 @@ mod url_mapping_tests {
     }
 
     #[test]
-    fn the_didauth_challenge_throttle_is_off_by_default_and_reads_its_settings() {
+    fn the_didauth_throttle_is_off_by_default_and_reads_its_settings() {
         let defaults = cfg_with_listeners(serde_json::json!([]));
         let mut configured = serde_json::to_value(&defaults).unwrap();
-        configured["didauth_challenge_throttle"] =
+        configured["didauth_throttle"] =
             serde_json::json!({"enabled": true, "per_ip": {"requests": 7, "window_secs": 10}});
         let configured: NetworkConfig = serde_json::from_value(configured).unwrap();
 
         assert!(
             !defaults
-                .didauth_challenge_throttle
+                .didauth_throttle
                 .enabled
         );
         assert!(
             configured
-                .didauth_challenge_throttle
+                .didauth_throttle
                 .enabled
         );
         assert_eq!(
             configured
-                .didauth_challenge_throttle
+                .didauth_throttle
                 .per_ip
                 .requests,
             7
         );
         assert_eq!(
             configured
-                .didauth_challenge_throttle
+                .didauth_throttle
                 .per_ip
                 .window_secs,
             10

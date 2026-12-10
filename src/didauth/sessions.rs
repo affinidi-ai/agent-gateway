@@ -123,6 +123,9 @@ pub struct DidAuthSessionStore {
 
     /// Limits how fast one client address asks for challenges.
     challenge_throttle: crate::sts::throttle::TokenEndpointThrottle,
+
+    /// Limits how fast one client address answers them. Each answer costs a DID resolution.
+    answer_throttle: crate::sts::throttle::TokenEndpointThrottle,
 }
 
 fn challenge_throttle_from(
@@ -138,6 +141,7 @@ impl DidAuthSessionStore {
             storage: in_memory_storage_with_timeout(60),
             answered_challenges: Arc::new(Mutex::new(HashMap::new())),
             challenge_throttle: challenge_throttle_from(&crate::config::types::LoginThrottleConfig::default()),
+            answer_throttle: challenge_throttle_from(&crate::config::types::LoginThrottleConfig::default()),
         }
     }
 
@@ -205,6 +209,7 @@ impl DidAuthSessionStore {
             storage,
             answered_challenges: Arc::new(Mutex::new(HashMap::new())),
             challenge_throttle: challenge_throttle_from(&crate::config::types::LoginThrottleConfig::default()),
+            answer_throttle: challenge_throttle_from(&crate::config::types::LoginThrottleConfig::default()),
         })
     }
 
@@ -235,13 +240,24 @@ impl DidAuthSessionStore {
             );
     }
 
-    /// Set how fast one client address may ask for challenges.
-    pub fn with_challenge_throttle(
+    /// Set how fast one client address may ask for challenges and, separately, answer them.
+    pub fn with_throttle(
         mut self,
         cfg: &crate::config::types::LoginThrottleConfig,
     ) -> Self {
         self.challenge_throttle = challenge_throttle_from(cfg);
+        self.answer_throttle = challenge_throttle_from(cfg);
         self
+    }
+
+    /// How long `client_ip` must wait before answering another challenge, or `None` when it
+    /// may answer now. Counts the attempt.
+    pub fn answer_retry_after(
+        &self,
+        client_ip: Option<std::net::IpAddr>,
+    ) -> Option<u64> {
+        self.answer_throttle
+            .record_client_attempt(client_ip)
     }
 
     /// How long `client_ip` must wait before asking for another challenge, or `None` when it
@@ -692,6 +708,44 @@ mod tests {
     }
 
     #[test]
+    fn answers_are_counted_apart_from_challenge_requests() {
+        let cfg = crate::config::types::LoginThrottleConfig {
+            enabled: true,
+            per_ip: crate::config::types::RateLimitConfig {
+                requests: 2,
+                window_secs: 60,
+                burst: None,
+            },
+        };
+        let store = DidAuthSessionStore::new().with_throttle(&cfg);
+        let ip: Option<std::net::IpAddr> = Some("203.0.113.9".parse().unwrap());
+        for _ in 0..2 {
+            assert!(
+                store
+                    .challenge_retry_after(ip)
+                    .is_none()
+            );
+        }
+        assert!(
+            store
+                .challenge_retry_after(ip)
+                .is_some()
+        );
+        for _ in 0..2 {
+            assert!(
+                store
+                    .answer_retry_after(ip)
+                    .is_none()
+            );
+        }
+        assert!(
+            store
+                .answer_retry_after(ip)
+                .is_some()
+        );
+    }
+
+    #[test]
     fn challenge_requests_are_unlimited_until_a_throttle_is_enabled() {
         let store = DidAuthSessionStore::new();
         let ip: Option<std::net::IpAddr> = Some("203.0.113.9".parse().unwrap());
@@ -714,7 +768,7 @@ mod tests {
                 burst: None,
             },
         };
-        let store = DidAuthSessionStore::new().with_challenge_throttle(&cfg);
+        let store = DidAuthSessionStore::new().with_throttle(&cfg);
         let ip: Option<std::net::IpAddr> = Some("203.0.113.9".parse().unwrap());
         let other: Option<std::net::IpAddr> = Some(
             "203.0.113.10"

@@ -1292,8 +1292,8 @@ pub async fn run_axum_proxy(
 
     // Initialize DID Auth session store for channels with filesystem persistence
     crate::source_auth::client_ip::warn_if_login_throttle_shares_one_limit(
-        "didauth_challenge_throttle",
-        &network_config.didauth_challenge_throttle,
+        "didauth_throttle",
+        &network_config.didauth_throttle,
         &network_config.client_ip,
     );
     let didauth_session_store = Arc::new(
@@ -1305,7 +1305,7 @@ pub async fn run_axum_proxy(
         ))
         .await
         .context("Failed to create DID Auth session store")?
-        .with_challenge_throttle(&network_config.didauth_challenge_throttle),
+        .with_throttle(&network_config.didauth_throttle),
     );
     info!("Initialized DID Auth session store with filesystem persistence");
     // Initialize GW2 metrics recording if metrics store is available
