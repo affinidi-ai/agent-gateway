@@ -1307,7 +1307,12 @@ registry is added and each time its connection is built (`vet_admin_did_route` i
   a build with the `didwebvh` feature (on by default). A `did:web` document is read up to 256 KiB,
   and a `did:webvh`'s log or witness proofs up to 200 KiB each (the limit didwebvh-rs's resolver
   applies); a larger one is refused. Resolving one DID, fetches and verification together, is
-  given 30 seconds.
+  given 30 seconds, and at most 4 logs are verified at once.
+- A `did:webvh` cannot be rolled back. The version (`versionId`) vetted last for each DID is kept
+  on the registry's record (`vetted_did_versions`), and a log served later must hold that entry:
+  a log that ends before it, or a fork that holds another entry at its number, is refused. The
+  stored version only ever rises. A registry's DIDs are vetted once when it is added, and the
+  route vetted then is the one its first connection uses.
 - Each DID must be a DID, not a DID URL: one with a path, query or fragment is refused.
 - The mediator's document must list a DIDComm endpoint, and every endpoint must be `http`,
   `https`, `ws` or `wss` with a host the Strict policy allows at every address it resolves to
@@ -1335,7 +1340,8 @@ The same pin-once-then-`resolve_to_addrs` primitive closes the DNS-rebinding
 TOCTOU on the remaining validate-then-connect fetch sinks.
 
 - `egress::pinned_strict_client` (Strict policy — blocks cloud metadata,
-  loopback, RFC 1918, link-local and unique-local) pins the caller-supplied
+  loopback, RFC 1918, link-local, unique-local, and the shared `100.64.0.0/10`,
+  benchmarking `198.18.0.0/15` and reserved `240.0.0.0/4` ranges) pins the caller-supplied
   **MCP tool discovery** dial (`src/mcp_proxies/handlers.rs`, incl. the
   Legacy-SSE fallbacks — whose session POST URL is additionally
   **origin-locked** to the SSE host via
@@ -1543,7 +1549,8 @@ TOCTOU on the remaining validate-then-connect fetch sinks.
   DID document, so the caller chooses it. It goes through
   `egress::guarded_send_inner` with the Strict policy, which validates and pins
   the URL and re-validates and re-pins each of at most five manually followed
-  redirects. The fetch has a 5-second timeout and a 64 KiB limit and runs in the
+  redirects. `guarded_send_inner` refuses a redirect from `https` to any other
+  scheme, under every policy. The fetch has a 5-second timeout and a 64 KiB limit and runs in the
   background, off the request path. A blocked URL or a failed fetch yields no
   name; see [`SOURCE_AUTH.md`](SOURCE_AUTH.md#external-callers).
 - An **external consent provider's issuer metadata** is read when the provider

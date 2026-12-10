@@ -223,6 +223,7 @@ enum SetupFailure {
 async fn connect_new_identity(
     listener_mgr: &TrustRegistryListenerManager,
     trust_registry: &TrustRegistry,
+    route: Option<super::communication::VettedRoute>,
 ) -> Result<super::communication::RegistryConnectionInfo, SetupError> {
     match trust_registry.transport {
         RegistryTransportKind::ConnectionPoint => Ok(listener_mgr
@@ -244,7 +245,13 @@ async fn connect_new_identity(
                 .into());
             };
             listener_mgr
-                .connect_admin_did_and_wait(&trust_registry.id, registry_did, mediator_did, &trust_registry.did_method)
+                .connect_admin_did_and_wait(
+                    &trust_registry.id,
+                    registry_did,
+                    mediator_did,
+                    &trust_registry.did_method,
+                    route,
+                )
                 .await
         }
     }
@@ -258,10 +265,11 @@ async fn set_up_and_save<S: TrustRegistryStore + 'static>(
     store: &Arc<S>,
     listener_mgr: &Arc<TrustRegistryListenerManager>,
     trust_registry: &TrustRegistry,
+    route: Option<super::communication::VettedRoute>,
 ) -> Result<TrustRegistry, SetupFailure> {
     let (store, listener_mgr, registry) = (store.clone(), listener_mgr.clone(), trust_registry.clone());
     tokio::spawn(async move {
-        let connection_info = match connect_new_identity(&listener_mgr, &registry).await {
+        let connection_info = match connect_new_identity(&listener_mgr, &registry, route).await {
             Ok(connection_info) => connection_info,
             Err(SetupError { error, kept }) => {
                 if let Some(kept) = kept
@@ -464,7 +472,7 @@ pub async fn create_trust_registry<S: TrustRegistryStore + 'static>(
         let (status, message) = standby_refusal();
         return Err(refuse(status, message));
     }
-    if trust_registry.transport == RegistryTransportKind::AdminDid
+    let route = if trust_registry.transport == RegistryTransportKind::AdminDid
         && let (Some(registry_did), Some(mediator_did)) = (
             trust_registry
                 .registry_did
@@ -472,15 +480,19 @@ pub async fn create_trust_registry<S: TrustRegistryStore + 'static>(
             trust_registry
                 .mediator_did
                 .as_deref(),
-        )
-    {
-        super::communication::vet_mediator_did(mediator_did)
+        ) {
+        let mediator = super::communication::vet_mediator_did(mediator_did, None)
             .await
             .map_err(|_| refuse(StatusCode::BAD_REQUEST, format!("mediator_did: {MEDIATOR_REFUSED}")))?;
-        super::communication::vet_registry_did(registry_did, mediator_did)
+        let registry = super::communication::vet_registry_did(registry_did, mediator_did, None)
             .await
             .map_err(|_| refuse(StatusCode::BAD_REQUEST, format!("registry_did: {REGISTRY_DID_REFUSED}")))?;
-    }
+        let route = super::communication::VettedRoute::new(mediator_did, mediator, registry_did, registry);
+        trust_registry.vetted_did_versions = route.versions.clone();
+        Some(route)
+    } else {
+        None
+    };
 
     // Store the trust registry first
     store
@@ -489,7 +501,7 @@ pub async fn create_trust_registry<S: TrustRegistryStore + 'static>(
         .map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to store trust registry: {}", e)))?;
 
     if let Some(Extension(listener_mgr)) = listener_manager {
-        match set_up_and_save(&store, &listener_mgr, &trust_registry).await {
+        match set_up_and_save(&store, &listener_mgr, &trust_registry, route).await {
             Ok(saved) => {
                 trust_registry = saved;
 
@@ -930,7 +942,7 @@ async fn complete_setup<S: TrustRegistryStore + 'static>(
     listener_mgr: &Arc<TrustRegistryListenerManager>,
     trust_registry: &TrustRegistry,
 ) -> Result<Json<TrustRegistry>, (StatusCode, String)> {
-    set_up_and_save(store, listener_mgr, trust_registry)
+    set_up_and_save(store, listener_mgr, trust_registry, None)
         .await
         .map(Json)
         .map_err(|failure| match failure {

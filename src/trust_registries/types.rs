@@ -2,6 +2,7 @@ use super::did_manager::DidMethod;
 use super::transport::{RegistrySetup, RegistryTransportKind};
 use crate::storage::filesystem::StorableEntity;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Represents the status of a trust registry
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -84,6 +85,13 @@ pub struct TrustRegistry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mediator_did: Option<String>,
 
+    /// The did:webvh version (`versionId`) last vetted for this registry's
+    /// registry and mediator DID, by DID. A log served later is refused unless it
+    /// holds that entry, so an older or forked log is never vetted. Empty when
+    /// neither DID is a did:webvh.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vetted_did_versions: BTreeMap<String, String>,
+
     /// DID method to use for the per-registry identity (web or peer)
     #[serde(default)]
     pub did_method: DidMethod,
@@ -137,6 +145,7 @@ impl TrustRegistry {
             registry_did: None,
             mediator_url: None,
             mediator_did: None,
+            vetted_did_versions: BTreeMap::new(),
             did_method,
             connection_status: TrustRegistryConnectionStatus::Connecting,
             registry_approved: false,

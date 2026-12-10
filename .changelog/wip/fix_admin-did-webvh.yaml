@@ -14,7 +14,10 @@ changes:
         verifies the log off the request threads within 30 seconds, and refuses a log that does
         not verify or names more than 16 witnesses, a missing witness proof file, a deactivated
         DID, and a document that names another DID. A registry or mediator DID given as a DID URL
-        (with a path, query or fragment) is refused.
+        (with a path, query or fragment) is refused. The version vetted last for each did:webvh is
+        kept on the registry's record, and a log that does not hold it (an older or forked log) is
+        refused. A registry's DIDs are vetted once when it is added, and at most 4 logs are
+        verified at once.
   removed: []
   security:
     - timestamp: '2026-12-10T11:00:00Z'
@@ -31,4 +34,13 @@ changes:
         injection, path traversal in FileTransport and quadratic line-ending conversion, and p521
         to 0.14.1, fixing the advisory for a private key leak through its prehash signing APIs.
         serde is moved off the yanked 1.0.229.
+    - timestamp: '2026-12-10T15:00:00Z'
+      title: Refuse non-public IPv4 ranges and TLS-dropping redirects in egress
+      description: >-
+        The strict egress policy, used for webhooks, payment proxies, OOB invitations, DID
+        documents and other caller-supplied URLs, now also refuses the shared address space
+        100.64.0.0/10 (carrier-grade NAT and overlay networks such as Tailscale), the benchmarking
+        range 198.18.0.0/15 and the reserved 240.0.0.0/4, in every form the other blocked ranges
+        are refused in. A guarded request no longer follows a redirect from https to another
+        scheme, under any policy.
   breaking: []

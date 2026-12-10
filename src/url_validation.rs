@@ -465,6 +465,7 @@ fn is_private_or_link_local_v6(ip: std::net::Ipv6Addr) -> bool {
 ///
 /// - RFC 1918 private ranges (10/8, 172.16/12, 192.168/16)
 /// - Full IPv4 link-local (169.254/16, including metadata IPs)
+/// - The shared (100.64/10), benchmarking (198.18/15) and reserved (240/4) ranges
 /// - IPv6 unique-local (fc00::/7)
 /// - IPv6 link-local (fe80::/10)
 /// - IPv4-mapped, 6to4 and NAT64 forms of any of the above
@@ -477,14 +478,14 @@ pub fn validate_webhook_url(raw: &str) -> Result<Url, String> {
     let host = parsed.host().unwrap(); // safe: validate_url_not_cloud_metadata verified host exists
 
     let blocked = match &host {
-        Host::Ipv4(ip) => is_private_or_link_local_v4(*ip),
-        Host::Ipv6(ip) => is_private_or_link_local_v6(*ip),
+        Host::Ipv4(ip) => is_private_or_link_local_v4(*ip) || is_non_public_v4(*ip),
+        Host::Ipv6(ip) => is_private_or_link_local_v6(*ip) || embedded_ipv4(*ip).is_some_and(is_non_public_v4),
         Host::Domain(_) => false,
     };
 
     if blocked {
         return Err(format!(
-            "URL host '{}' is blocked: private and link-local addresses \
+            "URL host '{}' is blocked: private, link-local and non-public addresses \
              are not allowed as webhook or payment proxy endpoints",
             host
         ));
@@ -496,16 +497,27 @@ pub fn validate_webhook_url(raw: &str) -> Result<Url, String> {
 /// Returns `true` if the resolved `IpAddr` must be blocked for a webhook target.
 ///
 /// Combines the base block-list of [`is_blocked_resolved_ip`] (cloud metadata +
-/// loopback) with the private/link-local ranges that have no legitimate use for
+/// loopback) with the private/link-local ranges and the [non-public
+/// ranges](is_non_public_v4) that have no legitimate use for
 /// externally-reachable webhook endpoints.
 pub(crate) fn is_blocked_resolved_webhook_ip(ip: std::net::IpAddr) -> bool {
     if is_blocked_resolved_ip(ip) {
         return true;
     }
     match ip {
-        std::net::IpAddr::V4(v4) => is_private_or_link_local_v4(v4),
-        std::net::IpAddr::V6(v6) => is_private_or_link_local_v6(v6),
+        std::net::IpAddr::V4(v4) => is_private_or_link_local_v4(v4) || is_non_public_v4(v4),
+        std::net::IpAddr::V6(v6) => is_private_or_link_local_v6(v6) || embedded_ipv4(v6).is_some_and(is_non_public_v4),
     }
+}
+
+/// Returns `true` if the IPv4 address is in a range no public host is reached
+/// at: the shared address space `100.64.0.0/10` (carrier-grade NAT, and overlay
+/// networks such as Tailscale), the benchmarking range `198.18.0.0/15`, and the
+/// reserved `240.0.0.0/4`, broadcast included. Only the strict webhook policy
+/// refuses these; whether a host is local is decided without them.
+fn is_non_public_v4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    is_shared_address_space_v4(ip) || (a == 198 && (b & 0xfe) == 18) || a >= 240
 }
 
 /// DNS-aware strict SSRF validator for webhook-style outbound endpoints.
@@ -520,6 +532,7 @@ pub(crate) fn is_blocked_resolved_webhook_ip(ip: std::net::IpAddr) -> bool {
 /// - Loopback / unspecified addresses
 /// - RFC 1918 private ranges (10/8, 172.16/12, 192.168/16)
 /// - Full IPv4 link-local (169.254/16)
+/// - The shared (100.64/10), benchmarking (198.18/15) and reserved (240/4) ranges
 /// - IPv6 unique-local (fc00::/7) and link-local (fe80::/10)
 /// - IPv4-mapped, 6to4 and NAT64 forms of any of the above
 ///
@@ -631,7 +644,8 @@ fn is_shared_address_space_v4(ip: std::net::Ipv4Addr) -> bool {
 /// Returns `true` if a DID domain's `host` is likely out of a hosted mediator's
 /// reach: a [local host](is_local_host), an address in the shared address space
 /// `100.64.0.0/10`, or an mDNS `*.local` name. For DID domains only: no egress
-/// check treats the shared address space or `*.local` as local.
+/// check treats the shared address space or `*.local` as local (the strict
+/// policy refuses the shared address space as [non-public](is_non_public_v4)).
 fn is_likely_local_did_host(host: &Host<&str>) -> bool {
     is_local_host(host)
         || match host {
@@ -709,6 +723,21 @@ pub(crate) fn is_local_url(raw: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_strict_policy_refuses_shared_benchmarking_and_reserved_ipv4() {
+        for ip in ["100.64.0.1", "100.127.255.254", "198.18.0.1", "198.19.255.255", "240.0.0.1", "255.255.255.255"] {
+            let v4: std::net::Ipv4Addr = ip.parse().unwrap();
+            assert!(is_blocked_resolved_webhook_ip(v4.into()), "{ip}");
+            assert!(is_blocked_resolved_webhook_ip(v4.to_ipv6_mapped().into()), "{ip} mapped");
+            assert!(validate_webhook_url(&format!("https://{ip}/hook")).is_err(), "{ip}");
+        }
+        for ip in ["100.63.255.255", "100.128.0.1", "198.17.255.255", "198.20.0.1", "8.8.8.8"] {
+            let v4: std::net::Ipv4Addr = ip.parse().unwrap();
+            assert!(!is_blocked_resolved_webhook_ip(v4.into()), "{ip}");
+            assert!(validate_webhook_url(&format!("https://{ip}/hook")).is_ok(), "{ip}");
+        }
+    }
+
     use super::*;
 
     // ── helpers ──────────────────────────────────────────────────────────
