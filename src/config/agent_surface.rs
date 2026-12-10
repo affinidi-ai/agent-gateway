@@ -3737,7 +3737,7 @@ pub enum TrustCheckValidationError {
     TransitPointA2aProxyTarget { alias: String, target_endpoint: String },
     #[error(
         "transit point '{alias}' takes its identity from its transit token, so require_transit_token \
-         must be true and its fields must have plain names (not empty, padded or credential_type)"
+         must be true and its fields must have plain names (not empty, padded or credential_type) and no NUL characters in names or values"
     )]
     TransitPointTransitTokenIdentityInvalid { alias: String },
     #[error(
@@ -5901,7 +5901,7 @@ mod tests {
                 .validate_transit_token_identities()
                 .is_ok()
         );
-        let expected = "transit point 'partner' takes its identity from its transit token, so require_transit_token must be true and its fields must have plain names (not empty, padded or credential_type)";
+        let expected = "transit point 'partner' takes its identity from its transit token, so require_transit_token must be true and its fields must have plain names (not empty, padded or credential_type) and no NUL characters in names or values";
         assert_eq!(
             surface(false, bound)
                 .validate_transit_token_identities()

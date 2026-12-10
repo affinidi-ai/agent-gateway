@@ -806,12 +806,20 @@ impl ManagedIdentityConfig {
 
     /// Whether `fields` can name a transit token identity: at least one field,
     /// each name non-empty and free of surrounding whitespace, and none
-    /// shadowing `credential_type`, which the gateway sets itself.
+    /// shadowing `credential_type`, which the gateway sets itself. No name or
+    /// value may hold a NUL, the separator of the identity hash, so two
+    /// different field sets never hash alike.
     pub fn transit_token_fields_are_valid(fields: &std::collections::BTreeMap<String, String>) -> bool {
         !fields.is_empty()
             && fields
-                .keys()
-                .all(|name| !name.is_empty() && name.trim() == name && name != "credential_type")
+                .iter()
+                .all(|(name, value)| {
+                    !name.is_empty()
+                        && name.trim() == name
+                        && name != "credential_type"
+                        && !name.contains('\0')
+                        && !value.contains('\0')
+                })
     }
 
     /// How a caller DID derived through this mode counts in policy input.

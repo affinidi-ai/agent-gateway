@@ -2633,7 +2633,7 @@ are not told apart.
 
 A save is refused unless the Transit Point sets `require_transit_token` and `fields` has at
 least one entry, each with a plain name (not empty, not padded with whitespace, not
-`credential_type`); the same checks run on each variant's Transit Points. The mode is for a Transit Point's own `managed_identity`; a save that sets it on the
+`credential_type`) and no NUL character in a name or a value; the same checks run on each variant's Transit Points. The mode is for a Transit Point's own `managed_identity`; a save that sets it on the
 inbound, protected or external slot is refused. The identity schema and rules are not applied to
 the fixed fields. A stored Transit Point that sets the mode without `require_transit_token` (a
 file edited by hand) refuses every request with `500` instead of presenting the identity to

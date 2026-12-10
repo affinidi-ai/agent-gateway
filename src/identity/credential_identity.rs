@@ -1126,7 +1126,16 @@ mod tests {
         assert_eq!(hash.len(), 64);
         assert_eq!(hash, derived(&[("version", "1.0.0"), ("name", "Agent MCP Client")]).1);
         assert_ne!(hash, derived(&[("name", "Agent MCP Client"), ("version", "2.0.0")]).1);
-        for invalid in [&[][..], &[("credential_type", "api_key")][..], &[("", "x")][..], &[(" name", "x")][..]] {
+        assert!(transit_token_identity(&fields(&[("a", "x\0b\0y")])).is_err());
+        assert!(transit_token_identity(&fields(&[("a", "x"), ("b", "y")])).is_ok());
+        for invalid in [
+            &[][..],
+            &[("credential_type", "api_key")][..],
+            &[("", "x")][..],
+            &[(" name", "x")][..],
+            &[("a\0b", "x")][..],
+            &[("a", "x\0b")][..],
+        ] {
             assert!(
                 matches!(
                     transit_token_identity(&fields(invalid)),
