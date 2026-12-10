@@ -14,7 +14,10 @@ changes:
     - timestamp: '2026-12-07T00:00:03Z'
       title: Refuse a Transit Point whose protocol disagrees with its destination
       description: Saving a Transit Point that speaks A2A, AP2 or HTTP to a `proxy://` MCP Proxy destination is refused with a message naming the Transit Point, its protocol and the destination, in place of a runtime 422. A Transit Point with an `a2a-proxy://` destination, which a Transit Point does not forward to, is refused at save too.
-  fixed: []
+  fixed:
+    - timestamp: '2026-12-10T00:00:00Z'
+      title: Capture MCP identity fields from params._meta in the schema editor
+      description: Capturing an MCP request in the identity editor read only a top-level `_meta`, so a request carrying `params._meta.agentIdentity` captured an empty schema. It now reads `params._meta` first, as the gateway does, then the top-level `_meta`.
   removed: []
   security: []
   breaking: []

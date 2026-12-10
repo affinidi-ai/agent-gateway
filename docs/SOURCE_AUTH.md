@@ -2640,6 +2640,10 @@ file edited by hand) refuses every request with `500` instead of presenting the 
 callers that hold no token; the response is the generic `Caller identity could not be resolved`
 and the gateway log names the Transit Point and the missing setting.
 
+Before rolling back to a release without `from_transit_token`, change or remove this identity on
+every base and variant Transit Point. The earlier release cannot deserialize this mode and skips
+the entire surface, so neither its Access Point nor its Transit Points are served.
+
 ### `from_jwt_claim`
 
 Requires a `jwt_bearer` source auth method on the same surface, so the token is cryptographically
