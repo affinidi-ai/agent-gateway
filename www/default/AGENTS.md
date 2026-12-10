@@ -3306,7 +3306,7 @@ and Description, then the **Connection Method** (`trust-registry-transport-selec
 **Connection point invitation (OOB URL)**, the default, shows the required **OOB Invitation URL**;
 **Admin DID** shows **Registry DID** (`trust-registry-registry-did-input`) and **Mediator DID**
 (`trust-registry-mediator-did-input`) instead, each a two-row field that shows a long DID whole and
-takes no line breaks, and each required to be a `did:web` or `did:peer` (`isDid` in `utils/did.ts`,
+takes no line breaks, and each required to be a `did:web`, `did:webvh` or `did:peer` (`isDid` in `utils/did.ts`,
 then the method), as the gateway requires. A problem shows in
 `trust-registry-details-error`. The create request (`apiClient.createTrustRegistry`) sends only the
 fields of the chosen transport (`createTrustRegistryBody` in

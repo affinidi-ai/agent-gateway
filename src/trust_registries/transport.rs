@@ -113,6 +113,19 @@ impl RegistrySetup {
     }
 }
 
+/// The DID methods a registry or mediator DID of the admin_did transport may use: the ones
+/// the gateway resolves when it vets them.
+#[cfg(feature = "didwebvh")]
+pub(crate) const ADMIN_DID_METHODS: &str = "a did:web, did:webvh or did:peer";
+#[cfg(not(feature = "didwebvh"))]
+pub(crate) const ADMIN_DID_METHODS: &str = "a did:web or did:peer";
+
+fn is_admin_did_method(did: &str) -> bool {
+    did.starts_with("did:web:")
+        || did.starts_with("did:peer:")
+        || (cfg!(feature = "didwebvh") && did.starts_with("did:webvh:"))
+}
+
 fn required_did(
     field: &str,
     value: Option<String>,
@@ -131,8 +144,11 @@ fn required_did(
         return Err(format!("{field} must not contain whitespace or control characters"));
     }
     crate::identity::credential_identity::validate_did(&did).map_err(|e| format!("{field}: {e}"))?;
-    if !(did.starts_with("did:web:") || did.starts_with("did:peer:")) {
-        return Err(format!("{field} must be a did:web or did:peer"));
+    if did.contains(['/', '?', '#']) {
+        return Err(format!("{field} must be a DID, not a DID URL with a path, query or fragment"));
+    }
+    if !is_admin_did_method(&did) {
+        return Err(format!("{field} must be {ADMIN_DID_METHODS}"));
     }
     Ok(did)
 }
@@ -686,14 +702,80 @@ mod tests {
             Some(key.to_string()),
             Some("did:web:mediator.example".to_string()),
         );
-        assert_eq!(registry, Err("registry_did must be a did:web or did:peer".to_string()));
+        assert_eq!(registry, Err(format!("registry_did must be {ADMIN_DID_METHODS}")));
         let mediator = RegistrySetup::from_request(
             RegistryTransportKind::AdminDid,
             None,
             Some("did:peer:2.Ez6LSregistry".to_string()),
             Some(key.to_string()),
         );
-        assert_eq!(mediator, Err("mediator_did must be a did:web or did:peer".to_string()));
+        assert_eq!(mediator, Err(format!("mediator_did must be {ADMIN_DID_METHODS}")));
+        #[cfg(feature = "didwebvh")]
+        assert_eq!(ADMIN_DID_METHODS, "a did:web, did:webvh or did:peer");
+    }
+
+    #[test]
+    fn test_setup_admin_did_refuses_a_did_url() {
+        for registry in [
+            "did:webvh:QmcBJSvnNLxCApSvnkYXDwYeTt7iDT7CVyz7z3tZgP5HBe:registry.example?versionId=1-Qm",
+            "did:web:registry.example#key-1",
+            "did:web:registry.example/whois",
+        ] {
+            let setup = RegistrySetup::from_request(
+                RegistryTransportKind::AdminDid,
+                None,
+                Some(registry.to_string()),
+                Some("did:web:mediator.example".to_string()),
+            );
+            assert_eq!(
+                setup,
+                Err("registry_did must be a DID, not a DID URL with a path, query or fragment".to_string()),
+                "{registry}"
+            );
+        }
+        let mediator = RegistrySetup::from_request(
+            RegistryTransportKind::AdminDid,
+            None,
+            Some("did:web:registry.example".to_string()),
+            Some("did:web:mediator.example?service=didcomm".to_string()),
+        );
+        assert_eq!(
+            mediator,
+            Err("mediator_did must be a DID, not a DID URL with a path, query or fragment".to_string())
+        );
+    }
+
+    #[cfg(not(feature = "didwebvh"))]
+    #[test]
+    fn test_setup_admin_did_refuses_a_did_webvh_in_a_build_that_cannot_resolve_it() {
+        let did_webvh = "did:webvh:QmcBJSvnNLxCApSvnkYXDwYeTt7iDT7CVyz7z3tZgP5HBe:registry.example";
+        let setup = RegistrySetup::from_request(
+            RegistryTransportKind::AdminDid,
+            None,
+            Some(did_webvh.to_string()),
+            Some("did:web:mediator.example".to_string()),
+        );
+        assert_eq!(setup, Err("registry_did must be a did:web or did:peer".to_string()));
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[test]
+    fn test_setup_admin_did_accepts_a_did_webvh_registry_and_mediator() {
+        let registry = "did:webvh:QmcBJSvnNLxCApSvnkYXDwYeTt7iDT7CVyz7z3tZgP5HBe:registry.example";
+        let mediator = "did:webvh:QmcBJSvnNLxCApSvnkYXDwYeTt7iDT7CVyz7z3tZgP5HBe:mediator.example";
+        let setup = RegistrySetup::from_request(
+            RegistryTransportKind::AdminDid,
+            None,
+            Some(registry.to_string()),
+            Some(mediator.to_string()),
+        );
+        assert_eq!(
+            setup,
+            Ok(RegistrySetup::AdminDid {
+                registry_did: registry.to_string(),
+                mediator_did: mediator.to_string()
+            })
+        );
     }
 
     #[test]

@@ -1,0 +1,46 @@
+branch: fix/admin-did-webvh
+changes:
+  added: []
+  changed: []
+  fixed:
+    - timestamp: '2026-12-09T08:33:40Z'
+      title: Connect to a trust registry by admin DID when its mediator is a did:webvh
+      description: >-
+        An admin_did trust registry accepted only did:web and did:peer for its registry and
+        mediator DIDs, so a registry whose mediator is known only by its did:webvh could not be
+        added. Both may now be a did:webvh, in the Add Trust Registry form and the API. The
+        gateway fetches the DID's log, and its witness proofs when the log names witnesses,
+        through the same strict egress check as a did:web document, reads each up to 200 KiB,
+        verifies the log off the request threads within 30 seconds, and refuses a log that does
+        not verify or names more than 16 witnesses, a missing witness proof file, a deactivated
+        DID, and a document that names another DID. A registry or mediator DID given as a DID URL
+        (with a path, query or fragment) is refused. The version vetted last for each did:webvh is
+        kept on the registry's record, and a log that does not hold it (an older or forked log) is
+        refused. A registry's DIDs are vetted once when it is added, and at most 4 logs are
+        verified at once.
+  removed: []
+  security:
+    - timestamp: '2026-12-10T11:00:00Z'
+      title: Read a trust registry's did:web document up to 256 KiB
+      description: >-
+        When it vets an admin_did trust registry or its mediator, or resolves a did:web for a
+        trust registry connection, the gateway read the DID document whole, however large the
+        host served it. It now reads at most 256 KiB, within the short request timeout, and
+        refuses a larger document.
+    - timestamp: '2026-12-10T14:00:00Z'
+      title: Update lettre and p521 for published advisories
+      description: >-
+        lettre is updated to 0.11.26, fixing the RustSec advisories for SMTP command and header
+        injection, path traversal in FileTransport and quadratic line-ending conversion, and p521
+        to 0.14.1, fixing the advisory for a private key leak through its prehash signing APIs.
+        serde is moved off the yanked 1.0.229.
+    - timestamp: '2026-12-10T15:00:00Z'
+      title: Refuse non-public IPv4 ranges and TLS-dropping redirects in egress
+      description: >-
+        The strict egress policy, used for webhooks, payment proxies, OOB invitations, DID
+        documents and other caller-supplied URLs, now also refuses the shared address space
+        100.64.0.0/10 (carrier-grade NAT and overlay networks such as Tailscale), the benchmarking
+        range 198.18.0.0/15 and the reserved 240.0.0.0/4, in every form the other blocked ranges
+        are refused in. A guarded request no longer follows a redirect from https to another
+        scheme, under any policy.
+  breaking: []

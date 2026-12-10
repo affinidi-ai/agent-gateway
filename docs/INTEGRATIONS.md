@@ -397,8 +397,9 @@ and reject replays.
 Webhook and Slack URLs are checked with `validate_resolved_webhook_url`
 ([`src/url_validation.rs`](../src/url_validation.rs)), which resolves the host and rejects
 cloud metadata addresses, loopback and unspecified addresses, the RFC 1918 private ranges, IPv4
-and IPv6 link-local, IPv6 unique-local, and the IPv4-mapped, 6to4 and NAT64 forms of all of
-these. This is stricter than the forward legs, which allow loopback and RFC 1918 for same-host
+and IPv6 link-local, IPv6 unique-local, the shared (`100.64.0.0/10`, used by carrier-grade NAT
+and overlay networks such as Tailscale), benchmarking (`198.18.0.0/15`) and reserved
+(`240.0.0.0/4`) IPv4 ranges, and the IPv4-mapped, 6to4 and NAT64 forms of all of these. This is stricter than the forward legs, which allow loopback and RFC 1918 for same-host
 and same-network targets. A DNS failure is an error. The request is then sent through the
 shared external client ([`src/http_client.rs`](../src/http_client.rs)), which has a 30-second
 timeout and redirects disabled, so a redirect cannot lead to an internal address.

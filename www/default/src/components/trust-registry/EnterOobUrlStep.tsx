@@ -16,7 +16,8 @@ interface EnterOobUrlStepProps {
 
 /** Whether `did` is a DID of a method the gateway resolves for an admin DID registry. */
 const isResolvableDid = (did: string): boolean =>
-  isDid(did) && (did.startsWith('did:web:') || did.startsWith('did:peer:'));
+  isDid(did) &&
+  (did.startsWith('did:web:') || did.startsWith('did:webvh:') || did.startsWith('did:peer:'));
 
 /** The first problem with `details`, or `null` when they can be sent. */
 export const detailsError = (details: TrustRegistryDetails): string | null => {
@@ -28,10 +29,10 @@ export const detailsError = (details: TrustRegistryDetails): string | null => {
   }
   if (!details.registryDid) return 'Registry DID is required';
   if (!isResolvableDid(details.registryDid))
-    return 'Registry DID must be a did:web or did:peer, such as did:web:…';
+    return 'Registry DID must be a did:web, did:webvh or did:peer, such as did:web:…';
   if (!details.mediatorDid) return 'Mediator DID is required';
   if (!isResolvableDid(details.mediatorDid))
-    return 'Mediator DID must be a did:web or did:peer, such as did:web:…';
+    return 'Mediator DID must be a did:web, did:webvh or did:peer, such as did:web:…';
   return null;
 };
 
