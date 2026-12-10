@@ -2507,6 +2507,27 @@ async fn proxy_charged_request(
         if let Some(cfg) = didauth_cfg {
             channel_info!(config_id, "DID Auth request detected: {}", logged_path);
 
+            if path.ends_with("/authenticate/challenge") {
+                let client_ip = req
+                    .extensions()
+                    .get::<crate::source_auth::client_ip::ClientIp>()
+                    .map_or(addr.ip(), |client| client.0);
+                if let Some(retry_after) = state
+                    .didauth_session_store
+                    .challenge_retry_after(Some(client_ip))
+                {
+                    connection_guard
+                        .decrement()
+                        .await;
+                    return Ok((
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [(axum::http::header::RETRY_AFTER, retry_after.to_string())],
+                        "Too many challenge requests",
+                    )
+                        .into_response());
+                }
+            }
+
             // Read the request body
             let (_parts, body) = req.into_parts();
             let body_bytes = axum::body::to_bytes(body, DID_AUTH_MAX_BODY_BYTES)

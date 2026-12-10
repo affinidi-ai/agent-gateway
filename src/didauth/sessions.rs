@@ -124,6 +124,57 @@ pub struct PendingChallenge {
 
     /// When the challenge expires
     pub expires_at: chrono::DateTime<chrono::Utc>,
+
+    /// The surface the challenge was issued on; it can only be answered there.
+    pub surface_id: String,
+
+    /// The variant the challenge was issued on, `None` for the base surface.
+    pub variant_id: Option<String>,
+}
+
+/// Most pending challenges held at once, across every surface.
+pub const MAX_PENDING_CHALLENGES: usize = 10_000;
+
+/// Most pending challenges one DID holds on a surface; asking for another drops the oldest.
+pub const MAX_PENDING_CHALLENGES_PER_DID: usize = 5;
+
+/// The challenge store holds `MAX_PENDING_CHALLENGES` unexpired challenges.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ChallengeStoreFull;
+
+#[derive(Default)]
+struct PendingChallenges {
+    by_did: HashMap<String, Vec<PendingChallenge>>,
+    total: usize,
+}
+
+impl PendingChallenges {
+    fn drop_expired(
+        &mut self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) {
+        for pending in self.by_did.values_mut() {
+            pending.retain(|challenge| now <= challenge.expires_at);
+        }
+        self.by_did
+            .retain(|_, pending| !pending.is_empty());
+        self.total = self
+            .by_did
+            .values()
+            .map(Vec::len)
+            .sum();
+    }
+}
+
+fn issued_on(
+    challenge: &PendingChallenge,
+    view: &SessionView<'_>,
+) -> bool {
+    challenge.surface_id == view.surface_id
+        && challenge
+            .variant_id
+            .as_deref()
+            == view.variant_id
 }
 
 /// Session store for DID Auth with filesystem persistence
@@ -131,8 +182,22 @@ pub struct DidAuthSessionStore {
     /// Session storage (in-memory or filesystem-backed)
     storage: Box<dyn StorageBackend<DidAuthSession>>,
 
-    /// Map of challenge -> PendingChallenge (always in-memory only)
-    pending_challenges: Arc<RwLock<HashMap<String, PendingChallenge>>>,
+    /// Pending challenges by DID (always in-memory only)
+    pending_challenges: Arc<RwLock<PendingChallenges>>,
+
+    /// Limits how fast one client address asks for challenges.
+    challenge_throttle: crate::sts::throttle::TokenEndpointThrottle,
+}
+
+fn new_challenge_throttle() -> crate::sts::throttle::TokenEndpointThrottle {
+    crate::sts::throttle::TokenEndpointThrottle::per_client_ip(&crate::config::types::LoginThrottleConfig {
+        enabled: true,
+        per_ip: crate::config::types::RateLimitConfig {
+            requests: 30,
+            window_secs: 60,
+            burst: None,
+        },
+    })
 }
 
 impl DidAuthSessionStore {
@@ -140,7 +205,8 @@ impl DidAuthSessionStore {
     pub fn new() -> Self {
         Self {
             storage: in_memory_storage_with_timeout(60),
-            pending_challenges: Arc::new(RwLock::new(HashMap::new())),
+            pending_challenges: Arc::new(RwLock::new(PendingChallenges::default())),
+            challenge_throttle: new_challenge_throttle(),
         }
     }
 
@@ -206,7 +272,8 @@ impl DidAuthSessionStore {
 
         Ok(Self {
             storage,
-            pending_challenges: Arc::new(RwLock::new(HashMap::new())),
+            pending_challenges: Arc::new(RwLock::new(PendingChallenges::default())),
+            challenge_throttle: new_challenge_throttle(),
         })
     }
 
@@ -237,95 +304,131 @@ impl DidAuthSessionStore {
             );
     }
 
-    /// Create a new challenge for a DID
+    /// How long `client_ip` must wait before asking for another challenge, or `None` when it
+    /// may ask now. Counts the attempt.
+    pub fn challenge_retry_after(
+        &self,
+        client_ip: Option<std::net::IpAddr>,
+    ) -> Option<u64> {
+        self.challenge_throttle
+            .record_client_attempt(client_ip)
+    }
+
+    /// Create a new challenge for a DID on the view it will be answered on.
+    ///
+    /// A DID holds at most [`MAX_PENDING_CHALLENGES_PER_DID`] challenges on a view, the
+    /// oldest dropped first, and the store holds at most [`MAX_PENDING_CHALLENGES`]
+    /// unexpired ones.
     pub async fn create_challenge(
         &self,
         did: String,
+        view: SessionView<'_>,
         ttl_seconds: u64,
-    ) -> String {
+    ) -> Result<String, ChallengeStoreFull> {
         let challenge = uuid::Uuid::new_v4().to_string();
         let now = chrono::Utc::now();
 
         let pending = PendingChallenge {
             challenge: challenge.clone(),
-            did,
+            did: did.clone(),
             created_at: now,
             expires_at: now + chrono::Duration::seconds(ttl_seconds as i64),
+            surface_id: view.surface_id.to_string(),
+            variant_id: view
+                .variant_id
+                .map(str::to_string),
         };
 
-        self.pending_challenges
-            .write()
-            .await
-            .insert(challenge.clone(), pending);
-
-        challenge
-    }
-
-    /// Verify a challenge and consume it.
-    ///
-    /// Retained for use by tests + JSON-API callers that already know the
-    /// challenge string (`GET /v1/didauth/challenges/{id}` style). Session
-    /// minting on the surface hot path uses [`take_pending_challenge`]
-    /// instead so the client does not have to re-send the challenge in the
-    /// authenticate body (the JWS payload carries it).
-    #[allow(dead_code)]
-    pub async fn verify_challenge(
-        &self,
-        challenge: &str,
-        expected_did: &str,
-    ) -> Result<(), String> {
-        let mut challenges = self
+        let mut guard = self
             .pending_challenges
             .write()
             .await;
-
-        if let Some(pending) = challenges.remove(challenge) {
-            // Check if expired
-            if chrono::Utc::now() > pending.expires_at {
-                return Err("Challenge expired".to_string());
-            }
-
-            // Check if DID matches
-            if pending.did != expected_did {
-                return Err("DID mismatch".to_string());
-            }
-
-            Ok(())
-        } else {
-            Err("Challenge not found or already used".to_string())
+        let store = &mut *guard;
+        if store.total >= MAX_PENDING_CHALLENGES {
+            store.drop_expired(now);
         }
+        let held = store
+            .by_did
+            .entry(did.clone())
+            .or_default();
+        let oldest_on_view = held
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| issued_on(c, &view))
+            .min_by_key(|(_, c)| c.created_at)
+            .map(|(index, _)| index);
+        let on_view = held
+            .iter()
+            .filter(|c| issued_on(c, &view))
+            .count();
+        match oldest_on_view {
+            Some(oldest) if on_view >= MAX_PENDING_CHALLENGES_PER_DID => {
+                held.remove(oldest);
+                store.total -= 1;
+            }
+            _ if store.total >= MAX_PENDING_CHALLENGES => {
+                if held.is_empty() {
+                    store.by_did.remove(&did);
+                }
+                return Err(ChallengeStoreFull);
+            }
+            _ => {}
+        }
+        held.push(pending);
+        store.total += 1;
+
+        Ok(challenge)
     }
 
-    /// Consume the most recently issued pending challenge for `did`. Returns
-    /// the pending challenge on hit (removing it from the pending set) or
-    /// `None` when no challenge is pending. Newer challenges shadow older
-    /// ones — the one with the latest `created_at` wins so a client that
-    /// re-issued a challenge does not accidentally reuse a stale one. Older
-    /// pending challenges for the same DID are dropped on the same call
-    /// (single-use semantics per DID) so a caller cannot bank a pool of
-    /// challenges.
-    pub async fn take_pending_challenge(
+    /// The most recently issued challenge `did` holds on `view`, left pending. Only a
+    /// verified answer may use it up ([`Self::consume_pending_challenge`]); an unverified
+    /// request must not be able to take a challenge away from the DID's owner.
+    pub async fn peek_pending_challenge(
         &self,
         did: &str,
+        view: &SessionView<'_>,
     ) -> Option<PendingChallenge> {
-        let mut challenges = self
+        self.pending_challenges
+            .read()
+            .await
+            .by_did
+            .get(did)?
+            .iter()
+            .filter(|c| issued_on(c, view))
+            .max_by_key(|c| c.created_at)
+            .cloned()
+    }
+
+    /// Use up `challenge` once it has been answered, and with it every other challenge `did`
+    /// holds on `view`, so a caller cannot bank a pool of challenges. Returns whether it was
+    /// still pending: only one of two concurrent answers to it wins.
+    pub async fn consume_pending_challenge(
+        &self,
+        did: &str,
+        challenge: &str,
+        view: &SessionView<'_>,
+    ) -> bool {
+        let mut store = self
             .pending_challenges
             .write()
             .await;
-        let matching: Vec<String> = challenges
+        let Some(held) = store.by_did.get_mut(did) else {
+            return false;
+        };
+        if !held
             .iter()
-            .filter(|(_, p)| p.did == did)
-            .map(|(k, _)| k.clone())
-            .collect();
-        if matching.is_empty() {
-            return None;
+            .any(|c| c.challenge == challenge && issued_on(c, view))
+        {
+            return false;
         }
-        let mut pending: Vec<PendingChallenge> = matching
-            .iter()
-            .filter_map(|k| challenges.remove(k))
-            .collect();
-        pending.sort_by_key(|p| p.created_at);
-        pending.pop()
+        let before = held.len();
+        held.retain(|c| !issued_on(c, view));
+        let removed = before - held.len();
+        if held.is_empty() {
+            store.by_did.remove(did);
+        }
+        store.total -= removed;
+        true
     }
 
     /// Create a new session bound to the view it was minted on. Returns the session
@@ -415,11 +518,10 @@ impl DidAuthSessionStore {
 
         // Clean up challenges (in-memory only)
         {
-            let mut challenges = self
-                .pending_challenges
+            self.pending_challenges
                 .write()
-                .await;
-            challenges.retain(|_, challenge| now <= challenge.expires_at);
+                .await
+                .drop_expired(now);
         }
     }
 
@@ -438,7 +540,7 @@ impl DidAuthSessionStore {
         self.pending_challenges
             .read()
             .await
-            .len()
+            .total
     }
 }
 
@@ -725,83 +827,265 @@ mod tests {
         assert!(!text.contains(dashboard_token), "{text}");
     }
 
+    fn view(surface: &str) -> SessionView<'_> {
+        SessionView {
+            surface_id: surface,
+            variant_id: None,
+            tenant_id: None,
+        }
+    }
+
     #[tokio::test]
-    async fn take_pending_challenge_returns_none_when_no_challenge() {
+    async fn peek_finds_nothing_when_no_challenge_is_pending() {
         let store = DidAuthSessionStore::new();
         assert!(
             store
-                .take_pending_challenge("did:example:none")
+                .peek_pending_challenge("did:example:none", &view("s"))
                 .await
                 .is_none()
         );
     }
 
     #[tokio::test]
-    async fn take_pending_challenge_removes_challenge_after_consume() {
+    async fn peeking_leaves_the_challenge_pending() {
         let store = DidAuthSessionStore::new();
-        let did = "did:example:alice".to_string();
-        store
-            .create_challenge(did.clone(), 60)
-            .await;
+        let did = "did:example:alice";
+        let issued = store
+            .create_challenge(did.into(), view("s"), 60)
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            let peeked = store
+                .peek_pending_challenge(did, &view("s"))
+                .await
+                .unwrap();
+            assert_eq!(peeked.challenge, issued);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_challenge_is_used_up_once_by_the_first_answer() {
+        let store = DidAuthSessionStore::new();
+        let did = "did:example:alice";
+        let issued = store
+            .create_challenge(did.into(), view("s"), 60)
+            .await
+            .unwrap();
         assert!(
             store
-                .take_pending_challenge(&did)
+                .consume_pending_challenge(did, &issued, &view("s"))
+                .await
+        );
+        assert!(
+            !store
+                .consume_pending_challenge(did, &issued, &view("s"))
+                .await,
+            "a second answer to the same challenge must lose"
+        );
+        assert!(
+            store
+                .peek_pending_challenge(did, &view("s"))
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn consuming_a_challenge_drops_the_older_ones_of_that_did() {
+        let store = DidAuthSessionStore::new();
+        let did = "did:example:bob";
+        store
+            .create_challenge(did.into(), view("s"), 60)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        let newest = store
+            .create_challenge(did.into(), view("s"), 60)
+            .await
+            .unwrap();
+        let peeked = store
+            .peek_pending_challenge(did, &view("s"))
+            .await
+            .unwrap();
+        assert_eq!(peeked.challenge, newest, "the newest challenge is the one answered");
+        assert!(
+            store
+                .consume_pending_challenge(did, &newest, &view("s"))
+                .await
+        );
+        assert_eq!(
+            store
+                .pending_challenge_count()
+                .await,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn a_challenge_is_only_found_on_the_view_that_issued_it() {
+        let store = DidAuthSessionStore::new();
+        let did = "did:example:alice";
+        let issued = store
+            .create_challenge(did.into(), view("surface-a"), 60)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .peek_pending_challenge(did, &view("surface-b"))
+                .await
+                .is_none()
+        );
+        assert!(
+            !store
+                .consume_pending_challenge(did, &issued, &view("surface-b"))
+                .await
+        );
+        assert!(
+            store
+                .peek_pending_challenge(did, &view("surface-a"))
                 .await
                 .is_some()
         );
-        assert!(
-            store
-                .take_pending_challenge(&did)
-                .await
-                .is_none(),
-            "second take must find nothing"
-        );
     }
 
     #[tokio::test]
-    async fn take_pending_challenge_picks_newest_and_drops_older() {
+    async fn pending_challenges_are_scoped_by_did() {
         let store = DidAuthSessionStore::new();
-        let did = "did:example:bob".to_string();
-        let first = store
-            .create_challenge(did.clone(), 60)
-            .await;
-        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        let second = store
-            .create_challenge(did.clone(), 60)
-            .await;
-        let taken = store
-            .take_pending_challenge(&did)
+        store
+            .create_challenge("did:example:alice".to_string(), view("s"), 60)
             .await
             .unwrap();
-        assert_eq!(taken.challenge, second, "must pick the newest challenge");
-        assert_ne!(taken.challenge, first);
-        assert!(
-            store
-                .take_pending_challenge(&did)
-                .await
-                .is_none(),
-            "older challenge must be dropped on the same call"
-        );
-    }
-
-    #[tokio::test]
-    async fn take_pending_challenge_scopes_by_did() {
-        let store = DidAuthSessionStore::new();
         store
-            .create_challenge("did:example:alice".to_string(), 60)
-            .await;
-        store
-            .create_challenge("did:example:bob".to_string(), 60)
-            .await;
+            .create_challenge("did:example:bob".to_string(), view("s"), 60)
+            .await
+            .unwrap();
         let alice = store
-            .take_pending_challenge("did:example:alice")
+            .peek_pending_challenge("did:example:alice", &view("s"))
             .await
             .unwrap();
         assert_eq!(alice.did, "did:example:alice");
         let bob = store
-            .take_pending_challenge("did:example:bob")
+            .peek_pending_challenge("did:example:bob", &view("s"))
             .await
             .unwrap();
         assert_eq!(bob.did, "did:example:bob");
+    }
+
+    #[tokio::test]
+    async fn a_did_holds_a_few_challenges_and_asking_again_drops_the_oldest() {
+        let store = DidAuthSessionStore::new();
+        let did = "did:example:alice";
+        let mut issued = Vec::new();
+        for _ in 0..MAX_PENDING_CHALLENGES_PER_DID + 3 {
+            issued.push(
+                store
+                    .create_challenge(did.into(), view("s"), 60)
+                    .await
+                    .unwrap(),
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        assert_eq!(
+            store
+                .pending_challenge_count()
+                .await,
+            MAX_PENDING_CHALLENGES_PER_DID
+        );
+        let newest = issued.last().unwrap();
+        assert_eq!(
+            store
+                .peek_pending_challenge(did, &view("s"))
+                .await
+                .unwrap()
+                .challenge,
+            *newest
+        );
+    }
+
+    #[tokio::test]
+    async fn a_full_store_refuses_new_challenges_until_some_expire() {
+        let store = DidAuthSessionStore::new();
+        {
+            let mut guard = store
+                .pending_challenges
+                .write()
+                .await;
+            let now = chrono::Utc::now();
+            for index in 0..MAX_PENDING_CHALLENGES {
+                let did = format!("did:example:{index}");
+                guard.by_did.insert(
+                    did.clone(),
+                    vec![PendingChallenge {
+                        challenge: format!("c{index}"),
+                        did,
+                        created_at: now,
+                        expires_at: now + chrono::Duration::seconds(60),
+                        surface_id: "s".into(),
+                        variant_id: None,
+                    }],
+                );
+            }
+            guard.total = MAX_PENDING_CHALLENGES;
+        }
+        assert_eq!(
+            store
+                .create_challenge("did:example:new".into(), view("s"), 60)
+                .await,
+            Err(ChallengeStoreFull)
+        );
+        assert_eq!(
+            store
+                .pending_challenge_count()
+                .await,
+            MAX_PENDING_CHALLENGES
+        );
+
+        {
+            let mut guard = store
+                .pending_challenges
+                .write()
+                .await;
+            for held in guard.by_did.values_mut() {
+                held[0].expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+            }
+        }
+        assert!(
+            store
+                .create_challenge("did:example:new".into(), view("s"), 60)
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            store
+                .pending_challenge_count()
+                .await,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn one_client_address_is_limited_in_how_fast_it_asks_for_challenges() {
+        let store = DidAuthSessionStore::new();
+        let ip: Option<std::net::IpAddr> = Some("203.0.113.9".parse().unwrap());
+        let other: Option<std::net::IpAddr> = Some(
+            "203.0.113.10"
+                .parse()
+                .unwrap(),
+        );
+        let mut waits = 0;
+        for _ in 0..40 {
+            if store
+                .challenge_retry_after(ip)
+                .is_some()
+            {
+                waits += 1;
+            }
+        }
+        assert!(waits >= 1, "an address asking 40 times in a row must be made to wait");
+        assert!(
+            store
+                .challenge_retry_after(other)
+                .is_none()
+        );
     }
 }

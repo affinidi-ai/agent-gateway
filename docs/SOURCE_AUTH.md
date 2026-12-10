@@ -683,6 +683,14 @@ sequenceDiagram
 | `session_ttl_seconds` | 86400 | Capped at 86400. A session is a bearer token. Only the first caller-authentication method mints sessions, so the cap applies to the surface's first method and to each variant's own. A save that sets a value above the cap is refused; a stored value above it still loads, is named in a `WARN` at startup, and its sessions last 86400 seconds, and a save that keeps it is accepted. |
 | `allowed_algorithms` | `["EdDSA"]` | The verifier recognises `EdDSA` and `ES256`; a value outside that set is rejected at validation time |
 
+A challenge is used up only by a verified answer: a request with a bad signature leaves it pending,
+so a third party who knows a DID cannot burn that DID's sign-in. A challenge can only be answered on
+the surface and variant that issued it, and a second answer to the same challenge is refused. A DID
+holds at most 5 pending challenges per view (asking again drops the oldest), a DID is at most 2048
+bytes, the gateway holds at most 10,000 unexpired challenges (a further request gets `503` with
+`challenge_store_full` and a `Retry-After`), and one client address may ask for 30 challenges a
+minute before it gets `429` with a `Retry-After`.
+
 `IAT_SKEW_SECONDS` is 120 ([`verify.rs`](../src/didauth/verify.rs)). A JWS is rejected
 when its `iat` is more than 120 seconds in the future. The backdating allowance is
 wider, at 30 times that value.
