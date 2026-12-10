@@ -121,13 +121,9 @@ impl IdentitySelector {
     ) -> Result<IdentityResult> {
         // Compute the SHA256 hash (validates schema and extracts identity fields)
         let payload_hash = self.compute_identity_hash(payload, channel_name)?;
-        let hash = match (origin, tenant_id, channel_config_id.as_deref()) {
-            (IdentityOrigin::ExternalCaller, Some(tenant_id), Some(surface_id)) => {
-                self.tenant_caller_hash(payload_hash, tenant_id, surface_id)
-                    .await?
-            }
-            _ => payload_hash,
-        };
+        let hash = self
+            .scoped_hash(payload_hash, origin, tenant_id, channel_config_id.as_deref())
+            .await?;
 
         // Extract only the x-identity fields for storage
         let identity_fields = self.extract_identity_fields(payload);
@@ -175,29 +171,41 @@ impl IdentitySelector {
         })
     }
 
-    /// The hash a caller's payload identity is stored under on `surface_id`, a
-    /// surface of tenant `tenant_id`.
+    /// The hash an identity from a payload is stored under, for `origin` on the surface
+    /// `surface_id` of tenant `tenant_id`.
     ///
-    /// It is scoped to the tenant, so a tenant's caller cannot take the DID of the
-    /// appliance's or another tenant's agent by sending the same fields. A record
-    /// this surface's callers already hold under the bare payload hash keeps working.
-    async fn tenant_caller_hash(
+    /// A surface owned by a tenant stores its payload identities, managed and caller alike,
+    /// under a hash scoped to the tenant, so neither a caller of the appliance's or of another
+    /// tenant's surface nor an upstream answering one can take that tenant's agent DID, or
+    /// the other way round, by sending the same fields. A surface that has no tenant keeps
+    /// the bare payload hash. A record this surface already holds under the bare payload
+    /// hash, created in the same role, keeps being used by it.
+    pub async fn scoped_hash(
         &self,
         payload_hash: String,
-        tenant_id: &str,
-        surface_id: &str,
+        origin: IdentityOrigin,
+        tenant_id: Option<&str>,
+        surface_id: Option<&str>,
     ) -> Result<String> {
+        let (Some(tenant_id), Some(surface_id)) = (tenant_id, surface_id) else {
+            return Ok(payload_hash);
+        };
         let held_by_this_surface = self
             .vc_issuer
             .get_identity_store()
             .find_by_hash(&payload_hash)
             .await?
             .is_some_and(|record| {
-                record.origin == Some(IdentityOrigin::ExternalCaller)
+                record.origin == Some(origin)
                     && record
                         .channel_usage
                         .iter()
-                        .any(|usage| usage.channel_config_id == surface_id)
+                        .any(|usage| {
+                            usage.channel_config_id == surface_id
+                                && usage
+                                    .role
+                                    .is_none_or(|role| role == origin)
+                        })
             });
         Ok(if held_by_this_surface {
             payload_hash
@@ -715,5 +723,59 @@ mod tests {
         assert_eq!(caller.did, legacy.did);
         let other = identify(&fixture, IdentityOrigin::ExternalCaller, "surface-b", Some("tenant-a")).await;
         assert_ne!(other.did, legacy.did);
+    }
+    #[tokio::test]
+    async fn an_appliance_surface_caller_cannot_take_the_did_of_a_tenant_managed_agent() {
+        let fixture = fixture().await;
+        let managed = identify(&fixture, IdentityOrigin::Managed, "surface-t", Some("tenant-a")).await;
+        let caller = identify(&fixture, IdentityOrigin::ExternalCaller, "surface-g", None).await;
+        assert_ne!(managed.did, caller.did);
+    }
+
+    #[tokio::test]
+    async fn a_tenants_managed_agent_and_its_callers_share_the_tenants_identity() {
+        let fixture = fixture().await;
+        let managed = identify(&fixture, IdentityOrigin::Managed, "surface-t", Some("tenant-a")).await;
+        let caller = identify(&fixture, IdentityOrigin::ExternalCaller, "surface-u", Some("tenant-a")).await;
+        assert_eq!(managed.did, caller.did);
+    }
+
+    #[tokio::test]
+    async fn a_tenant_managed_agent_keeps_the_record_its_surface_already_held_as_its_managed_agent() {
+        let fixture = fixture().await;
+        let payload = json!({ "model": "shared" });
+        let bare = fixture
+            .selector
+            .compute_identity_hash(&payload, "name")
+            .unwrap();
+        let legacy = identify(&fixture, IdentityOrigin::Managed, "surface-t", None).await;
+        assert_eq!(legacy.hash, bare);
+        let kept = identify(&fixture, IdentityOrigin::Managed, "surface-t", Some("tenant-a")).await;
+        assert_eq!(kept.did, legacy.did);
+    }
+
+    #[tokio::test]
+    async fn a_tenant_surface_that_only_called_a_managed_record_does_not_hold_it() {
+        let fixture = fixture().await;
+        let managed = identify(&fixture, IdentityOrigin::Managed, "surface-g", None).await;
+        let poisoned = identify(&fixture, IdentityOrigin::ExternalCaller, "surface-t", None).await;
+        assert_eq!(managed.did, poisoned.did, "before the fix a caller landed on the managed record");
+        let after = identify(&fixture, IdentityOrigin::ExternalCaller, "surface-t", Some("tenant-a")).await;
+        assert_ne!(after.did, managed.did);
+        let as_managed = identify(&fixture, IdentityOrigin::Managed, "surface-t", Some("tenant-a")).await;
+        assert_ne!(as_managed.did, managed.did);
+    }
+
+    #[tokio::test]
+    async fn the_scoped_hash_is_the_bare_hash_without_a_tenant_or_a_surface() {
+        let fixture = fixture().await;
+        for (tenant, surface) in [(None, Some("s")), (Some("t"), None), (None, None)] {
+            let hash = fixture
+                .selector
+                .scoped_hash("abc".to_string(), IdentityOrigin::Managed, tenant, surface)
+                .await
+                .unwrap();
+            assert_eq!(hash, "abc");
+        }
     }
 }

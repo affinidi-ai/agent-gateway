@@ -14,22 +14,6 @@ changes:
         refused when saved, simulated or assigned. A stored policy over those limits that
         compiled before this upgrade fails closed on load (a gateway policy denies every
         request for that gateway) until it is shortened and saved again.
-    - timestamp: '2026-12-08T09:30:00Z'
-      title: Close dashboard and identity routes to tenant and scoped access tokens
-      description: >-
-        A tenant access token could read every tenant's identities, metrics and last request
-        bodies through the dashboard routes. Those routes and the identity listing now answer
-        only a dashboard session or an appliance-wide access token; a tenant token gets 404 and
-        a token scoped by required headers alone gets 403.
-    - timestamp: '2026-12-08T10:00:00Z'
-      title: Stop a tenant's caller taking another tenant's agent DID by payload identity
-      description: >-
-        A caller of a payload-identity surface could send another agent's identity fields and
-        receive that agent's DID and a gateway-signed presentation. A caller on a tenant's
-        surface now gets an identity scoped to that tenant. Callers already recorded under the
-        bare payload hash keep their DID on the surface that uses it; otherwise a tenant caller's
-        DID differs from the one it had when its fields matched another tenant's or the
-        appliance's agent.
     - timestamp: '2026-12-09T09:00:00Z'
       title: Update quick-xml and bound SAML sign-in requests against XML denial of service
       description: >-
@@ -48,4 +32,26 @@ changes:
         upgrade are not accepted afterwards, and without AG_IDENTITY_HASH_PEPPER a restart
         invalidates them. didauth_challenge_throttle in the network configuration optionally
         limits challenge requests per client address.
-  breaking: []
+  breaking:
+    - timestamp: '2026-12-08T09:30:00Z'
+      title: Refuse tenant and scoped access tokens on dashboard and identity routes
+      description: >-
+        A tenant access token could read every tenant's identities, metrics and last request
+        bodies through the dashboard routes, and a token scoped by required headers alone could
+        list and change every tenant's did:webvh identities. The dashboard routes and the
+        identity routes now answer only a dashboard session or an access token with no tenant,
+        resource pattern or required headers. A tenant or resource-scoped token gets 404 on a
+        read and 403 on a write, and a token scoped by required headers alone gets 403. A
+        tenant integration that read the dashboard or listed identities with such a token must
+        use an appliance-wide token or the management routes of its own tenant's records.
+    - timestamp: '2026-12-08T10:00:00Z'
+      title: Scope payload identities of tenant surfaces to their tenant
+      description: >-
+        A caller of a payload-identity surface could send another agent's identity fields and
+        receive that agent's DID and a gateway-signed presentation, and an upstream answering a
+        tenant surface could do the same. A tenant surface now stores its payload identities,
+        managed and caller alike, under a hash scoped to its tenant, so they no longer match
+        another tenant's or the appliance's agents. A record the surface already holds in the
+        same role keeps its DID; any other tenant surface identity whose fields matched another
+        tenant's or the appliance's agent gets a new DID the next time it is seen, which DID-keyed
+        policies and trust records will see. Surfaces with no tenant keep the shared hash.
