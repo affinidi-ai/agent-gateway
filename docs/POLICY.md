@@ -1300,10 +1300,15 @@ registry is added and each time its connection is built (`vet_admin_did_route` i
   or a `did:peer`. A `did:webvh`'s log (`did.jsonl`), and its witness proofs
   (`did-witness.json`) when the log names witnesses, are fetched through the Strict guard and
   verified before the document is used: the SCID, the hash chain, each entry's proof and the
-  witness threshold. A log that does not verify, a missing `did-witness.json` and a deactivated
-  DID are refused. A `did:webvh` is accepted only in a build with the `didwebvh` feature (on by
-  default). A `did:web` document is read up to 256 KiB, and a `did:webvh`'s log or witness proofs
-  up to 1 MiB each; a larger one is refused.
+  witness threshold. The fetch URL is built with didwebvh-rs's own host policy (public hosts only,
+  unless `AG_ALLOW_LOCAL_OOB` is set), and verification runs on a blocking thread. A log that does
+  not verify, a log naming more than 16 witnesses, a missing `did-witness.json`, a deactivated DID
+  and a document whose `id` is not the DID asked for are refused. A `did:webvh` is accepted only in
+  a build with the `didwebvh` feature (on by default). A `did:web` document is read up to 256 KiB,
+  and a `did:webvh`'s log or witness proofs up to 200 KiB each (the limit didwebvh-rs's resolver
+  applies); a larger one is refused. Resolving one DID, fetches and verification together, is
+  given 30 seconds.
+- Each DID must be a DID, not a DID URL: one with a path, query or fragment is refused.
 - The mediator's document must list a DIDComm endpoint, and every endpoint must be `http`,
   `https`, `ws` or `wss` with a host the Strict policy allows at every address it resolves to
   (`egress::vet_strict`).

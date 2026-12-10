@@ -144,6 +144,9 @@ fn required_did(
         return Err(format!("{field} must not contain whitespace or control characters"));
     }
     crate::identity::credential_identity::validate_did(&did).map_err(|e| format!("{field}: {e}"))?;
+    if did.contains(['/', '?', '#']) {
+        return Err(format!("{field} must be a DID, not a DID URL with a path, query or fragment"));
+    }
     if !is_admin_did_method(&did) {
         return Err(format!("{field} must be {ADMIN_DID_METHODS}"));
     }
@@ -707,6 +710,39 @@ mod tests {
             Some(key.to_string()),
         );
         assert_eq!(mediator, Err(format!("mediator_did must be {ADMIN_DID_METHODS}")));
+        #[cfg(feature = "didwebvh")]
+        assert_eq!(ADMIN_DID_METHODS, "a did:web, did:webvh or did:peer");
+    }
+
+    #[test]
+    fn test_setup_admin_did_refuses_a_did_url() {
+        for registry in [
+            "did:webvh:QmcBJSvnNLxCApSvnkYXDwYeTt7iDT7CVyz7z3tZgP5HBe:registry.example?versionId=1-Qm",
+            "did:web:registry.example#key-1",
+            "did:web:registry.example/whois",
+        ] {
+            let setup = RegistrySetup::from_request(
+                RegistryTransportKind::AdminDid,
+                None,
+                Some(registry.to_string()),
+                Some("did:web:mediator.example".to_string()),
+            );
+            assert_eq!(
+                setup,
+                Err("registry_did must be a DID, not a DID URL with a path, query or fragment".to_string()),
+                "{registry}"
+            );
+        }
+        let mediator = RegistrySetup::from_request(
+            RegistryTransportKind::AdminDid,
+            None,
+            Some("did:web:registry.example".to_string()),
+            Some("did:web:mediator.example?service=didcomm".to_string()),
+        );
+        assert_eq!(
+            mediator,
+            Err("mediator_did must be a DID, not a DID URL with a path, query or fragment".to_string())
+        );
     }
 
     #[cfg(not(feature = "didwebvh"))]

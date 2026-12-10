@@ -10,9 +10,11 @@ changes:
         mediator DIDs, so a registry whose mediator is known only by its did:webvh could not be
         added. Both may now be a did:webvh, in the Add Trust Registry form and the API. The
         gateway fetches the DID's log, and its witness proofs when the log names witnesses,
-        through the same strict egress check as a did:web document, reads each up to 1 MiB,
-        verifies the log, and refuses a log that does not verify, a missing witness proof file
-        or a deactivated DID.
+        through the same strict egress check as a did:web document, reads each up to 200 KiB,
+        verifies the log off the request threads within 30 seconds, and refuses a log that does
+        not verify or names more than 16 witnesses, a missing witness proof file, a deactivated
+        DID, and a document that names another DID. A registry or mediator DID given as a DID URL
+        (with a path, query or fragment) is refused.
   removed: []
   security:
     - timestamp: '2026-12-10T11:00:00Z'
