@@ -899,6 +899,30 @@ Not covered: the gRPC and HTTP+JSON bindings, which the gateway does not serve; 
 Target; push notification delivery, which the test agents do not declare; and callers the
 gateway authenticates, since the suite sends no credentials.
 
+## Transit Point protocol
+
+A Transit Point's `protocol` (`a2a`, `ap2`, `mcp` or `http`) is the protocol of its destination,
+whatever protocol its surface speaks, and one surface can hold Transit Points of different
+protocols. Agent Identity and policy input read the managed agent's request body as that protocol
+writes it: `params._meta` (or top-level `_meta`) for MCP, `message.metadata` and the identity
+extension for A2A and AP2. Workload Binding reads the transit token and the caller's credential,
+not the body. The Access Point and a Transit Point read an MCP identity through the same
+functions; an A2A identity is read by the same extension rules on each. An MCP identity schema is
+written under the identity's meta field (`properties.agentIdentity`), as the Access Point reads
+it; a schema written at the top level fails with `422` and a message saying to move it under the
+meta field.
+
+A Transit Point whose destination fixes a protocol must speak it: a `proxy://` MCP Proxy
+destination needs `mcp`. A save with another protocol is refused with `400`, naming the Transit
+Point, its protocol and the destination. A Transit Point does not forward to an A2A proxy, so a
+save with an `a2a-proxy://` destination is refused with `400` whatever its protocol. A `fabric://` or HTTP(S) destination does not reveal its
+protocol, so the configured one is trusted there and a request whose body speaks another protocol
+is refused with `422` at runtime. The check runs when a surface is saved, not when a stored one
+is loaded, so a stored mismatch is refused at its next save.
+
+Response policy input still carries the surface's protocol in `SurfaceContext.protocol`, whatever
+a Transit Point speaks.
+
 ## Target Credential Scope
 
 A Target credential (`target.auth`, or a Transit Point's `target_auth`), and any delegated

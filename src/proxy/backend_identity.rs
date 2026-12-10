@@ -607,6 +607,9 @@ pub async fn resolve_agent_identity_for_slot(
             crate::source_auth::ManagedIdentityConfig::FromMtls { .. } => "from_mtls",
             crate::source_auth::ManagedIdentityConfig::FromApiKey { .. } => "from_api_key",
             crate::source_auth::ManagedIdentityConfig::Static { .. } => "static",
+            crate::source_auth::ManagedIdentityConfig::FromTransitToken { .. } => {
+                crate::source_auth::ManagedIdentityConfig::FROM_TRANSIT_TOKEN_MODE
+            }
             crate::source_auth::ManagedIdentityConfig::FromJwtClaim { .. } => {
                 unreachable!("FromJwtClaim is resolved before the credential-derived path")
             }
@@ -1232,8 +1235,9 @@ pub fn extract_a2a_identity_from_agent_card(agent_card: &JsonValue) -> Result<Js
 /// `meta_field` is resolved by the caller from channel config
 /// (e.g. `"agentIdentity"` for requests, `"serverIdentity"` for responses).
 ///
-/// Returns the identity wrapped as `{ meta_field: payload }` to preserve
-/// the field name for downstream validation and flattening.
+/// Returns the identity payload as found under `meta_field`; use
+/// [`extract_wrapped_mcp_identity`] for the form the identity schema and rules
+/// are written against.
 pub fn extract_mcp_identity(
     json: &JsonValue,
     meta_field: &str,
@@ -1249,6 +1253,24 @@ pub fn extract_mcp_identity(
         Some(payload) => Ok(payload.clone()),
         None => Err(IdentityExtractionError::MetaFieldNotFound(meta_field.to_string())),
     }
+}
+
+/// The identity of an MCP request, wrapped under `meta_field` the way the
+/// identity schema and rules are written (`{ meta_field: payload }`). The
+/// Access Point and a Transit Point both read the caller's identity here.
+pub fn extract_wrapped_mcp_identity(
+    json: &JsonValue,
+    meta_field: &str,
+) -> Result<JsonValue, IdentityExtractionError> {
+    extract_mcp_identity(json, meta_field).map(|payload| wrap_mcp_identity(payload, meta_field))
+}
+
+/// Wrap an identity payload read from `_meta` as `{ meta_field: payload }`.
+pub fn wrap_mcp_identity(
+    payload: JsonValue,
+    meta_field: &str,
+) -> JsonValue {
+    serde_json::json!({ meta_field: payload })
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
@@ -2576,5 +2598,30 @@ mod tests {
         });
         let err = extract_mcp_identity(&json, "somethingElse").unwrap_err();
         assert!(matches!(err, IdentityExtractionError::MetaFieldNotFound(ref f) if f == "somethingElse"));
+    }
+
+    #[test]
+    fn wrapped_mcp_identity_is_keyed_by_the_meta_field() {
+        let json = json!({ "_meta": { "agentIdentity": { "name": "agent" } } });
+        assert_eq!(
+            extract_wrapped_mcp_identity(&json, "agentIdentity").unwrap(),
+            json!({ "agentIdentity": { "name": "agent" } })
+        );
+    }
+
+    #[test]
+    fn wrapped_mcp_identity_reads_params_meta_like_top_level_meta() {
+        let json = json!({ "params": { "_meta": { "agentIdentity": { "name": "agent" } } } });
+        assert_eq!(
+            extract_wrapped_mcp_identity(&json, "agentIdentity").unwrap(),
+            json!({ "agentIdentity": { "name": "agent" } })
+        );
+    }
+
+    #[test]
+    fn wrapped_mcp_identity_without_the_field_is_refused() {
+        let json = json!({ "_meta": { "other": {} } });
+        let err = extract_wrapped_mcp_identity(&json, "agentIdentity").unwrap_err();
+        assert!(matches!(err, IdentityExtractionError::MetaFieldNotFound(ref f) if f == "agentIdentity"));
     }
 }

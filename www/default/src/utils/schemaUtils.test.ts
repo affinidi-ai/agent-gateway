@@ -54,6 +54,29 @@ describe('extractAgentIdentitySchema', () => {
     );
   });
 
+  it('reads the MCP identity from params._meta, and prefers it over a top-level _meta', () => {
+    const capture = (payload: object) =>
+      JSON.parse(extractAgentIdentitySchema(payload, 'agentIdentity', 'mcp'));
+
+    const canonical = capture({
+      jsonrpc: '2.0',
+      method: 'tools/call',
+      params: { _meta: { agentIdentity: { softwareInfo: { name: 'canonical' } } } },
+    });
+    expect(canonical.properties.agentIdentity.properties.softwareInfo.properties.name.type).toBe(
+      'string'
+    );
+
+    const both = capture({
+      jsonrpc: '2.0',
+      method: 'tools/call',
+      _meta: { agentIdentity: { legacyOnly: 'x' } },
+      params: { _meta: { agentIdentity: { softwareInfo: { name: 'canonical' } } } },
+    });
+    expect(both.properties.agentIdentity.properties.softwareInfo).toBeDefined();
+    expect(both.properties.agentIdentity.properties.legacyOnly).toBeUndefined();
+  });
+
   describe('protocol auto-detection (no protocol argument)', () => {
     // `CaptureSchemaModal` declares `protocol` as optional, so these payloads
     // reach the detector rather than being labelled by the caller.
@@ -158,10 +181,9 @@ describe('extractAgentIdentitySchema', () => {
       );
 
       // The meta-field wrapper is applied only for MCP, so its presence is the
-      // proof of classification. The extractor itself reads only the legacy
-      // top-level `_meta`, so the wrapped schema is empty, but the payload is
-      // not mislabelled as A2A (which would produce an unwrapped schema).
-      expect(schema.properties.serverIdentity).toBeDefined();
+      // proof of classification: the payload is not mislabelled as A2A (which
+      // would produce an unwrapped schema).
+      expect(schema.properties.serverIdentity.properties.softwareInfo).toBeDefined();
       expect(schema.properties.softwareInfo).toBeUndefined();
     });
 

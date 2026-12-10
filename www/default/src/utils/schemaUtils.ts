@@ -184,12 +184,15 @@ const extractIdentityFromJsonRpcProtocol = (
 };
 
 /**
- * Extract identity data from MCP protocol payload
- * MCP uses _meta field for metadata
+ * Extract identity data from MCP protocol payload.
+ * MCP carries its metadata in `params._meta`, and legacy payloads carry it in a
+ * top-level `_meta`; the gateway reads `params._meta` first.
  */
 const extractIdentityFromMcp = (payload: any, fieldName: string): any => {
-  if (payload._meta && typeof payload._meta === 'object') {
-    return payload._meta[fieldName] || null;
+  for (const meta of [payload.params?._meta, payload._meta]) {
+    if (meta && typeof meta === 'object' && meta[fieldName]) {
+      return meta[fieldName];
+    }
   }
   return null;
 };

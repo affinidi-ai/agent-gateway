@@ -766,6 +766,15 @@ pub enum ManagedIdentityConfig {
         did: String,
     },
 
+    /// Present a fixed identity, configured on a Transit Point, to every
+    /// caller that holds the Transit Point's transit token. The gateway mints
+    /// the managed agent's DID from these fields, so the same fields always
+    /// give the same DID, and the request payload is never read.
+    FromTransitToken {
+        /// The identity fields the managed agent presents. Never empty.
+        fields: std::collections::BTreeMap<String, String>,
+    },
+
     /// Derive the agent identity from a validated inbound JWT claim — e.g. a
     /// Microsoft Entra Agent ID `oid`. **Request-bound**: unlike `FromMtls` /
     /// `FromApiKey` (which read a stored credential and are independent of
@@ -791,6 +800,28 @@ pub enum ManagedIdentityConfig {
 }
 
 impl ManagedIdentityConfig {
+    /// The mode name `FromTransitToken` carries in logs, metrics and the
+    /// compatibility view.
+    pub const FROM_TRANSIT_TOKEN_MODE: &'static str = "from_transit_token";
+
+    /// Whether `fields` can name a transit token identity: at least one field,
+    /// each name non-empty and free of surrounding whitespace, and none
+    /// shadowing `credential_type`, which the gateway sets itself. No name or
+    /// value may hold a NUL, the separator of the identity hash, so two
+    /// different field sets never hash alike.
+    pub fn transit_token_fields_are_valid(fields: &std::collections::BTreeMap<String, String>) -> bool {
+        !fields.is_empty()
+            && fields
+                .iter()
+                .all(|(name, value)| {
+                    !name.is_empty()
+                        && name.trim() == name
+                        && name != "credential_type"
+                        && !name.contains('\0')
+                        && !value.contains('\0')
+                })
+    }
+
     /// How a caller DID derived through this mode counts in policy input.
     /// Only `FromJwtClaim` binds the DID to the credential authenticated on
     /// the request; every other mode reads stored configuration or the
@@ -798,9 +829,11 @@ impl ManagedIdentityConfig {
     pub fn caller_verification(&self) -> crate::surface_context::IdentityVerification {
         match self {
             Self::FromJwtClaim { .. } => crate::surface_context::IdentityVerification::SourceAuth,
-            Self::PayloadExtraction(_) | Self::FromApiKey { .. } | Self::FromMtls { .. } | Self::Static { .. } => {
-                crate::surface_context::IdentityVerification::Unverified
-            }
+            Self::PayloadExtraction(_)
+            | Self::FromApiKey { .. }
+            | Self::FromMtls { .. }
+            | Self::Static { .. }
+            | Self::FromTransitToken { .. } => crate::surface_context::IdentityVerification::Unverified,
         }
     }
 
