@@ -3019,6 +3019,24 @@ fn mcp_response_result_matches_named_mcp_server(
     );
 }
 
+#[then(expr = "the response says {string}")]
+fn response_says(
+    world: &mut SurfaceWorld,
+    expected: String,
+) {
+    let text = get_response_body_value(world).to_string();
+    assert!(text.contains(&expected), "response {text:?} does not contain {expected:?}");
+}
+
+#[then(expr = "the response does not say {string}")]
+fn response_does_not_say(
+    world: &mut SurfaceWorld,
+    unexpected: String,
+) {
+    let text = get_response_body_value(world).to_string();
+    assert!(!text.contains(&unexpected), "response {text:?} contains {unexpected:?}");
+}
+
 #[then(expr = "the MCP response is a JSON-RPC error with code {int}")]
 fn mcp_response_is_jsonrpc_error(
     world: &mut SurfaceWorld,

@@ -42,7 +42,7 @@ pub use errors::error_codes;
 pub use handler::{
     build_tools_call_policy_denied_response, fail_closed_tools_list, handle_mcp_request, inject_mcp_metadata,
     is_mcp_request, is_tools_call_request, is_tools_list_request, json_rpc_request_id, policy_refusal_answer,
-    policy_refusal_message,
+    policy_refusal_message, policy_refusal_response,
 };
 #[cfg(feature = "didwebvh")]
 pub use identity::inject_didwebvh_identity_mcp;

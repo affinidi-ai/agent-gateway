@@ -2,6 +2,7 @@
 //! and the `forward-response` that tells the sending gateway.
 
 use super::{MessageType, ProcessingResult, axum_response_to_forward_result};
+use crate::policies::{APPLIANCE_POLICY_REFUSAL, GATEWAY_POLICY_REFUSAL, SURFACE_POLICY_REFUSAL};
 use crate::proxy::upstream_body::UpstreamBodyError;
 
 #[derive(Debug, thiserror::Error)]
@@ -53,8 +54,8 @@ impl ForwardRefusal {
         let response_body = match self {
             Self::UnregisteredSender => forbidden("Sender is not a registered gateway"),
             Self::ChannelNotExposed => forbidden("Channel is not exposed to sender"),
-            Self::AppliancePolicyDenied => forbidden(APPLIANCE_POLICY_DENIED),
-            Self::GatewayPolicyDenied | Self::GatewayPolicyError => forbidden(GATEWAY_POLICY_DENIED),
+            Self::AppliancePolicyDenied => forbidden(APPLIANCE_POLICY_REFUSAL),
+            Self::GatewayPolicyDenied | Self::GatewayPolicyError => forbidden(GATEWAY_POLICY_REFUSAL),
             Self::SurfacePolicyDenied { reason } => build_surface_policy_denied_forward_body(reason.as_deref()),
             Self::SurfacePolicyError => build_surface_policy_denied_forward_body(None),
             Self::PresentationRefused => {
@@ -85,10 +86,10 @@ impl ForwardRefusal {
         request_body: &[u8],
     ) -> Option<serde_json::Value> {
         let (prefix, reason) = match self {
-            Self::AppliancePolicyDenied => (APPLIANCE_POLICY_DENIED, None),
-            Self::GatewayPolicyDenied | Self::GatewayPolicyError => (GATEWAY_POLICY_DENIED, None),
-            Self::SurfacePolicyDenied { reason } => (SURFACE_POLICY_DENIED, reason.as_deref()),
-            Self::SurfacePolicyError => (SURFACE_POLICY_DENIED, None),
+            Self::AppliancePolicyDenied => (APPLIANCE_POLICY_REFUSAL, None),
+            Self::GatewayPolicyDenied | Self::GatewayPolicyError => (GATEWAY_POLICY_REFUSAL, None),
+            Self::SurfacePolicyDenied { reason } => (SURFACE_POLICY_REFUSAL, reason.as_deref()),
+            Self::SurfacePolicyError => (SURFACE_POLICY_REFUSAL, None),
             Self::UnregisteredSender | Self::ChannelNotExposed | Self::PresentationRefused | Self::TargetBody(_) => {
                 return None;
             }
@@ -126,10 +127,6 @@ pub(super) fn mcp_error_forward_body(
     response
 }
 
-const APPLIANCE_POLICY_DENIED: &str = "Request blocked by appliance-wide policy";
-const GATEWAY_POLICY_DENIED: &str = "Request blocked by gateway policy";
-const SURFACE_POLICY_DENIED: &str = "Agent trust policy denied the request";
-
 fn forbidden(message: &str) -> serde_json::Value {
     serde_json::json!({
         "status": 403,
@@ -141,7 +138,7 @@ fn forbidden(message: &str) -> serde_json::Value {
 /// The `403` a surface policy refusal answers outside an MCP JSON-RPC request,
 /// with the policy's `deny_reason` after the message.
 fn build_surface_policy_denied_forward_body(deny_reason: Option<&str>) -> serde_json::Value {
-    let message = crate::mcp::policy_refusal_message(SURFACE_POLICY_DENIED, deny_reason);
+    let message = crate::mcp::policy_refusal_message(SURFACE_POLICY_REFUSAL, deny_reason);
     let body = serde_json::json!({
         "error": "Forbidden",
         "message": message,

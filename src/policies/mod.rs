@@ -29,6 +29,16 @@ pub const GATEWAY_POLICY_PACKAGE: &str = "gateway.policy";
 /// `surface.policy` — there is no `channel.policy` query fallback.
 pub const SURFACE_POLICY_PACKAGE: &str = "surface.policy";
 
+/// What a caller is told when an appliance-wide policy, of the gateway or the Agent Surface plane,
+/// refuses its request.
+pub const APPLIANCE_POLICY_REFUSAL: &str = "Request blocked by appliance-wide policy";
+
+/// What a caller is told when the gateway's own gateway policy refuses its request.
+pub const GATEWAY_POLICY_REFUSAL: &str = "Request blocked by gateway policy";
+
+/// What a caller is told when an Access Point or surface policy refuses its request.
+pub const SURFACE_POLICY_REFUSAL: &str = "Agent trust policy denied the request";
+
 /// Legacy Rego package that agent-surface policies declared before the
 /// `channel.policy` → `surface.policy` rename. Retained only so the startup
 /// storage migration ([`migrate_legacy_surface_package`]) can recognise and

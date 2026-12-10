@@ -145,7 +145,10 @@ Feature: Routing through a proxy:// MCP target
   Scenario: A gateway caller rule refuses a 2026-07-28 tool call on a proxy:// MCP target from a caller without a verified identity
     Given an appliance-wide gateway policy "BDD appliance-wide caller rule" has a caller rule that refuses a caller without a verified identity
     When the caller invokes the MCP tool "get_weather" for city "Paris" using protocol version "2026-07-28"
-    Then the response status is 403
+    Then the response status is 200
+    And the MCP response is a JSON-RPC error with code -32001
+    And the response says "Tool 'get_weather' is not allowed by policy"
+    And the response does not say "caller identity not proven"
     And REST API "bravo" was not called
 
   Scenario: A gateway caller rule does not judge a tool call of an MCP session revision on a proxy:// MCP target
