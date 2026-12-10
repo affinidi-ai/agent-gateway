@@ -8187,12 +8187,32 @@ async fn process_charged_forward_request(
                             if let Some(did) =
                                 identity_ext.get("did").and_then(|d| d.as_str())
                             {
-                                agent_identity = Some(did.to_string());
-                                channel_info!(
-                                    config_id,
-                                    "GW2: Agent identity from DID: {}",
-                                    did
-                                );
+                                let may_assert = match (
+                                    surface.tenant_id.as_deref(),
+                                    surface.config_id(),
+                                    GLOBAL_VC_ISSUER.get(),
+                                ) {
+                                    (None, _, _) => true,
+                                    (Some(tenant_id), Some(surface_id), Some(issuer)) => {
+                                        issuer
+                                            .tenant_surface_may_assert_did(did, tenant_id, surface_id)
+                                            .await
+                                    }
+                                    _ => false,
+                                };
+                                if may_assert {
+                                    agent_identity = Some(did.to_string());
+                                    channel_info!(
+                                        config_id,
+                                        "GW2: Agent identity from DID: {}",
+                                        did
+                                    );
+                                } else {
+                                    channel_warn!(
+                                        config_id,
+                                        "GW2: Ignoring an asserted agent DID this tenant surface does not use as its managed agent"
+                                    );
+                                }
                             } else {
                                 // Agent sent raw payload - compute identity using IdentitySelector
                                 if let Some(ref selector) = identity_selector {

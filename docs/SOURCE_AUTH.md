@@ -2715,8 +2715,16 @@ identity read from an upstream response) is stored under
 surface, or to an appliance-global one, are a different identity, and never take that agent's DID
 or its gateway-signed presentation. Surfaces of one tenant share the identity, and a surface with no
 tenant keeps the bare payload hash, which is what lets an Entra header-metadata caller and an A2A
-Proxy resolve to one DID. A record a surface already holds under the bare payload hash, created in
-the same role (managed or caller), keeps being used by that surface. Within one tenant, or among
+Proxy resolve to one DID. This covers every place a payload names an identity: a caller's, an
+upstream response's, the identity extension a Transit Point sends outbound, and the Entra identity
+of an A2A Proxy. A record a surface already holds under the bare payload hash keeps being used by a
+tenant surface only when it was created in the same role (or before roles were recorded), the
+surface already uses it in that role, and every other surface that uses it belongs to the same
+tenant; a record also used by a surface of another tenant or of the appliance, or one the gateway
+cannot check, is not kept, so the surface gets a new identity scoped to its tenant. An upstream
+answering a tenant surface over Fabric can name a DID of its own in the identity extension only
+when that surface already uses the DID as its managed agent on the same terms; any other DID is
+ignored and the response carries no agent presentation. Within one tenant, or among
 appliance-global surfaces, a caller can still claim another caller's fields: a payload identity
 proves nothing about who sent it, which is why it is marked `Unverified`.
 

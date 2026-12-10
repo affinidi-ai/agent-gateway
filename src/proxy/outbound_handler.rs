@@ -2358,6 +2358,23 @@ async fn step_resolve_agent_identity(
                 )))
             })?;
 
+        let hash = selector
+            .scoped_hash(
+                hash,
+                crate::identity::IdentityOrigin::Managed,
+                ctx.surface
+                    .tenant_id
+                    .as_deref(),
+                ctx.surface.config_id(),
+            )
+            .await
+            .map_err(|e| {
+                OutboundPipelineError::IdentityResolutionFailed(IdentityResolutionFailure::ServiceUnavailable(format!(
+                    "DID creation/lookup failed: {}",
+                    e
+                )))
+            })?;
+
         let identity_fields = selector.extract_identity_fields(&raw_payload);
 
         let vc_issuer = selector.get_vc_issuer();
@@ -2413,13 +2430,28 @@ async fn step_resolve_agent_identity(
         )));
     }
 
-    let hash = crate::identity::compute_canonical_identity_hash(&identity_fields);
-
     let Some(ref vc_issuer) = state.vc_issuer else {
         return Err(OutboundPipelineError::IdentityResolutionFailed(IdentityResolutionFailure::ServiceUnavailable(
             "Identity management is enabled but VCIssuer is not configured".to_string(),
         )));
     };
+
+    let hash = vc_issuer
+        .scoped_payload_hash(
+            crate::identity::compute_canonical_identity_hash(&identity_fields),
+            crate::identity::IdentityOrigin::Managed,
+            ctx.surface
+                .tenant_id
+                .as_deref(),
+            ctx.surface.config_id(),
+        )
+        .await
+        .map_err(|e| {
+            OutboundPipelineError::IdentityResolutionFailed(IdentityResolutionFailure::ServiceUnavailable(format!(
+                "DID creation/lookup failed: {}",
+                e
+            )))
+        })?;
 
     let response = vc_issuer
         .issue_or_get_managed_credential(
@@ -14991,6 +15023,69 @@ mod tests {
                 );
             }
             ProtectedAgentIdentity::Anonymous => panic!("expected Managed identity, got Anonymous"),
+        }
+    }
+
+    async fn mapped_header_identity_did(
+        vc_issuer: &Arc<crate::identity::VCIssuer>,
+        tenant_id: Option<&str>,
+        with_selector: bool,
+    ) -> String {
+        let mut state = test_outbound_state();
+        state.vc_issuer = Some(vc_issuer.clone());
+        let schema = crate::config::header_metadata_mapping::copilot_header_metadata_identity_schema();
+        let selector = crate::identity::IdentitySelector::new(&schema, vc_issuer.clone()).unwrap();
+        let mut ctx = test_pipeline_context();
+        let mut surface = (*ctx.surface).clone();
+        if let Some(tenant_id) = tenant_id {
+            surface.surface_id = format!("surface-of-{tenant_id}");
+        }
+        surface.tenant_id = tenant_id.map(str::to_string);
+        ctx.surface = surface.into();
+        ctx.protocol = Some(ChannelProtocol::A2a);
+        ctx.virtual_channel
+            .header_metadata_mapping = Some(test_header_metadata_mapping(true));
+        ctx.virtual_channel
+            .managed_identity = Some(crate::source_auth::ManagedIdentityConfig::PayloadExtraction(
+            crate::source_auth::models::PayloadExtractionConfig {
+                extension_uri: Some(
+                    crate::config::header_metadata_mapping::DEFAULT_HEADER_METADATA_EXTENSION_URI.to_string(),
+                ),
+                meta_field: "agentIdentity".to_string(),
+                fields: Vec::new(),
+                json_schema: Some(schema),
+                extension_rules: None,
+                strip_raw_meta: false,
+            },
+        ));
+        ctx.identity_selector = with_selector.then(|| Arc::new(selector));
+        ctx.body_bytes = Some(a2a_message_body(json!({})));
+        ctx.original_headers
+            .insert("x-ms-entra-agent-id", HeaderValue::from_static("agent-123"));
+        ctx.original_headers
+            .insert("x-ms-client-tenant-id", HeaderValue::from_static("tenant-456"));
+        step_map_transit_point_header_metadata(&state, &mut ctx)
+            .await
+            .unwrap();
+        step_resolve_agent_identity(&state, &mut ctx)
+            .await
+            .unwrap();
+        match ctx.resolved_identity {
+            ProtectedAgentIdentity::Managed { did, .. } => did,
+            ProtectedAgentIdentity::Anonymous => panic!("expected Managed identity, got Anonymous"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tenant_transit_point_does_not_take_the_did_of_an_appliance_agent_with_the_same_fields() {
+        for with_selector in [true, false] {
+            let (vc_issuer, _temp_dir) = crate::identity::test_helpers::test_vc_issuer().await;
+            let vc_issuer = Arc::new(vc_issuer);
+            let appliance = mapped_header_identity_did(&vc_issuer, None, with_selector).await;
+            let tenant = mapped_header_identity_did(&vc_issuer, Some("tenant-a"), with_selector).await;
+            assert_ne!(tenant, appliance, "selector: {with_selector}");
+            assert_eq!(mapped_header_identity_did(&vc_issuer, Some("tenant-a"), with_selector).await, tenant);
+            assert_eq!(mapped_header_identity_did(&vc_issuer, None, with_selector).await, appliance);
         }
     }
 
