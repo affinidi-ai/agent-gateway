@@ -10,7 +10,11 @@ changes:
         every proof eddsa-rdfc-2022 and every token EdDSA. The key is published in the
         gateway's did:webvh as {did}#key-3 and in the JWKS as an AKP JWK. Credentials carry
         mldsa87-jcs-2024 proofs and tokens alg ML-DSA-87 with that kid, as a trust agent's
-        ML-DSA-87 key signs them. Agent presentations keep their Ed25519 holder proof.
+        ML-DSA-87 key signs them. Agent presentations keep their Ed25519 holder proof. A stored
+        ML-DSA-87 key stays in the JWKS after a switch to ed25519, so tokens it signed before
+        still verify. Check your peers first: gateways before this release, and relying parties
+        that do not verify mldsa87-jcs-2024 or ML-DSA-87 tokens, cannot verify what a new
+        gateway signs; set did.signing_key_algorithm to ed25519 to stay classical.
   changed: []
   fixed: []
   removed: []

@@ -43,7 +43,8 @@ code path; ML-DSA-87 signatures (below) are made in the gateway process too.
   credential's `@context`, and the JCS credential; `proofValue` base58btc), and tokens
   (agent identity credentials, STS access tokens, ID-JAGs, the Fabric issuer attestation) name
   `alg: ML-DSA-87` with `kid` `{did}#key-3`, the same values a trust agent's ML-DSA-87 key gives.
-  The JWKS publishes the key as an `AKP` JWK beside the Ed25519 one. Signing is done in the
+  The JWKS publishes the key as an `AKP` JWK beside the Ed25519 one, and keeps publishing a stored
+  ML-DSA-87 key after a switch to `ed25519`, so tokens it signed before still verify. Signing is done in the
   gateway with `affinidi-data-integrity` (`mldsa87-jcs-2024` named explicitly) and
   `affinidi-crypto`, since the released `vta-signing` has no ML-DSA. A peer gateway verifies
   them only from the release that verifies `mldsa87-jcs-2024` and ML-DSA-87 tokens; against an

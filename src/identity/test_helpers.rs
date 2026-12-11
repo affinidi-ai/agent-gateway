@@ -531,6 +531,7 @@ async fn signed_agent_presentation_about(
     };
     let config = Arc::new(RwLock::new(crate::identity::VCIssuerConfig {
         ml_dsa_87_key: None,
+        published_ml_dsa_87_key: None,
         storage_path: Default::default(),
         proxy_did: issuer_did.clone(),
         signing_key,

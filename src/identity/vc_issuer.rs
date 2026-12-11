@@ -317,6 +317,10 @@ pub struct VCIssuerConfig {
     /// The ML-DSA-87 key the gateway signs with in place of `signing_key`, when chosen
     pub ml_dsa_87_key: Option<Arc<crate::vta::local::MlDsa87Key>>,
 
+    /// The ML-DSA-87 key stored with the gateway identity, published for verifiers whichever
+    /// key signs, so tokens it signed before a switch to Ed25519 still verify
+    pub published_ml_dsa_87_key: Option<Arc<crate::vta::local::MlDsa87Key>>,
+
     /// Storage path for keys and DIDs
     pub storage_path: PathBuf,
 }
@@ -1002,7 +1006,7 @@ impl VCIssuer {
                 .or_insert_with(|| json!("key-1"));
         }
         let mut keys = vec![jwk];
-        if let Some(ml_dsa_87) = &config.ml_dsa_87_key {
+        if let Some(ml_dsa_87) = &config.published_ml_dsa_87_key {
             keys.push(ml_dsa_87.public_jwk(&config.ml_dsa_87_method()));
         }
         Ok(json!({ "keys": keys }))
@@ -1095,7 +1099,7 @@ impl VCIssuer {
                 &p256_key_id,
                 p256_public_jwk,
             )?;
-            if let Some(ml_dsa_87) = &config.ml_dsa_87_key {
+            if let Some(ml_dsa_87) = &config.published_ml_dsa_87_key {
                 publish_ml_dsa_87_key(&mut document, &config.proxy_did, ml_dsa_87)?;
             }
             Ok(document)
@@ -1767,11 +1771,13 @@ impl VCIssuer {
         {
             return Ok(None);
         }
-        let ml_dsa_87_key = chosen_ml_dsa_87_key(stored_ml_dsa_87_key(&saved)?, algorithm);
+        let published_ml_dsa_87_key = stored_ml_dsa_87_key(&saved)?;
+        let ml_dsa_87_key = chosen_ml_dsa_87_key(published_ml_dsa_87_key.clone(), algorithm);
         Ok(Some(VCIssuerConfig {
             proxy_did: saved.proxy_did,
             signing_key: serde_json::from_value(saved.signing_key)?,
             ml_dsa_87_key,
+            published_ml_dsa_87_key,
             storage_path: storage_path.to_path_buf(),
         }))
     }
@@ -1938,7 +1944,8 @@ impl VCIssuer {
         Ok(VCIssuerConfig {
             proxy_did,
             signing_key: key,
-            ml_dsa_87_key: chosen_ml_dsa_87_key(stored_ml_dsa_87, algorithm),
+            ml_dsa_87_key: chosen_ml_dsa_87_key(stored_ml_dsa_87.clone(), algorithm),
+            published_ml_dsa_87_key: stored_ml_dsa_87,
             storage_path,
         })
     }
@@ -5999,6 +6006,10 @@ mod tests {
             .ml_dsa_87_key
             .clone()
             .expect("minted");
+        let issued_before_the_switch = first
+            .sign_jwt_with_gateway_key(&json!({"sub": "s"}))
+            .await
+            .unwrap();
         drop(first);
 
         let again = ml_dsa_87_issuer(temp_dir.path(), None).await;
@@ -6019,23 +6030,33 @@ mod tests {
             .sign_jwt_with_gateway_key(&json!({"sub": "s"}))
             .await
             .unwrap();
-        let header: serde_json::Value = serde_json::from_slice(
-            &base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, jwt.split('.').next().unwrap())
+        let header_of = |jwt: &str| -> serde_json::Value {
+            serde_json::from_slice(
+                &base64::Engine::decode(
+                    &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                    jwt.split('.').next().unwrap(),
+                )
                 .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(header["alg"], "EdDSA");
-        assert_eq!(
-            ed25519
-                .signing_public_jwks()
-                .await
-                .unwrap()["keys"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1,
-            "only the Ed25519 key is published while it signs"
-        );
+            )
+            .unwrap()
+        };
+        assert_eq!(header_of(&jwt)["alg"], "EdDSA");
+
+        let jwks = ed25519
+            .signing_public_jwks()
+            .await
+            .unwrap();
+        let kid = header_of(&issued_before_the_switch)["kid"].clone();
+        let published = jwks["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|jwk| jwk["kid"] == kid)
+            .cloned()
+            .unwrap_or_else(|| panic!("the stored ML-DSA-87 key stays published after the switch: {jwks}"));
+        let public = crate::jwt_bearer::ml_dsa::public_key_of(&serde_json::from_value(published).unwrap()).unwrap();
+        crate::jwt_bearer::ml_dsa::verify_compact(&issued_before_the_switch, &public)
+            .expect("a token issued before the switch still verifies against the JWKS");
     }
 
     #[tokio::test]

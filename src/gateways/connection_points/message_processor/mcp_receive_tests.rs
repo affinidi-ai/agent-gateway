@@ -1419,6 +1419,7 @@ async fn fabric_consent_flow() {
     let holder_did = peer(&holder_key);
     let signing_config = Arc::new(tokio::sync::RwLock::new(crate::identity::VCIssuerConfig {
         ml_dsa_87_key: None,
+        published_ml_dsa_87_key: None,
         storage_path: Default::default(),
         proxy_did: sender_did.clone(),
         signing_key: sender_key,
