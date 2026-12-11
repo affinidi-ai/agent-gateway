@@ -995,7 +995,8 @@ impl VCIssuer {
     }
 
     /// Whether a surface of some tenant already uses the record stored under `payload_hash`. A
-    /// record the issuer cannot check counts as used, so the appliance never takes it.
+    /// surface that cannot be read does not count, so a failed read never changes the identity an
+    /// appliance surface already has.
     async fn tenant_surface_uses_record(
         &self,
         payload_hash: &str,
@@ -1014,7 +1015,7 @@ impl VCIssuer {
             return Ok(false);
         }
         let Some(surfaces) = self.surface_store() else {
-            return Ok(true);
+            return Ok(false);
         };
         for usage in &record.channel_usage {
             match surfaces
@@ -1023,7 +1024,9 @@ impl VCIssuer {
             {
                 Ok(Some(surface)) if surface.tenant_id.is_some() => return Ok(true),
                 Ok(_) => {}
-                Err(_) => return Ok(true),
+                Err(error) => {
+                    tracing::warn!(%error, "Could not read a surface that uses a payload identity record");
+                }
             }
         }
         Ok(false)
