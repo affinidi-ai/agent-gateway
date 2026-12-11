@@ -115,11 +115,15 @@ impl IdentitySelector {
         payload: &JsonValue,
         channel_name: &str,
         channel_config_id: Option<String>,
+        tenant_id: Option<&str>,
         issuer_id: Option<String>,
         origin: IdentityOrigin,
     ) -> Result<IdentityResult> {
         // Compute the SHA256 hash (validates schema and extracts identity fields)
-        let hash = self.compute_identity_hash(payload, channel_name)?;
+        let payload_hash = self.compute_identity_hash(payload, channel_name)?;
+        let hash = self
+            .scoped_hash(payload_hash, origin, tenant_id, channel_config_id.as_deref())
+            .await?;
 
         // Extract only the x-identity fields for storage
         let identity_fields = self.extract_identity_fields(payload);
@@ -165,6 +169,20 @@ impl IdentitySelector {
             issuer_did: None,
             presented: Default::default(),
         })
+    }
+
+    /// The hash an identity from a payload is stored under; see
+    /// [`VCIssuer::scoped_payload_hash`].
+    pub async fn scoped_hash(
+        &self,
+        payload_hash: String,
+        origin: IdentityOrigin,
+        tenant_id: Option<&str>,
+        surface_id: Option<&str>,
+    ) -> Result<String> {
+        self.vc_issuer
+            .scoped_payload_hash(payload_hash, origin, tenant_id, surface_id)
+            .await
     }
 
     /// Validate the payload conforms to the schema and extract identity hash
@@ -533,7 +551,7 @@ mod tests {
         let selector = IdentitySelector::new(&schema, Arc::new(vc_issuer)).unwrap();
 
         let result = selector
-            .compute_identity(&json!({ "model": model }), "surface-a", None, None, origin)
+            .compute_identity(&json!({ "model": model }), "surface-a", None, None, None, origin)
             .await
             .unwrap();
 
@@ -577,5 +595,286 @@ mod tests {
                 .validate(&json!({}))
                 .is_err()
         );
+    }
+    struct Fixture {
+        selector: IdentitySelector,
+        surfaces: Arc<crate::surfaces::FileSystemAgentSurfaceStore>,
+        _dir: tempfile::TempDir,
+        _surface_dir: tempfile::TempDir,
+    }
+
+    async fn save_surface(
+        fixture: &Fixture,
+        surface_id: &str,
+        tenant: Option<&str>,
+    ) {
+        use crate::surfaces::AgentSurfaceStore;
+        let surface: crate::config::agent_surface::AgentSurface = serde_json::from_value(json!({
+            "surface_id": surface_id, "name": surface_id, "tenant_id": tenant,
+            "access_point": {"listen_address": "0.0.0.0:9000", "route": "/agent", "protocol": "a2a"},
+            "target": {"endpoint": "https://bravo.example"}
+        }))
+        .unwrap();
+        fixture
+            .surfaces
+            .save(&surface)
+            .await
+            .unwrap();
+    }
+
+    async fn fixture() -> Fixture {
+        use crate::identity::IdentityStore;
+        use crate::identity::test_helpers::MockIdentityStore;
+        crate::gateways::did_cache::init_shared_resolver()
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(MockIdentityStore::new());
+        let vc_issuer = VCIssuer::new(dir.path(), "example.com", store.clone() as Arc<dyn IdentityStore>, None, None)
+            .await
+            .unwrap();
+        let schema = json!({
+            "type": "object",
+            "properties": { "model": { "type": "string", "x-identity": true } }
+        });
+        let surface_dir = tempfile::tempdir().unwrap();
+        let surfaces = Arc::new(
+            crate::surfaces::FileSystemAgentSurfaceStore::new(
+                surface_dir
+                    .path()
+                    .to_path_buf(),
+            )
+            .await
+            .unwrap(),
+        );
+        vc_issuer.set_surface_store(surfaces.clone());
+        Fixture {
+            selector: IdentitySelector::new(&schema, Arc::new(vc_issuer)).unwrap(),
+            surfaces,
+            _dir: dir,
+            _surface_dir: surface_dir,
+        }
+    }
+
+    async fn identify(
+        fixture: &Fixture,
+        origin: IdentityOrigin,
+        surface: &str,
+        tenant: Option<&str>,
+    ) -> IdentityResult {
+        fixture
+            .selector
+            .compute_identity(&json!({ "model": "shared" }), "name", Some(surface.to_string()), tenant, None, origin)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_same_payload_sent_to_two_tenants_is_two_caller_identities() {
+        let fixture = fixture().await;
+        let tenant_a = identify(&fixture, IdentityOrigin::ExternalCaller, "surface-a", Some("tenant-a")).await;
+        let tenant_b = identify(&fixture, IdentityOrigin::ExternalCaller, "surface-b", Some("tenant-b")).await;
+        assert_ne!(tenant_a.did, tenant_b.did);
+        assert_ne!(tenant_a.hash, tenant_b.hash);
+    }
+
+    #[tokio::test]
+    async fn a_tenant_caller_repeating_its_payload_keeps_its_identity() {
+        let fixture = fixture().await;
+        let first = identify(&fixture, IdentityOrigin::ExternalCaller, "surface-a", Some("tenant-a")).await;
+        let again = identify(&fixture, IdentityOrigin::ExternalCaller, "surface-c", Some("tenant-a")).await;
+        assert_eq!(first.did, again.did);
+        assert!(!again.is_new);
+    }
+
+    #[tokio::test]
+    async fn a_tenant_caller_cannot_take_the_did_of_an_appliance_managed_agent() {
+        let fixture = fixture().await;
+        let managed = identify(&fixture, IdentityOrigin::Managed, "surface-a", None).await;
+        let caller = identify(&fixture, IdentityOrigin::ExternalCaller, "surface-b", Some("tenant-b")).await;
+        assert_ne!(managed.did, caller.did);
+    }
+
+    #[tokio::test]
+    async fn an_appliance_surface_caller_keeps_the_shared_payload_identity() {
+        let fixture = fixture().await;
+        let managed = identify(&fixture, IdentityOrigin::Managed, "surface-a", None).await;
+        let caller = identify(&fixture, IdentityOrigin::ExternalCaller, "surface-b", None).await;
+        assert_eq!(managed.did, caller.did);
+    }
+
+    #[tokio::test]
+    async fn a_tenant_caller_keeps_the_record_its_surface_already_held_under_the_payload_hash() {
+        let fixture = fixture().await;
+        let payload = json!({ "model": "shared" });
+        let legacy_hash = fixture
+            .selector
+            .compute_identity_hash(&payload, "name")
+            .unwrap();
+        let legacy = fixture
+            .selector
+            .get_vc_issuer()
+            .issue_or_get_caller_credential(
+                fixture
+                    .selector
+                    .extract_identity_fields(&payload),
+                Some(legacy_hash),
+                Some("surface-a".to_string()),
+                None,
+            )
+            .await
+            .unwrap();
+        let caller = identify(&fixture, IdentityOrigin::ExternalCaller, "surface-a", Some("tenant-a")).await;
+        assert_eq!(caller.did, legacy.did);
+        let other = identify(&fixture, IdentityOrigin::ExternalCaller, "surface-b", Some("tenant-a")).await;
+        assert_ne!(other.did, legacy.did);
+    }
+    #[tokio::test]
+    async fn an_appliance_surface_caller_cannot_take_the_did_of_a_tenant_managed_agent() {
+        let fixture = fixture().await;
+        let managed = identify(&fixture, IdentityOrigin::Managed, "surface-t", Some("tenant-a")).await;
+        let caller = identify(&fixture, IdentityOrigin::ExternalCaller, "surface-g", None).await;
+        assert_ne!(managed.did, caller.did);
+    }
+
+    #[tokio::test]
+    async fn a_tenants_managed_agent_and_its_callers_share_the_tenants_identity() {
+        let fixture = fixture().await;
+        let managed = identify(&fixture, IdentityOrigin::Managed, "surface-t", Some("tenant-a")).await;
+        let caller = identify(&fixture, IdentityOrigin::ExternalCaller, "surface-u", Some("tenant-a")).await;
+        assert_eq!(managed.did, caller.did);
+    }
+
+    #[tokio::test]
+    async fn a_tenant_managed_agent_keeps_the_record_its_surface_already_held_as_its_managed_agent() {
+        let fixture = fixture().await;
+        let payload = json!({ "model": "shared" });
+        let bare = fixture
+            .selector
+            .compute_identity_hash(&payload, "name")
+            .unwrap();
+        let legacy = identify(&fixture, IdentityOrigin::Managed, "surface-t", None).await;
+        assert_eq!(legacy.hash, bare);
+        let kept = identify(&fixture, IdentityOrigin::Managed, "surface-t", Some("tenant-a")).await;
+        assert_eq!(kept.did, legacy.did);
+    }
+
+    #[tokio::test]
+    async fn a_tenant_surface_that_only_called_a_managed_record_does_not_hold_it() {
+        let fixture = fixture().await;
+        let managed = identify(&fixture, IdentityOrigin::Managed, "surface-g", None).await;
+        let poisoned = identify(&fixture, IdentityOrigin::ExternalCaller, "surface-t", None).await;
+        assert_eq!(managed.did, poisoned.did, "before the fix a caller landed on the managed record");
+        let after = identify(&fixture, IdentityOrigin::ExternalCaller, "surface-t", Some("tenant-a")).await;
+        assert_ne!(after.did, managed.did);
+        let as_managed = identify(&fixture, IdentityOrigin::Managed, "surface-t", Some("tenant-a")).await;
+        assert_ne!(as_managed.did, managed.did);
+    }
+
+    #[tokio::test]
+    async fn the_scoped_hash_is_the_bare_hash_without_a_tenant_or_a_surface() {
+        let fixture = fixture().await;
+        for (tenant, surface) in [(None, Some("s")), (Some("t"), None), (None, None)] {
+            let hash = fixture
+                .selector
+                .scoped_hash("abc".to_string(), IdentityOrigin::Managed, tenant, surface)
+                .await
+                .unwrap();
+            assert_eq!(hash, "abc");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_record_only_surfaces_of_the_same_tenant_use_is_kept() {
+        let fixture = fixture().await;
+        save_surface(&fixture, "surface-t", Some("tenant-a")).await;
+        save_surface(&fixture, "surface-u", Some("tenant-a")).await;
+        let first = identify(&fixture, IdentityOrigin::Managed, "surface-t", None).await;
+        identify(&fixture, IdentityOrigin::Managed, "surface-u", None).await;
+        let kept = identify(&fixture, IdentityOrigin::Managed, "surface-t", Some("tenant-a")).await;
+        assert_eq!(kept.did, first.did);
+    }
+
+    #[tokio::test]
+    async fn a_record_another_tenants_surface_also_uses_is_not_kept() {
+        let fixture = fixture().await;
+        save_surface(&fixture, "surface-t", Some("tenant-a")).await;
+        save_surface(&fixture, "surface-v", Some("tenant-b")).await;
+        let shared = identify(&fixture, IdentityOrigin::Managed, "surface-t", None).await;
+        identify(&fixture, IdentityOrigin::Managed, "surface-v", None).await;
+        let after = identify(&fixture, IdentityOrigin::Managed, "surface-t", Some("tenant-a")).await;
+        assert_ne!(after.did, shared.did);
+    }
+
+    #[tokio::test]
+    async fn a_record_an_appliance_surface_also_uses_is_not_kept() {
+        let fixture = fixture().await;
+        save_surface(&fixture, "surface-t", Some("tenant-a")).await;
+        save_surface(&fixture, "surface-g", None).await;
+        let shared = identify(&fixture, IdentityOrigin::Managed, "surface-t", None).await;
+        identify(&fixture, IdentityOrigin::Managed, "surface-g", None).await;
+        let after = identify(&fixture, IdentityOrigin::Managed, "surface-t", Some("tenant-a")).await;
+        assert_ne!(after.did, shared.did);
+    }
+
+    #[tokio::test]
+    async fn a_record_a_deleted_surface_used_does_not_stop_the_kept_surface_keeping_it() {
+        let fixture = fixture().await;
+        save_surface(&fixture, "surface-t", Some("tenant-a")).await;
+        let first = identify(&fixture, IdentityOrigin::Managed, "surface-t", None).await;
+        identify(&fixture, IdentityOrigin::Managed, "surface-gone", None).await;
+        let kept = identify(&fixture, IdentityOrigin::Managed, "surface-t", Some("tenant-a")).await;
+        assert_eq!(kept.did, first.did);
+    }
+
+    #[tokio::test]
+    async fn a_record_created_before_origins_were_recorded_is_kept_by_the_surface_that_uses_it() {
+        let fixture = fixture().await;
+        let first = identify(&fixture, IdentityOrigin::Managed, "surface-t", None).await;
+        let store = fixture
+            .selector
+            .get_vc_issuer()
+            .get_identity_store();
+        let mut record = store
+            .find_by_hash(&first.hash)
+            .await
+            .unwrap()
+            .unwrap();
+        record.origin = None;
+        for usage in &mut record.channel_usage {
+            usage.role = None;
+        }
+        store
+            .create(record)
+            .await
+            .unwrap();
+        let kept = identify(&fixture, IdentityOrigin::Managed, "surface-t", Some("tenant-a")).await;
+        assert_eq!(kept.did, first.did);
+    }
+
+    #[tokio::test]
+    async fn an_upstream_may_name_only_a_did_its_tenant_surface_uses_as_its_managed_agent() {
+        let fixture = fixture().await;
+        save_surface(&fixture, "surface-t", Some("tenant-a")).await;
+        save_surface(&fixture, "surface-v", Some("tenant-b")).await;
+        let issuer = fixture
+            .selector
+            .get_vc_issuer();
+        let own = identify(&fixture, IdentityOrigin::Managed, "surface-t", Some("tenant-a")).await;
+        let foreign = identify(&fixture, IdentityOrigin::Managed, "surface-v", Some("tenant-b")).await;
+        let appliance = identify(&fixture, IdentityOrigin::Managed, "surface-g", None).await;
+        assert!(
+            issuer
+                .tenant_surface_may_assert_did(&own.did, "tenant-a", "surface-t")
+                .await
+        );
+        for did in [&foreign.did, &appliance.did, "did:web:unknown.example"] {
+            assert!(
+                !issuer
+                    .tenant_surface_may_assert_did(did, "tenant-a", "surface-t")
+                    .await,
+                "{did}"
+            );
+        }
     }
 }

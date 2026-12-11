@@ -121,6 +121,22 @@ fn b64url_decode(input: &str) -> Result<Vec<u8>, DidAuthVerifyError> {
         })
 }
 
+/// The `challenge` claim of a compact JWS, read without checking its signature. It only says
+/// which challenge the caller says it answered; the answer is not trusted until it verifies.
+pub fn claimed_challenge(jws_compact: &str) -> Option<String> {
+    let payload = jws_compact
+        .split('.')
+        .nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .ok()?;
+    serde_json::from_slice::<Value>(&bytes)
+        .ok()?
+        .get("challenge")?
+        .as_str()
+        .map(str::to_string)
+}
+
 /// Public entry point.
 ///
 /// Verifies `jws_compact` against `request_did` and `expected_challenge`,

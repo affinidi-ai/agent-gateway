@@ -1298,6 +1298,16 @@ async fn request_allows_logs(
         .await
 }
 
+/// The dashboard's metrics, identities and request payloads span every tenant, so
+/// only an appliance-wide caller reads them.
+fn require_appliance_wide(reader: &VaultReader) -> Result<(), (axum::http::StatusCode, String)> {
+    if reader.is_appliance_wide() {
+        Ok(())
+    } else {
+        Err((axum::http::StatusCode::FORBIDDEN, "Forbidden".to_string()))
+    }
+}
+
 /// API endpoint to get incremental dashboard updates (delta/changes only).
 /// Deprecated: deltas are now pushed via WebSocket. This endpoint remains
 /// for backward compatibility. Log lines are left out unless the caller
@@ -1310,6 +1320,7 @@ pub async fn get_dashboard_delta(
     reader: VaultReader,
     Query(query): Query<DashboardQuery>,
 ) -> Result<Json<DashboardDelta>, (axum::http::StatusCode, String)> {
+    require_appliance_wide(&reader)?;
     let include_logs = request_allows_logs(&guard, &caller, &pat, &reader).await;
     compute_dashboard_delta(&state, &query, include_logs)
         .await
@@ -1417,6 +1428,7 @@ pub async fn get_dashboard_stats(
     reader: VaultReader,
     Query(query): Query<DashboardQuery>,
 ) -> Result<Json<DashboardStats>, (axum::http::StatusCode, String)> {
+    require_appliance_wide(&reader)?;
     // Get all identities with full agent identity data
     let current_config = state
         .channel_manager
@@ -4589,8 +4601,10 @@ pub struct ChannelMetricsData {
 /// API endpoint to get channel-specific metrics by config_id
 pub async fn get_surface_metrics(
     State(state): State<DashboardState>,
+    reader: VaultReader,
     axum::extract::Path(channel_config_id): axum::extract::Path<String>,
 ) -> Result<Json<ChannelMetricsData>, (axum::http::StatusCode, String)> {
+    require_appliance_wide(&reader)?;
     // Get time series data for this channel by config_id
     let time_series = state
         .metrics_store
@@ -4656,9 +4670,11 @@ impl RotationsPage {
 /// `identity_hash`, newest page first.
 pub async fn get_identity_rotations(
     State(state): State<DashboardState>,
+    reader: VaultReader,
     axum::extract::Path(identity_hash): axum::extract::Path<String>,
     Query(query): Query<RotationsQuery>,
 ) -> Result<Json<RotationsPage>, (axum::http::StatusCode, String)> {
+    require_appliance_wide(&reader)?;
     identity_rotations_page(state.identity_store.as_ref(), &identity_hash, &query)
         .await
         .map(Json)
@@ -4707,8 +4723,10 @@ pub struct FlattenedHierarchicalMetricsData {
 
 /// API endpoint to get hierarchical metrics data
 pub async fn get_hierarchical_metrics(
-    State(state): State<DashboardState>
+    State(state): State<DashboardState>,
+    reader: VaultReader,
 ) -> Result<Json<FlattenedHierarchicalMetricsData>, (axum::http::StatusCode, String)> {
+    require_appliance_wide(&reader)?;
     let connections = state
         .metrics_store
         .get_hierarchical_connections()
@@ -4758,8 +4776,10 @@ pub async fn get_hierarchical_metrics(
 /// API endpoint to get UCP operation statistics for a channel
 pub async fn get_ucp_operation_stats(
     State(state): State<DashboardState>,
+    reader: VaultReader,
     axum::extract::Path(channel_config_id): axum::extract::Path<String>,
 ) -> Result<Json<Vec<crate::metrics::types::UcpOperationStats>>, (axum::http::StatusCode, String)> {
+    require_appliance_wide(&reader)?;
     let stats = state
         .metrics_store
         .get_ucp_operation_stats(&channel_config_id)
@@ -4784,8 +4804,10 @@ pub struct SystemMetricsQuery {
 /// API endpoint to get system CPU/memory metrics history.
 pub async fn get_system_metrics(
     State(state): State<DashboardState>,
+    reader: VaultReader,
     Query(query): Query<SystemMetricsQuery>,
 ) -> Result<Json<crate::observability::SystemMetricsResponse>, (axum::http::StatusCode, String)> {
+    require_appliance_wide(&reader)?;
     // `since` (ISO-8601 timestamp) takes precedence; fall back to `time_range`.
     let since = query
         .since

@@ -1,0 +1,61 @@
+branch: fix/security-review-high-medium-findings
+changes:
+  added: []
+  changed: []
+  fixed: []
+  removed: []
+  security:
+    - timestamp: '2026-12-08T09:00:00Z'
+      title: Refuse oversize or deeply nested Rego policies before they are compiled
+      description: >-
+        A policy nested thousands of brackets deep could overflow the Rego parser's stack and
+        abort the whole gateway, and a stored one did it again at every restart. Policies over
+        128 KiB, nested deeper than 64 levels of brackets and unary minus signs, or chaining more
+        than 500 operators in one expression are now refused when saved, simulated or assigned. A stored policy over those limits that
+        compiled before this upgrade fails closed on load (a gateway policy denies every
+        request for that gateway) until it is shortened and saved again.
+    - timestamp: '2026-12-09T09:00:00Z'
+      title: Update quick-xml and bound SAML sign-in requests against XML denial of service
+      description: >-
+        The unauthenticated SAML sign-in endpoint parsed attacker-supplied XML with a quick-xml
+        version affected by RUSTSEC-2026-0194 and RUSTSEC-2026-0195. samael is updated to 0.0.22
+        and quick-xml to 0.41, both advisory ignores are removed, and a SAML request body or
+        response over the size limit is refused before it is parsed.
+    - timestamp: '2026-12-10T09:00:00Z'
+      title: Issue DID Auth challenges as signed tokens so unverified requests cost nothing
+      description: >-
+        A DID Auth challenge was used up before its signature was checked, so anyone who knew a
+        DID could make its sign-in fail, and the challenge store grew without limit for
+        anonymous callers. A challenge is now a token the gateway signs with a key that lasts
+        one process and does not store: it names the DID, surface, variant and expiry, any
+        number are valid at once, and it is recorded as answered only after a verified answer.
+        Challenges in flight during an upgrade or a restart are not accepted afterwards, so a
+        captured answer cannot be replayed after one, and an answer that names no challenge is
+        refused before the DID is resolved. didauth_throttle in the network configuration
+        optionally limits challenge requests and answers per client address.
+  breaking:
+    - timestamp: '2026-12-08T09:30:00Z'
+      title: Refuse tenant and scoped access tokens on dashboard and identity routes
+      description: >-
+        A tenant access token could read every tenant's identities, metrics and last request
+        bodies through the dashboard routes, and a token scoped by required headers alone could
+        list and change every tenant's did:webvh identities. The dashboard routes and the
+        identity routes now answer only a dashboard session or an access token with no tenant,
+        resource pattern or required headers. A tenant or resource-scoped token gets 404 on a
+        read and 403 on a write, and a token scoped by required headers alone gets 403. A
+        tenant integration that read the dashboard or listed identities with such a token must
+        use an appliance-wide token or the management routes of its own tenant's records.
+    - timestamp: '2026-12-08T10:00:00Z'
+      title: Scope payload identities of tenant surfaces to their tenant
+      description: >-
+        A caller of a payload-identity surface could send another agent's identity fields and
+        receive that agent's DID and a gateway-signed presentation, and an upstream answering a
+        tenant surface could do the same. A tenant surface now stores its payload identities,
+        managed and caller alike, under a hash scoped to its tenant, so they no longer match
+        another tenant's or the appliance's agents. This covers callers, upstream responses, a
+        Transit Point's outbound identity and the Entra identity of an A2A Proxy, and an upstream
+        can no longer name another tenant's DID in a Fabric response. A record the surface already
+        holds in the same role, with no surface of another tenant or of the appliance also using
+        it, keeps its DID; any other tenant surface identity whose fields matched another
+        tenant's or the appliance's agent gets a new DID the next time it is seen, which DID-keyed
+        policies and trust records will see. Surfaces with no tenant keep the shared hash.

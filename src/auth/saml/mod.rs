@@ -10,4 +10,4 @@ pub mod service;
 pub mod user_provisioning;
 
 pub use handlers::*;
-pub use service::SamlService;
+pub use service::{MAX_SAML_BODY_BYTES, SamlService};

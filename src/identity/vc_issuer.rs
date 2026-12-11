@@ -750,6 +750,130 @@ impl VCIssuer {
         Arc::clone(&self.identity_store)
     }
 
+    /// The hash an identity read from a payload is stored under, for `origin` on the surface
+    /// `surface_id` of tenant `tenant_id`.
+    ///
+    /// A surface owned by a tenant stores its payload identities, managed and caller alike, under
+    /// a hash scoped to the tenant, so neither a caller of the appliance's or of another tenant's
+    /// surface nor an upstream answering one can take that tenant's agent DID, or the other way
+    /// round, by sending the same fields. A surface that has no tenant keeps the bare payload hash.
+    ///
+    /// A record that exists under the bare payload hash keeps being used by a tenant surface only
+    /// when it was created in the same role, this surface already uses it in that role, and every
+    /// other surface using it belongs to the same tenant. A record a surface of another tenant or
+    /// of the appliance also uses, or one the issuer cannot check, is not kept, so a takeover that
+    /// already happened does not carry over.
+    pub async fn scoped_payload_hash(
+        &self,
+        payload_hash: String,
+        origin: crate::identity::IdentityOrigin,
+        tenant_id: Option<&str>,
+        surface_id: Option<&str>,
+    ) -> Result<String> {
+        let (Some(tenant_id), Some(surface_id)) = (tenant_id, surface_id) else {
+            return Ok(payload_hash);
+        };
+        if self
+            .tenant_surface_holds_record(&payload_hash, origin, tenant_id, surface_id)
+            .await?
+        {
+            Ok(payload_hash)
+        } else {
+            Ok(crate::identity::identity_hash::scope_caller_hash_to_tenant(&payload_hash, tenant_id))
+        }
+    }
+
+    /// Whether an upstream answering the surface `surface_id` of tenant `tenant_id` may name `did`
+    /// as its own: only when the surface already uses that managed identity and no surface of
+    /// another tenant or of the appliance does, as for [`Self::scoped_payload_hash`]. A DID the
+    /// issuer cannot check is refused.
+    pub async fn tenant_surface_may_assert_did(
+        &self,
+        did: &str,
+        tenant_id: &str,
+        surface_id: &str,
+    ) -> bool {
+        let Ok(Some(record)) = self
+            .identity_store
+            .find_by_did(did)
+            .await
+        else {
+            return false;
+        };
+        self.tenant_surface_holds(&record, crate::identity::IdentityOrigin::Managed, tenant_id, surface_id)
+            .await
+    }
+
+    async fn tenant_surface_holds_record(
+        &self,
+        payload_hash: &str,
+        origin: crate::identity::IdentityOrigin,
+        tenant_id: &str,
+        surface_id: &str,
+    ) -> Result<bool> {
+        let Some(record) = self
+            .identity_store
+            .find_by_hash(payload_hash)
+            .await?
+        else {
+            return Ok(false);
+        };
+        Ok(self
+            .tenant_surface_holds(&record, origin, tenant_id, surface_id)
+            .await)
+    }
+
+    async fn tenant_surface_holds(
+        &self,
+        record: &AgentIdentityRecord,
+        origin: crate::identity::IdentityOrigin,
+        tenant_id: &str,
+        surface_id: &str,
+    ) -> bool {
+        if record
+            .origin
+            .is_some_and(|created_as| created_as != origin)
+        {
+            return false;
+        }
+        let held_here = record
+            .channel_usage
+            .iter()
+            .any(|usage| {
+                usage.channel_config_id == surface_id
+                    && usage
+                        .role
+                        .is_none_or(|role| role == origin)
+            });
+        if !held_here {
+            return false;
+        }
+        let others: Vec<&str> = record
+            .channel_usage
+            .iter()
+            .map(|usage| {
+                usage
+                    .channel_config_id
+                    .as_str()
+            })
+            .filter(|other| *other != surface_id)
+            .collect();
+        if others.is_empty() {
+            return true;
+        }
+        let Some(surfaces) = self.surface_store() else {
+            return false;
+        };
+        for other in others {
+            match surfaces.get(other).await {
+                Ok(Some(surface)) if surface.tenant_id.as_deref() != Some(tenant_id) => return false,
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+
     /// Get a VC signer that can sign arbitrary VC payloads with the gateway's Ed25519 key
     pub fn get_vc_signer(&self) -> Arc<dyn crate::identity::ssi::vc_issuer::VcSigner> {
         Arc::new(LocalVcSigner::new(Arc::clone(&self.config)))

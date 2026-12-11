@@ -318,13 +318,7 @@ impl SamlService {
     ) -> Result<Assertion> {
         info!("Validating SAML response");
 
-        // Decode base64 response
-        use base64::Engine;
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(saml_response)
-            .context("Failed to decode SAML response")?;
-
-        let response_xml = String::from_utf8(decoded).context("Failed to parse SAML response as UTF-8")?;
+        let response_xml = decode_saml_response(saml_response)?;
 
         // Reject a response carrying more than one Assertion element before
         // any of it is trusted: xmlsec1 (below) verifies that *a* signature
@@ -471,6 +465,26 @@ fn collect_attributes(statements: &[AttributeStatement]) -> SamlAttributes {
         }
     }
     attributes
+}
+
+/// Largest base64 `SAMLResponse` the gateway decodes. The endpoint is reached before any
+/// signature is checked, so the document is bounded before the first parse; the decoded XML
+/// is at most three quarters of this.
+pub const MAX_SAML_RESPONSE_BYTES: usize = 256 * 1024;
+
+/// Largest SAML endpoint request body: the response percent-encoded in a form, which
+/// can triple its size, and the form's other fields.
+pub const MAX_SAML_BODY_BYTES: usize = MAX_SAML_RESPONSE_BYTES * 3 + 16 * 1024;
+
+fn decode_saml_response(saml_response: &str) -> Result<String> {
+    use base64::Engine;
+    if saml_response.len() > MAX_SAML_RESPONSE_BYTES {
+        anyhow::bail!("SAML response is too large");
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(saml_response)
+        .context("Failed to decode SAML response")?;
+    String::from_utf8(decoded).context("Failed to parse SAML response as UTF-8")
 }
 
 /// Reject a SAML response that carries an `EncryptedAssertion` element or
@@ -1447,5 +1461,37 @@ mod tests {
             <saml:Assertion ID="a2"/>
         </samlp:Response>"#;
         assert!(reject_multiple_assertions(xml).is_err());
+    }
+    #[test]
+    fn an_oversize_saml_response_is_refused_before_it_is_decoded() {
+        let error = decode_saml_response(&"A".repeat(MAX_SAML_RESPONSE_BYTES + 1)).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("too large"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_saml_response_at_the_limit_is_decoded_and_one_byte_over_is_refused() {
+        use base64::Engine;
+        let at_limit = base64::engine::general_purpose::STANDARD.encode(vec![b'a'; MAX_SAML_RESPONSE_BYTES / 4 * 3]);
+        assert_eq!(at_limit.len(), MAX_SAML_RESPONSE_BYTES);
+        assert_eq!(
+            decode_saml_response(&at_limit)
+                .unwrap()
+                .len(),
+            MAX_SAML_RESPONSE_BYTES / 4 * 3
+        );
+        let over = format!("{at_limit}A");
+        assert!(decode_saml_response(&over).is_err());
+    }
+
+    #[test]
+    fn an_ordinary_saml_response_is_decoded() {
+        use base64::Engine;
+        let encoded = base64::engine::general_purpose::STANDARD.encode("<Response/>");
+        assert_eq!(decode_saml_response(&encoded).unwrap(), "<Response/>");
     }
 }

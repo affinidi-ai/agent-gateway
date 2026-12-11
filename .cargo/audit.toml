@@ -7,19 +7,6 @@ ignore = [
     # 0.9.10 transitive via: jsonwebtoken, openidconnect, reqsign
     "RUSTSEC-2023-0071",
 
-    # quick-xml ≤0.40 — Quadratic run time when checking a start tag for duplicate
-    # attribute names. Severity 7.5 (high). Fix requires ≥0.41.0, but samael
-    # (SAML auth dependency) pins quick-xml <0.40 and reqsign-aws-v4 pins <0.39.
-    # Tracked for resolution when samael/reqsign release compatible versions.
-    # https://rustsec.org/advisories/RUSTSEC-2026-0194
-    "RUSTSEC-2026-0194",
-
-    # quick-xml ≤0.40 — Unbounded namespace-declaration allocation in NsReader
-    # enables memory-exhaustion denial of service. Severity 7.5 (high).
-    # Same root cause as RUSTSEC-2026-0194; blocked on same samael/reqsign pins.
-    # https://rustsec.org/advisories/RUSTSEC-2026-0195
-    "RUSTSEC-2026-0195",
-
     # crypto-bigint 0.3.2 / 0.5.5 — Timing variability in operations intended to
     # be constant-time. Fix requires ≥0.7.6 with no 0.3.x or 0.5.x backport. The
     # 0.7.x tree is already bumped to 0.7.10; only the older lines remain.
