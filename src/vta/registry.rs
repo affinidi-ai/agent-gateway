@@ -623,21 +623,6 @@ impl VtaConnectionRegistry {
         }
     }
 
-    /// The algorithm of the connection's stored control key, for the API; `None`
-    /// when it holds none or it cannot be read.
-    pub async fn control_key_algorithm(
-        &self,
-        connection: &VtaConnection,
-    ) -> Option<crate::config::vta::ControlKeyAlgorithm> {
-        connection
-            .control_key_ref
-            .as_ref()?;
-        self.control_key(connection)
-            .await
-            .ok()
-            .map(|key| key.algorithm())
-    }
-
     /// Resolve the connection's control key from the secrets store, in the
     /// algorithm it was stored with. Held by reference so key material never
     /// lands in a record file.

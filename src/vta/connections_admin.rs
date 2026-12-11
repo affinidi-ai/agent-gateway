@@ -809,20 +809,56 @@ async fn present_all(
 }
 
 /// A stored connection as the API shows it, with what is derived from its
-/// stored key and this gateway.
+/// public key and this gateway.
 async fn present_one(
     state: &VtaConnectionAdminState,
     connection: VtaConnection,
 ) -> VtaConnection {
-    let algorithm = match &state.registry {
-        Some(registry) => {
-            registry
-                .control_key_algorithm(&connection)
-                .await
-        }
-        None => None,
-    };
+    let algorithm = control_key_algorithm(state, &connection).await;
     present(connection, state.key_rotator.is_some(), algorithm)
+}
+
+/// The algorithm of the connection's control key, read from its public key,
+/// never from the secrets store: a `did:key` names an Ed25519 key, and a
+/// published `did:webvh` declares the key at the connection's verification
+/// method. `None` when the connection holds no key or the log cannot be read.
+async fn control_key_algorithm(
+    state: &VtaConnectionAdminState,
+    connection: &VtaConnection,
+) -> Option<crate::config::vta::ControlKeyAlgorithm> {
+    connection
+        .control_key_ref
+        .as_ref()?;
+    let did = match connection
+        .control_did
+        .as_deref()
+    {
+        None => return Some(crate::config::vta::ControlKeyAlgorithm::Ed25519),
+        Some(did) => did,
+    };
+    if let Some(multibase) = did.strip_prefix("did:key:") {
+        return crate::vta::control_key::multikey_algorithm(multibase);
+    }
+    let dir = state
+        .auth_did_publisher
+        .as_ref()?
+        .dir(&connection.id)
+        .ok()?;
+    let raw = crate::storage::did_artifacts::read_did_log_raw(&dir)
+        .await
+        .ok()??;
+    let fragment = connection
+        .control_key_state
+        .verification_method
+        .as_deref()
+        .unwrap_or("#key-1")
+        .rsplit('#')
+        .next()?
+        .to_string();
+    crate::vta::auth_did::declared_keys(&raw)
+        .into_iter()
+        .find(|key| key.fragment == fragment)
+        .and_then(|key| crate::vta::control_key::multikey_algorithm(&key.multibase))
 }
 
 /// A stored connection as the API shows it.
@@ -4173,6 +4209,37 @@ mod tests {
     /// The identifier the operator is asked to grant is the published
     /// `did:webvh`, it names the connection, and the key it declares is the
     /// ML-DSA-87 key stored, with its algorithm, in the secrets store.
+    /// The algorithm is read from the published key: no registry, and so no
+    /// secrets store, is there to read the stored key from.
+    #[tokio::test]
+    async fn listing_names_the_control_key_algorithm_without_reading_the_secret() {
+        let storage = tempfile::tempdir().expect("storage");
+        let (state, _dir) = state_publishing_under(storage.path()).await;
+        assert!(state.registry.is_none());
+        let store: Arc<dyn SecretsStore> = Arc::new(RecordingSecrets(Default::default()));
+        let mut published = new_connection();
+        give_connection_a_control_identity(&state, &store, &mut published, ControlIdentity::Webvh, None)
+            .await
+            .expect("provisioned");
+        let mut did_key = new_connection();
+        did_key.id = "did-key-connection".to_string();
+        did_key.control_key_ref = Some("vta-control-key-did-key-connection".to_string());
+        let mut keyless = new_connection();
+        keyless.id = "keyless".to_string();
+
+        let shown = present_all(&state, vec![published, did_key, keyless]).await;
+
+        let algorithms: Vec<_> = shown
+            .iter()
+            .map(|c| {
+                c.control_key_state
+                    .control_key_algorithm
+            })
+            .collect();
+        use crate::config::vta::ControlKeyAlgorithm::{Ed25519, MlDsa87};
+        assert_eq!(algorithms, vec![Some(MlDsa87), Some(Ed25519), None]);
+    }
+
     #[tokio::test]
     async fn a_new_connection_authenticates_as_a_published_did_webvh() {
         let storage = tempfile::tempdir().expect("storage");

@@ -590,7 +590,8 @@ refused the `did:webvh` stays published, the rotation stays `swapping` with the 
 
 `GET /v1/vta/connections` reports, for a connection whose control key is in the secrets store,
 `control_key_state.control_key_algorithm`: the algorithm of that key (`ed25519` or `mldsa87`). It
-is derived when the connection is shown and never stored. When `pqc_rotation_available` is `true`
+is derived when the connection is shown, from the key's public half (its `did:key`, or the key its
+published `did:webvh` declares), never by reading the secret, and never stored. When `pqc_rotation_available` is `true`
 and the algorithm is not `mldsa87`, the connection's row asks a key management editor to
 **Rotate key to be PQC safe**, which rotates with `{"algorithm": "mldsa87"}`.
 
