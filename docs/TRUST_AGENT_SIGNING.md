@@ -435,9 +435,11 @@ log, uses key pre-rotation (`nextKeyHashes`). Each entry commits to the SHA-256 
 next entry must be signed by that key, which it reveals in its `updateKeys` and uses only once. An
 update key's public key is therefore published only in the entry it signs, and no key published
 so far can sign a later entry: forging an entry needs the private key behind a hash, not a key
-anyone can read. The first entry is signed by the control key (Ed25519) or the update key an
-ML-DSA-87 control key carries; the first entry of the gateway's own log, written when it is created
-or upgraded from `did:web`, by a fresh update key used only for it, so none of the gateway's log
+anyone can read. The first entry is signed by a fresh update key used only for it (Ed25519
+control key) or the update key an ML-DSA-87 control key carries, so no entry of a log written
+since is signed by a published control key; a log whose first entry the Ed25519 control key
+signed keeps working. The first entry of the gateway's own log, written when it is created
+or upgraded from `did:web`, is also signed by a fresh update key used only for it, so none of the gateway's log
 entries is signed by its published signing key (`#key-1`, `#key-2`). The seed of the next update key is kept beside the log in an
 owner-only secret file, encrypted at rest when encryption is on, and is stored before the entry
 that commits to it is published, so a restart at any point leaves the log updatable. A log
@@ -670,7 +672,7 @@ grant:
    exactly as it is.
 3. The connection now authenticates as the `did:webvh`; switch and retire follow as above, so it
    ends with only the ML-DSA-87 key published. The `did:webvh`'s first entry is signed by
-   `#key-1` and commits to a fresh update key, as in
+   a fresh update key, not `#key-1`, and commits to the next one, as in
    [Update keys and pre-rotation](#update-keys-and-pre-rotation).
 
 A swap the trust agent refuses (`400`, `401`, `403`) takes the `did:webvh` down, deletes the new

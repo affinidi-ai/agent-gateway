@@ -68,6 +68,7 @@ use serde_json::{Value, json};
 
 use crate::identity::didwebvh::base_url_for_domain;
 
+use crate::config::vta::ControlKeyAlgorithm;
 use crate::identity::didwebvh::update_keys;
 use crate::vta::VtaError;
 use crate::vta::control_key::ControlKey;
@@ -211,7 +212,11 @@ async fn ensure_did_at(
     update_keys::store_seed(&dir, &next)
         .await
         .map_err(|e| VtaError::Config(format!("[vta] auth DID {e:#}")))?;
-    let private_jwk = ed25519_jwk(&control_key.log_signing_seed());
+    let birth = match control_key.algorithm() {
+        ControlKeyAlgorithm::Ed25519 => update_keys::fresh_seed(),
+        ControlKeyAlgorithm::MlDsa87 => control_key.log_signing_seed(),
+    };
+    let private_jwk = ed25519_jwk(&birth);
     let base_url = base_url_for_domain(domain);
     let created = crate::identity::didwebvh::create::create_webvh_did_committing(
         &private_jwk,
@@ -1014,6 +1019,21 @@ mod tests {
         );
     }
 
+    /// The birth entry of an Ed25519 control key's log is signed by an update
+    /// key of its own, never the control key, and still resolves.
+    #[tokio::test]
+    async fn the_birth_entry_of_an_ed25519_control_key_is_not_signed_by_the_control_key() {
+        let (_s, dir, did, key) = born(54).await;
+        let raw = log_of(&dir).await;
+        let entries = log_entries(&raw);
+        assert_eq!(entries.len(), 1);
+        let signer = signing_key_of(&entries[0]);
+        assert_ne!(signer, key.public_key_multibase());
+        assert_eq!(entries[0]["parameters"]["updateKeys"], json!([signer]));
+        assert_eq!(next_key_hashes_of(&entries[0]).len(), 1, "the birth entry commits the next key");
+        assert!(resolves(&dir, &did).await);
+    }
+
     /// The trust agent's resolver refuses an entry signed by a key the log
     /// did not commit to, even one the log lists in `updateKeys`.
     #[tokio::test]
@@ -1024,11 +1044,11 @@ mod tests {
             .lines()
             .map(str::to_string)
             .collect();
-        assert_eq!(
-            last_entry(&raw)["parameters"]["updateKeys"],
-            json!([old.public_key_multibase()]),
-            "the birth entry was signed by the control key"
-        );
+        let birth_signer = last_entry(&raw)["parameters"]["updateKeys"][0]
+            .as_str()
+            .expect("an update key")
+            .to_string();
+        assert_ne!(birth_signer, old.public_key_multibase(), "the birth entry is not signed by the control key");
         let state = crate::identity::didwebvh::handlers::build_webvh_state(&did, &lines)
             .await
             .expect("state");

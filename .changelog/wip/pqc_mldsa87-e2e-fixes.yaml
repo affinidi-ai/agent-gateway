@@ -30,6 +30,12 @@ changes:
         not be reached or refused the gateway and no earlier key was still published, which tells a
         verifier the gateway has no keys. It now answers 503 with Retry-After; a set with keys is
         still 200.
+    - timestamp: '2026-12-11T14:00:00Z'
+      title: Sign the first entry of an Ed25519 control key's did:webvh with a separate key
+      description: >-
+        The first log entry of a did:webvh the gateway creates for an Ed25519 control key was signed
+        by the control key it publishes. It is now signed by a fresh update key used only for it.
+        Logs already written keep working.
   removed: []
   security: []
   breaking: []

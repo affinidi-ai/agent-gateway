@@ -277,10 +277,10 @@ impl ControlKey {
         out
     }
 
-    /// The Ed25519 seed of the key that signs the birth entry of this
-    /// identity's `did:webvh` log, and every entry of a log that predates key
-    /// pre-rotation: the control key itself for Ed25519, its update key for
-    /// ML-DSA-87. Handle as a secret.
+    /// The Ed25519 seed of the key this identity's `did:webvh` log trusts
+    /// without pre-rotation: its update key for ML-DSA-87, which signs the
+    /// log's birth entry, or the Ed25519 control key, which signed every entry
+    /// of a log that predates pre-rotation. Handle as a secret.
     pub fn log_signing_seed(&self) -> Zeroizing<[u8; 32]> {
         Zeroizing::new(match &self.material {
             Material::Ed25519(signing) => signing.to_bytes(),
