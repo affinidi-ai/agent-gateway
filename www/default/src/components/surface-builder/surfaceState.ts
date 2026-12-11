@@ -13,3 +13,10 @@ export function surfaceState(saved: AgentSurface | null): SurfaceState {
   if (saved.status === 'disabled') return 'Disabled';
   return savedAccessPointStatus(saved, null) === 'not_ready' ? 'Draft' : 'Ready';
 }
+
+/** "3 unsaved changes", or "1 unsaved change". */
+export function unsavedChangesText(count: number): string {
+  return `${count} unsaved ${count === 1 ? 'change' : 'changes'}`;
+}
+
+export const KEPT_IN_THIS_BROWSER = 'Kept in this browser only';

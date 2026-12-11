@@ -2,6 +2,7 @@ import React from 'react';
 import { Alert, Form, Spinner } from 'react-bootstrap';
 import { AppButton } from '../../components/shared/AppButton';
 import { Link } from '../../components/shared/Link';
+import { useSignOutWithDrafts } from '../../hooks/useSignOutWithDrafts';
 import '../../dashboard.css';
 import styles from './TermsConsentPage.module.css';
 import { termsSelectionKey, useTermsConsent } from './useTermsConsent';
@@ -13,9 +14,11 @@ interface TermsConsentPageProps {
 
 const TermsConsentPage: React.FC<TermsConsentPageProps> = ({ onAccepted, onLogout }) => {
   const consent = useTermsConsent(onAccepted);
+  const { requestSignOut, confirm: signOutConfirm } = useSignOutWithDrafts(onLogout, 'Sign out');
 
   return (
     <main className={styles.page} data-testid="page-terms-consent">
+      {signOutConfirm}
       <section className={`card shadow ${styles.card}`} aria-labelledby="terms-consent-title">
         <div className="card-body p-4 p-md-5">
           <div className="text-center mb-4">
@@ -72,7 +75,7 @@ const TermsConsentPage: React.FC<TermsConsentPageProps> = ({ onAccepted, onLogou
                 <AppButton
                   type="button"
                   variant="secondary"
-                  onClick={onLogout}
+                  onClick={e => requestSignOut(e.currentTarget)}
                   disabled={consent.submitting}
                   data-testid="terms-consent-logout-button"
                 >

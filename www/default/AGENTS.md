@@ -1102,8 +1102,11 @@ version until the draft is saved.
     `route_prefix` and `route_suffix`, which it fills in from the stored route when its panel
     opens and the gateway never receives, are left out of the count, the marks and the draft
     (`utils/surfaceDirtySignature.ts`), so opening an Access Point or Transit Point panel is not a
-    change. Nothing is kept or deleted while a load, a
-    save or a delete runs.
+    change. The MCP Tool Gating editor shows its empty starter gate without writing it until it
+    is edited (`McpToolGatingFullscreen`), so opening it is not a change either. A Workload
+    Binding on the Managed Agent leg whose stored caller source is neither the bearer JWT nor the
+    DID is set to the bearer JWT when its panel opens, which the gateway uses there anyway; that
+    correction is a change. Nothing is kept or deleted while a load, a save or a delete runs.
   - A successful save deletes the draft; a failed save keeps it and shows why in
     `surface-error-alert`. Deleting the surface deletes its draft, and a draft is deleted once
     nothing differs from the saved surface.
@@ -1188,8 +1191,31 @@ version until the draft is saved.
     a `404` with a kept draft, **Discard my changes** (`surface-deleted-discard-button`). After
     a surface is gone, Discard asks with no body, deletes the draft and returns to `/surfaces`.
   - Who saved the surface and when is not shown: the gateway does not record it.
-- The Surfaces list and Sign Out do not use drafts yet. The policy editor keeps
-  `useDiscardWithUndo`.
+- **Surfaces list.** `SurfacesPage` reads the user's drafts once when it opens (`listDrafts`).
+  - The first column, **Status**, shows the saved state in the editor header's badge
+    (`SurfaceStateBadge`, `surfaceState`; `surfaces-state-<id>`), Disabled replacing Ready or
+    Draft, then "· N unsaved changes" (`surfaces-note-<id>`, "1 unsaved change" for one) while
+    the user keeps a draft of the surface with changes. No times. The amber badge beside the name
+    no longer says Disabled; it still names any other status that does not serve, and a row that
+    does not serve stays dimmed.
+  - Each never-saved surface the user keeps (a draft with no saved fingerprint) is a row above
+    the saved ones, the most recently kept first (`surfaces-draft-row-<id>`): Draft and
+    "· Kept in this browser only", its protocol when the draft names one (`newDraftProtocol`) and
+    its name; the other columns stay empty. Clicking it opens `/surfaces/new?draft=<id>`. Only
+    users with `surfaces.edit` see these rows. The search matches their name, the recent
+    activity filter hides them, and while any exist they show in place of the first-surface
+    empty state.
+  - A draft of a surface the list does not return (deleted, or out of the user's scope) shows
+    nothing; Sign Out deletes it.
+- **Sign Out.** The topbar's **Sign Out** (`topbar-sign-out-button`) and the Terms page's
+  **Sign out** go through `useSignOutWithDrafts` (`hooks/useSignOutWithDrafts.tsx`). Without
+  drafts it signs out at once. With drafts it first shows a `ConfirmPopover`
+  (`sign-out-drafts-confirm`, anchored to the user menu or the Terms page's button) titled
+  "N unsaved drafts will be deleted" ("1 unsaved draft will be deleted"), with no body, Cancel,
+  and a danger button named as the button pressed. Confirming deletes every draft the user keeps
+  (`deleteAllDrafts`), then signs out. A session that ends any other way, such as a timeout,
+  keeps the drafts.
+- The policy editor keeps `useDiscardWithUndo`.
 
 ### Policy input capture
 

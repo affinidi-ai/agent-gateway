@@ -158,6 +158,22 @@ export function listDrafts(user: string): SurfaceDraft[] {
     .sort((a, b) => Date.parse(b.keptAt) - Date.parse(a.keptAt));
 }
 
+/**
+ * The protocol of a never-saved surface's draft, read from the snapshot the new surface page
+ * keeps (`{ payload, customName }`), or null when the snapshot does not name one.
+ */
+export function newDraftProtocol(draft: SurfaceDraft): string | null {
+  try {
+    const kept = JSON.parse(draft.snapshot) as {
+      payload?: { access_point?: { protocol?: unknown } };
+    } | null;
+    const protocol = kept?.payload?.access_point?.protocol;
+    return typeof protocol === 'string' ? protocol : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Deletes every draft `user` keeps (on Sign Out) and returns how many entries it removed. */
 export function deleteAllDrafts(user: string): number {
   const keys = userKeys(user);

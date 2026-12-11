@@ -7,6 +7,7 @@ import { ROUTES } from '../routes';
 import { DOCS_URL } from '../config/docs';
 import { TopbarActionButton } from './shared/TopbarActionButton';
 import { UserAvatar } from './shared/UserAvatar';
+import { useSignOutWithDrafts } from '../hooks/useSignOutWithDrafts';
 
 interface HeaderProps {
   onLogout?: () => void;
@@ -29,6 +30,8 @@ const Header: React.FC<HeaderProps> = ({ onLogout }) => {
   const [userProfile, setUserProfile] = React.useState<UserProfile | null>(null);
   const [showUserMenu, setShowUserMenu] = React.useState(false);
   const userMenuRef = React.useRef<HTMLLIElement>(null);
+  const signOut = React.useCallback(() => onLogout?.(), [onLogout]);
+  const { requestSignOut, confirm: signOutConfirm } = useSignOutWithDrafts(signOut, 'Sign Out');
   const [fullscreen, setFullscreen] = React.useState(false);
 
   const toggleFullscreen = React.useCallback(() => {
@@ -396,9 +399,10 @@ const Header: React.FC<HeaderProps> = ({ onLogout }) => {
                 </button>
                 <button
                   className="dropdown-item d-flex align-items-center lh-base topbar-user-menu-item"
-                  onClick={() => {
+                  data-testid="topbar-sign-out-button"
+                  onClick={e => {
                     setShowUserMenu(false);
-                    onLogout();
+                    requestSignOut(userMenuRef.current ?? e.currentTarget);
                   }}
                 >
                   <i className="fas fa-sign-out-alt fa-sm fa-fw me-2"></i>
@@ -406,6 +410,7 @@ const Header: React.FC<HeaderProps> = ({ onLogout }) => {
                 </button>
               </div>
             )}
+            {signOutConfirm}
           </li>
         )}
       </ul>

@@ -15,21 +15,25 @@ changes:
         name with its saved state (Ready, Draft or Disabled), how many changes are unsaved, that
         they are kept in this browser only, Discard changes, and Save and apply, which replaces
         the Save and Create icons in the sidebar. While a banner about the draft shows, its own
-        buttons replace the header's Discard changes and Save and apply. Each added or edited element of a saved surface
-        carries a small mark on the canvas until it is saved or discarded. Opening an Access Point
-        or Transit Point panel is not counted as a change. When the surface was
-        saved by someone else since the draft started, the editor says so on open and before
-        Save, and offers Discard my changes or Save anyway; when it was deleted, it offers only
-        Discard my changes. The passkey sign-in check now also returns the
-        user id, as SAML and OIDC already did.
+        buttons replace the header's Discard changes and Save and apply. Each added or edited
+        element of a saved surface carries a small mark on the canvas until it is saved or
+        discarded. Opening an Access Point or Transit Point panel, or the MCP Tool Gating editor,
+        is not counted as a change: the editor's empty starter gate is written only once edited.
+        When the surface was saved by someone else since the draft started, the editor says so on
+        open and before Save, and offers Discard my changes or Save anyway; when it was deleted,
+        it offers only Discard my changes. The passkey sign-in check now also returns the user
+        id, as SAML and OIDC already did.
+    - timestamp: '2026-12-11T00:00:00Z'
+      title: Show surface status and unsaved drafts on the Surfaces list
+      description: >-
+        The Surfaces list starts with a Status column showing Ready, Draft or Disabled, the same
+        state the editor header shows, followed by the number of unsaved changes this browser
+        keeps for the surface. Each surface that was never saved is listed above the others as
+        Draft, kept in this browser only, and opening it continues the draft. Sign Out first
+        warns how many unsaved drafts it deletes, then deletes them; a session that ends without
+        Sign Out keeps them.
   changed: []
   fixed: []
   removed: []
-  security:
-    - timestamp: '2026-12-08T00:00:00Z'
-      title: Update serde_json to 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650
-      description: >-
-        serde_json 1.0.154 could overflow the stack while parsing a deeply nested value from
-        untrusted input, and skipped JSON validation when a RawValue was read from a map. Version
-        1.0.157 fixes both, and the Rust dependency audit passes again.
+  security: []
   breaking: []

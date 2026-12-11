@@ -247,7 +247,7 @@ const McpToolGatingFullscreen: React.FC<ConfigPanelProps> = ({
       .catch(() => setPolicies([]));
   }, []);
 
-  const gates: Gate[] = useMemo(
+  const storedGates: Gate[] = useMemo(
     () => (Array.isArray(config?.gates) ? config.gates.map(coerceGate) : []),
     [config?.gates]
   );
@@ -259,6 +259,21 @@ const McpToolGatingFullscreen: React.FC<ConfigPanelProps> = ({
   // deny-by-default surface.
   const seedEffect: Effect = defaultEffect === 'deny' ? 'allow' : 'deny';
 
+  const isMcp = protocol === 'mcp';
+
+  // One empty rule shows on first open so the user has a row ready to fill in. It is written into
+  // the surface only when edited, so opening the editor is not an unsaved change. Removing it does
+  // not bring it back.
+  const [seed, setSeed] = useState<Gate | null>(() =>
+    isMcp && storedGates.length === 0
+      ? { id: newId(), name: '', description: '', action: { effect: seedEffect, patterns: [''] } }
+      : null
+  );
+  const gates: Gate[] = useMemo(
+    () => (storedGates.length === 0 && seed ? [seed] : storedGates),
+    [storedGates, seed]
+  );
+
   const setGates = (next: Gate[]) => updateFields({ gates: next });
 
   const addGate = () =>
@@ -266,13 +281,17 @@ const McpToolGatingFullscreen: React.FC<ConfigPanelProps> = ({
       ...gates,
       { id: newId(), name: '', description: '', action: { effect: seedEffect, patterns: [''] } },
     ]);
-  const removeGate = (idx: number) => setGates(gates.filter((_, i) => i !== idx));
+  const removeGate = (idx: number) => {
+    if (storedGates.length === 0) {
+      setSeed(null);
+      return;
+    }
+    setGates(gates.filter((_, i) => i !== idx));
+  };
   const patchGate = (idx: number, patch: Partial<Gate>) =>
     setGates(gates.map((g, i) => (i === idx ? { ...g, ...patch } : g)));
   const patchAction = (idx: number, patch: Partial<Gate['action']>) =>
     setGates(gates.map((g, i) => (i === idx ? { ...g, action: { ...g.action, ...patch } } : g)));
-
-  const isMcp = protocol === 'mcp';
 
   const runDryRun = () => {
     const sampleTools = parseSampleTools(dryRunTools);
@@ -292,25 +311,6 @@ const McpToolGatingFullscreen: React.FC<ConfigPanelProps> = ({
     setDryRunResult(dryRunToolGating(sampleTools, gates, defaultEffect));
     setDryRunError(null);
   };
-
-  // Seed one empty rule on first open so the user has a row ready to fill in
-  // without hunting for an "Add" button. Runs once; deleting all rules does
-  // not re-seed.
-  useEffect(() => {
-    if (isMcp && gates.length === 0) {
-      updateFields({
-        gates: [
-          {
-            id: newId(),
-            name: '',
-            description: '',
-            action: { effect: seedEffect, patterns: [''] },
-          },
-        ],
-      });
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
 
   useEffect(() => {
     if (!dryRunAutoRun) return;

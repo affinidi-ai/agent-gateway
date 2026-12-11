@@ -1,12 +1,6 @@
 import React from 'react';
-import { Badge } from '../shared/Badge';
-import type { SurfaceState } from './surfaceState';
-
-const STATE_TONE: Record<SurfaceState, 'success' | 'secondary' | 'warning'> = {
-  Ready: 'success',
-  Draft: 'secondary',
-  Disabled: 'warning',
-};
+import SurfaceStateBadge from './SurfaceStateBadge';
+import { KEPT_IN_THIS_BROWSER, type SurfaceState, unsavedChangesText } from './surfaceState';
 
 export interface SurfaceEditorHeaderProps {
   name: string;
@@ -44,16 +38,14 @@ const SurfaceEditorHeader: React.FC<SurfaceEditorHeaderProps> = ({
       <span className="surface-editor-header__name" title={name}>
         {name}
       </span>
-      <Badge value={state} tone={STATE_TONE[state]} size="sm" data-testid="surface-editor-state" />
+      <SurfaceStateBadge state={state} data-testid="surface-editor-state" />
     </div>
     <div className="surface-editor-header__changes">
       {changeCount > 0 && (
-        <span data-testid="surface-editor-change-count">
-          {changeCount} unsaved {changeCount === 1 ? 'change' : 'changes'}
-        </span>
+        <span data-testid="surface-editor-change-count">{unsavedChangesText(changeCount)}</span>
       )}
       {changeCount > 0 && kept && <span aria-hidden="true">·</span>}
-      {kept && <span data-testid="surface-editor-kept">Kept in this browser only</span>}
+      {kept && <span data-testid="surface-editor-kept">{KEPT_IN_THIS_BROWSER}</span>}
     </div>
     <div className="surface-editor-header__actions">
       {onDiscard && (
