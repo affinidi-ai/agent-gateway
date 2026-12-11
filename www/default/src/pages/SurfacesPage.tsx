@@ -6,10 +6,23 @@ import { AppButton } from '../components/shared/AppButton';
 import { Badge } from '../components/shared/Badge';
 import { EmptyState } from '../components/shared/EmptyState';
 import SearchInput from '../components/shared/SearchInput';
-import { ProtocolBadge, SURFACE_PROTOCOLS } from '../components/shared/ProtocolBadge';
+import {
+  knownProtocolMeta,
+  ProtocolBadge,
+  SURFACE_PROTOCOLS,
+} from '../components/shared/ProtocolBadge';
+import SurfaceStateBadge from '../components/surface-builder/SurfaceStateBadge';
+import {
+  KEPT_IN_THIS_BROWSER,
+  type SurfaceState,
+  surfaceState,
+  unsavedChangesText,
+} from '../components/surface-builder/surfaceState';
 import { DOCS_URL } from '../config/docs';
+import { useDraftOwner } from '../context/DraftOwnerContext';
 import { usePermissions } from '../context/PermissionsContext';
 import { useApp } from '../context/AppContext';
+import { listDrafts, newDraftProtocol, type SurfaceDraft } from '../utils/surfaceDrafts';
 import { timeAgo } from '../utils/stringUtils';
 
 /**
@@ -48,6 +61,22 @@ const SurfacesPage: React.FC = () => {
   const { hasPermission } = usePermissions();
   const canEdit = hasPermission('surfaces.edit');
   const { getCurrentStats } = useApp();
+  const draftOwner = useDraftOwner();
+  const drafts = useMemo(() => (draftOwner === null ? [] : listDrafts(draftOwner)), [draftOwner]);
+  const changeCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const draft of drafts) {
+      if (draft.savedFingerprint !== null && draft.changeCount > 0) {
+        counts.set(draft.surfaceId, draft.changeCount);
+      }
+    }
+    return counts;
+  }, [drafts]);
+  // Continuing a never-saved surface needs `surfaces.edit`, so only editors see their rows.
+  const neverSaved = useMemo(
+    () => (canEdit ? drafts.filter(draft => draft.savedFingerprint === null) : []),
+    [canEdit, drafts]
+  );
 
   const [surfaces, setSurfaces] = useState<AgentSurface[]>([]);
   const [loading, setLoading] = useState(true);
@@ -127,6 +156,13 @@ const SurfacesPage: React.FC = () => {
     return searched.filter(s => !!s.last_activity && new Date(s.last_activity) >= fiveMinutesAgo);
   }, [searched, recentOnly]);
 
+  // A never-saved surface has never been used, and only its name can be searched.
+  const visibleNeverSaved = useMemo(() => {
+    if (recentOnly) return [];
+    const term = searchTerm.trim().toLowerCase();
+    return term ? neverSaved.filter(d => d.name.toLowerCase().includes(term)) : neverSaved;
+  }, [neverSaved, searchTerm, recentOnly]);
+
   if (loading) {
     return (
       <div
@@ -195,10 +231,14 @@ const SurfacesPage: React.FC = () => {
       <SurfaceList
         allSurfaces={surfaces}
         visibleSurfaces={visible}
+        hasNeverSaved={neverSaved.length > 0}
+        visibleNeverSaved={visibleNeverSaved}
+        changeCounts={changeCounts}
         searchTerm={searchTerm}
         recentOnly={recentOnly}
         onToggleRecent={() => setRecentOnly(prev => !prev)}
         onOpen={s => navigate(`/surfaces/${encodeURIComponent(s.surface_id)}`)}
+        onOpenDraft={d => navigate(`/surfaces/new?draft=${encodeURIComponent(d.surfaceId)}`)}
         canEdit={canEdit}
         onAddSurface={() => navigate('/surfaces/new')}
       />
@@ -206,24 +246,59 @@ const SurfacesPage: React.FC = () => {
   );
 };
 
+/** The Status column: the saved state, then what this browser keeps for the surface, if anything. */
+const StatusCell: React.FC<{ id: string; state: SurfaceState; note: string | null }> = ({
+  id,
+  state,
+  note,
+}) => (
+  <div className="d-flex flex-wrap align-items-center small" style={{ gap: '0.35rem' }}>
+    <SurfaceStateBadge state={state} data-testid={`surfaces-state-${id}`} />
+    {note && (
+      <span className="text-muted" data-testid={`surfaces-note-${id}`}>
+        · {note}
+      </span>
+    )}
+  </div>
+);
+
 interface SurfaceListProps {
   allSurfaces: AgentSurface[];
   visibleSurfaces: AgentSurface[];
+  /** The user keeps a never-saved surface, even if the filters hide it. */
+  hasNeverSaved: boolean;
+  visibleNeverSaved: SurfaceDraft[];
+  /** Unsaved changes kept in this browser, by surface id. */
+  changeCounts: Map<string, number>;
   searchTerm: string;
   recentOnly: boolean;
   onToggleRecent: () => void;
   onOpen: (s: AgentSurface) => void;
+  onOpenDraft: (d: SurfaceDraft) => void;
   canEdit: boolean;
   onAddSurface: () => void;
 }
 
+/** Rows open on click, and on Enter while the row itself has the focus. */
+const rowOpener = (open: () => void) => ({
+  tabIndex: 0,
+  onClick: open,
+  onKeyDown: (e: React.KeyboardEvent<HTMLTableRowElement>) => {
+    if (e.key === 'Enter' && e.target === e.currentTarget) open();
+  },
+});
+
 const SurfaceList: React.FC<SurfaceListProps> = ({
   allSurfaces,
   visibleSurfaces,
+  hasNeverSaved,
+  visibleNeverSaved,
+  changeCounts,
   searchTerm,
   recentOnly,
   onToggleRecent,
   onOpen,
+  onOpenDraft,
   canEdit,
   onAddSurface,
 }) => {
@@ -263,14 +338,14 @@ const SurfaceList: React.FC<SurfaceListProps> = ({
         </h6>
       </div>
       <div className="card-body">
-        {allSurfaces.length === 0 ? (
+        {allSurfaces.length === 0 && !hasNeverSaved ? (
           <EmptyState
             icon="fa-layer-group"
             title="Create your first Agent Surface"
             body="Agent Surfaces are the core routing unit of the gateway. Create one to define how requests are authenticated, policy-checked, and forwarded to your agent."
             docsHref={DOCS_URL.createFirstSurface}
           />
-        ) : visibleSurfaces.length === 0 ? (
+        ) : visibleSurfaces.length === 0 && visibleNeverSaved.length === 0 ? (
           <div className="text-center text-muted py-5">
             <i className={`fas ${recentOnly ? 'fa-clock' : 'fa-search'} fa-3x mb-3`} />
             <p>
@@ -284,37 +359,79 @@ const SurfaceList: React.FC<SurfaceListProps> = ({
             <table className="table table-hover table-sm">
               <thead>
                 <tr>
+                  <th style={{ width: '14%' }}>Status</th>
                   <th style={{ width: '6%' }}>Protocol</th>
-                  <th style={{ width: '24%' }}>Surface</th>
-                  <th style={{ width: '20%' }}>Access Point</th>
-                  <th style={{ width: '25%' }}>Managed Agent</th>
-                  <th style={{ width: '10%' }}>Transit Points</th>
-                  <th style={{ width: '15%' }}>Last used</th>
+                  <th style={{ width: '22%' }}>Surface</th>
+                  <th style={{ width: '17%' }}>Access Point</th>
+                  <th style={{ width: '21%' }}>Managed Agent</th>
+                  <th className="text-nowrap" style={{ width: '8%' }}>
+                    Transit Points
+                  </th>
+                  <th style={{ width: '12%' }}>Last used</th>
                 </tr>
               </thead>
               <tbody>
+                {visibleNeverSaved.map(draft => {
+                  const protocol = newDraftProtocol(draft);
+                  return (
+                    <tr
+                      key={`draft-${draft.surfaceId}`}
+                      data-testid={`surfaces-draft-row-${draft.surfaceId}`}
+                      style={{ cursor: 'pointer' }}
+                      {...rowOpener(() => onOpenDraft(draft))}
+                    >
+                      <td>
+                        <StatusCell
+                          id={draft.surfaceId}
+                          state="Draft"
+                          note={KEPT_IN_THIS_BROWSER}
+                        />
+                      </td>
+                      <td>
+                        {protocol && knownProtocolMeta(protocol) && (
+                          <ProtocolBadge protocol={protocol} />
+                        )}
+                      </td>
+                      <td>
+                        <strong>{draft.name}</strong>
+                      </td>
+                      <td />
+                      <td />
+                      <td />
+                      <td />
+                    </tr>
+                  );
+                })}
                 {visibleSurfaces.map(surface => {
                   const isInactive = surface.status !== 'active';
+                  const changeCount = changeCounts.get(surface.surface_id);
                   return (
                     <tr
                       key={surface.surface_id}
                       data-testid={`surfaces-row-${surface.surface_id}`}
                       style={{ cursor: 'pointer', opacity: isInactive ? 0.55 : undefined }}
-                      onClick={() => onOpen(surface)}
+                      {...rowOpener(() => onOpen(surface))}
                     >
+                      <td>
+                        <StatusCell
+                          id={surface.surface_id}
+                          state={surfaceState(surface)}
+                          note={changeCount ? unsavedChangesText(changeCount) : null}
+                        />
+                      </td>
                       <td>
                         <ProtocolBadge protocol={surface.access_point.protocol} />
                       </td>
                       <td>
                         <div>
                           <strong>{surface.name}</strong>
-                          {isInactive && (
+                          {isInactive && surface.status !== 'disabled' && (
                             <span
                               className="badge text-bg-warning ms-2"
                               title={`Surface status: ${surface.status} — none of its routes are registered`}
                             >
                               <i className="fas fa-ban me-1" />
-                              {surface.status === 'disabled' ? 'Disabled' : surface.status}
+                              {surface.status}
                             </span>
                           )}
                         </div>

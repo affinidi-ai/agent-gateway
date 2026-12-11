@@ -285,6 +285,7 @@ Reserved patterns:
 | Surface Builder canvas node | `surface-node-<type>` | `surface-node-payment` |
 | Surface Builder save | `surface-save-button`, `surface-error-alert` | (the save button and the refused-save banner on `/surfaces/<id>`) |
 | Surface delete | `surface-delete-button`, `surface-delete-confirm`, `surface-delete-confirm-name`, `surface-delete-confirm-confirm`, `surface-delete-confirm-cancel` | (the delete button on `/surfaces/<id>` and its confirm popover) |
+| Surface drafts | `surface-editor-change-count`, `surface-editor-kept`, `surface-draft-banner`, `surface-back-button`, `surface-draft-discard-confirm` | (the editor header, the return banner, Back and the Discard question; see _Drafts_ in [`www/default/AGENTS.md`](../www/default/AGENTS.md#drafts)) |
 
 If you need a testid that does not yet exist on the dashboard, add it to the React
 component first (see the `data-testid` rules in [`www/default/AGENTS.md`](../www/default/AGENTS.md)),

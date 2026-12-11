@@ -291,5 +291,7 @@ external target** (writes the surface-wide `target.mcp_tool_gating`, `ownedBy:
 `transit.points[{owner}].mcp_tool_gating`, `ownedBy: 'target'`, folded by the
 Transit Point factory), with a summary sidebar and a fullscreen gate editor
 (mirrors the Payment element). The fullscreen editor leads with a **"By default,
-all tools are Allowed/Denied"** dropdown (writes `default_effect`) and auto-seeds
-one empty gate on open so the operator has a row ready to fill.
+all tools are Allowed/Denied"** dropdown (writes `default_effect`) and, on an MCP
+surface with no gates, shows one empty gate so the operator has a row ready to fill.
+That gate is written into the surface only once it is edited, so opening the editor
+is not an unsaved change; removing it, edited or not, does not bring it back.

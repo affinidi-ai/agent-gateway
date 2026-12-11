@@ -14,7 +14,11 @@ import {
 } from '../components/surface-builder/elements/saveWarnings';
 import { useSurfaceBuilder } from '../components/surface-builder/hooks/useSurfaceBuilder';
 import { useSaveShortcut } from '../components/surface-builder/hooks/useSaveShortcut';
-import { useDiscardWithUndo } from '../components/surface-builder/hooks/useDiscardWithUndo';
+import { useSurfaceDraft } from '../components/surface-builder/hooks/useSurfaceDraft';
+import { useDraftOwner } from '../context/DraftOwnerContext';
+import { configTextOf, readDraft, withConfigText } from '../utils/surfaceDrafts';
+import { hasPendingTargetAuth } from '../components/surface-builder/elements/targetAuthPending';
+import { withoutNodePositions } from '../utils/surfaceDirtySignature';
 import SurfaceFormShell, {
   type SurfaceFormView,
 } from '../components/surface-builder/SurfaceFormShell';
@@ -48,10 +52,15 @@ import { showToast } from '../utils/toaster';
 import { saveWarningMessages } from '../components/surface-builder/elements/payment/saveWarnings';
 import { firstMissingAuthorityNode } from '../components/surface-builder/elements/missingAuthority';
 import { useAuthorityDids } from '../components/surface-builder/hooks/useAuthorityDids';
+import SurfaceEditorHeader from '../components/surface-builder/SurfaceEditorHeader';
+import { surfaceState } from '../components/surface-builder/surfaceState';
+import ConfirmPopover from '../components/shared/ConfirmPopover';
 import './SurfaceBuilder.css';
 
 const WELCOME_DISMISSED_KEY = 'surface-builder-welcome-dismissed';
 const GENERATED_NAME_SIGNATURE = '\u0000generated-name';
+/** A new surface's id, as `crypto.randomUUID` makes it: the only `?draft=` the page reads. */
+const DRAFT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 interface CreateBuilderState {
   nodes: CanvasNode[];
@@ -82,7 +91,14 @@ function serializeDirtySignature(inputs: {
 
 const AddSurfacePage: React.FC = () => {
   const navigate = useNavigate();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const draftOwner = useDraftOwner();
+  // `/surfaces/new?draft=<id>` continues the never-saved surface kept under that id, when it is
+  // the signed-in user's: the picker is skipped and the Access Point is not seeded over it.
+  const [resumedDraft] = useState(() => {
+    const id = searchParams.get('draft');
+    return draftOwner !== null && id && DRAFT_ID.test(id) ? readDraft(draftOwner, id) : null;
+  });
 
   const initialProtocol: Protocol = (() => {
     const raw = searchParams.get('protocol');
@@ -96,7 +112,9 @@ const AddSurfacePage: React.FC = () => {
   const protocolPrefilled = ALL_PROTOCOLS.includes(
     (searchParams.get('protocol') ?? '') as Protocol
   );
-  const [protocolPickerShown, setProtocolPickerShown] = useState(!protocolPrefilled);
+  const [protocolPickerShown, setProtocolPickerShown] = useState(
+    !protocolPrefilled && !resumedDraft
+  );
 
   // Surface picker: the modal lists every full `starter`-tagged
   // template; picking one auto-applies it and dismisses the picker.
@@ -116,7 +134,7 @@ const AddSurfacePage: React.FC = () => {
   const [tagsCsv, setTagsCsv] = useState('');
   const [status, setStatus] = useState<AgentSurface['status']>('active');
   const [protocol, setProtocol] = useState<Protocol>(initialProtocol);
-  const [surfaceId] = useState<string>(() => crypto.randomUUID());
+  const [surfaceId] = useState<string>(() => resumedDraft?.surfaceId ?? crypto.randomUUID());
   const [existingSurfaces, setExistingSurfaces] = useState<AgentSurface[] | null>(null);
   // `null` keeps the generated `<protocol>_surface_<n>` default, which
   // follows the protocol until the user types a different name.
@@ -134,6 +152,7 @@ const AddSurfacePage: React.FC = () => {
   const [signing, setSigning] = useState<SurfaceSigning | undefined>(undefined);
 
   const [saving, setSaving] = useState(false);
+  const [discardAnchor, setDiscardAnchor] = useState<HTMLElement | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [hasAttemptedSave, setHasAttemptedSave] = useState(false);
   const surfacePolicyLoadState = useSurfacePolicyDefinitions();
@@ -201,7 +220,7 @@ const AddSurfacePage: React.FC = () => {
   // reports as Configured before the user clicks it. Without this, the
   // AP shows Incomplete on first canvas visit even though the panel
   // would have auto-filled the same values on its first render.
-  const apSeededRef = React.useRef(false);
+  const apSeededRef = React.useRef(resumedDraft !== null);
   useEffect(() => {
     if (apSeededRef.current) return;
     let alive = true;
@@ -247,10 +266,13 @@ const AddSurfacePage: React.FC = () => {
    */
   const baselineRef = useRef<string | null>(null);
   /**
-   * Set to true the moment the user clicks Create successfully so the
-   * post-create `navigate('/surfaces')` doesn't trigger the prompt.
+   * Set once the surface is created or its draft discarded, so nothing is
+   * kept again while the page navigates away.
    */
-  const justCreatedRef = useRef(false);
+  const leavingRef = useRef(false);
+  // Set from `useSurfaceDraft` and after `applyJsonPayloadToCanvas`, both declared further down.
+  const deleteDraftRef = useRef<() => void>(() => {});
+  const applyPayloadRef = useRef<(payload: unknown) => string | null>(() => null);
   const builder = useSurfaceBuilder<CreateBuilderState>(
     {
       nodes: [
@@ -489,7 +511,8 @@ const AddSurfacePage: React.FC = () => {
           headerWarnings = warnings;
         },
       });
-      justCreatedRef.current = true;
+      leavingRef.current = true;
+      deleteDraftRef.current();
       const serverWarnings = [...headerWarnings, ...saveWarningMessages(created?.warnings)];
       // Surface non-blocking structural warnings AFTER create. See
       // SurfaceDetailPage for full rationale.
@@ -564,15 +587,59 @@ const AddSurfacePage: React.FC = () => {
     baselineRef.current = currentSignature;
   }, [builder.state.nodes, currentSignature]);
 
-  const isDirty =
-    !saving &&
-    !justCreatedRef.current &&
+  const currentSignatureRef = useRef(currentSignature);
+  currentSignatureRef.current = currentSignature;
+  const hasChanges = () =>
+    !leavingRef.current &&
     baselineRef.current !== null &&
-    baselineRef.current !== currentSignature;
-  const { discard } = useDiscardWithUndo({ dirty: isDirty, navigateTo: '/surfaces' });
+    withoutNodePositions(baselineRef.current) !== withoutNodePositions(currentSignatureRef.current);
+  const draft = useSurfaceDraft({
+    owner: draftOwner,
+    surfaceId,
+    isNew: true,
+    saved: null,
+    loading: false,
+    busy: saving,
+    signature: currentSignature,
+    hasChanges,
+    capture: () =>
+      withConfigText(JSON.stringify({ payload: buildSurfacePayload(), customName }), jsonOverride),
+    holdBack: hasPendingTargetAuth(builder.state.nodes),
+    restore: snapshot => {
+      try {
+        const kept = JSON.parse(snapshot) as {
+          payload?: Record<string, unknown>;
+          customName?: unknown;
+        };
+        if (!kept.payload || typeof kept.payload !== 'object') return;
+        // The name is put back as typed, or left to follow the protocol when it was generated.
+        const { name: _name, ...payload } = kept.payload;
+        applyPayloadRef.current(payload);
+        setName(typeof kept.customName === 'string' ? kept.customName : null);
+        setJsonOverride(configTextOf(snapshot));
+      } catch {
+        // Not a snapshot this page wrote: the surface starts as new.
+      }
+    },
+    name,
+    onKept: () => {
+      if (searchParams.get('draft') !== surfaceId) {
+        setSearchParams({ draft: surfaceId }, { replace: true });
+      }
+    },
+  });
+  deleteDraftRef.current = draft.deleteDraft;
+
+  // A surface never saved has no saved version to return to: its draft is deleted.
+  const handleDiscardDraft = () => {
+    setDiscardAnchor(null);
+    leavingRef.current = true;
+    draft.deleteDraft();
+    navigate('/surfaces');
+  };
 
   useSaveShortcut(() => {
-    if (saving) return;
+    if (saving || discardAnchor) return;
     const blocking = computeBlockingReason();
     if (blocking) {
       showBlockingToast(blocking);
@@ -657,6 +724,7 @@ const AddSurfacePage: React.FC = () => {
     },
     [builder, setTypedName]
   );
+  applyPayloadRef.current = applyJsonPayloadToCanvas;
 
   const handleApplyStarterTemplate = useCallback(
     async (tpl: import('../api').SurfaceTemplate) => {
@@ -842,6 +910,18 @@ const AddSurfacePage: React.FC = () => {
           {error}
         </div>
       )}
+      {discardAnchor && (
+        <ConfirmPopover
+          anchor={discardAnchor}
+          testId="add-surface-discard-confirm"
+          icon="fa-triangle-exclamation"
+          title="Discard changes?"
+          confirmLabel="Discard"
+          confirmVariant="danger"
+          onConfirm={handleDiscardDraft}
+          onCancel={() => setDiscardAnchor(null)}
+        />
+      )}
 
       <SurfaceFormShell
         mode="create"
@@ -889,27 +969,42 @@ const AddSurfacePage: React.FC = () => {
         accessPointNotice={accessPointNotice}
         accessPointChecksCallers={hasCallerAuthentication(draftPayload)}
         authorityDids={authorityDids}
+        editorHeader={
+          <SurfaceEditorHeader
+            name={name}
+            state={surfaceState(null)}
+            changeCount={0}
+            kept={draft.hasDraft && draft.kept}
+            busy={saving}
+            onDiscard={
+              draft.hasDraft
+                ? anchor => setDiscardAnchor(prev => (prev === anchor ? null : anchor))
+                : undefined
+            }
+            save={{
+              testId: 'add-surface-create-button',
+              onClick: handleCreate,
+              disabled: saving || !!saveDisabledReason,
+              saving,
+              title: saveDisabledReason,
+            }}
+          />
+        }
         manageActions={
           <div className="d-flex gap-2">
             <button
               type="button"
               className="btn btn-secondary btn-sm"
               data-testid="add-surface-back-button"
-              onClick={discard}
+              onClick={e => {
+                // While this browser keeps none of the changes, Back asks the Discard question.
+                if (draft.kept || !hasChanges()) navigate('/surfaces');
+                else setDiscardAnchor(e.currentTarget);
+              }}
               disabled={saving}
               title="Back to surfaces"
             >
               <i className="fas fa-arrow-left" />
-            </button>
-            <button
-              type="button"
-              className="btn btn-success btn-sm"
-              data-testid="add-surface-create-button"
-              onClick={handleCreate}
-              disabled={saving || !!saveDisabledReason}
-              title={saveDisabledReason || (saving ? 'Creating…' : 'Create surface')}
-            >
-              {saving ? <i className="fas fa-spinner fa-spin" /> : <i className="fas fa-check" />}
             </button>
           </div>
         }

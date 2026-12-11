@@ -195,6 +195,13 @@ The Surface Builder labels an Access Point's URL **Entry point URL**, with a cop
 Access Point panel and on the canvas, and names a new surface `<protocol>_surface_<n>`; see
 _Surface Builder_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#surface-builder).
 
+The surface editor keeps unsaved changes as a draft in this browser, per signed-in user, until
+**Save and apply** or **Discard changes**; the gateway serves the last saved version meanwhile.
+The editor header and the Surfaces list's Status column show the saved state (Ready, Draft or
+Disabled) with the count of unsaved changes, the list shows each never-saved surface as a Draft
+row "Kept in this browser only", and Sign Out first warns how many drafts it deletes. See
+_Drafts_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#drafts).
+
 The Surface Builder's inbound Identity **From API Key** shows no key picker, since each caller is
 identified by the API key it presents, and blocks Save unless a Caller Context method is API Key
 or API Key Provider. An inbound **From JWT Claims** blocks Save unless a Caller Context method is

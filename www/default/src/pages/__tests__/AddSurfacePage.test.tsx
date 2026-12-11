@@ -10,13 +10,17 @@ import {
   showKeepOpenWarningToast,
   showSuccessCountdownToast,
   showToast,
+  showUndoToast,
 } from '../../utils/toaster';
+import { DraftOwnerProvider } from '../../context/DraftOwnerContext';
+import { listDrafts, type SurfaceDraft } from '../../utils/surfaceDrafts';
 
 jest.mock('../../utils/toaster', () => ({
   ...jest.requireActual('../../utils/toaster'),
   showToast: jest.fn(),
   showKeepOpenWarningToast: jest.fn(),
   showSuccessCountdownToast: jest.fn(),
+  showUndoToast: jest.fn(),
 }));
 
 const keepOpenToast = showKeepOpenWarningToast as jest.Mock;
@@ -95,7 +99,18 @@ function MockSurfaceFormShell(props: any) {
       >
         Set target
       </button>
+      <button
+        onClick={() => {
+          const target = props.builder.state.nodes.find((n: any) => n.id === 'target');
+          props.builder.handleNodeUpdate('target', { ...target.config, target_auth_enabled: true });
+        }}
+      >
+        Turn on Target authentication
+      </button>
+      <button onClick={() => props.setJsonOverride('{ "name": ')}>Type unfinished config</button>
+      <output data-testid="config-text">{props.jsonOverride ?? ''}</output>
       <output data-testid="access-point-notice">{props.accessPointNotice ?? ''}</output>
+      {props.editorHeader}
       {props.manageActions}
     </div>
   );
@@ -389,7 +404,7 @@ describe('AddSurfacePage create warnings', () => {
     });
     renderAt();
     await routeSeeded();
-    fireEvent.click(screen.getByTitle('Create surface'));
+    fireEvent.click(screen.getByTestId('add-surface-create-button'));
     await waitFor(() =>
       expect(keepOpenToast.mock.calls.length + successToast.mock.calls.length).toBe(1)
     );
@@ -445,5 +460,267 @@ describe('AddSurfacePage create warnings', () => {
     expect(shown).toHaveLength(1);
     expect(shown[0]).not.toContain('Transit Point');
     expect(await screen.findByTestId('location')).toHaveTextContent(/^\/surfaces null$/);
+  });
+});
+
+describe('AddSurfacePage drafts', () => {
+  let createSurface: jest.SpyInstance;
+
+  function UrlProbe() {
+    const location = useLocation();
+    return <output data-testid="url">{`${location.pathname}${location.search}`}</output>;
+  }
+
+  const renderDraftPage = (url = '/surfaces/new?protocol=a2a', owner = 'user-1') =>
+    render(
+      <DraftOwnerProvider value={owner}>
+        <MemoryRouter initialEntries={[url]}>
+          <Routes>
+            <Route
+              path="/surfaces/new"
+              element={
+                <>
+                  <AddSurfacePage />
+                  <UrlProbe />
+                </>
+              }
+            />
+            <Route path="/surfaces" element={<output data-testid="surfaces-list" />} />
+          </Routes>
+        </MemoryRouter>
+      </DraftOwnerProvider>
+    );
+
+  const onlyDraft = (owner = 'user-1'): SurfaceDraft => {
+    const drafts = listDrafts(owner);
+    expect(drafts).toHaveLength(1);
+    return drafts[0];
+  };
+
+  /** Starts a surface, keeps a change as its draft, and leaves the page. */
+  const keepDraft = async () => {
+    const { unmount } = renderDraftPage();
+    await routeSeeded();
+    fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'payments' } });
+    editDescription();
+    await waitFor(() => expect(listDrafts('user-1')).toHaveLength(1));
+    unmount();
+    return onlyDraft();
+  };
+
+  beforeAll(() => {
+    mockCompleteCanvas = true;
+  });
+
+  afterAll(() => {
+    mockCompleteCanvas = false;
+  });
+
+  beforeEach(() => {
+    jest.restoreAllMocks();
+    localStorage.clear();
+    (showUndoToast as jest.Mock).mockReset();
+    routingConfig.mockReset();
+    routingConfig.mockResolvedValue({
+      available_listen_addresses: ['https://gw.example'],
+      channel_path_prefix: [{ id: 'agents', name: 'Agents', prefix: '/agents' }],
+    });
+    jest.spyOn(apiClient, 'listSurfaces').mockResolvedValue([]);
+    createSurface = jest
+      .spyOn(apiClient, 'createSurface')
+      .mockResolvedValue({} as unknown as AgentSurface);
+  });
+
+  it('keeps a new surface as a draft once it changes, and names the draft in the address', async () => {
+    renderDraftPage();
+    await routeSeeded();
+
+    editDescription();
+
+    await waitFor(() => expect(listDrafts('user-1')).toHaveLength(1));
+    const draft = onlyDraft();
+    expect(draft.savedFingerprint).toBeNull();
+    expect(draft.name).toBe('a2a_surface_1');
+    expect(screen.getByTestId('url')).toHaveTextContent(`/surfaces/new?draft=${draft.surfaceId}`);
+  });
+
+  it('keeps no draft while nothing changed', async () => {
+    renderDraftPage();
+    await routeSeeded();
+    await act(() => new Promise<void>(resolve => setTimeout(resolve, 0)));
+
+    expect(listDrafts('user-1')).toEqual([]);
+  });
+
+  it('continues a draft from its address without the protocol picker', async () => {
+    const draft = await keepDraft();
+
+    renderDraftPage(`/surfaces/new?draft=${draft.surfaceId}`);
+
+    expect(await screen.findByLabelText('Description')).toHaveValue('edited');
+    expect(screen.getByTestId('name')).toHaveTextContent(/^payments$/);
+    await act(() => new Promise<void>(resolve => setTimeout(resolve, 0)));
+    expect(onlyDraft().surfaceId).toBe(draft.surfaceId);
+  });
+
+  it('creates the surface under the id of its draft and deletes the draft', async () => {
+    const draft = await keepDraft();
+    renderDraftPage(`/surfaces/new?draft=${draft.surfaceId}`);
+    fireEvent.click(await screen.findByText('Set target'));
+
+    fireEvent.click(screen.getByTestId('add-surface-create-button'));
+
+    await waitFor(() => expect(createSurface).toHaveBeenCalledTimes(1));
+    expect(createSurface.mock.calls[0][0].surface_id).toBe(draft.surfaceId);
+    expect(await screen.findByTestId('surfaces-list')).toBeInTheDocument();
+    expect(listDrafts('user-1')).toEqual([]);
+  });
+
+  it('keeps the draft when the create fails', async () => {
+    createSurface.mockRejectedValue(new Error('Route already in use'));
+    renderDraftPage();
+    await routeSeeded();
+    fireEvent.click(screen.getByText('Set target'));
+    await waitFor(() => expect(listDrafts('user-1')).toHaveLength(1));
+
+    fireEvent.click(screen.getByTestId('add-surface-create-button'));
+
+    await waitFor(() => expect(createSurface).toHaveBeenCalledTimes(1));
+    await act(() => new Promise<void>(resolve => setTimeout(resolve, 0)));
+    expect(listDrafts('user-1')).toHaveLength(1);
+  });
+
+  it('keeps the draft when its changes are undone', async () => {
+    renderDraftPage();
+    await routeSeeded();
+    editDescription();
+    await waitFor(() => expect(listDrafts('user-1')).toHaveLength(1));
+
+    fireEvent.change(screen.getByLabelText('Description'), { target: { value: '' } });
+    await act(() => new Promise<void>(resolve => setTimeout(resolve, 0)));
+
+    expect(listDrafts('user-1')).toHaveLength(1);
+  });
+
+  it('leaves on Back without a question or an Undo toast, and keeps the draft', async () => {
+    renderDraftPage();
+    await routeSeeded();
+    editDescription();
+    await waitFor(() => expect(listDrafts('user-1')).toHaveLength(1));
+
+    fireEvent.click(screen.getByTestId('add-surface-back-button'));
+
+    expect(await screen.findByTestId('surfaces-list')).toBeInTheDocument();
+    expect(showUndoToast).not.toHaveBeenCalled();
+    expect(isDirty()).toBe(false);
+    expect(listDrafts('user-1')).toHaveLength(1);
+  });
+
+  it('asks before Back when the browser refuses the draft, and leaves only on Discard', async () => {
+    jest.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('QuotaExceededError');
+    });
+    renderDraftPage();
+    await routeSeeded();
+    editDescription();
+    await waitFor(() => expect(isDirty()).toBe(true));
+
+    fireEvent.click(screen.getByTestId('add-surface-back-button'));
+    fireEvent.click(await screen.findByTestId('add-surface-discard-confirm-cancel'));
+
+    expect(screen.queryByTestId('surfaces-list')).toBeNull();
+
+    fireEvent.click(screen.getByTestId('add-surface-back-button'));
+    fireEvent.click(await screen.findByTestId('add-surface-discard-confirm-confirm'));
+
+    expect(await screen.findByTestId('surfaces-list')).toBeInTheDocument();
+  });
+
+  it('asks before Back while Target authentication has no secret picked, and keeps no draft', async () => {
+    renderDraftPage();
+    await routeSeeded();
+    fireEvent.click(screen.getByText('Turn on Target authentication'));
+    editDescription();
+    await waitFor(() => expect(isDirty()).toBe(true));
+
+    fireEvent.click(screen.getByTestId('add-surface-back-button'));
+
+    expect(await screen.findByTestId('add-surface-discard-confirm')).toBeInTheDocument();
+    expect(screen.queryByTestId('surfaces-list')).toBeNull();
+    expect(screen.queryByTestId('surface-editor-kept')).toBeNull();
+    expect(listDrafts('user-1')).toEqual([]);
+  });
+
+  it('keeps the Config view text that does not parse yet with the draft', async () => {
+    const { unmount } = renderDraftPage();
+    await routeSeeded();
+    fireEvent.click(screen.getByText('Type unfinished config'));
+    await waitFor(() => expect(listDrafts('user-1')).toHaveLength(1));
+    const draft = onlyDraft();
+    unmount();
+
+    renderDraftPage(`/surfaces/new?draft=${draft.surfaceId}`);
+
+    await waitFor(() => expect(screen.getByTestId('config-text')).toHaveTextContent('{ "name":'));
+  });
+
+  it('starts a new surface, with the picker, from the draft address of another user', async () => {
+    const draft = await keepDraft();
+
+    renderDraftPage(`/surfaces/new?draft=${draft.surfaceId}`, 'user-2');
+    await act(() => new Promise<void>(resolve => setTimeout(resolve, 0)));
+
+    expect(screen.queryByLabelText('Description')).toBeNull();
+    expect(listDrafts('user-2')).toEqual([]);
+  });
+
+  describe('editor header', () => {
+    it('shows the name as Draft with Save and apply, and nothing kept yet', async () => {
+      renderDraftPage();
+      await routeSeeded();
+
+      const header = screen.getByTestId('surface-editor-header');
+      expect(header).toHaveTextContent('a2a_surface_1');
+      expect(screen.getByTestId('surface-editor-state')).toHaveTextContent('Draft');
+      expect(screen.getByTestId('add-surface-create-button')).toHaveTextContent('Save and apply');
+      expect(screen.queryByTestId('surface-editor-kept')).toBeNull();
+      expect(screen.queryByTestId('surface-editor-discard-button')).toBeNull();
+    });
+
+    it('says the draft is kept in this browser only, with no count', async () => {
+      renderDraftPage();
+      await routeSeeded();
+
+      editDescription();
+
+      expect(await screen.findByTestId('surface-editor-kept')).toHaveTextContent(
+        'Kept in this browser only'
+      );
+      expect(screen.queryByTestId('surface-editor-change-count')).toBeNull();
+    });
+
+    it('keeps the draft when Discard changes is cancelled', async () => {
+      renderDraftPage();
+      await routeSeeded();
+      editDescription();
+
+      fireEvent.click(await screen.findByTestId('surface-editor-discard-button'));
+      fireEvent.click(await screen.findByTestId('add-surface-discard-confirm-cancel'));
+
+      expect(screen.queryByTestId('add-surface-discard-confirm')).toBeNull();
+      expect(listDrafts('user-1')).toHaveLength(1);
+    });
+
+    it('deletes the draft on Discard changes and returns to the surfaces', async () => {
+      renderDraftPage();
+      await routeSeeded();
+      editDescription();
+
+      fireEvent.click(await screen.findByTestId('surface-editor-discard-button'));
+      fireEvent.click(await screen.findByTestId('add-surface-discard-confirm-confirm'));
+
+      expect(await screen.findByTestId('surfaces-list')).toBeInTheDocument();
+      expect(listDrafts('user-1')).toEqual([]);
+    });
   });
 });

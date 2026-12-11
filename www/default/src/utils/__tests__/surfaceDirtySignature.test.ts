@@ -1,4 +1,4 @@
-import { withoutCanvasLayout } from '../surfaceDirtySignature';
+import { withoutCanvasLayout, withoutNodePositions } from '../surfaceDirtySignature';
 
 const signature = (canvas: unknown, extra: Record<string, unknown> = {}) =>
   JSON.stringify({
@@ -27,6 +27,30 @@ describe('withoutCanvasLayout', () => {
     });
     expect(before).not.toBe(after);
     expect(withoutCanvasLayout(before)).toBe(withoutCanvasLayout(after));
+  });
+
+  it('ignores the size of a node', () => {
+    const sized = (radius: number) =>
+      signature({
+        ...canvas({ x: 10, y: 30 }),
+        nodes: [{ id: 'rate-limit', type: 'rate-limit', position: { x: 10, y: 30 }, radius }],
+      });
+    expect(withoutCanvasLayout(sized(20))).toBe(withoutCanvasLayout(sized(36)));
+  });
+
+  it('ignores the route parts the Listen Path picker keeps beside the route', () => {
+    const accessPoint = (config: Record<string, unknown>) =>
+      signature({
+        ...canvas({ x: 10, y: 30 }),
+        nodes: [{ id: 'access-point', type: 'access-point', position: { x: 10, y: 30 }, config }],
+      });
+    const loaded = accessPoint({ route: '/agents/a' });
+    const split = accessPoint({ route: '/agents/a', route_prefix: '/agents', route_suffix: 'a' });
+
+    expect(withoutCanvasLayout(split)).toBe(withoutCanvasLayout(loaded));
+    expect(withoutCanvasLayout(accessPoint({ route: '/agents/b' }))).not.toBe(
+      withoutCanvasLayout(loaded)
+    );
   });
 
   it('still tells apart a change to a node config', () => {
@@ -82,5 +106,51 @@ describe('withoutCanvasLayout', () => {
     expect(JSON.parse(JSON.parse(withoutCanvasLayout(noCanvas)).variantsSig).s.__base__).toEqual({
       target: {},
     });
+  });
+});
+
+describe('withoutNodePositions', () => {
+  const flatSignature = (nodes: unknown[], description = '') =>
+    JSON.stringify({ nodes, description });
+
+  it('ignores where nodes sit', () => {
+    const before = flatSignature([{ id: 'npc', config: { a: 1 }, position: { x: 1, y: 2 } }]);
+    const moved = flatSignature([{ id: 'npc', config: { a: 1 }, position: { x: 9, y: 9 } }]);
+
+    expect(withoutNodePositions(moved)).toBe(withoutNodePositions(before));
+  });
+
+  it('ignores the size of a node', () => {
+    const before = flatSignature([{ id: 'npc', config: { a: 1 }, radius: 20 }]);
+    const resized = flatSignature([{ id: 'npc', config: { a: 1 }, radius: 36 }]);
+
+    expect(withoutNodePositions(resized)).toBe(withoutNodePositions(before));
+  });
+
+  it('ignores the route parts the Listen Path picker keeps beside the route', () => {
+    const before = flatSignature([{ id: 'access-point', config: { route: '/agents/a' } }]);
+    const split = flatSignature([
+      {
+        id: 'access-point',
+        config: { route: '/agents/a', route_prefix: '/agents', route_suffix: 'a' },
+      },
+    ]);
+
+    expect(withoutNodePositions(split)).toBe(withoutNodePositions(before));
+  });
+
+  it('keeps every other change', () => {
+    const before = flatSignature([{ id: 'npc', config: { a: 1 }, position: { x: 1, y: 2 } }]);
+
+    expect(withoutNodePositions(flatSignature([{ id: 'npc', config: { a: 2 } }]))).not.toBe(
+      withoutNodePositions(before)
+    );
+    expect(
+      withoutNodePositions(flatSignature([{ id: 'npc', config: { a: 1 } }], 'edited'))
+    ).not.toBe(withoutNodePositions(before));
+  });
+
+  it('returns a signature it cannot read unchanged', () => {
+    expect(withoutNodePositions('not json')).toBe('not json');
   });
 });

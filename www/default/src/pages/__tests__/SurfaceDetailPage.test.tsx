@@ -1,22 +1,32 @@
 import React from 'react';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import '@testing-library/jest-dom';
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import SurfaceDetailPage from '../SurfaceDetailPage';
-import { apiClient } from '../../api';
+import { ApiError, apiClient } from '../../api';
 import type { AgentSurface } from '../../api';
 import {
   closeKeptToast,
   showKeepOpenWarningToast,
   showSuccessCountdownToast,
   showToast,
+  showUndoToast,
 } from '../../utils/toaster';
+import { DraftOwnerProvider } from '../../context/DraftOwnerContext';
+import {
+  listDrafts,
+  readDraft,
+  savedSurfaceFingerprint,
+  writeDraft,
+} from '../../utils/surfaceDrafts';
+import { formatDateTime } from '../../utils/stringUtils';
 
 jest.mock('../../utils/toaster', () => ({
   ...jest.requireActual('../../utils/toaster'),
   showToast: jest.fn(),
   showKeepOpenWarningToast: jest.fn(),
   showSuccessCountdownToast: jest.fn(),
+  showUndoToast: jest.fn(),
   closeKeptToast: jest.fn(),
 }));
 
@@ -66,18 +76,66 @@ jest.mock(
 );
 
 function MockSurfaceFormShell(props: any) {
+  const accessPoint = () => props.builder.state.nodes.find((n: any) => n.id === 'access-point');
   const setPublic = (value: boolean) => {
-    const ap = props.builder.state.nodes.find((n: any) => n.id === 'access-point');
-    props.builder.handleNodeUpdate('access-point', { ...ap.config, public: value });
+    props.builder.handleNodeUpdate('access-point', { ...accessPoint().config, public: value });
+  };
+  const fillRouteParts = () => {
+    props.builder.handleNodeUpdate('access-point', {
+      ...accessPoint().config,
+      route_prefix: '/agents',
+      route_suffix: 'a',
+    });
   };
   return (
     <div>
+      {props.editorHeader}
       {props.topBanner}
+      <output data-testid="changed-node-ids">{(props.changedNodeIds ?? []).join(',')}</output>
       <output data-testid="meta-warnings">{(props.saveWarnings ?? []).join('|')}</output>
       <button onClick={() => setPublic(true)}>Turn on Public access</button>
       <button onClick={() => setPublic(false)}>Close Access Point</button>
+      <button onClick={fillRouteParts}>Fill in the route parts</button>
+      <button onClick={() => props.setMeta.setDescription('edited')}>Edit the description</button>
+      <button
+        onClick={() => {
+          const { public: _public, ...config } = accessPoint().config;
+          props.builder.handleNodeUpdate('access-point', config);
+        }}
+      >
+        Undo Public access
+      </button>
+      <button onClick={() => props.setJsonOverride('{ "name": ')}>Type unfinished config</button>
+      <button
+        onClick={() => {
+          const target = props.builder.state.nodes.find((n: any) => n.id === 'target');
+          props.builder.handleNodeUpdate('target', { ...target.config, target_auth_secret_id: '' });
+        }}
+      >
+        Clear the Target authentication secret
+      </button>
+      <button
+        onClick={() => {
+          const target = props.builder.state.nodes.find((n: any) => n.id === 'target');
+          props.builder.handleNodeUpdate('target', {
+            ...target.config,
+            target_auth_enabled: false,
+          });
+        }}
+      >
+        Turn off Target authentication
+      </button>
+      <output data-testid="config-text">{props.jsonOverride ?? ''}</output>
+      <output data-testid="access-point-route-suffix">
+        {String(accessPoint()?.config?.route_suffix)}
+      </output>
       <output data-testid="access-point-notice">{props.accessPointNotice ?? ''}</output>
       <output data-testid="legacy-access-point">{String(props.legacyAccessPoint)}</output>
+      <output data-testid="access-point-public">
+        {String(
+          props.builder.state.nodes.find((n: any) => n.id === 'access-point')?.config?.public
+        )}
+      </output>
       <output data-testid="selected-node-type">
         {props.builder.state.nodes.find((n: any) => n.id === props.builder.state.selectedNodeId)
           ?.type ?? ''}
@@ -198,7 +256,7 @@ describe('SurfaceDetailPage save warnings', () => {
       return surface;
     });
     renderAt(null);
-    fireEvent.click(await screen.findByTitle('Save changes'));
+    fireEvent.click(await screen.findByTestId('surface-save-button'));
     await waitFor(() => expect(keepOpenToast).toHaveBeenCalled());
 
     expect(screen.getByTestId('meta-warnings')).toHaveTextContent(updateWarning);
@@ -912,5 +970,676 @@ describe('SurfaceDetailPage delete', () => {
     expect(screen.queryByTestId('surface-delete-confirm')).toBeNull();
     expect(screen.queryByTestId('surfaces-list')).toBeNull();
     await waitFor(() => expect(screen.getByTestId('surface-delete-button')).toHaveFocus());
+  });
+});
+
+describe('SurfaceDetailPage drafts', () => {
+  const renderDraftPage = (owner: string | null = 'user-1') =>
+    render(
+      <DraftOwnerProvider value={owner}>
+        <MemoryRouter initialEntries={['/surfaces/s1']}>
+          <Routes>
+            <Route
+              path="/surfaces/:surfaceId"
+              element={
+                <>
+                  <SurfaceDetailPage />
+                  <LocationProbe />
+                </>
+              }
+            />
+            <Route path="/surfaces" element={<output data-testid="surfaces-list" />} />
+          </Routes>
+        </MemoryRouter>
+      </DraftOwnerProvider>
+    );
+
+  const editAndKeep = async () => {
+    fireEvent.click(await screen.findByText('Turn on Public access'));
+    await waitFor(() => expect(readDraft('user-1', 's1')).not.toBeNull());
+  };
+
+  /** Keeps a draft as the editor writes it, then reopens the surface as a new visit. */
+  const reopenWithDraft = async (keptAt = '2026-12-01T09:30:00.000Z') => {
+    const { unmount } = renderDraftPage();
+    await editAndKeep();
+    writeDraft('user-1', { ...readDraft('user-1', 's1')!, keptAt });
+    unmount();
+    renderDraftPage();
+    return screen.findByTestId('surface-draft-banner');
+  };
+
+  const leavePrompted = () => {
+    const event = new Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+
+  beforeEach(() => {
+    localStorage.clear();
+    (showUndoToast as jest.Mock).mockReset();
+    jest
+      .spyOn(apiClient, 'getSurface')
+      .mockImplementation(async (id: string) => ({ ...surface, surface_id: id }));
+  });
+
+  it('keeps a change as a draft of the signed-in user, from the saved version it started on', async () => {
+    renderDraftPage();
+
+    await editAndKeep();
+
+    const draft = readDraft('user-1', 's1');
+    expect(draft?.name).toBe('agent');
+    expect(draft?.savedFingerprint).toBe(savedSurfaceFingerprint(surface));
+    expect(listDrafts('user-2')).toEqual([]);
+  });
+
+  it('keeps no draft while nothing changed', async () => {
+    renderDraftPage();
+    await screen.findByTestId('surface-save-button');
+    await act(() => new Promise<void>(resolve => setTimeout(resolve, 0)));
+
+    expect(listDrafts('user-1')).toEqual([]);
+  });
+
+  it('restores the draft on open and says it is not live yet, without keeping it again', async () => {
+    const banner = await reopenWithDraft();
+
+    expect(banner).toHaveTextContent(
+      `You have unsaved changes from ${formatDateTime('2026-12-01T09:30:00.000Z', true)}. They aren't live yet; the gateway is still running the last saved version.`
+    );
+    expect(screen.getByTestId('access-point-public')).toHaveTextContent('true');
+    await act(() => new Promise<void>(resolve => setTimeout(resolve, 0)));
+    expect(readDraft('user-1', 's1')?.keptAt).toBe('2026-12-01T09:30:00.000Z');
+  });
+
+  it('does not show one user the draft of another', async () => {
+    const { unmount } = renderDraftPage();
+    await editAndKeep();
+    unmount();
+
+    renderDraftPage('user-2');
+    await screen.findByTestId('surface-save-button');
+
+    expect(screen.queryByTestId('surface-draft-banner')).toBeNull();
+    expect(screen.getByTestId('access-point-public')).toHaveTextContent('undefined');
+  });
+
+  it('deletes the draft after a successful save', async () => {
+    jest
+      .spyOn(apiClient, 'updateSurface')
+      .mockImplementation(async (_id: string, payload: Partial<AgentSurface>) => ({
+        ...surface,
+        ...payload,
+      }));
+    await reopenWithDraft();
+
+    fireEvent.click(screen.getByTestId('surface-draft-save-button'));
+
+    await waitFor(() => expect(screen.queryByTestId('surface-draft-banner')).toBeNull());
+    await act(() => new Promise<void>(resolve => setTimeout(resolve, 0)));
+    expect(readDraft('user-1', 's1')).toBeNull();
+  });
+
+  it('keeps the draft and shows why when a save fails', async () => {
+    jest.spyOn(apiClient, 'updateSurface').mockRejectedValue(new Error('Route already in use'));
+    renderDraftPage();
+    await editAndKeep();
+
+    fireEvent.click(screen.getByTestId('surface-save-button'));
+
+    expect(await screen.findByTestId('surface-error-alert')).toHaveTextContent(
+      'Route already in use'
+    );
+    expect(readDraft('user-1', 's1')).not.toBeNull();
+  });
+
+  it('leaves on Back without a question or an Undo toast, and keeps the draft', async () => {
+    renderDraftPage();
+    await editAndKeep();
+
+    fireEvent.click(screen.getByTitle('Back to surfaces'));
+
+    expect(await screen.findByTestId('surfaces-list')).toBeInTheDocument();
+    expect(showUndoToast).not.toHaveBeenCalled();
+    expect(readDraft('user-1', 's1')).not.toBeNull();
+  });
+
+  it('does not ask before the tab closes', async () => {
+    renderDraftPage();
+    await editAndKeep();
+
+    expect(leavePrompted()).toBe(false);
+  });
+
+  it('asks before Discard, and keeps the changes on Cancel', async () => {
+    await reopenWithDraft();
+
+    fireEvent.click(screen.getByTestId('surface-draft-discard-button'));
+    fireEvent.click(await screen.findByTestId('surface-draft-discard-confirm-cancel'));
+
+    expect(screen.queryByTestId('surface-draft-discard-confirm')).toBeNull();
+    expect(screen.getByTestId('surface-draft-banner')).toBeInTheDocument();
+    expect(readDraft('user-1', 's1')).not.toBeNull();
+  });
+
+  it('returns to the last saved version on Discard and deletes the draft', async () => {
+    await reopenWithDraft();
+
+    fireEvent.click(screen.getByTestId('surface-draft-discard-button'));
+    fireEvent.click(await screen.findByTestId('surface-draft-discard-confirm-confirm'));
+
+    await waitFor(() =>
+      expect(screen.getByTestId('access-point-public')).toHaveTextContent('undefined')
+    );
+    expect(screen.queryByTestId('surface-draft-banner')).toBeNull();
+    await act(() => new Promise<void>(resolve => setTimeout(resolve, 0)));
+    expect(readDraft('user-1', 's1')).toBeNull();
+  });
+
+  it('deletes the draft when the surface is deleted', async () => {
+    jest.spyOn(apiClient, 'deleteSurface').mockResolvedValue();
+    renderDraftPage();
+    await editAndKeep();
+
+    fireEvent.click(screen.getByTestId('surface-delete-button'));
+    fireEvent.click(await screen.findByTestId('surface-delete-confirm-confirm'));
+
+    expect(await screen.findByTestId('surfaces-list')).toBeInTheDocument();
+    expect(readDraft('user-1', 's1')).toBeNull();
+  });
+
+  it('keeps each surface its own draft when the page moves to another surface', async () => {
+    renderDraftPage();
+    await editAndKeep();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open another surface' }));
+    await waitFor(() =>
+      expect((apiClient.getSurface as jest.Mock).mock.calls.map(call => call[0])).toContain('s2')
+    );
+    await screen.findByTestId('surface-save-button');
+    await act(() => new Promise<void>(resolve => setTimeout(resolve, 0)));
+
+    expect(readDraft('user-1', 's2')).toBeNull();
+    expect(readDraft('user-1', 's1')).not.toBeNull();
+    expect(screen.getByTestId('access-point-public')).toHaveTextContent('undefined');
+  });
+
+  it('asks before the tab closes, with no banner, when the browser refuses the draft', async () => {
+    jest.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('QuotaExceededError');
+    });
+    renderDraftPage();
+
+    fireEvent.click(await screen.findByText('Turn on Public access'));
+
+    await waitFor(() => expect(leavePrompted()).toBe(true));
+    expect(screen.queryByTestId('surface-draft-banner')).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('asks before Back when the browser refuses the draft, and leaves only on Discard', async () => {
+    const setItem = jest.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('QuotaExceededError');
+    });
+    renderDraftPage();
+    fireEvent.click(await screen.findByText('Turn on Public access'));
+    await waitFor(() => expect(leavePrompted()).toBe(true));
+
+    fireEvent.click(screen.getByTitle('Back to surfaces'));
+    fireEvent.click(await screen.findByTestId('surface-draft-discard-confirm-cancel'));
+
+    expect(screen.queryByTestId('surfaces-list')).toBeNull();
+    expect(screen.getByTestId('access-point-public')).toHaveTextContent('true');
+
+    fireEvent.click(screen.getByTitle('Back to surfaces'));
+    fireEvent.click(await screen.findByTestId('surface-draft-discard-confirm-confirm'));
+
+    expect(await screen.findByTestId('surfaces-list')).toBeInTheDocument();
+    setItem.mockRestore();
+  });
+
+  it('removes the earlier draft once the changes are undone after the browser refused one', async () => {
+    renderDraftPage();
+    await editAndKeep();
+    const setItem = jest.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('QuotaExceededError');
+    });
+
+    fireEvent.click(screen.getByText('Close Access Point'));
+    await waitFor(() => expect(leavePrompted()).toBe(true));
+    fireEvent.click(screen.getByText('Undo Public access'));
+
+    await waitFor(() => expect(readDraft('user-1', 's1')).toBeNull());
+    setItem.mockRestore();
+  });
+
+  it('opens the saved surface and drops a stored draft whose snapshot is not one', async () => {
+    const { unmount } = renderDraftPage();
+    await editAndKeep();
+    unmount();
+    const key = Object.keys(localStorage)[0];
+    localStorage.setItem(key, JSON.stringify({ ...readDraft('user-1', 's1'), snapshot: 'null' }));
+
+    renderDraftPage();
+
+    expect(await screen.findByTestId('access-point-public')).toHaveTextContent('undefined');
+    expect(screen.queryByTestId('surface-draft-banner')).toBeNull();
+    expect(localStorage.getItem(key)).toBeNull();
+  });
+
+  const serveSurfaceWithTargetAuth = () =>
+    (apiClient.getSurface as jest.Mock).mockImplementation(async (id: string) => ({
+      ...surface,
+      surface_id: id,
+      target: {
+        endpoint: 'https://agent.example',
+        auth: {
+          method: {
+            static_secret: {
+              secret_id: 'sec-1',
+              header_name: 'Authorization',
+              header_format: 'Bearer {value}',
+            },
+          },
+          fallback: 'reject',
+        },
+      },
+    }));
+
+  const keptTargetAuth = () => JSON.parse(readDraft('user-1', 's1')!.snapshot).payload.target.auth;
+
+  it('keeps no new draft while Target authentication has no secret picked, so the stored one stays', async () => {
+    serveSurfaceWithTargetAuth();
+    renderDraftPage();
+    await editAndKeep();
+    const kept = readDraft('user-1', 's1')!;
+    expect(keptTargetAuth()).toBeDefined();
+
+    fireEvent.click(screen.getByText('Clear the Target authentication secret'));
+    await act(() => new Promise<void>(resolve => setTimeout(resolve, 0)));
+
+    expect(readDraft('user-1', 's1')).toEqual(kept);
+  });
+
+  it('counts the changes as not kept while Target authentication has no secret picked', async () => {
+    serveSurfaceWithTargetAuth();
+    renderDraftPage();
+    await editAndKeep();
+    expect(screen.getByTestId('surface-editor-kept')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByText('Clear the Target authentication secret'));
+
+    await waitFor(() => expect(screen.queryByTestId('surface-editor-kept')).toBeNull());
+    expect(leavePrompted()).toBe(true);
+    fireEvent.click(screen.getByTitle('Back to surfaces'));
+    expect(await screen.findByTestId('surface-draft-discard-confirm')).toBeInTheDocument();
+    expect(screen.queryByTestId('surfaces-list')).toBeNull();
+  });
+
+  it('keeps the changes made meanwhile once Target authentication is turned off', async () => {
+    serveSurfaceWithTargetAuth();
+    renderDraftPage();
+    await editAndKeep();
+    fireEvent.click(screen.getByText('Clear the Target authentication secret'));
+    await waitFor(() => expect(screen.queryByTestId('surface-editor-kept')).toBeNull());
+
+    fireEvent.click(screen.getByText('Turn off Target authentication'));
+
+    await waitFor(() => expect(keptTargetAuth()).toBeUndefined());
+    expect(screen.getByTestId('surface-editor-kept')).toBeInTheDocument();
+    expect(leavePrompted()).toBe(false);
+  });
+
+  it('keeps the Config view text that does not parse yet with the draft', async () => {
+    const { unmount } = renderDraftPage();
+    fireEvent.click(await screen.findByText('Type unfinished config'));
+    await waitFor(() => expect(readDraft('user-1', 's1')).not.toBeNull());
+    unmount();
+
+    renderDraftPage();
+
+    await waitFor(() => expect(screen.getByTestId('config-text')).toHaveTextContent('{ "name":'));
+  });
+
+  describe('saved or deleted since editing started', () => {
+    const savedMeanwhile = { ...surface, target: { endpoint: 'https://teammate.example' } };
+    const serve = (saved: AgentSurface) =>
+      (apiClient.getSurface as jest.Mock).mockImplementation(async (id: string) => ({
+        ...saved,
+        surface_id: id,
+      }));
+    const notFound = () =>
+      (apiClient.getSurface as jest.Mock).mockRejectedValue(
+        new ApiError("Surface 's1' not found", 404)
+      );
+    const changedBanner = () => screen.findByTestId('surface-changed-since-banner');
+
+    /** Keeps a draft, then reopens the surface after a teammate saved it. */
+    const reopenAfterTeammateSaved = async () => {
+      const { unmount } = renderDraftPage();
+      await editAndKeep();
+      unmount();
+      serve(savedMeanwhile as AgentSurface);
+      renderDraftPage();
+      return changedBanner();
+    };
+
+    it('warns on open, instead of the return banner, and keeps the restored changes', async () => {
+      const banner = await reopenAfterTeammateSaved();
+
+      expect(banner).toHaveTextContent(
+        'This surface changed since you started editing. "Save anyway" replaces whatever someone else saved in the meantime.'
+      );
+      expect(screen.getByTestId('surface-changed-since-discard-button')).toHaveTextContent(
+        'Discard my changes'
+      );
+      expect(screen.getByTestId('surface-changed-since-save-button')).toHaveTextContent(
+        'Save anyway'
+      );
+      expect(screen.queryByTestId('surface-draft-banner')).toBeNull();
+      expect(screen.getByTestId('access-point-public')).toHaveTextContent('true');
+      expect(screen.queryByTestId('surface-editor-discard-button')).toBeNull();
+      expect(screen.queryByTestId('surface-save-button')).toBeNull();
+    });
+
+    it('does not warn on open when nobody saved since the draft started', async () => {
+      await reopenWithDraft();
+
+      expect(screen.queryByTestId('surface-changed-since-banner')).toBeNull();
+    });
+
+    it('saves over the newer save on Save anyway and deletes the draft', async () => {
+      const update = jest
+        .spyOn(apiClient, 'updateSurface')
+        .mockImplementation(async (_id: string, payload: Partial<AgentSurface>) => ({
+          ...surface,
+          ...payload,
+        }));
+      await reopenAfterTeammateSaved();
+
+      fireEvent.click(screen.getByTestId('surface-changed-since-save-button'));
+
+      await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(screen.queryByTestId('surface-changed-since-banner')).toBeNull());
+      await act(() => new Promise<void>(resolve => setTimeout(resolve, 0)));
+      expect(readDraft('user-1', 's1')).toBeNull();
+    });
+
+    it('returns to the newer save on Discard my changes', async () => {
+      await reopenAfterTeammateSaved();
+
+      fireEvent.click(screen.getByTestId('surface-changed-since-discard-button'));
+      fireEvent.click(await screen.findByTestId('surface-draft-discard-confirm-confirm'));
+
+      await waitFor(() =>
+        expect(screen.getByTestId('access-point-public')).toHaveTextContent('undefined')
+      );
+      expect(screen.queryByTestId('surface-changed-since-banner')).toBeNull();
+      await act(() => new Promise<void>(resolve => setTimeout(resolve, 0)));
+      expect(readDraft('user-1', 's1')).toBeNull();
+    });
+
+    it('checks before Save, and saves nothing when the surface was saved meanwhile', async () => {
+      const update = jest.spyOn(apiClient, 'updateSurface');
+      renderDraftPage();
+      await editAndKeep();
+      serve(savedMeanwhile as AgentSurface);
+
+      fireEvent.click(screen.getByTestId('surface-save-button'));
+
+      expect(await changedBanner()).toBeInTheDocument();
+      expect(update).not.toHaveBeenCalled();
+      expect(readDraft('user-1', 's1')).not.toBeNull();
+    });
+
+    it('saves again later without a warning after its own save', async () => {
+      let stored = surface;
+      (apiClient.getSurface as jest.Mock).mockImplementation(async () => stored);
+      const update = jest
+        .spyOn(apiClient, 'updateSurface')
+        .mockImplementation(async (_id: string, payload: Partial<AgentSurface>) => {
+          stored = { ...surface, ...payload } as AgentSurface;
+          return stored;
+        });
+      renderDraftPage();
+      await editAndKeep();
+      fireEvent.click(screen.getByTestId('surface-save-button'));
+      await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(screen.queryByTestId('surface-editor-change-count')).toBeNull());
+
+      fireEvent.click(screen.getByText('Close Access Point'));
+      await screen.findByTestId('surface-editor-change-count');
+      fireEvent.click(screen.getByTestId('surface-save-button'));
+
+      await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
+      expect(screen.queryByTestId('surface-changed-since-banner')).toBeNull();
+    });
+
+    it('says the surface is gone when it was deleted before Save, and discards to the list', async () => {
+      const update = jest.spyOn(apiClient, 'updateSurface');
+      renderDraftPage();
+      await editAndKeep();
+      notFound();
+
+      fireEvent.click(screen.getByTestId('surface-save-button'));
+
+      expect(await screen.findByTestId('surface-deleted-since-banner')).toHaveTextContent(
+        "Surface 's1' not found"
+      );
+      expect(screen.queryByTestId('surface-changed-since-save-button')).toBeNull();
+      expect(screen.queryByTestId('surface-save-button')).toBeNull();
+      expect(screen.queryByTestId('surface-editor-discard-button')).toBeNull();
+      expect(update).not.toHaveBeenCalled();
+
+      fireEvent.click(screen.getByTestId('surface-deleted-since-discard-button'));
+      fireEvent.click(await screen.findByTestId('surface-draft-discard-confirm-confirm'));
+
+      expect(await screen.findByTestId('surfaces-list')).toBeInTheDocument();
+      expect(readDraft('user-1', 's1')).toBeNull();
+    });
+
+    it('offers to discard the draft of a surface deleted since it was kept', async () => {
+      const { unmount } = renderDraftPage();
+      await editAndKeep();
+      unmount();
+      notFound();
+
+      renderDraftPage();
+      fireEvent.click(await screen.findByTestId('surface-deleted-discard-button'));
+      fireEvent.click(await screen.findByTestId('surface-draft-discard-confirm-confirm'));
+
+      expect(await screen.findByTestId('surfaces-list')).toBeInTheDocument();
+      expect(readDraft('user-1', 's1')).toBeNull();
+    });
+
+    it('offers no discard when the surface cannot be read for another reason, or has no draft', async () => {
+      const { unmount } = renderDraftPage();
+      await editAndKeep();
+      unmount();
+      (apiClient.getSurface as jest.Mock).mockRejectedValue(new ApiError('Gateway timeout', 504));
+      const view = renderDraftPage();
+      expect(await screen.findByRole('alert')).toHaveTextContent('Gateway timeout');
+      expect(screen.queryByTestId('surface-deleted-discard-button')).toBeNull();
+      view.unmount();
+
+      localStorage.clear();
+      notFound();
+      renderDraftPage();
+      expect(await screen.findByRole('alert')).toHaveTextContent("Surface 's1' not found");
+      expect(screen.queryByTestId('surface-deleted-discard-button')).toBeNull();
+    });
+  });
+
+  describe('editor header', () => {
+    const header = () => screen.findByTestId('surface-editor-header');
+
+    it('shows the name, the saved state and Save and apply, with nothing unsaved', async () => {
+      renderDraftPage();
+
+      expect(await header()).toHaveTextContent('agent');
+      expect(screen.getByTestId('surface-editor-state')).toHaveTextContent('Ready');
+      expect(screen.getByTestId('surface-save-button')).toHaveTextContent('Save and apply');
+      expect(screen.queryByTestId('surface-editor-change-count')).toBeNull();
+      expect(screen.queryByTestId('surface-editor-kept')).toBeNull();
+      expect(screen.queryByTestId('surface-editor-discard-button')).toBeNull();
+      expect(screen.getAllByRole('button', { name: /save/i })).toHaveLength(1);
+    });
+
+    it('counts the unsaved changes, says where they are kept and keeps the count with the draft', async () => {
+      renderDraftPage();
+
+      await editAndKeep();
+
+      expect(screen.getByTestId('surface-editor-change-count')).toHaveTextContent(
+        '1 unsaved change'
+      );
+      expect(screen.getByTestId('surface-editor-kept')).toHaveTextContent(
+        'Kept in this browser only'
+      );
+      expect(readDraft('user-1', 's1')?.changeCount).toBe(1);
+    });
+
+    it('does not count the route parts an opened panel fills in', async () => {
+      renderDraftPage();
+      await header();
+
+      fireEvent.click(screen.getByText('Fill in the route parts'));
+
+      await waitFor(() =>
+        expect(screen.getByTestId('access-point-route-suffix')).toHaveTextContent(/^a$/)
+      );
+      await act(() => new Promise<void>(resolve => setTimeout(resolve, 0)));
+      expect(screen.queryByTestId('surface-editor-change-count')).toBeNull();
+      expect(screen.getByTestId('changed-node-ids')).toBeEmptyDOMElement();
+      expect(readDraft('user-1', 's1')).toBeNull();
+    });
+
+    it('counts a real change alone when a panel also filled in its route parts', async () => {
+      renderDraftPage();
+      await header();
+
+      fireEvent.click(screen.getByText('Fill in the route parts'));
+      fireEvent.click(screen.getByText('Edit the description'));
+
+      expect(await screen.findByTestId('surface-editor-change-count')).toHaveTextContent(
+        '1 unsaved change'
+      );
+      expect(screen.getByTestId('access-point-route-suffix')).toHaveTextContent(/^a$/);
+      expect(screen.getByTestId('changed-node-ids')).toBeEmptyDOMElement();
+    });
+
+    it('drops a kept draft whose only difference is the route parts, with no banner', async () => {
+      const { unmount } = renderDraftPage();
+      await header();
+      fireEvent.click(screen.getByText('Fill in the route parts'));
+      fireEvent.click(screen.getByText('Edit the description'));
+      await waitFor(() => expect(readDraft('user-1', 's1')).not.toBeNull());
+      unmount();
+      const saved = { ...surface, description: 'edited' } as AgentSurface;
+      (apiClient.getSurface as jest.Mock).mockResolvedValue(saved);
+      writeDraft('user-1', {
+        ...readDraft('user-1', 's1')!,
+        savedFingerprint: savedSurfaceFingerprint(saved),
+      });
+
+      renderDraftPage();
+
+      await waitFor(() => expect(readDraft('user-1', 's1')).toBeNull());
+      expect(screen.getByTestId('access-point-route-suffix')).toHaveTextContent(/^a$/);
+      expect(screen.queryByTestId('surface-draft-banner')).toBeNull();
+      expect(screen.queryByTestId('surface-changed-since-banner')).toBeNull();
+      expect(screen.queryByTestId('surface-editor-change-count')).toBeNull();
+    });
+
+    it('does not say the changes are kept when no draft can be kept', async () => {
+      renderDraftPage(null);
+
+      fireEvent.click(await screen.findByText('Turn on Public access'));
+
+      expect(await screen.findByTestId('surface-editor-change-count')).toHaveTextContent(
+        '1 unsaved change'
+      );
+      expect(screen.queryByTestId('surface-editor-kept')).toBeNull();
+    });
+
+    it.each([
+      ['Disabled', { status: 'disabled' }],
+      ['Draft', { access_point_status: 'not_ready' }],
+    ])('shows %s for the saved surface', async (state, saved) => {
+      (apiClient.getSurface as jest.Mock).mockImplementation(async (id: string) => ({
+        ...surface,
+        ...saved,
+        surface_id: id,
+      }));
+      renderDraftPage();
+
+      await header();
+
+      expect(screen.getByTestId('surface-editor-state')).toHaveTextContent(state);
+    });
+
+    it('returns to the last saved version on Discard changes and deletes the draft', async () => {
+      renderDraftPage();
+      await editAndKeep();
+
+      fireEvent.click(screen.getByTestId('surface-editor-discard-button'));
+      fireEvent.click(await screen.findByTestId('surface-draft-discard-confirm-confirm'));
+
+      await waitFor(() =>
+        expect(screen.getByTestId('access-point-public')).toHaveTextContent('undefined')
+      );
+      expect(screen.queryByTestId('surface-editor-change-count')).toBeNull();
+      await act(() => new Promise<void>(resolve => setTimeout(resolve, 0)));
+      expect(readDraft('user-1', 's1')).toBeNull();
+    });
+
+    it('marks the changed element on the canvas until the change is discarded', async () => {
+      renderDraftPage();
+      await header();
+      expect(screen.getByTestId('changed-node-ids')).toBeEmptyDOMElement();
+
+      await editAndKeep();
+      expect(screen.getByTestId('changed-node-ids')).toHaveTextContent(/^access-point$/);
+
+      fireEvent.click(screen.getByTestId('surface-editor-discard-button'));
+      fireEvent.click(await screen.findByTestId('surface-draft-discard-confirm-confirm'));
+      await waitFor(() => expect(screen.getByTestId('changed-node-ids')).toBeEmptyDOMElement());
+    });
+
+    it('marks the changed elements of a restored draft', async () => {
+      await reopenWithDraft();
+
+      expect(screen.getByTestId('changed-node-ids')).toHaveTextContent(/^access-point$/);
+    });
+
+    it('leaves Discard and Save and apply to the return banner while it shows', async () => {
+      const banner = await reopenWithDraft();
+
+      expect(screen.getByTestId('surface-editor-change-count')).toHaveTextContent(
+        '1 unsaved change'
+      );
+      expect(screen.queryByTestId('surface-editor-discard-button')).toBeNull();
+      expect(screen.queryByTestId('surface-save-button')).toBeNull();
+      expect(within(banner).getByTestId('surface-draft-discard-button')).toBeInTheDocument();
+      expect(screen.getAllByRole('button', { name: 'Save and apply' })).toHaveLength(1);
+    });
+
+    it('clears the count after Save and apply', async () => {
+      jest
+        .spyOn(apiClient, 'updateSurface')
+        .mockImplementation(async (_id: string, payload: Partial<AgentSurface>) => ({
+          ...surface,
+          ...payload,
+        }));
+      renderDraftPage();
+      await editAndKeep();
+
+      fireEvent.click(screen.getByTestId('surface-save-button'));
+
+      await waitFor(() => expect(screen.queryByTestId('surface-editor-change-count')).toBeNull());
+      expect(screen.queryByTestId('surface-editor-kept')).toBeNull();
+      expect(screen.getByTestId('changed-node-ids')).toBeEmptyDOMElement();
+    });
   });
 });

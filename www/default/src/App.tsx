@@ -3,6 +3,7 @@ import { flushSync } from 'react-dom';
 import { BrowserRouter as Router } from 'react-router-dom';
 
 import { AppButton } from './components/shared/AppButton';
+import { DRAFTS_WITHOUT_SIGN_IN, DraftOwnerProvider } from './context/DraftOwnerContext';
 import LoginPage from './pages/LoginPage';
 import { ROUTES } from './routes';
 import {
@@ -88,12 +89,15 @@ const AuthenticationFailure: React.FC<{ onRetry: () => void }> = ({ onRetry }) =
 
 const App: React.FC = () => {
   const [authState, setAuthState] = React.useState<AppAuthState>('loading');
+  const [draftOwner, setDraftOwner] = React.useState<string | null>(null);
 
   const checkAuth = React.useCallback(async () => {
     setAuthState('loading');
+    setDraftOwner(null);
     try {
       const response = await apiClient.fetch('/api/auth/check');
       if (response.status === 404) {
+        setDraftOwner(DRAFTS_WITHOUT_SIGN_IN);
         setAuthState('authenticated');
         return;
       }
@@ -118,11 +122,13 @@ const App: React.FC = () => {
       const data = (await response.json()) as {
         authenticated?: boolean;
         consent_required?: boolean;
+        user_id?: unknown;
       };
       if (!data.authenticated) {
         setAuthState('signed_out');
         return;
       }
+      setDraftOwner(typeof data.user_id === 'string' && data.user_id !== '' ? data.user_id : null);
       sessionManager.clearSessionExpiredError();
       if (data.consent_required) {
         setAuthState('consent_pending');
@@ -161,20 +167,22 @@ const App: React.FC = () => {
 
   return (
     <Router>
-      <Suspense fallback={<PageLoader />}>
-        {authState === 'authenticated' &&
-          (window.location.pathname === ROUTES.CLI_CONSENT ? (
-            <CliConsentPage />
-          ) : (
-            <AuthenticatedApp onLogout={handleLogout} />
-          ))}
-        {authState === 'consent_pending' && (
-          <TermsConsentPage onAccepted={checkAuth} onLogout={handleLogout} />
-        )}
-        {authState === 'signed_out' && <LoginPage onLogin={checkAuth} />}
-        {authState === 'authentication_failure' && <AuthenticationFailure onRetry={checkAuth} />}
-        {authState === 'operational_failure' && <OperationalFailure onRetry={checkAuth} />}
-      </Suspense>
+      <DraftOwnerProvider value={draftOwner}>
+        <Suspense fallback={<PageLoader />}>
+          {authState === 'authenticated' &&
+            (window.location.pathname === ROUTES.CLI_CONSENT ? (
+              <CliConsentPage />
+            ) : (
+              <AuthenticatedApp onLogout={handleLogout} />
+            ))}
+          {authState === 'consent_pending' && (
+            <TermsConsentPage onAccepted={checkAuth} onLogout={handleLogout} />
+          )}
+          {authState === 'signed_out' && <LoginPage onLogin={checkAuth} />}
+          {authState === 'authentication_failure' && <AuthenticationFailure onRetry={checkAuth} />}
+          {authState === 'operational_failure' && <OperationalFailure onRetry={checkAuth} />}
+        </Suspense>
+      </DraftOwnerProvider>
     </Router>
   );
 };
