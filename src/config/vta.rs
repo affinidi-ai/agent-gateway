@@ -105,14 +105,9 @@ impl ControlKeyAlgorithm {
         }
     }
 
-    /// The algorithm a new key gets when none is named: ML-DSA-87 behind a
-    /// `did:webvh`, Ed25519 behind a `did:key`.
-    pub fn default_for(method: ControlDidMethod) -> Self {
-        match method {
-            ControlDidMethod::DidWebvh => Self::MlDsa87,
-            ControlDidMethod::DidKey => Self::Ed25519,
-        }
-    }
+    /// The algorithm of a key minted to work with a trust agent when none is
+    /// named: Ed25519, since no released trust agent accepts ML-DSA-87 yet.
+    pub const TRUST_AGENT_DEFAULT: Self = Self::Ed25519;
 }
 
 impl ControlDidMethod {
@@ -344,7 +339,7 @@ pub struct VtaConfig {
     pub context_did_method: ContextDidMethod,
 
     /// The algorithm of the issuer key a new `did:webvh` context signs with:
-    /// `ed25519` or `mldsa87`. Absent means `mldsa87`. Independent of the
+    /// `ed25519` or `mldsa87`. Absent means `ed25519`. Independent of the
     /// control key; a context that already has a DID keeps its key, and a
     /// `did:key` context is always Ed25519.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -379,9 +374,8 @@ pub struct VtaConfig {
     pub publish_auth_did: Option<bool>,
 
     /// The algorithm of a control key the gateway mints: `ed25519` or
-    /// `mldsa87`. Absent means `mldsa87` behind a `did:webvh` and `ed25519`
-    /// behind a `did:key` (see `crate::vta::appliance_control_key_algorithm`).
-    /// A key already stored keeps its own algorithm.
+    /// `mldsa87`. Absent means `ed25519`. A key already stored keeps its own
+    /// algorithm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_key_algorithm: Option<ControlKeyAlgorithm>,
 
@@ -721,12 +715,12 @@ mod tests {
     }
 
     #[test]
-    fn a_new_control_key_is_ml_dsa_87_behind_a_did_webvh_and_ed25519_behind_a_did_key() {
-        assert_eq!(ControlKeyAlgorithm::default_for(ControlDidMethod::DidWebvh), ControlKeyAlgorithm::MlDsa87);
-        assert_eq!(ControlKeyAlgorithm::default_for(ControlDidMethod::DidKey), ControlKeyAlgorithm::Ed25519);
+    fn a_new_control_key_is_ed25519_unless_ml_dsa_87_is_named() {
+        assert_eq!(ControlKeyAlgorithm::TRUST_AGENT_DEFAULT, ControlKeyAlgorithm::Ed25519);
+        assert_eq!(block("").control_key_algorithm, None);
         assert_eq!(
-            block("control_key_algorithm = \"ed25519\"").control_key_algorithm,
-            Some(ControlKeyAlgorithm::Ed25519)
+            block("control_key_algorithm = \"mldsa87\"").control_key_algorithm,
+            Some(ControlKeyAlgorithm::MlDsa87)
         );
     }
 

@@ -3,7 +3,8 @@ Feature: The gateway rotates the control key it uses with its trust agent
   in a file. An operator can rotate it at any time, and the gateway can do it on its own on a
   schedule. Behind a did:key, the gateway moves its access entry to a new Ed25519 did:key.
   Behind the did:webvh the gateway publishes, the DID stays and the key inside it is replaced
-  by a new key of the configured algorithm, ML-DSA-87 unless the operator set another. Only
+  by a new key of the configured algorithm, else of the current key's. A key the gateway
+  mints is Ed25519 unless the operator sets ML-DSA-87. Only
   the control key changes: the signing keys, the issuer and the gateway's connection stay as
   they were.
 
@@ -54,10 +55,16 @@ Feature: The gateway rotates the control key it uses with its trust agent
 
   Scenario: Rotating the key of the gateway's published did:webvh keeps the DID and gives it an ML-DSA-87 key
     Given a trust agent that knows the gateway by its published did:webvh
+    And the gateway is set to mint ML-DSA-87 control keys
     When the operator rotates the control key
     Then the admin API response status is 200
     And the gateway keeps its did:webvh
     And the gateway's did:webvh declares only a new ML-DSA-87 key, which the trust agent took
+
+  Scenario: The gateway's published did:webvh gets an Ed25519 control key unless ML-DSA-87 is set
+    Given a trust agent that knows the gateway by its published did:webvh
+    When the operator reads the trust agent status
+    Then the status names the control key's algorithm as "ed25519"
 
   Scenario: The status offers a rotation to ML-DSA-87 behind the published did:webvh
     Given a trust agent that knows the gateway by its published did:webvh

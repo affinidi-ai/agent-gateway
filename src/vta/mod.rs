@@ -363,7 +363,7 @@ fn onboarding_record_path(config: &VtaConfig) -> Option<std::path::PathBuf> {
 /// - `file://path` → a seed persisted **encrypted at rest** (whole-file `.enc`
 ///   via the shared secret-file helper) and generated on first boot.
 async fn build_control_key(config: &VtaConfig) -> Result<Arc<dyn SignerKeyProvider>, VtaError> {
-    let key = build_control_key_material(config, appliance_control_key_algorithm(config, None)).await?;
+    let key = build_control_key_material(config, appliance_control_key_algorithm(config)).await?;
     // A stable identifier is applied *after* the key is sourced, because the
     // two are independent by design: the key rotates, the identifier does not
     //. Nothing here can rewrite the DID document — the update key
@@ -487,25 +487,11 @@ pub(crate) async fn build_control_key_material(
 }
 
 /// The algorithm the `[vta]` block's control key gets when the gateway mints
-/// it: `control_key_algorithm` when set; otherwise ML-DSA-87 when the gateway
-/// authenticates as a `did:webvh` it can have (its own `auth_did`, or one it
-/// publishes under `domain`), and Ed25519 when it would be a `did:key`.
-pub fn appliance_control_key_algorithm(
-    config: &VtaConfig,
-    domain: Option<&str>,
-) -> ControlKeyAlgorithm {
-    if let Some(algorithm) = config.control_key_algorithm {
-        return algorithm;
-    }
-    let has_webvh = config.auth_did.is_some()
-        || domain
-            .map(str::trim)
-            .is_some_and(|d| !d.is_empty());
-    if config.effective_control_did_method() == crate::config::vta::ControlDidMethod::DidWebvh && has_webvh {
-        ControlKeyAlgorithm::MlDsa87
-    } else {
-        ControlKeyAlgorithm::Ed25519
-    }
+/// it: `control_key_algorithm` when set, otherwise Ed25519.
+pub fn appliance_control_key_algorithm(config: &VtaConfig) -> ControlKeyAlgorithm {
+    config
+        .control_key_algorithm
+        .unwrap_or(ControlKeyAlgorithm::TRUST_AGENT_DEFAULT)
 }
 
 /// Where the appliance's own VTA control key is persisted.
@@ -861,21 +847,12 @@ mod tests {
     }
 
     #[test]
-    fn a_new_appliance_key_is_ml_dsa_87_only_behind_a_did_webvh_it_can_have() {
-        let webvh = did_key_block("");
-        assert_eq!(appliance_control_key_algorithm(&webvh, Some("gw.example")), ControlKeyAlgorithm::MlDsa87);
-        assert_eq!(
-            appliance_control_key_algorithm(&webvh, Some(" ")),
-            ControlKeyAlgorithm::Ed25519,
-            "no domain to publish under means a did:key"
-        );
-        assert_eq!(appliance_control_key_algorithm(&webvh, None), ControlKeyAlgorithm::Ed25519);
+    fn a_new_appliance_key_is_ed25519_unless_ml_dsa_87_is_named() {
+        assert_eq!(appliance_control_key_algorithm(&did_key_block("")), ControlKeyAlgorithm::Ed25519);
         let own = did_key_block("auth_did = \"did:webvh:Qm:gw.example:vta-auth\"");
-        assert_eq!(appliance_control_key_algorithm(&own, None), ControlKeyAlgorithm::MlDsa87);
-        let did_key = did_key_block("control_did_method = \"did_key\"");
-        assert_eq!(appliance_control_key_algorithm(&did_key, Some("gw.example")), ControlKeyAlgorithm::Ed25519);
-        let named = did_key_block("control_key_algorithm = \"ed25519\"");
-        assert_eq!(appliance_control_key_algorithm(&named, Some("gw.example")), ControlKeyAlgorithm::Ed25519);
+        assert_eq!(appliance_control_key_algorithm(&own), ControlKeyAlgorithm::Ed25519);
+        let named = did_key_block("control_key_algorithm = \"mldsa87\"");
+        assert_eq!(appliance_control_key_algorithm(&named), ControlKeyAlgorithm::MlDsa87);
     }
 
     #[test]

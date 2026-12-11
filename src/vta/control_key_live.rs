@@ -309,8 +309,8 @@ async fn record_rotation(
 
 /// The algorithm a rotation of the published `did:webvh` key mints: the one
 /// asked for, else an explicit `control_key_algorithm`, else `None`, which keeps
-/// the current key's. The `mldsa87` default is for minting a first key only, so
-/// a published Ed25519 key with the setting unset keeps rotating Ed25519.
+/// the current key's, so a published ML-DSA-87 key with the setting unset keeps
+/// rotating ML-DSA-87.
 fn published_rotation_algorithm(
     requested: Option<ControlKeyAlgorithm>,
     config: &VtaConfig,

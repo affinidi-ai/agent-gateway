@@ -97,6 +97,16 @@ changes:
         0.8.3 to 0.9.0, and Trust Task and `eddsa-jcs-2022` signing move to
         `affinidi-data-integrity` 0.10, `affinidi-secrets-resolver` 0.7 and `trust-tasks-proof`
         0.46. Resolution, signing and verification behave as before.
+    - timestamp: '2026-12-11T12:00:00Z'
+      title: Keep Ed25519 as the default for keys minted to work with a trust agent
+      description: >-
+        A control key the gateway mints, for a connection or the [vta] block, and the issuer key
+        of a new did:webvh context are Ed25519 unless control_key_algorithm or
+        context_key_algorithm names mldsa87. No released trust agent accepts mldsa87-jcs-2024
+        sign-ins or serves keys/sign-document 0.3 yet, and a refused ML-DSA-87 sign-in has no
+        fallback, so an ML-DSA-87 default would leave a fresh install unable to sign in. Opt in
+        with the setting, or rotate an existing key with {"algorithm": "mldsa87"}, against a
+        trust agent that accepts ML-DSA-87. Stored keys keep their algorithm.
   fixed:
     - timestamp: '2026-12-11T12:00:00Z'
       title: Never sign with a trust agent key its did:webvh gives another key's name

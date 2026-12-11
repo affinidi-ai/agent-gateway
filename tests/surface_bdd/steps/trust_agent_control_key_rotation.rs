@@ -44,6 +44,13 @@ async fn trust_agent_that_knows_a_webvh_gateway(world: &mut SurfaceWorld) {
     trust_agent(world, Behaviour::Accepting, "did_webvh").await;
 }
 
+#[given("the gateway is set to mint ML-DSA-87 control keys")]
+async fn gateway_mints_ml_dsa_87_control_keys(world: &mut SurfaceWorld) {
+    world
+        .surface_config
+        .control_key_algorithm = Some("mldsa87");
+}
+
 #[given("the trust agent does not take a new key inside the gateway's did:webvh")]
 async fn trust_agent_does_not_take_a_new_key(world: &mut SurfaceWorld) {
     agent(world).refuse_fragment("key-2");

@@ -161,6 +161,8 @@ pub struct SurfaceConfigBuilder {
     pub control_key_trust_agent: Option<ControlKeyTrustAgentSetup>,
     /// `[vta] control_key_rotation_days` of that block.
     pub control_key_rotation_days: Option<u32>,
+    /// `[vta] control_key_algorithm` of that block.
+    pub control_key_algorithm: Option<&'static str>,
     /// `[vta] connection_key_switch_timeout_secs`, so a rotation the trust agent refuses rolls back quickly.
     pub connection_key_switch_timeout_secs: Option<u64>,
     /// `[vta] context_did_method = "did_webvh"` with this `context_did_hosting`: `vta_server`
@@ -413,6 +415,7 @@ impl Default for SurfaceConfigBuilder {
             writes_log_directory: false,
             control_key_trust_agent: None,
             control_key_rotation_days: None,
+            control_key_algorithm: None,
             context_did_webvh_hosting: None,
             connection_key_switch_timeout_secs: None,
             serves_dashboard: false,

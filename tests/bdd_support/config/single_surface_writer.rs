@@ -876,7 +876,12 @@ fn write_single_surface_config_inner(
             }),
     );
     if let Some(setup) = &surface_config.control_key_trust_agent {
-        write_trust_agent_block(base_dir, setup, surface_config.control_key_rotation_days);
+        write_trust_agent_block(
+            base_dir,
+            setup,
+            surface_config.control_key_rotation_days,
+            surface_config.control_key_algorithm,
+        );
     }
     if let Some(secs) = surface_config.connection_key_switch_timeout_secs {
         let path = base_dir.join("config.toml");
@@ -997,6 +1002,7 @@ fn write_trust_agent_block(
     base_dir: &Path,
     setup: &super::single_surface_fixture::ControlKeyTrustAgentSetup,
     rotation_days: Option<u32>,
+    algorithm: Option<&str>,
 ) {
     let path = base_dir.join("config.toml");
     let mut config = std::fs::read_to_string(&path).unwrap();
@@ -1010,6 +1016,9 @@ fn write_trust_agent_block(
     ));
     if let Some(days) = rotation_days {
         config.push_str(&format!("control_key_rotation_days = {days}\n"));
+    }
+    if let Some(algorithm) = algorithm {
+        config.push_str(&format!("control_key_algorithm = \"{algorithm}\"\n"));
     }
     std::fs::write(&path, config).unwrap();
 }

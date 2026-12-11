@@ -341,7 +341,7 @@ for the whole deployment by `[vta] context_did_method`:
   (`webvh/dids/rotate-keys`, an administrator's task) without changing the DID, so peers keep
   working.
 
-`[vta] context_key_algorithm` (`"ed25519"` or `"mldsa87"`, default `"mldsa87"`) is the issuer key
+`[vta] context_key_algorithm` (`"ed25519"` or `"mldsa87"`, default `"ed25519"`) is the issuer key
 of a `did:webvh` context the gateway creates from then on, on every connection, independent of the
 control key. A context that already has a DID keeps its key: signing reads the key type the
 context holds. With `mldsa87` the context signs with ML-DSA-87: the gateway first mints an `mldsa87` key in
@@ -351,8 +351,9 @@ under `assertionMethod` and `authentication`, as `#mldsa87-0`, a name no key the
 for the DID takes, and checks that the published document lists it. The trust agent still signs the
 log with an Ed25519 update key of its own, which it records as `#key-0`. With `ed25519` the gateway leaves the document to the trust agent, as before.
 An ML-DSA-87 context needs a trust agent that serves `keys/sign-document/0.3`; against one that does
-not, every credential and presentation it signs fails with `UnsupportedTaskType`, so set
-`context_key_algorithm = "ed25519"` until the trust agent is upgraded.
+not, every credential and presentation it signs fails with `UnsupportedTaskType`. No released trust
+agent serves it yet, so the default stays `ed25519`: set `context_key_algorithm = "mldsa87"` only
+against a trust agent you know serves `keys/sign-document/0.3`.
 Such a context signs its tokens, including the fabric issuer attestation, with `ML-DSA-87`, and
 names its `did:webvh` as their issuer, so a peer verifies the attestation against that DID's key.
 A `did:key` context is always Ed25519: an ML-DSA-87 `did:key` is longer than a DID resolver or
@@ -420,9 +421,12 @@ means `did_key`), otherwise `did_webvh`, published at `/vta-auth/did.jsonl`.
 
 #### Control key algorithm
 
-A new control key is ML-DSA-87 when it authenticates as a `did:webvh`, and Ed25519 when it
-authenticates as a `did:key`: an ML-DSA-87 public key is about 2.6 KB, so its `did:key` is too
-large for a trust agent's resolver and for request headers. An ML-DSA-87 key signs the sign-in and
+A new control key is Ed25519 unless ML-DSA-87 is asked for. ML-DSA-87 needs a trust agent that
+accepts `mldsa87-jcs-2024` sign-ins and serves `keys/sign-document/0.3`. No released trust agent
+does yet, and a refused ML-DSA-87 sign-in has no fallback, so an ML-DSA-87 default would leave a
+fresh install unable to sign in. ML-DSA-87 is used only behind a `did:webvh`: an ML-DSA-87 public
+key is about 2.6 KB, so its `did:key` is too large for a trust agent's resolver and for request
+headers. An ML-DSA-87 key signs the sign-in and
 every Trust Task with the `mldsa87-jcs-2024` cryptosuite (ML-DSA-87 over JCS, SHA-512, `proofValue`
 in base58btc); an Ed25519 key signs `eddsa-jcs-2022` as before. Its DID document declares it as a
 `Multikey` at `{did}#key-N`. A `did:webvh` log is signed with `eddsa-jcs-2022`, so an ML-DSA-87
@@ -466,13 +470,11 @@ entry it signed is published. The gateway's own log is appended to only under th
 lock; on a volume without file locks its repair waits for the next start or promotion.
 
 - A connection created through the API takes `"control_key_algorithm": "ed25519" | "mldsa87"`.
-  Absent, it is `mldsa87` when the gateway publishes a `did:webvh` for the connection and
-  `ed25519` otherwise. `mldsa87` for a connection that would authenticate as a `did:key`
+  Absent, it is `ed25519`. `mldsa87` for a connection that would authenticate as a `did:key`
   (`"control_identity": "did_key"`, or a gateway whose own DID names no domain) is refused with
   `400` before a key is stored.
 - The `[vta]` block takes `control_key_algorithm = "ed25519" | "mldsa87"`. Absent, a key the
-  gateway mints is `mldsa87` when the block authenticates as a `did:webvh` it publishes or names in
-  `auth_did`, and `ed25519` otherwise. `mldsa87` with `control_did_method = "did_key"` stops
+  gateway mints is `ed25519`. `mldsa87` with `control_did_method = "did_key"` stops
   startup. An ML-DSA-87 key whose `did:webvh` cannot be published leaves the connector unable to
   start, instead of authenticating as a `did:key`.
 
@@ -488,12 +490,12 @@ that does not verify. When it refuses an ML-DSA-87 sign-in, verifying the connec
 (mldsa87-jcs-2024), or has not granted this control DID`, the connection stays unusable, and the
 gateway never signs in with Ed25519 instead.
 
-> **Check the trust agent first.** Because ML-DSA-87 is the default behind a `did:webvh`, a
-> gateway connecting to a trust agent that does not verify `mldsa87-jcs-2024` must set
-> `control_key_algorithm = "ed25519"` (`[vta]`) or `"control_key_algorithm": "ed25519"` (the
-> connection) before the key is minted. A key already minted keeps its algorithm, so changing the
+> **Check the trust agent first.** Opt in to ML-DSA-87 with `control_key_algorithm = "mldsa87"`
+> (`[vta]`) or `"control_key_algorithm": "mldsa87"` (the connection) only against a trust agent
+> that verifies `mldsa87-jcs-2024`. A key already minted keeps its algorithm, so changing the
 > setting afterwards does not help: add the connection again with Ed25519, or give `[vta]` a new
-> key in its `auth_key_source`.
+> key in its `auth_key_source`. An existing Ed25519 key moves to ML-DSA-87 by a rotation that asks
+> for it (below), once the trust agent accepts it.
 
 The trust agent resolves a published `did:webvh` on every authentication, so that path must be
 reachable from it and publicly resolvable: a trust agent's DID resolver blocks loopback and

@@ -303,8 +303,7 @@ pub struct VtaConnectionRequest {
     #[serde(default)]
     pub control_identity: ControlIdentity,
     /// The algorithm of a control key the gateway mints: `ed25519` or
-    /// `mldsa87`. Absent means `mldsa87` when the connection gets a `did:webvh`
-    /// and `ed25519` when it gets a `did:key`.
+    /// `mldsa87`. Absent means `ed25519`.
     #[serde(default)]
     pub control_key_algorithm: Option<crate::config::vta::ControlKeyAlgorithm>,
 }
@@ -1745,7 +1744,7 @@ async fn give_connection_a_control_identity(
     } else {
         ControlDidMethod::DidKey
     };
-    let algorithm = algorithm.unwrap_or_else(|| ControlKeyAlgorithm::default_for(method));
+    let algorithm = algorithm.unwrap_or(ControlKeyAlgorithm::TRUST_AGENT_DEFAULT);
     if algorithm == ControlKeyAlgorithm::MlDsa87 && method == ControlDidMethod::DidKey {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1890,13 +1889,11 @@ async fn bootstrap_control_did(
     if let Some(did) = vta_config.auth_did.as_deref() {
         return Ok(did.to_string());
     }
-    let key = crate::vta::build_control_key_material(
-        vta_config,
-        crate::vta::appliance_control_key_algorithm(vta_config, None),
-    )
-    .await
-    .and_then(crate::vta::control_key::ControlKey::identified)
-    .map_err(|e| (StatusCode::BAD_REQUEST, ErrorBody::json(e.log_detail())))?;
+    let key =
+        crate::vta::build_control_key_material(vta_config, crate::vta::appliance_control_key_algorithm(vta_config))
+            .await
+            .and_then(crate::vta::control_key::ControlKey::identified)
+            .map_err(|e| (StatusCode::BAD_REQUEST, ErrorBody::json(e.log_detail())))?;
     Ok(crate::vta::control_key::SignerKeyProvider::did(&key).to_string())
 }
 
@@ -4218,9 +4215,15 @@ mod tests {
         assert!(state.registry.is_none());
         let store: Arc<dyn SecretsStore> = Arc::new(RecordingSecrets(Default::default()));
         let mut published = new_connection();
-        give_connection_a_control_identity(&state, &store, &mut published, ControlIdentity::Webvh, None)
-            .await
-            .expect("provisioned");
+        give_connection_a_control_identity(
+            &state,
+            &store,
+            &mut published,
+            ControlIdentity::Webvh,
+            Some(crate::config::vta::ControlKeyAlgorithm::MlDsa87),
+        )
+        .await
+        .expect("provisioned");
         let mut did_key = new_connection();
         did_key.id = "did-key-connection".to_string();
         did_key.control_key_ref = Some("vta-control-key-did-key-connection".to_string());
@@ -4276,18 +4279,16 @@ mod tests {
                 .description
                 .as_deref()
                 .unwrap()
-                .contains("mldsa87"),
+                .contains("ed25519"),
             "the secret's description names the key's algorithm"
-        );
-        assert!(
-            stored[0]
-                .value
-                .starts_with("mldsa87:"),
-            "a did:webvh connection gets ML-DSA-87 by default"
         );
 
         let key = crate::vta::control_key::ControlKey::from_stored(&stored[0].value).expect("the stored key");
-        assert_eq!(key.algorithm(), crate::config::vta::ControlKeyAlgorithm::MlDsa87);
+        assert_eq!(
+            key.algorithm(),
+            crate::config::vta::ControlKeyAlgorithm::Ed25519,
+            "a connection that names no algorithm gets Ed25519"
+        );
         let log_dir = crate::vta::auth_did::connection_auth_did_dir(storage.path(), &connection.id).expect("dir");
         let raw = crate::storage::did_artifacts::read_did_log_raw(&log_dir)
             .await

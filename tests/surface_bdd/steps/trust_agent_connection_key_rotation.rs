@@ -36,7 +36,7 @@ pub(crate) async fn connect_with(
 }
 
 /// [`connect_with`], asking for a control key of `algorithm` when named.
-async fn connect_with_algorithm(
+pub(crate) async fn connect_with_algorithm(
     world: &mut SurfaceWorld,
     control_identity: &str,
     algorithm: Option<&str>,
@@ -115,6 +115,11 @@ pub(crate) fn agent(world: &SurfaceWorld) -> &CustomTrustAgent {
 #[given("the operator has connected a custom trust agent that reads the gateway's published DID")]
 async fn connected_custom_agent(world: &mut SurfaceWorld) {
     connect(world, "webvh").await;
+}
+
+#[given("the operator has connected a custom trust agent with an ML-DSA-87 key that reads the gateway's published DID")]
+async fn connected_custom_agent_with_ml_dsa_87(world: &mut SurfaceWorld) {
+    connect_with_algorithm(world, "webvh", Some("mldsa87"), CustomTrustAgent::start().await, true).await;
 }
 
 #[given("the operator has connected a custom trust agent with an Ed25519 key that reads the gateway's published DID")]

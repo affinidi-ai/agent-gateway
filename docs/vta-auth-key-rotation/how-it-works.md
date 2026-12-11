@@ -21,8 +21,9 @@ lets the Gateway *ask* the trust agent to sign.
 There are two ways to replace a control key, one for each kind of ID. Neither is needed for the
 Gateway to sign with its own keys.
 
-A control key is Ed25519 or ML-DSA-87, a post-quantum signature. ML-DSA-87 is the default for a
-new key. A rotation keeps the current key's algorithm (for the `[vta]` block, unless
+A control key is Ed25519 or ML-DSA-87, a post-quantum signature. A new key is Ed25519 unless
+`control_key_algorithm` asks for ML-DSA-87, since no released trust agent accepts ML-DSA-87 sign-ins
+yet. A rotation keeps the current key's algorithm (for the `[vta]` block, unless
 `control_key_algorithm` is set) unless it asks for ML-DSA-87, so
 rotating is also how an existing Gateway moves to ML-DSA-87. ML-DSA-87 is used only behind a
 `did:webvh`: its public key is too large for a `did:key`. A Gateway with no domain to publish a

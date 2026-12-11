@@ -94,7 +94,7 @@ impl ContextDidPolicy {
             hosting,
             key_algorithm: config
                 .context_key_algorithm
-                .unwrap_or(crate::config::vta::ControlKeyAlgorithm::MlDsa87),
+                .unwrap_or(crate::config::vta::ControlKeyAlgorithm::TRUST_AGENT_DEFAULT),
         })
     }
 }
@@ -600,7 +600,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_context_key_is_ml_dsa_87_unless_set_to_ed25519() {
+    fn a_new_context_key_is_ed25519_unless_set_to_ml_dsa_87() {
         use crate::config::vta::ControlKeyAlgorithm;
         let policy = |algorithm: Option<ControlKeyAlgorithm>| {
             let mut config = config(ContextDidMethod::DidWebvh, ContextDidHosting::VtaServer, Some("host-1"));
@@ -609,11 +609,11 @@ mod tests {
                 .unwrap()
                 .key_algorithm
         };
-        assert_eq!(policy(None), ControlKeyAlgorithm::MlDsa87);
+        assert_eq!(policy(None), ControlKeyAlgorithm::Ed25519);
         assert_eq!(policy(Some(ControlKeyAlgorithm::Ed25519)), ControlKeyAlgorithm::Ed25519);
         assert_eq!(policy(Some(ControlKeyAlgorithm::MlDsa87)), ControlKeyAlgorithm::MlDsa87);
-        let parsed: VtaConfig = toml::from_str("context_key_algorithm = \"ed25519\"").expect("parse");
-        assert_eq!(parsed.context_key_algorithm, Some(ControlKeyAlgorithm::Ed25519));
+        let parsed: VtaConfig = toml::from_str("context_key_algorithm = \"mldsa87\"").expect("parse");
+        assert_eq!(parsed.context_key_algorithm, Some(ControlKeyAlgorithm::MlDsa87));
     }
 
     #[test]

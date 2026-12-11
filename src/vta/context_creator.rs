@@ -211,7 +211,7 @@ impl GatewayContextCreator {
     /// `did:webvh` the trust agent creates in the context (see
     /// [`crate::vta::context_did`]); the trust agent records it as the
     /// context's DID when it creates it. With `[vta] context_key_algorithm`
-    /// `mldsa87`, the default, that `did:webvh` signs with an ML-DSA-87 key
+    /// `mldsa87`, that `did:webvh` signs with an ML-DSA-87 key
     /// minted in the context first, whatever the control key is. A `did:key`
     /// context stays Ed25519: an ML-DSA-87 key is too large for a `did:key`.
     ///

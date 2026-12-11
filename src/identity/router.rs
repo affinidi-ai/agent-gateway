@@ -124,12 +124,7 @@ async fn ensure_appliance_vta_identity(
     let storage = vc_issuer
         .get_storage_path()
         .await;
-    let domain = vc_issuer
-        .get_issuer_did()
-        .await
-        .ok()
-        .map(|did| crate::vault_identity::handlers::extract_domain_from_did(&did));
-    let algorithm = crate::vta::appliance_control_key_algorithm(&config, domain.as_deref());
+    let algorithm = crate::vta::appliance_control_key_algorithm(&config);
     match crate::vta::ensure_appliance_control_key(&storage, algorithm).await {
         Ok(_) => crate::vta::with_default_control_key_source(config, &storage),
         Err(e) => {
@@ -236,7 +231,7 @@ async fn ensure_vta_auth_did(
         .get_storage_path()
         .await;
 
-    let algorithm = crate::vta::appliance_control_key_algorithm(&config, Some(&domain));
+    let algorithm = crate::vta::appliance_control_key_algorithm(&config);
     let control_key = match crate::vta::build_control_key_material(&config, algorithm).await {
         Ok(key) => key,
         Err(e) => {
