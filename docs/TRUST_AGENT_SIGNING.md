@@ -331,6 +331,63 @@ The `[vta]` block chooses with `control_did_method = "did_key" | "did_webvh"`. A
 configured `auth_did` (a DID you host yourself) wins, then the older `publish_auth_did` (`false`
 means `did_key`), otherwise `did_webvh`, published at `/vta-auth/did.jsonl`.
 
+#### Control key algorithm
+
+A new control key is ML-DSA-87 when it authenticates as a `did:webvh`, and Ed25519 when it
+authenticates as a `did:key`: an ML-DSA-87 public key is about 2.6 KB, so its `did:key` is too
+large for a trust agent's resolver and for request headers. An ML-DSA-87 key signs the sign-in and
+every Trust Task with the `mldsa87-jcs-2024` cryptosuite (ML-DSA-87 over JCS, SHA-512, `proofValue`
+in base58btc); an Ed25519 key signs `eddsa-jcs-2022` as before. Its DID document declares it as a
+`Multikey` at `{did}#key-N`. A `did:webvh` log is signed with `eddsa-jcs-2022`, so an ML-DSA-87
+control key carries a separate Ed25519 key, which signs its log's first entry.
+
+#### Update keys and pre-rotation
+
+Every `did:webvh` log the gateway publishes for a control key uses key pre-rotation
+(`nextKeyHashes`). Each entry commits to the SHA-256 hash of one fresh Ed25519 update key, and the
+next entry must be signed by that key, which it reveals in its `updateKeys` and uses only once. An
+update key's public key is therefore published only in the entry it signs, and no key published
+so far can sign a later entry: forging an entry needs the private key behind a hash, not a key
+anyone can read. The first entry is signed by the control key (Ed25519) or the update key an
+ML-DSA-87 control key carries. The seed of the next update key is kept beside the log in an
+owner-only secret file, encrypted at rest when encryption is on, and is stored before the entry
+that commits to it is published, so a restart at any point leaves the log updatable. A log
+written before pre-rotation turns it on at its next entry, which the key it already trusts signs.
+
+The update keys stay Ed25519: `did:webvh` 1.0 signs logs with `eddsa-jcs-2022` only. Pre-rotation
+keeps each one hidden behind a hash until it signs; once revealed it can no longer sign, so a key
+broken from its published public key cannot rewrite the log.
+
+- A connection created through the API takes `"control_key_algorithm": "ed25519" | "mldsa87"`.
+  Absent, it is `mldsa87` when the gateway publishes a `did:webvh` for the connection and
+  `ed25519` otherwise. `mldsa87` for a connection that would authenticate as a `did:key`
+  (`"control_identity": "did_key"`, or a gateway whose own DID names no domain) is refused with
+  `400` before a key is stored.
+- The `[vta]` block takes `control_key_algorithm = "ed25519" | "mldsa87"`. Absent, a key the
+  gateway mints is `mldsa87` when the block authenticates as a `did:webvh` it publishes or names in
+  `auth_did`, and `ed25519` otherwise. `mldsa87` with `control_did_method = "did_key"` stops
+  startup. An ML-DSA-87 key whose `did:webvh` cannot be published leaves the connector unable to
+  start, instead of authenticating as a `did:key`.
+
+The key is stored with its algorithm: an Ed25519 key as its bare 64-character hex seed, as before,
+and an ML-DSA-87 key as `mldsa87:<seed>:<log key seed>`, in the secrets store for a connection and
+in the `auth_key_source` file or variable for the `[vta]` block. The setting only chooses the
+algorithm of a key the gateway mints; a stored key is always read as the algorithm it was stored
+with, so changing the setting never changes an existing key.
+
+A trust agent answers a sign-in whose cryptosuite it does not have exactly as it answers a proof
+that does not verify. When it refuses an ML-DSA-87 sign-in, verifying the connection fails with
+`VTA refused the ML-DSA-87 sign-in (HTTP …): this VTA may not support ML-DSA-87 control keys
+(mldsa87-jcs-2024), or has not granted this control DID`, the connection stays unusable, and the
+gateway never signs in with Ed25519 instead.
+
+> **Check the trust agent first.** Because ML-DSA-87 is the default behind a `did:webvh`, a
+> gateway connecting to a trust agent that does not verify `mldsa87-jcs-2024` must set
+> `control_key_algorithm = "ed25519"` (`[vta]`) or `"control_key_algorithm": "ed25519"` (the
+> connection) before the key is minted. A key already minted keeps its algorithm, so changing the
+> setting afterwards does not help: add the connection again with Ed25519, or give `[vta]` a new
+> key in its `auth_key_source`.
+
 The trust agent resolves a published `did:webvh` on every authentication, so that path must be
 reachable from it and publicly resolvable: a trust agent's DID resolver blocks loopback and
 private hosts by default, and refuses before any signature is checked, so the failure looks like
@@ -471,13 +528,17 @@ resumes the rotation instead of repeating it. A Standby node promoted to Active 
 rotations it finds under way, and **Rotate control key** on a connection whose rotation is under way
 answers `409` and drives that rotation again:
 
-1. **Introduce**: a log entry, signed by the current key, adds the new key to the DID document
+1. **Introduce**: a log entry adds the new key to the DID document
    beside the old one. A trust agent re-reads a cached document that does not define the key a
    proof names, so it accepts the new key at once.
 2. **Switch**: the connection's one cached client moves to the new key and signs in with it. A
    call that took the old token a moment earlier is retried once.
-3. **Retire**: a log entry, signed by the new key, removes the old key, and the old seed is
-   deleted.
+3. **Retire**: a log entry removes the old key, and the old seed is deleted.
+
+The new key has the algorithm of the key it replaces. Each log entry is signed by the update key
+the entry before committed to (see [Update keys and pre-rotation](#update-keys-and-pre-rotation));
+an entry of a log that predates pre-rotation is signed by the current key, or its Ed25519 update
+key for ML-DSA-87.
 
 If the trust agent refuses the new key, the gateway retries (10 s, doubling to 60 s) until
 `[vta] connection_key_switch_timeout_secs` (default 330) has passed, then rolls back: the old key
@@ -682,8 +743,8 @@ staying scoped to one context, which each such test names.
 - **The control key stays on the gateway.** It is what authenticates to the trust agent, so a
   compromised gateway can still ask the trust agent to sign within its grant. The grant is
   bounded, revocable and every use is attributable.
-- **A published control `did:webvh`'s update key is the control key**, on this host. Revoking the
-  access entry ends access whatever the document says, so revoke and grant again rather than
+- **A published control `did:webvh`'s next update key is on this host**, beside its log. Revoking
+  the access entry ends access whatever the document says, so revoke and grant again rather than
   rotating after a compromise.
 - **The gateway's own `proxy_did` update key is its local issuer key.** Nothing resolves that DID
   for a trust decision today; anything that starts to would re-arm the exposure.

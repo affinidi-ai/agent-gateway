@@ -7,9 +7,9 @@ use crate::support::send;
 use crate::world::SurfaceWorld;
 
 const NAME: &str = "Custom VTA";
-const DID_KEY: &str = "Custom VTA control DID";
+pub(crate) const DID_KEY: &str = "Custom VTA control DID";
 
-fn connection_id(world: &SurfaceWorld) -> String {
+pub(crate) fn connection_id(world: &SurfaceWorld) -> String {
     world
         .trust_agent_connections
         .get(NAME)
@@ -21,7 +21,17 @@ async fn connect(
     world: &mut SurfaceWorld,
     control_identity: &str,
 ) {
-    let agent = CustomTrustAgent::start().await;
+    connect_with(world, control_identity, CustomTrustAgent::start().await, control_identity != "did_key").await;
+}
+
+/// Add a custom trust agent connection; with `verify`, also grant its control
+/// DID on the agent, pair and verify it, and require the verification to pass.
+pub(crate) async fn connect_with(
+    world: &mut SurfaceWorld,
+    control_identity: &str,
+    agent: CustomTrustAgent,
+    verify: bool,
+) {
     let body = json!({
         "name": NAME,
         "enabled": true,
@@ -43,12 +53,22 @@ async fn connect(
     world
         .trust_agent_connections
         .insert(NAME.to_string(), id.clone());
-    if control_identity == "did_key" {
+    if control_identity == "did_key" && !verify {
         world.custom_trust_agent = Some(agent);
         return;
     }
-    let control_did = control_did
-        .unwrap_or_else(|| panic!("the gateway published no did:webvh for the connection: {}", created.body));
+    let control_did = match control_did {
+        Some(did) => did,
+        None if control_identity == "did_key" => {
+            let paired = send(world, Method::POST, &format!("/v1/vta/connections/{id}/pair"), None).await;
+            assert_eq!(paired.status, 200, "pairing: {}", paired.body);
+            paired.body["control_did"]
+                .as_str()
+                .expect("the control DID to grant")
+                .to_string()
+        }
+        None => panic!("the gateway published no did:webvh for the connection: {}", created.body),
+    };
     let port = world
         .infra
         .as_ref()
@@ -58,16 +78,20 @@ async fn connect(
     agent.grant(&control_did);
     let paired = send(world, Method::POST, &format!("/v1/vta/connections/{id}/pair"), None).await;
     assert_eq!(paired.status, 200, "pairing: {}", paired.body);
+    world
+        .trust_agent_connections
+        .insert(DID_KEY.to_string(), control_did.clone());
+    if !verify {
+        world.custom_trust_agent = Some(agent);
+        return;
+    }
     let verified = send(world, Method::POST, &format!("/v1/vta/connections/{id}/verify"), None).await;
     assert_eq!(verified.status, 200, "verifying: {}", verified.body);
     assert_eq!(verified.body["pairing"]["state"], "connected", "{}", verified.body);
-    world
-        .trust_agent_connections
-        .insert(DID_KEY.to_string(), control_did);
     world.custom_trust_agent = Some(agent);
 }
 
-fn agent(world: &SurfaceWorld) -> &CustomTrustAgent {
+pub(crate) fn agent(world: &SurfaceWorld) -> &CustomTrustAgent {
     world
         .custom_trust_agent
         .as_ref()
@@ -193,7 +217,7 @@ async fn operator_repoints_acknowledged(world: &mut SurfaceWorld) {
     repoint(world, "?acknowledge_signing_users=true").await;
 }
 
-fn body(world: &SurfaceWorld) -> &Value {
+pub(crate) fn body(world: &SurfaceWorld) -> &Value {
     &world
         .admin_response
         .as_ref()

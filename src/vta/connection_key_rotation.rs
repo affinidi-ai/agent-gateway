@@ -268,27 +268,17 @@ impl ConnectionKeyRotator {
         .map_err(|e| VtaError::Config(format!("VTA connection could not be saved: {e}")))
     }
 
-    async fn seed_of(
+    async fn plain_key(
         &self,
         secret_ref: &str,
-    ) -> Result<[u8; 32], VtaError> {
+    ) -> Result<ControlKey, VtaError> {
         let secret = self
             .secrets
             .get_by_secret_id(secret_ref)
             .await
             .map_err(|e| VtaError::Config(format!("control key lookup failed: {e}")))?
             .ok_or_else(|| VtaError::Config(format!("control key `{secret_ref}` was not found")))?;
-        super::decode_hex_seed(secret.value.trim())
-    }
-
-    async fn plain_key(
-        &self,
-        secret_ref: &str,
-    ) -> Result<ControlKey, VtaError> {
-        Ok(ControlKey::from_seed(
-            self.seed_of(secret_ref)
-                .await?,
-        ))
+        ControlKey::from_stored(&secret.value)
     }
 
     async fn provider(
@@ -382,15 +372,22 @@ impl ConnectionKeyRotator {
             .verification_method
             .clone()
             .unwrap_or_else(|| "#key-1".to_string());
-        let next_key = ControlKey::generate();
+        let algorithm = self
+            .plain_key(&key_ref)
+            .await
+            .map_err(StartError::Failed)?
+            .algorithm();
+        let next_key = ControlKey::generate_for(algorithm);
         let next_key_ref = format!("vta-control-key-{id}-{next_fragment}");
         self.secrets
             .create(CreateSecretRequest {
                 tenant_id: connection.tenant_id.clone(),
                 name: format!("VTA control key ({id}, {next_fragment})"),
                 secret_id: next_key_ref.clone(),
-                description: Some(format!("Ed25519 control-key seed for the next key of {did}.")),
-                value: next_key.seed_hex(),
+                description: Some(format!("{} control key for the next key of {did}.", algorithm.as_str())),
+                value: next_key
+                    .stored_value()
+                    .to_string(),
                 secret_type: "General".to_string(),
                 tags: vec!["vta".to_string()],
             })
@@ -518,14 +515,7 @@ impl ConnectionKeyRotator {
         let dir = self
             .publisher
             .dir(&connection.id)?;
-        introduce_key(
-            &dir,
-            &did,
-            &current,
-            fragment_of(&rotation.next_verification_method),
-            &next.public_key_multibase(),
-        )
-        .await?;
+        introduce_key(&dir, &did, &current, fragment_of(&rotation.next_verification_method), &next).await?;
         rotation.phase = RotationPhase::Introduced;
         connection
             .control_key_state
@@ -584,8 +574,10 @@ impl ConnectionKeyRotator {
                     );
                 }
                 rotation.attempts += 1;
-                let refused =
-                    matches!(&error, VtaError::Http { status: 401 | 403 | 422, .. }) && !error.is_superseded();
+                let refused = matches!(
+                    &error,
+                    VtaError::Http { status: 401 | 403 | 422, .. } | VtaError::MlDsa87SignInRefused { .. }
+                ) && !error.is_superseded();
                 let reason = if refused {
                     "the trust agent did not accept the new key".to_string()
                 } else {
@@ -1566,7 +1558,7 @@ mod tests {
                     .unwrap();
                 let next = ControlKey::from_seed(crate::vta::decode_hex_seed(next_stored.value.trim()).unwrap());
                 let dir = crate::vta::auth_did::connection_auth_did_dir(f.storage.path(), ID).unwrap();
-                introduce_key(&dir, &f.did, &current, "key-2", &next.public_key_multibase())
+                introduce_key(&dir, &f.did, &current, "key-2", &next)
                     .await
                     .unwrap();
                 rotation.phase = RotationPhase::Introduced;
@@ -1700,7 +1692,7 @@ mod tests {
             .unwrap();
         let next = ControlKey::from_seed(crate::vta::decode_hex_seed(next_stored.value.trim()).unwrap());
         let dir = crate::vta::auth_did::connection_auth_did_dir(f.storage.path(), ID).unwrap();
-        introduce_key(&dir, &f.did, &ControlKey::from_seed(f.old.seed_bytes()), "key-2", &next.public_key_multibase())
+        introduce_key(&dir, &f.did, &ControlKey::from_seed(f.old.seed_bytes()), "key-2", &next)
             .await
             .unwrap();
         record

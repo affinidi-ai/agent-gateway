@@ -124,7 +124,13 @@ async fn ensure_appliance_vta_identity(
     let storage = vc_issuer
         .get_storage_path()
         .await;
-    match crate::vta::ensure_appliance_control_key(&storage).await {
+    let domain = vc_issuer
+        .get_issuer_did()
+        .await
+        .ok()
+        .map(|did| crate::vault_identity::handlers::extract_domain_from_did(&did));
+    let algorithm = crate::vta::appliance_control_key_algorithm(&config, domain.as_deref());
+    match crate::vta::ensure_appliance_control_key(&storage, algorithm).await {
         Ok(_) => {
             if config
                 .auth_key_source
@@ -212,6 +218,8 @@ async fn install_context_did_policy(
 /// host one, and silently replacing it would invalidate the grant they made
 /// against it. A publishing failure degrades to the `did:key`, because this is
 /// a rotation story, not a requirement, and must not stop the gateway starting.
+/// An ML-DSA-87 control key has no `did:key` to degrade to, so its connector
+/// then fails to start rather than authenticating as something else.
 async fn ensure_vta_auth_did(
     mut config: crate::config::vta::VtaConfig,
     vc_issuer: &std::sync::Arc<crate::identity::VCIssuer>,
@@ -222,14 +230,6 @@ async fn ensure_vta_auth_did(
     {
         return config;
     }
-
-    let control_key = match crate::vta::build_control_key_material(&config).await {
-        Ok(key) => key,
-        Err(e) => {
-            tracing::warn!(error = %e.log_detail(), "could not source the VTA control key to publish an auth DID");
-            return config;
-        }
-    };
 
     let issuer_did = match vc_issuer
         .get_issuer_did()
@@ -246,10 +246,25 @@ async fn ensure_vta_auth_did(
         .get_storage_path()
         .await;
 
+    let algorithm = crate::vta::appliance_control_key_algorithm(&config, Some(&domain));
+    let control_key = match crate::vta::build_control_key_material(&config, algorithm).await {
+        Ok(key) => key,
+        Err(e) => {
+            tracing::warn!(error = %e.log_detail(), "could not source the VTA control key to publish an auth DID");
+            return config;
+        }
+    };
+
     match crate::vta::auth_did::ensure_auth_did(&storage, &domain, &control_key).await {
         Ok(did) => {
             tracing::info!(auth_did = %did, "gateway will authenticate to its trust agent as this DID");
             config.auth_did = Some(did);
+        }
+        Err(e) if control_key.algorithm() == crate::config::vta::ControlKeyAlgorithm::MlDsa87 => {
+            tracing::error!(
+                error = %e.log_detail(),
+                "could not publish the auth DID an ML-DSA-87 control key needs; the trust agent connection will not start"
+            );
         }
         Err(e) => {
             // The gateway still authenticates, as its `did:key`. Loud, because

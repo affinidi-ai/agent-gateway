@@ -24,6 +24,11 @@ pub enum VtaError {
     /// The signing quota for the current window is exhausted. The
     /// detail names the limit and a retry hint; it carries no secrets.
     QuotaExceeded(String),
+    /// The VTA refused a sign-in signed with an ML-DSA-87 control key. A VTA
+    /// gives the same answer for a proof it cannot verify and for a
+    /// cryptosuite it does not have, so this says both. `body` is for logs
+    /// only.
+    MlDsa87SignInRefused { status: u16, body: String },
 }
 
 impl fmt::Display for VtaError {
@@ -52,6 +57,11 @@ impl fmt::Display for VtaError {
             // Safe to surface: the detail is a limit and a retry hint, built by
             // the gateway from its own configuration — no VTA internals.
             Self::QuotaExceeded(detail) => write!(f, "VTA signing quota exceeded: {detail}"),
+            Self::MlDsa87SignInRefused { status, .. } => write!(
+                f,
+                "VTA refused the ML-DSA-87 sign-in (HTTP {status}): this VTA may not support ML-DSA-87 control keys \
+                 (mldsa87-jcs-2024), or has not granted this control DID; the gateway does not fall back to Ed25519"
+            ),
         }
     }
 }
@@ -65,7 +75,7 @@ impl VtaError {
     pub fn log_detail(&self) -> &str {
         match self {
             Self::Signing(d) | Self::Transport(d) | Self::Protocol(d) | Self::Config(d) | Self::QuotaExceeded(d) => d,
-            Self::Http { body, .. } => body,
+            Self::Http { body, .. } | Self::MlDsa87SignInRefused { body, .. } => body,
         }
     }
 

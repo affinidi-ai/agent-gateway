@@ -83,6 +83,38 @@ pub enum ContextDidHosting {
     VtaServer,
 }
 
+/// The signature algorithm of a control key the gateway mints.
+///
+/// `mldsa87` is ML-DSA-87, signing Trust Tasks with the `mldsa87-jcs-2024`
+/// cryptosuite. Its public key is too large for a `did:key`, so it is used only
+/// with a `did:webvh` control identity. A key already stored keeps the
+/// algorithm it was stored with whatever this says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ControlKeyAlgorithm {
+    #[serde(rename = "ed25519")]
+    Ed25519,
+    #[serde(rename = "mldsa87")]
+    MlDsa87,
+}
+
+impl ControlKeyAlgorithm {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ed25519 => "ed25519",
+            Self::MlDsa87 => "mldsa87",
+        }
+    }
+
+    /// The algorithm a new key gets when none is named: ML-DSA-87 behind a
+    /// `did:webvh`, Ed25519 behind a `did:key`.
+    pub fn default_for(method: ControlDidMethod) -> Self {
+        match method {
+            ControlDidMethod::DidWebvh => Self::MlDsa87,
+            ControlDidMethod::DidKey => Self::Ed25519,
+        }
+    }
+}
+
 impl ControlDidMethod {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -266,10 +298,10 @@ pub struct VtaConfig {
     #[serde(default)]
     pub transport: VtaTransport,
 
-    /// How the gateway's auth/control key (the Ed25519 `did:key` the gateway
-    /// authenticates to the VTA with) is sourced: e.g. `env://VAR` or
-    /// `file://path`. Optional — when absent the connector uses an ephemeral
-    /// control key (resets on restart).
+    /// How the gateway's auth/control key (the key the gateway authenticates
+    /// to the VTA with) is sourced: e.g. `env://VAR` or `file://path`, holding
+    /// a bare Ed25519 hex seed or an `mldsa87:` stored key. Optional — when
+    /// absent the connector uses an ephemeral control key (resets on restart).
     #[serde(default)]
     pub auth_key_source: Option<String>,
 
@@ -337,6 +369,13 @@ pub struct VtaConfig {
     /// `control_did_method` is absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publish_auth_did: Option<bool>,
+
+    /// The algorithm of a control key the gateway mints: `ed25519` or
+    /// `mldsa87`. Absent means `mldsa87` behind a `did:webvh` and `ed25519`
+    /// behind a `did:key` (see `crate::vta::appliance_control_key_algorithm`).
+    /// A key already stored keeps its own algorithm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_key_algorithm: Option<ControlKeyAlgorithm>,
 
     /// The verification method id within [`auth_did`](Self::auth_did) that the
     /// held signing key corresponds to — the fragment the auth proof names.
@@ -423,6 +462,7 @@ impl Default for VtaConfig {
             context_did_server_id: None,
             control_did_method: None,
             publish_auth_did: None,
+            control_key_algorithm: None,
             auth_verification_method: None,
             expect_pcr0: None,
             timeout_ms: default_timeout_ms(),
@@ -498,6 +538,13 @@ impl VtaConfig {
                     method.as_str()
                 ));
             }
+        }
+        if self.control_key_algorithm == Some(ControlKeyAlgorithm::MlDsa87)
+            && self.effective_control_did_method() == ControlDidMethod::DidKey
+        {
+            return Err("[vta] control_key_algorithm = \"mldsa87\" needs a did:webvh control identity; an ML-DSA-87 \
+                 key is too large for a did:key"
+                .to_string());
         }
         if self.timeout_ms == 0 {
             return Err("[vta] timeout_ms must be greater than zero".to_string());
@@ -662,6 +709,32 @@ mod tests {
         block("")
             .validate()
             .expect("absent is fine");
+    }
+
+    #[test]
+    fn a_new_control_key_is_ml_dsa_87_behind_a_did_webvh_and_ed25519_behind_a_did_key() {
+        assert_eq!(ControlKeyAlgorithm::default_for(ControlDidMethod::DidWebvh), ControlKeyAlgorithm::MlDsa87);
+        assert_eq!(ControlKeyAlgorithm::default_for(ControlDidMethod::DidKey), ControlKeyAlgorithm::Ed25519);
+        assert_eq!(
+            block("control_key_algorithm = \"ed25519\"").control_key_algorithm,
+            Some(ControlKeyAlgorithm::Ed25519)
+        );
+    }
+
+    #[test]
+    fn ml_dsa_87_behind_a_did_key_is_refused() {
+        let err = block("control_did_method = \"did_key\"\ncontrol_key_algorithm = \"mldsa87\"")
+            .validate()
+            .expect_err("ML-DSA-87 needs a did:webvh");
+        assert!(err.contains("control_key_algorithm") && err.contains("did:webvh"), "{err}");
+        block("control_key_algorithm = \"mldsa87\"")
+            .validate()
+            .expect("valid behind a did:webvh");
+    }
+
+    #[test]
+    fn an_unknown_control_key_algorithm_is_refused() {
+        assert!(toml::from_str::<VtaConfig>("control_key_algorithm = \"mldsa44\"").is_err());
     }
 
     #[test]

@@ -234,7 +234,9 @@ impl VtaRestClient {
     /// still refuses is reported as it always was.
     async fn establish(&self) -> Result<(String, Arc<dyn SignerKeyProvider>), VtaError> {
         let first = self.establish_once().await;
-        let Err(VtaError::Http { status: 401 | 403, .. }) = &first else {
+        let (Err(VtaError::Http { status: 401 | 403, .. })
+        | Err(VtaError::MlDsa87SignInRefused { status: 401 | 403, .. })) = &first
+        else {
             return first;
         };
         let Some(reloader) = &self.key_reloader else {
@@ -322,7 +324,8 @@ impl VtaRestClient {
 
         let answer: Value = self
             .post_trust_task("auth", &auth_doc, None)
-            .await?;
+            .await
+            .map_err(|e| refusal_of(key.algorithm(), e))?;
         let auth: AuthenticateResponse = parse_answer(&answer)?;
 
         let expires_at = Instant::now() + Duration::from_secs(auth.tokens.expires_in).saturating_sub(self.expiry_skew);
@@ -560,6 +563,24 @@ impl VtaRestClient {
         answer
     }
 }
+/// A refused sign-in with an ML-DSA-87 key, said as one: the VTA refuses a
+/// cryptosuite it does not have exactly as it refuses a bad proof. Nothing
+/// retries with another algorithm.
+fn refusal_of(
+    algorithm: crate::config::vta::ControlKeyAlgorithm,
+    error: VtaError,
+) -> VtaError {
+    match error {
+        VtaError::Http {
+            status: status @ (400 | 401 | 403 | 422),
+            body,
+        } if algorithm == crate::config::vta::ControlKeyAlgorithm::MlDsa87 => {
+            VtaError::MlDsa87SignInRefused { status, body }
+        }
+        other => other,
+    }
+}
+
 /// Parse a VTA response body: either the flat shape, or a Trust-Task
 /// `#response` document whose `payload` is the body (the VTA emits the latter;
 /// mocks may emit the former).
@@ -1328,5 +1349,24 @@ mod tests {
         eprintln!("LIVE_SCOPE: role={} contexts={:?}", scope.role, scope.contexts);
         assert!(scope.is_super_admin(), "the admin-seeded control key is detected as over-privileged");
         assert!(scope.assert_scoped().is_err(), "an admin grant is refused as least-privilege");
+    }
+
+    #[test]
+    fn a_refused_ml_dsa_87_sign_in_says_ml_dsa_87_may_be_unsupported() {
+        use crate::config::vta::ControlKeyAlgorithm;
+        let refused = |status| VtaError::Http {
+            status,
+            body: r#"{"payload":{"code":"proofInvalid"}}"#.to_string(),
+        };
+        for status in [400, 401, 403, 422] {
+            let err = refusal_of(ControlKeyAlgorithm::MlDsa87, refused(status));
+            assert!(matches!(err, VtaError::MlDsa87SignInRefused { .. }), "{status}: {err:?}");
+            let shown = err.to_string();
+            assert!(shown.contains("ML-DSA-87") && shown.contains("may not support"), "{shown}");
+            assert!(!shown.contains("proofInvalid"), "the body stays in logs: {shown}");
+        }
+        assert!(matches!(refusal_of(ControlKeyAlgorithm::Ed25519, refused(422)), VtaError::Http { status: 422, .. }));
+        assert!(matches!(refusal_of(ControlKeyAlgorithm::MlDsa87, refused(503)), VtaError::Http { status: 503, .. }));
+        assert!(matches!(refusal_of(ControlKeyAlgorithm::MlDsa87, refused(429)), VtaError::Http { status: 429, .. }));
     }
 }
