@@ -4946,7 +4946,7 @@ mod tests {
         let mut kept = update_keys::read_seeds(&dir)
             .await
             .unwrap();
-        assert_eq!(kept.len(), 2, "the abandoned key stays beside the next one");
+        assert_eq!(kept.len(), 1, "only the key the published entry commits to stays");
         kept.push(zeroize::Zeroizing::new(*stored[0]));
         update_keys::write_seeds(
             &dir,

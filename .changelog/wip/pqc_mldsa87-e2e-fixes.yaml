@@ -55,6 +55,12 @@ changes:
         keys, and a resolver fetches at most 200 KiB. From 75% of that, every entry written logs
         did_log_nearly_full and GET /v1/vta/status reports control_key.did_log_nearly_full; a
         rotation, scheduled or on demand, that would pass it is refused before anything is written.
+    - timestamp: '2026-12-11T16:00:00Z'
+      title: Keep only the committed update key seed beside a did:webvh log
+      description: >-
+        Seeds stored for entries that were never published stayed beside the log for good. After
+        each published entry the update key file now keeps only the seed that entry commits to,
+        read back from the published log, and prunes nothing when the log does not confirm it.
   removed: []
   security: []
   breaking: []

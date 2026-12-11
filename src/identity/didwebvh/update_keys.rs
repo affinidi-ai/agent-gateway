@@ -6,8 +6,9 @@
 //! and is published only in the entry it signs, so no published key can sign
 //! a later entry. The seed of the committed key waits beside the log in an
 //! owner-only secret file, encrypted at rest when encryption is on, one hex
-//! seed per line. Writes add to the file and a seed leaves it only once an
-//! entry it signed is published, so the file holds every unspent seed.
+//! seed per line. Writes add to the file, and once an entry is published the
+//! file is cut to the one seed that entry commits to, read back from the
+//! published log, so seeds of attempts never published do not pile up.
 
 use std::path::Path;
 
@@ -90,8 +91,8 @@ pub(crate) async fn read_seeds(dir: &Path) -> Result<Vec<Seed>> {
 }
 
 /// Adds `seed` to the update key seeds kept beside the log in `dir`, keeping every one already
-/// there: a seed leaves the file only once an entry it signed is published (see [`drop_spent`]),
-/// so no write can lose the seed a log commits to. Call it under the log's lock.
+/// there: seeds leave the file only once an entry is published (see [`drop_spent`]), so no
+/// write can lose the seed a log commits to. Call it under the log's lock.
 pub(crate) async fn store_seed(
     dir: &Path,
     seed: &[u8; 32],
@@ -196,27 +197,67 @@ pub(crate) async fn next_entry_keys(
     Ok(NextEntryKeys { signer, next })
 }
 
-/// Drops the spent update key once the entry it signed is published, keeping
-/// every other stored key. A failure only leaves it stored.
+/// Once the entry `keys` built is published, keeps only the seed it commits
+/// to, as read back from the published log: the spent signer and seeds of
+/// attempts never published go. When the published log does not show that
+/// entry as its last, drops only the spent signer, so the seed the log commits
+/// to is never lost. A failure only leaves seeds stored. Call it under the
+/// log's lock, which the append it follows holds.
 pub(crate) async fn drop_spent(
     dir: &Path,
     keys: &NextEntryKeys,
 ) {
     let kept = async {
         let stored = read_seeds(dir).await?;
-        write_seeds(
-            dir,
-            &stored
-                .iter()
-                .filter(|kept| ***kept != *keys.signer)
-                .map(|kept| &**kept)
-                .collect::<Vec<_>>(),
-        )
-        .await
+        let committed = published_commitment(dir, keys)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::debug!(error = %format!("{e:#}"), "the published log is not confirmed; only the spent update key is dropped");
+                None
+            });
+        let mut keep = Vec::with_capacity(stored.len());
+        for seed in &stored {
+            let kept = match &committed {
+                Some(hash) => commitment(seed)? == *hash,
+                None => **seed != *keys.signer,
+            };
+            if kept {
+                keep.push(&**seed);
+            }
+        }
+        anyhow::ensure!(
+            committed.is_none() || keep.len() == 1,
+            "the update key the published log commits to is not stored once"
+        );
+        write_seeds(dir, &keep).await
     };
     if let Err(e) = kept.await {
-        tracing::warn!(error = %format!("{e:#}"), "the spent update key stays stored beside its did:webvh log until the next entry");
+        tracing::warn!(error = %format!("{e:#}"), "update keys stay stored beside their did:webvh log until the next entry");
     }
+}
+
+/// The commitment of the newest entry of the log in `dir`, when that entry is
+/// the one `keys` built: signed by `keys.signer` alone and committing to
+/// `keys.next` alone.
+async fn published_commitment(
+    dir: &Path,
+    keys: &NextEntryKeys,
+) -> Result<Option<String>> {
+    let Some(log) = crate::storage::did_artifacts::read_did_log_raw(dir).await? else {
+        return Ok(None);
+    };
+    let Some(last) = log
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+    else {
+        return Ok(None);
+    };
+    let entry: Value = serde_json::from_str(last).context("parse the newest log entry")?;
+    let expected = commitment(&keys.next)?;
+    let ours = entry["parameters"]["nextKeyHashes"] == json!([expected])
+        && entry["parameters"]["updateKeys"] == json!([multibase(&keys.signer)]);
+    Ok(ours.then_some(expected))
 }
 
 #[cfg(test)]
@@ -271,6 +312,110 @@ mod tests {
             .iter()
             .map(|seed| commitment(seed).unwrap())
             .collect()
+    }
+
+    /// Publishes the entry `keys` signs to the log in `dir`.
+    async fn publish(
+        dir: &Path,
+        state: didwebvh_rs::DIDWebVHState,
+        keys: &NextEntryKeys,
+    ) {
+        // A version must be timed after the one before, to the second.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let log = crate::storage::did_artifacts::read_did_log_raw(dir)
+            .await
+            .unwrap()
+            .unwrap();
+        let document = state
+            .log_entries()
+            .last()
+            .unwrap()
+            .get_state()
+            .clone();
+        let updated = didwebvh_rs::prelude::update_did(
+            didwebvh_rs::prelude::UpdateDIDConfig::<crate::vta::local::VtaDiSigner, crate::vta::local::VtaDiSigner>::builder_generic()
+                .state(state)
+                .signing_key(keys.signing_key().unwrap())
+                .update_keys(keys.update_keys())
+                .next_key_hashes(keys.next_key_hashes().unwrap())
+                .document(document)
+                .build()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        crate::storage::did_artifacts::append_did_log_raw(
+            dir,
+            &log,
+            &serde_json::to_string(updated.log_entry()).unwrap(),
+        )
+        .await
+        .unwrap();
+    }
+
+    /// After a publish, the file holds only the seed the published entry commits to: seeds of
+    /// attempts never published go, and the kept one signs the entry after.
+    #[tokio::test]
+    async fn seeds_of_abandoned_attempts_go_once_an_entry_is_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let (did, state) = born(dir.path()).await;
+        let abandoned = next_entry_keys(dir.path(), &state, fresh_seed())
+            .await
+            .unwrap();
+        let keys = next_entry_keys(dir.path(), &state, fresh_seed())
+            .await
+            .unwrap();
+        assert_eq!(
+            stored_hashes(dir.path())
+                .await
+                .len(),
+            3
+        );
+
+        publish(dir.path(), state, &keys).await;
+        drop_spent(dir.path(), &keys).await;
+
+        assert_eq!(stored_hashes(dir.path()).await, vec![commitment(&keys.next).unwrap()]);
+        assert!(
+            !stored_hashes(dir.path())
+                .await
+                .contains(&commitment(&abandoned.next).unwrap())
+        );
+        let after = next_entry_keys(dir.path(), &state_of(dir.path(), &did).await, fresh_seed())
+            .await
+            .expect("the committed seed signs the next entry");
+        assert_eq!(*after.signer, *keys.next);
+    }
+
+    /// When the published log does not show the entry as its newest, nothing but the spent key
+    /// goes, so the seed the log commits to stays.
+    #[tokio::test]
+    async fn without_a_confirmed_publish_only_the_spent_key_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_did, state) = born(dir.path()).await;
+        let committed = stored_hashes(dir.path()).await;
+        let other = next_entry_keys(dir.path(), &state, fresh_seed())
+            .await
+            .unwrap();
+        let keys = next_entry_keys(dir.path(), &state, fresh_seed())
+            .await
+            .unwrap();
+        publish(dir.path(), state, &other).await;
+
+        drop_spent(dir.path(), &keys).await;
+        let stored = stored_hashes(dir.path()).await;
+        assert!(stored.contains(&commitment(&other.next).unwrap()), "the seed the log commits to stays");
+        assert!(stored.contains(&commitment(&keys.next).unwrap()));
+        assert!(!stored.contains(&committed[0]), "the spent key goes");
+
+        std::fs::write(dir.path().join("did.jsonl"), "not a log\n").unwrap();
+        drop_spent(dir.path(), &other).await;
+        assert!(
+            stored_hashes(dir.path())
+                .await
+                .contains(&commitment(&other.next).unwrap()),
+            "an unreadable log prunes nothing more"
+        );
     }
 
     /// Two writers preparing from the same log: the first publishes and drops its spent key,

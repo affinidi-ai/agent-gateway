@@ -442,7 +442,9 @@ signed keeps working. The first entry of the gateway's own log, written when it 
 or upgraded from `did:web`, is also signed by a fresh update key used only for it, so none of the gateway's log
 entries is signed by its published signing key (`#key-1`, `#key-2`). The seed of the next update key is kept beside the log in an
 owner-only secret file, encrypted at rest when encryption is on, and is stored before the entry
-that commits to it is published, so a restart at any point leaves the log updatable. A log
+that commits to it is published, so a restart at any point leaves the log updatable. Once an
+entry is published, the file is cut to the one seed that entry commits to, read back from the
+published log; when the log does not show the entry, only the spent seed is dropped. A log
 written before pre-rotation turns it on at its next entry, which the key it already trusts signs.
 
 The update keys stay Ed25519: `did:webvh` 1.0 signs logs with `eddsa-jcs-2022` only. Pre-rotation

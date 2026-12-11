@@ -1127,7 +1127,13 @@ mod tests {
         let stored = read_update_seeds(&dir)
             .await
             .expect("seeds");
-        assert_eq!(stored.len(), 2, "the abandoned key stays beside the next one");
+        assert_eq!(stored.len(), 1, "only the key the published entry commits to stays");
+        assert!(
+            stored
+                .iter()
+                .all(|seed| **seed != *abandoned),
+            "the abandoned key goes"
+        );
         assert!(
             stored
                 .iter()
