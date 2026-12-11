@@ -163,7 +163,7 @@ pub(crate) fn public_key_agreement_jwk(
 
 #[cfg(feature = "didwebvh")]
 use crate::identity::didwebvh::signing_key_repair::{
-    Repair, add_signing_key_to_relationships, append_signing_key_version as append_version,
+    LogUpdateKey, Repair, add_signing_key_to_relationships, append_signing_key_version as append_version,
 };
 
 /// The parallel `did:web` document of a `did:webvh` log state, encoded as the gateway serves it
@@ -302,17 +302,46 @@ fn managed_request_surface(
     surface_id.filter(|_| role == Some(IdentityOrigin::Managed))
 }
 
+/// The fragment of the gateway DID's ML-DSA-87 verification method.
+pub const ML_DSA_87_KEY_ID: &str = "key-3";
+
 /// VC Issuer configuration
 #[derive(Debug, Clone)]
 pub struct VCIssuerConfig {
     /// The proxy's DID (did:web)
     pub proxy_did: String,
 
-    /// The proxy's signing key
+    /// The proxy's Ed25519 key, which also updates its `did:webvh` log
     pub signing_key: JWK,
+
+    /// The ML-DSA-87 key the gateway signs with in place of `signing_key`, when chosen
+    pub ml_dsa_87_key: Option<Arc<crate::vta::local::MlDsa87Key>>,
+
+    /// The ML-DSA-87 key stored with the gateway identity, published for verifiers whichever
+    /// key signs, so tokens it signed before a switch to Ed25519 still verify
+    pub published_ml_dsa_87_key: Option<Arc<crate::vta::local::MlDsa87Key>>,
 
     /// Storage path for keys and DIDs
     pub storage_path: PathBuf,
+}
+
+impl VCIssuerConfig {
+    /// The verification method of the ML-DSA-87 key, which is also the `kid` of its tokens.
+    pub fn ml_dsa_87_method(&self) -> String {
+        format!("{}#{ML_DSA_87_KEY_ID}", self.proxy_did)
+    }
+
+    /// A compact JWS of `payload` under the explicit `typ`, signed with the gateway's chosen key.
+    pub(crate) fn sign_gateway_jwt(
+        &self,
+        payload: &serde_json::Value,
+        typ: &str,
+    ) -> Result<String> {
+        match &self.ml_dsa_87_key {
+            Some(key) => Ok(key.sign_jwt(&self.ml_dsa_87_method(), typ, payload)?),
+            None => VCIssuer::sign_jwt_with_typ(payload, &self.signing_key, typ),
+        }
+    }
 }
 
 /// Saved issuer configuration
@@ -320,6 +349,102 @@ pub struct VCIssuerConfig {
 struct SavedIssuerConfig {
     proxy_did: String,
     signing_key: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "zeroizing_seed")]
+    ml_dsa_87_seed: Option<zeroize::Zeroizing<String>>,
+}
+
+mod zeroizing_seed {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use zeroize::Zeroizing;
+
+    pub fn serialize<S: Serializer>(
+        seed: &Option<Zeroizing<String>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match seed {
+            Some(seed) => serializer.serialize_some(seed.as_str()),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Zeroizing<String>>, D::Error> {
+        Ok(Option::<String>::deserialize(deserializer)?.map(Zeroizing::new))
+    }
+}
+
+/// The ML-DSA-87 key stored with the gateway identity, if it has one.
+fn stored_ml_dsa_87_key(saved: &SavedIssuerConfig) -> Result<Option<Arc<crate::vta::local::MlDsa87Key>>> {
+    saved
+        .ml_dsa_87_seed
+        .as_deref()
+        .map(|seed| crate::vta::local::MlDsa87Key::from_seed_hex(seed).map(Arc::new))
+        .transpose()
+        .context("issuer_config.json holds an ML-DSA-87 seed that does not parse")
+}
+
+/// The ML-DSA-87 key the gateway signs with: the stored one unless `ed25519` is chosen.
+fn chosen_ml_dsa_87_key(
+    stored: Option<Arc<crate::vta::local::MlDsa87Key>>,
+    algorithm: Option<crate::config::vta::ControlKeyAlgorithm>,
+) -> Option<Arc<crate::vta::local::MlDsa87Key>> {
+    use crate::config::vta::ControlKeyAlgorithm;
+
+    match (algorithm, stored) {
+        (Some(ControlKeyAlgorithm::Ed25519), _) => None,
+        (Some(ControlKeyAlgorithm::MlDsa87), None) => {
+            warn!(
+                "did.signing_key_algorithm is mldsa87, but this gateway's identity was created with an Ed25519 key \
+                 only; it keeps signing with Ed25519, because an ML-DSA-87 key is minted only with a new identity"
+            );
+            None
+        }
+        (_, stored) => stored,
+    }
+}
+
+/// The algorithm a gateway creating its identity signs with: the one chosen, otherwise
+/// ML-DSA-87 where its DID can be a `did:webvh`, and Ed25519 where it cannot.
+fn new_identity_algorithm(
+    algorithm: Option<crate::config::vta::ControlKeyAlgorithm>
+) -> Result<crate::config::vta::ControlKeyAlgorithm> {
+    use crate::config::vta::ControlKeyAlgorithm;
+
+    match algorithm {
+        Some(ControlKeyAlgorithm::MlDsa87) if !cfg!(feature = "didwebvh") => {
+            anyhow::bail!(
+                "did.signing_key_algorithm mldsa87 needs a did:webvh gateway DID, which this build cannot publish"
+            )
+        }
+        Some(algorithm) => Ok(algorithm),
+        None if cfg!(feature = "didwebvh") => Ok(ControlKeyAlgorithm::MlDsa87),
+        None => Ok(ControlKeyAlgorithm::Ed25519),
+    }
+}
+
+/// Publishes `key` in a gateway DID document as the Multikey `{did}#key-3`, under
+/// `assertionMethod` and `authentication`.
+fn publish_ml_dsa_87_key(
+    document: &mut serde_json::Value,
+    did: &str,
+    key: &crate::vta::local::MlDsa87Key,
+) -> Result<()> {
+    let method_id = format!("{did}#{ML_DSA_87_KEY_ID}");
+    document["verificationMethod"]
+        .as_array_mut()
+        .context("gateway DID document has no verificationMethod")?
+        .push(json!({
+            "id": &method_id,
+            "type": "Multikey",
+            "controller": did,
+            "publicKeyMultibase": key.public_key_multibase(),
+        }));
+    for relationship in ["assertionMethod", "authentication"] {
+        document[relationship]
+            .as_array_mut()
+            .with_context(|| format!("gateway DID document has no {relationship}"))?
+            .push(json!(&method_id));
+    }
+    Ok(())
 }
 
 /// Response containing agent DID and credential
@@ -439,12 +564,35 @@ pub struct AgentDidSweep {
 }
 
 impl VCIssuer {
+    /// An issuer whose gateway identity signs with Ed25519.
+    #[cfg(test)]
     pub async fn new(
         storage_path: impl AsRef<std::path::Path>,
         proxy_domain: impl AsRef<str>,
         identity_store: Arc<dyn IdentityStore>,
         vc_issuer: Option<Arc<dyn VcIssuer>>,
         vp_issuer: Option<Arc<dyn VpIssuer>>,
+    ) -> Result<Self> {
+        Self::with_signing_algorithm(
+            storage_path,
+            proxy_domain,
+            identity_store,
+            vc_issuer,
+            vp_issuer,
+            Some(crate::config::vta::ControlKeyAlgorithm::Ed25519),
+        )
+        .await
+    }
+
+    /// An issuer whose gateway identity signs with `signing_algorithm`, as
+    /// `did.signing_key_algorithm` chooses it.
+    pub async fn with_signing_algorithm(
+        storage_path: impl AsRef<std::path::Path>,
+        proxy_domain: impl AsRef<str>,
+        identity_store: Arc<dyn IdentityStore>,
+        vc_issuer: Option<Arc<dyn VcIssuer>>,
+        vp_issuer: Option<Arc<dyn VpIssuer>>,
+        signing_algorithm: Option<crate::config::vta::ControlKeyAlgorithm>,
     ) -> Result<Self> {
         let storage_path = storage_path
             .as_ref()
@@ -457,7 +605,8 @@ impl VCIssuer {
         tokio::fs::create_dir_all(&storage_path).await?;
 
         // Load or generate proxy DID and keys
-        let config = Self::load_or_create_config(storage_path.clone(), proxy_domain.clone()).await?;
+        let config =
+            Self::load_or_create_config_for(storage_path.clone(), proxy_domain.clone(), signing_algorithm).await?;
         if let Some(stored_domain) = stale_localhost_did_domain(&config.proxy_did, &proxy_domain) {
             warn!(
                 gateway_did = %config.proxy_did,
@@ -856,7 +1005,11 @@ impl VCIssuer {
             obj.entry("kid".to_string())
                 .or_insert_with(|| json!("key-1"));
         }
-        Ok(json!({ "keys": [jwk] }))
+        let mut keys = vec![jwk];
+        if let Some(ml_dsa_87) = &config.published_ml_dsa_87_key {
+            keys.push(ml_dsa_87.public_jwk(&config.ml_dsa_87_method()));
+        }
+        Ok(json!({ "keys": keys }))
     }
 
     /// Get the signing keys as Secrets for DID authentication
@@ -938,20 +1091,40 @@ impl VCIssuer {
                 (format!("{}#key-p256-1", config.proxy_did), serde_json::json!({}))
             };
 
-            gateway_did_document(
+            let mut document = gateway_did_document(
                 &config.proxy_did,
                 &config.signing_key,
                 &x25519_key_id,
                 x25519_public_jwk,
                 &p256_key_id,
                 p256_public_jwk,
-            )
+            )?;
+            if let Some(ml_dsa_87) = &config.published_ml_dsa_87_key {
+                publish_ml_dsa_87_key(&mut document, &config.proxy_did, ml_dsa_87)?;
+            }
+            Ok(document)
         }
     }
 
     #[cfg(all(test, feature = "didwebvh"))]
     pub async fn authorize_signing_key(&self) -> Result<bool> {
-        self.authorize_signing_key_while(|| true)
+        self.authorize_signing_key_locked_while(|| true)
+            .await
+    }
+
+    /// [`Self::authorize_signing_key_while`] under the gateway DID lock, taken here.
+    #[cfg(all(test, feature = "didwebvh"))]
+    pub async fn authorize_signing_key_locked_while(
+        &self,
+        still_active: impl Fn() -> bool + Sync,
+    ) -> Result<bool> {
+        let crate::storage::file_lock::LockOutcome::Acquired(held) = self
+            .lock_gateway_did(std::time::Duration::from_secs(5))
+            .await
+        else {
+            anyhow::bail!("the gateway DID lock was not taken");
+        };
+        self.authorize_signing_key_while(&held, still_active)
             .await
     }
 
@@ -961,10 +1134,13 @@ impl VCIssuer {
     /// change; the stored `did.json` gets the same addition, also when only it still lacks the
     /// key. The version is appended only while `still_active` holds once it is ready, so a node
     /// that stepped down meanwhile writes nothing. No key is created or replaced, and nothing
-    /// else in either document changes. Returns whether a document changed.
+    /// else in either document changes. Returns whether a document changed. `_held_lock` is the
+    /// gateway DID lock (see [`Self::lock_gateway_did`]): a version signed with a pre-rotated
+    /// update key is never appended without it.
     #[cfg(feature = "didwebvh")]
     pub async fn authorize_signing_key_while(
         &self,
+        _held_lock: &std::fs::File,
         still_active: impl Fn() -> bool + Sync,
     ) -> Result<bool> {
         let config = self
@@ -1056,8 +1232,16 @@ impl VCIssuer {
             warn!("Gateway DID {} has no did.jsonl; repairing its did.json only", config.proxy_did);
             return Self::authorize_signing_key_in_did_document(config, None).await;
         };
-        match append_version(&config.storage_path, &log, &config.proxy_did, &config.signing_key, false, still_active)
-            .await?
+        match append_version(
+            &config.storage_path,
+            &log,
+            &config.proxy_did,
+            &config.signing_key,
+            LogUpdateKey::PreRotated,
+            false,
+            still_active,
+        )
+        .await?
         {
             Repair::Unchanged { state } => {
                 let caught_up = Self::authorize_signing_key_in_did_document(config, Some(&state)).await?;
@@ -1251,7 +1435,7 @@ impl VCIssuer {
                 unlisted_dids.insert(record.did.clone());
                 continue;
             }
-            match append_version(&dir, &log, &record.did, &key, true, still_active).await {
+            match append_version(&dir, &log, &record.did, &key, LogUpdateKey::SigningKey, true, still_active).await {
                 Ok(Repair::Appended { .. }) => {
                     sweep
                         .repaired
@@ -1391,9 +1575,10 @@ impl VCIssuer {
 
     /// Migrate the gateway `proxy_did` from `did:web:` to `did:webvh:` on first boot after upgrade.
     ///
-    /// Delegates to `create_webvh_did` (the same spec-compliant helper used by
-    /// channels and trust-registries) and persists the birth log to
-    /// `{storage_path}/did.jsonl`.  Returns the new canonical `did:webvh` DID.
+    /// Persists the birth log to `{storage_path}/did.jsonl` and returns the new canonical
+    /// `did:webvh` DID. The log uses pre-rotated update keys (see
+    /// [`update_keys`](crate::identity::didwebvh::update_keys)), never the signing key: the birth
+    /// entry is signed by a fresh update key and commits to the next, whose seed is stored first.
     ///
     /// This function is **idempotent**: if `did.jsonl` already exists it reads the
     /// SCID from the first line and returns the corresponding DID without touching
@@ -1403,10 +1588,10 @@ impl VCIssuer {
     async fn migrate_proxy_did_to_webvh(
         storage_path: &std::path::Path,
         proxy_did: &str,
-        signing_key: &JWK,
     ) -> Result<String> {
-        use crate::identity::didwebvh::create::create_webvh_did;
+        use crate::identity::didwebvh::create::create_webvh_did_committing;
         use crate::identity::didwebvh::types::LogEntry;
+        use crate::identity::didwebvh::update_keys;
 
         let domain_encoded = proxy_did
             .strip_prefix("did:web:")
@@ -1438,14 +1623,20 @@ impl VCIssuer {
         let did_doc_value: serde_json::Value =
             serde_json::from_str(&placeholder_json).context("Failed to parse did.json for webvh migration")?;
 
-        // Extract the Ed25519 private key as a JSON value for the didwebvh_rs helper.
-        let private_jwk = serde_json::to_value(signing_key)?;
-
         // Derive the base URL from the domain-encoded portion of the did:web
         let domain = domain_encoded.replace("%3A", ":");
         let base_url = crate::identity::didwebvh::base_url_for_domain(&domain);
 
-        let result = create_webvh_did(&private_jwk, did_doc_value, &base_url).await?;
+        let birth = update_keys::fresh_seed();
+        let next = update_keys::fresh_seed();
+        update_keys::store_seed(storage_path, &next).await?;
+        let result = create_webvh_did_committing(
+            &update_keys::private_jwk(&birth),
+            did_doc_value,
+            &base_url,
+            Some(update_keys::commitment(&next)?),
+        )
+        .await?;
 
         // Persist birth log
         crate::storage::did_artifacts::write_did_log_raw(storage_path, &result.log_entry_json).await?;
@@ -1487,11 +1678,26 @@ impl VCIssuer {
 
     /// Loads the gateway's keys and DID, creating or upgrading them first when they are not all
     /// published yet.
+    #[cfg(test)]
     async fn load_or_create_config(
         storage_path: PathBuf,
         proxy_domain: String,
     ) -> Result<VCIssuerConfig> {
-        Self::load_or_create_config_within(storage_path, proxy_domain, GATEWAY_DID_CREATE_LOCK_TIMEOUT).await
+        Self::load_or_create_config_for(
+            storage_path,
+            proxy_domain,
+            Some(crate::config::vta::ControlKeyAlgorithm::Ed25519),
+        )
+        .await
+    }
+
+    /// [`Self::load_or_create_config`] signing with `algorithm` (see `did.signing_key_algorithm`).
+    async fn load_or_create_config_for(
+        storage_path: PathBuf,
+        proxy_domain: String,
+        algorithm: Option<crate::config::vta::ControlKeyAlgorithm>,
+    ) -> Result<VCIssuerConfig> {
+        Self::load_or_create_config_within(storage_path, proxy_domain, algorithm, GATEWAY_DID_CREATE_LOCK_TIMEOUT).await
     }
 
     /// A gateway whose keys and DID are all in place only reads them. Any other start creates
@@ -1504,11 +1710,12 @@ impl VCIssuer {
     async fn load_or_create_config_within(
         storage_path: PathBuf,
         proxy_domain: String,
+        algorithm: Option<crate::config::vta::ControlKeyAlgorithm>,
         lock_timeout: std::time::Duration,
     ) -> Result<VCIssuerConfig> {
         use crate::storage::file_lock::LockOutcome;
 
-        if let Some(config) = Self::load_published_config(&storage_path).await? {
+        if let Some(config) = Self::load_published_config(&storage_path, algorithm).await? {
             return Ok(config);
         }
         let _lock = match lock_gateway_did(&storage_path, lock_timeout).await {
@@ -1527,14 +1734,14 @@ impl VCIssuer {
                 None
             }
             LockOutcome::TimedOut => {
-                return Self::load_published_config(&storage_path)
+                return Self::load_published_config(&storage_path, algorithm)
                     .await?
                     .context(
                         "Timed out waiting for the gateway DID lock held by another gateway creating the gateway DID",
                     );
             }
         };
-        Self::create_or_complete_config(storage_path, proxy_domain).await
+        Self::create_or_complete_config(storage_path, proxy_domain, algorithm).await
     }
 
     /// Whether a gateway identity is already in place: its config, both key agreement keys,
@@ -1558,7 +1765,10 @@ impl VCIssuer {
     /// The saved config of a gateway whose keys, DID document and, with `didwebvh`, `did:webvh`
     /// DID are all in place, read without creating anything; `None` when any is missing. A key
     /// file that does not parse is an error, as it is when the keys are created.
-    async fn load_published_config(storage_path: &Path) -> Result<Option<VCIssuerConfig>> {
+    async fn load_published_config(
+        storage_path: &Path,
+        algorithm: Option<crate::config::vta::ControlKeyAlgorithm>,
+    ) -> Result<Option<VCIssuerConfig>> {
         if !tokio::fs::try_exists(storage_path.join("did.json")).await? {
             return Ok(None);
         }
@@ -1580,9 +1790,13 @@ impl VCIssuer {
         {
             return Ok(None);
         }
+        let published_ml_dsa_87_key = stored_ml_dsa_87_key(&saved)?;
+        let ml_dsa_87_key = chosen_ml_dsa_87_key(published_ml_dsa_87_key.clone(), algorithm);
         Ok(Some(VCIssuerConfig {
             proxy_did: saved.proxy_did,
             signing_key: serde_json::from_value(saved.signing_key)?,
+            ml_dsa_87_key,
+            published_ml_dsa_87_key,
             storage_path: storage_path.to_path_buf(),
         }))
     }
@@ -1591,10 +1805,13 @@ impl VCIssuer {
     async fn create_or_complete_config(
         storage_path: PathBuf,
         proxy_domain: String,
+        algorithm: Option<crate::config::vta::ControlKeyAlgorithm>,
     ) -> Result<VCIssuerConfig> {
         let config_path = storage_path.join("issuer_config.json");
 
-        let (key, proxy_did, is_new_config) = if let Some(content) = read_issuer_file(&config_path).await? {
+        let (key, proxy_did, stored_ml_dsa_87, is_new_config) = if let Some(content) =
+            read_issuer_file(&config_path).await?
+        {
             // Load existing config
             let saved: SavedIssuerConfig = serde_json::from_str(&content)?;
             if stored_challenge_setting_is_true(&content) {
@@ -1606,15 +1823,19 @@ impl VCIssuer {
                 );
             }
 
-            (serde_json::from_value(saved.signing_key)?, saved.proxy_did, false)
+            let stored = stored_ml_dsa_87_key(&saved)?;
+            (serde_json::from_value(saved.signing_key)?, saved.proxy_did, stored, false)
         } else {
             // Generate new key pair
             let key = JWK::generate_ed25519().context("Failed to generate Ed25519 key")?;
+            let ml_dsa_87_key = (new_identity_algorithm(algorithm)?
+                == crate::config::vta::ControlKeyAlgorithm::MlDsa87)
+                .then(|| Arc::new(crate::vta::local::MlDsa87Key::generate()));
 
             // Create did:web DID
             let proxy_did = format!("did:web:{}", proxy_domain.replace(":", "%3A"));
 
-            (key, proxy_did, true)
+            (key, proxy_did, ml_dsa_87_key, true)
         };
 
         // Save config if it's new
@@ -1622,6 +1843,9 @@ impl VCIssuer {
             let saved = SavedIssuerConfig {
                 proxy_did: proxy_did.clone(),
                 signing_key: serde_json::to_value(&key)?,
+                ml_dsa_87_seed: stored_ml_dsa_87
+                    .as_ref()
+                    .map(|key| key.seed_hex()),
             };
 
             let content = serde_json::to_string_pretty(&saved)?;
@@ -1691,7 +1915,7 @@ impl VCIssuer {
         let restored = false;
 
         if should_update_did_doc && !restored {
-            let did_doc = gateway_did_document(
+            let mut did_doc = gateway_did_document(
                 &proxy_did,
                 &key,
                 &x25519_secret.id,
@@ -1699,6 +1923,9 @@ impl VCIssuer {
                 &p256_secret.id,
                 public_key_agreement_jwk(&p256_secret, "P-256")?,
             )?;
+            if let Some(ml_dsa_87) = &stored_ml_dsa_87 {
+                publish_ml_dsa_87_key(&mut did_doc, &proxy_did, ml_dsa_87)?;
+            }
 
             let did_doc_json = serde_json::to_string_pretty(&did_doc)?;
             crate::storage::did_artifacts::write_did_document(&storage_path, &did_doc_json).await?;
@@ -1708,7 +1935,7 @@ impl VCIssuer {
         // Runs on first boot (new config) and on subsequent boots if still did:web: (legacy upgrade path).
         #[cfg(feature = "didwebvh")]
         let proxy_did = if proxy_did.starts_with("did:web:") {
-            match Self::migrate_proxy_did_to_webvh(&storage_path, &proxy_did, &key).await {
+            match Self::migrate_proxy_did_to_webvh(&storage_path, &proxy_did).await {
                 Ok(new_did) => {
                     // Key IDs first: a did:webvh issuer_config.json marks the upgrade complete.
                     Self::update_didcomm_key_ids(&storage_path, &proxy_did, &new_did).await;
@@ -1716,6 +1943,9 @@ impl VCIssuer {
                     let saved = SavedIssuerConfig {
                         proxy_did: new_did.clone(),
                         signing_key: serde_json::to_value(&key)?,
+                        ml_dsa_87_seed: stored_ml_dsa_87
+                            .as_ref()
+                            .map(|key| key.seed_hex()),
                     };
                     write_issuer_file(&config_path, &serde_json::to_string_pretty(&saved)?).await?;
 
@@ -1733,6 +1963,8 @@ impl VCIssuer {
         Ok(VCIssuerConfig {
             proxy_did,
             signing_key: key,
+            ml_dsa_87_key: chosen_ml_dsa_87_key(stored_ml_dsa_87.clone(), algorithm),
+            published_ml_dsa_87_key: stored_ml_dsa_87,
             storage_path,
         })
     }
@@ -2121,10 +2353,12 @@ impl VCIssuer {
         // `.await` on the authority — the local connector re-enters this same
         // `RwLock` to read the signing key, and tokio's write-preferring lock
         // would deadlock on a reentrant read if a writer were queued.
-        let (local_signing_key, local_issuer_did) = {
-            let config = self.config.read().await;
-            (config.signing_key.clone(), config.proxy_did.clone())
-        };
+        let local = self
+            .config
+            .read()
+            .await
+            .clone();
+        let local_issuer_did = local.proxy_did.clone();
 
         // The `issuer` claim must name whoever actually holds the signing key,
         // otherwise the credential cannot be verified against the published
@@ -2173,7 +2407,7 @@ impl VCIssuer {
                     .sign_token(&payload)
                     .await?
             }
-            None => Self::sign_jwt(&payload, &local_signing_key)?,
+            None => local.sign_gateway_jwt(&payload, "JWT")?,
         };
 
         Ok(jwt)
@@ -2344,7 +2578,7 @@ impl VCIssuer {
     ) -> Result<String> {
         let config = self.config.read().await;
         let gateway_did = config.proxy_did.clone();
-        let jwt = Self::sign_jwt(payload, &config.signing_key)?;
+        let jwt = config.sign_gateway_jwt(payload, "JWT")?;
         drop(config);
         info!(did = %gateway_did, "✍️ Signed JWT with gateway key");
         Ok(jwt)
@@ -2360,7 +2594,7 @@ impl VCIssuer {
     ) -> Result<String> {
         let config = self.config.read().await;
         let gateway_did = config.proxy_did.clone();
-        let jwt = Self::sign_jwt_with_typ(payload, &config.signing_key, typ)?;
+        let jwt = config.sign_gateway_jwt(payload, typ)?;
         drop(config);
         info!(did = %gateway_did, typ = typ, "✍️ Signed typed JWT with gateway key");
         Ok(jwt)
@@ -3831,6 +4065,7 @@ mod tests {
         let started = VCIssuer::load_or_create_config_within(
             dir.to_path_buf(),
             "example.com".to_string(),
+            Some(crate::config::vta::ControlKeyAlgorithm::Ed25519),
             std::time::Duration::from_millis(50),
         )
         .await;
@@ -3867,6 +4102,7 @@ mod tests {
         let started = VCIssuer::load_or_create_config_within(
             dir.to_path_buf(),
             "example.com".to_string(),
+            Some(crate::config::vta::ControlKeyAlgorithm::Ed25519),
             std::time::Duration::from_millis(50),
         )
         .await;
@@ -4243,7 +4479,7 @@ mod tests {
         let doc_before = std::fs::read_to_string(dir.join("did.json")).unwrap();
 
         let changed = issuer
-            .authorize_signing_key_while(|| false)
+            .authorize_signing_key_locked_while(|| false)
             .await
             .unwrap();
 
@@ -4392,6 +4628,414 @@ mod tests {
 
         assert!(format!("{err:#}").contains("updateKey"), "unexpected error: {err:#}");
         assert_eq!(std::fs::read_to_string(dir.join("did.jsonl")).unwrap(), log_before);
+    }
+
+    #[cfg(feature = "didwebvh")]
+    fn log_update_key(entry: &serde_json::Value) -> String {
+        entry["proof"][0]["verificationMethod"]
+            .as_str()
+            .and_then(|vm| vm.rsplit_once('#'))
+            .map(|(_, multibase)| multibase.to_string())
+            .expect("a did:key proof")
+    }
+
+    #[cfg(feature = "didwebvh")]
+    fn committed_hashes(entry: &serde_json::Value) -> Vec<String> {
+        entry["parameters"]["nextKeyHashes"]
+            .as_array()
+            .map(|hashes| {
+                hashes
+                    .iter()
+                    .filter_map(|hash| hash.as_str())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[cfg(feature = "didwebvh")]
+    fn hash_of(multibase: &str) -> String {
+        affinidi_secrets_resolver::secrets::Secret::base58_hash_string(multibase).unwrap()
+    }
+
+    #[cfg(feature = "didwebvh")]
+    async fn stored_update_key_hashes(dir: &Path) -> Vec<String> {
+        crate::identity::didwebvh::update_keys::read_seeds(dir)
+            .await
+            .unwrap()
+            .iter()
+            .map(|seed| crate::identity::didwebvh::update_keys::commitment(seed).unwrap())
+            .collect()
+    }
+
+    #[cfg(feature = "didwebvh")]
+    async fn gateway_signing_multibase(issuer: &VCIssuer) -> String {
+        crate::identity::ssi::did_utils::jwk_to_multibase_ed25519(
+            &issuer
+                .config
+                .read()
+                .await
+                .signing_key,
+        )
+        .unwrap()
+    }
+
+    #[cfg(feature = "didwebvh")]
+    async fn gateway_log_resolves(issuer: &VCIssuer) -> bool {
+        let dir = issuer
+            .get_storage_path()
+            .await;
+        let log = crate::storage::did_artifacts::read_did_log_raw(&dir)
+            .await
+            .unwrap()
+            .unwrap();
+        let did = issuer
+            .get_issuer_did()
+            .await
+            .unwrap();
+        crate::identity::didwebvh::handlers::build_webvh_state(
+            &did,
+            &crate::identity::didwebvh::signing_key_repair::log_entries(&log),
+        )
+        .await
+        .is_ok()
+    }
+
+    /// Appends, as another change to the gateway DID would, a version signed by the committed
+    /// update key whose document no longer lists the signing Multikey under `authentication`, so
+    /// the next repair appends a version again.
+    #[cfg(feature = "didwebvh")]
+    async fn unlist_signing_key_for_authentication(issuer: &VCIssuer) {
+        use crate::identity::didwebvh::update_keys;
+
+        let config = issuer
+            .config
+            .read()
+            .await
+            .clone();
+        let dir = &config.storage_path;
+        let log = crate::storage::did_artifacts::read_did_log_raw(dir)
+            .await
+            .unwrap()
+            .unwrap();
+        let state = crate::identity::didwebvh::handlers::build_webvh_state(
+            &config.proxy_did,
+            &crate::identity::didwebvh::signing_key_repair::log_entries(&log),
+        )
+        .await
+        .unwrap();
+        let keys = update_keys::next_entry_keys(dir, &state, update_keys::seed_of(&config.signing_key).unwrap())
+            .await
+            .unwrap();
+        let mut document = crate::identity::didwebvh::signing_key_repair::latest_entry(&log).unwrap()["state"].clone();
+        let multikey_id = format!("{}#{DEFAULT_SIGNING_KEY_ID}", config.proxy_did);
+        document["authentication"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|id| *id != multikey_id.as_str());
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let updated = didwebvh_rs::prelude::update_did(
+            didwebvh_rs::prelude::UpdateDIDConfig::<crate::vta::local::VtaDiSigner, crate::vta::local::VtaDiSigner>::builder_generic()
+                .state(state)
+                .signing_key(keys.signing_key().unwrap())
+                .update_keys(keys.update_keys())
+                .next_key_hashes(keys.next_key_hashes().unwrap())
+                .document(document)
+                .build()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        crate::storage::did_artifacts::append_did_log_raw(
+            dir,
+            &log,
+            &serde_json::to_string(updated.log_entry()).unwrap(),
+        )
+        .await
+        .unwrap();
+        update_keys::drop_spent(dir, &keys).await;
+    }
+
+    /// From entry `from` on, each entry is signed by the one update key the entry before
+    /// committed to and reveals only that key; every entry from `from - 1` commits one key; no
+    /// update key signs twice, is published before it signs, or is the gateway signing key.
+    #[cfg(feature = "didwebvh")]
+    fn assert_pre_rotated_from(
+        entries: &[serde_json::Value],
+        from: usize,
+        signing_multibase: &str,
+    ) {
+        let lines: Vec<String> = entries
+            .iter()
+            .map(|entry| entry.to_string())
+            .collect();
+        let mut seen = Vec::new();
+        for k in from..entries.len() {
+            let signer = log_update_key(&entries[k]);
+            assert_eq!(
+                committed_hashes(&entries[k - 1]),
+                vec![hash_of(&signer)],
+                "entry {k} is signed by the committed key"
+            );
+            assert_eq!(entries[k]["parameters"]["updateKeys"], json!([signer]), "entry {k} reveals only its signer");
+            assert!(!seen.contains(&signer), "an update key signs once");
+            assert!(
+                !lines[..k]
+                    .iter()
+                    .any(|line| line.contains(&signer)),
+                "entry {k}'s update key was not published before it signed"
+            );
+            assert_ne!(signer, signing_multibase, "the signing key is not an update key");
+            seen.push(signer);
+        }
+        for entry in &entries[from - 1..] {
+            assert_eq!(committed_hashes(entry).len(), 1, "every entry commits the next update key: {entry}");
+        }
+    }
+
+    /// A new gateway's DID log is signed by an update key of its own, not the signing key it
+    /// publishes, and commits to the next update key, whose seed is stored beside the log.
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn gateway_did_log_is_born_with_pre_rotated_update_keys() {
+        let (issuer, _temp_dir) = crate::identity::test_helpers::test_vc_issuer().await;
+        let entries = did_log_entries(&issuer).await;
+        let [birth] = entries.as_slice() else { panic!("one entry") };
+
+        let update_key = log_update_key(birth);
+        assert_eq!(birth["parameters"]["updateKeys"], json!([update_key]));
+        assert_ne!(update_key, gateway_signing_multibase(&issuer).await);
+        assert!(
+            !birth["state"]
+                .to_string()
+                .contains(&update_key),
+            "the update key is not in the document"
+        );
+        assert_eq!(committed_hashes(birth).len(), 1);
+        assert_eq!(
+            stored_update_key_hashes(
+                &issuer
+                    .get_storage_path()
+                    .await
+            )
+            .await,
+            committed_hashes(birth)
+        );
+    }
+
+    /// The upgrade from did:web, the repair and any later change are each signed by the update key
+    /// the entry before committed to, and only the next key stays stored.
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn every_gateway_did_log_entry_is_signed_by_the_update_key_the_entry_before_committed_to() {
+        let (issuer, _temp_dir) = crate::identity::test_helpers::test_vc_issuer_without_assertion_multikey().await;
+        assert!(
+            issuer
+                .authorize_signing_key()
+                .await
+                .unwrap()
+        );
+        unlist_signing_key_for_authentication(&issuer).await;
+        assert!(
+            issuer
+                .authorize_signing_key()
+                .await
+                .unwrap()
+        );
+
+        let entries = did_log_entries(&issuer).await;
+        assert_eq!(entries.len(), 4);
+        assert!(gateway_log_resolves(&issuer).await);
+        assert_pre_rotated_from(&entries, 1, &gateway_signing_multibase(&issuer).await);
+        assert_ne!(log_update_key(&entries[0]), gateway_signing_multibase(&issuer).await);
+        assert_eq!(
+            stored_update_key_hashes(
+                &issuer
+                    .get_storage_path()
+                    .await
+            )
+            .await,
+            committed_hashes(&entries[3]),
+            "only the next update key stays stored"
+        );
+    }
+
+    /// A version signed by the gateway signing key, which the log never committed to, does not
+    /// resolve, even when it names that key in `updateKeys`.
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn a_gateway_did_log_entry_signed_by_an_uncommitted_key_is_refused() {
+        let (issuer, _temp_dir) = crate::identity::test_helpers::test_vc_issuer().await;
+        let config = issuer
+            .config
+            .read()
+            .await
+            .clone();
+        let log = crate::storage::did_artifacts::read_did_log_raw(&config.storage_path)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut lines = crate::identity::didwebvh::signing_key_repair::log_entries(&log);
+        let state = crate::identity::didwebvh::handlers::build_webvh_state(&config.proxy_did, &lines)
+            .await
+            .unwrap();
+        let signing_multibase = gateway_signing_multibase(&issuer).await;
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+
+        let attempt = didwebvh_rs::prelude::update_did(
+            didwebvh_rs::prelude::UpdateDIDConfig::<crate::vta::local::VtaDiSigner, crate::vta::local::VtaDiSigner>::builder_generic()
+                .state(state)
+                .signing_key(
+                    crate::identity::didwebvh::handlers::build_signing_secret(
+                        &serde_json::to_value(&config.signing_key).unwrap(),
+                    )
+                    .unwrap(),
+                )
+                .update_keys(vec![didwebvh_rs::Multibase::new(signing_multibase.clone())])
+                .next_key_hashes(vec![didwebvh_rs::Multibase::new(hash_of(&signing_multibase))])
+                .document(crate::identity::didwebvh::signing_key_repair::latest_entry(&log).unwrap()["state"].clone())
+                .build()
+                .unwrap(),
+        )
+        .await;
+
+        let refused = match attempt {
+            Err(_) => true,
+            Ok(updated) => {
+                lines.push(serde_json::to_string(updated.log_entry()).unwrap());
+                crate::identity::didwebvh::handlers::build_webvh_state(&config.proxy_did, &lines)
+                    .await
+                    .is_err()
+            }
+        };
+        assert!(refused, "an entry signed by an uncommitted key must not resolve");
+    }
+
+    /// The next update key is stored before the version that commits to it is published, and
+    /// the spent one is dropped only after: a node that stops between the steps leaves a log the
+    /// next start can still update.
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn a_restart_between_storing_and_publishing_keeps_the_gateway_did_log_updatable() {
+        use crate::identity::didwebvh::update_keys;
+
+        let (issuer, _temp_dir) = crate::identity::test_helpers::test_vc_issuer_without_assertion_multikey().await;
+        let dir = issuer
+            .get_storage_path()
+            .await;
+        let before = did_log_entries(&issuer).await;
+
+        assert!(
+            !issuer
+                .authorize_signing_key_locked_while(|| false)
+                .await
+                .unwrap()
+        );
+        assert_eq!(did_log_entries(&issuer).await, before, "nothing was published");
+        let stored = update_keys::read_seeds(&dir)
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), 2, "the signer and the next key were stored first");
+
+        assert!(
+            issuer
+                .authorize_signing_key()
+                .await
+                .unwrap()
+        );
+        let mut kept = update_keys::read_seeds(&dir)
+            .await
+            .unwrap();
+        assert_eq!(kept.len(), 2, "the abandoned key stays beside the next one");
+        kept.push(zeroize::Zeroizing::new(*stored[0]));
+        update_keys::write_seeds(
+            &dir,
+            &kept
+                .iter()
+                .map(|seed| &**seed)
+                .collect::<Vec<_>>(),
+        )
+        .await
+        .unwrap();
+        unlist_signing_key_for_authentication(&issuer).await;
+        assert!(
+            issuer
+                .authorize_signing_key()
+                .await
+                .unwrap()
+        );
+
+        assert!(gateway_log_resolves(&issuer).await);
+        assert_pre_rotated_from(&did_log_entries(&issuer).await, 1, &gateway_signing_multibase(&issuer).await);
+    }
+
+    /// A gateway DID log written before pre-rotation, by the signing key, turns it on at its next
+    /// version, which the signing key it already trusts signs; later versions are signed by the
+    /// committed update keys.
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn a_gateway_did_log_without_pre_rotation_turns_it_on_at_its_next_entry() {
+        let (issuer, _temp_dir) = crate::identity::test_helpers::test_vc_issuer_without_assertion_multikey().await;
+        let dir = issuer
+            .get_storage_path()
+            .await;
+        let entry = &did_log_entries(&issuer).await[0];
+        let scid = entry["parameters"]["scid"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let document: serde_json::Value = serde_json::from_str(
+            &entry["state"]
+                .to_string()
+                .replace(&format!("did:webvh:{scid}:"), "did:webvh:{SCID}:"),
+        )
+        .unwrap();
+        let signing_key = issuer
+            .config
+            .read()
+            .await
+            .signing_key
+            .clone();
+        let created = crate::identity::didwebvh::create::create_webvh_did(
+            &serde_json::to_value(&signing_key).unwrap(),
+            document,
+            &crate::identity::didwebvh::base_url_for_domain("example.com"),
+        )
+        .await
+        .unwrap();
+        crate::storage::did_artifacts::write_did_log_raw(&dir, &created.log_entry_json)
+            .await
+            .unwrap();
+        crate::identity::didwebvh::update_keys::write_seeds(&dir, &[])
+            .await
+            .unwrap();
+        issuer
+            .config
+            .write()
+            .await
+            .proxy_did = created.final_did.clone();
+        let signing_multibase = gateway_signing_multibase(&issuer).await;
+
+        assert!(
+            issuer
+                .authorize_signing_key()
+                .await
+                .unwrap()
+        );
+        let entries = did_log_entries(&issuer).await;
+        assert!(committed_hashes(&entries[0]).is_empty(), "the old log had no pre-rotation");
+        assert_eq!(log_update_key(&entries[1]), signing_multibase, "signed by the key the log trusts");
+        assert_eq!(committed_hashes(&entries[1]).len(), 1, "pre-rotation is on");
+        unlist_signing_key_for_authentication(&issuer).await;
+        assert!(
+            issuer
+                .authorize_signing_key()
+                .await
+                .unwrap()
+        );
+
+        assert!(gateway_log_resolves(&issuer).await);
+        assert_pre_rotated_from(&did_log_entries(&issuer).await, 2, &signing_multibase);
     }
 
     /// Every relationship of a gateway DID document points at a key it publishes, with the type
@@ -5292,6 +5936,267 @@ mod tests {
         };
         key.verify(signing_input.as_bytes(), &signature)
             .is_ok()
+    }
+
+    async fn ml_dsa_87_issuer(
+        dir: &std::path::Path,
+        algorithm: Option<crate::config::vta::ControlKeyAlgorithm>,
+    ) -> VCIssuer {
+        crate::gateways::did_cache::init_shared_resolver()
+            .await
+            .unwrap();
+        VCIssuer::with_signing_algorithm(
+            dir,
+            "example.com",
+            Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>,
+            None,
+            None,
+            algorithm,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn test_new_identity_without_a_choice_signs_with_an_ml_dsa_87_key_its_did_publishes() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let issuer = ml_dsa_87_issuer(temp_dir.path(), None).await;
+        let config = issuer
+            .config
+            .read()
+            .await
+            .clone();
+        let key = config
+            .ml_dsa_87_key
+            .clone()
+            .expect("a new identity mints an ML-DSA-87 key");
+        assert!(
+            config
+                .proxy_did
+                .starts_with("did:webvh:"),
+            "{}",
+            config.proxy_did
+        );
+
+        let log = crate::storage::did_artifacts::read_did_log_raw(temp_dir.path())
+            .await
+            .unwrap()
+            .expect("a DID log");
+        let state = crate::identity::didwebvh::signing_key_repair::latest_entry(&log).unwrap()["state"].clone();
+        let method_id = config.ml_dsa_87_method();
+        assert_eq!(method_id, format!("{}#key-3", config.proxy_did));
+        let method = state["verificationMethod"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|method| method["id"] == method_id.as_str())
+            .unwrap_or_else(|| panic!("{method_id} is not published: {state}"))
+            .clone();
+        assert_eq!(
+            method["publicKeyMultibase"],
+            key.public_key_multibase()
+                .as_str()
+        );
+        for relationship in ["assertionMethod", "authentication"] {
+            assert!(
+                state[relationship]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|id| id == method_id.as_str()),
+                "{relationship}: {state}"
+            );
+        }
+        let served = issuer
+            .get_did_document()
+            .await
+            .unwrap();
+        assert!(
+            served
+                .to_string()
+                .contains(&key.public_key_multibase()),
+            "did.json publishes it too"
+        );
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn test_ml_dsa_87_key_is_kept_across_restarts_and_ed25519_choice_signs_with_ed25519() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let first = ml_dsa_87_issuer(temp_dir.path(), None).await;
+        let minted = first
+            .config
+            .read()
+            .await
+            .ml_dsa_87_key
+            .clone()
+            .expect("minted");
+        let issued_before_the_switch = first
+            .sign_jwt_with_gateway_key(&json!({"sub": "s"}))
+            .await
+            .unwrap();
+        drop(first);
+
+        let again = ml_dsa_87_issuer(temp_dir.path(), None).await;
+        assert_eq!(
+            again
+                .config
+                .read()
+                .await
+                .ml_dsa_87_key
+                .as_ref()
+                .map(|key| key.public_key_multibase()),
+            Some(minted.public_key_multibase()),
+            "the stored seed survives the did:webvh upgrade and a restart"
+        );
+
+        let ed25519 = ml_dsa_87_issuer(temp_dir.path(), Some(crate::config::vta::ControlKeyAlgorithm::Ed25519)).await;
+        let jwt = ed25519
+            .sign_jwt_with_gateway_key(&json!({"sub": "s"}))
+            .await
+            .unwrap();
+        let header_of = |jwt: &str| -> serde_json::Value {
+            serde_json::from_slice(
+                &base64::Engine::decode(
+                    &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                    jwt.split('.').next().unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(header_of(&jwt)["alg"], "EdDSA");
+
+        let jwks = ed25519
+            .signing_public_jwks()
+            .await
+            .unwrap();
+        let kid = header_of(&issued_before_the_switch)["kid"].clone();
+        let published = jwks["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|jwk| jwk["kid"] == kid)
+            .cloned()
+            .unwrap_or_else(|| panic!("the stored ML-DSA-87 key stays published after the switch: {jwks}"));
+        let public = crate::jwt_bearer::ml_dsa::public_key_of(&serde_json::from_value(published).unwrap()).unwrap();
+        crate::jwt_bearer::ml_dsa::verify_compact(&issued_before_the_switch, &public)
+            .expect("a token issued before the switch still verifies against the JWKS");
+    }
+
+    #[tokio::test]
+    async fn test_new_identity_choosing_ed25519_has_no_ml_dsa_87_key() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let issuer = ml_dsa_87_issuer(temp_dir.path(), Some(crate::config::vta::ControlKeyAlgorithm::Ed25519)).await;
+
+        assert!(
+            issuer
+                .config
+                .read()
+                .await
+                .ml_dsa_87_key
+                .is_none()
+        );
+        let saved = read_issuer_file(
+            &temp_dir
+                .path()
+                .join("issuer_config.json"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!saved.contains("ml_dsa_87_seed"), "{saved}");
+    }
+
+    #[tokio::test]
+    async fn test_existing_ed25519_identity_choosing_ml_dsa_87_keeps_signing_with_ed25519() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        drop(ml_dsa_87_issuer(temp_dir.path(), Some(crate::config::vta::ControlKeyAlgorithm::Ed25519)).await);
+
+        let issuer = ml_dsa_87_issuer(temp_dir.path(), Some(crate::config::vta::ControlKeyAlgorithm::MlDsa87)).await;
+
+        assert!(
+            issuer
+                .config
+                .read()
+                .await
+                .ml_dsa_87_key
+                .is_none()
+        );
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn test_ml_dsa_87_gateway_signs_tokens_and_credentials_under_its_did_key() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let issuer = ml_dsa_87_issuer(temp_dir.path(), None).await;
+        let config = issuer
+            .config
+            .read()
+            .await
+            .clone();
+        let key = config
+            .ml_dsa_87_key
+            .clone()
+            .unwrap();
+
+        let jwt = issuer
+            .sign_jwt_with_gateway_key_typ(&json!({"sub": "s"}), "at+jwt")
+            .await
+            .unwrap();
+        let header: serde_json::Value = serde_json::from_slice(
+            &base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, jwt.split('.').next().unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(header["alg"], "ML-DSA-87");
+        assert_eq!(
+            header["kid"],
+            config
+                .ml_dsa_87_method()
+                .as_str()
+        );
+        let jwks = issuer
+            .signing_public_jwks()
+            .await
+            .unwrap();
+        let published = jwks["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|jwk| jwk["kid"] == header["kid"])
+            .cloned()
+            .unwrap_or_else(|| panic!("the ML-DSA-87 key is not published: {jwks}"));
+        let public = crate::jwt_bearer::ml_dsa::public_key_of(&serde_json::from_value(published).unwrap()).unwrap();
+        crate::jwt_bearer::ml_dsa::verify_compact(&jwt, &public).expect("verifies under the published key");
+
+        let credential = crate::identity::ssi::vc_issuer::VcSigner::sign(
+            &LocalVcSigner::new(Arc::clone(&issuer.config)),
+            json!({
+                "@context": ["https://www.w3.org/ns/credentials/v2"],
+                "type": ["VerifiableCredential"],
+                "issuer": config.proxy_did,
+                "credentialSubject": { "id": "did:example:agent" },
+            }),
+        )
+        .await
+        .unwrap();
+        let mut document = credential.clone();
+        let proof = document
+            .as_object_mut()
+            .unwrap()
+            .remove("proof")
+            .unwrap();
+        assert_eq!(proof["cryptosuite"], "mldsa87-jcs-2024");
+        assert_eq!(
+            proof["verificationMethod"],
+            config
+                .ml_dsa_87_method()
+                .as_str()
+        );
+        crate::identity::ssi::di_jcs::verify_jcs_proof_with_key(&document, &proof, &key.public_key_multibase())
+            .expect("verifies under the gateway's ML-DSA-87 key");
     }
 
     #[tokio::test]

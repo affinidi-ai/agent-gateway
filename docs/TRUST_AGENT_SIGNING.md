@@ -15,9 +15,9 @@ anything within its grant until that grant is revoked.
 ## Local signing
 
 With no trust agent chosen, the gateway signs with its own keys: the same keys, the same DIDs,
-the same JWKS and the same `kid`s as always. Every signature is made by the VTA signing library,
-`vta-signing`, running inside the gateway process, so local and remote signing share one code
-path.
+the same JWKS and the same `kid`s as always. Every Ed25519 signature is made by the VTA signing
+library, `vta-signing`, running inside the gateway process, so local and remote signing share one
+code path; ML-DSA-87 signatures (below) are made in the gateway process too.
 
 - The key files stay the source of truth (`issuer_config.json`, agent identity records,
   `did:webvh` key pairs). Nothing new is persisted: the gateway holds each private key in
@@ -28,9 +28,27 @@ path.
 - Tokens are signed over the exact payload bytes the gateway builds, so claims are not
   reserialised. The only difference a verifier can see is the order of the header members,
   which the library sorts.
-- Credential and presentation proofs are `eddsa-rdfc-2022`: the gateway builds the canonical
-  hash data and the library signs those bytes, so gateways that predate `eddsa-jcs-2022`
-  verification still accept them. `did:webvh` log entries are signed the same way.
+- With the Ed25519 key, credential and presentation proofs are `eddsa-rdfc-2022`: the gateway
+  builds the canonical hash data and the library signs those bytes, so gateways that predate
+  `eddsa-jcs-2022` verification still accept them. `did:webvh` log entries are signed with
+  `eddsa-jcs-2022`: an agent's by the agent's Ed25519 key, the gateway's own by pre-rotated update
+  keys, never its signing key (see [Update keys and pre-rotation](#update-keys-and-pre-rotation)).
+- **ML-DSA-87.** `did.signing_key_algorithm` in `gateway.json` (`ed25519` or `mldsa87`) chooses
+  the key the gateway signs with. Absent, a gateway creating its identity mints an ML-DSA-87 key
+  beside its Ed25519 one, and an existing gateway keeps signing as it did; `ed25519` always signs
+  with the Ed25519 key. The ML-DSA-87 seed is stored in `issuer_config.json`, encrypted at rest
+  like the other keys, and the gateway's `did:webvh` publishes the key as the Multikey
+  `{did}#key-3` under `assertionMethod` and `authentication`. Credentials then carry an
+  `mldsa87-jcs-2024` proof (SHA-512 over the JCS proof configuration, which carries the
+  credential's `@context`, and the JCS credential; `proofValue` base58btc), and tokens
+  (agent identity credentials, STS access tokens, ID-JAGs, the Fabric issuer attestation) name
+  `alg: ML-DSA-87` with `kid` `{did}#key-3`, the same values a trust agent's ML-DSA-87 key gives.
+  The JWKS publishes the key as an `AKP` JWK beside the Ed25519 one, and keeps publishing a stored
+  ML-DSA-87 key after a switch to `ed25519`, so tokens it signed before still verify. Signing is done in the
+  gateway with `affinidi-data-integrity` (`mldsa87-jcs-2024` named explicitly) and
+  `affinidi-crypto`, since the released `vta-signing` has no ML-DSA. A peer gateway verifies
+  them only from the release that verifies `mldsa87-jcs-2024` and ML-DSA-87 tokens; against an
+  older one, set `ed25519`.
 - Not covered: DIDComm (the messaging library needs the key material for key agreement), the
   HMAC transit token, third-party client assertion keys, x402 chain keys, and the control key
   the gateway authenticates to a trust agent with.
@@ -403,13 +421,15 @@ control key carries a separate Ed25519 key, which signs its log's first entry.
 
 #### Update keys and pre-rotation
 
-Every `did:webvh` log the gateway publishes for a control key uses key pre-rotation
-(`nextKeyHashes`). Each entry commits to the SHA-256 hash of one fresh Ed25519 update key, and the
+Every `did:webvh` log the gateway publishes for a control key, and the gateway's own `proxy_did`
+log, uses key pre-rotation (`nextKeyHashes`). Each entry commits to the SHA-256 hash of one fresh Ed25519 update key, and the
 next entry must be signed by that key, which it reveals in its `updateKeys` and uses only once. An
 update key's public key is therefore published only in the entry it signs, and no key published
 so far can sign a later entry: forging an entry needs the private key behind a hash, not a key
 anyone can read. The first entry is signed by the control key (Ed25519) or the update key an
-ML-DSA-87 control key carries. The seed of the next update key is kept beside the log in an
+ML-DSA-87 control key carries; the first entry of the gateway's own log, written when it is created
+or upgraded from `did:web`, by a fresh update key used only for it, so none of the gateway's log
+entries is signed by its published signing key (`#key-1`, `#key-2`). The seed of the next update key is kept beside the log in an
 owner-only secret file, encrypted at rest when encryption is on, and is stored before the entry
 that commits to it is published, so a restart at any point leaves the log updatable. A log
 written before pre-rotation turns it on at its next entry, which the key it already trusts signs.
@@ -423,7 +443,14 @@ The `update_keys` file beside each log (`<issuers>/vta_auth/update_keys` for the
 update that DID. A full `.agbak` backup covers it, since it lies under `_storage`; a volume
 snapshot or file copy must include it with its log, from the same moment. If it is lost, the DID
 can no longer be changed: its control key cannot be rotated, and the connection has to be added
-again (for the `[vta]` block, a new `did:webvh` granted again on the trust agent).
+again (for the `[vta]` block, a new `did:webvh` granted again on the trust agent). The gateway's
+own `did:webvh` log keeps its `update_keys` file beside its `did.jsonl`, in the `[storage_paths]
+vc_keys` folder, and the same applies: back it up with the log, and if it is lost the gateway DID
+can no longer be changed, so its document can no longer be repaired or get a new key.
+
+Each file keeps every unspent seed: a write adds the next one, and a seed is removed only once an
+entry it signed is published. The gateway's own log is appended to only under the gateway DID
+lock; on a volume without file locks its repair waits for the next start or promotion.
 
 - A connection created through the API takes `"control_key_algorithm": "ed25519" | "mldsa87"`.
   Absent, it is `mldsa87` when the gateway publishes a `did:webvh` for the connection and
@@ -865,8 +892,11 @@ staying scoped to one context, which each such test names.
 - **A published control `did:webvh`'s next update key is on this host**, beside its log. Revoking
   the access entry ends access whatever the document says, so revoke and grant again rather than
   rotating after a compromise.
-- **The gateway's own `proxy_did` update key is its local issuer key.** Nothing resolves that DID
-  for a trust decision today; anything that starts to would re-arm the exposure.
+- **The gateway's own `proxy_did` next update key is on this host too**, beside its log in the
+  issuer storage. Pre-rotation keeps a published key from rewriting the log, not a compromise of
+  the host. A log the gateway published before pre-rotation keeps its issuer key as update key
+  until its next entry. Nothing resolves that DID for a trust decision today; anything that starts
+  to would re-arm the exposure.
 
 ### Connections and surfaces
 
@@ -932,7 +962,14 @@ staying scoped to one context, which each such test names.
 
 - **The gateway's own keys live in its files.** Local signing is one code path, not a custody
   improvement; a KMS or HSM would plug in behind the library's `Signer` trait.
-- **Credential proofs are `eddsa-rdfc-2022`** until every peer verifies `eddsa-jcs-2022`.
+- **Ed25519 credential proofs are `eddsa-rdfc-2022`** until every peer verifies `eddsa-jcs-2022`.
+- **An existing gateway does not move to ML-DSA-87.** An ML-DSA-87 key is minted only when the
+  gateway creates its identity; `mldsa87` on a gateway created with Ed25519 only is logged and
+  ignored. Choosing `ed25519` on a gateway with an ML-DSA-87 key stops publishing that key in
+  the JWKS at the next start, so ML-DSA-87 tokens it signed before stop verifying there.
+- **Agent presentations stay Ed25519.** The holder proof of a presentation is made with the
+  agent's own key, which the gateway mints as Ed25519, so a presentation it signs locally is
+  `eddsa-rdfc-2022` whichever key signs its credentials.
 - **AP2 gateway presentations always sign locally**, even when a trust agent is chosen.
 
 ### Transports

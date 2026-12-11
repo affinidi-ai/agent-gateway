@@ -104,7 +104,7 @@ fn write_gateway_bootstrap_json_inner(
         }));
     }
     let gateway_json = json!({
-        "did": { "domain": "localhost" },
+        "did": { "domain": "localhost", "signing_key_algorithm": "ed25519" },
         "webauthn": {
             "rp_id": "localhost",
             "external_origin": listen_address,

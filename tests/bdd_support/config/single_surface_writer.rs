@@ -911,6 +911,11 @@ fn write_single_surface_config_inner(
         serve_dashboard(base_dir);
     }
     add_gateway_prefixes(base_dir, &surface_config.gateway_prefixes);
+    if let Some(algorithm) = surface_config.signing_key_algorithm {
+        edit_gateway_json(base_dir, |gateway| {
+            gateway["did"]["signing_key_algorithm"] = serde_json::json!(algorithm);
+        });
+    }
     if !surface_config
         .network_cors
         .is_empty()

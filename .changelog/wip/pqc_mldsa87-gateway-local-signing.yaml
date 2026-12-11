@@ -1,0 +1,34 @@
+branch: pqc/mldsa87-gateway-local-signing
+changes:
+  added:
+    - timestamp: '2026-12-11T09:00:00Z'
+      title: ⭐ Sign credentials and tokens with the gateway's own ML-DSA-87 key
+      description: >-
+        With no trust agent signing for it, a gateway can sign with an ML-DSA-87 key of its
+        own, chosen with did.signing_key_algorithm in gateway.json. Absent, a gateway creating
+        its identity mints the key and an existing one keeps its Ed25519 key; ed25519 keeps
+        every proof eddsa-rdfc-2022 and every token EdDSA. The key is published in the
+        gateway's did:webvh as {did}#key-3 and in the JWKS as an AKP JWK. Credentials carry
+        mldsa87-jcs-2024 proofs and tokens alg ML-DSA-87 with that kid, as a trust agent's
+        ML-DSA-87 key signs them. Agent presentations keep their Ed25519 holder proof. A stored
+        ML-DSA-87 key stays in the JWKS after a switch to ed25519, so tokens it signed before
+        still verify. Check your peers first: gateways before this release, and relying parties
+        that do not verify mldsa87-jcs-2024 or ML-DSA-87 tokens, cannot verify what a new
+        gateway signs; set did.signing_key_algorithm to ed25519 to stay classical.
+  changed: []
+  fixed: []
+  removed: []
+  security:
+    - timestamp: '2026-12-11T12:00:00Z'
+      title: Pre-rotate the update keys of the gateway's own did:webvh log
+      description: >-
+        Every entry of the gateway's did:webvh log now commits, as nextKeyHashes, to one fresh
+        Ed25519 update key, and the next entry is signed by that key, which it reveals once in
+        updateKeys. The log is no longer signed by the gateway's published signing key, so no
+        key anyone can read can rewrite it. The next seed is kept beside the log in an
+        owner-only secret file, encrypted at rest when encryption is on, and stored before the
+        entry that commits to it is published. A log written before turns pre-rotation on at
+        its next entry, signed by the key it already trusts. The update_keys file keeps every
+        unspent seed, and a pre-rotated entry is appended only under the gateway DID lock: on a
+        volume without file locks the repair waits for the next start or promotion.
+  breaking: []

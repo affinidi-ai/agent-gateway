@@ -247,17 +247,28 @@ pub(crate) enum Repair {
     SteppedDown,
 }
 
+/// How the versions of a `did:webvh` log are signed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LogUpdateKey {
+    /// By the DID's own signing key, which the log names as its update key.
+    SigningKey,
+    /// By the pre-rotated update keys kept beside the log (see
+    /// [`update_keys`](super::update_keys)); a log without them is signed by the signing key
+    /// and turns them on.
+    PreRotated,
+}
+
 /// Appends to `log`, the `did.jsonl` in `log_dir`, a version whose document lists the signing
-/// Multikey of `signing_key` under [`SIGNING_KEY_RELATIONSHIPS`], signed with `signing_key`, which
-/// must be the log's update key. With `publish_if_missing` the key is first published when the
-/// document has none. The whole log, and the new version with it, must verify. The version is
-/// appended only while `still_active` holds once it is ready, and only if the file still holds
-/// `log`.
+/// Multikey of `signing_key` under [`SIGNING_KEY_RELATIONSHIPS`], signed as `update_key` says.
+/// With `publish_if_missing` the key is first published when the document has none. The whole
+/// log, and the new version with it, must verify. The version is appended only while
+/// `still_active` holds once it is ready, and only if the file still holds `log`.
 pub(crate) async fn append_signing_key_version(
     log_dir: &Path,
     log: &str,
     did: &str,
     signing_key: &JWK,
+    update_key: LogUpdateKey,
     publish_if_missing: bool,
     still_active: &(dyn Fn() -> bool + Sync),
 ) -> Result<Repair> {
@@ -293,15 +304,24 @@ pub(crate) async fn append_signing_key_version(
         tokio::time::sleep(wait).await;
     }
 
-    let secret = build_signing_secret(&serde_json::to_value(signing_key)?).map_err(|e| anyhow::anyhow!(e))?;
-    let update = didwebvh_rs::prelude::update_did(
-        didwebvh_rs::prelude::UpdateDIDConfig::<crate::vta::local::VtaDiSigner, crate::vta::local::VtaDiSigner>::builder_generic()
-            .state(state)
-            .signing_key(secret)
-            .document(document)
-            .build()?,
-    )
-    .await?;
+    let pre_rotated = match update_key {
+        LogUpdateKey::SigningKey => None,
+        LogUpdateKey::PreRotated => {
+            Some(super::update_keys::next_entry_keys(log_dir, &state, super::update_keys::seed_of(signing_key)?).await?)
+        }
+    };
+    let config = didwebvh_rs::prelude::UpdateDIDConfig::<crate::vta::local::VtaDiSigner, crate::vta::local::VtaDiSigner>::builder_generic()
+        .state(state)
+        .document(document);
+    let config = match &pre_rotated {
+        None => config
+            .signing_key(build_signing_secret(&serde_json::to_value(signing_key)?).map_err(|e| anyhow::anyhow!(e))?),
+        Some(keys) => config
+            .signing_key(keys.signing_key()?)
+            .update_keys(keys.update_keys())
+            .next_key_hashes(keys.next_key_hashes()?),
+    };
+    let update = didwebvh_rs::prelude::update_did(config.build()?).await?;
     let entry_json = serde_json::to_string(update.log_entry())?;
     entries.push(entry_json.clone());
     build_webvh_state(did, &entries)
@@ -311,6 +331,9 @@ pub(crate) async fn append_signing_key_version(
         return Ok(Repair::SteppedDown);
     }
     crate::storage::did_artifacts::append_did_log_raw(log_dir, log, &entry_json).await?;
+    if let Some(keys) = &pre_rotated {
+        super::update_keys::drop_spent(log_dir, keys).await;
+    }
     let entry: Value = serde_json::from_str(&entry_json)?;
     Ok(Repair::Appended { state: entry["state"].clone() })
 }
@@ -424,7 +447,7 @@ mod tests {
         key: &JWK,
     ) -> Result<Repair> {
         let log = read_log(dir).await;
-        append_signing_key_version(dir, &log, did, key, true, &|| true).await
+        append_signing_key_version(dir, &log, did, key, LogUpdateKey::SigningKey, true, &|| true).await
     }
 
     #[tokio::test]
@@ -730,9 +753,10 @@ mod tests {
         let (did, key) = agent_log(dir.path(), true).await;
         let log = read_log(dir.path()).await;
 
-        let outcome = append_signing_key_version(dir.path(), &log, &did, &key, true, &|| false)
-            .await
-            .unwrap();
+        let outcome =
+            append_signing_key_version(dir.path(), &log, &did, &key, LogUpdateKey::SigningKey, true, &|| false)
+                .await
+                .unwrap();
 
         assert!(matches!(outcome, Repair::SteppedDown), "{outcome:?}");
         assert_eq!(read_log(dir.path()).await, log);
