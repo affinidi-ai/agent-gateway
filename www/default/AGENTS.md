@@ -3132,7 +3132,8 @@ sign as (`[vta] context_did_method`) is not shown on the tab; `GET /v1/vta/statu
 inventory report it.
 
 The tab shows no signing tier banner. Above the card, while `control_key` of `GET /v1/vta/status`
-is present (the gateway holds a rotatable `did:key` control key for a `[vta]` connection), the
+is present (the gateway holds a rotatable control key in a file for its `[vta]` connection: a
+`did:key`, or the key of the `did:webvh` it publishes), the
 **Control key** card (`ControlKeyCard`, `data-testid="vta-control-key"`) shows the key this
 gateway signs in to its trust agent with (shortened, full value in the `title`, with a copy
 button: `vta-control-key-did`), when it was last rotated or "Never rotated"

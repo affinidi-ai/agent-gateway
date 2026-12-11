@@ -179,6 +179,19 @@ impl ConnectionDidPublisher {
     ) -> Result<String, VtaError> {
         ensure_connection_auth_did(&self.issuer_storage, &self.domain, connection_id, key).await
     }
+
+    /// Take down `connection_id`'s `did:webvh`, which nothing authenticates as:
+    /// one published for a move off a `did:key` that did not happen.
+    pub async fn unpublish(
+        &self,
+        connection_id: &str,
+    ) -> Result<(), VtaError> {
+        match tokio::fs::remove_dir_all(self.dir(connection_id)?).await {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(VtaError::Config(format!("[vta] remove an unused auth DID: {e}"))),
+        }
+    }
 }
 
 async fn ensure_did_at(
@@ -601,9 +614,95 @@ pub async fn keep_only_key(
     append_key_entry(dir, did, signer, &kept).await
 }
 
+/// Make the log declare only `key`, the control key stored on this host,
+/// finishing or undoing a rotation that stopped with two keys declared, and
+/// return its fragment. Refused when the log does not declare `key` at all.
+pub async fn settle_to_key(
+    dir: &Path,
+    did: &str,
+    key: &ControlKey,
+) -> Result<String, VtaError> {
+    let raw = crate::storage::did_artifacts::read_did_log_raw(dir)
+        .await
+        .map_err(|e| VtaError::Config(format!("[vta] auth DID read the log: {e}")))?
+        .ok_or_else(|| VtaError::Config(format!("[vta] auth DID `{did}` has no log")))?;
+    let multibase = key.public_key_multibase();
+    let keys = declared_keys(&raw);
+    let fragment = keys
+        .iter()
+        .find(|k| k.multibase == multibase)
+        .map(|k| k.fragment.clone())
+        .ok_or_else(|| VtaError::Config(format!("[vta] auth DID `{did}` does not declare the stored control key")))?;
+    if keys.len() > 1 {
+        keep_only_key(dir, did, key, &fragment).await?;
+    }
+    Ok(fragment)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A rotation that stopped with two keys declared settles on the key the
+    /// file holds: the old one if the new one was never promoted, the new one
+    /// if it was.
+    #[tokio::test]
+    async fn a_rotation_cut_short_settles_on_the_stored_key() {
+        for promoted in [false, true] {
+            let storage = tempfile::tempdir().expect("tempdir");
+            let dir = auth_did_dir(storage.path());
+            let old = ControlKey::from_seed([21u8; 32]);
+            let did = ensure_auth_did(storage.path(), "example.com", &old)
+                .await
+                .unwrap();
+            let new = ControlKey::ml_dsa_87_from_seeds([22u8; 32], [23u8; 32]);
+            introduce_key(&dir, &did, &old, "key-2", &new)
+                .await
+                .unwrap();
+            let stored = if promoted {
+                &new
+            } else {
+                &old
+            };
+
+            let fragment = settle_to_key(&dir, &did, stored)
+                .await
+                .expect("settled");
+
+            let raw = crate::storage::did_artifacts::read_did_log_raw(&dir)
+                .await
+                .unwrap()
+                .unwrap();
+            let expected = if promoted {
+                "key-2"
+            } else {
+                "key-1"
+            };
+            assert_eq!(fragment, expected);
+            assert_eq!(
+                declared_keys(&raw),
+                vec![DeclaredKey {
+                    fragment: expected.to_string(),
+                    multibase: stored.public_key_multibase()
+                }]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_log_that_does_not_declare_the_stored_key_is_not_settled() {
+        let storage = tempfile::tempdir().expect("tempdir");
+        let key = ControlKey::from_seed([24u8; 32]);
+        let did = ensure_auth_did(storage.path(), "example.com", &key)
+            .await
+            .unwrap();
+        let other = ControlKey::from_seed([25u8; 32]);
+        assert!(
+            settle_to_key(&auth_did_dir(storage.path()), &did, &other)
+                .await
+                .is_err()
+        );
+    }
 
     #[test]
     fn the_document_declares_only_authentication() {

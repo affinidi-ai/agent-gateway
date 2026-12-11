@@ -358,6 +358,13 @@ The update keys stay Ed25519: `did:webvh` 1.0 signs logs with `eddsa-jcs-2022` o
 keeps each one hidden behind a hash until it signs; once revealed it can no longer sign, so a key
 broken from its published public key cannot rewrite the log.
 
+The `update_keys` file beside each log (`<issuers>/vta_auth/update_keys` for the `[vta]` block,
+`<issuers>/vta_auth/connections/<id>/update_keys` for a connection) is the only thing that can
+update that DID. A full `.agbak` backup covers it, since it lies under `_storage`; a volume
+snapshot or file copy must include it with its log, from the same moment. If it is lost, the DID
+can no longer be changed: its control key cannot be rotated, and the connection has to be added
+again (for the `[vta]` block, a new `did:webvh` granted again on the trust agent).
+
 - A connection created through the API takes `"control_key_algorithm": "ed25519" | "mldsa87"`.
   Absent, it is `mldsa87` when the gateway publishes a `did:webvh` for the connection and
   `ed25519` otherwise. `mldsa87` for a connection that would authenticate as a `did:key`
@@ -526,7 +533,10 @@ control key** on the connection's row on Connections → Verifiable Trust Agent,
 Three steps, each saved on the connection record before the action that follows it, so a restart
 resumes the rotation instead of repeating it. A Standby node promoted to Active resumes the
 rotations it finds under way, and **Rotate control key** on a connection whose rotation is under way
-answers `409` and drives that rotation again:
+answers `409` and drives that rotation again. The connection's `control_key_state` reports
+`pqc_rotation_available`, derived when it is read and never stored: `true` when a rotation to
+ML-DSA-87 can be attempted now (a connection you added, enabled, connected, holding its key, with
+no rotation under way, on a gateway that can publish a `did:webvh` for it):
 
 1. **Introduce**: a log entry adds the new key to the DID document
    beside the old one. A trust agent re-reads a cached document that does not define the key a
@@ -535,10 +545,10 @@ answers `409` and drives that rotation again:
    call that took the old token a moment earlier is retried once.
 3. **Retire**: a log entry removes the old key, and the old seed is deleted.
 
-The new key has the algorithm of the key it replaces. Each log entry is signed by the update key
-the entry before committed to (see [Update keys and pre-rotation](#update-keys-and-pre-rotation));
-an entry of a log that predates pre-rotation is signed by the current key, or its Ed25519 update
-key for ML-DSA-87.
+The new key has the algorithm of the key it replaces, unless the request names another with
+`{"algorithm": "ed25519" | "mldsa87"}`. Each log entry is signed by the update key the entry before committed to (see
+[Update keys and pre-rotation](#update-keys-and-pre-rotation)); an entry of a log that predates
+pre-rotation is signed by the current key, or its Ed25519 update key for ML-DSA-87.
 
 If the trust agent refuses the new key, the gateway retries (10 s, doubling to 60 s) until
 `[vta] connection_key_switch_timeout_secs` (default 330) has passed, then rolls back: the old key
@@ -546,27 +556,76 @@ is the only one published again and the new seed is deleted, so signing never st
 agent that cannot be reached leaves the rotation under way, with the last error on the
 connection; **Cancel** (`POST …/control-key/rotate/cancel`) puts the old key back until the switch
 has happened. The request answers `200` when the rotation finished within 15 seconds, `202` while
-it carries on, `502` when it was rolled back. It is refused with `409` for a connection that
-authenticates as a `did:key`, one that is disabled or not connected, one already rotating, and
-`vta-bootstrap`.
+it carries on, `502` when it was rolled back. It is refused with `409` for a connection that is
+disabled or not connected, one already rotating, and `vta-bootstrap`, and on a gateway with no
+domain to publish a `did:webvh` under, where the connection keeps its Ed25519 key. A body that is
+not `{"algorithm": …}` with a known algorithm is refused with `400`.
+
+A connection that authenticates as a `did:key` (created through the API with
+`"control_identity": "did_key"`) rotates only to ML-DSA-87 (`{"algorithm": "mldsa87"}`; without
+it the request is refused with `409`), and moves to a `did:webvh` on the same request, with no new
+grant:
+
+1. The gateway publishes a `did:webvh` for the connection declaring the current Ed25519 key as
+   `#key-1` and the new ML-DSA-87 key as `#key-2`.
+2. It saves the rotation as `swapping`, then sends `acl/swap-key` once through the connection's
+   session, from the `did:key` to the `did:webvh`, with a link proof (an EdDSA JWS) signed by
+   `#key-1`. The trust agent resolves the `did:webvh` to check that proof and moves the grant
+   exactly as it is.
+3. The connection now authenticates as the `did:webvh`; switch and retire follow as above, so it
+   ends with only the ML-DSA-87 key published. The `did:webvh`'s first entry is signed by
+   `#key-1` and commits to a fresh update key, as in
+   [Update keys and pre-rotation](#update-keys-and-pre-rotation).
+
+A swap the trust agent refuses (`400`, `401`, `403`) takes the `did:webvh` down, deletes the new
+seed and leaves the connection on its `did:key` (`502`). Any other answer may follow an applied
+swap, so the rotation stays `swapping` and the next attempt signs in to find out. It signs in as the
+`did:key` first: accepted means the grant did not move, and the move is undone. Refused, it signs in
+as the `did:webvh` with `#key-1`: accepted means the grant moved and the rotation carries on. A
+refused `did:webvh` proves nothing (the trust agent may not resolve it yet), so when both are
+refused the `did:webvh` stays published, the rotation stays `swapping` with the reason in
+`last_error`, and it is asked again (10 s, doubling to 60 s) until
+`connection_key_switch_timeout_secs` has passed; after that it is left for the next
+**Rotate control key** or restart. A rotation that is `swapping` cannot be cancelled.
 
 ### The `[vta]` block's control key
 
-When the `[vta]` block authenticates as a `did:key` held in a file
-(`control_did_method = "did_key"`, `auth_key_source = "file://<path>"`, no `auth_did`), the
-gateway moves that key while it runs, with `acl/swap-key`:
+The gateway rotates the `[vta]` block's control key while it runs when it holds that key in a file
+(`auth_key_source = "file://<path>"`, which is where a key the gateway minted lives):
+
+- Behind a `did:key` (`control_did_method = "did_key"`, no `auth_did`), it moves the access entry
+  to a new Ed25519 `did:key` with `acl/swap-key`, as below.
+- Behind the `did:webvh` the gateway publishes at `/vta-auth/did.jsonl`, it keeps the DID and
+  replaces the key inside it with a new key of the algorithm the request names
+  (`{"algorithm": "ed25519" | "mldsa87"}`), else of `control_key_algorithm` when it is set, else
+  of the current key's algorithm, so a published Ed25519 key with the setting unset keeps rotating
+  Ed25519, on demand and on schedule, until a rotation asks for ML-DSA-87. This is as for a
+  connection you added: a log entry adds the new key beside the current one, the running client
+  signs in with it, the new key is saved over the old one in the key file and a log entry retires
+  the old one. Both entries are signed by pre-rotated update keys. A refused sign-in puts the current key back as the only one published, and nothing
+  is retried. The key file and the log are the whole state: at start the gateway makes the log
+  declare only the key in the file, which finishes or undoes a rotation a restart cut short, and
+  authenticates as that key's `#key-N`.
+
+It is refused with `409` and the reason when the key cannot be rotated here: a key from
+`env://` or one generated at each start has nowhere to keep a new key, a `did:webvh` the
+operator hosts (`auth_did`) is rotated where it is published, and a `did:key` rotates only to
+another Ed25519 `did:key`, so `{"algorithm": "mldsa87"}` is refused for it.
+`GET /v1/vta/status` reports `control_key.pqc_rotation_available`, derived when it is read:
+`true` only behind the `did:webvh` the gateway publishes, on the active node, with no rotation
+running.
 
 - **On demand**: the **Rotate control key** button on the tab's Control key card, or
-  `POST /v1/vta/control-key/rotate` (`key_management.edit`). It answers `404` when the gateway
-  holds no such key, `409` while a rotation is running, `429` with a `Retry-After` within ten
-  minutes of the last rotation, `503` on a standby gateway and `502` when the trust agent refuses
-  the swap.
+  `POST /v1/vta/control-key/rotate` (`key_management.edit`). It answers `404` when `[vta]` holds
+  no control key, `409` while a rotation is running or when the key cannot be rotated here, `429`
+  with a `Retry-After` within ten minutes of the last rotation, `503` on a standby gateway and
+  `502` when the trust agent refuses the swap or the new key.
 - **On a schedule**, only when `[vta] control_key_rotation_days` is above `0` (default `0`; at
   most `3650`). It runs on the active gateway only, with a random delay of up to six hours. A
   failure keeps the current key, retries after an hour, doubling up to a day, and logs an error
   after three failures in a row.
 
-The new key signs a short proof that it takes the access entry over, and the trust agent copies
+For a `did:key`, the new key signs a short proof that it takes the access entry over, and the trust agent copies
 the entry exactly, so the grant cannot widen; signing keys, the issuer and agents' keys are
 untouched. The swap goes through the session the gateway already has, so nothing in flight is
 superseded. The new key is stored as pending before the swap is sent, and the swap is sent once,
@@ -579,7 +638,7 @@ Standby sharing storage leaves the pending key alone, since the Active node may 
 `vta_control_key_rotation.json`, beside the key file, records when the gateway began holding the
 key and when it last rotated. `GET /v1/vta/status` reports it as
 `control_key: {control_did, rotated_at?, next_rotation_at?, rotation_days}`, or `null` when the
-gateway holds no such key. Each rotation logs `vta_control_key_rotated` (old and new DID, what
+gateway holds no key it can rotate. A `did:webvh` rotation keeps `control_did`. Each rotation logs `vta_control_key_rotated` (old and new DID, what
 triggered it) on the `vta_audit` target. After restoring a backup taken before the last rotation,
 print the stored key's DID with `agent-gateway --vta-print-control-did`, grant that DID on the
 trust agent again, and start the gateway.

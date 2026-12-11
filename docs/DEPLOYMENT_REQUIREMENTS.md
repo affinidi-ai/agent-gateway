@@ -80,7 +80,10 @@ under `_storage/`. Losing that folder loses the appliance, so mount it on a pers
 writable volume. Keep the folder name `_storage`: backups and restores look for it. Set every `[storage_paths]` key in `config.toml` to an absolute path
 inside that folder, except `backup_restore`. Put `backup_restore` on persistent, writable
 storage next to `_storage`, never inside it: a restore empties `_storage`. A full backup
-covers `_storage` except `logs/` and `system_metrics/`. Back up `config.toml`,
+covers `_storage` except `logs/` and `system_metrics/`, including the `update_keys` secret
+beside each trust agent control `did:webvh` log, the only key that can update that DID: losing it
+means the connection has to be added again (see
+[Update keys and pre-rotation](TRUST_AGENT_SIGNING.md#update-keys-and-pre-rotation)). Back up `config.toml`,
 `gateway.json`, the other configuration files and the TLS certificates separately. See
 [Locating the files](CONFIGURATION_REFERENCE.md#locating-the-files). Where
 `[storage_paths] vc_keys` points, the gateway creates its transit token key and its login

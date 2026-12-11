@@ -13,7 +13,10 @@
 //! latter through `affinidi-data-integrity` as the real one does, and can play
 //! a trust agent without ML-DSA-87, which refuses such a proof as it refuses a
 //! bad one. A `did:key` issuer is its own key. Every signed Trust Task's proof
-//! is checked the same way as the sign-in's.
+//! is checked the same way as the sign-in's. It moves a grant with
+//! `acl/swap-key` as the real one does: the caller names its own DID as the
+//! current subject, and the link proof is an EdDSA JWS by a key the new DID's
+//! document declares, whatever that DID's method. It can refuse every swap.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -94,6 +97,8 @@ struct AgentState {
     unavailable: bool,
     without_ml_dsa_87: bool,
     proof_suites: Vec<String>,
+    refuses_swaps: bool,
+    swaps: Vec<(String, String)>,
 }
 
 #[derive(Debug)]
@@ -430,6 +435,9 @@ async fn trust_tasks(
                 .into_response();
         }
     }
+    if task.contains("acl/swap-key") {
+        return swap_key(&state, &issuer, &body["payload"]).await;
+    }
     if task.contains("auth/whoami") {
         return Json(json!({ "payload": {
             "roles": ["initiator"], "scopes": ["ctx:custom"],
@@ -438,6 +446,122 @@ async fn trust_tasks(
         .into_response();
     }
     (StatusCode::BAD_REQUEST, Json(json!({ "error": "unexpected task" }))).into_response()
+}
+
+/// Move the caller's grant to `newSubject`, as the real agent does.
+async fn swap_key(
+    state: &Shared,
+    issuer: &str,
+    payload: &Value,
+) -> axum::response::Response {
+    let current = payload["currentSubject"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let new = payload["newSubject"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let (root, refuses, granted) = {
+        let s = state
+            .lock()
+            .expect("mock state");
+        (s.gateway_root.clone(), s.refuses_swaps, s.granted.contains(&current))
+    };
+    if refuses || current != issuer || !granted || current == new {
+        return denied("permissionDenied");
+    }
+    let proof = payload["linkProof"]
+        .as_str()
+        .unwrap_or_default();
+    if !link_proof_verifies(
+        proof,
+        &new,
+        root.as_deref()
+            .unwrap_or_default(),
+    )
+    .await
+    {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "payload": { "code": "invalidProof" } }))).into_response();
+    }
+    let mut s = state
+        .lock()
+        .expect("mock state");
+    s.granted.remove(&current);
+    s.granted.insert(new.clone());
+    s.swaps
+        .push((current.clone(), new.clone()));
+    Json(json!({ "payload": { "entry": { "subject": new }, "previousSubject": current } })).into_response()
+}
+
+/// An EdDSA JWS for this agent, current, by `new_subject`, signed by the
+/// Ed25519 key its `kid` names in `new_subject`'s document.
+async fn link_proof_verifies(
+    proof: &str,
+    new_subject: &str,
+    root: &str,
+) -> bool {
+    use ed25519_dalek::Verifier;
+    let parts: Vec<&str> = proof.split('.').collect();
+    let [header, claims, signature] = parts.as_slice() else {
+        return false;
+    };
+    let decode = |part: &str| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(part)
+            .ok()
+    };
+    let (Some(header_json), Some(claims_json), Some(signature)) = (decode(header), decode(claims), decode(signature))
+    else {
+        return false;
+    };
+    let (Ok(head), Ok(body)) =
+        (serde_json::from_slice::<Value>(&header_json), serde_json::from_slice::<Value>(&claims_json))
+    else {
+        return false;
+    };
+    let kid = head["kid"]
+        .as_str()
+        .unwrap_or_default();
+    let now = chrono::Utc::now().timestamp() as u64;
+    if head["alg"] != "EdDSA"
+        || body["aud"] != custom_trust_agent_did()
+        || body["exp"]
+            .as_u64()
+            .unwrap_or(0)
+            <= now
+        || body["iss"] != new_subject
+        || body["vp"]["holder"] != new_subject
+        || kid.split('#').next() != Some(new_subject)
+    {
+        return false;
+    }
+    let fragment = kid
+        .rsplit('#')
+        .next()
+        .unwrap_or_default();
+    let Some(public) = declared_keys_of(root, new_subject)
+        .await
+        .and_then(|keys| {
+            keys.into_iter()
+                .find(|(f, _)| f == fragment)
+        })
+        .and_then(|(_, mb)| multibase::decode(mb).ok())
+        .and_then(|(_, bytes)| {
+            bytes
+                .get(2..)
+                .and_then(|k| <[u8; 32]>::try_from(k).ok())
+        })
+    else {
+        return false;
+    };
+    let (Ok(key), Ok(signature)) =
+        (ed25519_dalek::VerifyingKey::from_bytes(&public), ed25519_dalek::Signature::from_slice(&signature))
+    else {
+        return false;
+    };
+    key.verify(format!("{header}.{claims}").as_bytes(), &signature)
+        .is_ok()
 }
 
 impl CustomTrustAgent {
@@ -525,6 +649,35 @@ impl CustomTrustAgent {
             .without_ml_dsa_87 = true;
     }
 
+    /// Refuse every `acl/swap-key`, as an agent whose operator forbids it.
+    pub fn refuse_swaps(&self) {
+        self.state
+            .lock()
+            .expect("mock state")
+            .refuses_swaps = true;
+    }
+
+    /// Every `(from, to)` move of a grant.
+    pub fn swaps(&self) -> Vec<(String, String)> {
+        self.state
+            .lock()
+            .expect("mock state")
+            .swaps
+            .clone()
+    }
+
+    /// Whether the agent grants `did` now.
+    pub fn grants(
+        &self,
+        did: &str,
+    ) -> bool {
+        self.state
+            .lock()
+            .expect("mock state")
+            .granted
+            .contains(did)
+    }
+
     /// The cryptosuite of every signed Trust Task the gateway sent, in order.
     pub fn proof_suites(&self) -> Vec<String> {
         self.state
@@ -555,6 +708,32 @@ impl CustomTrustAgent {
             .expect("mock state")
             .refused
             .clone()
+    }
+
+    /// The published log of `did`, as the agent fetches it.
+    pub async fn published_log(
+        &self,
+        did: &str,
+    ) -> String {
+        let root = self
+            .state
+            .lock()
+            .expect("mock state")
+            .gateway_root
+            .clone()
+            .unwrap_or_default();
+        fetch_log(&root, did)
+            .await
+            .unwrap_or_default()
+    }
+
+    /// The `(fragment, publicKeyMultibase)` of every key the published DID of
+    /// `did` declares for authentication now.
+    pub async fn published_keys(
+        &self,
+        did: &str,
+    ) -> Vec<(String, String)> {
+        keys_declared(&self.published_log(did).await)
     }
 
     /// Resolve the published DID of `did` now and list the fragments it
