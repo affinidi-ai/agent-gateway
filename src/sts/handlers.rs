@@ -343,18 +343,24 @@ impl JwtBearerSubjectVerifier {
         &self,
         token: &str,
         issuer: &str,
+        jwks: &Value,
     ) -> Result<Value, StsError> {
-        let jwks = self
-            .self_authority
-            .issuer_jwks()
-            .await
-            .map_err(|error| StsError::ServerError(format!("gateway jwks projection failed: {error}")))?;
-        let strategy = gateway_self_trust_strategy(issuer, &jwks)?;
+        let strategy = gateway_self_trust_strategy(issuer, jwks)?;
         self.verifier
             .validate(token, &strategy, &[], crate::jwt_bearer::models::AudienceClaim::Aud)
             .await
             .map_err(|error| StsError::InvalidGrant(format!("assertion verification failed: {error}")))
     }
+}
+
+fn jwks_unreadable(error: anyhow::Error) -> StsError {
+    StsError::ServerError(format!("gateway jwks projection failed: {error}"))
+}
+
+fn has_keys(jwks: &Value) -> bool {
+    jwks.get("keys")
+        .and_then(Value::as_array)
+        .is_some_and(|keys| !keys.is_empty())
 }
 
 #[async_trait::async_trait]
@@ -367,73 +373,60 @@ impl StsSubjectVerifier for JwtBearerSubjectVerifier {
         let iss = decode_unverified_issuer(token)
             .ok_or_else(|| StsError::InvalidGrant("assertion missing a readable iss claim".to_string()))?;
 
-        // A JWT whose issuer is this gateway was signed with the gateway's own
-        // key. Verify it against our own published JWKS so a gateway-issued
+        // A JWT whose issuer is this gateway, or an issuer it signed as under an
+        // earlier gateway-wide default, was signed with one of the gateway's own
+        // keys. Verify it against our own published keys so a gateway-issued
         // ID-JAG can be redeemed on the loopback (issuer == resource AS) without
-        // an operator-configured verification strategy for our own DID. Genuinely
-        // external issuers continue through the strategy store below.
+        // an operator-configured verification strategy for our own DID.
         //
-        // Resolved from the **signing authority**, so this keeps working when
-        // signing moves to a VTA: `iss` and the verification keys then both come
-        // from the VTA rather than from the local issuer.
-        if let Ok(self_did) = self
-            .self_authority
-            .issuer_did()
-            .await
-            && iss == self_did
-        {
-            // NOTE: `enforce_self_issued_subject_claims` is deliberately *not*
-            // applied here. It demands `aud == self_did`, which holds for a
-            // loopback ID-JAG redemption but not for the legacy exchange of a
-            // gateway-issued access token, whose audience is the resource —
-            // see `sts_token_exchange.feature`, "An agent exchanges a token the
-            // gateway issued without outliving the identity assertion". The
-            // role-confusion case that rule targets is already refused by
-            // `reject_self_issued` on the exchange path, which knows the role
-            // the token is being presented in; this verifier does not.
-            return self
-                .verify_local_jwt(token, &self_did)
-                .await
-                .map(VerifiedAssertion::issued_by_this_gateway);
-        }
-
-        // A token signed under an earlier gateway-wide default, such as one the
-        // gateway's own key signed before the default moved to a trust agent,
-        // claims the issuer it was signed as. It is still ours while that
-        // signer's keys are published.
-        if self
-            .self_authority
-            .earlier_issuer_dids()
-            .await
-            .contains(&iss)
-        {
-            return self
-                .verify_local_jwt(token, &iss)
-                .await
-                .map(VerifiedAssertion::issued_by_this_gateway);
-        }
-
         // A VTA-signed token claims the `did:key` of the key that signed it, or
         // for an ML-DSA-87 key the `did:webvh` the key is a method of, so a
         // surface mapped to its own key, or a key retired by a rotation, claims
         // a different issuer than the appliance's current one. It is still ours
-        // when that key is one this gateway publishes.
-        if (iss.starts_with("did:key:") || iss.starts_with("did:webvh:"))
-            && let Ok(jwks) = self
+        // when this gateway publishes a key of that DID.
+        //
+        // Either way only the keys of `iss` verify it, so no other published
+        // key can sign as `iss`. Genuinely external issuers continue through
+        // the strategy store below.
+        //
+        // NOTE: `enforce_self_issued_subject_claims` is deliberately *not*
+        // applied here. It demands `aud == self_did`, which holds for a
+        // loopback ID-JAG redemption but not for the legacy exchange of a
+        // gateway-issued access token, whose audience is the resource —
+        // see `sts_token_exchange.feature`, "An agent exchanges a token the
+        // gateway issued without outliving the identity assertion". The
+        // role-confusion case that rule targets is already refused by
+        // `reject_self_issued` on the exchange path, which knows the role
+        // the token is being presented in; this verifier does not.
+        let ours = self
+            .self_authority
+            .issuer_did()
+            .await
+            .is_ok_and(|self_did| self_did == iss)
+            || self
                 .self_authority
-                .issuer_jwks()
+                .earlier_issuer_dids()
                 .await
-            && (jwks_publishes_did_key(&jwks, &iss) || jwks_publishes_method_of(&jwks, &iss))
-        {
-            if iss.starts_with("did:webvh:")
-                && !jose_header_string(token, "kid").is_some_and(|kid| is_method_of(&kid, &iss))
-            {
-                return Err(StsError::InvalidGrant(
-                    "assertion kid is not a verification method of its iss".to_string(),
-                ));
-            }
+                .contains(&iss);
+        let keys = if ours {
+            Some(
+                self.self_authority
+                    .issuer_jwks_of(&iss)
+                    .await
+                    .map_err(jwks_unreadable)?,
+            )
+        } else if iss.starts_with("did:key:") || iss.starts_with("did:webvh:") {
+            self.self_authority
+                .issuer_jwks_of(&iss)
+                .await
+                .ok()
+                .filter(has_keys)
+        } else {
+            None
+        };
+        if let Some(jwks) = keys {
             return self
-                .verify_local_jwt(token, &iss)
+                .verify_local_jwt(token, &iss, &jwks)
                 .await
                 .map(VerifiedAssertion::issued_by_this_gateway);
         }
@@ -454,8 +447,13 @@ impl StsSubjectVerifier for JwtBearerSubjectVerifier {
     ) -> Result<VerifiedAssertion, StsError> {
         profile.validate()?;
         if decode_unverified_issuer(token).as_deref() == Some(profile.issuer.as_str()) {
+            let jwks = self
+                .self_authority
+                .issuer_jwks()
+                .await
+                .map_err(jwks_unreadable)?;
             return self
-                .verify_local_jwt(token, &profile.issuer)
+                .verify_local_jwt(token, &profile.issuer, &jwks)
                 .await
                 .map(VerifiedAssertion::named_by_sub);
         }
@@ -1924,63 +1922,6 @@ pub(crate) fn gateway_self_trust_strategy(
         created_at: now,
         updated_at: now,
     })
-}
-
-/// Whether `jwks` publishes the Ed25519 key that `did` (a `did:key`) is.
-fn jwks_publishes_did_key(
-    jwks: &Value,
-    did: &str,
-) -> bool {
-    use base64::Engine;
-    let Some(multibase_key) = did.strip_prefix("did:key:") else {
-        return false;
-    };
-    let Ok((_base, bytes)) = multibase::decode(multibase_key) else {
-        return false;
-    };
-    if bytes.len() != 34 || bytes[..2] != [0xed, 0x01] {
-        return false;
-    }
-    let x = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&bytes[2..]);
-    jwks.get("keys")
-        .and_then(Value::as_array)
-        .is_some_and(|keys| {
-            keys.iter().any(|k| {
-                k.get("x")
-                    .and_then(Value::as_str)
-                    == Some(x.as_str())
-            })
-        })
-}
-
-/// Whether `jwks` publishes a key whose `kid` is a verification method of
-/// `did` (a `did:webvh`), as an ML-DSA-87 trust agent key is.
-fn jwks_publishes_method_of(
-    jwks: &Value,
-    did: &str,
-) -> bool {
-    if !did.starts_with("did:webvh:") {
-        return false;
-    }
-    jwks.get("keys")
-        .and_then(Value::as_array)
-        .is_some_and(|keys| {
-            keys.iter().any(|k| {
-                k.get("kid")
-                    .and_then(Value::as_str)
-                    .is_some_and(|kid| is_method_of(kid, did))
-            })
-        })
-}
-
-/// Whether `kid` names a verification method of `did`: `{did}#` and a non-empty fragment.
-fn is_method_of(
-    kid: &str,
-    did: &str,
-) -> bool {
-    kid.strip_prefix(did)
-        .and_then(|rest| rest.strip_prefix('#'))
-        .is_some_and(|fragment| !fragment.is_empty())
 }
 
 /// Read the (unverified) `iss` from a JWT for strategy selection. The signature
@@ -4735,39 +4676,6 @@ mod tests {
     }
 
     #[test]
-    fn a_did_key_issuer_is_ours_only_when_its_key_is_published() {
-        let x_bytes = [7u8; 32];
-        let mut prefixed = vec![0xed, 0x01];
-        prefixed.extend_from_slice(&x_bytes);
-        let did = format!("did:key:{}", multibase::encode(multibase::Base::Base58Btc, &prefixed));
-        let x = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(x_bytes);
-
-        let published = json!({ "keys": [{ "kty": "OKP", "crv": "Ed25519", "x": x, "kid": "k" }] });
-        assert!(jwks_publishes_did_key(&published, &did));
-
-        let other = json!({ "keys": [{ "kty": "OKP", "crv": "Ed25519", "x": "AAAA", "kid": "k" }] });
-        assert!(!jwks_publishes_did_key(&other, &did), "a key we do not publish is not ours");
-        assert!(!jwks_publishes_did_key(&published, "did:web:example.com"), "only a did:key can be matched");
-        assert!(!jwks_publishes_did_key(&published, "did:key:not-multibase!"));
-    }
-
-    #[test]
-    fn a_did_webvh_issuer_is_ours_only_when_one_of_its_methods_is_published() {
-        let did = "did:webvh:QmScid:gateway.example.com:orders";
-        let published =
-            json!({ "keys": [{ "kty": "AKP", "alg": "ML-DSA-87", "pub": "AA", "kid": format!("{did}#key-0") }] });
-        assert!(jwks_publishes_method_of(&published, did));
-        assert!(
-            !jwks_publishes_method_of(&published, "did:webvh:QmScid:gateway.example.com"),
-            "a prefix DID is not ours"
-        );
-        assert!(!jwks_publishes_method_of(&published, "did:webvh:QmOther:gateway.example.com:orders"));
-        let bare = json!({ "keys": [{ "kty": "AKP", "kid": format!("{did}#") }] });
-        assert!(!jwks_publishes_method_of(&bare, did), "a kid with no fragment names no method");
-        assert!(!jwks_publishes_method_of(&published, "did:web:gateway.example.com"), "only a did:webvh is matched");
-    }
-
-    #[test]
     fn gateway_self_trust_strategy_rejects_jwks_without_keys() {
         let err = gateway_self_trust_strategy("did:webvh:example:gw", &json!({}))
             .expect_err("jwks without a keys array must error");
@@ -5264,20 +5172,287 @@ mod tests {
             .verify_jwt(&sign(&key_b, format!("{SURFACE_B}#key-0")), None)
             .await
             .expect_err("surface B's key cannot sign as surface A");
-        assert!(
-            matches!(&err, StsError::InvalidGrant(reason) if reason.contains("not a verification method of its iss")),
-            "got {err:?}"
-        );
+        assert!(matches!(&err, StsError::InvalidGrant(reason) if reason.contains("Key not found")), "got {err:?}");
     }
 
-    #[test]
-    fn a_kid_is_a_method_of_a_did_only_with_a_fragment() {
-        let did = "did:webvh:QmScid:gateway.example.com:a";
-        assert!(is_method_of(&format!("{did}#key-0"), did));
-        assert!(!is_method_of(&format!("{did}#"), did));
-        assert!(!is_method_of(did, did));
-        assert!(!is_method_of(&format!("{did}:b#key-0"), did));
-        assert!(!is_method_of("did:webvh:QmScid:gateway.example.com:b#key-0", did));
+    /// The gateway's own key beside a trust agent's Ed25519 key, published together as the
+    /// appliance publishes them: one of the two signs now, the other signed earlier.
+    struct TwoSignerAuthority {
+        local: crate::identity::authority::LocalCredentialAuthority,
+        agent_did: String,
+        agent_jwk: Value,
+        local_signs: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::identity::authority::CredentialAuthority for TwoSignerAuthority {
+        async fn issuer_did(&self) -> anyhow::Result<String> {
+            match self.local_signs {
+                true => self.local.issuer_did().await,
+                false => Ok(self.agent_did.clone()),
+            }
+        }
+
+        async fn issuer_jwks(&self) -> anyhow::Result<Value> {
+            let mut jwks = self
+                .local
+                .issuer_jwks()
+                .await?;
+            jwks["keys"]
+                .as_array_mut()
+                .expect("keys")
+                .push(self.agent_jwk.clone());
+            Ok(jwks)
+        }
+
+        async fn earlier_issuer_dids(&self) -> Vec<String> {
+            match self.local_signs {
+                true => vec![self.agent_did.clone()],
+                false => vec![
+                    self.local
+                        .issuer_did()
+                        .await
+                        .expect("gateway did"),
+                ],
+            }
+        }
+
+        async fn issuer_jwks_of(
+            &self,
+            did: &str,
+        ) -> anyhow::Result<Value> {
+            let mut jwks = self
+                .local
+                .issuer_jwks_of(did)
+                .await?;
+            let agent = crate::identity::authority::keys_of(&json!({ "keys": [self.agent_jwk] }), did);
+            jwks["keys"]
+                .as_array_mut()
+                .expect("keys")
+                .extend(
+                    agent["keys"]
+                        .as_array()
+                        .expect("keys")
+                        .iter()
+                        .cloned(),
+                );
+            Ok(jwks)
+        }
+
+        async fn sign_token(
+            &self,
+            claims: &Value,
+        ) -> anyhow::Result<String> {
+            self.local
+                .sign_token(claims)
+                .await
+        }
+
+        async fn sign_token_typ(
+            &self,
+            _claims: &Value,
+            _typ: &str,
+        ) -> anyhow::Result<String> {
+            unimplemented!("not exercised by this test")
+        }
+    }
+
+    struct TwoSigners {
+        verifier: JwtBearerSubjectVerifier,
+        authority: Arc<TwoSignerAuthority>,
+        gateway_did: String,
+        agent_did: String,
+        agent_key: ed25519_dalek::SigningKey,
+        _storage: tempfile::TempDir,
+    }
+
+    /// A trust agent key published under the bare `kid` `gateway-jwt`, as a trust agent's
+    /// Ed25519 key is, beside the gateway's own key under its bare `key-1`.
+    async fn two_signers(local_signs: bool) -> TwoSigners {
+        use crate::identity::authority::CredentialAuthority as _;
+        let (issuer, storage) = crate::identity::test_helpers::test_vc_issuer().await;
+        let local = crate::identity::authority::LocalCredentialAuthority::new(Arc::new(issuer));
+        let gateway_did = local
+            .issuer_did()
+            .await
+            .expect("gateway did");
+        let agent_key = ed25519_dalek::SigningKey::from_bytes(&[0xa7; 32]);
+        let mut multicodec = vec![0xed, 0x01];
+        multicodec.extend_from_slice(
+            agent_key
+                .verifying_key()
+                .as_bytes(),
+        );
+        let agent_did = format!("did:key:{}", multibase::encode(multibase::Base::Base58Btc, &multicodec));
+        let agent_jwk = json!({
+            "kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "kid": "gateway-jwt",
+            "x": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(agent_key.verifying_key().as_bytes()),
+        });
+        let authority = Arc::new(TwoSignerAuthority {
+            local,
+            agent_did: agent_did.clone(),
+            agent_jwk,
+            local_signs,
+        });
+        TwoSigners {
+            verifier: JwtBearerSubjectVerifier::new(
+                Arc::new(crate::jwt_bearer::JwtBearerVerifier::new(Arc::new(crate::jwt_bearer::JwksClient::new()))),
+                Arc::new(EmptyStrategies),
+                Arc::clone(&authority) as Arc<dyn crate::identity::authority::CredentialAuthority>,
+            ),
+            authority,
+            gateway_did,
+            agent_did,
+            agent_key,
+            _storage: storage,
+        }
+    }
+
+    fn claims_of(iss: &str) -> Value {
+        let now = now_secs();
+        json!({ "iss": iss, "sub": "user-1", "iat": now, "exp": now + 300 })
+    }
+
+    fn signed_by(
+        key: &ed25519_dalek::SigningKey,
+        kid: &str,
+        claims: &Value,
+    ) -> String {
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        let signing_input = format!(
+            "{}.{}",
+            b64(json!({ "alg": "EdDSA", "typ": "JWT", "kid": kid })
+                .to_string()
+                .as_bytes()),
+            b64(claims.to_string().as_bytes()),
+        );
+        let signature = ed25519_dalek::Signer::sign(key, signing_input.as_bytes());
+        format!("{signing_input}.{}", b64(&signature.to_bytes()))
+    }
+
+    fn assert_key_not_found(err: &StsError) {
+        assert!(matches!(err, StsError::InvalidGrant(reason) if reason.contains("Key not found")), "got {err:?}");
+    }
+
+    /// A token the gateway's own key signed, under its bare `key-1`, verifies as the gateway's,
+    /// whether the gateway DID is the current issuer or an earlier one.
+    #[tokio::test]
+    async fn a_token_the_gateway_key_signed_under_its_bare_kid_still_verifies() {
+        use crate::identity::authority::CredentialAuthority as _;
+        for local_signs in [true, false] {
+            let signers = two_signers(local_signs).await;
+            let token = signers
+                .authority
+                .sign_token(&claims_of(&signers.gateway_did))
+                .await
+                .expect("the gateway key signs");
+            assert_eq!(
+                jose_header_string(&token, "kid").as_deref(),
+                Some("key-1"),
+                "the gateway key's tokens carry its bare kid"
+            );
+            let verified = signers
+                .verifier
+                .verify_jwt(&token, None)
+                .await
+                .expect("the gateway key signs as the gateway DID");
+            assert!(verified.issued_here);
+        }
+    }
+
+    /// Another signer's key cannot sign as the gateway DID, whether that DID is the current
+    /// issuer or an earlier one: a trust agent key under its bare kid is not the gateway's key.
+    #[tokio::test]
+    async fn a_trust_agent_key_cannot_sign_as_the_gateway_did() {
+        for local_signs in [true, false] {
+            let signers = two_signers(local_signs).await;
+            let err = signers
+                .verifier
+                .verify_jwt(&signed_by(&signers.agent_key, "gateway-jwt", &claims_of(&signers.gateway_did)), None)
+                .await
+                .expect_err("the trust agent key is not a key of the gateway DID");
+            assert_key_not_found(&err);
+        }
+    }
+
+    /// A trust agent's token claims its key's own `did:key`, whether that key signs now or
+    /// signed earlier, and no other published key signs as that `did:key`.
+    #[tokio::test]
+    async fn a_did_key_token_verifies_only_under_the_key_it_names() {
+        use crate::identity::authority::CredentialAuthority as _;
+        for local_signs in [false, true] {
+            let signers = two_signers(local_signs).await;
+            let verified = signers
+                .verifier
+                .verify_jwt(&signed_by(&signers.agent_key, "gateway-jwt", &claims_of(&signers.agent_did)), None)
+                .await
+                .expect("the trust agent key signs as its own did:key");
+            assert!(verified.issued_here);
+
+            let token = signers
+                .authority
+                .sign_token(&claims_of(&signers.agent_did))
+                .await
+                .expect("the gateway key signs");
+            let err = signers
+                .verifier
+                .verify_jwt(&token, None)
+                .await
+                .expect_err("the gateway key is not the did:key's key");
+            assert_key_not_found(&err);
+        }
+    }
+
+    /// A `did:key` this gateway neither signs as nor signed as, such as a retired key's, is the
+    /// gateway's when it publishes that key, and then only that key verifies it.
+    #[tokio::test]
+    async fn a_did_key_of_a_published_key_verifies_only_under_that_key() {
+        let signers = two_signers(true).await;
+        let mut retired = signers
+            .authority
+            .agent_jwk
+            .clone();
+        retired["kid"] = json!("retired");
+        let other = ed25519_dalek::SigningKey::from_bytes(&[0x0c; 32]);
+        let other_jwk = json!({
+            "kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "kid": "key-1",
+            "x": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(other.verifying_key().as_bytes()),
+        });
+        let verifier = JwtBearerSubjectVerifier::new(
+            Arc::new(crate::jwt_bearer::JwtBearerVerifier::new(Arc::new(crate::jwt_bearer::JwksClient::new()))),
+            Arc::new(EmptyStrategies),
+            Arc::new(SurfaceKeysAuthority {
+                jwks: json!({ "keys": [retired, other_jwk] }),
+            }),
+        );
+        let verified = verifier
+            .verify_jwt(&signed_by(&signers.agent_key, "retired", &claims_of(&signers.agent_did)), None)
+            .await
+            .expect("a published key signs as its own did:key");
+        assert!(verified.issued_here);
+
+        let err = verifier
+            .verify_jwt(&signed_by(&other, "key-1", &claims_of(&signers.agent_did)), None)
+            .await
+            .expect_err("only the key the did:key names verifies it");
+        assert_key_not_found(&err);
+    }
+
+    /// An issuer that is this gateway's but has no published key is refused, never sent on to
+    /// the strategy store.
+    #[tokio::test]
+    async fn the_gateways_own_issuer_without_a_key_is_refused() {
+        let verifier = JwtBearerSubjectVerifier::new(
+            Arc::new(crate::jwt_bearer::JwtBearerVerifier::new(Arc::new(crate::jwt_bearer::JwksClient::new()))),
+            Arc::new(EmptyStrategies),
+            Arc::new(SurfaceKeysAuthority { jwks: json!({ "keys": [] }) }),
+        );
+        let key = ed25519_dalek::SigningKey::from_bytes(&[0x0d; 32]);
+        let err = verifier
+            .verify_jwt(&signed_by(&key, "key-1", &claims_of(GATEWAY_DID)), None)
+            .await
+            .expect_err("no key of the gateway DID");
+        assert_key_not_found(&err);
     }
 
     #[test]

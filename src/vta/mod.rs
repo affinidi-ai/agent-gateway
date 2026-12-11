@@ -269,7 +269,7 @@ pub async fn select_signing_backends(
                         .map(|k| (k.key_id.clone(), k.public_key.clone()))
                         .collect(),
                 )
-                .with_carried_over_jwks(carried_over_jwks)
+                .with_carried_over_jwks(local.issuer_did().await.ok(), carried_over_jwks)
                 .with_quota(quota::SignQuota::new(config.sign_quota_max, config.sign_quota_window_secs)),
         ),
         di_vc_issuer: Some(di_vc_issuer),

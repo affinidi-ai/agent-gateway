@@ -178,6 +178,8 @@ pub struct VtaCredentialAuthority {
     /// issuer key, kept in the JWKS while a deployment migrates surface by
     /// surface so previously locally-signed tokens do not stop verifying.
     carried_over_jwks: Vec<Value>,
+    /// The issuer DID the carried-over keys signed tokens as.
+    carried_over_did: Option<String>,
     /// The pinned key's public JWKS, resolved once from the VTA and cached so
     /// publishing it (`/oauth2/jwks.json`) is not a per-call VTA hop — and so
     /// **verification stays a local public-key operation**.
@@ -205,6 +207,7 @@ impl VtaCredentialAuthority {
             retiring_keys: Vec::new(),
             signing_key_public: None,
             carried_over_jwks: Vec::new(),
+            carried_over_did: None,
             jwks_cache: RwLock::new(None),
             public_key_cache: RwLock::new(None),
             audit,
@@ -238,13 +241,16 @@ impl VtaCredentialAuthority {
     }
 
     /// Keep `jwks` (another authority's **public** keys, typically the local
-    /// issuer's) in the published key set. This is what makes a surface-by-surface
-    /// migration safe: the old key still verifies while the new one signs.
+    /// issuer's) in the published key set, as keys of `did`, the issuer their
+    /// tokens claim. This is what makes a surface-by-surface migration safe: the
+    /// old key still verifies while the new one signs.
     #[must_use]
     pub fn with_carried_over_jwks(
         mut self,
+        did: Option<String>,
         jwks: Vec<Value>,
     ) -> Self {
+        self.carried_over_did = did;
         self.carried_over_jwks = jwks;
         self
     }
@@ -630,6 +636,37 @@ impl CredentialAuthority for VtaCredentialAuthority {
         let jwks = json!({ "keys": keys });
         *self.jwks_cache.write().await = Some(jwks.clone());
         Ok(jwks)
+    }
+
+    /// The carried-over keys for their own issuer; otherwise the active and
+    /// retiring keys whose own form names `did`, as each signs as its own
+    /// `did:key` or as the `did:webvh` its key id is a method of.
+    async fn issuer_jwks_of(
+        &self,
+        did: &str,
+    ) -> Result<Value> {
+        let jwks = self.issuer_jwks().await?;
+        let carried_over = self
+            .carried_over_did
+            .as_deref()
+            == Some(did);
+        let keys: Vec<&Value> = jwks
+            .get("keys")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|key| {
+                if self
+                    .carried_over_jwks
+                    .contains(key)
+                {
+                    carried_over
+                } else {
+                    crate::identity::authority::is_key_of(key, did)
+                }
+            })
+            .collect();
+        Ok(json!({ "keys": keys }))
     }
 
     async fn sign_token(
@@ -1256,7 +1293,7 @@ mod live_tests {
             json!({ "kty": "OKP", "crv": "Ed25519", "x": "bG9jYWw", "use": "sig", "alg": "EdDSA", "kid": "key-1" });
         let auth = VtaCredentialAuthority::new(client, "active-key".to_string(), None)
             .with_retiring_keys(vec![("retiring-key".to_string(), None)])
-            .with_carried_over_jwks(vec![local_jwk]);
+            .with_carried_over_jwks(Some("did:webvh:QmScid:gateway.example.com".to_string()), vec![local_jwk]);
 
         let jwks = auth
             .issuer_jwks()
@@ -1272,6 +1309,76 @@ mod live_tests {
         assert!(kids.contains(&"retiring-key"), "a retiring key keeps verifying: {kids:?}");
         assert!(kids.contains(&"key-1"), "the carried-over local key keeps verifying: {kids:?}");
         assert_eq!(kids.len(), 3, "exactly the three live keys: {kids:?}");
+    }
+
+    /// Each key belongs to the issuer its tokens claim: the active and retiring keys to their own
+    /// `did:key`, the carried-over local key to the gateway DID, and none to another DID.
+    #[tokio::test]
+    async fn each_published_key_belongs_only_to_the_issuer_it_signs_as() {
+        let signing = Arc::new(SigningKey::from_bytes(&[23u8; 32]));
+        let retiring = SigningKey::from_bytes(&[24u8; 32]);
+        let (base, _vta) = spawn(Arc::clone(&signing)).await;
+        let did_key = |key: &SigningKey| {
+            let mut bytes = vec![0xed, 0x01];
+            bytes.extend_from_slice(key.verifying_key().as_bytes());
+            multibase::encode(multibase::Base::Base58Btc, &bytes)
+        };
+        let gateway_did = "did:webvh:QmScid:gateway.example.com";
+        let local_jwk =
+            json!({ "kty": "OKP", "crv": "Ed25519", "x": "bG9jYWw", "use": "sig", "alg": "EdDSA", "kid": "key-1" });
+        let auth = authority(&base, "active-key")
+            .with_retiring_keys(vec![("retiring-key".to_string(), Some(did_key(&retiring)))])
+            .with_carried_over_jwks(Some(gateway_did.to_string()), vec![local_jwk]);
+        let kids_of = |jwks: Value| -> Vec<String> {
+            jwks["keys"]
+                .as_array()
+                .expect("keys array")
+                .iter()
+                .filter_map(|k| {
+                    k["kid"]
+                        .as_str()
+                        .map(str::to_string)
+                })
+                .collect()
+        };
+
+        let active_did = auth
+            .issuer_did()
+            .await
+            .expect("issuer did");
+        assert_eq!(
+            kids_of(
+                auth.issuer_jwks_of(&active_did)
+                    .await
+                    .expect("active")
+            ),
+            ["active-key"]
+        );
+        let retiring_did = format!("did:key:{}", did_key(&retiring));
+        assert_eq!(
+            kids_of(
+                auth.issuer_jwks_of(&retiring_did)
+                    .await
+                    .expect("retiring")
+            ),
+            ["retiring-key"]
+        );
+        assert_eq!(
+            kids_of(
+                auth.issuer_jwks_of(gateway_did)
+                    .await
+                    .expect("carried over")
+            ),
+            ["key-1"]
+        );
+        assert!(
+            kids_of(
+                auth.issuer_jwks_of("did:webvh:QmOther:gateway.example.com")
+                    .await
+                    .expect("other")
+            )
+            .is_empty()
+        );
     }
 
     #[tokio::test]

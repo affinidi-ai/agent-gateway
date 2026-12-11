@@ -39,6 +39,15 @@ pub trait CredentialAuthority: Send + Sync {
         Vec::new()
     }
 
+    /// The keys of [`Self::issuer_jwks`] a token claiming `did` may be signed with. By
+    /// default those whose own form names `did` ([`is_key_of`]).
+    async fn issuer_jwks_of(
+        &self,
+        did: &str,
+    ) -> Result<Value> {
+        Ok(keys_of(&self.issuer_jwks().await?, did))
+    }
+
     /// Sign `claims` into a compact JWS (JWT) with the issuer key.
     async fn sign_token(
         &self,
@@ -82,6 +91,18 @@ impl CredentialAuthority for LocalCredentialAuthority {
             .await
     }
 
+    /// Every key for the gateway DID: the gateway's tokens carry the bare `kid` of its key.
+    async fn issuer_jwks_of(
+        &self,
+        did: &str,
+    ) -> Result<Value> {
+        let jwks = self.issuer_jwks().await?;
+        if self.issuer_did().await? == did {
+            return Ok(jwks);
+        }
+        Ok(keys_of(&jwks, did))
+    }
+
     async fn sign_token(
         &self,
         claims: &Value,
@@ -100,6 +121,64 @@ impl CredentialAuthority for LocalCredentialAuthority {
             .sign_jwt_with_gateway_key_typ(claims, typ)
             .await
     }
+}
+
+/// The keys of `jwks` that [`is_key_of`] `did`, as a JWKS.
+pub fn keys_of(
+    jwks: &Value,
+    did: &str,
+) -> Value {
+    let keys: Vec<&Value> = jwks
+        .get("keys")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|key| is_key_of(key, did))
+        .collect();
+    serde_json::json!({ "keys": keys })
+}
+
+/// Whether the key itself names `did`: it is the Ed25519 key a `did:key` is, or its `kid`
+/// is a verification method of a `did:webvh`.
+pub fn is_key_of(
+    jwk: &Value,
+    did: &str,
+) -> bool {
+    use base64::Engine;
+    if let Some(multibase_key) = did.strip_prefix("did:key:") {
+        let Ok((_base, bytes)) = multibase::decode(multibase_key) else {
+            return false;
+        };
+        return bytes.len() == 34
+            && bytes[..2] == [0xed, 0x01]
+            && jwk
+                .get("crv")
+                .and_then(Value::as_str)
+                == Some("Ed25519")
+            && jwk
+                .get("x")
+                .and_then(Value::as_str)
+                == Some(
+                    base64::engine::general_purpose::URL_SAFE_NO_PAD
+                        .encode(&bytes[2..])
+                        .as_str(),
+                );
+    }
+    did.starts_with("did:webvh:")
+        && jwk
+            .get("kid")
+            .and_then(Value::as_str)
+            .is_some_and(|kid| is_method_of(kid, did))
+}
+
+/// Whether `kid` names a verification method of `did`: `{did}#` and a non-empty fragment.
+pub fn is_method_of(
+    kid: &str,
+    did: &str,
+) -> bool {
+    kid.strip_prefix(did)
+        .and_then(|rest| rest.strip_prefix('#'))
+        .is_some_and(|fragment| !fragment.is_empty())
 }
 
 #[cfg(test)]
@@ -156,6 +235,70 @@ mod tests {
         let key = &via_port["keys"][0];
         assert!(key.get("d").is_none(), "public JWKS must not contain private 'd'");
         assert_eq!(key["use"], json!("sig"));
+    }
+
+    /// The gateway's key, published under its bare `kid`, signs as the gateway DID and as no other.
+    #[tokio::test]
+    async fn the_local_keys_belong_to_the_gateway_did_only() {
+        let (authority, _issuer, _tmp) = local_authority().await;
+        let did = authority
+            .issuer_did()
+            .await
+            .expect("issuer did");
+        let all = authority
+            .issuer_jwks()
+            .await
+            .expect("jwks");
+        assert_eq!(all["keys"][0]["kid"], "key-1");
+        assert_eq!(
+            authority
+                .issuer_jwks_of(&did)
+                .await
+                .expect("own keys"),
+            all
+        );
+        let other = authority
+            .issuer_jwks_of("did:webvh:QmOther:gateway.example.com")
+            .await
+            .expect("other keys");
+        assert_eq!(other, json!({ "keys": [] }));
+    }
+
+    #[test]
+    fn a_key_is_a_did_keys_only_when_it_is_that_key() {
+        let x_bytes = [7u8; 32];
+        let mut prefixed = vec![0xed, 0x01];
+        prefixed.extend_from_slice(&x_bytes);
+        let did = format!("did:key:{}", multibase::encode(multibase::Base::Base58Btc, &prefixed));
+        let x = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(x_bytes);
+
+        assert!(is_key_of(&json!({ "kty": "OKP", "crv": "Ed25519", "x": x, "kid": "k" }), &did));
+        assert!(!is_key_of(&json!({ "kty": "OKP", "crv": "Ed25519", "x": "AAAA", "kid": "k" }), &did));
+        assert!(!is_key_of(&json!({ "kty": "OKP", "crv": "X25519", "x": x }), &did));
+        assert!(!is_key_of(&json!({ "crv": "Ed25519", "x": x, "kid": format!("{did}#k") }), "did:web:example.com"));
+        assert!(!is_key_of(&json!({ "crv": "Ed25519", "x": x }), "did:key:not-multibase!"));
+    }
+
+    #[test]
+    fn a_key_is_a_did_webvh_key_only_under_one_of_its_methods() {
+        let did = "did:webvh:QmScid:gateway.example.com:orders";
+        let method = json!({ "kty": "AKP", "alg": "ML-DSA-87", "pub": "AA", "kid": format!("{did}#key-0") });
+        assert!(is_key_of(&method, did));
+        assert!(!is_key_of(&method, "did:webvh:QmScid:gateway.example.com"), "a prefix DID is not its DID");
+        assert!(!is_key_of(&method, "did:webvh:QmOther:gateway.example.com:orders"));
+        assert!(!is_key_of(&json!({ "kty": "AKP", "kid": format!("{did}#") }), did), "no fragment, no method");
+        assert!(!is_key_of(&json!({ "kty": "OKP", "kid": "key-1" }), did), "a bare kid names no DID");
+        assert_eq!(keys_of(&json!({ "keys": [method.clone(), { "kid": "key-1" }] }), did), json!({ "keys": [method] }));
+    }
+
+    #[test]
+    fn a_kid_is_a_method_of_a_did_only_with_a_fragment() {
+        let did = "did:webvh:QmScid:gateway.example.com:a";
+        assert!(is_method_of(&format!("{did}#key-0"), did));
+        assert!(!is_method_of(&format!("{did}#"), did));
+        assert!(!is_method_of(did, did));
+        assert!(!is_method_of(&format!("{did}:b#key-0"), did));
+        assert!(!is_method_of("did:webvh:QmScid:gateway.example.com:b#key-0", did));
     }
 
     #[tokio::test]

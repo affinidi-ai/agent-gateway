@@ -1840,6 +1840,15 @@ fn jwks_keys(jwks: &serde_json::Value) -> Vec<serde_json::Value> {
         .unwrap_or_default()
 }
 
+fn keys_of_did(
+    keys: Vec<serde_json::Value>,
+    did: &str,
+) -> Vec<serde_json::Value> {
+    keys.into_iter()
+        .filter(|key| crate::identity::authority::is_key_of(key, did))
+        .collect()
+}
+
 /// Appends each of `more` that `keys` does not already hold.
 fn merge_keys(
     keys: &mut Vec<serde_json::Value>,
@@ -1891,6 +1900,48 @@ impl CredentialAuthority for ApplianceAuthority {
             merge_keys(&mut keys, signer.keys);
         }
         merge_keys(&mut keys, self.built_in_keys().await);
+        match failed {
+            Some(e) if keys.is_empty() => Err(e),
+            _ => Ok(serde_json::json!({ "keys": keys })),
+        }
+    }
+
+    /// The keys of `did` among those [`Self::issuer_jwks`] publishes: as the
+    /// current and built-in signers attribute them, and of the earlier ones'
+    /// those whose own form names `did`.
+    async fn issuer_jwks_of(
+        &self,
+        did: &str,
+    ) -> anyhow::Result<serde_json::Value> {
+        let current = match self.current().await {
+            Ok(current) => current
+                .issuer_jwks_of(did)
+                .await
+                .map(|jwks| jwks_keys(&jwks)),
+            Err(e) => Err(e),
+        };
+        let (mut keys, failed) = match current {
+            Ok(keys) => (keys, None),
+            Err(e) => {
+                let earlier = self
+                    .last_signer()
+                    .await
+                    .map(|last| last.keys)
+                    .unwrap_or_default();
+                (keys_of_did(earlier, did), Some(e))
+            }
+        };
+        for signer in self.live_signers().await {
+            merge_keys(&mut keys, keys_of_did(signer.keys, did));
+        }
+        for authority in self.built_in_signers().await {
+            if let Ok(jwks) = authority
+                .issuer_jwks_of(did)
+                .await
+            {
+                merge_keys(&mut keys, jwks_keys(&jwks));
+            }
+        }
         match failed {
             Some(e) if keys.is_empty() => Err(e),
             _ => Ok(serde_json::json!({ "keys": keys })),
@@ -3528,6 +3579,58 @@ mod tests {
             ),
             vec!["b-1", "a-1"],
             "the signing key first, then the earlier signer's and the gateway's own"
+        );
+    }
+
+    /// A DID's keys are the current signer's own for its DID and, of an earlier
+    /// signer's, those whose form names the DID: a key with a bare kid that an
+    /// earlier signer published names no DID, and no signer's key is another DID's.
+    #[tokio::test]
+    async fn the_keys_of_an_issuer_are_only_the_keys_it_signs_with() {
+        let default = Arc::new(SwitchableDefault(std::sync::Mutex::new(default_signing_with("key-a"))));
+        let dir = directory_with(None);
+        for (key_id, authority) in [
+            ("key-a", StubAuthority::new("did:webvh:a", vec!["did:webvh:a#key-0", "gateway-jwt"])),
+            ("key-b", StubAuthority::new("did:webvh:b", vec!["did:webvh:b#key-0"])),
+        ] {
+            dir.cache
+                .write()
+                .await
+                .insert(vta_jwt_ref(key_id), authority as Arc<dyn CredentialAuthority>);
+        }
+        let authority = ApplianceAuthority::new(Arc::new(
+            dir.with_appliance_default(Arc::clone(&default) as Arc<dyn ApplianceSigningDefault>),
+        ));
+        authority
+            .sign_token(&serde_json::json!({ "sub": "u" }))
+            .await
+            .unwrap();
+        *default.0.lock().unwrap() = default_signing_with("key-b");
+
+        let keys_of = async |did: &str| {
+            kids(
+                &authority
+                    .issuer_jwks_of(did)
+                    .await
+                    .unwrap(),
+            )
+        };
+        assert_eq!(keys_of("did:webvh:b").await, ["did:webvh:b#key-0"], "the current signer's");
+        assert_eq!(keys_of("did:webvh:a").await, ["did:webvh:a#key-0"], "the earlier signer's own method");
+        assert!(
+            keys_of("did:webvh:other")
+                .await
+                .is_empty()
+        );
+        assert_eq!(
+            kids(
+                &authority
+                    .issuer_jwks()
+                    .await
+                    .unwrap()
+            ),
+            ["did:webvh:b#key-0", "did:webvh:a#key-0", "gateway-jwt"],
+            "every key stays published"
         );
     }
 

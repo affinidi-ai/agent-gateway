@@ -217,4 +217,12 @@ changes:
         credentials. A gateway creating its identity now mints and publishes the key only
         with did.signing_key_algorithm = mldsa87. An existing gateway keeps the keys it has
         published, so what it already signed still verifies.
+    - timestamp: '2026-12-11T21:00:00Z'
+      title: Verify a token the gateway issued only under a key of the issuer it claims
+      description: >-
+        A token claiming the gateway's DID, an earlier issuer DID of the gateway or a did:key
+        whose key the gateway publishes was checked against every published key, so one
+        signer's key, such as a trust agent's, could sign as another signer's DID or as the
+        gateway. It now verifies only under the keys of the issuer it claims and is refused
+        with invalid_grant otherwise. Tokens already issued keep verifying.
   breaking: []
