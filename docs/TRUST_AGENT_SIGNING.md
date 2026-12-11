@@ -167,11 +167,10 @@ peer that should accept it, add the context's DID to that connection with
 ### ML-DSA-87 token keys
 
 A token key's type decides the algorithm of every token it signs (RFC 9964): an Ed25519 key signs
-`EdDSA`, an ML-DSA-87 key (`mldsa87`) signs `ML-DSA-87`. ML-DSA-87 tokens follow the same
-setting as the control key, `control_key_algorithm` (see
-[Control key algorithm](#control-key-algorithm)): a connection, or the `[vta]` block, whose control
-key is ML-DSA-87 signs tokens with an ML-DSA-87 key it names; one whose control key is Ed25519
-refuses such a key (it neither signs with it nor publishes it) and keeps every token `EdDSA`.
+`EdDSA`, an ML-DSA-87 key (`mldsa87`) signs `ML-DSA-87`. Naming an ML-DSA-87 key as the signing
+key (`signing_key_id`, a `signing` block or **Rotate**) is the opt-in. It does not depend on the
+control key: a connection, or the `[vta]` block on a `did:key`, whose control key is Ed25519 signs
+with and publishes an ML-DSA-87 key it names, as one with an ML-DSA-87 control key does.
 
 An ML-DSA-87 `did:key` is about 3.5 KB, so the issuer would not fit a token. An ML-DSA-87 token key
 must therefore be a verification method of a `did:webvh`, which is how the trust agent names such

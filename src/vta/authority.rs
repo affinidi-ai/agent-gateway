@@ -259,28 +259,14 @@ impl VtaCredentialAuthority {
         self
     }
 
-    /// The signing key's public half, refused when it is ML-DSA-87 and the
-    /// connection was not set up for ML-DSA-87: its control key, the one
-    /// `control_key_algorithm` chose, is not ML-DSA-87. EdDSA stays the
-    /// algorithm of every token until an operator opts in.
+    /// The signing key's public half. Its own type picks the token algorithm:
+    /// naming an ML-DSA-87 key in `signing_key_id` is the opt-in, whatever
+    /// the control key is.
     fn token_key(
         &self,
         public_key_mb: &str,
     ) -> Result<TokenKey, VtaError> {
-        let key = TokenKey::from_multibase(public_key_mb)?;
-        if matches!(key, TokenKey::MlDsa87(_))
-            && self
-                .client
-                .control_key_algorithm()
-                != crate::config::vta::ControlKeyAlgorithm::MlDsa87
-        {
-            return Err(VtaError::Config(format!(
-                "signing key `{}` is ML-DSA-87, but this trust agent connection's control_key_algorithm is not \
-                 \"mldsa87\"; ML-DSA-87 tokens are issued only after opting in with it",
-                self.signing_key_id
-            )));
-        }
-        Ok(key)
+        TokenKey::from_multibase(public_key_mb)
     }
 
     /// The signing key's multibase public key (`z6Mk…` for Ed25519): the
@@ -1572,47 +1558,26 @@ mod ml_dsa_87_tests {
     }
 
     #[tokio::test]
-    async fn test_an_ml_dsa_87_token_key_is_used_only_after_opting_in_with_control_key_algorithm() {
+    async fn test_an_ml_dsa_87_signing_key_is_used_and_published_whatever_the_control_key() {
         use crate::identity::authority::CredentialAuthority;
         use crate::vta::control_key::ControlKey;
 
-        let opted_in = authority_with_control_key(ControlKey::ml_dsa_87_from_seeds([1u8; 32], [2u8; 32]));
-        assert_eq!(
-            opted_in
-                .issuer_did()
-                .await
-                .expect("an issuer"),
-            DID
-        );
-        let jwks = opted_in
-            .issuer_jwks()
-            .await
-            .expect("a key set");
-        assert_eq!(jwks["keys"][0]["kty"], "AKP");
-
-        let not_opted_in = authority_with_control_key(ControlKey::from_seed([1u8; 32]));
-        let refused = not_opted_in
-            .issuer_did()
-            .await
-            .expect_err("no ML-DSA-87 issuer without opting in");
-        match refused.downcast_ref::<VtaError>() {
-            Some(VtaError::Config(detail)) => assert!(detail.contains("control_key_algorithm"), "{detail}"),
-            other => panic!("Expected a configuration refusal, got {other:?}"),
-        }
-        assert!(
-            not_opted_in
+        for control in [ControlKey::from_seed([1u8; 32]), ControlKey::ml_dsa_87_from_seeds([1u8; 32], [2u8; 32])] {
+            let authority = authority_with_control_key(control);
+            assert_eq!(
+                authority
+                    .issuer_did()
+                    .await
+                    .expect("an issuer"),
+                DID
+            );
+            let jwks = authority
                 .issuer_jwks()
                 .await
-                .is_err(),
-            "nor an ML-DSA-87 key published"
-        );
-        assert!(
-            not_opted_in
-                .sign_token(&json!({ "sub": "a" }))
-                .await
-                .is_err(),
-            "nor a token signed, before the trust agent is asked"
-        );
+                .expect("a key set");
+            assert_eq!(jwks["keys"][0]["kty"], "AKP");
+            assert_eq!(jwks["keys"][0]["alg"], "ML-DSA-87");
+        }
     }
 
     #[test]

@@ -257,6 +257,14 @@ fn verify_ml_dsa_87(
     Ok(claims)
 }
 
+/// A NumericDate (RFC 7519 section 2): seconds since the epoch, which may
+/// have a fraction.
+fn numeric_date(value: &Value) -> Option<f64> {
+    value
+        .as_f64()
+        .filter(|seconds| seconds.is_finite())
+}
+
 /// `exp` (required), `nbf`, `iss` (required, equal to `expected_issuer`) and,
 /// with a non-empty `audiences`, `aud` (required, one of them).
 fn check_registered_claims(
@@ -267,15 +275,15 @@ fn check_registered_claims(
 ) -> JwtBearerResult<()> {
     let exp = claims
         .get("exp")
-        .and_then(Value::as_i64)
+        .and_then(numeric_date)
         .ok_or_else(|| JwtBearerError::InvalidToken("JWT verification failed: missing or invalid exp".to_string()))?;
-    if exp < now.saturating_sub(CLOCK_LEEWAY_SECS) {
+    if exp < now.saturating_sub(CLOCK_LEEWAY_SECS) as f64 {
         return Err(JwtBearerError::ExpiredToken);
     }
     match claims.get("nbf") {
         None => {}
-        Some(nbf) => match nbf.as_i64() {
-            Some(nbf) if nbf <= now.saturating_add(CLOCK_LEEWAY_SECS) => {}
+        Some(nbf) => match numeric_date(nbf) {
+            Some(nbf) if nbf <= now.saturating_add(CLOCK_LEEWAY_SECS) as f64 => {}
             Some(_) => return Err(JwtBearerError::InvalidToken("JWT is not valid yet (nbf)".to_string())),
             None => return Err(JwtBearerError::InvalidToken("JWT verification failed: invalid nbf".to_string())),
         },
@@ -1036,6 +1044,31 @@ BNGV7kU9kiKxYO6H5k+Yb+kp
     }
 
     // ── ML-DSA-87 ─────────────────────────────────────────────────────────────
+
+    #[test]
+    fn registered_claims_accept_fractional_numeric_dates_within_the_leeway() {
+        let now = 1_800_000_000;
+        let claims = |exp: Value, nbf: Value| serde_json::json!({"iss": "i", "exp": exp, "nbf": nbf});
+        assert!(
+            check_registered_claims(&claims(json!(now as f64 + 0.5), json!(now as f64 - 0.5)), "i", None, now).is_ok()
+        );
+        assert!(
+            check_registered_claims(&claims(json!((now - 59) as f64 - 0.5), json!(now as f64 + 59.5)), "i", None, now)
+                .is_ok()
+        );
+        assert!(matches!(
+            check_registered_claims(&claims(json!((now - 60) as f64 - 0.5), json!(now)), "i", None, now),
+            Err(JwtBearerError::ExpiredToken)
+        ));
+        assert!(matches!(
+            check_registered_claims(&claims(json!(now + 600), json!(now as f64 + 60.5)), "i", None, now),
+            Err(JwtBearerError::InvalidToken(_))
+        ));
+        assert!(matches!(
+            check_registered_claims(&claims(json!("soon"), json!(now)), "i", None, now),
+            Err(JwtBearerError::InvalidToken(_))
+        ));
+    }
 
     const ML_DSA_ISSUER: &str = "did:webvh:QmScid:gateway.example.com:issuer";
 
