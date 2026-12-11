@@ -1749,10 +1749,8 @@ const SurfaceDetailPage: React.FC = () => {
     busy: saving || deleting,
     signature: currentSignature,
     hasChanges: hasChangesToKeep,
-    capture: () =>
-      hasPendingTargetAuth(builder.state.nodes)
-        ? ''
-        : withConfigText(captureSnapshot(), jsonOverride),
+    capture: () => withConfigText(captureSnapshot(), jsonOverride),
+    holdBack: hasPendingTargetAuth(builder.state.nodes),
     restore: snapshot => {
       applyRef.current(snapshot);
       setJsonOverride(configTextOf(snapshot));
@@ -2018,7 +2016,7 @@ const SurfaceDetailPage: React.FC = () => {
               name={name || surface.name}
               state={surfaceState(surface)}
               changeCount={changeCount}
-              kept={draft.hasDraft}
+              kept={draft.hasDraft && draft.kept}
               busy={saving || deleting}
               onDiscard={changeCount > 0 && !draftBannerShown ? toggleDiscard : undefined}
               save={

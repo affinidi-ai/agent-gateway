@@ -1083,10 +1083,12 @@ version until the draft is saved.
   and never throws when the browser refuses storage. A draft also keeps the Config view's text
   while it does not parse (`withConfigText`, `configTextOf`), and reopening puts it back.
   While a Managed Agent or Transit Point has Target authentication on with no secret or provider
-  picked (`hasPendingTargetAuth`, `elements/targetAuthPending.ts`), the editors keep no new
-  draft and the earlier one stays: a draft is built from the payload, which carries no
-  Target authentication for that element, so reopening it would show Target authentication off
-  and Save would remove a stored one.
+  picked (`hasPendingTargetAuth`, `elements/targetAuthPending.ts`, passed to the hook as
+  `holdBack`), the editors keep no new draft and the earlier one stays: a draft is built from
+  the payload, which carries no Target authentication for that element, so reopening it would
+  show Target authentication off and Save would remove a stored one. Meanwhile the changes count
+  as not kept, as when the browser refuses the draft, and once a secret or provider is picked or
+  Target authentication is turned off, the changes made meanwhile are kept.
   `savedSurfaceFingerprint` fingerprints a saved surface without what the gateway reports
   without a save, so it changes only when someone saves.
 - **Owner.** `App.tsx` reads `user_id` from `/api/auth/check` on every check, also after a
@@ -1123,8 +1125,8 @@ version until the draft is saved.
     (`surface-draft-discard-confirm`), then delete the draft and read the saved surface again from
     the gateway. The question's text waits for the designer's wording.
   - Back (`surface-back-button`) leaves without a question and keeps the draft. The page shows no "Leave site?" dialog
-    and no Undo toast, unless the browser refuses the draft or nobody is signed in with an id:
-    then closing the tab asks first, and Back with changes asks the same Discard question
+    and no Undo toast, unless the browser refuses the draft, nobody is signed in with an id, or
+    Target authentication waits for a secret or provider: then closing the tab asks first, and Back with changes asks the same Discard question
     (`surface-draft-discard-confirm`), leaving only on **Discard**, as the changes are kept
     nowhere else. No banner says so; its wording waits for the designer.
   - The page stays mounted when the route moves to another surface; each surface keeps its own
@@ -1140,7 +1142,7 @@ version until the draft is saved.
     the picker.
   - The draft keeps every change until the surface is created, which deletes it, even when the
     changes are undone. A failed create keeps it. Back leaves without a question or Undo toast;
-    while the browser keeps none of the changes, Back asks the Discard question
+    while the changes are not kept (the cases above), Back asks the Discard question
     (`add-surface-discard-confirm`) first.
   - No banner shows on reopening: the banner speaks of a last saved version, which a new surface
     does not have.
@@ -1159,7 +1161,8 @@ version until the draft is saved.
     surface while it differs from the saved one, then "Kept in this browser only"
     (`surface-editor-kept`) while a draft is kept. A new surface shows only "Kept in this browser
     only" once its draft starts, no count, as on the Surfaces list. "Kept in this browser only"
-    does not show while the browser refuses the draft or nobody is signed in with an id.
+    does not show while the changes are not kept: the browser refuses the draft, nobody is
+    signed in with an id, or Target authentication waits for a secret or provider.
   - **Discard changes** (`surface-editor-discard-button`) while there is something to discard,
     then **Save and apply** (`surface-save-button` or `add-surface-create-button`, `btn-primary`
     with `fa-save`, a spinner while saving), shown with `surfaces.edit`. Its title is the reason

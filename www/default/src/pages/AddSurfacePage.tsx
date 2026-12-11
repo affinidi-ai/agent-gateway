@@ -603,12 +603,8 @@ const AddSurfacePage: React.FC = () => {
     signature: currentSignature,
     hasChanges,
     capture: () =>
-      hasPendingTargetAuth(builder.state.nodes)
-        ? ''
-        : withConfigText(
-            JSON.stringify({ payload: buildSurfacePayload(), customName }),
-            jsonOverride
-          ),
+      withConfigText(JSON.stringify({ payload: buildSurfacePayload(), customName }), jsonOverride),
+    holdBack: hasPendingTargetAuth(builder.state.nodes),
     restore: snapshot => {
       try {
         const kept = JSON.parse(snapshot) as {
@@ -978,7 +974,7 @@ const AddSurfacePage: React.FC = () => {
             name={name}
             state={surfaceState(null)}
             changeCount={0}
-            kept={draft.hasDraft}
+            kept={draft.hasDraft && draft.kept}
             busy={saving}
             onDiscard={
               draft.hasDraft

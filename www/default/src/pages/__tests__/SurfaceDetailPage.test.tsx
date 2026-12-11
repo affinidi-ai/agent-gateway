@@ -114,6 +114,17 @@ function MockSurfaceFormShell(props: any) {
       >
         Clear the Target authentication secret
       </button>
+      <button
+        onClick={() => {
+          const target = props.builder.state.nodes.find((n: any) => n.id === 'target');
+          props.builder.handleNodeUpdate('target', {
+            ...target.config,
+            target_auth_enabled: false,
+          });
+        }}
+      >
+        Turn off Target authentication
+      </button>
       <output data-testid="config-text">{props.jsonOverride ?? ''}</output>
       <output data-testid="access-point-route-suffix">
         {String(accessPoint()?.config?.route_suffix)}
@@ -1217,7 +1228,7 @@ describe('SurfaceDetailPage drafts', () => {
     expect(localStorage.getItem(key)).toBeNull();
   });
 
-  it('keeps no new draft while Target authentication has no secret picked, so the stored one stays', async () => {
+  const serveSurfaceWithTargetAuth = () =>
     (apiClient.getSurface as jest.Mock).mockImplementation(async (id: string) => ({
       ...surface,
       surface_id: id,
@@ -1235,15 +1246,49 @@ describe('SurfaceDetailPage drafts', () => {
         },
       },
     }));
+
+  const keptTargetAuth = () => JSON.parse(readDraft('user-1', 's1')!.snapshot).payload.target.auth;
+
+  it('keeps no new draft while Target authentication has no secret picked, so the stored one stays', async () => {
+    serveSurfaceWithTargetAuth();
     renderDraftPage();
     await editAndKeep();
     const kept = readDraft('user-1', 's1')!;
-    expect(JSON.parse(kept.snapshot).payload.target.auth).toBeDefined();
+    expect(keptTargetAuth()).toBeDefined();
 
     fireEvent.click(screen.getByText('Clear the Target authentication secret'));
     await act(() => new Promise<void>(resolve => setTimeout(resolve, 0)));
 
     expect(readDraft('user-1', 's1')).toEqual(kept);
+  });
+
+  it('counts the changes as not kept while Target authentication has no secret picked', async () => {
+    serveSurfaceWithTargetAuth();
+    renderDraftPage();
+    await editAndKeep();
+    expect(screen.getByTestId('surface-editor-kept')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByText('Clear the Target authentication secret'));
+
+    await waitFor(() => expect(screen.queryByTestId('surface-editor-kept')).toBeNull());
+    expect(leavePrompted()).toBe(true);
+    fireEvent.click(screen.getByTitle('Back to surfaces'));
+    expect(await screen.findByTestId('surface-draft-discard-confirm')).toBeInTheDocument();
+    expect(screen.queryByTestId('surfaces-list')).toBeNull();
+  });
+
+  it('keeps the changes made meanwhile once Target authentication is turned off', async () => {
+    serveSurfaceWithTargetAuth();
+    renderDraftPage();
+    await editAndKeep();
+    fireEvent.click(screen.getByText('Clear the Target authentication secret'));
+    await waitFor(() => expect(screen.queryByTestId('surface-editor-kept')).toBeNull());
+
+    fireEvent.click(screen.getByText('Turn off Target authentication'));
+
+    await waitFor(() => expect(keptTargetAuth()).toBeUndefined());
+    expect(screen.getByTestId('surface-editor-kept')).toBeInTheDocument();
+    expect(leavePrompted()).toBe(false);
   });
 
   it('keeps the Config view text that does not parse yet with the draft', async () => {

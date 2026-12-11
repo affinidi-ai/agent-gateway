@@ -28,6 +28,11 @@ export interface UseSurfaceDraftOptions {
   hasChanges: () => boolean;
   /** The editor state as a snapshot to keep. */
   capture: () => string;
+  /**
+   * True while the editor holds a setting a draft cannot carry yet. No new draft is kept, the
+   * earlier one stays, and the changes count as not kept until it ends.
+   */
+  holdBack?: boolean;
   /** Puts a kept snapshot back into the editor. */
   restore: (snapshot: string) => void;
   name: string;
@@ -44,7 +49,7 @@ export interface UseSurfaceDraftResult {
   changedSinceStart: boolean;
   /** Fingerprint of the saved surface the kept draft started on; null without one. */
   startedOn: () => string | null;
-  /** False when this browser cannot keep the changes, so leaving the page loses them. */
+  /** False when the changes are not kept (refused by the browser, or `holdBack`), so leaving loses them. */
   kept: boolean;
   /** True while a draft of the surface is kept in this browser. */
   hasDraft: boolean;
@@ -64,12 +69,13 @@ export interface UseSurfaceDraftResult {
  * draft, which then keeps every change until the surface is created or the draft is discarded,
  * even when the changes are undone.
  *
- * When the browser refuses the draft, `kept` turns false and closing the tab asks first, as the
- * changes are kept nowhere else.
+ * When the browser refuses the draft, or while `holdBack` is set, `kept` is false and closing the
+ * tab asks first, as the changes are kept nowhere else.
  */
 export function useSurfaceDraft(options: UseSurfaceDraftOptions): UseSurfaceDraftResult {
   const { owner, surfaceId, saved, loading, busy, signature } = options;
   const isNew = options.isNew === true;
+  const holdBack = options.holdBack === true;
   const latest = useRef(options);
   latest.current = options;
 
@@ -155,7 +161,7 @@ export function useSurfaceDraft(options: UseSurfaceDraftOptions): UseSurfaceDraf
       forget();
       return;
     }
-    if (owner === null || signature === keptSignatureRef.current) return;
+    if (owner === null || holdBack || signature === keptSignatureRef.current) return;
     const snapshot = current.capture();
     if (!snapshot) return;
     if (startedOnRef.current === null && current.saved) {
@@ -174,9 +180,9 @@ export function useSurfaceDraft(options: UseSurfaceDraftOptions): UseSurfaceDraf
     setWriteFailed(!written);
     setStoredFor(written ? surfaceId : null);
     if (written) current.onKept?.();
-  }, [isNew, owner, surfaceId, signature, loading, busy, settled, forget]);
+  }, [isNew, owner, surfaceId, signature, loading, busy, settled, holdBack, forget]);
 
-  const kept = owner !== null && !writeFailed;
+  const kept = owner !== null && !writeFailed && !holdBack;
 
   // Changes kept nowhere: closing the tab asks first, as before drafts.
   useEffect(() => {

@@ -99,6 +99,14 @@ function MockSurfaceFormShell(props: any) {
       >
         Set target
       </button>
+      <button
+        onClick={() => {
+          const target = props.builder.state.nodes.find((n: any) => n.id === 'target');
+          props.builder.handleNodeUpdate('target', { ...target.config, target_auth_enabled: true });
+        }}
+      >
+        Turn on Target authentication
+      </button>
       <button onClick={() => props.setJsonOverride('{ "name": ')}>Type unfinished config</button>
       <output data-testid="config-text">{props.jsonOverride ?? ''}</output>
       <output data-testid="access-point-notice">{props.accessPointNotice ?? ''}</output>
@@ -626,6 +634,21 @@ describe('AddSurfacePage drafts', () => {
     fireEvent.click(await screen.findByTestId('add-surface-discard-confirm-confirm'));
 
     expect(await screen.findByTestId('surfaces-list')).toBeInTheDocument();
+  });
+
+  it('asks before Back while Target authentication has no secret picked, and keeps no draft', async () => {
+    renderDraftPage();
+    await routeSeeded();
+    fireEvent.click(screen.getByText('Turn on Target authentication'));
+    editDescription();
+    await waitFor(() => expect(isDirty()).toBe(true));
+
+    fireEvent.click(screen.getByTestId('add-surface-back-button'));
+
+    expect(await screen.findByTestId('add-surface-discard-confirm')).toBeInTheDocument();
+    expect(screen.queryByTestId('surfaces-list')).toBeNull();
+    expect(screen.queryByTestId('surface-editor-kept')).toBeNull();
+    expect(listDrafts('user-1')).toEqual([]);
   });
 
   it('keeps the Config view text that does not parse yet with the draft', async () => {
