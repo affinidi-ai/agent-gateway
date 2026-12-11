@@ -69,6 +69,9 @@ pub struct ControlKeyStatus {
     /// Whether a rotation to ML-DSA-87 can be attempted now. Derived when the
     /// status is read; never stored.
     pub pqc_rotation_available: bool,
+    /// Whether the published `did:webvh` log has used 75% of what a resolver
+    /// fetches. Derived when the status is read; never stored.
+    pub did_log_nearly_full: bool,
 }
 
 fn status_for(
@@ -88,6 +91,7 @@ fn status_for(
         ),
         rotation_days: config.control_key_rotation_days,
         pqc_rotation_available: false,
+        did_log_nearly_full: false,
     }
 }
 
@@ -99,13 +103,22 @@ pub fn status() -> Option<ControlKeyStatus> {
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone()?;
+    let live = live();
+    let key = live
+        .as_deref()
+        .map(|live| &live.key);
     status.pqc_rotation_available = pqc_rotation_available(
-        live()
-            .as_deref()
-            .map(|live| &live.key),
+        key,
         crate::server::mode::is_standby(),
         seconds_until_allowed(status.rotated_at, Utc::now()).is_some(),
     );
+    status.did_log_nearly_full = match key {
+        Some(super::RotatableKey::PublishedWebvh { auth_dir, .. }) => {
+            crate::storage::did_artifacts::did_log_len(auth_dir)
+                .is_some_and(crate::storage::did_artifacts::log_nearly_full)
+        }
+        Some(super::RotatableKey::DidKey(_)) | None => false,
+    };
     Some(status)
 }
 
@@ -334,6 +347,7 @@ async fn perform(
     }
     .map_err(|e| match e {
         RotateLiveError::InProgress => RotateNowError::InProgress,
+        RotateLiveError::LogFull => RotateNowError::CannotRotate(super::auth_did::LOG_NEARLY_FULL),
         RotateLiveError::Failed(e) => RotateNowError::Failed(e),
     })?;
     let now = Utc::now();

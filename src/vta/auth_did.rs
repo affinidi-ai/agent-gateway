@@ -501,6 +501,34 @@ async fn append_key_entry(
     Ok(true)
 }
 
+/// Why a rotation of a log near its size budget is refused.
+pub const LOG_NEARLY_FULL: &str = "log nearly full; rotate to a fresh DID — not yet automated";
+
+/// Room an entry needs beyond its keys: ids, version, time and proof drift.
+const ENTRY_SLACK_BYTES: usize = 512;
+
+/// Whether `raw` has room for the two entries rotating to `next` writes
+/// (introduce, then keep only `next`) within
+/// [`DID_LOG_BUDGET_BYTES`](crate::storage::did_artifacts::DID_LOG_BUDGET_BYTES).
+/// Each entry carries the whole document, so each is bounded by the last
+/// entry plus `next`'s key.
+pub fn room_for_rotation(
+    raw: &str,
+    next: &ControlKey,
+) -> bool {
+    let last = raw
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .map_or(0, str::len);
+    let entry = last
+        + next
+            .public_key_multibase()
+            .len()
+        + ENTRY_SLACK_BYTES;
+    raw.len() + 2 * entry <= crate::storage::did_artifacts::DID_LOG_BUDGET_BYTES
+}
+
 /// Add `next` as `next_fragment` beside the keys already declared. `signer`
 /// (the current key) signs only a log that predates key pre-rotation. `false`
 /// when `next` is already declared.

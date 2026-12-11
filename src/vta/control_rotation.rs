@@ -195,6 +195,8 @@ async fn promote(
 pub enum RotateLiveError {
     /// Another rotation is already running in this process.
     InProgress,
+    /// The `did:webvh` log has no room for a rotation's entries.
+    LogFull,
     Failed(VtaError),
 }
 
@@ -377,6 +379,9 @@ pub async fn rotate_published_webvh(
         .unwrap_or_default();
     let next_fragment = next_key_fragment(&raw);
     let next = ControlKey::generate_for(algorithm.unwrap_or_else(|| current.algorithm()));
+    if !super::auth_did::room_for_rotation(&raw, &next) {
+        return Err(RotateLiveError::LogFull);
+    }
     let pending = pending_key_path(control_key_path);
     write_seed(&pending, &next).await?;
     if let Err(e) = introduce_key(auth_dir, did, &current, &next_fragment, &next).await {
@@ -1000,6 +1005,65 @@ mod tests {
                 .swaps
                 .is_empty(),
             "the grant did not move"
+        );
+        assert!(
+            read_key(&pending_key_path(&path))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// A rotation whose entries would take the log past what a resolver
+    /// fetches is refused before anything is written; one below it rotates.
+    #[tokio::test]
+    async fn a_rotation_a_nearly_full_log_has_no_room_for_is_refused_and_writes_nothing() {
+        let mock = new_mock();
+        let dir = tempfile::tempdir().unwrap();
+        let url = serve(&mock).await;
+        let (path, old, did, client) = published_webvh_gateway(&mock, dir.path(), &url).await;
+        let auth_dir = super::super::auth_did::auth_did_dir(dir.path());
+        let raw = crate::storage::did_artifacts::read_did_log_raw(&auth_dir)
+            .await
+            .unwrap()
+            .expect("a log");
+        let next = ControlKey::generate_for(crate::config::vta::ControlKeyAlgorithm::MlDsa87);
+        assert!(super::super::auth_did::room_for_rotation(&raw, &next), "a fresh log has room");
+
+        // The last entry repeated until one more ML-DSA-87 rotation would pass the cap.
+        let entry = raw
+            .lines()
+            .last()
+            .expect("an entry");
+        let mut full = raw.clone();
+        while super::super::auth_did::room_for_rotation(&full, &next) {
+            full.push_str(entry);
+            full.push('\n');
+        }
+        assert!(full.len() < crate::storage::did_artifacts::DID_LOG_BUDGET_BYTES, "refused before the cap");
+        crate::storage::did_artifacts::write_did_log_raw(&auth_dir, full.trim_end())
+            .await
+            .unwrap();
+        let before = std::fs::read(auth_dir.join("did.jsonl")).unwrap();
+
+        let refused = rotate_published_webvh(
+            &client,
+            &auth_dir,
+            &did,
+            &path,
+            Some(crate::config::vta::ControlKeyAlgorithm::MlDsa87),
+        )
+        .await;
+
+        assert!(matches!(refused, Err(RotateLiveError::LogFull)), "{refused:?}");
+        assert_eq!(std::fs::read(auth_dir.join("did.jsonl")).unwrap(), before, "no entry was written");
+        assert_eq!(
+            read_key(&path)
+                .await
+                .unwrap()
+                .expect("a key")
+                .public_key_multibase(),
+            old.public_key_multibase()
         );
         assert!(
             read_key(&pending_key_path(&path))

@@ -46,6 +46,24 @@ const DID_LOG_FILE: &str = "did.jsonl";
 /// Filename of the per-entity `did:web` current document.
 const DID_DOCUMENT_FILE: &str = "did.json";
 
+/// The largest `did.jsonl` the gateway lets a log it writes grow to: the
+/// `didwebvh-rs` resolver refuses a log larger than its fetch cap
+/// (`resolve::DEFAULT_MAX_RESPONSE_BYTES`, 200 KiB), so past it the DID no
+/// longer resolves.
+pub const DID_LOG_BUDGET_BYTES: usize = 204_800;
+
+/// Whether a log of `len` bytes has used 75% of [`DID_LOG_BUDGET_BYTES`].
+pub fn log_nearly_full(len: usize) -> bool {
+    len >= DID_LOG_BUDGET_BYTES / 4 * 3
+}
+
+/// The size of `{dir}/did.jsonl`, if it can be read.
+pub fn did_log_len(dir: &Path) -> Option<usize> {
+    std::fs::metadata(dir.join(DID_LOG_FILE))
+        .ok()
+        .and_then(|meta| usize::try_from(meta.len()).ok())
+}
+
 /// Write the DID log to `{dir}/did.jsonl`, replacing any existing content atomically and
 /// appending a single trailing newline. Used for the one-shot birth log.
 ///
@@ -83,9 +101,21 @@ pub async fn append_did_log_raw(
         .with_context(|| format!("reading DID log {}", path.display()))?;
     anyhow::ensure!(on_disk == current, "DID log {} changed while a version was added", path.display());
 
-    replace_file(&path, format!("{}\n{}\n", current.trim_end(), raw_json).as_bytes())
+    let log = format!("{}\n{}\n", current.trim_end(), raw_json);
+    replace_file(&path, log.as_bytes())
         .await
-        .with_context(|| format!("replacing DID log {}", path.display()))
+        .with_context(|| format!("replacing DID log {}", path.display()))?;
+    if log_nearly_full(log.len()) {
+        tracing::warn!(
+            target: "vta_audit",
+            event = "did_log_nearly_full",
+            log = %path.display(),
+            bytes = log.len(),
+            budget = DID_LOG_BUDGET_BYTES,
+            "a did:webvh log has used most of what a resolver fetches; move the identity to a fresh DID before it is full",
+        );
+    }
+    Ok(())
 }
 
 /// Write the `did:web` current document to `{dir}/did.json`, replacing any
@@ -144,6 +174,14 @@ pub(crate) fn identity_did_dir(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn a_log_is_nearly_full_from_three_quarters_of_its_budget() {
+        assert_eq!(DID_LOG_BUDGET_BYTES, 200 * 1024);
+        assert!(!log_nearly_full(153_599));
+        assert!(log_nearly_full(153_600));
+        assert!(log_nearly_full(DID_LOG_BUDGET_BYTES));
+    }
 
     #[cfg(feature = "didwebvh")]
     #[tokio::test]

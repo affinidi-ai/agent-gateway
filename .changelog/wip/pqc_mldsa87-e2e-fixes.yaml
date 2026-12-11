@@ -48,6 +48,13 @@ changes:
         GET /v1/vta/status reported control_key.pqc_rotation_available as true in the 10 minutes
         after a rotation, when an on-demand rotation answers 429. It is now false until one may be
         asked for again.
+    - timestamp: '2026-12-11T15:30:00Z'
+      title: Keep control-key did:webvh logs within what a resolver fetches
+      description: >-
+        Each control-key rotation behind a did:webvh adds about 13.5 KB to its log between ML-DSA-87
+        keys, and a resolver fetches at most 200 KiB. From 75% of that, every entry written logs
+        did_log_nearly_full and GET /v1/vta/status reports control_key.did_log_nearly_full; a
+        rotation, scheduled or on demand, that would pass it is refused before anything is written.
   removed: []
   security: []
   breaking: []

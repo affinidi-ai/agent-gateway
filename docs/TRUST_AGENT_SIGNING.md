@@ -730,6 +730,15 @@ running and none in the last 10 minutes (when an on-demand rotation would answer
   failure keeps the current key, retries after an hour, doubling up to a day, and logs an error
   after three failures in a row.
 
+**The `did:webvh` log has a size budget.** Each rotation behind a `did:webvh` adds two entries,
+and each entry carries the whole document: a rotation between ML-DSA-87 keys adds about 13.5 KB.
+A resolver fetches at most 200 KiB of log (the `didwebvh-rs` cap), so a log allows about 14 such
+rotations: about 3.5 years on a 90-day schedule, about a year on a monthly one. From 75% of the
+budget every entry written logs `did_log_nearly_full` (`vta_audit`) and the status reports
+`control_key.did_log_nearly_full: true`. A rotation, scheduled or on demand, whose entries would
+pass the budget is refused before anything is written (`409`, "log nearly full; rotate to a fresh
+DID — not yet automated"); so is a connection's. Moving the identity to a fresh DID is planned.
+
 For a `did:key`, the new key signs a short proof that it takes the access entry over, and the trust agent copies
 the entry exactly, so the grant cannot widen; signing keys, the issuer and agents' keys are
 untouched. The swap goes through the session the gateway already has, so nothing in flight is
@@ -743,7 +752,7 @@ Standby sharing storage leaves the pending key alone, since the Active node may 
 `vta_control_key_rotation.json`, beside the key file, records when the gateway began holding the
 key and when it last rotated. `GET /v1/vta/status` reports it as
 `control_key: {control_did, control_key_algorithm, rotated_at?, next_rotation_at?, rotation_days,
-pqc_rotation_available}`, or `null` when the gateway holds no key it can rotate;
+pqc_rotation_available, did_log_nearly_full}`, or `null` when the gateway holds no key it can rotate;
 `control_key_algorithm` is the algorithm of the key it signs in with now (`ed25519` or `mldsa87`).
 A `did:webvh` rotation keeps `control_did`. Each rotation logs `vta_control_key_rotated` (old and new DID, what
 triggered it) on the `vta_audit` target. After restoring a backup taken before the last rotation,

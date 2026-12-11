@@ -395,7 +395,7 @@ impl ConnectionKeyRotator {
             .control_did
             .clone()
             .filter(|d| d.starts_with("did:webvh:"));
-        let (moving_from, next_fragment, previous_vm) = match webvh {
+        let (moving_from, next_fragment, previous_vm, published_log) = match webvh {
             Some(_) => {
                 let dir = self
                     .publisher
@@ -412,7 +412,7 @@ impl ConnectionKeyRotator {
                     .verification_method
                     .clone()
                     .unwrap_or_else(|| "#key-1".to_string());
-                (None, next_key_fragment(&raw), previous_vm)
+                (None, next_key_fragment(&raw), previous_vm, Some(raw))
             }
             None if algorithm != ControlKeyAlgorithm::MlDsa87 => {
                 return Err(StartError::Unsupported(
@@ -433,7 +433,7 @@ impl ConnectionKeyRotator {
                     .unpublish(id)
                     .await
                     .map_err(StartError::Failed)?;
-                (Some(from), "key-2".to_string(), "#key-1".to_string())
+                (Some(from), "key-2".to_string(), "#key-1".to_string(), None)
             }
         };
         let did = connection
@@ -441,6 +441,9 @@ impl ConnectionKeyRotator {
             .clone()
             .unwrap_or_else(|| id.to_string());
         let next_key = ControlKey::generate_for(algorithm);
+        if published_log.is_some_and(|raw| !super::auth_did::room_for_rotation(&raw, &next_key)) {
+            return Err(StartError::Unsupported(super::auth_did::LOG_NEARLY_FULL.to_string()));
+        }
         let next_key_ref = format!("vta-control-key-{id}-{next_fragment}");
         self.secrets
             .create(CreateSecretRequest {
