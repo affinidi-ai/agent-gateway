@@ -907,6 +907,9 @@ pub async fn run_axum_proxy(
     bootstrap_config
         .pin_external_consent_issuer_patterns()
         .context("Configuration validation failed")?;
+    bootstrap_config
+        .pin_didauth_throttle()
+        .context("Configuration validation failed")?;
     let config = Arc::new(config);
     let bootstrap_config = Arc::new(bootstrap_config);
 

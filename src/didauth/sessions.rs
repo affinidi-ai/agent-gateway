@@ -121,6 +121,10 @@ pub struct DidAuthSessionStore {
     /// (always in-memory only). A challenge is only recorded once its answer verified.
     answered_challenges: Arc<Mutex<HashMap<String, chrono::DateTime<chrono::Utc>>>>,
 
+    /// Size of `answered_challenges` at which the next answer sweeps out expired entries. It
+    /// follows the size left by the last sweep, so the sweeps are spread over the answers.
+    answered_sweep_at: std::sync::atomic::AtomicUsize,
+
     /// Limits how fast one client address asks for challenges.
     challenge_throttle: crate::sts::throttle::TokenEndpointThrottle,
 
@@ -140,6 +144,7 @@ impl DidAuthSessionStore {
         Self {
             storage: in_memory_storage_with_timeout(60),
             answered_challenges: Arc::new(Mutex::new(HashMap::new())),
+            answered_sweep_at: std::sync::atomic::AtomicUsize::new(PRUNE_ANSWERED_AT),
             challenge_throttle: challenge_throttle_from(&crate::config::types::LoginThrottleConfig::default()),
             answer_throttle: challenge_throttle_from(&crate::config::types::LoginThrottleConfig::default()),
         }
@@ -208,6 +213,7 @@ impl DidAuthSessionStore {
         Ok(Self {
             storage,
             answered_challenges: Arc::new(Mutex::new(HashMap::new())),
+            answered_sweep_at: std::sync::atomic::AtomicUsize::new(PRUNE_ANSWERED_AT),
             challenge_throttle: challenge_throttle_from(&crate::config::types::LoginThrottleConfig::default()),
             answer_throttle: challenge_throttle_from(&crate::config::types::LoginThrottleConfig::default()),
         })
@@ -283,9 +289,21 @@ impl DidAuthSessionStore {
             .answered_challenges
             .lock()
             .expect("answered challenges lock");
-        if answered.len() >= PRUNE_ANSWERED_AT {
+        if answered.len()
+            >= self
+                .answered_sweep_at
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
             let now = chrono::Utc::now();
             answered.retain(|_, expires| *expires > now);
+            self.answered_sweep_at.store(
+                PRUNE_ANSWERED_AT.max(
+                    answered
+                        .len()
+                        .saturating_mul(2),
+                ),
+                std::sync::atomic::Ordering::Relaxed,
+            );
         }
         answered
             .insert(nonce.to_string(), expires_at)
@@ -705,6 +723,25 @@ mod tests {
         let expires = chrono::Utc::now() + chrono::Duration::seconds(60);
         assert!(store.answer_challenge("fresh", expires));
         assert_eq!(store.answered_challenge_count(), 1);
+    }
+
+    #[test]
+    fn a_full_set_of_live_answers_is_not_swept_again_until_it_doubles() {
+        let store = DidAuthSessionStore::new();
+        let expires = chrono::Utc::now() + chrono::Duration::seconds(60);
+        for index in 0..PRUNE_ANSWERED_AT {
+            assert!(store.answer_challenge(&format!("n{index}"), expires));
+        }
+        assert!(store.answer_challenge("sweeps-and-keeps-all", expires));
+        let sweep_at = store
+            .answered_sweep_at
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(sweep_at, 2 * PRUNE_ANSWERED_AT);
+        let past = chrono::Utc::now() - chrono::Duration::seconds(1);
+        for index in 0..(sweep_at - PRUNE_ANSWERED_AT - 1) {
+            assert!(store.answer_challenge(&format!("late{index}"), past));
+        }
+        assert_eq!(store.answered_challenge_count(), sweep_at);
     }
 
     #[test]
