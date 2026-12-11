@@ -620,8 +620,11 @@ mod tests {
         assert_eq!(webvh_requests.len(), 1, "{webvh_requests:?}");
         let document = &webvh_requests[0]["didDocument"];
         assert_eq!(document["verificationMethod"][0]["publicKeyMultibase"], json!(vta.public_key()));
-        assert_eq!(document["assertionMethod"], json!(["{DID}#key-0"]));
-        assert_eq!(document["authentication"], json!(["{DID}#key-0"]));
+        let method = format!("{{DID}}#{}", crate::vta::context_did::ML_DSA_87_METHOD_FRAGMENT);
+        assert_eq!(document["verificationMethod"][0]["id"], json!(method));
+        assert_eq!(document["assertionMethod"], json!([method]));
+        assert_eq!(document["authentication"], json!([method]));
+        assert!(!method.contains("#key-"), "the trust agent names keys of its own #key-N: {method}");
         assert_eq!(webvh_requests[0]["serverId"], json!("host-1"));
 
         let signer = crate::vta::context_identity::ContextIdentityResolver::new(client, vta.context_id.clone())

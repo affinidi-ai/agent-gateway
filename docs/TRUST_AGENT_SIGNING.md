@@ -193,8 +193,11 @@ with and publishes an ML-DSA-87 key it names, as one with an ML-DSA-87 control k
 An ML-DSA-87 `did:key` is about 3.5 KB, so the issuer would not fit a token. An ML-DSA-87 token key
 must therefore be a verification method of a `did:webvh`, which is how the trust agent names such
 a key (`{did}#key-N`): tokens carry `kid: {did}#key-N` and `iss: {did}`, never an embedded key, and
-a key with any other id refuses to sign. The DID's log must list the key for a verifier that
-resolves `iss`; the gateway does not resolve it.
+a key with any other id refuses to sign. Before a key named as a `did:webvh` method signs or is
+published, the gateway reads that DID's log from the trust agent, verifies it, and checks that the
+method with that id is the same key; otherwise it signs nothing with it. A trust agent also records
+the keys it mints for a DID under `#key-N` ids the document need not list (its Ed25519 update key is
+`#key-0`), so a name alone does not say which key it is.
 
 A connection's **Provision a signing key** still mints an Ed25519 key, since a key created alone
 is not a method of any `did:webvh`. Name an ML-DSA-87 key the trust agent holds in a `did:webvh`
@@ -339,8 +342,9 @@ control key. A context that already has a DID keeps its key: signing reads the k
 context holds. With `mldsa87` the context signs with ML-DSA-87: the gateway first mints an `mldsa87` key in
 the context (`keys/create`, derived from the trust agent's seed, since the trust agent mints no
 internal ML-DSA-87 key), then asks for the `did:webvh` with a document that lists only that key,
-under `assertionMethod` and `authentication`. The trust agent still signs the log with an Ed25519
-update key of its own. With `ed25519` the gateway leaves the document to the trust agent, as before.
+under `assertionMethod` and `authentication`, as `#mldsa87-0`, a name no key the trust agent mints
+for the DID takes, and checks that the published document lists it. The trust agent still signs the
+log with an Ed25519 update key of its own, which it records as `#key-0`. With `ed25519` the gateway leaves the document to the trust agent, as before.
 An ML-DSA-87 context needs a trust agent that serves `keys/sign-document/0.3`; against one that does
 not, every credential and presentation it signs fails with `UnsupportedTaskType`, so set
 `context_key_algorithm = "ed25519"` until the trust agent is upgraded.

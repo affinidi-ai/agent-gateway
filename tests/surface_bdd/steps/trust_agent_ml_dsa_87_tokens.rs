@@ -46,6 +46,16 @@ async fn operator_has_connected_an_ml_dsa_87_trust_agent(
     connect_signing_trust_agent(world, agent, control).await;
 }
 
+#[given(
+    "the operator has connected a trust agent that holds the update key of its did:webvh under the name of that DID's ML-DSA-87 method"
+)]
+async fn operator_has_connected_a_trust_agent_naming_its_update_key_as_the_ml_dsa_87_method(world: &mut SurfaceWorld) {
+    crate::steps::when::ensure_gateway_running(world).await;
+    let agent = SigningTrustAgent::start_with_update_key_named_as_its_ml_dsa_87_method("orders").await;
+    let control = json!({ "control_identity": "webvh", "control_key_algorithm": "ed25519" });
+    connect_signing_trust_agent(world, agent, control).await;
+}
+
 #[given(expr = "the signature of agent {string}'s ID-JAG is forged")]
 async fn id_jag_signature_is_forged(
     world: &mut SurfaceWorld,

@@ -43,14 +43,15 @@ struct MlDsaTokenKey {
     key_id: String,
     seed: [u8; 32],
     public: Vec<u8>,
-    /// The context's `did:webvh` and its log, when the context signs as it.
+    /// The `did:webvh` that lists the key as `#key-0`, and its log.
+    did: String,
+    log: String,
+    /// Present when the context signs as that `did:webvh`.
     context: Option<MlDsaContext>,
 }
 
 #[derive(Debug)]
 struct MlDsaContext {
-    did: String,
-    log: String,
     /// Sign the context's documents with another ML-DSA-87 key.
     forge: AtomicBool,
 }
@@ -95,6 +96,61 @@ fn proof_config(
 }
 
 impl MlDsaTokenKey {
+    /// A fresh ML-DSA-87 key, published as `#key-0` of a new `did:webvh`.
+    async fn published(
+        context_id: &str,
+        context: Option<MlDsaContext>,
+    ) -> Self {
+        use didwebvh_rs::prelude::{CreateDIDConfig, KeyType, Parameters, create_did, generate_did_key};
+        let mut seed = [0u8; 32];
+        seed.copy_from_slice(
+            &uuid::Uuid::new_v4()
+                .as_bytes()
+                .repeat(2),
+        );
+        let public = affinidi_crypto::ml_dsa::generate_ml_dsa_87(Some(&seed))
+            .public_bytes
+            .clone();
+        let (_, update_key) = generate_did_key(KeyType::Ed25519).expect("an update key");
+        let document = json!({
+            "@context": ["https://www.w3.org/ns/did/v1", "https://www.w3.org/ns/cid/v1"],
+            "id": "{DID}",
+            "verificationMethod": [{
+                "id": "{DID}#key-0", "type": "Multikey", "controller": "{DID}",
+                "publicKeyMultibase": ml_dsa_87_multibase(&public),
+            }],
+            "authentication": ["{DID}#key-0"],
+            "assertionMethod": ["{DID}#key-0"],
+        });
+        let created = create_did(
+            CreateDIDConfig::builder()
+                .address(format!("https://trust-agent.example.com/{context_id}"))
+                .authorization_key(update_key.clone())
+                .did_document(document)
+                .parameters(Parameters {
+                    update_keys: Some(Arc::new(vec![didwebvh_rs::Multibase::new(
+                        update_key
+                            .get_public_keymultibase()
+                            .expect("a multibase key"),
+                    )])),
+                    ..Default::default()
+                })
+                .build()
+                .expect("a did:webvh create config"),
+        )
+        .await
+        .expect("create the did:webvh");
+        let did = created.did().to_string();
+        Self {
+            key_id: format!("{did}#key-0"),
+            seed,
+            public,
+            log: serde_json::to_string(created.log_entry()).expect("a log entry"),
+            did,
+            context,
+        }
+    }
+
     fn record(
         &self,
         context_id: &str,
@@ -125,7 +181,7 @@ impl MlDsaTokenKey {
             .expect("ML-DSA-87 sign");
         proof["proofValue"] = json!(multibase::encode(multibase::Base::Base58Btc, signature));
         document["proof"] = proof.clone();
-        json!({ "document": document, "proof": proof, "keyId": self.key_id, "signerDid": context.did })
+        json!({ "document": document, "proof": proof, "keyId": self.key_id, "signerDid": self.did })
     }
 
     fn sign_jws(
@@ -164,7 +220,7 @@ impl Agent {
 
     fn context_did(&self) -> String {
         self.ml_dsa_context()
-            .map_or_else(|| self.did(), |(_, context)| context.did.clone())
+            .map_or_else(|| self.did(), |(key, _)| key.did.clone())
     }
 
     fn verification_method(&self) -> String {
@@ -184,6 +240,9 @@ pub struct SigningTrustAgent {
     pub url: String,
     agent: Arc<Agent>,
     server: JoinHandle<()>,
+    /// The key the gateway is told to sign with, when not the one it holds
+    /// for tokens.
+    named_key_id: Option<String>,
 }
 
 impl Drop for SigningTrustAgent {
@@ -326,13 +385,16 @@ async fn trust_tasks(
     if task.contains("contexts/get") {
         return answer(json!({ "id": agent.context_id, "did": agent.context_did() }));
     }
-    if let Some((_, context)) = agent.ml_dsa_context() {
-        if task.contains("dids/list") {
-            return answer(json!({ "dids": [{ "did": context.did, "contextId": agent.context_id }] }));
-        }
-        if task.contains("webvh/dids/get") {
-            return answer(json!({ "log": context.log, "record": { "logEntryCount": 1 } }));
-        }
+    if let Some((key, _)) = agent.ml_dsa_context()
+        && task.contains("dids/list")
+    {
+        return answer(json!({ "dids": [{ "did": key.did, "contextId": agent.context_id }] }));
+    }
+    if let Some(key) = &agent.ml_dsa_token_key
+        && task.contains("webvh/dids/get")
+        && request["did"] == key.did
+    {
+        return answer(json!({ "log": key.log, "record": { "logEntryCount": 1 } }));
     }
     if task.contains("keys/list") {
         if agent
@@ -391,24 +453,10 @@ impl SigningTrustAgent {
     }
 
     /// An agent whose context also holds an ML-DSA-87 token key, the method
-    /// `#key-0` of a `did:webvh`; [`Self::key_id`] names that key.
+    /// `#key-0` of a `did:webvh` and held under that id; [`Self::key_id`]
+    /// names that key.
     pub async fn start_with_ml_dsa_87_token_key(context_id: &str) -> Self {
-        let did = format!("did:webvh:QmMockTrustAgentScid:trust-agent.example.com:{context_id}");
-        let mut seed = [0u8; 32];
-        seed.copy_from_slice(
-            &uuid::Uuid::new_v4()
-                .as_bytes()
-                .repeat(2),
-        );
-        let public = affinidi_crypto::ml_dsa::generate_ml_dsa_87(Some(&seed))
-            .public_bytes
-            .clone();
-        let key = MlDsaTokenKey {
-            key_id: format!("{did}#key-0"),
-            seed,
-            public,
-            context: None,
-        };
+        let key = MlDsaTokenKey::published(context_id, None).await;
         Self::spawn(context_id, &format!("{context_id}-ed25519"), Some(key)).await
     }
 
@@ -416,57 +464,20 @@ impl SigningTrustAgent {
     /// key, under `assertionMethod` and `authentication`; [`Self::key_id`]
     /// names that key, `#key-0` of the DID.
     pub async fn start_with_ml_dsa_87_context(context_id: &str) -> Self {
-        use didwebvh_rs::prelude::{CreateDIDConfig, KeyType, Parameters, create_did, generate_did_key};
-        let mut seed = [0u8; 32];
-        seed.copy_from_slice(
-            &uuid::Uuid::new_v4()
-                .as_bytes()
-                .repeat(2),
-        );
-        let public = affinidi_crypto::ml_dsa::generate_ml_dsa_87(Some(&seed))
-            .public_bytes
-            .clone();
-        let (_, update_key) = generate_did_key(KeyType::Ed25519).expect("an update key");
-        let document = json!({
-            "@context": ["https://www.w3.org/ns/did/v1", "https://www.w3.org/ns/cid/v1"],
-            "id": "{DID}",
-            "verificationMethod": [{
-                "id": "{DID}#key-0", "type": "Multikey", "controller": "{DID}",
-                "publicKeyMultibase": ml_dsa_87_multibase(&public),
-            }],
-            "authentication": ["{DID}#key-0"],
-            "assertionMethod": ["{DID}#key-0"],
-        });
-        let created = create_did(
-            CreateDIDConfig::builder()
-                .address(format!("https://trust-agent.example.com/{context_id}"))
-                .authorization_key(update_key.clone())
-                .did_document(document)
-                .parameters(Parameters {
-                    update_keys: Some(Arc::new(vec![didwebvh_rs::Multibase::new(
-                        update_key
-                            .get_public_keymultibase()
-                            .expect("a multibase key"),
-                    )])),
-                    ..Default::default()
-                })
-                .build()
-                .expect("a did:webvh create config"),
-        )
-        .await
-        .expect("create the context did:webvh");
-        let did = created.did().to_string();
-        let key = MlDsaTokenKey {
-            key_id: format!("{did}#key-0"),
-            seed,
-            public,
-            context: Some(MlDsaContext {
-                log: serde_json::to_string(created.log_entry()).expect("a log entry"),
-                did,
-                forge: AtomicBool::new(false),
-            }),
-        };
+        let context = MlDsaContext { forge: AtomicBool::new(false) };
+        let key = MlDsaTokenKey::published(context_id, Some(context)).await;
         Self::spawn(context_id, &format!("{context_id}-ed25519"), Some(key)).await
+    }
+
+    /// An agent whose `did:webvh` publishes an ML-DSA-87 key as `#key-0`,
+    /// while the agent holds its Ed25519 key under that id, as a trust agent
+    /// holds a DID's update key; [`Self::key_id`] names that id.
+    pub async fn start_with_update_key_named_as_its_ml_dsa_87_method(context_id: &str) -> Self {
+        let mut key = MlDsaTokenKey::published(context_id, None).await;
+        let method = std::mem::replace(&mut key.key_id, format!("{context_id}-issuer-mldsa87"));
+        let mut agent = Self::spawn(context_id, &method, Some(key)).await;
+        agent.named_key_id = Some(method);
+        agent
     }
 
     async fn spawn(
@@ -508,7 +519,12 @@ impl SigningTrustAgent {
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        Self { url, agent, server }
+        Self {
+            url,
+            agent,
+            server,
+            named_key_id: None,
+        }
     }
 
     /// Answer from now on like a release that serves `keys/list/0.1` only.
@@ -527,8 +543,12 @@ impl SigningTrustAgent {
         &self.agent.context_id
     }
 
-    /// The key that signs tokens: the ML-DSA-87 one when the agent holds it.
+    /// The key the gateway is told to sign tokens with: the ML-DSA-87 one
+    /// when the agent holds it.
     pub fn key_id(&self) -> &str {
+        if let Some(named) = &self.named_key_id {
+            return named;
+        }
         self.agent
             .ml_dsa_token_key
             .as_ref()

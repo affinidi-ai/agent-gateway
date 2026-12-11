@@ -1023,6 +1023,11 @@ pub(crate) mod mock {
         pub sign_tasks: Vec<String>,
         /// Sign with a key other than the context's, keeping everything else.
         pub forge: bool,
+        /// The DID's Ed25519 update key, which the trust agent records as
+        /// `{DID}#key-0` though the document does not list it.
+        pub update_key: Option<String>,
+        /// The `keyId` of every `keys/sign-jws` request.
+        pub jws_key_ids: Vec<String>,
     }
 
     /// A trust agent holding one context whose `did:webvh` signs with an
@@ -1060,16 +1065,35 @@ pub(crate) mod mock {
             context_id: &str,
             key_id: &str,
         ) -> Self {
+            Self::with_document(context_id, key_id, crate::vta::context_did::ml_dsa_87_context_document).await
+        }
+
+        /// A context that already signs as a `did:webvh` whose document
+        /// `document` makes from the context's ML-DSA-87 public key.
+        pub(crate) async fn with_document(
+            context_id: &str,
+            key_id: &str,
+            document: impl FnOnce(&str) -> Value,
+        ) -> Self {
             let vta = Self::empty(context_id, key_id);
-            let document = crate::vta::context_did::ml_dsa_87_context_document(&vta.public_key());
-            let (did, log) = create_webvh(document, "https://vta.example/ctx").await;
+            let (did, log, update_key) = create_webvh(document(&vta.public_key()), "https://vta.example/ctx").await;
             {
                 let mut state = vta.state.lock().unwrap();
                 state.key_minted = true;
                 state.did = Some(did);
                 state.log = Some(log);
+                state.update_key = Some(update_key);
             }
             vta
+        }
+
+        /// The same trust agent, holding the ML-DSA-87 key under `key_id`.
+        pub(crate) fn holding_key_as(
+            mut self,
+            key_id: &str,
+        ) -> Self {
+            self.key_id = key_id.to_string();
+            self
         }
 
         pub(crate) fn public_key(&self) -> String {
@@ -1087,7 +1111,7 @@ pub(crate) mod mock {
         }
 
         pub(crate) fn verification_method(&self) -> String {
-            format!("{}#key-0", self.did())
+            format!("{}#{}", self.did(), crate::vta::context_did::ML_DSA_87_METHOD_FRAGMENT)
         }
 
         pub(crate) fn forge(&self) {
@@ -1140,15 +1164,14 @@ pub(crate) mod mock {
     async fn create_webvh(
         document: Value,
         url: &str,
-    ) -> (String, String) {
+    ) -> (String, String, String) {
         use didwebvh_rs::prelude::{CreateDIDConfig, KeyType, Parameters, create_did, generate_did_key};
         let (_, update_key) = generate_did_key(KeyType::Ed25519).expect("an update key");
+        let update_multibase = update_key
+            .get_public_keymultibase()
+            .expect("a multibase key");
         let parameters = Parameters {
-            update_keys: Some(Arc::new(vec![didwebvh_rs::Multibase::new(
-                update_key
-                    .get_public_keymultibase()
-                    .expect("a multibase key"),
-            )])),
+            update_keys: Some(Arc::new(vec![didwebvh_rs::Multibase::new(update_multibase.clone())])),
             ..Default::default()
         };
         let config = CreateDIDConfig::builder()
@@ -1162,7 +1185,7 @@ pub(crate) mod mock {
             .await
             .expect("a did:webvh");
         let log = serde_json::to_string(created.log_entry()).expect("a log entry");
-        (created.did().to_string(), log)
+        (created.did().to_string(), log, update_multibase)
     }
 
     fn refusal(code: &str) -> axum::response::Response {
@@ -1203,6 +1226,14 @@ pub(crate) mod mock {
                 "keyId": vta.key_id, "keyType": "mldsa87", "status": "active",
                 "publicKey": vta.public_key(), "contextId": vta.context_id,
             })
+        };
+        let update_record = || {
+            let state = vta.state.lock().unwrap();
+            let (did, key) = (state.did.clone()?, state.update_key.clone()?);
+            Some(json!({
+                "keyId": format!("{did}#key-0"), "keyType": "ed25519", "status": "active",
+                "publicKey": key, "contextId": vta.context_id,
+            }))
         };
         if type_uri.contains("contexts/create") {
             return envelope(json!({ "id": vta.context_id }));
@@ -1252,7 +1283,7 @@ pub(crate) mod mock {
             return envelope(json!({ "key": key_record() }));
         }
         if type_uri.contains("keys/list") {
-            let keys = if vta
+            let mut keys = if vta
                 .state
                 .lock()
                 .unwrap()
@@ -1262,7 +1293,18 @@ pub(crate) mod mock {
             } else {
                 Vec::new()
             };
+            keys.extend(update_record());
             return envelope(json!({ "keys": keys }));
+        }
+        if type_uri.contains("keys/show") {
+            let update = update_record();
+            if let Some(update) = update.filter(|record| record["keyId"] == payload["keyId"]) {
+                return envelope(json!({ "key": update }));
+            }
+            if payload["keyId"] != json!(vta.key_id) {
+                return refusal("keys:notFound");
+            }
+            return envelope(json!({ "key": key_record() }));
         }
         if type_uri.contains("webvh/dids/create") {
             vta.state
@@ -1280,10 +1322,11 @@ pub(crate) mod mock {
                 .as_str()
                 .unwrap_or("https://vta.example/ctx")
                 .to_string();
-            let (did, log) = create_webvh(document, &url).await;
+            let (did, log, update_key) = create_webvh(document, &url).await;
             let mut state = vta.state.lock().unwrap();
             state.did = Some(did.clone());
             state.log = Some(log.clone());
+            state.update_key = Some(update_key);
             return envelope(json!({ "did": did, "logEntry": log }));
         }
         if type_uri.contains("keys/sign-document") {
@@ -1335,6 +1378,16 @@ pub(crate) mod mock {
             }));
         }
         if type_uri.contains("keys/sign-jws") {
+            vta.state
+                .lock()
+                .unwrap()
+                .jws_key_ids
+                .push(
+                    payload["keyId"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                );
             if payload["keyId"] != json!(vta.key_id) {
                 return refusal("keys:notFound");
             }

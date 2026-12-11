@@ -1,0 +1,16 @@
+branch: pqc/mldsa87-e2e-fixes
+changes:
+  added: []
+  changed: []
+  fixed:
+    - timestamp: '2026-12-11T12:00:00Z'
+      title: Never sign with a trust agent key its did:webvh gives another key's name
+      description: >-
+        A context did:webvh with an ML-DSA-87 key named that key `#key-0`, the id the trust agent
+        gives the DID's Ed25519 update key, so a signing key named `#key-0` signed EdDSA tokens with
+        the update key. New context documents name the key `#mldsa87-0`, the gateway checks the
+        published document lists it, and a signing key named as a did:webvh method signs only when
+        that DID publishes the same key under that id.
+  removed: []
+  security: []
+  breaking: []

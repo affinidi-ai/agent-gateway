@@ -5,7 +5,8 @@ Feature: Tokens a trust agent signs with an ML-DSA-87 key
   `alg: ML-DSA-87` and name the key by its short did:webvh verification method, never by an
   embedded key, and claim that did:webvh as their issuer. The gateway publishes the key as an
   ML-DSA-87 JWK and accepts its own ML-DSA-87 tokens back, but refuses one whose signature the
-  key does not verify or whose header names another algorithm than the key's.
+  key does not verify or whose header names another algorithm than the key's. A key named as a
+  did:webvh verification method signs only when that DID publishes it under that name.
 
   Scenario: Gateway gets an ML-DSA-87 JWT from the VTA
     Given the operator has connected, with control_key_algorithm "mldsa87", a trust agent whose context "orders" signs tokens with an ML-DSA-87 key
@@ -72,3 +73,12 @@ Feature: Tokens a trust agent signs with an ML-DSA-87 key
     And the gateway signs through that trust agent by default
     When a verifier reads the gateway's published token keys
     Then the published token keys include the trust agent's ML-DSA-87 key
+
+  Scenario: A key named as the did:webvh method of another key signs no token
+    Given the operator has connected a trust agent that holds the update key of its did:webvh under the name of that DID's ML-DSA-87 method
+    And the gateway signs through that trust agent by default
+    And the operator has a managed connection for agent "alpha" allowing audience "/reports"
+    And agent "alpha" holds an identity assertion for subject "did:example:user"
+    When agent "alpha" exchanges the identity assertion for a token scoped to audience "/reports"
+    Then the response status is 500
+    And no token is issued

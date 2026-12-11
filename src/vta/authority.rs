@@ -271,19 +271,20 @@ impl VtaCredentialAuthority {
 
     /// The signing key's multibase public key (`z6Mk…` for Ed25519): the
     /// operator-supplied value when present, else from the VTA via
-    /// `keys/show`. Checked by [`Self::token_key`] before a DID is built from it.
+    /// `keys/show`. Checked by [`Self::token_key`] and
+    /// [`Self::check_published_method`] before anything signs with it.
     async fn signing_key_public_multibase(&self) -> Result<String, VtaError> {
+        if let Some(cached) = self
+            .public_key_cache
+            .read()
+            .await
+            .clone()
+        {
+            return Ok(cached);
+        }
         let public_key = match &self.signing_key_public {
             Some(public_key) => public_key.clone(),
             None => {
-                if let Some(cached) = self
-                    .public_key_cache
-                    .read()
-                    .await
-                    .clone()
-                {
-                    return Ok(cached);
-                }
                 let result: KeyShowResult = self
                     .client
                     .dispatch(TASK_KEYS_SHOW, json!({ "keyId": self.signing_key_id }))
@@ -292,16 +293,38 @@ impl VtaCredentialAuthority {
             }
         };
         self.token_key(&public_key)?;
-        if self
-            .signing_key_public
-            .is_none()
-        {
-            *self
-                .public_key_cache
-                .write()
-                .await = Some(public_key.clone());
-        }
+        self.check_published_method(&public_key)
+            .await?;
+        *self
+            .public_key_cache
+            .write()
+            .await = Some(public_key.clone());
         Ok(public_key)
+    }
+
+    /// A signing key named as a `did:webvh` verification method must be the
+    /// key that DID publishes under that id. The trust agent also records keys
+    /// the document does not list under `#key-N` ids, such as the DID's update
+    /// key, so the name alone does not say which key signs.
+    async fn check_published_method(
+        &self,
+        public_key: &str,
+    ) -> Result<(), VtaError> {
+        if !self
+            .signing_key_id
+            .starts_with("did:webvh:")
+        {
+            return Ok(());
+        }
+        let published = crate::vta::context_did::published_method_key(&self.client, &self.signing_key_id).await?;
+        if published.as_deref() == Some(public_key) {
+            return Ok(());
+        }
+        Err(VtaError::Config(format!(
+            "signing key `{}` is not the key its did:webvh publishes under that id, so tokens it signed would not \
+             verify against the DID; name the key the DID lists under it",
+            self.signing_key_id
+        )))
     }
 
     /// Resolve one VTA key's public JWK.
@@ -1501,6 +1524,7 @@ mod live_tests {
 mod ml_dsa_87_tests {
     use super::*;
     use crate::jwt_bearer::ml_dsa::test_key::{key, sign};
+    use crate::vta::context_identity::mock::MockMlDsa87ContextVta;
 
     const DID: &str = "did:webvh:QmScid:gateway.example.com:vta-issuer:orders";
 
@@ -1541,20 +1565,14 @@ mod ml_dsa_87_tests {
         );
     }
 
-    fn authority_with_control_key(control: crate::vta::control_key::ControlKey) -> VtaCredentialAuthority {
-        let client = Arc::new(
-            VtaRestClient::new(
-                "http://127.0.0.1:1",
-                "did:webvh:vta.example",
-                Arc::new(control),
-                std::time::Duration::from_millis(50),
-                1,
-                None,
-            )
-            .expect("build client"),
-        );
-        let (_, public) = key(21);
-        VtaCredentialAuthority::new(client, kid(), None).with_signing_key_public(Some(multibase_of(&public)))
+    /// A trust agent holding an ML-DSA-87 key under the id of the `did:webvh`
+    /// method that publishes it, and that id.
+    async fn ml_dsa_87_trust_agent() -> (MockMlDsa87ContextVta, String, String) {
+        let vta = MockMlDsa87ContextVta::with_did("gw/orders", "orders-issuer-mldsa87").await;
+        let method = vta.verification_method();
+        let vta = vta.holding_key_as(&method);
+        let url = vta.spawn().await;
+        (vta, url, method)
     }
 
     #[tokio::test]
@@ -1562,14 +1580,16 @@ mod ml_dsa_87_tests {
         use crate::identity::authority::CredentialAuthority;
         use crate::vta::control_key::ControlKey;
 
+        let (vta, url, method) = ml_dsa_87_trust_agent().await;
         for control in [ControlKey::from_seed([1u8; 32]), ControlKey::ml_dsa_87_from_seeds([1u8; 32], [2u8; 32])] {
-            let authority = authority_with_control_key(control);
+            let authority = VtaCredentialAuthority::new(vta.client(&url, control), method.clone(), None)
+                .with_signing_key_public(Some(vta.public_key()));
             assert_eq!(
                 authority
                     .issuer_did()
                     .await
                     .expect("an issuer"),
-                DID
+                vta.did()
             );
             let jwks = authority
                 .issuer_jwks()
@@ -1577,6 +1597,71 @@ mod ml_dsa_87_tests {
                 .expect("a key set");
             assert_eq!(jwks["keys"][0]["kty"], "AKP");
             assert_eq!(jwks["keys"][0]["alg"], "ML-DSA-87");
+            assert_eq!(jwks["keys"][0]["kid"], json!(method));
+            let token = authority
+                .sign_token(&json!({ "sub": "a" }))
+                .await
+                .expect("signed");
+            assert!(token.split('.').count() == 3, "{token}");
+        }
+    }
+
+    /// The trust agent records the update key of a context `did:webvh` as
+    /// `{DID}#key-0` though the document does not list it. A signing key named
+    /// `{DID}#key-0` is that update key, whether the document gives the name to
+    /// the context's ML-DSA-87 key (as one composed before this was fixed did)
+    /// or to nothing: nothing is signed with it.
+    #[tokio::test]
+    async fn test_a_key_whose_did_publishes_another_key_under_its_name_signs_nothing() {
+        use crate::identity::authority::CredentialAuthority;
+        use crate::vta::control_key::ControlKey;
+
+        let key_0_document = |public_key: &str| {
+            json!({
+                "@context": ["https://www.w3.org/ns/did/v1"],
+                "id": "{DID}",
+                "verificationMethod": [{
+                    "id": "{DID}#key-0", "type": "Multikey", "controller": "{DID}", "publicKeyMultibase": public_key,
+                }],
+                "authentication": ["{DID}#key-0"],
+                "assertionMethod": ["{DID}#key-0"],
+            })
+        };
+        let agents = [
+            MockMlDsa87ContextVta::with_document("gw/orders", "orders-issuer-mldsa87", key_0_document).await,
+            MockMlDsa87ContextVta::with_did("gw/orders", "orders-issuer-mldsa87").await,
+        ];
+        for vta in agents {
+            let url = vta.spawn().await;
+            let named = format!("{}#key-0", vta.did());
+            let authority =
+                VtaCredentialAuthority::new(vta.client(&url, ControlKey::from_seed([1u8; 32])), named, None);
+            for refused in [
+                authority
+                    .issuer_did()
+                    .await
+                    .map(|_| ()),
+                authority
+                    .sign_token(&json!({ "sub": "a" }))
+                    .await
+                    .map(|_| ()),
+            ] {
+                let error = refused.expect_err("the update key is refused");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("misconfigured"),
+                    "{error:#}"
+                );
+            }
+            assert!(
+                vta.state
+                    .lock()
+                    .unwrap()
+                    .jws_key_ids
+                    .is_empty(),
+                "nothing was signed"
+            );
         }
     }
 
