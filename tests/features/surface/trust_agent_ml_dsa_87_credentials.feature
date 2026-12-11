@@ -1,7 +1,7 @@
 Feature: Credentials a trust agent context signs with ML-DSA-87
   A trust agent context that signs as a did:webvh listing an ML-DSA-87 key signs the
   credentials the gateway issues through it with the mldsa87-jcs-2024 cryptosuite, through
-  keys/sign-document 0.3, when the connection's control_key_algorithm is mldsa87. The gateway
+  keys/sign-document 0.3, whatever the connection's control key. The gateway
   checks each one against that key before it hands it on: a credential the key does not
   verify never reaches the Target, which gets the request without an identity binding.
 
@@ -14,6 +14,16 @@ Feature: Credentials a trust agent context signs with ML-DSA-87
     When the caller invokes MCP tool "get_news" with a valid inbound identity payload
     Then the response status is 200
     And MCP server "bravo" received a presentation whose credential the trust agent context issued
+    And the credential MCP server "bravo" received carries an "mldsa87-jcs-2024" proof
+
+  Scenario: An ML-DSA-87 context signs ML-DSA-87 credentials behind an Ed25519 control key
+    Given MCP surface "alpha" targets MCP server "bravo"
+    And the surface has an explicit inbound identity slot for MCP
+    And MCP server "bravo" supports tool invocation
+    And the operator has connected, with control_key_algorithm "ed25519", a trust agent whose context "orders" signs as a did:webvh with an ML-DSA-87 key
+    And the surface signs through that trust agent
+    When the caller invokes MCP tool "get_news" with a valid inbound identity payload
+    Then the response status is 200
     And the credential MCP server "bravo" received carries an "mldsa87-jcs-2024" proof
 
   Scenario: A credential with a forged ML-DSA-87 proof is refused

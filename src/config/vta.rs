@@ -343,6 +343,13 @@ pub struct VtaConfig {
     #[serde(default)]
     pub context_did_method: ContextDidMethod,
 
+    /// The algorithm of the issuer key a new `did:webvh` context signs with:
+    /// `ed25519` or `mldsa87`. Absent means `mldsa87`. Independent of the
+    /// control key; a context that already has a DID keeps its key, and a
+    /// `did:key` context is always Ed25519.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_key_algorithm: Option<ControlKeyAlgorithm>,
+
     /// Where a context's `did:webvh` log is hosted. Read only with
     /// `context_did_method = "did_webvh"`.
     #[serde(default)]
@@ -459,6 +466,7 @@ impl Default for VtaConfig {
             control_key_rotation_days: default_control_key_rotation_days(),
             connection_key_switch_timeout_secs: default_connection_key_switch_timeout_secs(),
             context_did_method: ContextDidMethod::default(),
+            context_key_algorithm: None,
             context_did_hosting: ContextDidHosting::default(),
             context_did_server_id: None,
             control_did_method: None,

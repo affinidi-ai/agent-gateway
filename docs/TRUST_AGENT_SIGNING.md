@@ -315,13 +315,17 @@ for the whole deployment by `[vta] context_did_method`:
   (`webvh/dids/rotate-keys`, an administrator's task) without changing the DID, so peers keep
   working.
 
-When the gateway signs in to the trust agent with an ML-DSA-87 control key
-(`control_key_algorithm = "mldsa87"`, see [Control key algorithm](#control-key-algorithm)), a
-`did:webvh` context it creates signs with ML-DSA-87: the gateway first mints an `mldsa87` key in
+`[vta] context_key_algorithm` (`"ed25519"` or `"mldsa87"`, default `"mldsa87"`) is the issuer key
+of a `did:webvh` context the gateway creates from then on, on every connection, independent of the
+control key. A context that already has a DID keeps its key: signing reads the key type the
+context holds. With `mldsa87` the context signs with ML-DSA-87: the gateway first mints an `mldsa87` key in
 the context (`keys/create`, derived from the trust agent's seed, since the trust agent mints no
 internal ML-DSA-87 key), then asks for the `did:webvh` with a document that lists only that key,
 under `assertionMethod` and `authentication`. The trust agent still signs the log with an Ed25519
-update key of its own. An Ed25519 control key leaves the document to the trust agent, as before.
+update key of its own. With `ed25519` the gateway leaves the document to the trust agent, as before.
+An ML-DSA-87 context needs a trust agent that serves `keys/sign-document/0.3`; against one that does
+not, every credential and presentation it signs fails with `UnsupportedTaskType`, so set
+`context_key_algorithm = "ed25519"` until the trust agent is upgraded.
 Such a context signs its tokens, including the fabric issuer attestation, with `ML-DSA-87`, and
 names its `did:webvh` as their issuer, so a peer verifies the attestation against that DID's key.
 A `did:key` context is always Ed25519: an ML-DSA-87 `did:key` is longer than a DID resolver or

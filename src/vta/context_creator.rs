@@ -210,10 +210,10 @@ impl GatewayContextCreator {
     /// Under `context_did_method = "did_webvh"` the identity is instead a
     /// `did:webvh` the trust agent creates in the context (see
     /// [`crate::vta::context_did`]); the trust agent records it as the
-    /// context's DID when it creates it. When the gateway signs in to the
-    /// trust agent with an ML-DSA-87 control key, that `did:webvh` signs with
-    /// an ML-DSA-87 key minted in the context first. A `did:key` context stays
-    /// Ed25519: an ML-DSA-87 key is too large for a `did:key`.
+    /// context's DID when it creates it. With `[vta] context_key_algorithm`
+    /// `mldsa87`, the default, that `did:webvh` signs with an ML-DSA-87 key
+    /// minted in the context first, whatever the control key is. A `did:key`
+    /// context stays Ed25519: an ML-DSA-87 key is too large for a `did:key`.
     ///
     /// Conditional on the current record, which is what makes a retry safe. It
     /// also has to be: the provisioning path is **write-once**, so re-sending a
@@ -242,10 +242,7 @@ impl GatewayContextCreator {
                 .await?
                 .is_none()
             {
-                let document = match self
-                    .client
-                    .control_key_algorithm()
-                {
+                let document = match policy.key_algorithm {
                     ControlKeyAlgorithm::MlDsa87 => {
                         let key_id = format!("{leaf}{ML_DSA_87_ISSUER_KEY_SUFFIX}");
                         let public_key = self
@@ -573,12 +570,13 @@ mod tests {
 
     const AGENT: &str = "agent:abc";
 
-    fn webvh_policy() -> Option<ContextDidPolicy> {
+    fn webvh_policy(key_algorithm: ControlKeyAlgorithm) -> Option<ContextDidPolicy> {
         Some(ContextDidPolicy {
             method: ContextDidMethod::DidWebvh,
             hosting: Hosting::VtaServer {
                 server_id: "host-1".to_string(),
             },
+            key_algorithm,
         })
     }
 
@@ -589,15 +587,16 @@ mod tests {
         (vta, url)
     }
 
-    /// A gateway that signs in with an ML-DSA-87 control key gives a new
-    /// `did:webvh` context an ML-DSA-87 key: minted in the context, then
-    /// published as the DID's only assertion and authentication method, so the
-    /// context signs `mldsa87-jcs-2024`.
+    /// With `context_key_algorithm` `mldsa87`, a new `did:webvh` context gets
+    /// an ML-DSA-87 key even when the gateway signs in with an Ed25519 control
+    /// key: minted in the context, then published as the DID's only assertion
+    /// and authentication method, so the context signs `mldsa87-jcs-2024`.
     #[tokio::test]
-    async fn an_ml_dsa_87_gateway_creates_a_did_webvh_context_that_signs_with_ml_dsa_87() {
+    async fn a_did_webvh_context_set_to_ml_dsa_87_signs_with_ml_dsa_87_whatever_the_control_key() {
         let (vta, url) = ml_dsa_87_vta().await;
-        let client = vta.client(&url, ControlKey::ml_dsa_87_from_seeds([21u8; 32], [22u8; 32]));
-        let creator = GatewayContextCreator::new(Arc::clone(&client), "gw".to_string()).with_did_policy(webvh_policy());
+        let client = vta.client(&url, ControlKey::from_seed([21u8; 32]));
+        let creator = GatewayContextCreator::new(Arc::clone(&client), "gw".to_string())
+            .with_did_policy(webvh_policy(ControlKeyAlgorithm::MlDsa87));
 
         let context_id = creator
             .create_context(AGENT)
@@ -640,13 +639,17 @@ mod tests {
         assert_eq!(signed["proof"]["verificationMethod"], json!(vta.verification_method()));
     }
 
-    /// An Ed25519 gateway mints no key and sends no document: the trust agent
+    /// With `context_key_algorithm` `ed25519` the gateway mints no key and
+    /// sends no document, even behind an ML-DSA-87 control key: the trust agent
     /// composes the `did:webvh`, as before.
     #[tokio::test]
-    async fn an_ed25519_gateway_leaves_the_did_webvh_to_the_trust_agent() {
+    async fn a_did_webvh_context_set_to_ed25519_is_left_to_the_trust_agent_whatever_the_control_key() {
         let (vta, url) = ml_dsa_87_vta().await;
-        let creator = GatewayContextCreator::new(vta.client(&url, ControlKey::from_seed([23u8; 32])), "gw".to_string())
-            .with_did_policy(webvh_policy());
+        let creator = GatewayContextCreator::new(
+            vta.client(&url, ControlKey::ml_dsa_87_from_seeds([23u8; 32], [24u8; 32])),
+            "gw".to_string(),
+        )
+        .with_did_policy(webvh_policy(ControlKeyAlgorithm::Ed25519));
 
         creator
             .create_context(AGENT)

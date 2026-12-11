@@ -8,8 +8,10 @@ changes:
         gateway's credentials and presentations with mldsa87-jcs-2024 proofs, through
         keys/sign-document 0.3; Ed25519 contexts keep eddsa-jcs-2022 through 0.1. The gateway
         verifies each answer under the context's key and accepts only the cryptosuite of that
-        key. A gateway that signs in with an ML-DSA-87 control key gives each did:webvh context it
-        creates an ML-DSA-87 key; did:key contexts stay Ed25519. The credential verifier and the
+        key. Each did:webvh context the gateway creates gets an issuer key of [vta]
+        context_key_algorithm, mldsa87 by default and independent of the control key, which needs
+        a trust agent serving keys/sign-document 0.3; existing contexts keep their key and did:key
+        contexts stay Ed25519. The credential verifier and the
         presentation replay check accept mldsa87-jcs-2024 proofs, each only under an ML-DSA-87 key.
     - timestamp: '2026-12-11T01:00:00Z'
       title: Accept ML-DSA-87 peer issuer attestations and DID-auth responses

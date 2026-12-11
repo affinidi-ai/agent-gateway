@@ -55,6 +55,8 @@ pub enum Hosting {
 pub struct ContextDidPolicy {
     pub method: ContextDidMethod,
     pub hosting: Hosting,
+    /// The issuer key algorithm of a new `did:webvh` context.
+    pub key_algorithm: crate::config::vta::ControlKeyAlgorithm,
 }
 
 impl ContextDidPolicy {
@@ -90,6 +92,9 @@ impl ContextDidPolicy {
         Ok(Self {
             method: config.context_did_method,
             hosting,
+            key_algorithm: config
+                .context_key_algorithm
+                .unwrap_or(crate::config::vta::ControlKeyAlgorithm::MlDsa87),
         })
     }
 }
@@ -467,6 +472,23 @@ mod tests {
     }
 
     #[test]
+    fn a_new_context_key_is_ml_dsa_87_unless_set_to_ed25519() {
+        use crate::config::vta::ControlKeyAlgorithm;
+        let policy = |algorithm: Option<ControlKeyAlgorithm>| {
+            let mut config = config(ContextDidMethod::DidWebvh, ContextDidHosting::VtaServer, Some("host-1"));
+            config.context_key_algorithm = algorithm;
+            ContextDidPolicy::from_config(&config, PathBuf::from("/srv"), None)
+                .unwrap()
+                .key_algorithm
+        };
+        assert_eq!(policy(None), ControlKeyAlgorithm::MlDsa87);
+        assert_eq!(policy(Some(ControlKeyAlgorithm::Ed25519)), ControlKeyAlgorithm::Ed25519);
+        assert_eq!(policy(Some(ControlKeyAlgorithm::MlDsa87)), ControlKeyAlgorithm::MlDsa87);
+        let parsed: VtaConfig = toml::from_str("context_key_algorithm = \"ed25519\"").expect("parse");
+        assert_eq!(parsed.context_key_algorithm, Some(ControlKeyAlgorithm::Ed25519));
+    }
+
+    #[test]
     fn gateway_hosting_needs_a_domain_to_serve_at() {
         let err = ContextDidPolicy::from_config(
             &config(ContextDidMethod::DidWebvh, ContextDidHosting::Gateway, None),
@@ -600,6 +622,7 @@ mod live_tests {
                 storage: storage.clone(),
                 domain,
             },
+            key_algorithm: crate::config::vta::ControlKeyAlgorithm::Ed25519,
         }));
         (creator, storage, dir)
     }
