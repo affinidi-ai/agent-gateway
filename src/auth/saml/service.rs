@@ -18,20 +18,30 @@ pub(super) const AUTHN_REQUEST_TTL: Duration = Duration::minutes(5);
 /// Clock skew tolerance applied to assertion NotBefore/NotOnOrAfter checks.
 const CLOCK_SKEW: Duration = Duration::seconds(180);
 
-/// Too many AuthnRequests are outstanding to start another sign-in.
-#[derive(Debug)]
-pub struct TooManyPendingAuthnRequests;
+/// How many `xmlsec1` verifications run at once. A response is posted to `/saml/acs` before any
+/// signature is checked, so this bounds the processes an unauthenticated client can start.
+const MAX_CONCURRENT_VERIFICATIONS: usize = 4;
 
-impl std::fmt::Display for TooManyPendingAuthnRequests {
+/// How long a response waits for a free verification slot before the sign-in is refused as busy.
+const VERIFICATION_SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long `xmlsec1` may run before it is killed and the response refused.
+const XMLSEC1_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Every verification slot stayed taken for [`VERIFICATION_SLOT_WAIT`].
+#[derive(Debug)]
+pub struct SamlVerificationBusy;
+
+impl std::fmt::Display for SamlVerificationBusy {
     fn fmt(
         &self,
         f: &mut std::fmt::Formatter<'_>,
     ) -> std::fmt::Result {
-        f.write_str("too many SAML sign-ins are in progress")
+        f.write_str("too many SAML responses are being verified")
     }
 }
 
-impl std::error::Error for TooManyPendingAuthnRequests {}
+impl std::error::Error for SamlVerificationBusy {}
 
 /// The attributes of an assertion: every value of each attribute, in the order the identity provider sent them.
 pub type SamlAttributes = HashMap<String, Vec<String>>;
@@ -57,6 +67,9 @@ pub struct SamlService {
 
     /// Post-login return targets, keyed by the one-time `RelayState` sent with the request.
     return_targets: ReturnTargetStore,
+
+    /// Slots for concurrent `xmlsec1` verifications.
+    verifications: tokio::sync::Semaphore,
 }
 
 impl SamlService {
@@ -110,6 +123,7 @@ impl SamlService {
             sp_cert,
             pending_requests: PendingRequests::default(),
             return_targets: ReturnTargetStore::default(),
+            verifications: tokio::sync::Semaphore::new(MAX_CONCURRENT_VERIFICATIONS),
         })
     }
 
@@ -152,10 +166,10 @@ impl SamlService {
         Ok(metadata)
     }
 
-    /// Create an authentication request (for SP-initiated flow). Fails with
-    /// [`TooManyPendingAuthnRequests`] when too many requests are still outstanding. A return
-    /// target is kept on the gateway and only its one-time key is sent as `RelayState`; when that
-    /// store is full the request goes without one, so the sign-in lands on the dashboard root.
+    /// Create an authentication request (for SP-initiated flow). When too many requests are
+    /// outstanding the oldest is dropped to record this one. A return target is kept on the
+    /// gateway and only its one-time key is sent as `RelayState`; when that store is full the
+    /// request goes without one, so the sign-in lands on the dashboard root.
     pub fn create_authn_request(
         &self,
         return_target: Option<&str>,
@@ -167,12 +181,8 @@ impl SamlService {
         let issue_instant = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
         let now = Utc::now();
-        if !self
-            .pending_requests
-            .register(request_id.clone(), now)
-        {
-            return Err(TooManyPendingAuthnRequests.into());
-        }
+        self.pending_requests
+            .register(request_id.clone(), now);
 
         // Create AuthnRequest XML
         let authn_request = format!(
@@ -312,7 +322,7 @@ impl SamlService {
     }
 
     /// Validate a SAML response and extract assertions
-    pub fn validate_response(
+    pub async fn validate_response(
         &self,
         saml_response: &str,
     ) -> Result<Assertion> {
@@ -336,11 +346,16 @@ impl SamlService {
         // the original, genuinely-signed one is what gets verified.
         reject_multiple_assertions(&response_xml)?;
         check_signature_covers_the_response(&response_xml)?;
+        self.check_answers_an_outstanding_request(&response_xml)?;
 
         // Verify the IdP's XML-DSig signature with the xmlsec1 CLI — which
         // resolves the SAML Assertion `ID` reference that samael 0.0.21
         // cannot — before trusting any content in the response.
-        verify_xml_signature(response_xml.as_bytes(), &self.config.idp_cert_path)?;
+        let _slot = tokio::time::timeout(VERIFICATION_SLOT_WAIT, self.verifications.acquire())
+            .await
+            .map_err(|_| SamlVerificationBusy)?
+            .context("SAML verification has stopped")?;
+        verify_xml_signature(response_xml.as_bytes(), &self.config.idp_cert_path).await?;
 
         let response: Response = quick_xml::de::from_str(&response_xml).context("Failed to parse SAML response XML")?;
 
@@ -360,6 +375,24 @@ impl SamlService {
 
         info!("SAML response validated successfully");
         Ok(assertion)
+    }
+
+    /// Refuse a response whose `InResponseTo` names no outstanding AuthnRequest before it costs
+    /// an `xmlsec1` run. The request stays outstanding: only a verified response consumes it, in
+    /// [`check_response_structure`].
+    fn check_answers_an_outstanding_request(
+        &self,
+        response_xml: &str,
+    ) -> Result<()> {
+        let in_response_to = response_in_response_to(response_xml)?
+            .context("SAML response missing InResponseTo (unsolicited responses are not accepted)")?;
+        if !self
+            .pending_requests
+            .is_outstanding(&in_response_to, Utc::now())
+        {
+            anyhow::bail!("SAML response does not match an outstanding AuthnRequest (possible replay)");
+        }
+        Ok(())
     }
 
     /// Validate response structure
@@ -524,6 +557,34 @@ const ALLOWED_TRANSFORMS: [&str; 7] = [
     "http://www.w3.org/2006/12/xml-c14n11",
     "http://www.w3.org/2006/12/xml-c14n11#WithComments",
 ];
+
+/// The `InResponseTo` attribute of the response's root element, read without trusting or
+/// deserializing the rest of the document.
+fn response_in_response_to(xml: &str) -> Result<Option<String>> {
+    use quick_xml::events::Event;
+
+    let mut reader = quick_xml::Reader::from_str(xml);
+    loop {
+        let root = match reader
+            .read_event()
+            .context("Failed to scan SAML response for InResponseTo")?
+        {
+            Event::Start(element) | Event::Empty(element) => element,
+            Event::Eof => return Ok(None),
+            _ => continue,
+        };
+        for attribute in root.attributes() {
+            let attribute = attribute.context("Failed to read a SAML response attribute")?;
+            if attribute.key.as_ref() == b"InResponseTo" {
+                let value = attribute
+                    .decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, reader.decoder())
+                    .context("Failed to read a SAML response attribute")?;
+                return Ok(Some(value.into_owned()));
+            }
+        }
+        return Ok(None);
+    }
+}
 
 /// Refuse a response unless the signature xmlsec1 verifies covers what sign-in reads. xmlsec1
 /// verifies only the first `ds:Signature` in the document, against the element its `Reference`
@@ -770,7 +831,10 @@ impl Drop for TempFileGuard {
 ///
 /// xmlsec1 1.3 also needs `--lax-key-search` to use that key, and 1.2.37
 /// refuses the option, so it is passed only to 1.3 and later.
-fn verify_xml_signature(
+///
+/// xmlsec1 runs as a child the async runtime waits on, never on a worker thread, and is killed
+/// when it runs past [`XMLSEC1_TIME_LIMIT`].
+async fn verify_xml_signature(
     xml_bytes: &[u8],
     idp_cert_path: &str,
 ) -> Result<()> {
@@ -787,12 +851,15 @@ fn verify_xml_signature(
     std::io::Write::write_all(&mut f, xml_bytes).context("Failed to stage SAML response for verification")?;
     drop(f);
 
-    let mut command = std::process::Command::new("xmlsec1");
+    let needs_lax_key_search = tokio::task::spawn_blocking(xmlsec1_needs_lax_key_search)
+        .await
+        .context("Failed to read the xmlsec1 version")?;
+    let mut command = xmlsec1();
     command.arg("--verify");
-    if xmlsec1_needs_lax_key_search() {
+    if needs_lax_key_search {
         command.arg("--lax-key-search");
     }
-    let output = command
+    command
         .args([
             "--pubkey-cert-pem",
             idp_cert_path,
@@ -805,9 +872,8 @@ fn verify_xml_signature(
             "--id-attr:ID",
             "urn:oasis:names:tc:SAML:2.0:protocol:Response",
         ])
-        .arg(&tmp)
-        .output()
-        .context("Failed to run xmlsec1 (install the xmlsec1 CLI)")?;
+        .arg(&tmp);
+    let output = output_within(tokio::process::Command::from(command), XMLSEC1_TIME_LIMIT).await?;
 
     if output.status.success() {
         Ok(())
@@ -817,11 +883,45 @@ fn verify_xml_signature(
     }
 }
 
+/// An `xmlsec1` command whose environment holds only `PATH`, so the gateway's own environment,
+/// which can carry `AG_MASTER_KEY` and `AG_BACKUP_ENCRYPTION_KEY`, never reaches it.
+fn xmlsec1() -> std::process::Command {
+    command_with_path_only("xmlsec1")
+}
+
+fn command_with_path_only(program: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    command.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
+    }
+    command
+}
+
+/// Runs `command` with no input and returns its exit status and stderr, killing it if it is still
+/// running after `limit`.
+async fn output_within(
+    mut command: tokio::process::Command,
+    limit: std::time::Duration,
+) -> Result<std::process::Output> {
+    let child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("Failed to run xmlsec1 (install the xmlsec1 CLI)")?;
+    tokio::time::timeout(limit, child.wait_with_output())
+        .await
+        .map_err(|_| anyhow::anyhow!("xmlsec1 did not finish within {limit:?}"))?
+        .context("Failed to run xmlsec1")
+}
+
 /// Whether the installed `xmlsec1` is 1.3 or later.
 fn xmlsec1_needs_lax_key_search() -> bool {
     static NEEDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     lax_key_search_cached(&NEEDS, || {
-        std::process::Command::new("xmlsec1")
+        xmlsec1()
             .arg("--version")
             .output()
             .and_then(version_text)
@@ -1089,7 +1189,7 @@ mod tests {
     fn accepts_matching_pending_request_and_consumes_it() {
         let now = Utc::now();
         let pending = PendingRequests::default();
-        assert!(pending.register("req-1".to_string(), now));
+        pending.register("req-1".to_string(), now);
         let response = response_with(Some(SUCCESS), Some(ACS_URL), Some("req-1"));
 
         assert!(check_response_structure(&response, ACS_URL, &pending, now).is_ok());
@@ -1108,7 +1208,7 @@ mod tests {
     fn rejects_expired_pending_request() {
         let now = Utc::now();
         let pending = PendingRequests::default();
-        assert!(pending.register("req-1".to_string(), now - AUTHN_REQUEST_TTL - Duration::seconds(1)));
+        pending.register("req-1".to_string(), now - AUTHN_REQUEST_TTL - Duration::seconds(1));
         let response = response_with(Some(SUCCESS), Some(ACS_URL), Some("req-1"));
         assert!(check_response_structure(&response, ACS_URL, &pending, now).is_err());
     }
@@ -1124,7 +1224,7 @@ mod tests {
     fn rejects_missing_status() {
         let now = Utc::now();
         let pending = PendingRequests::default();
-        assert!(pending.register("req-1".to_string(), now));
+        pending.register("req-1".to_string(), now);
         let response = response_with(None, Some(ACS_URL), Some("req-1"));
         assert!(check_response_structure(&response, ACS_URL, &pending, now).is_err());
     }
@@ -1133,7 +1233,7 @@ mod tests {
     fn rejects_failure_status_code() {
         let now = Utc::now();
         let pending = PendingRequests::default();
-        assert!(pending.register("req-1".to_string(), now));
+        pending.register("req-1".to_string(), now);
         let response =
             response_with(Some("urn:oasis:names:tc:SAML:2.0:status:Requester"), Some(ACS_URL), Some("req-1"));
         assert!(check_response_structure(&response, ACS_URL, &pending, now).is_err());
@@ -1143,7 +1243,7 @@ mod tests {
     fn rejects_missing_destination() {
         let now = Utc::now();
         let pending = PendingRequests::default();
-        assert!(pending.register("req-1".to_string(), now));
+        pending.register("req-1".to_string(), now);
         let response = response_with(Some(SUCCESS), None, Some("req-1"));
         assert!(check_response_structure(&response, ACS_URL, &pending, now).is_err());
     }
@@ -1152,7 +1252,7 @@ mod tests {
     fn rejects_wrong_destination() {
         let now = Utc::now();
         let pending = PendingRequests::default();
-        assert!(pending.register("req-1".to_string(), now));
+        pending.register("req-1".to_string(), now);
         let response = response_with(Some(SUCCESS), Some("https://evil.example/acs"), Some("req-1"));
         assert!(check_response_structure(&response, ACS_URL, &pending, now).is_err());
     }
@@ -1238,6 +1338,182 @@ mod tests {
         format!(
             r#"<saml:Assertion ID="_assertion"><saml:Issuer>idp</saml:Issuer>{signature}<saml:Subject/></saml:Assertion>"#
         )
+    }
+
+    fn response_answering(
+        in_response_to: &str,
+        body: &str,
+    ) -> String {
+        format!(
+            r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_response" InResponseTo="{in_response_to}"><saml:Issuer>idp</saml:Issuer>{body}</samlp:Response>"#
+        )
+    }
+
+    fn signed_response_answering(in_response_to: &str) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD
+            .encode(response_answering(in_response_to, &assertion(&enveloped("#_assertion"))))
+    }
+
+    fn service(dir: &std::path::Path) -> SamlService {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::default()
+            .self_signed(&key)
+            .unwrap();
+        let cert_path = dir.join("idp.crt");
+        std::fs::write(&cert_path, cert.pem()).unwrap();
+        SamlService::new(SamlConfig {
+            idp_entity_id: "test-idp".to_string(),
+            idp_sso_url: "https://idp.example.test/sso".to_string(),
+            idp_slo_url: None,
+            sp_entity_id: "test-sp".to_string(),
+            sp_acs_url: ACS_URL.to_string(),
+            idp_cert_path: cert_path
+                .to_string_lossy()
+                .to_string(),
+            attribute_mapping: crate::auth::auth_config::SamlAttributeMapping::default(),
+            role_mapping: HashMap::new(),
+            default_role: None,
+            require_encrypted_assertions: false,
+            sign_requests: false,
+            sp_key_path: None,
+            sp_cert_path: None,
+            graph_api: None,
+            login_throttle: Default::default(),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn the_in_response_to_of_the_root_response_is_read() {
+        let xml = format!(r#"<?xml version="1.0"?>{}"#, response_answering("_req-1", ""));
+
+        assert_eq!(
+            response_in_response_to(&xml)
+                .unwrap()
+                .as_deref(),
+            Some("_req-1")
+        );
+    }
+
+    #[test]
+    fn an_in_response_to_below_the_root_is_not_read_as_the_responses() {
+        let xml = response(
+            r#"<saml:Assertion ID="_assertion"><saml:Subject><saml:SubjectConfirmation><saml:SubjectConfirmationData InResponseTo="_inner"/></saml:SubjectConfirmation></saml:Subject></saml:Assertion>"#,
+        );
+
+        assert_eq!(response_in_response_to(&xml).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_response_to_no_outstanding_request_is_refused_before_it_is_verified() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = service(dir.path());
+
+        let error = service
+            .validate_response(&signed_response_answering("_unknown"))
+            .await
+            .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("does not match an outstanding AuthnRequest"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_response_that_fails_verification_leaves_its_request_outstanding() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = service(dir.path());
+        service
+            .pending_requests
+            .register("_req".to_string(), Utc::now());
+
+        let error = service
+            .validate_response(&signed_response_answering("_req"))
+            .await
+            .unwrap_err();
+
+        assert!(
+            !error
+                .to_string()
+                .contains("outstanding AuthnRequest"),
+            "{error}"
+        );
+        assert!(
+            service
+                .pending_requests
+                .is_outstanding("_req", Utc::now())
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_response_is_refused_as_busy_while_every_verification_slot_is_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = service(dir.path());
+        service
+            .pending_requests
+            .register("_req".to_string(), Utc::now());
+        let _taken = service
+            .verifications
+            .acquire_many(MAX_CONCURRENT_VERIFICATIONS as u32)
+            .await
+            .unwrap();
+
+        let error = service
+            .validate_response(&signed_response_answering("_req"))
+            .await
+            .unwrap_err();
+
+        assert!(error.is::<SamlVerificationBusy>(), "{error}");
+        assert!(
+            service
+                .pending_requests
+                .is_outstanding("_req", Utc::now())
+        );
+    }
+
+    #[test]
+    fn xmlsec1_gets_only_path_from_the_gateway_environment() {
+        let output = command_with_path_only("env")
+            .output()
+            .unwrap();
+
+        let names: Vec<String> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| {
+                line.split_once('=')
+                    .map(|(name, _)| name.to_string())
+            })
+            .collect();
+        assert_eq!(names, vec!["PATH".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_command_running_past_its_limit_is_killed() {
+        let dir = tempfile::tempdir().unwrap();
+        let finished = dir.path().join("finished");
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .arg("-c")
+            .arg(format!("sleep 1; touch '{}'", finished.display()));
+        let started = std::time::Instant::now();
+
+        let error = output_within(command, std::time::Duration::from_millis(100))
+            .await
+            .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("did not finish"),
+            "{error}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert!(!finished.exists());
     }
 
     #[test]

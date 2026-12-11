@@ -5299,6 +5299,7 @@ async fn initialize_saml_state(
         login_throttle: Arc::new(crate::sts::throttle::TokenEndpointThrottle::per_client_ip(
             &saml_config.login_throttle,
         )),
+        acs_throttle: Arc::new(crate::sts::throttle::TokenEndpointThrottle::per_client_ip(&saml_config.login_throttle)),
     })
 }
 
