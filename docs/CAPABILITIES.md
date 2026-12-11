@@ -113,7 +113,8 @@ plus a margin for clock differences; a
 DID that listed it from its first version claims it at once. A gateway whose published DID document leaves the Multikey out of
 either adds it when it starts Active, or when a Standby node is promoted (see
 [Server mode](CONFIGURATION_RELOAD.md#server-mode)): a `did:webvh` DID gets a new log
-version signed with the gateway key, so the DID and its earlier versions stay as they are, and a
+version signed with the update key its log committed to (see
+[Update keys and pre-rotation](TRUST_AGENT_SIGNING.md#update-keys-and-pre-rotation)), so the DID and its earlier versions stay as they are, and a
 `did:web` DID gets its document rewritten. Each managed agent DID is repaired the same way at
 those times, with a new log version signed by the agent's own key; an agent DID document that
 does not publish the Multikey gets it published too, as the agent key it already holds, and an

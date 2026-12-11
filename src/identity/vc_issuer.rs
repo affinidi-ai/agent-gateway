@@ -163,7 +163,7 @@ pub(crate) fn public_key_agreement_jwk(
 
 #[cfg(feature = "didwebvh")]
 use crate::identity::didwebvh::signing_key_repair::{
-    Repair, add_signing_key_to_relationships, append_signing_key_version as append_version,
+    LogUpdateKey, Repair, add_signing_key_to_relationships, append_signing_key_version as append_version,
 };
 
 /// The parallel `did:web` document of a `did:webvh` log state, encoded as the gateway serves it
@@ -1209,8 +1209,16 @@ impl VCIssuer {
             warn!("Gateway DID {} has no did.jsonl; repairing its did.json only", config.proxy_did);
             return Self::authorize_signing_key_in_did_document(config, None).await;
         };
-        match append_version(&config.storage_path, &log, &config.proxy_did, &config.signing_key, false, still_active)
-            .await?
+        match append_version(
+            &config.storage_path,
+            &log,
+            &config.proxy_did,
+            &config.signing_key,
+            LogUpdateKey::PreRotated,
+            false,
+            still_active,
+        )
+        .await?
         {
             Repair::Unchanged { state } => {
                 let caught_up = Self::authorize_signing_key_in_did_document(config, Some(&state)).await?;
@@ -1404,7 +1412,7 @@ impl VCIssuer {
                 unlisted_dids.insert(record.did.clone());
                 continue;
             }
-            match append_version(&dir, &log, &record.did, &key, true, still_active).await {
+            match append_version(&dir, &log, &record.did, &key, LogUpdateKey::SigningKey, true, still_active).await {
                 Ok(Repair::Appended { .. }) => {
                     sweep
                         .repaired
@@ -1544,9 +1552,10 @@ impl VCIssuer {
 
     /// Migrate the gateway `proxy_did` from `did:web:` to `did:webvh:` on first boot after upgrade.
     ///
-    /// Delegates to `create_webvh_did` (the same spec-compliant helper used by
-    /// channels and trust-registries) and persists the birth log to
-    /// `{storage_path}/did.jsonl`.  Returns the new canonical `did:webvh` DID.
+    /// Persists the birth log to `{storage_path}/did.jsonl` and returns the new canonical
+    /// `did:webvh` DID. The log uses pre-rotated update keys (see
+    /// [`update_keys`](crate::identity::didwebvh::update_keys)), never the signing key: the birth
+    /// entry is signed by a fresh update key and commits to the next, whose seed is stored first.
     ///
     /// This function is **idempotent**: if `did.jsonl` already exists it reads the
     /// SCID from the first line and returns the corresponding DID without touching
@@ -1556,10 +1565,10 @@ impl VCIssuer {
     async fn migrate_proxy_did_to_webvh(
         storage_path: &std::path::Path,
         proxy_did: &str,
-        signing_key: &JWK,
     ) -> Result<String> {
-        use crate::identity::didwebvh::create::create_webvh_did;
+        use crate::identity::didwebvh::create::create_webvh_did_committing;
         use crate::identity::didwebvh::types::LogEntry;
+        use crate::identity::didwebvh::update_keys;
 
         let domain_encoded = proxy_did
             .strip_prefix("did:web:")
@@ -1591,14 +1600,20 @@ impl VCIssuer {
         let did_doc_value: serde_json::Value =
             serde_json::from_str(&placeholder_json).context("Failed to parse did.json for webvh migration")?;
 
-        // Extract the Ed25519 private key as a JSON value for the didwebvh_rs helper.
-        let private_jwk = serde_json::to_value(signing_key)?;
-
         // Derive the base URL from the domain-encoded portion of the did:web
         let domain = domain_encoded.replace("%3A", ":");
         let base_url = crate::identity::didwebvh::base_url_for_domain(&domain);
 
-        let result = create_webvh_did(&private_jwk, did_doc_value, &base_url).await?;
+        let birth = update_keys::fresh_seed();
+        let next = update_keys::fresh_seed();
+        update_keys::write_seeds(storage_path, &[&next]).await?;
+        let result = create_webvh_did_committing(
+            &update_keys::private_jwk(&birth),
+            did_doc_value,
+            &base_url,
+            Some(update_keys::commitment(&next)?),
+        )
+        .await?;
 
         // Persist birth log
         crate::storage::did_artifacts::write_did_log_raw(storage_path, &result.log_entry_json).await?;
@@ -1895,7 +1910,7 @@ impl VCIssuer {
         // Runs on first boot (new config) and on subsequent boots if still did:web: (legacy upgrade path).
         #[cfg(feature = "didwebvh")]
         let proxy_did = if proxy_did.starts_with("did:web:") {
-            match Self::migrate_proxy_did_to_webvh(&storage_path, &proxy_did, &key).await {
+            match Self::migrate_proxy_did_to_webvh(&storage_path, &proxy_did).await {
                 Ok(new_did) => {
                     // Key IDs first: a did:webvh issuer_config.json marks the upgrade complete.
                     Self::update_didcomm_key_ids(&storage_path, &proxy_did, &new_did).await;
@@ -4587,6 +4602,407 @@ mod tests {
 
         assert!(format!("{err:#}").contains("updateKey"), "unexpected error: {err:#}");
         assert_eq!(std::fs::read_to_string(dir.join("did.jsonl")).unwrap(), log_before);
+    }
+
+    #[cfg(feature = "didwebvh")]
+    fn log_update_key(entry: &serde_json::Value) -> String {
+        entry["proof"][0]["verificationMethod"]
+            .as_str()
+            .and_then(|vm| vm.rsplit_once('#'))
+            .map(|(_, multibase)| multibase.to_string())
+            .expect("a did:key proof")
+    }
+
+    #[cfg(feature = "didwebvh")]
+    fn committed_hashes(entry: &serde_json::Value) -> Vec<String> {
+        entry["parameters"]["nextKeyHashes"]
+            .as_array()
+            .map(|hashes| {
+                hashes
+                    .iter()
+                    .filter_map(|hash| hash.as_str())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[cfg(feature = "didwebvh")]
+    fn hash_of(multibase: &str) -> String {
+        affinidi_secrets_resolver::secrets::Secret::base58_hash_string(multibase).unwrap()
+    }
+
+    #[cfg(feature = "didwebvh")]
+    async fn stored_update_key_hashes(dir: &Path) -> Vec<String> {
+        crate::identity::didwebvh::update_keys::read_seeds(dir)
+            .await
+            .unwrap()
+            .iter()
+            .map(|seed| crate::identity::didwebvh::update_keys::commitment(seed).unwrap())
+            .collect()
+    }
+
+    #[cfg(feature = "didwebvh")]
+    async fn gateway_signing_multibase(issuer: &VCIssuer) -> String {
+        crate::identity::ssi::did_utils::jwk_to_multibase_ed25519(
+            &issuer
+                .config
+                .read()
+                .await
+                .signing_key,
+        )
+        .unwrap()
+    }
+
+    #[cfg(feature = "didwebvh")]
+    async fn gateway_log_resolves(issuer: &VCIssuer) -> bool {
+        let dir = issuer
+            .get_storage_path()
+            .await;
+        let log = crate::storage::did_artifacts::read_did_log_raw(&dir)
+            .await
+            .unwrap()
+            .unwrap();
+        let did = issuer
+            .get_issuer_did()
+            .await
+            .unwrap();
+        crate::identity::didwebvh::handlers::build_webvh_state(
+            &did,
+            &crate::identity::didwebvh::signing_key_repair::log_entries(&log),
+        )
+        .await
+        .is_ok()
+    }
+
+    /// Appends, as another change to the gateway DID would, a version signed by the committed
+    /// update key whose document no longer lists the signing Multikey under `authentication`, so
+    /// the next repair appends a version again.
+    #[cfg(feature = "didwebvh")]
+    async fn unlist_signing_key_for_authentication(issuer: &VCIssuer) {
+        use crate::identity::didwebvh::update_keys;
+
+        let config = issuer
+            .config
+            .read()
+            .await
+            .clone();
+        let dir = &config.storage_path;
+        let log = crate::storage::did_artifacts::read_did_log_raw(dir)
+            .await
+            .unwrap()
+            .unwrap();
+        let state = crate::identity::didwebvh::handlers::build_webvh_state(
+            &config.proxy_did,
+            &crate::identity::didwebvh::signing_key_repair::log_entries(&log),
+        )
+        .await
+        .unwrap();
+        let keys = update_keys::next_entry_keys(dir, &state, update_keys::seed_of(&config.signing_key).unwrap())
+            .await
+            .unwrap();
+        let mut document = crate::identity::didwebvh::signing_key_repair::latest_entry(&log).unwrap()["state"].clone();
+        let multikey_id = format!("{}#{DEFAULT_SIGNING_KEY_ID}", config.proxy_did);
+        document["authentication"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|id| *id != multikey_id.as_str());
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let updated = didwebvh_rs::prelude::update_did(
+            didwebvh_rs::prelude::UpdateDIDConfig::<crate::vta::local::VtaDiSigner, crate::vta::local::VtaDiSigner>::builder_generic()
+                .state(state)
+                .signing_key(keys.signing_key().unwrap())
+                .update_keys(keys.update_keys())
+                .next_key_hashes(keys.next_key_hashes().unwrap())
+                .document(document)
+                .build()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        crate::storage::did_artifacts::append_did_log_raw(
+            dir,
+            &log,
+            &serde_json::to_string(updated.log_entry()).unwrap(),
+        )
+        .await
+        .unwrap();
+        update_keys::drop_spent(dir, &keys).await;
+    }
+
+    /// From entry `from` on, each entry is signed by the one update key the entry before
+    /// committed to and reveals only that key; every entry from `from - 1` commits one key; no
+    /// update key signs twice, is published before it signs, or is the gateway signing key.
+    #[cfg(feature = "didwebvh")]
+    fn assert_pre_rotated_from(
+        entries: &[serde_json::Value],
+        from: usize,
+        signing_multibase: &str,
+    ) {
+        let lines: Vec<String> = entries
+            .iter()
+            .map(|entry| entry.to_string())
+            .collect();
+        let mut seen = Vec::new();
+        for k in from..entries.len() {
+            let signer = log_update_key(&entries[k]);
+            assert_eq!(
+                committed_hashes(&entries[k - 1]),
+                vec![hash_of(&signer)],
+                "entry {k} is signed by the committed key"
+            );
+            assert_eq!(entries[k]["parameters"]["updateKeys"], json!([signer]), "entry {k} reveals only its signer");
+            assert!(!seen.contains(&signer), "an update key signs once");
+            assert!(
+                !lines[..k]
+                    .iter()
+                    .any(|line| line.contains(&signer)),
+                "entry {k}'s update key was not published before it signed"
+            );
+            assert_ne!(signer, signing_multibase, "the signing key is not an update key");
+            seen.push(signer);
+        }
+        for entry in &entries[from - 1..] {
+            assert_eq!(committed_hashes(entry).len(), 1, "every entry commits the next update key: {entry}");
+        }
+    }
+
+    /// A new gateway's DID log is signed by an update key of its own, not the signing key it
+    /// publishes, and commits to the next update key, whose seed is stored beside the log.
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn gateway_did_log_is_born_with_pre_rotated_update_keys() {
+        let (issuer, _temp_dir) = crate::identity::test_helpers::test_vc_issuer().await;
+        let entries = did_log_entries(&issuer).await;
+        let [birth] = entries.as_slice() else { panic!("one entry") };
+
+        let update_key = log_update_key(birth);
+        assert_eq!(birth["parameters"]["updateKeys"], json!([update_key]));
+        assert_ne!(update_key, gateway_signing_multibase(&issuer).await);
+        assert!(
+            !birth["state"]
+                .to_string()
+                .contains(&update_key),
+            "the update key is not in the document"
+        );
+        assert_eq!(committed_hashes(birth).len(), 1);
+        assert_eq!(
+            stored_update_key_hashes(
+                &issuer
+                    .get_storage_path()
+                    .await
+            )
+            .await,
+            committed_hashes(birth)
+        );
+    }
+
+    /// The upgrade from did:web, the repair and any later change are each signed by the update key
+    /// the entry before committed to, and only the next key stays stored.
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn every_gateway_did_log_entry_is_signed_by_the_update_key_the_entry_before_committed_to() {
+        let (issuer, _temp_dir) = crate::identity::test_helpers::test_vc_issuer_without_assertion_multikey().await;
+        assert!(
+            issuer
+                .authorize_signing_key()
+                .await
+                .unwrap()
+        );
+        unlist_signing_key_for_authentication(&issuer).await;
+        assert!(
+            issuer
+                .authorize_signing_key()
+                .await
+                .unwrap()
+        );
+
+        let entries = did_log_entries(&issuer).await;
+        assert_eq!(entries.len(), 4);
+        assert!(gateway_log_resolves(&issuer).await);
+        assert_pre_rotated_from(&entries, 1, &gateway_signing_multibase(&issuer).await);
+        assert_ne!(log_update_key(&entries[0]), gateway_signing_multibase(&issuer).await);
+        assert_eq!(
+            stored_update_key_hashes(
+                &issuer
+                    .get_storage_path()
+                    .await
+            )
+            .await,
+            committed_hashes(&entries[3]),
+            "only the next update key stays stored"
+        );
+    }
+
+    /// A version signed by the gateway signing key, which the log never committed to, does not
+    /// resolve, even when it names that key in `updateKeys`.
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn a_gateway_did_log_entry_signed_by_an_uncommitted_key_is_refused() {
+        let (issuer, _temp_dir) = crate::identity::test_helpers::test_vc_issuer().await;
+        let config = issuer
+            .config
+            .read()
+            .await
+            .clone();
+        let log = crate::storage::did_artifacts::read_did_log_raw(&config.storage_path)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut lines = crate::identity::didwebvh::signing_key_repair::log_entries(&log);
+        let state = crate::identity::didwebvh::handlers::build_webvh_state(&config.proxy_did, &lines)
+            .await
+            .unwrap();
+        let signing_multibase = gateway_signing_multibase(&issuer).await;
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+
+        let attempt = didwebvh_rs::prelude::update_did(
+            didwebvh_rs::prelude::UpdateDIDConfig::<crate::vta::local::VtaDiSigner, crate::vta::local::VtaDiSigner>::builder_generic()
+                .state(state)
+                .signing_key(
+                    crate::identity::didwebvh::handlers::build_signing_secret(
+                        &serde_json::to_value(&config.signing_key).unwrap(),
+                    )
+                    .unwrap(),
+                )
+                .update_keys(vec![didwebvh_rs::Multibase::new(signing_multibase.clone())])
+                .next_key_hashes(vec![didwebvh_rs::Multibase::new(hash_of(&signing_multibase))])
+                .document(crate::identity::didwebvh::signing_key_repair::latest_entry(&log).unwrap()["state"].clone())
+                .build()
+                .unwrap(),
+        )
+        .await;
+
+        let refused = match attempt {
+            Err(_) => true,
+            Ok(updated) => {
+                lines.push(serde_json::to_string(updated.log_entry()).unwrap());
+                crate::identity::didwebvh::handlers::build_webvh_state(&config.proxy_did, &lines)
+                    .await
+                    .is_err()
+            }
+        };
+        assert!(refused, "an entry signed by an uncommitted key must not resolve");
+    }
+
+    /// The next update key is stored before the version that commits to it is published, and
+    /// the spent one is dropped only after: a node that stops between the steps leaves a log the
+    /// next start can still update.
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn a_restart_between_storing_and_publishing_keeps_the_gateway_did_log_updatable() {
+        use crate::identity::didwebvh::update_keys;
+
+        let (issuer, _temp_dir) = crate::identity::test_helpers::test_vc_issuer_without_assertion_multikey().await;
+        let dir = issuer
+            .get_storage_path()
+            .await;
+        let before = did_log_entries(&issuer).await;
+
+        assert!(
+            !issuer
+                .authorize_signing_key_while(|| false)
+                .await
+                .unwrap()
+        );
+        assert_eq!(did_log_entries(&issuer).await, before, "nothing was published");
+        let stored = update_keys::read_seeds(&dir)
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), 2, "the signer and the next key were stored first");
+
+        assert!(
+            issuer
+                .authorize_signing_key()
+                .await
+                .unwrap()
+        );
+        let next = update_keys::read_seeds(&dir)
+            .await
+            .unwrap();
+        let [next] = next.as_slice() else { panic!("one next key") };
+        update_keys::write_seeds(&dir, &[&stored[0], next])
+            .await
+            .unwrap();
+        unlist_signing_key_for_authentication(&issuer).await;
+        assert!(
+            issuer
+                .authorize_signing_key()
+                .await
+                .unwrap()
+        );
+
+        assert!(gateway_log_resolves(&issuer).await);
+        assert_pre_rotated_from(&did_log_entries(&issuer).await, 1, &gateway_signing_multibase(&issuer).await);
+    }
+
+    /// A gateway DID log written before pre-rotation, by the signing key, turns it on at its next
+    /// version, which the signing key it already trusts signs; later versions are signed by the
+    /// committed update keys.
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn a_gateway_did_log_without_pre_rotation_turns_it_on_at_its_next_entry() {
+        let (issuer, _temp_dir) = crate::identity::test_helpers::test_vc_issuer_without_assertion_multikey().await;
+        let dir = issuer
+            .get_storage_path()
+            .await;
+        let entry = &did_log_entries(&issuer).await[0];
+        let scid = entry["parameters"]["scid"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let document: serde_json::Value = serde_json::from_str(
+            &entry["state"]
+                .to_string()
+                .replace(&format!("did:webvh:{scid}:"), "did:webvh:{SCID}:"),
+        )
+        .unwrap();
+        let signing_key = issuer
+            .config
+            .read()
+            .await
+            .signing_key
+            .clone();
+        let created = crate::identity::didwebvh::create::create_webvh_did(
+            &serde_json::to_value(&signing_key).unwrap(),
+            document,
+            &crate::identity::didwebvh::base_url_for_domain("example.com"),
+        )
+        .await
+        .unwrap();
+        crate::storage::did_artifacts::write_did_log_raw(&dir, &created.log_entry_json)
+            .await
+            .unwrap();
+        crate::identity::didwebvh::update_keys::write_seeds(&dir, &[])
+            .await
+            .unwrap();
+        issuer
+            .config
+            .write()
+            .await
+            .proxy_did = created.final_did.clone();
+        let signing_multibase = gateway_signing_multibase(&issuer).await;
+
+        assert!(
+            issuer
+                .authorize_signing_key()
+                .await
+                .unwrap()
+        );
+        let entries = did_log_entries(&issuer).await;
+        assert!(committed_hashes(&entries[0]).is_empty(), "the old log had no pre-rotation");
+        assert_eq!(log_update_key(&entries[1]), signing_multibase, "signed by the key the log trusts");
+        assert_eq!(committed_hashes(&entries[1]).len(), 1, "pre-rotation is on");
+        unlist_signing_key_for_authentication(&issuer).await;
+        assert!(
+            issuer
+                .authorize_signing_key()
+                .await
+                .unwrap()
+        );
+
+        assert!(gateway_log_resolves(&issuer).await);
+        assert_pre_rotated_from(&did_log_entries(&issuer).await, 2, &signing_multibase);
     }
 
     /// Every relationship of a gateway DID document points at a key it publishes, with the type

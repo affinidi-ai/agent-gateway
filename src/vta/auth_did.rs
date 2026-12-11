@@ -67,10 +67,10 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use crate::identity::didwebvh::base_url_for_domain;
-use zeroize::Zeroizing;
 
+use crate::identity::didwebvh::update_keys;
 use crate::vta::VtaError;
-use crate::vta::control_key::{ControlKey, ed25519_seed_multibase, push_hex};
+use crate::vta::control_key::ControlKey;
 
 /// Path segment the auth DID lives under, in both the identifier and the URL.
 pub const AUTH_DID_PATH_SEGMENT: &str = "vta-auth";
@@ -80,11 +80,6 @@ const AUTH_DID_DIR: &str = "vta_auth";
 
 /// Subdirectory holding one log per managed connection.
 const CONNECTION_DIR: &str = "connections";
-
-/// The secret file, beside a log, holding the seed of the update key the log
-/// committed to last, and while an entry is being published the seed of the
-/// key it commits to next.
-const UPDATE_KEYS_FILE: &str = "update_keys";
 
 /// Where the appliance's own auth DID log lives, given the issuer storage root.
 pub fn auth_did_dir(issuer_storage: &Path) -> PathBuf {
@@ -212,7 +207,7 @@ async fn ensure_did_at(
     let placeholder = format!("did:webvh:{{SCID}}:{domain_encoded}:{path_segments}");
     let document = auth_did_document(&placeholder, &control_key.public_key_multibase());
 
-    let next = Zeroizing::new(rand::random::<[u8; 32]>());
+    let next = update_keys::fresh_seed();
     write_update_seeds(&dir, &[&next]).await?;
     let private_jwk = ed25519_jwk(&control_key.log_signing_seed());
     let base_url = base_url_for_domain(domain);
@@ -243,59 +238,28 @@ async fn ensure_did_at(
     Ok(created.final_did)
 }
 
-/// An Ed25519 update key as a private JWK, which is what the `did:webvh`
-/// signer takes: a log is signed with `eddsa-jcs-2022`. The seed is the
-/// Ed25519 private scalar seed, exactly what the JWK `d` member carries.
 fn ed25519_jwk(seed: &[u8; 32]) -> Value {
-    use base64::Engine;
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-
-    let signing = ed25519_dalek::SigningKey::from_bytes(seed);
-    let public = signing
-        .verifying_key()
-        .to_bytes();
-    json!({
-        "kty": "OKP",
-        "crv": "Ed25519",
-        "x": URL_SAFE_NO_PAD.encode(public),
-        "d": URL_SAFE_NO_PAD.encode(seed.as_slice()),
-    })
+    update_keys::private_jwk(seed)
 }
 
-/// The `nextKeyHashes` entry committing to the update key with `seed`.
 fn update_key_hash(seed: &[u8; 32]) -> Result<String, VtaError> {
-    affinidi_secrets_resolver::secrets::Secret::base58_hash_string(&ed25519_seed_multibase(seed))
-        .map_err(|e| VtaError::Config(format!("[vta] auth DID hash the next update key: {e}")))
+    update_keys::commitment(seed).map_err(|e| VtaError::Config(format!("[vta] auth DID {e:#}")))
 }
 
-/// The update key seeds kept beside the log in `dir`; none for a log that
-/// predates key pre-rotation.
-async fn read_update_seeds(dir: &Path) -> Result<Vec<Zeroizing<[u8; 32]>>, VtaError> {
-    let stored = crate::encryption::secret_file::read_secret_file(&dir.join(UPDATE_KEYS_FILE))
+#[cfg(test)]
+async fn read_update_seeds(dir: &Path) -> Result<Vec<update_keys::Seed>, VtaError> {
+    update_keys::read_seeds(dir)
         .await
-        .map_err(|e| VtaError::Config(format!("[vta] auth DID read the update keys: {e}")))?;
-    let Some(stored) = stored.map(Zeroizing::new) else {
-        return Ok(Vec::new());
-    };
-    stored
-        .split_whitespace()
-        .map(|hex| super::decode_hex_seed(hex).map(Zeroizing::new))
-        .collect()
+        .map_err(|e| VtaError::Config(format!("[vta] auth DID {e:#}")))
 }
 
-/// Replace the update key seeds kept beside the log in `dir` with `seeds`.
 async fn write_update_seeds(
     dir: &Path,
     seeds: &[&[u8; 32]],
 ) -> Result<(), VtaError> {
-    let mut stored = Zeroizing::new(String::with_capacity(seeds.len() * 65));
-    for seed in seeds {
-        push_hex(&mut stored, seed.as_slice());
-        stored.push('\n');
-    }
-    crate::encryption::secret_file::write_secret_file(&dir.join(UPDATE_KEYS_FILE), &stored)
+    update_keys::write_seeds(dir, seeds)
         .await
-        .map_err(|e| VtaError::Config(format!("[vta] auth DID store the update keys: {e}")))
+        .map_err(|e| VtaError::Config(format!("[vta] auth DID {e:#}")))
 }
 
 /// The DID of the log already on disk, if there is one.
@@ -479,44 +443,9 @@ async fn append_key_entry(
     let state = crate::identity::didwebvh::handlers::build_webvh_state(did, &lines)
         .await
         .map_err(|e| config("load the log", e))?;
-    let committed: Option<Vec<String>> = state
-        .log_entries()
-        .last()
-        .and_then(|entry| {
-            entry
-                .validated_parameters
-                .next_key_hashes
-                .as_ref()
-        })
-        .map(|hashes| {
-            hashes
-                .iter()
-                .map(|h| h.as_str().to_string())
-                .collect()
-        });
-
-    let (signer, pre_rotated) = match committed {
-        Some(hashes) => {
-            let mut matching = None;
-            for seed in read_update_seeds(dir).await? {
-                if hashes.contains(&update_key_hash(&seed)?) {
-                    matching = Some(seed);
-                    break;
-                }
-            }
-            let seed = matching.ok_or_else(|| {
-                config("sign the entry", "no stored update key matches the key the log committed to".to_string())
-            })?;
-            (seed, true)
-        }
-        None => (legacy_signer.log_signing_seed(), false),
-    };
-    let next = Zeroizing::new(rand::random::<[u8; 32]>());
-    if pre_rotated {
-        write_update_seeds(dir, &[&signer, &next]).await?;
-    } else {
-        write_update_seeds(dir, &[&next]).await?;
-    }
+    let keys_for_entry = update_keys::next_entry_keys(dir, &state, legacy_signer.log_signing_seed())
+        .await
+        .map_err(|e| config("sign the entry", format!("{e:#}")))?;
 
     let mut document = last["state"].clone();
     document["verificationMethod"] = json!(
@@ -535,16 +464,21 @@ async fn append_key_entry(
             .collect::<Vec<_>>()
     );
 
-    let secret = crate::vta::local::VtaDiSigner::from_jwk(&ed25519_jwk(&signer))
-        .map_err(|e| config("build the signing key", e.log_detail().to_string()))?;
+    let secret = keys_for_entry
+        .signing_key()
+        .map_err(|e| config("sign the entry", format!("{e:#}")))?;
 
     after_version_time(last).await;
     let updated = didwebvh_rs::prelude::update_did(
         didwebvh_rs::prelude::UpdateDIDConfig::<crate::vta::local::VtaDiSigner, crate::vta::local::VtaDiSigner>::builder_generic()
             .state(state)
             .signing_key(secret)
-            .update_keys(vec![didwebvh_rs::Multibase::new(ed25519_seed_multibase(&signer))])
-            .next_key_hashes(vec![didwebvh_rs::Multibase::new(update_key_hash(&next)?)])
+            .update_keys(keys_for_entry.update_keys())
+            .next_key_hashes(
+                keys_for_entry
+                    .next_key_hashes()
+                    .map_err(|e| config("sign the entry", format!("{e:#}")))?,
+            )
             .document(document)
             .build()
             .map_err(|e| config("build the update", e.to_string()))?,
@@ -555,9 +489,7 @@ async fn append_key_entry(
     crate::storage::did_artifacts::append_did_log_raw(dir, &raw, &entry)
         .await
         .map_err(|e| config("publish the entry", e.to_string()))?;
-    if let Err(e) = write_update_seeds(dir, &[&next]).await {
-        tracing::warn!(error = %e.log_detail(), "the spent update key stays stored beside the auth DID log until its next entry");
-    }
+    update_keys::drop_spent(dir, &keys_for_entry).await;
     Ok(true)
 }
 
@@ -642,6 +574,7 @@ pub async fn settle_to_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zeroize::Zeroizing;
 
     /// A rotation that stopped with two keys declared settles on the key the
     /// file holds: the old one if the new one was never promoted, the new one

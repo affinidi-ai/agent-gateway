@@ -30,8 +30,9 @@ code path; ML-DSA-87 signatures (below) are made in the gateway process too.
   which the library sorts.
 - With the Ed25519 key, credential and presentation proofs are `eddsa-rdfc-2022`: the gateway
   builds the canonical hash data and the library signs those bytes, so gateways that predate
-  `eddsa-jcs-2022` verification still accept them. `did:webvh` log entries are signed the same
-  way, always with the Ed25519 key, which stays the log's update key.
+  `eddsa-jcs-2022` verification still accept them. `did:webvh` log entries are signed with
+  `eddsa-jcs-2022`: an agent's by the agent's Ed25519 key, the gateway's own by pre-rotated update
+  keys, never its signing key (see [Update keys and pre-rotation](#update-keys-and-pre-rotation)).
 - **ML-DSA-87.** `did.signing_key_algorithm` in `gateway.json` (`ed25519` or `mldsa87`) chooses
   the key the gateway signs with. Absent, a gateway creating its identity mints an ML-DSA-87 key
   beside its Ed25519 one, and an existing gateway keeps signing as it did; `ed25519` always signs
@@ -419,13 +420,15 @@ control key carries a separate Ed25519 key, which signs its log's first entry.
 
 #### Update keys and pre-rotation
 
-Every `did:webvh` log the gateway publishes for a control key uses key pre-rotation
-(`nextKeyHashes`). Each entry commits to the SHA-256 hash of one fresh Ed25519 update key, and the
+Every `did:webvh` log the gateway publishes for a control key, and the gateway's own `proxy_did`
+log, uses key pre-rotation (`nextKeyHashes`). Each entry commits to the SHA-256 hash of one fresh Ed25519 update key, and the
 next entry must be signed by that key, which it reveals in its `updateKeys` and uses only once. An
 update key's public key is therefore published only in the entry it signs, and no key published
 so far can sign a later entry: forging an entry needs the private key behind a hash, not a key
 anyone can read. The first entry is signed by the control key (Ed25519) or the update key an
-ML-DSA-87 control key carries. The seed of the next update key is kept beside the log in an
+ML-DSA-87 control key carries; the first entry of the gateway's own log, written when it is created
+or upgraded from `did:web`, by a fresh update key used only for it, so none of the gateway's log
+entries is signed by its published signing key (`#key-1`, `#key-2`). The seed of the next update key is kept beside the log in an
 owner-only secret file, encrypted at rest when encryption is on, and is stored before the entry
 that commits to it is published, so a restart at any point leaves the log updatable. A log
 written before pre-rotation turns it on at its next entry, which the key it already trusts signs.
@@ -881,8 +884,11 @@ staying scoped to one context, which each such test names.
 - **A published control `did:webvh`'s next update key is on this host**, beside its log. Revoking
   the access entry ends access whatever the document says, so revoke and grant again rather than
   rotating after a compromise.
-- **The gateway's own `proxy_did` update key is its local issuer key.** Nothing resolves that DID
-  for a trust decision today; anything that starts to would re-arm the exposure.
+- **The gateway's own `proxy_did` next update key is on this host too**, beside its log in the
+  issuer storage. Pre-rotation keeps a published key from rewriting the log, not a compromise of
+  the host. A log the gateway published before pre-rotation keeps its issuer key as update key
+  until its next entry. Nothing resolves that DID for a trust decision today; anything that starts
+  to would re-arm the exposure.
 
 ### Connections and surfaces
 

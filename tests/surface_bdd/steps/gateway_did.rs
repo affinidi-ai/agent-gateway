@@ -237,6 +237,73 @@ fn gateway_did_log_keeps_its_did(world: &mut SurfaceWorld) {
     }
 }
 
+/// The multibase update key that signed a DID log version (`did:key:{mb}#{mb}`).
+fn update_key_of(version: &Value) -> String {
+    version["proof"][0]["verificationMethod"]
+        .as_str()
+        .and_then(|method| method.rsplit_once('#'))
+        .map(|(_, multibase)| multibase.to_string())
+        .expect("a DID log version is signed by a did:key")
+}
+
+fn next_key_hashes(version: &Value) -> Vec<String> {
+    version["parameters"]["nextKeyHashes"]
+        .as_array()
+        .map(|hashes| {
+            hashes
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[then("every version of the gateway DID log commits to its next update key")]
+fn gateway_did_log_commits_next_update_keys(world: &mut SurfaceWorld) {
+    for version in did_log_versions(world) {
+        assert_eq!(next_key_hashes(&version).len(), 1, "every version commits one next update key: {version}");
+    }
+}
+
+#[then(
+    "each version of the gateway DID log after the first is signed by the update key the version before committed to"
+)]
+fn gateway_did_log_is_signed_by_committed_keys(world: &mut SurfaceWorld) {
+    let versions = did_log_versions(world);
+    for pair in versions.windows(2) {
+        let update_key = update_key_of(&pair[1]);
+        let hash =
+            affinidi_secrets_resolver::secrets::Secret::base58_hash_string(&update_key).expect("hash the update key");
+        assert_eq!(next_key_hashes(&pair[0]), vec![hash], "signed by the key the version before committed to");
+        assert_eq!(pair[1]["parameters"]["updateKeys"], json!([update_key]), "reveals only the key that signed it");
+    }
+}
+
+#[then("no version of the gateway DID log is signed by a key the gateway DID publishes")]
+fn gateway_did_log_is_not_signed_by_published_keys(world: &mut SurfaceWorld) {
+    let versions = did_log_versions(world);
+    let published: Vec<String> = versions
+        .iter()
+        .flat_map(|version| {
+            version["state"]["verificationMethod"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .map(|method| method.to_string())
+        .collect();
+    for version in &versions {
+        let update_key = update_key_of(version);
+        assert!(
+            !published
+                .iter()
+                .any(|method| method.contains(&update_key)),
+            "the update key {update_key} is a key the gateway DID publishes"
+        );
+    }
+}
+
 #[then("the first version of the gateway DID log does not list the gateway signing key under assertionMethod")]
 fn first_version_lacks_signing_key(world: &mut SurfaceWorld) {
     let versions = did_log_versions(world);

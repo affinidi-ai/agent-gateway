@@ -14,5 +14,15 @@ changes:
   changed: []
   fixed: []
   removed: []
-  security: []
+  security:
+    - timestamp: '2026-12-11T12:00:00Z'
+      title: Pre-rotate the update keys of the gateway's own did:webvh log
+      description: >-
+        Every entry of the gateway's did:webvh log now commits, as nextKeyHashes, to one fresh
+        Ed25519 update key, and the next entry is signed by that key, which it reveals once in
+        updateKeys. The log is no longer signed by the gateway's published signing key, so no
+        key anyone can read can rewrite it. The next seed is kept beside the log in an
+        owner-only secret file, encrypted at rest when encryption is on, and stored before the
+        entry that commits to it is published. A log written before turns pre-rotation on at
+        its next entry, signed by the key it already trusts.
   breaking: []

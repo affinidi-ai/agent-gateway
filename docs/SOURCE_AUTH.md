@@ -1865,7 +1865,8 @@ keyed in its low-S form, since its high-S twin verifies too.
 Only a proof format whose signature has one encoding can be keyed, so a presentation is admitted
 only when every proof on it is in one of these formats:
 
-- `eddsa-rdfc-2022` and `eddsa-jcs-2022` (`DataIntegrityProof`), `Ed25519Signature2020`;
+- `eddsa-rdfc-2022`, `eddsa-jcs-2022` and `mldsa87-jcs-2024` (`DataIntegrityProof`),
+  `Ed25519Signature2020`;
 - `Ed25519Signature2018` with an `EdDSA` or `ES256` JWS, and `JsonWebSignature2020` with `EdDSA`,
   `ES256` or `ES256K`;
 - `ecdsa-rdfc-2019` and `ecdsa-jcs-2019` (P-256);
