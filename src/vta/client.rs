@@ -66,7 +66,16 @@ pub struct VtaRestClient {
     /// Treat the access token as expired this many seconds early, so a call
     /// started just before expiry does not race the VTA's own clock.
     expiry_skew: Duration,
+    /// The last sign-in the trust agent refused, with the key generation it
+    /// was for and when. Calls within [`Self::refused_sign_in_ttl`] get the
+    /// same refusal instead of signing in again: one request can reach the
+    /// same trust agent several times, and an ML-DSA-87 sign-in is ~7 KB.
+    refused: std::sync::Mutex<Option<(u64, Instant, VtaError)>>,
+    refused_sign_in_ttl: Duration,
 }
+
+/// How long a refused sign-in is answered from memory.
+const REFUSED_SIGN_IN_TTL: Duration = Duration::from_secs(5);
 
 impl VtaRestClient {
     /// Build a client for `base_url` with a per-call `timeout`, authenticating
@@ -110,6 +119,8 @@ impl VtaRestClient {
             onboarding,
             key_reloader: None,
             expiry_skew: Duration::from_secs(30),
+            refused: std::sync::Mutex::new(None),
+            refused_sign_in_ttl: REFUSED_SIGN_IN_TTL,
         }
     }
 
@@ -364,7 +375,31 @@ impl VtaRestClient {
         if let Some(live) = self.live_session().await {
             return Ok(live);
         }
-        self.establish().await
+        if let Some(refused) = self.recent_refusal() {
+            return Err(refused);
+        }
+        let established = self.establish().await;
+        if let Err(e @ (VtaError::Http { status: 400..=499, .. } | VtaError::MlDsa87SignInRefused { .. })) =
+            &established
+        {
+            *self
+                .refused
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                Some((self.current_control().0, Instant::now(), e.clone()));
+        }
+        established
+    }
+
+    /// The refusal of a sign-in with the current key made moments ago.
+    fn recent_refusal(&self) -> Option<VtaError> {
+        let generation = self.current_control().0;
+        self.refused
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .filter(|(refused_for, at, _)| *refused_for == generation && at.elapsed() < self.refused_sign_in_ttl)
+            .map(|(_, _, error)| error.clone())
     }
 
     async fn live_session(&self) -> Option<(String, Arc<dyn SignerKeyProvider>)> {
@@ -614,6 +649,41 @@ fn payload_of<T: DeserializeOwned>(envelope: &Value) -> Result<T, VtaError> {
         .ok_or_else(|| VtaError::Protocol("response has neither the expected shape nor a payload".to_string()))?;
     serde_json::from_value(payload.clone())
         .map_err(|e| VtaError::Protocol(format!("response payload has an unexpected shape: {e}")))
+}
+
+/// A trust agent that refuses every sign-in, counting the attempts.
+#[cfg(test)]
+pub(crate) async fn spawn_refusing_trust_agent() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    use axum::response::IntoResponse;
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&attempts);
+    let app = axum::Router::new().route(
+        TRUST_TASKS_PATH,
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let counted = Arc::clone(&counted);
+            async move {
+                if body["type"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("auth/authenticate"))
+                {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return (axum::http::StatusCode::FORBIDDEN, axum::Json(json!({ "error": "forbidden" })))
+                        .into_response();
+                }
+                axum::Json(json!({ "challenge": "c", "sessionId": "s" })).into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener
+        .local_addr()
+        .expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), attempts)
 }
 
 #[cfg(test)]
@@ -1260,6 +1330,33 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(auth_count.load(Ordering::SeqCst), 2, "expired token triggers re-auth");
+    }
+
+    /// A refused sign-in is the answer for a moment: calls right after it get
+    /// the same refusal without signing in again, until the key changes or the
+    /// moment passes.
+    #[tokio::test]
+    async fn a_refused_sign_in_is_not_repeated_for_a_moment() {
+        let (base, attempts) = spawn_refusing_trust_agent().await;
+        let mut client = test_client(&base, Arc::new(ControlKey::from_seed([3u8; 32])));
+        for _ in 0..3 {
+            let refused = client
+                .access_token()
+                .await
+                .expect_err("refused");
+            assert!(matches!(refused, VtaError::Http { status: 403, .. }), "{refused:?}");
+        }
+        assert_eq!(attempts.load(Ordering::SeqCst), 1, "one sign-in for three calls");
+
+        client
+            .replace_control_key(Arc::new(ControlKey::from_seed([4u8; 32])))
+            .await;
+        let _ = client.access_token().await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 2, "a new key signs in at once");
+
+        client.refused_sign_in_ttl = Duration::ZERO;
+        let _ = client.access_token().await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 3, "an old refusal is asked again");
     }
 
     #[tokio::test]

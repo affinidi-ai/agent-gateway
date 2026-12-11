@@ -3382,6 +3382,33 @@ mod tests {
         }
     }
 
+    /// One JWKS request against a trust agent that refuses the gateway's
+    /// sign-in signs in once, though it reads the trust agent's keys for the
+    /// current signer and for the built-in ones.
+    #[tokio::test]
+    async fn one_jwks_request_to_a_refusing_trust_agent_signs_in_once() {
+        let (base, attempts) = crate::vta::client::spawn_refusing_trust_agent().await;
+        let client = Arc::new(
+            crate::vta::client::VtaRestClient::new(
+                &base,
+                "did:webvh:vta.example",
+                Arc::new(crate::vta::control_key::ControlKey::from_seed([6u8; 32])),
+                std::time::Duration::from_secs(5),
+                4,
+                None,
+            )
+            .expect("client"),
+        );
+        let vta: Arc<dyn CredentialAuthority> =
+            Arc::new(crate::vta::authority::VtaCredentialAuthority::new(client, "appliance-key".to_string(), None));
+        let mut dir = directory_with(Some(vta));
+        dir.defaults
+            .insert(KeyPurpose::Jwt, vta_jwt_ref("appliance-key"));
+        let authority = ApplianceAuthority::new(Arc::new(dir));
+        let _ = authority.issuer_jwks().await;
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
     /// Tokens and their JWKS follow the gateway-wide default as it changes,
     /// with no restart: the authority resolves the key on every call.
     #[tokio::test]

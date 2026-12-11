@@ -7,7 +7,7 @@
 use std::fmt;
 
 /// Why a VTA operation failed.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum VtaError {
     /// Building or signing the auth/Trust-Task document failed locally (bad
     /// control key, JCS/serialisation error) — never reached the VTA.

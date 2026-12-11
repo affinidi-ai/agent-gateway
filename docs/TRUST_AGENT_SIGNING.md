@@ -265,7 +265,9 @@ too.
 Each trust agent client bounds its calls: a per-call timeout (`[vta] timeout_ms`), at most
 `max_concurrent` calls in flight (excess fails fast), one retry of a transient failure (after
 the trust agent's `retryAfterSecs` on a `429`), and a circuit breaker that opens for 30 seconds
-after five consecutive failures. A signing quota (`sign_quota_max` per `sign_quota_window_secs`,
+after five consecutive failures. A sign-in the trust agent refuses (`4xx`) is the answer to every
+call that needs a session for the next 5 seconds, so one request does not sign in again for each
+key it reads; a new control key signs in at once. A signing quota (`sign_quota_max` per `sign_quota_window_secs`,
 600 per minute by default) bounds what a looping or compromised caller can mint, and fails
 closed. The calls are counted in the [trust agent metrics](OBSERVABILITY.md#trust-agent-metrics).
 

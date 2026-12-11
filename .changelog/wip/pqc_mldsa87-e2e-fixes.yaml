@@ -11,6 +11,12 @@ changes:
         the update key. New context documents name the key `#mldsa87-0`, the gateway checks the
         published document lists it, and a signing key named as a did:webvh method signs only when
         that DID publishes the same key under that id.
+    - timestamp: '2026-12-11T12:30:00Z'
+      title: Sign in to a refusing trust agent once per request, not once per key read
+      description: >-
+        A JWKS request read the same trust agent's keys up to four times, and each read signed in
+        again when the trust agent refused, about 7 KB per ML-DSA-87 sign-in. A refused sign-in is
+        now the answer for 5 seconds, until the control key changes.
   removed: []
   security: []
   breaking: []
