@@ -321,4 +321,126 @@ mod tests {
 
         assert!(matches!(refused, Err(VtaError::Signing(_))), "{refused:?}");
     }
+
+    /// The `mldsa87-jcs-2024` reference vector, copied from
+    /// `vta-signing/tests/fixtures/mldsa87-jcs-2024.json` in verifiable-trust-infrastructure.
+    fn reference_vector() -> Value {
+        serde_json::from_str(include_str!("../../../tests/fixtures/data_integrity/mldsa87-jcs-2024.json"))
+            .expect("the reference vector is JSON")
+    }
+
+    /// The reference hash data as `mldsa87-jcs-2024` defines it:
+    /// `SHA-512(JCS(proof configuration)) || SHA-512(JCS(document))`.
+    fn reference_hash_data(vector: &Value) -> Vec<u8> {
+        use sha2::{Digest, Sha512};
+        let mut config = vector["expected_proof"].clone();
+        config
+            .as_object_mut()
+            .expect("a proof object")
+            .remove("proofValue");
+        let jcs = |value: &Value| serde_json_canonicalizer::to_string(value).expect("canonical JSON");
+        let mut hash_data = Sha512::digest(jcs(&config).as_bytes()).to_vec();
+        hash_data.extend_from_slice(&Sha512::digest(jcs(&vector["document"]).as_bytes()));
+        hash_data
+    }
+
+    #[test]
+    fn test_reference_mldsa87_jcs_2024_proof_verifies_with_the_gateway_verifier() {
+        let vector = reference_vector();
+        let key = MlDsa87Key::from_seed_hex(
+            vector["seed_hex"]
+                .as_str()
+                .expect("a seed"),
+        )
+        .expect("the seed");
+
+        crate::identity::ssi::di_jcs::verify_jcs_proof_with_key(
+            &vector["document"],
+            &vector["expected_proof"],
+            &key.public_key_multibase(),
+        )
+        .expect("the reference proof verifies under the key its seed gives");
+
+        let mut changed = vector["document"].clone();
+        changed["credentialSubject"]["name"] = json!("Mallory");
+        assert!(
+            crate::identity::ssi::di_jcs::verify_jcs_proof_with_key(
+                &changed,
+                &vector["expected_proof"],
+                &key.public_key_multibase()
+            )
+            .is_err()
+        );
+    }
+
+    /// ML-DSA-87 here signs deterministically, so the gateway's signing stack
+    /// over the reference configuration reproduces the reference proof byte for
+    /// byte: the same hash data, suite and encoding.
+    #[tokio::test]
+    async fn test_gateway_signing_reproduces_the_reference_mldsa87_jcs_2024_proof() {
+        let vector = reference_vector();
+        let key = MlDsa87Key::from_seed_hex(
+            vector["seed_hex"]
+                .as_str()
+                .expect("a seed"),
+        )
+        .expect("the seed");
+        let expected = &vector["expected_proof"];
+        let created = chrono::DateTime::parse_from_rfc3339(
+            vector["created"]
+                .as_str()
+                .expect("created"),
+        )
+        .expect("an RFC 3339 time")
+        .with_timezone(&chrono::Utc);
+        let signer = MethodSigner {
+            key: &key,
+            verification_method: expected["verificationMethod"]
+                .as_str()
+                .expect("a method"),
+        };
+        let options = SignOptions::new()
+            .with_cryptosuite(CryptoSuite::MlDsa87Jcs2024)
+            .with_proof_purpose(
+                vector["proof_purpose"]
+                    .as_str()
+                    .expect("a purpose"),
+            )
+            .with_created(created);
+
+        let proof = DataIntegrityProof::sign(&vector["document"], &signer, options)
+            .await
+            .expect("signed");
+
+        assert_eq!(&serde_json::to_value(proof).expect("a proof"), expected);
+    }
+
+    /// The JWS path signs and verifies raw bytes with the same pure ML-DSA-87
+    /// (empty context) as the reference: its signer reproduces the reference
+    /// signature over the reference hash data, and its verifier accepts it.
+    #[test]
+    fn test_jws_signer_and_verifier_agree_with_the_reference_signature() {
+        let vector = reference_vector();
+        let key = MlDsa87Key::from_seed_hex(
+            vector["seed_hex"]
+                .as_str()
+                .expect("a seed"),
+        )
+        .expect("the seed");
+        let (base, reference) = multibase::decode(
+            vector["expected_proof"]["proofValue"]
+                .as_str()
+                .expect("a proofValue"),
+        )
+        .expect("multibase");
+        assert_eq!(base, multibase::Base::Base58Btc);
+        let hash_data = reference_hash_data(&vector);
+
+        assert!(crate::jwt_bearer::ml_dsa::verifies(key.public_key(), &hash_data, &reference));
+        assert_eq!(
+            key.sign(&hash_data)
+                .expect("signed"),
+            reference
+        );
+    }
 }
