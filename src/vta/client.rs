@@ -651,39 +651,44 @@ fn payload_of<T: DeserializeOwned>(envelope: &Value) -> Result<T, VtaError> {
         .map_err(|e| VtaError::Protocol(format!("response payload has an unexpected shape: {e}")))
 }
 
-/// A trust agent that refuses every sign-in, counting the attempts.
+/// Trust agents for tests elsewhere in the crate.
 #[cfg(test)]
-pub(crate) async fn spawn_refusing_trust_agent() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
-    use axum::response::IntoResponse;
-    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let counted = Arc::clone(&attempts);
-    let app = axum::Router::new().route(
-        TRUST_TASKS_PATH,
-        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
-            let counted = Arc::clone(&counted);
-            async move {
-                if body["type"]
-                    .as_str()
-                    .is_some_and(|t| t.contains("auth/authenticate"))
-                {
-                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    return (axum::http::StatusCode::FORBIDDEN, axum::Json(json!({ "error": "forbidden" })))
-                        .into_response();
+pub(crate) mod test_support {
+    use super::*;
+
+    /// A trust agent that refuses every sign-in, counting the attempts.
+    pub(crate) async fn spawn_refusing_trust_agent() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use axum::response::IntoResponse;
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&attempts);
+        let app = axum::Router::new().route(
+            TRUST_TASKS_PATH,
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let counted = Arc::clone(&counted);
+                async move {
+                    if body["type"]
+                        .as_str()
+                        .is_some_and(|t| t.contains("auth/authenticate"))
+                    {
+                        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        return (axum::http::StatusCode::FORBIDDEN, axum::Json(json!({ "error": "forbidden" })))
+                            .into_response();
+                    }
+                    axum::Json(json!({ "challenge": "c", "sessionId": "s" })).into_response()
                 }
-                axum::Json(json!({ "challenge": "c", "sessionId": "s" })).into_response()
-            }
-        }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind");
-    let addr = listener
-        .local_addr()
-        .expect("addr");
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    (format!("http://{addr}"), attempts)
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener
+            .local_addr()
+            .expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), attempts)
+    }
 }
 
 #[cfg(test)]
@@ -1337,7 +1342,7 @@ mod tests {
     /// moment passes.
     #[tokio::test]
     async fn a_refused_sign_in_is_not_repeated_for_a_moment() {
-        let (base, attempts) = spawn_refusing_trust_agent().await;
+        let (base, attempts) = test_support::spawn_refusing_trust_agent().await;
         let mut client = test_client(&base, Arc::new(ControlKey::from_seed([3u8; 32])));
         for _ in 0..3 {
             let refused = client

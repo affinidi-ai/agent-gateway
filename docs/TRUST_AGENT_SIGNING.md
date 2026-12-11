@@ -158,7 +158,10 @@ The `iss` value and the verification keys come from the same authority, so they 
 
 - `/oauth2/jwks.json` publishes the gateway-wide signer's key set (the active key, the retiring
   keys, and the gateway's own key while it is in use; see [Publication](#publication)), so a
-  resource server verifies by selecting on `kid`.
+  resource server verifies by selecting on `kid`. When the signer's keys cannot be read (its
+  trust agent cannot be reached or refuses the gateway) and no earlier key is still published, it
+  answers `503` with `Retry-After: 30` (the trust agent client's circuit breaker), never an empty
+  set.
 - `/.well-known/oauth-authorization-server` advertises the same `issuer`.
 - The gateway's MCP Resource Server and loopback ID-JAG redemption resolve self-trust from the
   same authority. A token issued under the gateway DID, an issuer DID the gateway signed as

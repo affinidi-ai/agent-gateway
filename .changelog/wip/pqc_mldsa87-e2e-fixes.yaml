@@ -23,6 +23,13 @@ changes:
         On a cold start the gateway asked the trust agent for its signing key twice, once for the
         token issuer and once for the JWKS, 4.6 KB each for an ML-DSA-87 key. The JWKS now reuses
         the key read and checked for the issuer, so a key refused for signing is not published.
+    - timestamp: '2026-12-11T13:30:00Z'
+      title: Answer 503 instead of an empty key set when the signer's keys cannot be read
+      description: >-
+        /oauth2/jwks.json answered 200 with no keys when the gateway-wide signer's trust agent could
+        not be reached or refused the gateway and no earlier key was still published, which tells a
+        verifier the gateway has no keys. It now answers 503 with Retry-After; a set with keys is
+        still 200.
   removed: []
   security: []
   breaking: []

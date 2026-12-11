@@ -41,6 +41,10 @@ use crate::sts::types::{
 /// The longest lifetime of an access token the STS issues.
 pub const MAX_ACCESS_TOKEN_TTL_SECS: u64 = 900;
 
+/// `Retry-After` of a key set that cannot be read: how long a trust agent
+/// client's circuit breaker stays open.
+const JWKS_RETRY_AFTER_SECS: u64 = crate::vta::resilience::COOLDOWN.as_secs();
+
 /// Runtime tuning for the STS.
 #[derive(Debug, Clone)]
 pub struct StsConfig {
@@ -285,11 +289,20 @@ impl StsSigner for VcIssuerSigner {
             .map_err(|error| StsError::ServerError(format!("token signing failed: {error}")))
     }
 
+    /// A key set that cannot be read is answered `503` with `Retry-After`,
+    /// never an empty set: the signer is usually a trust agent that cannot be
+    /// reached, and its client's circuit breaker opens for that long.
     async fn public_jwks(&self) -> Result<Value, StsError> {
         self.authority
             .issuer_jwks()
             .await
-            .map_err(|e| StsError::ServerError(format!("jwks projection failed: {e}")))
+            .map_err(|e| {
+                tracing::warn!(target: "sts_audit", error = %e, "the published token keys could not be read");
+                StsError::TemporarilyUnavailable(
+                    "the token signing keys cannot be read right now".to_string(),
+                    Some(JWKS_RETRY_AFTER_SECS),
+                )
+            })
     }
 }
 
@@ -2154,6 +2167,58 @@ pub(crate) fn constant_time_eq(
 mod tests {
     use super::*;
     use crate::sts::types::{TOKEN_TYPE_ID_JAG, TOKEN_TYPE_JWT};
+
+    /// A signer whose keys cannot be read, as one whose trust agent is down.
+    struct UnreadableKeys;
+
+    #[async_trait::async_trait]
+    impl crate::identity::authority::CredentialAuthority for UnreadableKeys {
+        async fn issuer_did(&self) -> anyhow::Result<String> {
+            anyhow::bail!("unreachable")
+        }
+        async fn issuer_jwks(&self) -> anyhow::Result<Value> {
+            anyhow::bail!("unreachable")
+        }
+        async fn sign_token(
+            &self,
+            _claims: &Value,
+        ) -> anyhow::Result<String> {
+            anyhow::bail!("unreachable")
+        }
+        async fn sign_token_typ(
+            &self,
+            _claims: &Value,
+            _typ: &str,
+        ) -> anyhow::Result<String> {
+            anyhow::bail!("unreachable")
+        }
+    }
+
+    /// A key set that cannot be read is a `503` with `Retry-After`, never an
+    /// empty set.
+    #[tokio::test]
+    async fn test_unreadable_signing_keys_answer_503_with_retry_after() {
+        let signer = VcIssuerSigner {
+            authority: Arc::new(UnreadableKeys),
+        };
+        let error = signer
+            .public_jwks()
+            .await
+            .expect_err("no key set");
+        assert_eq!(error.http_status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        let response = error.into_response();
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some(
+                JWKS_RETRY_AFTER_SECS
+                    .to_string()
+                    .as_str()
+            )
+        );
+    }
 
     /// Signer mock: `sign` returns the claim set serialized as JSON so a test can
     /// inspect exactly what would have been signed.

@@ -1864,31 +1864,37 @@ impl CredentialAuthority for ApplianceAuthority {
     /// The current signer's keys, then every earlier and built-in key. A
     /// current signer that cannot be resolved, such as one whose trust agent
     /// cannot be reached, leaves its keys published until the tokens it last
-    /// signed have expired.
+    /// signed have expired. With none of those either, its error: an empty
+    /// set would tell a verifier the gateway has no keys.
     async fn issuer_jwks(&self) -> anyhow::Result<serde_json::Value> {
         let current = match self.current().await {
             Ok(current) => current.issuer_jwks().await,
             Err(e) => Err(e),
         };
-        let mut keys = match current {
-            Ok(current) => jwks_keys(&current),
+        let (mut keys, failed) = match current {
+            Ok(current) => (jwks_keys(&current), None),
             Err(e) => {
                 tracing::warn!(
                     target: "vta_audit",
                     error = %e,
                     "the gateway-wide signer's keys could not be read; publishing the earlier ones",
                 );
-                self.last_signer()
+                let earlier = self
+                    .last_signer()
                     .await
                     .map(|last| last.keys)
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                (earlier, Some(e))
             }
         };
         for signer in self.live_signers().await {
             merge_keys(&mut keys, signer.keys);
         }
         merge_keys(&mut keys, self.built_in_keys().await);
-        Ok(serde_json::json!({ "keys": keys }))
+        match failed {
+            Some(e) if keys.is_empty() => Err(e),
+            _ => Ok(serde_json::json!({ "keys": keys })),
+        }
     }
 
     /// The issuer DIDs of the last signer, while it may have signed
@@ -3387,7 +3393,7 @@ mod tests {
     /// current signer and for the built-in ones.
     #[tokio::test]
     async fn one_jwks_request_to_a_refusing_trust_agent_signs_in_once() {
-        let (base, attempts) = crate::vta::client::spawn_refusing_trust_agent().await;
+        let (base, attempts) = crate::vta::client::test_support::spawn_refusing_trust_agent().await;
         let client = Arc::new(
             crate::vta::client::VtaRestClient::new(
                 &base,
@@ -3405,7 +3411,13 @@ mod tests {
         dir.defaults
             .insert(KeyPurpose::Jwt, vta_jwt_ref("appliance-key"));
         let authority = ApplianceAuthority::new(Arc::new(dir));
-        let _ = authority.issuer_jwks().await;
+        assert!(
+            authority
+                .issuer_jwks()
+                .await
+                .is_err(),
+            "no keys to publish is an error, not an empty set"
+        );
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
@@ -4208,15 +4220,13 @@ mod tests {
         std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
 
         let later = restarted(gone, &path).await;
-        assert_eq!(
-            kids(
-                &later
-                    .issuer_jwks()
-                    .await
-                    .unwrap()
-            ),
-            Vec::<String>::new(),
-            "nothing it signed is outstanding, and the gateway's own key signed nothing"
+        assert!(
+            later
+                .issuer_jwks()
+                .await
+                .is_err(),
+            "nothing it signed is outstanding and the gateway's own key signed nothing, so there is no key \
+             set to publish"
         );
         assert!(
             !later

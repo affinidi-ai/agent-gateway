@@ -25,7 +25,8 @@ authenticates as an OAuth client, not a dashboard session.
   ID-JAG redemption (`grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`).
 - `GET /oauth2/jwks.json` — public keys for verifying issued tokens
   (`VCIssuer::signing_public_jwks`, strips the private `d`, `kid` defaults to
-  `key-1`).
+  `key-1`). `503` with `Retry-After` when the signer's keys cannot be read and no earlier key is
+  published.
 - `GET /.well-known/oauth-authorization-server` — RFC 8414 metadata;
   `token_endpoint` / `jwks_uri` are returned as absolute URLs. The base is
   resolved in precedence order: **(1) the gateway's configured public origin** —

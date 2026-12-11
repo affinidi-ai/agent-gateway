@@ -25,7 +25,7 @@ use crate::metrics::backends::prometheus::{track_vta_call, track_vta_circuit_ope
 /// Consecutive failures before the circuit opens.
 const FAILURE_THRESHOLD: u32 = 5;
 /// How long the circuit stays open before a trial (half-open) call is allowed.
-const COOLDOWN: Duration = Duration::from_secs(30);
+pub(crate) const COOLDOWN: Duration = Duration::from_secs(30);
 
 /// Back-pressure + circuit breaker shared by one VTA client.
 pub struct Resilience {
