@@ -100,6 +100,8 @@ VP (`urn:affinidi:params:oauth:token-type:vp`).
   that breaks this is refused like one with a bad signature (see
   [Peer issuer DIDs](FABRIC.md#peer-issuer-dids)).
 - **Issued tokens** are EdDSA-signed via `VCIssuer::sign_jwt_with_gateway_key`, which signs through the VTA signing library (see [Local signing](TRUST_AGENT_SIGNING.md#local-signing)),
+  or, through a trust agent, under the algorithm of its key: `ML-DSA-87` for an ML-DSA-87 key
+  (see [ML-DSA-87 token keys](TRUST_AGENT_SIGNING.md#ml-dsa-87-token-keys)),
   verifiable by resolving the gateway DID document or the JWKS endpoint. An
   issued **ID-JAG additionally carries the explicit JOSE `typ:
   oauth-id-jag+jwt` header** (`ID_JAG_JWT_TYP`, via

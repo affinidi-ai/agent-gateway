@@ -1325,7 +1325,7 @@ authentication, so it cannot be combined with
 | Setting | `mcp_http.authorization`, with `sts.mcp_issuer` in the network configuration | `access_point.caller_authentication.protected_resource` on a JWT Bearer caller authentication |
 | Who issues tokens | The gateway's STS profile | An authorization server you run, for example Ory Hydra, Auth0 or Microsoft Entra ID |
 | Clients | Pre-registered confidential clients that exchange tokens with the gateway STS (token exchange, ID-JAG redemption) | Standard MCP clients that discover the authorization server and sign in there |
-| Token check | EdDSA `at+jwt` from the profile issuer, audience equal to the resource, every configured scope required | The JWT verification strategy, audience equal to the resource; scopes are advertised, not required |
+| Token check | EdDSA or ML-DSA-87 `at+jwt` from the profile issuer, audience equal to the resource, every configured scope required | The JWT verification strategy, audience equal to the resource; scopes are advertised, not required |
 | Refusal | `401`, or `403 insufficient_scope` for a missing scope, with a challenge | `401` with a challenge |
 | Metadata names | The gateway STS profile issuer | The configured authorization servers |
 
@@ -1480,8 +1480,8 @@ to all requests on the opted-in endpoint, not only modern-shaped requests,
 so removing modern metadata cannot bypass it. Unconfigured endpoints retain
 existing authentication behavior.
 
-Resource checks require one Authorization Bearer token with an EdDSA signature
-from the configured gateway keys, `typ: at+jwt`, exact issuer, resource audience,
+Resource checks require one Authorization Bearer token with an EdDSA or ML-DSA-87
+signature from the configured gateway keys, under the algorithm of the key its `kid` selects, `typ: at+jwt`, exact issuer, resource audience,
 nonempty subject, valid expiry/not-before, and required scopes. Missing or
 invalid tokens return `401`; insufficient scope returns `403` and the complete
 required scope set; missing verification/configuration returns `503`, not a

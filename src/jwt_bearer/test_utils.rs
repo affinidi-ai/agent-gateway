@@ -49,6 +49,7 @@ pub fn static_okp_strategy(
                 crv: Some("Ed25519".to_string()),
                 x: Some(x.to_string()),
                 y: None,
+                public_key: None,
             }],
         },
         created_at: chrono::Utc::now(),
