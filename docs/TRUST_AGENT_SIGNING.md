@@ -747,7 +747,8 @@ pqc_rotation_available}`, or `null` when the gateway holds no key it can rotate;
 `control_key_algorithm` is the algorithm of the key it signs in with now (`ed25519` or `mldsa87`).
 A `did:webvh` rotation keeps `control_did`. Each rotation logs `vta_control_key_rotated` (old and new DID, what
 triggered it) on the `vta_audit` target. After restoring a backup taken before the last rotation,
-print the stored key's DID with `agent-gateway --vta-print-control-did`, grant that DID on the
+print the stored key's DID with `agent-gateway --vta-print-control-did` (the `auth_key_source`
+file, or the appliance's stored key when `[vta]` names none), grant that DID on the
 trust agent again, and start the gateway.
 
 ## Signing keys and recovery

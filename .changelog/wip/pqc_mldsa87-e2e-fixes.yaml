@@ -36,6 +36,12 @@ changes:
         The first log entry of a did:webvh the gateway creates for an Ed25519 control key was signed
         by the control key it publishes. It is now signed by a fresh update key used only for it.
         Logs already written keep working.
+    - timestamp: '2026-12-11T14:30:00Z'
+      title: Print the stored control key's DID when [vta] names no key file
+      description: >-
+        agent-gateway --vta-print-control-did failed unless [vta] set auth_key_source to a file://
+        path. It now prints the DID of the appliance's stored control key, the key the gateway
+        signs in with by default.
   removed: []
   security: []
   breaking: []

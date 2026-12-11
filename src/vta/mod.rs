@@ -516,6 +516,23 @@ pub fn appliance_control_key_path(issuer_storage: &std::path::Path) -> std::path
     issuer_storage.join("vta_appliance_control_key")
 }
 
+/// `config` with the appliance's stored control key as its key, when it names
+/// none: the key the gateway signs in with by default.
+pub fn with_default_control_key_source(
+    mut config: VtaConfig,
+    issuer_storage: &std::path::Path,
+) -> VtaConfig {
+    if config
+        .auth_key_source
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .is_none()
+    {
+        config.auth_key_source = Some(format!("file://{}", appliance_control_key_path(issuer_storage).display()));
+    }
+    config
+}
+
 /// Mint the appliance's VTA control key with `algorithm`, or adopt the one
 /// already stored, whatever its algorithm.
 ///
@@ -616,6 +633,31 @@ mod tests {
              context_id = \"gateway\"\nsigning_key_id = \"k\"\n{extra}"
         ))
         .expect("parse")
+    }
+
+    /// With no key named, the stored appliance key is the one printed and
+    /// rotated; a key named in the block is kept.
+    #[tokio::test]
+    async fn the_stored_appliance_key_is_the_control_key_when_none_is_named() {
+        let storage = tempfile::tempdir().expect("tempdir");
+        let key = ensure_appliance_control_key(storage.path(), ControlKeyAlgorithm::Ed25519)
+            .await
+            .expect("key");
+        let config = with_default_control_key_source(did_key_block("control_did_method = \"did_key\""), storage.path());
+        let path = rotatable_control_key_path(&config).expect("the stored key is rotatable");
+        assert_eq!(path, appliance_control_key_path(storage.path()));
+        assert_eq!(
+            control_rotation::stored_control_did(&path)
+                .await
+                .expect("read"),
+            Some(key.did().to_string())
+        );
+
+        let named = with_default_control_key_source(
+            did_key_block("control_did_method = \"did_key\"\nauth_key_source = \"file:///keys/control\""),
+            storage.path(),
+        );
+        assert_eq!(rotatable_control_key_path(&named), Some(std::path::PathBuf::from("/keys/control")));
     }
 
     #[test]

@@ -118,7 +118,7 @@ fn build_a2a_proxy_router_unauthenticated(
 /// logged and left alone rather than being fatal: a gateway that signs locally
 /// has no use for this key and must still start.
 async fn ensure_appliance_vta_identity(
-    mut config: crate::config::vta::VtaConfig,
+    config: crate::config::vta::VtaConfig,
     vc_issuer: &std::sync::Arc<crate::identity::VCIssuer>,
 ) -> crate::config::vta::VtaConfig {
     let storage = vc_issuer
@@ -131,26 +131,16 @@ async fn ensure_appliance_vta_identity(
         .map(|did| crate::vault_identity::handlers::extract_domain_from_did(&did));
     let algorithm = crate::vta::appliance_control_key_algorithm(&config, domain.as_deref());
     match crate::vta::ensure_appliance_control_key(&storage, algorithm).await {
-        Ok(_) => {
-            if config
-                .auth_key_source
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .is_none()
-            {
-                config.auth_key_source =
-                    Some(format!("file://{}", crate::vta::appliance_control_key_path(&storage).display()));
-            }
-        }
+        Ok(_) => crate::vta::with_default_control_key_source(config, &storage),
         Err(e) => {
             tracing::warn!(
                 target: "vta_audit",
                 error = %e.log_detail(),
                 "could not establish the appliance VTA control key; a [vta] block without auth_key_source will not have a grantable identity",
             );
+            config
         }
     }
-    config
 }
 
 /// The publisher for new connections' `did:webvh`s, under the domain this
