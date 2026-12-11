@@ -79,6 +79,15 @@ pub fn scope_caller_hash_to_tenant(
     format!("{:x}", hasher.finalize())
 }
 
+/// The identity hash of the same fields on an appliance surface, for a payload hash a tenant's
+/// surface already holds a record under: the two are different identities.
+pub fn scope_caller_hash_to_appliance(payload_hash: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"appliance-caller|");
+    hasher.update(payload_hash.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
 /// Convert a JSON value to its string representation for hashing.
 ///
 /// - Strings are returned as-is
@@ -170,5 +179,8 @@ mod tests {
         assert_ne!(on_a, scope_caller_hash_to_tenant(payload, "tenant-b"));
         assert_ne!(on_a, payload);
         assert_eq!(on_a.len(), 64);
+        let appliance = scope_caller_hash_to_appliance(payload);
+        assert_ne!(appliance, on_a);
+        assert_ne!(appliance, payload);
     }
 }

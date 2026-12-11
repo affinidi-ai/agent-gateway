@@ -772,6 +772,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_appliance_surface_cannot_take_a_record_a_tenant_surface_kept_under_the_payload_hash() {
+        let fixture = fixture().await;
+        let legacy = identify(&fixture, IdentityOrigin::Managed, "surface-t", None).await;
+        save_surface(&fixture, "surface-t", Some("tenant-a")).await;
+        save_surface(&fixture, "surface-g", None).await;
+        let kept = identify(&fixture, IdentityOrigin::Managed, "surface-t", Some("tenant-a")).await;
+        assert_eq!(kept.did, legacy.did);
+        let appliance = identify(&fixture, IdentityOrigin::ExternalCaller, "surface-g", None).await;
+        assert_ne!(appliance.did, legacy.did);
+        let again = identify(&fixture, IdentityOrigin::ExternalCaller, "surface-g", None).await;
+        assert_eq!(again.did, appliance.did);
+    }
+
+    #[tokio::test]
     async fn the_scoped_hash_is_the_bare_hash_without_a_tenant_or_a_surface() {
         let fixture = fixture().await;
         for (tenant, surface) in [(None, Some("s")), (Some("t"), None), (None, None)] {
@@ -798,10 +812,10 @@ mod tests {
     #[tokio::test]
     async fn a_record_another_tenants_surface_also_uses_is_not_kept() {
         let fixture = fixture().await;
-        save_surface(&fixture, "surface-t", Some("tenant-a")).await;
-        save_surface(&fixture, "surface-v", Some("tenant-b")).await;
         let shared = identify(&fixture, IdentityOrigin::Managed, "surface-t", None).await;
         identify(&fixture, IdentityOrigin::Managed, "surface-v", None).await;
+        save_surface(&fixture, "surface-t", Some("tenant-a")).await;
+        save_surface(&fixture, "surface-v", Some("tenant-b")).await;
         let after = identify(&fixture, IdentityOrigin::Managed, "surface-t", Some("tenant-a")).await;
         assert_ne!(after.did, shared.did);
     }
@@ -809,10 +823,10 @@ mod tests {
     #[tokio::test]
     async fn a_record_an_appliance_surface_also_uses_is_not_kept() {
         let fixture = fixture().await;
-        save_surface(&fixture, "surface-t", Some("tenant-a")).await;
-        save_surface(&fixture, "surface-g", None).await;
         let shared = identify(&fixture, IdentityOrigin::Managed, "surface-t", None).await;
         identify(&fixture, IdentityOrigin::Managed, "surface-g", None).await;
+        save_surface(&fixture, "surface-t", Some("tenant-a")).await;
+        save_surface(&fixture, "surface-g", None).await;
         let after = identify(&fixture, IdentityOrigin::Managed, "surface-t", Some("tenant-a")).await;
         assert_ne!(after.did, shared.did);
     }

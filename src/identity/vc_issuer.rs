@@ -953,6 +953,14 @@ impl VCIssuer {
         surface_id: Option<&str>,
     ) -> Result<String> {
         let (Some(tenant_id), Some(surface_id)) = (tenant_id, surface_id) else {
+            if tenant_id.is_none()
+                && surface_id.is_some()
+                && self
+                    .tenant_surface_uses_record(&payload_hash)
+                    .await?
+            {
+                return Ok(crate::identity::identity_hash::scope_caller_hash_to_appliance(&payload_hash));
+            }
             return Ok(payload_hash);
         };
         if self
@@ -984,6 +992,41 @@ impl VCIssuer {
         };
         self.tenant_surface_holds(&record, crate::identity::IdentityOrigin::Managed, tenant_id, surface_id)
             .await
+    }
+
+    /// Whether a surface of some tenant already uses the record stored under `payload_hash`. A
+    /// record the issuer cannot check counts as used, so the appliance never takes it.
+    async fn tenant_surface_uses_record(
+        &self,
+        payload_hash: &str,
+    ) -> Result<bool> {
+        let Some(record) = self
+            .identity_store
+            .find_by_hash(payload_hash)
+            .await?
+        else {
+            return Ok(false);
+        };
+        if record
+            .channel_usage
+            .is_empty()
+        {
+            return Ok(false);
+        }
+        let Some(surfaces) = self.surface_store() else {
+            return Ok(true);
+        };
+        for usage in &record.channel_usage {
+            match surfaces
+                .get(&usage.channel_config_id)
+                .await
+            {
+                Ok(Some(surface)) if surface.tenant_id.is_some() => return Ok(true),
+                Ok(_) => {}
+                Err(_) => return Ok(true),
+            }
+        }
+        Ok(false)
     }
 
     async fn tenant_surface_holds_record(

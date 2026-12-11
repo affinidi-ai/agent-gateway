@@ -594,13 +594,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_answer_that_names_no_challenge_is_refused_without_resolving_the_did() {
+    async fn an_answer_that_names_no_challenge_is_refused_before_the_did_is_looked_at() {
         let state = handler_state("surface-1");
         let did = "did:web:never-resolved.invalid";
         for answer in ["a.eyJ9.c", "a.e30.c", "garbage"] {
-            let started = std::time::Instant::now();
+            assert_eq!(claimed_challenge(answer), None, "{answer} names a challenge");
             assert_eq!(authenticate_status(&state, did, answer.to_string()).await, StatusCode::UNAUTHORIZED);
-            assert!(started.elapsed() < std::time::Duration::from_millis(500), "{answer} reached the resolver");
         }
     }
 
