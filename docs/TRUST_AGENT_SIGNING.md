@@ -34,8 +34,11 @@ code path; ML-DSA-87 signatures (below) are made in the gateway process too.
   `eddsa-jcs-2022`: an agent's by the agent's Ed25519 key, the gateway's own by pre-rotated update
   keys, never its signing key (see [Update keys and pre-rotation](#update-keys-and-pre-rotation)).
 - **ML-DSA-87.** `did.signing_key_algorithm` in `gateway.json` (`ed25519` or `mldsa87`) chooses
-  the key the gateway signs with. Absent, a gateway creating its identity mints an ML-DSA-87 key
-  beside its Ed25519 one, and an existing gateway keeps signing as it did; `ed25519` always signs
+  the key the gateway signs with. Only `mldsa87` opts in to ML-DSA-87: a gateway creating its
+  identity with it mints an ML-DSA-87 key beside its Ed25519 one. Absent or `ed25519`, a new
+  gateway mints none, and its DID document lists only Ed25519 keys under `assertionMethod`, so a
+  verifier that requires a proof per published algorithm accepts its single-proof credentials.
+  An existing gateway keeps the keys it has published and signs as it did; `ed25519` always signs
   with the Ed25519 key. The ML-DSA-87 seed is stored in `issuer_config.json`, encrypted at rest
   like the other keys, and the gateway's `did:webvh` publishes the key as the Multikey
   `{did}#key-3` under `assertionMethod` and `authentication`. Credentials then carry an

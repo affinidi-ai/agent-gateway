@@ -211,9 +211,9 @@ pub struct DidConfig {
     pub domain: String,
 
     /// The algorithm the gateway signs its own tokens, credentials and presentations with
-    /// when no trust agent signs for it. Absent: a gateway creating its identity mints an
-    /// ML-DSA-87 key, and an existing one keeps the key it has. `ed25519` always signs with
-    /// the Ed25519 key.
+    /// when no trust agent signs for it. Only `mldsa87` makes a gateway creating its identity
+    /// mint and publish an ML-DSA-87 key; an existing one keeps the keys it has published.
+    /// `ed25519` always signs with the Ed25519 key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signing_key_algorithm: Option<crate::config::vta::ControlKeyAlgorithm>,
 }

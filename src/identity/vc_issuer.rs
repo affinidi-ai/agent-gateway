@@ -426,7 +426,7 @@ fn chosen_ml_dsa_87_key(
 }
 
 /// The algorithm a gateway creating its identity signs with: the one chosen, otherwise
-/// ML-DSA-87 where its DID can be a `did:webvh`, and Ed25519 where it cannot.
+/// Ed25519, so its DID publishes an ML-DSA-87 key only when the operator opts in.
 fn new_identity_algorithm(
     algorithm: Option<crate::config::vta::ControlKeyAlgorithm>
 ) -> Result<crate::config::vta::ControlKeyAlgorithm> {
@@ -439,7 +439,6 @@ fn new_identity_algorithm(
             )
         }
         Some(algorithm) => Ok(algorithm),
-        None if cfg!(feature = "didwebvh") => Ok(ControlKeyAlgorithm::MlDsa87),
         None => Ok(ControlKeyAlgorithm::Ed25519),
     }
 }
@@ -5982,9 +5981,9 @@ mod tests {
 
     #[cfg(feature = "didwebvh")]
     #[tokio::test]
-    async fn test_new_identity_without_a_choice_signs_with_an_ml_dsa_87_key_its_did_publishes() {
+    async fn test_new_identity_choosing_ml_dsa_87_signs_with_a_key_its_did_publishes() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let issuer = ml_dsa_87_issuer(temp_dir.path(), None).await;
+        let issuer = ml_dsa_87_issuer(temp_dir.path(), Some(crate::config::vta::ControlKeyAlgorithm::MlDsa87)).await;
         let config = issuer
             .config
             .read()
@@ -6047,7 +6046,7 @@ mod tests {
     #[tokio::test]
     async fn test_ml_dsa_87_key_is_kept_across_restarts_and_ed25519_choice_signs_with_ed25519() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let first = ml_dsa_87_issuer(temp_dir.path(), None).await;
+        let first = ml_dsa_87_issuer(temp_dir.path(), Some(crate::config::vta::ControlKeyAlgorithm::MlDsa87)).await;
         let minted = first
             .config
             .read()
@@ -6072,6 +6071,16 @@ mod tests {
                 .map(|key| key.public_key_multibase()),
             Some(minted.public_key_multibase()),
             "the stored seed survives the did:webvh upgrade and a restart"
+        );
+        let served = again
+            .get_did_document()
+            .await
+            .unwrap();
+        assert!(
+            key_ids(&served, "assertionMethod")
+                .iter()
+                .any(|id| id.ends_with(&format!("#{ML_DSA_87_KEY_ID}"))),
+            "a published ML-DSA-87 key stays listed with no choice set: {served}"
         );
 
         let ed25519 = ml_dsa_87_issuer(temp_dir.path(), Some(crate::config::vta::ControlKeyAlgorithm::Ed25519)).await;
@@ -6106,6 +6115,50 @@ mod tests {
         let public = crate::jwt_bearer::ml_dsa::public_key_of(&serde_json::from_value(published).unwrap()).unwrap();
         crate::jwt_bearer::ml_dsa::verify_compact(&issued_before_the_switch, &public)
             .expect("a token issued before the switch still verifies against the JWKS");
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn test_new_identity_without_a_choice_publishes_only_ed25519_assertion_keys() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let issuer = ml_dsa_87_issuer(temp_dir.path(), None).await;
+        let config = issuer
+            .config
+            .read()
+            .await
+            .clone();
+        assert!(
+            config.ml_dsa_87_key.is_none()
+                && config
+                    .published_ml_dsa_87_key
+                    .is_none()
+        );
+
+        let log = crate::storage::did_artifacts::read_did_log_raw(temp_dir.path())
+            .await
+            .unwrap()
+            .expect("a DID log");
+        let state = crate::identity::didwebvh::signing_key_repair::latest_entry(&log).unwrap()["state"].clone();
+        let served = issuer
+            .get_did_document()
+            .await
+            .unwrap();
+        for document in [&state, &served] {
+            let fragments: Vec<String> = key_ids(document, "assertionMethod")
+                .iter()
+                .filter_map(|id| {
+                    id.rsplit_once('#')
+                        .map(|(_, fragment)| fragment.to_string())
+                })
+                .collect();
+            assert_eq!(fragments, ["key-1", DEFAULT_SIGNING_KEY_ID], "{document}");
+            assert!(
+                !document
+                    .to_string()
+                    .contains(&format!("#{ML_DSA_87_KEY_ID}")),
+                "{document}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -6153,7 +6206,7 @@ mod tests {
     #[tokio::test]
     async fn test_ml_dsa_87_gateway_signs_tokens_and_credentials_under_its_did_key() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let issuer = ml_dsa_87_issuer(temp_dir.path(), None).await;
+        let issuer = ml_dsa_87_issuer(temp_dir.path(), Some(crate::config::vta::ControlKeyAlgorithm::MlDsa87)).await;
         let config = issuer
             .config
             .read()

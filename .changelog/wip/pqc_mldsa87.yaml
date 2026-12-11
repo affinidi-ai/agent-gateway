@@ -78,9 +78,9 @@ changes:
       title: ⭐ Sign credentials and tokens with the gateway's own ML-DSA-87 key
       description: >-
         With no trust agent signing for it, a gateway can sign with an ML-DSA-87 key of its
-        own, chosen with did.signing_key_algorithm in gateway.json. Absent, a gateway creating
-        its identity mints the key and an existing one keeps its Ed25519 key; ed25519 keeps
-        every proof eddsa-rdfc-2022 and every token EdDSA. The key is published in the
+        own, chosen with did.signing_key_algorithm = "mldsa87" in gateway.json when it creates
+        its identity. Absent or ed25519, no ML-DSA-87 key is minted; ed25519 keeps every proof
+        eddsa-rdfc-2022 and every token EdDSA. The key is published in the
         gateway's did:webvh as {did}#key-3 and in the JWKS as an AKP JWK. Credentials carry
         mldsa87-jcs-2024 proofs and tokens alg ML-DSA-87 with that kid, as a trust agent's
         ML-DSA-87 key signs them. Agent presentations keep their Ed25519 holder proof. A stored
@@ -208,4 +208,13 @@ changes:
         An AKP JWK carrying priv was read as an ML-DSA-87 public key, because unknown JWK
         members were dropped. It is now refused, as RFC 9964 tooling refuses it, so a JWKS
         that publishes a private key surfaces as an error. The private key is never kept.
+    - timestamp: '2026-12-11T19:00:00Z'
+      title: Publish the gateway's ML-DSA-87 key only when signing_key_algorithm opts in
+      description: >-
+        A new gateway minted an ML-DSA-87 key by default and listed it beside its Ed25519
+        keys under assertionMethod while signing each credential with one proof, so
+        verifiers that require a proof under every published algorithm would refuse its
+        credentials. A gateway creating its identity now mints and publishes the key only
+        with did.signing_key_algorithm = mldsa87. An existing gateway keeps the keys it has
+        published, so what it already signed still verifies.
   breaking: []
