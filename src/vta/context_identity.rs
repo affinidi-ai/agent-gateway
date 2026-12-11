@@ -10,8 +10,9 @@
 //! for a `did:key`.
 //!
 //! Signing a document goes through `keys/sign-document`: `0.1` for an Ed25519
-//! key, `0.3` for an ML-DSA-87 one, the first version that signs with it. The
-//! key decides the cryptosuite, and the answer must carry exactly that one. The trust agent
+//! key, `0.3` for an ML-DSA-87 one, the first version that signs with it; a
+//! token goes through `keys/sign-jws` at the same versions. The key decides the
+//! cryptosuite, and the answer must carry exactly that one. The trust agent
 //! builds the proof itself and signs only as the DID the document names, only
 //! with a key that DID's own document lists for the requested proof purpose, so
 //! a request cannot point the signature at a key that is not the document's
@@ -27,6 +28,7 @@ use serde_json::{Value, json};
 use tokio::sync::RwLock;
 
 use crate::identity::ssi::di_jcs::JcsSuite;
+use crate::vta::authority::{TASK_KEYS_SIGN_JWS, TASK_KEYS_SIGN_JWS_ML_DSA_87};
 use crate::vta::client::VtaRestClient;
 
 /// `vta/contexts/get/1.0`.
@@ -44,9 +46,6 @@ const TASK_KEYS_SIGN_DOCUMENT: &str = "https://trusttasks.org/spec/keys/sign-doc
 
 /// `keys/sign-document/0.3`, the first version that signs with an ML-DSA-87 key.
 const TASK_KEYS_SIGN_DOCUMENT_ML_DSA_87: &str = "https://trusttasks.org/spec/keys/sign-document/0.3";
-
-/// `keys/sign-jws/0.1`.
-const TASK_KEYS_SIGN_JWS: &str = "https://trusttasks.org/spec/keys/sign-jws/0.1";
 
 /// The `keys/sign-jws` result. `alg` and `keyId` are echoed by the VTA and
 /// verified before the signature is attributed to the context DID.
@@ -146,6 +145,14 @@ impl ContextIdentity {
         match self.suite {
             JcsSuite::EddsaJcs2022 => TASK_KEYS_SIGN_DOCUMENT,
             JcsSuite::MlDsa87Jcs2024 => TASK_KEYS_SIGN_DOCUMENT_ML_DSA_87,
+        }
+    }
+
+    /// The `keys/sign-jws` version that signs with this identity's key.
+    fn sign_jws_task(&self) -> &'static str {
+        match self.suite {
+            JcsSuite::EddsaJcs2022 => TASK_KEYS_SIGN_JWS,
+            JcsSuite::MlDsa87Jcs2024 => TASK_KEYS_SIGN_JWS_ML_DSA_87,
         }
     }
 }
@@ -638,7 +645,7 @@ impl ContextIdentityResolver {
         });
         let response: SignJwsResult = self
             .client
-            .dispatch_signed(TASK_KEYS_SIGN_JWS, request)
+            .dispatch_signed(identity.sign_jws_task(), request)
             .await
             .map_err(|e| anyhow!("signing as context `{}`: {e}", self.context_id))?;
         // Fail closed on attribution: a verifier resolves the claimed DID and
@@ -1017,6 +1024,8 @@ pub(crate) mod mock {
         pub key_minted: bool,
         /// Every `keys/create` request, as sent.
         pub key_requests: Vec<Value>,
+        /// The `type` of every `keys/create` and `keys/sign-jws` request.
+        pub key_tasks: Vec<String>,
         /// Every `webvh/dids/create` request, as sent.
         pub webvh_requests: Vec<Value>,
         /// The `type` of every `keys/sign-document` request.
@@ -1273,6 +1282,12 @@ pub(crate) mod mock {
             state
                 .key_requests
                 .push(payload.clone());
+            state
+                .key_tasks
+                .push(type_uri.clone());
+            if !type_uri.ends_with("/0.3") {
+                return refusal("keys:invalidArgument");
+            }
             if payload["keyType"] != "mldsa87" || payload["internal"] == json!(true) {
                 return refusal("keys:invalidArgument");
             }
@@ -1378,16 +1393,21 @@ pub(crate) mod mock {
             }));
         }
         if type_uri.contains("keys/sign-jws") {
-            vta.state
-                .lock()
-                .unwrap()
-                .jws_key_ids
-                .push(
+            {
+                let mut state = vta.state.lock().unwrap();
+                state.jws_key_ids.push(
                     payload["keyId"]
                         .as_str()
                         .unwrap_or_default()
                         .to_string(),
                 );
+                state
+                    .key_tasks
+                    .push(type_uri.clone());
+            }
+            if !type_uri.ends_with("/0.3") {
+                return refusal("keys/sign-jws:keyTypeUnsupported");
+            }
             if payload["keyId"] != json!(vta.key_id) {
                 return refusal("keys:notFound");
             }

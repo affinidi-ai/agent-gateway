@@ -165,6 +165,14 @@ changes:
         Seeds stored for entries that were never published stayed beside the log for good. After
         each published entry the update key file now keeps only the seed that entry commits to,
         read back from the published log, and prunes nothing when the log does not confirm it.
+    - timestamp: '2026-12-11T20:00:00Z'
+      title: Use the Trust Task versions that list ML-DSA-87 for ML-DSA-87 trust agent keys
+      description: >-
+        A conforming trust agent lists mldsa87 only from keys/create 0.3 and keys/sign-jws 0.3,
+        and refuses it at 0.1, which the gateway sent. An ML-DSA-87 context key is now minted
+        through keys/create/0.3 and an ML-DSA-87 key signs tokens through keys/sign-jws/0.3, as
+        it already signed credentials through keys/sign-document/0.3. Ed25519 keys keep the 0.1
+        versions, so released trust agents keep working.
   removed: []
   security:
     - timestamp: '2026-12-10T22:00:00Z'

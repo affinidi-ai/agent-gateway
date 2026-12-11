@@ -49,8 +49,11 @@ const TASK_CONTEXTS_UPDATE_DID: [&str; 2] = [
     "https://trusttasks.org/spec/vta/contexts/update-did/1.1",
 ];
 
-/// `keys/create/0.1`.
+/// `keys/create/0.1`, for an Ed25519 key.
 const TASK_KEYS_CREATE: &str = "https://trusttasks.org/spec/keys/create/0.1";
+
+/// `keys/create/0.3`, the first version that mints an ML-DSA-87 key.
+const TASK_KEYS_CREATE_ML_DSA_87: &str = "https://trusttasks.org/spec/keys/create/0.3";
 
 /// Suffix on the issuer key minted for a context.
 ///
@@ -77,6 +80,15 @@ impl IssuerKeyType {
         match self {
             Self::Ed25519 => "ed25519",
             Self::MlDsa87 => "mldsa87",
+        }
+    }
+
+    /// The `keys/create` version that mints this key type. Ed25519 keeps
+    /// `0.1`, which every released trust agent serves.
+    fn create_task(self) -> &'static str {
+        match self {
+            Self::Ed25519 => TASK_KEYS_CREATE,
+            Self::MlDsa87 => TASK_KEYS_CREATE_ML_DSA_87,
         }
     }
 }
@@ -328,7 +340,7 @@ impl GatewayContextCreator {
         }
         let minted = self
             .client
-            .dispatch_signed::<serde_json::Value>(TASK_KEYS_CREATE, request)
+            .dispatch_signed::<serde_json::Value>(key_type.create_task(), request)
             .await;
 
         let record = match minted {
@@ -610,6 +622,14 @@ mod tests {
         };
         assert_eq!(key_requests.len(), 1, "{key_requests:?}");
         assert_eq!(key_requests[0]["keyType"], json!("mldsa87"));
+        assert_eq!(
+            vta.state
+                .lock()
+                .unwrap()
+                .key_tasks,
+            vec![TASK_KEYS_CREATE_ML_DSA_87.to_string()],
+            "an ML-DSA-87 key is minted through keys/create/0.3"
+        );
         assert_eq!(key_requests[0]["keyId"], json!(vta.key_id));
         assert!(
             key_requests[0]
@@ -669,6 +689,16 @@ mod tests {
             "{:?}",
             state.webvh_requests
         );
+    }
+
+    /// Released trust agents serve `keys/create/0.1` only, so an Ed25519 key
+    /// stays there; `mldsa87` is listed first in `0.3`.
+    #[test]
+    fn test_an_issuer_key_is_minted_at_the_first_keys_create_version_listing_its_type() {
+        assert_eq!(IssuerKeyType::Ed25519.create_task(), TASK_KEYS_CREATE);
+        assert!(TASK_KEYS_CREATE.ends_with("/keys/create/0.1"));
+        assert_eq!(IssuerKeyType::MlDsa87.create_task(), TASK_KEYS_CREATE_ML_DSA_87);
+        assert!(TASK_KEYS_CREATE_ML_DSA_87.ends_with("/keys/create/0.3"));
     }
 
     #[test]

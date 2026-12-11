@@ -8,7 +8,8 @@
 //! Stopping it leaves the gateway with an agent it cannot reach. It can also
 //! hold an ML-DSA-87 token key, named as a verification method of a
 //! `did:webvh` the way a trust agent names such keys, and signing
-//! `keys/sign-jws` with `alg: ML-DSA-87`. Started with an ML-DSA-87 context,
+//! `keys/sign-jws/0.3` with `alg: ML-DSA-87`, refusing it at older versions as
+//! a conforming trust agent does. Started with an ML-DSA-87 context,
 //! that `did:webvh` is real: the context signs as it, the mock serves its log,
 //! and `keys/sign-document/0.3` signs `mldsa87-jcs-2024` with the key, while
 //! the trust agent's own DID stays the `did:key` of its Ed25519 key.
@@ -36,6 +37,8 @@ struct Agent {
     public_multibase: String,
     older_release: AtomicBool,
     ml_dsa_token_key: Option<MlDsaTokenKey>,
+    /// The `type` of every `keys/sign-jws` request.
+    sign_jws_tasks: std::sync::Mutex<Vec<String>>,
 }
 
 #[derive(Debug)]
@@ -363,6 +366,13 @@ async fn trust_tasks(
         .as_str()
         .unwrap_or_default();
     let request = &body["payload"];
+    if task.contains("keys/sign-jws") {
+        agent
+            .sign_jws_tasks
+            .lock()
+            .expect("the sign-jws log")
+            .push(task.to_string());
+    }
     if task.contains("auth/challenge") {
         return Json(json!({ "challenge": "c", "sessionId": "s" })).into_response();
     }
@@ -421,6 +431,9 @@ async fn trust_tasks(
             return answer(json!({ "key": key.record(&agent.context_id) }));
         }
         if task.contains("keys/sign-jws") {
+            if !task.ends_with("/0.3") {
+                return refusal("keys/sign-jws:keyTypeUnsupported");
+            }
             return answer(key.sign_jws(request));
         }
         if let Some(context) = &key.context
@@ -502,6 +515,7 @@ impl SigningTrustAgent {
             signing,
             older_release: AtomicBool::new(false),
             ml_dsa_token_key,
+            sign_jws_tasks: std::sync::Mutex::new(Vec::new()),
         });
         let app = Router::new()
             .route("/health", get(health))
@@ -532,6 +546,15 @@ impl SigningTrustAgent {
         self.agent
             .older_release
             .store(true, Ordering::SeqCst);
+    }
+
+    /// The `type` of every `keys/sign-jws` request this agent was sent.
+    pub fn sign_jws_tasks(&self) -> Vec<String> {
+        self.agent
+            .sign_jws_tasks
+            .lock()
+            .expect("the sign-jws log")
+            .clone()
     }
 
     /// Stop answering: the gateway can no longer reach this trust agent.

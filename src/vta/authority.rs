@@ -8,8 +8,8 @@
 //! added the same way: implement [`CredentialAuthority`] and register one arm in
 //! [`super::select_credential_authority`]; no call site changes.
 //!
-//! A signing call dispatches the `keys/sign-jws/0.1` Trust Task, naming the
-//! pinned VTA-held key; the VTA signs and returns a compact JWS. The gateway
+//! A signing call dispatches the `keys/sign-jws` Trust Task (`0.1` for an
+//! Ed25519 key, `0.3` for an ML-DSA-87 one), naming the pinned VTA-held key; the VTA signs and returns a compact JWS. The gateway
 //! never sees the private key.
 
 use std::sync::Arc;
@@ -27,8 +27,11 @@ use super::error::VtaError;
 use super::quota::SignQuota;
 use crate::identity::authority::CredentialAuthority;
 
-/// `keys/sign-jws/0.1` — the walled-off JWT-signing Trust Task.
-const TASK_KEYS_SIGN_JWS: &str = "https://trusttasks.org/spec/keys/sign-jws/0.1";
+/// `keys/sign-jws/0.1` — the walled-off JWT-signing Trust Task, for an Ed25519 key.
+pub(crate) const TASK_KEYS_SIGN_JWS: &str = "https://trusttasks.org/spec/keys/sign-jws/0.1";
+
+/// `keys/sign-jws/0.3`, the first version that signs with an ML-DSA-87 key.
+pub(crate) const TASK_KEYS_SIGN_JWS_ML_DSA_87: &str = "https://trusttasks.org/spec/keys/sign-jws/0.3";
 
 /// `keys/show/0.1` — read a key record (public key only; no secret material).
 const TASK_KEYS_SHOW: &str = "https://trusttasks.org/spec/keys/show/0.1";
@@ -63,6 +66,15 @@ impl TokenKey {
         match self {
             Self::Ed25519(_) => "EdDSA",
             Self::MlDsa87(_) => crate::jwt_bearer::ml_dsa::ALG,
+        }
+    }
+
+    /// The `keys/sign-jws` version that signs with this key. An Ed25519 key
+    /// keeps `0.1`, which every released trust agent serves.
+    fn sign_jws_task(&self) -> &'static str {
+        match self {
+            Self::Ed25519(_) => TASK_KEYS_SIGN_JWS,
+            Self::MlDsa87(_) => TASK_KEYS_SIGN_JWS_ML_DSA_87,
         }
     }
 
@@ -358,12 +370,12 @@ impl VtaCredentialAuthority {
             .jwk(key_id))
     }
 
-    /// Sign `claims` as a compact JWS via the VTA's `keys/sign-jws/0.1` task,
+    /// Sign `claims` as a compact JWS via the VTA's `keys/sign-jws` task,
     /// carrying the JOSE `typ` + `kid` header and naming the pinned signing key.
     /// The VTA holds the key and re-asserts `alg`; the gateway never sees the
     /// key. A successful sign is audited (bounded, hashes-only, non-blocking).
     ///
-    /// The request is **DI-signed** by the control key: `keys/sign-jws/0.1`
+    /// The request is **DI-signed** by the control key: `keys/sign-jws`
     /// declares its request proof mandatory, and a bearer-only call is refused
     /// `proofRequired`. The bearer says a session exists; the proof says *this*
     /// request came from the key behind it — which is what makes each signature
@@ -387,7 +399,7 @@ impl VtaCredentialAuthority {
         });
         let response: SignJwsResult = self
             .client
-            .dispatch_signed(TASK_KEYS_SIGN_JWS, request)
+            .dispatch_signed(sign_jws_task(&public_key)?, request)
             .await?;
         verify_returned_token(
             &ReturnedToken {
@@ -415,6 +427,12 @@ impl VtaCredentialAuthority {
     }
 }
 
+/// The `keys/sign-jws` version for the key whose multibase public key is
+/// `public_key`: `0.3` for ML-DSA-87, the first that lists it, else `0.1`.
+pub(crate) fn sign_jws_task(public_key: &str) -> Result<&'static str, VtaError> {
+    Ok(TokenKey::from_multibase(public_key)?.sign_jws_task())
+}
+
 /// Has the trust agent sign a fresh nonce with `key_id` and checks the token
 /// against `public_key`, so a key recorded with that public key is one the
 /// agent holds and signs with, never only a value a request supplied.
@@ -426,7 +444,7 @@ pub(crate) async fn prove_key_possession(
     let claims = serde_json::json!({ "nonce": uuid::Uuid::new_v4().to_string() });
     let response: SignJwsResult = client
         .dispatch_signed(
-            TASK_KEYS_SIGN_JWS,
+            sign_jws_task(public_key)?,
             serde_json::json!({
                 "keyId": key_id,
                 "header": { "typ": "JWT", "kid": key_id },
@@ -719,6 +737,8 @@ mod live_tests {
         sign_calls: Arc<AtomicUsize>,
         show_calls: Arc<AtomicUsize>,
         last_key_id: Arc<Mutex<Option<String>>>,
+        /// The `type` of every `keys/sign-jws` request.
+        sign_tasks: Arc<Mutex<Vec<String>>>,
         /// When set, the `keys/sign-jws` response echoes this `keyId` instead of
         /// the requested one — used to drive the fail-closed attribution check.
         key_id_echo_override: Arc<Mutex<Option<String>>>,
@@ -777,6 +797,10 @@ mod live_tests {
         if type_uri.contains("keys/sign-jws") {
             vta.sign_calls
                 .fetch_add(1, Ordering::SeqCst);
+            vta.sign_tasks
+                .lock()
+                .unwrap()
+                .push(type_uri.to_string());
             let payload = &body["payload"];
             *vta.last_key_id
                 .lock()
@@ -833,6 +857,7 @@ mod live_tests {
             sign_calls: Arc::new(AtomicUsize::new(0)),
             show_calls: Arc::new(AtomicUsize::new(0)),
             last_key_id: Arc::new(Mutex::new(None)),
+            sign_tasks: Arc::new(Mutex::new(Vec::new())),
             key_id_echo_override: Arc::new(Mutex::new(None)),
             tamper: Arc::new(Mutex::new(None)),
         };
@@ -949,6 +974,11 @@ mod live_tests {
                 .as_deref(),
             Some("key-gateway-jwt"),
             "the pinned signing key is the one the VTA used",
+        );
+        assert_eq!(
+            *vta.sign_tasks.lock().unwrap(),
+            vec![TASK_KEYS_SIGN_JWS.to_string()],
+            "an Ed25519 key keeps keys/sign-jws/0.1, which released trust agents serve"
         );
     }
 
@@ -1734,6 +1764,19 @@ mod ml_dsa_87_tests {
                 .expect("signed");
             assert!(token.split('.').count() == 3, "{token}");
         }
+        let key_tasks = vta
+            .state
+            .lock()
+            .unwrap()
+            .key_tasks
+            .clone();
+        assert!(!key_tasks.is_empty());
+        assert!(
+            key_tasks
+                .iter()
+                .all(|task| task == TASK_KEYS_SIGN_JWS_ML_DSA_87),
+            "an ML-DSA-87 key signs through keys/sign-jws/0.3: {key_tasks:?}"
+        );
     }
 
     /// The trust agent records the update key of a context `did:webvh` as

@@ -260,6 +260,22 @@ async fn issued_token_is_signed_by_the_trust_agent(world: &mut SurfaceWorld) {
     assert!(agent.signed_jws(&token), "the trust agent's key did not sign {token}");
 }
 
+#[then(expr = "the trust agent was asked for every token through Trust Task {string}")]
+async fn trust_agent_signed_every_token_through(
+    world: &mut SurfaceWorld,
+    task: String,
+) {
+    let tasks = agent(world).sign_jws_tasks();
+    assert!(!tasks.is_empty(), "the trust agent was asked for no token");
+    let expected = format!("https://trusttasks.org/spec/{task}");
+    assert!(
+        tasks
+            .iter()
+            .all(|asked| *asked == expected),
+        "expected only {expected}: {tasks:?}"
+    );
+}
+
 #[then("the issued token names the trust agent context's DID as its issuer")]
 async fn issued_token_names_the_context_did(world: &mut SurfaceWorld) {
     let (_, claims) = jwt_parts(&issued_token(world));

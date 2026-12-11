@@ -148,8 +148,8 @@ DID.
 
 | Artifact | Issuer when a trust agent signs |
 | --- | --- |
-| STS access token, ID-JAG, MCP access token, payment receipt (`keys/sign-jws/0.1`) | `iss` is the `did:key` of the trust agent key that signed, or for an ML-DSA-87 key the `did:webvh` the key is a verification method of (see [ML-DSA-87 token keys](#ml-dsa-87-token-keys)); `kid` is that key's record id; `alg` is set by the trust agent from the key record |
-| Agent identity credential, presentation, issuer attestation (`keys/sign-document/0.1`) | The DID of the context it was signed in: a `did:key` or a `did:webvh` (see [Context DIDs](#context-dids)) |
+| STS access token, ID-JAG, MCP access token, payment receipt (`keys/sign-jws/0.1`, `0.3` for an ML-DSA-87 key) | `iss` is the `did:key` of the trust agent key that signed, or for an ML-DSA-87 key the `did:webvh` the key is a verification method of (see [ML-DSA-87 token keys](#ml-dsa-87-token-keys)); `kid` is that key's record id; `alg` is set by the trust agent from the key record |
+| Agent identity credential, presentation, issuer attestation (`keys/sign-document/0.1`, `0.3` for an ML-DSA-87 key) | The DID of the context it was signed in: a `did:key` or a `did:webvh` (see [Context DIDs](#context-dids)) |
 
 A `did:key` is the public key written as a DID: it resolves with no hosting, nobody can repoint
 it, and two gateways sharing one trust agent never claim the same issuer. The gateway DID's
@@ -205,6 +205,9 @@ method with that id is the same key; otherwise it signs nothing with it. A trust
 the keys it mints for a DID under `#key-N` ids the document need not list (its Ed25519 update key is
 `#key-0`), so a name alone does not say which key it is.
 
+The gateway asks for an ML-DSA-87 key's tokens through `keys/sign-jws/0.3`, the first version that
+lists `mldsa87`, so the trust agent must serve it (see [Set up](#set-up)); an Ed25519 key keeps `0.1`.
+
 A connection's **Provision a signing key** still mints an Ed25519 key, since a key created alone
 is not a method of any `did:webvh`. Name an ML-DSA-87 key the trust agent holds in a `did:webvh`
 instead, by its `key_id`, with **Rotate** (`POST /v1/vta/connections/{id}/rotate`; given its
@@ -232,10 +235,11 @@ Two ML-DSA-87 tokens in one request's headers take about 14 KB of the 16 KiB def
 ## How the gateway signs through a trust agent
 
 Every Trust Task the gateway sends on the signing path is DI-signed by its control key, because
-`keys/sign-jws/0.1` declares its request proof mandatory; the bearer token says a session exists,
+`keys/sign-jws` declares its request proof mandatory; the bearer token says a session exists,
 the proof says this request came from the key behind it.
 
-**Tokens** (`keys/sign-jws/0.1`). The gateway sends `keyId`, a header of `typ` and `kid` only,
+**Tokens** (`keys/sign-jws`: `0.1` for an Ed25519 key, `0.3` for an ML-DSA-87 one, the first
+version that lists it). The gateway sends `keyId`, a header of `typ` and `kid` only,
 and the payload; it never sends `alg`, which the trust agent sets from the key, and the task refuses `alg`, `crit`, `b64`, `jwk`, `jku`
 and `x5u` in the header. The trust agent echoes the `alg` and `keyId` it signed with, and both
 are checked against what was requested before the signature is attributed: a mismatch is
@@ -349,15 +353,15 @@ for the whole deployment by `[vta] context_did_method`:
 of a `did:webvh` context the gateway creates from then on, on every connection, independent of the
 control key. A context that already has a DID keeps its key: signing reads the key type the
 context holds. With `mldsa87` the context signs with ML-DSA-87: the gateway first mints an `mldsa87` key in
-the context (`keys/create`, derived from the trust agent's seed, since the trust agent mints no
+the context (`keys/create/0.3`, the first version that lists `mldsa87`, derived from the trust agent's seed, since the trust agent mints no
 internal ML-DSA-87 key), then asks for the `did:webvh` with a document that lists only that key,
 under `assertionMethod` and `authentication`, as `#mldsa87-0`, a name no key the trust agent mints
 for the DID takes, and checks that the published document lists it. The trust agent still signs the
 log with an Ed25519 update key of its own, which it records as `#key-0`. With `ed25519` the gateway leaves the document to the trust agent, as before.
-An ML-DSA-87 context needs a trust agent that serves `keys/sign-document/0.3`; against one that does
-not, every credential and presentation it signs fails with `UnsupportedTaskType`. No released trust
-agent serves it yet, so the default stays `ed25519`: set `context_key_algorithm = "mldsa87"` only
-against a trust agent you know serves `keys/sign-document/0.3`.
+An ML-DSA-87 context needs a trust agent that serves `keys/create/0.3`, `keys/sign-document/0.3` and
+`keys/sign-jws/0.3`; against one that does not, every credential and presentation it signs fails with
+`UnsupportedTaskType`. No released trust agent serves them yet, so the default stays `ed25519`: set
+`context_key_algorithm = "mldsa87"` only against a trust agent you know serves them.
 Such a context signs its tokens, including the fabric issuer attestation, with `ML-DSA-87`, and
 names its `did:webvh` as their issuer, so a peer verifies the attestation against that DID's key.
 A `did:key` context is always Ed25519: an ML-DSA-87 `did:key` is longer than a DID resolver or
@@ -816,6 +820,12 @@ context-create`), and one older than 0.67.0 also refuses `keys/list/0.2` with
 versions the trust agent serves instead. When every served version is older than the one asked
 for, it adds the oldest release that works; when every one is newer, it says to upgrade the
 gateway; otherwise it names no side.
+
+An Ed25519 key is minted and signs through `keys/create/0.1`, `keys/sign-jws/0.1` and
+`keys/sign-document/0.1`, the versions those releases serve. An ML-DSA-87 key needs a trust agent
+that serves `keys/create/0.3`, `keys/sign-jws/0.3` and `keys/sign-document/0.3`, the first versions
+that list `mldsa87`; a conforming trust agent refuses `mldsa87` at the older ones. No released
+trust agent serves them yet.
 
 ### From the dashboard
 
