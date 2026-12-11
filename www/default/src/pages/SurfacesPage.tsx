@@ -355,7 +355,9 @@ const SurfaceList: React.FC<SurfaceListProps> = ({
                   <th style={{ width: '22%' }}>Surface</th>
                   <th style={{ width: '17%' }}>Access Point</th>
                   <th style={{ width: '21%' }}>Managed Agent</th>
-                  <th style={{ width: '8%' }}>Transit Points</th>
+                  <th className="text-nowrap" style={{ width: '8%' }}>
+                    Transit Points
+                  </th>
                   <th style={{ width: '12%' }}>Last used</th>
                 </tr>
               </thead>

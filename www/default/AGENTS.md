@@ -1198,6 +1198,7 @@ version until the draft is saved.
     the user keeps a draft of the surface with changes. No times. The amber badge beside the name
     no longer says Disabled; it still names any other status that does not serve, and a row that
     does not serve stays dimmed.
+  - The narrow **Transit Points** heading stays on one line (`text-nowrap`).
   - Each never-saved surface the user keeps (a draft with no saved fingerprint) is a row above
     the saved ones, the most recently kept first (`surfaces-draft-row-<id>`): Draft and
     "· Kept in this browser only", its protocol when the draft names one (`newDraftProtocol`) and

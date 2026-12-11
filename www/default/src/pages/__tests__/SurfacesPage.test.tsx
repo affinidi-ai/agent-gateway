@@ -109,6 +109,7 @@ describe('SurfacesPage status and drafts', () => {
     expect(screen.getByTestId('surfaces-state-closed')).toHaveTextContent('Draft');
     expect(screen.getByTestId('surfaces-state-off')).toHaveTextContent('Disabled');
     expect(screen.getByRole('columnheader', { name: 'Status' })).toBeInTheDocument();
+    expect(screen.getByRole('columnheader', { name: 'Transit Points' })).toHaveClass('text-nowrap');
     expect(within(screen.getByTestId('surfaces-row-off')).getAllByText('Disabled')).toHaveLength(1);
   });
 
