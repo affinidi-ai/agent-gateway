@@ -402,7 +402,10 @@ const Header: React.FC<HeaderProps> = ({ onLogout }) => {
                   data-testid="topbar-sign-out-button"
                   onClick={e => {
                     setShowUserMenu(false);
-                    requestSignOut(userMenuRef.current ?? e.currentTarget);
+                    requestSignOut(
+                      userMenuRef.current?.querySelector<HTMLElement>('[aria-haspopup="menu"]') ??
+                        e.currentTarget
+                    );
                   }}
                 >
                   <i className="fas fa-sign-out-alt fa-sm fa-fw me-2"></i>

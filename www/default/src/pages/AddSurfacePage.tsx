@@ -16,7 +16,7 @@ import { useSurfaceBuilder } from '../components/surface-builder/hooks/useSurfac
 import { useSaveShortcut } from '../components/surface-builder/hooks/useSaveShortcut';
 import { useSurfaceDraft } from '../components/surface-builder/hooks/useSurfaceDraft';
 import { useDraftOwner } from '../context/DraftOwnerContext';
-import { readDraft } from '../utils/surfaceDrafts';
+import { configTextOf, readDraft, withConfigText } from '../utils/surfaceDrafts';
 import { withoutNodePositions } from '../utils/surfaceDirtySignature';
 import SurfaceFormShell, {
   type SurfaceFormView,
@@ -588,6 +588,10 @@ const AddSurfacePage: React.FC = () => {
 
   const currentSignatureRef = useRef(currentSignature);
   currentSignatureRef.current = currentSignature;
+  const hasChanges = () =>
+    !leavingRef.current &&
+    baselineRef.current !== null &&
+    withoutNodePositions(baselineRef.current) !== withoutNodePositions(currentSignatureRef.current);
   const draft = useSurfaceDraft({
     owner: draftOwner,
     surfaceId,
@@ -596,12 +600,9 @@ const AddSurfacePage: React.FC = () => {
     loading: false,
     busy: saving,
     signature: currentSignature,
-    hasChanges: () =>
-      !leavingRef.current &&
-      baselineRef.current !== null &&
-      withoutNodePositions(baselineRef.current) !==
-        withoutNodePositions(currentSignatureRef.current),
-    capture: () => JSON.stringify({ payload: buildSurfacePayload(), customName }),
+    hasChanges,
+    capture: () =>
+      withConfigText(JSON.stringify({ payload: buildSurfacePayload(), customName }), jsonOverride),
     restore: snapshot => {
       try {
         const kept = JSON.parse(snapshot) as {
@@ -613,6 +614,7 @@ const AddSurfacePage: React.FC = () => {
         const { name: _name, ...payload } = kept.payload;
         applyPayloadRef.current(payload);
         setName(typeof kept.customName === 'string' ? kept.customName : null);
+        setJsonOverride(configTextOf(snapshot));
       } catch {
         // Not a snapshot this page wrote: the surface starts as new.
       }
@@ -992,7 +994,11 @@ const AddSurfacePage: React.FC = () => {
               type="button"
               className="btn btn-secondary btn-sm"
               data-testid="add-surface-back-button"
-              onClick={() => navigate('/surfaces')}
+              onClick={e => {
+                // While this browser keeps none of the changes, Back asks the Discard question.
+                if (draft.kept || !hasChanges()) navigate('/surfaces');
+                else setDiscardAnchor(e.currentTarget);
+              }}
               disabled={saving}
               title="Back to surfaces"
             >

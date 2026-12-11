@@ -169,7 +169,8 @@ export function useSurfaceDraft(options: UseSurfaceDraftOptions): UseSurfaceDraf
       changeCount: current.changeCount ?? 0,
       keptAt: new Date().toISOString(),
     });
-    keptSignatureRef.current = written ? signature : null;
+    // A refused write leaves the earlier draft stored, so it is still removed once clean.
+    if (written) keptSignatureRef.current = signature;
     setWriteFailed(!written);
     setStoredFor(written ? surfaceId : null);
     if (written) current.onKept?.();

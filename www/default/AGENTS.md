@@ -1079,7 +1079,9 @@ version until the draft is saved.
 
 - **Store.** `utils/surfaceDrafts.ts` keeps one draft per user and surface in `localStorage`
   (`surface-builder-draft:v1:<user>:<surface>`). It checks every entry it reads and removes one
-  that is not a draft, and never throws when the browser refuses storage.
+  that is not a draft, including one whose snapshot is not a JSON object with a `payload` object,
+  and never throws when the browser refuses storage. A draft also keeps the Config view's text
+  while it does not parse (`withConfigText`, `configTextOf`), and reopening puts it back.
   `savedSurfaceFingerprint` fingerprints a saved surface without what the gateway reports
   without a save, so it changes only when someone saves.
 - **Owner.** `App.tsx` reads `user_id` from `/api/auth/check` on every check, also after a
@@ -1087,8 +1089,9 @@ version until the draft is saved.
   not the username: single sign-on can rename a user, and a deleted user's name can be taken.
   Without sign-in (the check answers `404`) every person on the browser shares the owner
   `DRAFTS_WITHOUT_SIGN_IN`; a signed-in user without an id keeps no draft. The owner keeps drafts
-  apart in the dashboard only; it is not a security boundary, so a draft holds secret ids, never
-  secret values.
+  apart in the dashboard only; it is not a security boundary. A draft holds the editor state as
+  the saved surface would: a field that picks a secret holds its id, and a value typed into a
+  field that takes a literal (a Metadata Injection value) is kept as typed.
 - **Saved surfaces.** `useSurfaceDraft` (`hooks/useSurfaceDraft.ts`) drives `/surfaces/<id>`:
   - After the surface loads and the page captures its baseline, a draft kept for it is put back
     and shown in `surface-draft-banner`: "You have unsaved changes from [date, time]. They
@@ -1103,7 +1106,8 @@ version until the draft is saved.
     opens and the gateway never receives, are left out of the count, the marks and the draft
     (`utils/surfaceDirtySignature.ts`), so opening an Access Point or Transit Point panel is not a
     change. The MCP Tool Gating editor shows its empty starter gate without writing it until it
-    is edited (`McpToolGatingFullscreen`), so opening it is not a change either. A Workload
+    is edited (`McpToolGatingFullscreen`), so opening it is not a change either; removing it,
+    edited or not, does not bring it back. A Workload
     Binding on the Managed Agent leg whose stored caller source is neither the bearer JWT nor the
     DID is set to the bearer JWT when its panel opens, which the gateway uses there anyway; that
     correction is a change. Nothing is kept or deleted while a load, a save or a delete runs.
@@ -1114,8 +1118,10 @@ version until the draft is saved.
     (`surface-draft-discard-confirm`), then delete the draft and read the saved surface again from
     the gateway. The question's text waits for the designer's wording.
   - Back leaves without a question and keeps the draft. The page shows no "Leave site?" dialog
-    and no Undo toast, unless the browser refuses the draft: then closing the tab asks first, as
-    the changes are kept nowhere else. No banner says so; its wording waits for the designer.
+    and no Undo toast, unless the browser refuses the draft or nobody is signed in with an id:
+    then closing the tab asks first, and Back with changes asks the same Discard question
+    (`surface-draft-discard-confirm`), leaving only on **Discard**, as the changes are kept
+    nowhere else. No banner says so; its wording waits for the designer.
   - The page stays mounted when the route moves to another surface; each surface keeps its own
     draft, looked up after that surface loads.
 - **New surfaces.** `/surfaces/new` uses the same hook with `isNew`:
@@ -1128,7 +1134,9 @@ version until the draft is saved.
     under that id. An id that is not a UUID, or not this user's draft, starts a new surface with
     the picker.
   - The draft keeps every change until the surface is created, which deletes it, even when the
-    changes are undone. A failed create keeps it. Back leaves without a question or Undo toast.
+    changes are undone. A failed create keeps it. Back leaves without a question or Undo toast;
+    while the browser keeps none of the changes, Back asks the Discard question
+    (`add-surface-discard-confirm`) first.
   - No banner shows on reopening: the banner speaks of a last saved version, which a new surface
     does not have.
   - **Discard changes** asks first (`add-surface-discard-confirm`, the title "Discard changes?"
@@ -1199,6 +1207,8 @@ version until the draft is saved.
     no longer says Disabled; it still names any other status that does not serve, and a row that
     does not serve stays dimmed.
   - The narrow **Transit Points** heading stays on one line (`text-nowrap`).
+  - Every row, saved or never saved, takes the focus (`tabIndex` 0) and opens on Enter while the
+    row itself is focused, as on a click.
   - Each never-saved surface the user keeps (a draft with no saved fingerprint) is a row above
     the saved ones, the most recently kept first (`surfaces-draft-row-<id>`): Draft and
     "· Kept in this browser only", its protocol when the draft names one (`newDraftProtocol`) and
@@ -1211,7 +1221,8 @@ version until the draft is saved.
 - **Sign Out.** The topbar's **Sign Out** (`topbar-sign-out-button`) and the Terms page's
   **Sign out** go through `useSignOutWithDrafts` (`hooks/useSignOutWithDrafts.tsx`). Without
   drafts it signs out at once. With drafts it first shows a `ConfirmPopover`
-  (`sign-out-drafts-confirm`, anchored to the user menu or the Terms page's button) titled
+  (`sign-out-drafts-confirm`, anchored to the user menu button, which gets the focus back on
+  Cancel, or to the Terms page's button) titled
   "N unsaved drafts will be deleted" ("1 unsaved draft will be deleted"), with no body, Cancel,
   and a danger button named as the button pressed. Confirming deletes every draft the user keeps
   (`deleteAllDrafts`), then signs out. A session that ends any other way, such as a timeout,

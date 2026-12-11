@@ -11,7 +11,7 @@ const OTHER = 'user-2';
 const draft = (surfaceId: string, savedFingerprint: string | null): SurfaceDraft => ({
   surfaceId,
   name: surfaceId,
-  snapshot: '{}',
+  snapshot: '{"payload":{}}',
   savedFingerprint,
   changeCount: 2,
   keptAt: '2026-12-11T06:00:00.000Z',

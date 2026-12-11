@@ -282,10 +282,8 @@ const McpToolGatingFullscreen: React.FC<ConfigPanelProps> = ({
       { id: newId(), name: '', description: '', action: { effect: seedEffect, patterns: [''] } },
     ]);
   const removeGate = (idx: number) => {
-    if (storedGates.length === 0) {
-      setSeed(null);
-      return;
-    }
+    setSeed(null);
+    if (storedGates.length === 0) return;
     setGates(gates.filter((_, i) => i !== idx));
   };
   const patchGate = (idx: number, patch: Partial<Gate>) =>

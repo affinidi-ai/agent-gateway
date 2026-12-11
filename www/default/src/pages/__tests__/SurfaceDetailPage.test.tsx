@@ -97,6 +97,16 @@ function MockSurfaceFormShell(props: any) {
       <button onClick={() => setPublic(false)}>Close Access Point</button>
       <button onClick={fillRouteParts}>Fill in the route parts</button>
       <button onClick={() => props.setMeta.setDescription('edited')}>Edit the description</button>
+      <button
+        onClick={() => {
+          const { public: _public, ...config } = accessPoint().config;
+          props.builder.handleNodeUpdate('access-point', config);
+        }}
+      >
+        Undo Public access
+      </button>
+      <button onClick={() => props.setJsonOverride('{ "name": ')}>Type unfinished config</button>
+      <output data-testid="config-text">{props.jsonOverride ?? ''}</output>
       <output data-testid="access-point-route-suffix">
         {String(accessPoint()?.config?.route_suffix)}
       </output>
@@ -1147,6 +1157,67 @@ describe('SurfaceDetailPage drafts', () => {
     await waitFor(() => expect(leavePrompted()).toBe(true));
     expect(screen.queryByTestId('surface-draft-banner')).toBeNull();
     expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('asks before Back when the browser refuses the draft, and leaves only on Discard', async () => {
+    const setItem = jest.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('QuotaExceededError');
+    });
+    renderDraftPage();
+    fireEvent.click(await screen.findByText('Turn on Public access'));
+    await waitFor(() => expect(leavePrompted()).toBe(true));
+
+    fireEvent.click(screen.getByTitle('Back to surfaces'));
+    fireEvent.click(await screen.findByTestId('surface-draft-discard-confirm-cancel'));
+
+    expect(screen.queryByTestId('surfaces-list')).toBeNull();
+    expect(screen.getByTestId('access-point-public')).toHaveTextContent('true');
+
+    fireEvent.click(screen.getByTitle('Back to surfaces'));
+    fireEvent.click(await screen.findByTestId('surface-draft-discard-confirm-confirm'));
+
+    expect(await screen.findByTestId('surfaces-list')).toBeInTheDocument();
+    setItem.mockRestore();
+  });
+
+  it('removes the earlier draft once the changes are undone after the browser refused one', async () => {
+    renderDraftPage();
+    await editAndKeep();
+    const setItem = jest.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('QuotaExceededError');
+    });
+
+    fireEvent.click(screen.getByText('Close Access Point'));
+    await waitFor(() => expect(leavePrompted()).toBe(true));
+    fireEvent.click(screen.getByText('Undo Public access'));
+
+    await waitFor(() => expect(readDraft('user-1', 's1')).toBeNull());
+    setItem.mockRestore();
+  });
+
+  it('opens the saved surface and drops a stored draft whose snapshot is not one', async () => {
+    const { unmount } = renderDraftPage();
+    await editAndKeep();
+    unmount();
+    const key = Object.keys(localStorage)[0];
+    localStorage.setItem(key, JSON.stringify({ ...readDraft('user-1', 's1'), snapshot: 'null' }));
+
+    renderDraftPage();
+
+    expect(await screen.findByTestId('access-point-public')).toHaveTextContent('undefined');
+    expect(screen.queryByTestId('surface-draft-banner')).toBeNull();
+    expect(localStorage.getItem(key)).toBeNull();
+  });
+
+  it('keeps the Config view text that does not parse yet with the draft', async () => {
+    const { unmount } = renderDraftPage();
+    fireEvent.click(await screen.findByText('Type unfinished config'));
+    await waitFor(() => expect(readDraft('user-1', 's1')).not.toBeNull());
+    unmount();
+
+    renderDraftPage();
+
+    await waitFor(() => expect(screen.getByTestId('config-text')).toHaveTextContent('{ "name":'));
   });
 
   describe('saved or deleted since editing started', () => {

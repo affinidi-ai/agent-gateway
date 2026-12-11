@@ -3,10 +3,11 @@
  * reload, a closed tab or another page loses no change. A draft is never sent to the gateway:
  * the gateway serves the last saved version until the draft is saved.
  *
- * The key holds the signed-in username, so another user who signs in on the same browser does
+ * The key holds the signed-in user id, so another user who signs in on the same browser does
  * not see the drafts. This only keeps drafts apart in the dashboard. It is not a security
  * boundary, since anyone who uses this browser profile can read `localStorage`. A draft holds
- * the editor state, which names secrets by id and never holds a secret value.
+ * the editor state as the saved surface would: a field that picks a secret holds its id, and a
+ * value typed into a field that takes a literal (a Metadata Injection value) is kept as typed.
  *
  * Every read is checked, because anything in the browser can change `localStorage`. An entry
  * that is not a draft is removed. Every access is wrapped, because the browser can refuse
@@ -18,7 +19,7 @@ export interface SurfaceDraft {
   surfaceId: string;
   /** Surface name shown in the Surfaces list. */
   name: string;
-  /** The editor state, as the editor's snapshot serializes it. */
+  /** The editor state, as the editor's snapshot serializes it: a JSON object with a `payload`. */
   snapshot: string;
   /**
    * `savedSurfaceFingerprint` of the saved surface when the draft started, to tell whether it
@@ -57,14 +58,44 @@ function removeKey(key: string): void {
   }
 }
 
+function isObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isSnapshot(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  try {
+    const snapshot: unknown = JSON.parse(value);
+    return isObject(snapshot) && isObject(snapshot.payload);
+  } catch {
+    return false;
+  }
+}
+
+/** Adds the Config view's text that does not parse yet to a snapshot, so a reload keeps it. */
+export function withConfigText(snapshot: string, configText: string | null): string {
+  if (configText === null || !isSnapshot(snapshot)) return snapshot;
+  return JSON.stringify({ ...JSON.parse(snapshot), configText });
+}
+
+/** The Config view's text kept in a snapshot by `withConfigText`, if any. */
+export function configTextOf(snapshot: string): string | null {
+  try {
+    const parsed: unknown = JSON.parse(snapshot);
+    return isObject(parsed) && typeof parsed.configText === 'string' ? parsed.configText : null;
+  } catch {
+    return null;
+  }
+}
+
 function asDraft(value: unknown): SurfaceDraft | null {
-  if (!value || typeof value !== 'object') return null;
-  const v = value as Record<string, unknown>;
+  if (!isObject(value)) return null;
+  const v = value;
   const valid =
     typeof v.surfaceId === 'string' &&
     v.surfaceId !== '' &&
     typeof v.name === 'string' &&
-    typeof v.snapshot === 'string' &&
+    isSnapshot(v.snapshot) &&
     (v.savedFingerprint === null || typeof v.savedFingerprint === 'string') &&
     typeof v.changeCount === 'number' &&
     Number.isInteger(v.changeCount) &&

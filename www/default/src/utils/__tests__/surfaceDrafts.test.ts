@@ -1,11 +1,13 @@
 import type { AgentSurface } from '../../api';
 import {
+  configTextOf,
   deleteAllDrafts,
   deleteDraft,
   listDrafts,
   readDraft,
   savedSurfaceFingerprint,
   type SurfaceDraft,
+  withConfigText,
   writeDraft,
 } from '../surfaceDrafts';
 
@@ -93,6 +95,18 @@ describe('surface drafts', () => {
     expect(localStorage.getItem(key)).toBeNull();
   });
 
+  it.each(['null', 'not json', '[]', '{}', '{"payload":null}', '{"payload":[]}'])(
+    'ignores and removes a draft whose snapshot is %s',
+    snapshot => {
+      writeDraft('alice', draft());
+      const key = onlyKey();
+      localStorage.setItem(key, JSON.stringify({ ...draft(), snapshot }));
+
+      expect(readDraft('alice', 'billing')).toBeNull();
+      expect(localStorage.getItem(key)).toBeNull();
+    }
+  );
+
   it('ignores and removes a stored entry that is not JSON', () => {
     writeDraft('alice', draft());
     const key = onlyKey();
@@ -144,6 +158,25 @@ describe('surface drafts', () => {
     expect(readDraft('a', 'b:c')).toBeNull();
     expect(listDrafts('a')).toEqual([]);
     expect(readDraft('a:b', 'c')?.surfaceId).toBe('c');
+  });
+});
+
+describe('Config view text in a snapshot', () => {
+  it('is kept with the snapshot and read back', () => {
+    const snapshot = withConfigText('{"payload":{"name":"a"}}', '{ "name": ');
+
+    expect(JSON.parse(snapshot).payload).toEqual({ name: 'a' });
+    expect(configTextOf(snapshot)).toBe('{ "name": ');
+  });
+
+  it('leaves the snapshot as it is when there is no text', () => {
+    expect(withConfigText('{"payload":{}}', null)).toBe('{"payload":{}}');
+    expect(configTextOf('{"payload":{}}')).toBeNull();
+  });
+
+  it('leaves an empty or unreadable snapshot as it is', () => {
+    expect(withConfigText('', '{')).toBe('');
+    expect(configTextOf('not json')).toBeNull();
   });
 });
 

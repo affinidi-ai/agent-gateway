@@ -99,6 +99,8 @@ function MockSurfaceFormShell(props: any) {
       >
         Set target
       </button>
+      <button onClick={() => props.setJsonOverride('{ "name": ')}>Type unfinished config</button>
+      <output data-testid="config-text">{props.jsonOverride ?? ''}</output>
       <output data-testid="access-point-notice">{props.accessPointNotice ?? ''}</output>
       {props.editorHeader}
       {props.manageActions}
@@ -604,6 +606,39 @@ describe('AddSurfacePage drafts', () => {
     expect(showUndoToast).not.toHaveBeenCalled();
     expect(isDirty()).toBe(false);
     expect(listDrafts('user-1')).toHaveLength(1);
+  });
+
+  it('asks before Back when the browser refuses the draft, and leaves only on Discard', async () => {
+    jest.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('QuotaExceededError');
+    });
+    renderDraftPage();
+    await routeSeeded();
+    editDescription();
+    await waitFor(() => expect(isDirty()).toBe(true));
+
+    fireEvent.click(screen.getByTestId('add-surface-back-button'));
+    fireEvent.click(await screen.findByTestId('add-surface-discard-confirm-cancel'));
+
+    expect(screen.queryByTestId('surfaces-list')).toBeNull();
+
+    fireEvent.click(screen.getByTestId('add-surface-back-button'));
+    fireEvent.click(await screen.findByTestId('add-surface-discard-confirm-confirm'));
+
+    expect(await screen.findByTestId('surfaces-list')).toBeInTheDocument();
+  });
+
+  it('keeps the Config view text that does not parse yet with the draft', async () => {
+    const { unmount } = renderDraftPage();
+    await routeSeeded();
+    fireEvent.click(screen.getByText('Type unfinished config'));
+    await waitFor(() => expect(listDrafts('user-1')).toHaveLength(1));
+    const draft = onlyDraft();
+    unmount();
+
+    renderDraftPage(`/surfaces/new?draft=${draft.surfaceId}`);
+
+    await waitFor(() => expect(screen.getByTestId('config-text')).toHaveTextContent('{ "name":'));
   });
 
   it('starts a new surface, with the picker, from the draft address of another user', async () => {

@@ -50,7 +50,7 @@ const surface = (
 const draft = (surfaceId: string, overrides: Partial<SurfaceDraft> = {}): SurfaceDraft => ({
   surfaceId,
   name: `${surfaceId} draft`,
-  snapshot: '{}',
+  snapshot: '{"payload":{}}',
   savedFingerprint: 'fingerprint',
   changeCount: 3,
   keptAt: '2026-12-11T06:00:00.000Z',
@@ -152,8 +152,28 @@ describe('SurfacesPage status and drafts', () => {
     expect(screen.getByTestId('location')).toHaveTextContent(`/surfaces/new?draft=${NEW_ID}`);
   });
 
+  it.each([
+    ['a never-saved surface', `surfaces-draft-row-${NEW_ID}`, `/surfaces/new?draft=${NEW_ID}`],
+    ['a saved surface', 'surfaces-row-ready', '/surfaces/ready'],
+  ])('opens %s with Enter on its focused row', async (_kind, rowId, url) => {
+    writeDraft(USER, neverSaved('mcp_surface_3'));
+    renderPage([surface('ready')]);
+
+    const row = await screen.findByTestId(rowId);
+    expect(row).toHaveAttribute('tabindex', '0');
+    fireEvent.keyDown(within(row).getAllByRole('cell')[0], { key: 'Enter' });
+    expect(screen.queryByTestId('location')).toBeNull();
+
+    fireEvent.keyDown(row, { key: 'Enter' });
+
+    expect(screen.getByTestId('location')).toHaveTextContent(url);
+  });
+
   it('shows no protocol for a never-saved surface whose draft names none', async () => {
-    writeDraft(USER, draft(NEW_ID, { name: 'unknown', savedFingerprint: null, snapshot: 'x' }));
+    writeDraft(
+      USER,
+      draft(NEW_ID, { name: 'unknown', savedFingerprint: null, snapshot: '{"payload":{}}' })
+    );
     renderPage([]);
 
     const row = await screen.findByTestId(`surfaces-draft-row-${NEW_ID}`);

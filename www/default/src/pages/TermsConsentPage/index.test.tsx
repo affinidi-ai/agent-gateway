@@ -65,7 +65,7 @@ test('warns before Sign out deletes the drafts kept in this browser', async () =
   writeDraft('user-1', {
     surfaceId: 'surface-1',
     name: 'Billing',
-    snapshot: '{}',
+    snapshot: '{"payload":{}}',
     savedFingerprint: 'fingerprint',
     changeCount: 2,
     keptAt: '2026-12-11T06:00:00.000Z',

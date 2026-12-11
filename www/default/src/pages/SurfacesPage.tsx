@@ -279,6 +279,15 @@ interface SurfaceListProps {
   onAddSurface: () => void;
 }
 
+/** Rows open on click, and on Enter while the row itself has the focus. */
+const rowOpener = (open: () => void) => ({
+  tabIndex: 0,
+  onClick: open,
+  onKeyDown: (e: React.KeyboardEvent<HTMLTableRowElement>) => {
+    if (e.key === 'Enter' && e.target === e.currentTarget) open();
+  },
+});
+
 const SurfaceList: React.FC<SurfaceListProps> = ({
   allSurfaces,
   visibleSurfaces,
@@ -369,7 +378,7 @@ const SurfaceList: React.FC<SurfaceListProps> = ({
                       key={`draft-${draft.surfaceId}`}
                       data-testid={`surfaces-draft-row-${draft.surfaceId}`}
                       style={{ cursor: 'pointer' }}
-                      onClick={() => onOpenDraft(draft)}
+                      {...rowOpener(() => onOpenDraft(draft))}
                     >
                       <td>
                         <StatusCell
@@ -401,7 +410,7 @@ const SurfaceList: React.FC<SurfaceListProps> = ({
                       key={surface.surface_id}
                       data-testid={`surfaces-row-${surface.surface_id}`}
                       style={{ cursor: 'pointer', opacity: isInactive ? 0.55 : undefined }}
-                      onClick={() => onOpen(surface)}
+                      {...rowOpener(() => onOpen(surface))}
                     >
                       <td>
                         <StatusCell

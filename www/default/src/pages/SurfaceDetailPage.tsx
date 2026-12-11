@@ -25,7 +25,12 @@ import { useSurfaceDraft } from '../components/surface-builder/hooks/useSurfaceD
 import SurfaceEditorHeader from '../components/surface-builder/SurfaceEditorHeader';
 import { surfaceChanges } from '../components/surface-builder/surfaceChanges';
 import { surfaceState } from '../components/surface-builder/surfaceState';
-import { readDraft, savedSurfaceFingerprint } from '../utils/surfaceDrafts';
+import {
+  configTextOf,
+  readDraft,
+  savedSurfaceFingerprint,
+  withConfigText,
+} from '../utils/surfaceDrafts';
 import { useDraftOwner } from '../context/DraftOwnerContext';
 import { formatDateTime } from '../utils/stringUtils';
 import SurfaceFormShell, {
@@ -154,6 +159,8 @@ const SurfaceDetailPage: React.FC = () => {
   const [deleting, setDeleting] = useState(false);
   const [deleteAnchor, setDeleteAnchor] = useState<HTMLElement | null>(null);
   const [discardAnchor, setDiscardAnchor] = useState<HTMLElement | null>(null);
+  // Back asks the Discard question while this browser keeps none of the changes, then leaves.
+  const [discardLeaves, setDiscardLeaves] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // The last load failed because the gateway has no such surface.
   const [notFound, setNotFound] = useState(false);
@@ -1741,9 +1748,10 @@ const SurfaceDetailPage: React.FC = () => {
     busy: saving || deleting,
     signature: currentSignature,
     hasChanges: hasChangesToKeep,
-    capture: captureSnapshot,
+    capture: () => withConfigText(captureSnapshot(), jsonOverride),
     restore: snapshot => {
       applyRef.current(snapshot);
+      setJsonOverride(configTextOf(snapshot));
       // Undo after a restore goes back to the saved surface, and Redo returns the draft.
       scheduleSnap('commit');
     },
@@ -1834,8 +1842,19 @@ const SurfaceDetailPage: React.FC = () => {
     wasDirtyRef.current = isDirty;
   }, [isDirty, currentSignature, DIRTY_DEBUG]);
 
-  const toggleDiscard = (anchor: HTMLElement) =>
+  const toggleDiscard = (anchor: HTMLElement, leaves = false) => {
+    setDiscardLeaves(leaves);
     setDiscardAnchor(prev => (prev === anchor ? null : anchor));
+  };
+  const leaveWithoutKeeping = () => {
+    setDiscardAnchor(null);
+    deleteDraftRef.current();
+    navigate('/surfaces');
+  };
+  const handleBack = (anchor: HTMLElement) => {
+    if (draft.kept || changeCount === 0) navigate('/surfaces');
+    else toggleDiscard(anchor, true);
+  };
   const discardConfirm = discardAnchor ? (
     <ConfirmPopover
       anchor={discardAnchor}
@@ -1844,7 +1863,7 @@ const SurfaceDetailPage: React.FC = () => {
       title="Discard changes?"
       confirmLabel="Discard"
       confirmVariant="danger"
-      onConfirm={handleDiscardDraft}
+      onConfirm={discardLeaves ? leaveWithoutKeeping : handleDiscardDraft}
       onCancel={() => setDiscardAnchor(null)}
     >
       {surface && savedSince?.kind !== 'deleted' ? (
@@ -2195,7 +2214,7 @@ const SurfaceDetailPage: React.FC = () => {
             <button
               type="button"
               className="btn btn-secondary btn-sm"
-              onClick={() => navigate('/surfaces')}
+              onClick={e => handleBack(e.currentTarget)}
               disabled={saving || deleting}
               title="Back to surfaces"
             >

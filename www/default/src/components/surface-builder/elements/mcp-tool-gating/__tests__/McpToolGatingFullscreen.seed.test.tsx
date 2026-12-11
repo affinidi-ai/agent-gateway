@@ -65,6 +65,35 @@ describe('McpToolGatingFullscreen first open', () => {
     expect(screen.getByText(/No tool gates yet/)).toBeInTheDocument();
   });
 
+  it('does not bring the empty gate back after the edited one is removed', async () => {
+    const updateFields = jest.fn();
+    const Editor = () => {
+      const [config, setConfig] = React.useState<Record<string, unknown>>({});
+      return (
+        <McpToolGatingFullscreen
+          node={node}
+          config={config}
+          updateField={jest.fn()}
+          updateFields={(fields: Record<string, unknown>) => {
+            updateFields(fields);
+            setConfig(current => ({ ...current, ...fields }));
+          }}
+          protocol="mcp"
+        />
+      );
+    };
+    render(<Editor />);
+
+    fireEvent.change(await screen.findByPlaceholderText(NAME_PLACEHOLDER), {
+      target: { value: 'Hide admin tools' },
+    });
+    fireEvent.click(screen.getByTestId('mcp-tool-gating-remove-gate-0'));
+
+    expect(screen.queryByPlaceholderText(NAME_PLACEHOLDER)).not.toBeInTheDocument();
+    expect(screen.getByText(/No tool gates yet/)).toBeInTheDocument();
+    expect(updateFields).toHaveBeenLastCalledWith(expect.objectContaining({ gates: [] }));
+  });
+
   it('shows the stored gates and no empty one when the surface has gates', async () => {
     const { updateFields } = renderEditor({
       gates: [{ id: 'g1', name: 'Stored gate', action: { effect: 'deny', patterns: ['^admin_'] } }],
