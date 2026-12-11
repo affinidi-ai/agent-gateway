@@ -352,6 +352,14 @@ The JWT verification strategy editor's Caller identity claim is editable only on
 see _JWT verification strategy editor_ in
 [`www/default/AGENTS.md`](www/default/AGENTS.md#jwt-verification-strategy-editor).
 
+The Credentials page has a **Workload Issuers** tab (`workload_issuers.view`) listing the agent
+platforms whose Workload Authorization Grants the MCP issuer accepts, and an editor at
+`/workload-issuers/new` and `/workload-issuers/:id` (`workload_issuers.edit`) for the issuer URL,
+its keys through the shared JWKS source field, a required claim for an issuer others share,
+**Accept untyped grants** (off by default), the MCP Access Points picked from those the surfaces
+declare or typed in, the scopes and the token lifetime; a delete is the two-step `DeleteButton`.
+See _Workload issuers_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#workload-issuers).
+
 The Credentials page keeps its **Credential Tokens** tab, which shows when each consent ends and
 confirms every revoke in place (two clicks, never a modal or a browser dialog; revoke-all asks
 with a danger button that names how many delegations it ends), and has a **Delegated Access**

@@ -133,6 +133,11 @@ callers, whatever the method's audiences. While the managed connections cannot b
 when their store failed to open at startup, a token of either issuer fails as an internal error.
 Tokens of any other issuer are not checked.
 
+A token the MCP issuer issued for a Workload Authorization Grant names no connection: it names the
+workload issuer whose grant it was in `workload_issuer_id`, and is checked the same way against
+that workload issuer's tenant, while it exists (see
+[`STS.md`](STS.md#workload-authorization-grants)).
+
 The MCP Resource Server ([`mcp_http.authorization`](MCP_METADATA.md)) runs the same check on the
 resource tokens it verifies, on a surface's Access Point and Transit Points, over Fabric, and on an
 MCP Proxy against the proxy's tenant. A refused token gets the `invalid_token` challenge, and a token

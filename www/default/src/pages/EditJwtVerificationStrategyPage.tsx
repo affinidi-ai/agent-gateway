@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { apiClient } from '../api';
 import { formatApiError } from '../utils/apiError';
@@ -10,9 +10,11 @@ import { DOCS_URL } from '../config/docs';
 import { showToast } from '../utils/toaster';
 import { joinWarnings, parseWarningHeader } from '../utils/warningHeader';
 import { strategyDeleteError } from './SettingsPage/StrategiesTab';
+import JwksSourceField, { JwksSourceType } from '../components/shared/JwksSourceField';
+import { useJwksUriCheck } from '../hooks/useJwksUriCheck';
 
 interface JwksSourceForm {
-  type: 'remote' | 'static';
+  type: JwksSourceType;
   jwks_uri: string;
   jwks: string; // JSON textarea value
 }
@@ -45,11 +47,8 @@ const EditJwtVerificationStrategyPage: React.FC = () => {
   const [loading, setLoading] = useState(!isNew);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [jwksUriCheckState, setJwksUriCheckState] = useState<'idle' | 'checking' | 'ok' | 'error'>(
-    'idle'
-  );
-  const [jwksUriCheckError, setJwksUriCheckError] = useState<string | null>(null);
-  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const jwksUriCheck = useJwksUriCheck();
+  const jwksUriCheckState = jwksUriCheck.state;
 
   useEffect(() => {
     if (!isNew) {
@@ -93,53 +92,21 @@ const EditJwtVerificationStrategyPage: React.FC = () => {
     setForm(prev => ({ ...prev, [name]: value }));
   };
 
-  const handleJwksSourceTypeChange = (type: 'remote' | 'static') => {
+  const handleJwksSourceTypeChange = (type: JwksSourceType) => {
     setForm(prev => ({ ...prev, jwks_source: { ...prev.jwks_source, type } }));
-    setJwksUriCheckState('idle');
-    setJwksUriCheckError(null);
+    jwksUriCheck.reset();
   };
 
-  const handleJwksSourceFieldChange = (
-    e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>
-  ) => {
-    const { name, value } = e.target;
-    setForm(prev => ({ ...prev, jwks_source: { ...prev.jwks_source, [name]: value } }));
-    if (name === 'jwks_uri') {
-      setJwksUriCheckState('idle');
-      setJwksUriCheckError(null);
-      if (debounceRef.current) clearTimeout(debounceRef.current);
-      if (value.trim()) {
-        debounceRef.current = setTimeout(() => checkJwksUri(value.trim()), 800);
-      }
-    }
+  const handleJwksUriChange = (jwks_uri: string) => {
+    setForm(prev => ({ ...prev, jwks_source: { ...prev.jwks_source, jwks_uri } }));
+    jwksUriCheck.schedule(jwks_uri);
   };
 
-  const checkJwksUri = async (uri?: string) => {
-    const target = (uri ?? form.jwks_source.jwks_uri).trim();
-    if (!target) return;
-    setJwksUriCheckState('checking');
-    setJwksUriCheckError(null);
-    try {
-      const response = await apiClient.fetch(
-        '/api/v1/jwt-verification-strategies/validate-jwks-uri',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ uri: target }),
-        }
-      );
-      const result = await response.json();
-      if (response.ok && result.valid) {
-        setJwksUriCheckState('ok');
-      } else {
-        setJwksUriCheckState('error');
-        setJwksUriCheckError(result.error ?? 'JWKS URI returned an invalid response');
-      }
-    } catch (e: any) {
-      setJwksUriCheckState('error');
-      setJwksUriCheckError(e.message ?? 'Network error while checking JWKS URI');
-    }
+  const handleJwksChange = (jwks: string) => {
+    setForm(prev => ({ ...prev, jwks_source: { ...prev.jwks_source, jwks } }));
   };
+
+  const checkJwksUri = () => jwksUriCheck.check(form.jwks_source.jwks_uri);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -357,141 +324,35 @@ const EditJwtVerificationStrategyPage: React.FC = () => {
               </small>
             </div>
 
-            {/* JWKS Source Type */}
-            <div className="mb-3">
-              <div className="field-label-with-help">
-                <label className="mb-0">
-                  JWKS Source <span className="text-danger">*</span>
-                </label>
-                <FieldHelp ariaLabel="About JWKS Source" testId="field-help-jwks-source">
+            <JwksSourceField
+              type={form.jwks_source.type}
+              jwksUri={form.jwks_source.jwks_uri}
+              jwks={form.jwks_source.jwks}
+              onTypeChange={handleJwksSourceTypeChange}
+              onJwksUriChange={handleJwksUriChange}
+              onJwksChange={handleJwksChange}
+              check={{
+                state: jwksUriCheck.state,
+                error: jwksUriCheck.error,
+                run: checkJwksUri,
+              }}
+              testIdPrefix="jwt-strategy-editor"
+              sourceHelp={
+                <>
                   Pick Remote URL if your identity provider publishes a JWKS endpoint, which is true
                   for most providers. Pick Static Keys only for offline or air-gapped setups where
-                  the gateway can't reach that endpoint.
-                </FieldHelp>
-              </div>
-              <small className="form-text text-muted d-block mb-2">
-                Where the gateway gets the public keys (JWKS = JSON Web Key Set) used to check a
-                token's signature.
-              </small>
-              <div className="d-flex gap-3">
-                <div className="form-check me-3">
-                  <input
-                    className="form-check-input"
-                    type="radio"
-                    id="jwks-source-remote"
-                    name="jwks_source_type"
-                    value="remote"
-                    checked={form.jwks_source.type === 'remote'}
-                    onChange={() => handleJwksSourceTypeChange('remote')}
-                  />
-                  <label className="form-check-label" htmlFor="jwks-source-remote">
-                    Remote URL
-                    <small className="d-block text-muted">
-                      Fetch JWKS from a URL (with caching)
-                    </small>
-                  </label>
-                </div>
-                <div className="form-check">
-                  <input
-                    className="form-check-input"
-                    type="radio"
-                    id="jwks-source-static"
-                    name="jwks_source_type"
-                    value="static"
-                    checked={form.jwks_source.type === 'static'}
-                    onChange={() => handleJwksSourceTypeChange('static')}
-                  />
-                  <label className="form-check-label" htmlFor="jwks-source-static">
-                    Static Keys
-                    <small className="d-block text-muted">Inline JWK array, no HTTP fetch</small>
-                  </label>
-                </div>
-              </div>
-            </div>
-
-            {/* Remote: JWKS URI */}
-            {form.jwks_source.type === 'remote' && (
-              <div className="mb-3">
-                <label htmlFor="jwks_uri">
-                  JWKS URI <span className="text-danger">*</span>
-                </label>
-                <div className="input-group">
-                  <input
-                    id="jwks_uri"
-                    name="jwks_uri"
-                    type="url"
-                    className={`form-control${jwksUriCheckState === 'error' ? ' is-invalid' : jwksUriCheckState === 'ok' ? ' is-valid' : ''}`}
-                    value={form.jwks_source.jwks_uri}
-                    onChange={handleJwksSourceFieldChange}
-                    placeholder="https://accounts.example.com/.well-known/jwks.json"
-                    required
-                  />
-                  <div className="input-group-append">
-                    <button
-                      type="button"
-                      className="btn btn-outline-secondary"
-                      data-testid="jwt-strategy-editor-check-jwks-button"
-                      onClick={() => checkJwksUri()}
-                      disabled={
-                        jwksUriCheckState === 'checking' || !form.jwks_source.jwks_uri.trim()
-                      }
-                    >
-                      {jwksUriCheckState === 'checking' ? (
-                        <>
-                          <span className="spinner-border spinner-border-sm me-1" />
-                          Checking…
-                        </>
-                      ) : (
-                        <>
-                          <i className="fas fa-plug me-1" />
-                          Check URI
-                        </>
-                      )}
-                    </button>
-                  </div>
-                  {jwksUriCheckState === 'error' && (
-                    <div className="invalid-feedback d-block">
-                      <i className="fas fa-exclamation-triangle me-1" />
-                      {jwksUriCheckError}
-                    </div>
-                  )}
-                  {jwksUriCheckState === 'ok' && (
-                    <div className="valid-feedback d-block">
-                      <i className="fas fa-check me-1" />
-                      JWKS URI is reachable and valid.
-                    </div>
-                  )}
-                </div>
-                <small className="form-text text-muted">
+                  the gateway can&apos;t reach that endpoint.
+                </>
+              }
+              uriPlaceholder="https://accounts.example.com/.well-known/jwks.json"
+              uriHint={
+                <>
                   URL of the JSON Web Key Set endpoint. Keys will be cached with TTL from the
-                  server's <code>Cache-Control</code> header (default 24 h).
-                </small>
-              </div>
-            )}
-
-            {/* Static: JWKS JSON array */}
-            {form.jwks_source.type === 'static' && (
-              <div className="mb-3">
-                <label htmlFor="jwks">
-                  JWK Array <span className="text-danger">*</span>
-                </label>
-                <textarea
-                  id="jwks"
-                  name="jwks"
-                  className="form-control font-monospace"
-                  rows={10}
-                  value={form.jwks_source.jwks}
-                  onChange={handleJwksSourceFieldChange}
-                  placeholder={
-                    '[\n  {\n    "kty": "RSA",\n    "use": "sig",\n    "kid": "my-key-1",\n    ...\n  }\n]'
-                  }
-                />
-                <small className="form-text text-muted">
-                  Paste a JSON array of JWK objects. These keys are used to verify incoming tokens
-                  without any HTTP requests.
-                </small>
-              </div>
-            )}
+                  server&apos;s <code>Cache-Control</code> header (default 24 h).
+                </>
+              }
+              staticHint="Paste a JSON array of JWK objects. These keys are used to verify incoming tokens without any HTTP requests."
+            />
 
             <hr />
 

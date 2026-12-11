@@ -840,8 +840,14 @@ fn write_single_surface_config_inner(
     if surface_config
         .protected_resource
         .is_some()
+        || surface_config.mcp_issuer
     {
         add_public_origin(base_dir, 0, PROTECTED_RESOURCE_PUBLIC_ORIGIN);
+    }
+    if surface_config.mcp_issuer {
+        edit_gateway_json(base_dir, |gateway| {
+            gateway["sts"]["mcp_issuer"] = serde_json::json!({ "issuer": mcp_issuer() });
+        });
     }
     if surface_config.outbound_public_origin {
         add_public_origin(base_dir, 1, PROTECTED_RESOURCE_PUBLIC_ORIGIN);
@@ -1669,4 +1675,10 @@ fn policy_fixtures(surface_config: &SurfaceConfigBuilder) -> Vec<PolicyDefinitio
         ));
     }
     policies
+}
+
+/// The MCP issuer a gateway written with `mcp_issuer` serves, under its inbound public origin
+/// and the `/api` identity mount.
+pub fn mcp_issuer() -> String {
+    format!("{PROTECTED_RESOURCE_PUBLIC_ORIGIN}/api/oauth2/mcp")
 }

@@ -85,6 +85,8 @@ impl McpReplay {
         })
     }
 
+    /// Records the redemption of an ID-JAG at the MCP issuer: `true` the first
+    /// time, `false` on a replay.
     pub async fn record_unique(
         &self,
         profile_issuer: &str,
@@ -94,6 +96,40 @@ impl McpReplay {
         now: u64,
         max_lifetime_secs: u64,
     ) -> Result<bool, StsError> {
+        self.record(McpGrant::IdJag, profile_issuer, grant_issuer, jti, expiry, now, max_lifetime_secs)
+            .await
+    }
+
+    /// Records the redemption of a workload authorization grant at the MCP
+    /// issuer: `true` the first time, `false` on a replay.
+    pub async fn record_workload_grant(
+        &self,
+        profile_issuer: &str,
+        grant_issuer: &str,
+        jti: &str,
+        expiry: u64,
+        now: u64,
+        max_lifetime_secs: u64,
+    ) -> Result<bool, StsError> {
+        self.record(McpGrant::Workload, profile_issuer, grant_issuer, jti, expiry, now, max_lifetime_secs)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn record(
+        &self,
+        grant: McpGrant,
+        profile_issuer: &str,
+        grant_issuer: &str,
+        jti: &str,
+        expiry: u64,
+        now: u64,
+        max_lifetime_secs: u64,
+    ) -> Result<bool, StsError> {
+        let (namespace, item_type, name) = match grant {
+            McpGrant::IdJag => (Namespace::McpIdJag, "StsMcpReplay", "MCP ID-JAG"),
+            McpGrant::Workload => (Namespace::WorkloadGrant, "StsWorkloadGrant", "workload authorization grant"),
+        };
         if profile_issuer.is_empty()
             || profile_issuer.len() > 4096
             || grant_issuer.is_empty()
@@ -104,27 +140,32 @@ impl McpReplay {
                 .checked_sub(now)
                 .is_none_or(|ttl| ttl == 0 || ttl > max_lifetime_secs)
         {
-            return Err(StsError::InvalidGrant("MCP ID-JAG identity or lifetime is invalid".into()));
+            return Err(StsError::InvalidGrant(format!("{name} identity or lifetime is invalid")));
         }
         let digest = binding_digest(&(profile_issuer, grant_issuer, jti))?;
-        match self {
+        let recorded = match self {
             Self::Embedded(store) => store
-                .record_unique(Namespace::McpIdJag, &digest, expiry, now)
+                .record_unique(namespace, &digest, expiry, now)
                 .await
-                .map_err(|error| {
-                    tracing::error!(%error, "Failed to record an MCP ID-JAG redemption");
-                    StsError::ServerError("MCP replay storage unavailable".into())
-                }),
+                .map_err(|error| error.to_string()),
             Self::Dynamodb { client, table } => {
-                crate::storage::single_use::dynamodb_record_unique(client, table, "StsMcpReplay", &digest, expiry, now)
+                crate::storage::single_use::dynamodb_record_unique(client, table, item_type, &digest, expiry, now)
                     .await
-                    .map_err(|error| {
-                        tracing::error!(%error, "Failed to record an MCP ID-JAG redemption");
-                        StsError::ServerError("MCP replay storage unavailable".into())
-                    })
+                    .map_err(|error| error.to_string())
             }
-        }
+        };
+        recorded.map_err(|error| {
+            tracing::error!(%error, "Failed to record the redemption of an {name}");
+            StsError::ServerError("MCP replay storage unavailable".into())
+        })
     }
+}
+
+/// The grants the MCP issuer redeems once.
+#[derive(Debug, Clone, Copy)]
+enum McpGrant {
+    IdJag,
+    Workload,
 }
 
 /// Records the redemption of the ID-JAG `jti` issued by `issuer` until

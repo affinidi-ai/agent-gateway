@@ -1704,6 +1704,52 @@ credential providers that use the strategy block the delete. The strategy editor
 on save (an issuer change a provider using the strategy would refuse) with the same
 `strategyDeleteError` text, so it names those providers and where to change them.
 
+The key source fields (**JWKS Source**, **JWKS URI** with **Check URI**, **JWK Array**) are the
+shared `components/shared/JwksSourceField.tsx`, and the URI check is `hooks/useJwksUriCheck.ts`,
+which keeps only the latest check's answer; the workload issuer editor uses both. The strategy
+editor blocks Save until the URI check passes; the workload issuer editor does not.
+
+## Workload issuers
+
+The Credentials page's **Workload Issuers** tab (`CredentialsPage/WorkloadIssuersTab.tsx`,
+`credentials-workload-issuers-tab-trigger`, shown with `workload_issuers.view`) lists the agent
+platforms whose Workload Authorization Grants the gateway's MCP issuer accepts
+(`GET /api/v1/sts/workload-issuers`), in a card titled "Workload Issuers" with **Add Workload
+Issuer** (`workload-issuers-add-button`, `workload_issuers.edit`) in its header. The page's search
+box filters by name, issuer URL and required claim value. Each row
+(`workload-issuer-row-<id>`, opening the editor with `workload_issuers.edit`) shows the name over
+the issuer URL; under **Agents**, the required claim as a `name = value` badge that wraps, or
+"Every agent of this issuer", and an "Untyped grants" warning badge while
+`accept_untyped_grants` is on; under **Access**, the counts of resources and scopes ("none" for
+no scope); the **Token Lifetime** (`<n> s`, or "Default"); and **Updated**. The row actions are
+an edit button (`workload-issuer-edit-button-<id>`) and the two-step `DeleteButton`
+(`workload-issuer-delete-button-<id>`, `workload_issuers.delete`), whose failure shows in
+`workload-issuers-delete-error`. A failed read shows `workload-issuers-error` with a Retry
+(`workload-issuers-retry-button`), never an empty list; an empty list shows the `EmptyState`
+"No workload issuers yet", saying what a workload issuer is.
+
+`/workload-issuers/new` and `/workload-issuers/:id` (`EditWorkloadIssuerPage.tsx`, route
+`workload_issuers.edit`, root `page-workload-issuer-editor`) edit one, in a card like the STS
+client editor's, with back, save and cancel buttons (`workload-issuer-editor-back-button`,
+`-save-button`, `-cancel-button`) returning to `/credentials?tab=workload-issuers`. Its fields, in
+order: **Name**; **Issuer URL** (the exact `iss`); the shared key source fields, with **Check
+URI** only for a user with `jwt_verification_strategies.edit`, since the check is that API's;
+**Accept only grants that carry a claim** (`workload-issuer-editor-require-claim-switch`), which
+shows **Claim** (default `tenant`) and **Value** for an issuer others share; **Accept untyped
+grants** (`workload-issuer-editor-untyped-switch`), off by default; **MCP Access Points**
+(`EditWorkloadIssuerPage/ResourceListField.tsx`); **Allowed Scopes**, one per line; and **Token
+Lifetime (seconds)**, 1 to 900. **MCP Access Points** lists the chosen resources
+(`workload-issuer-editor-resources`), each with the name of the Access Point or Transit Point that
+declares it in `mcp_http.authorization`, or "Not an Access Point this gateway lists", and a remove
+button (`workload-issuer-editor-remove-resource-button-<index>`). It offers the resources the
+surfaces declare in a select (`workload-issuer-editor-resource-select`), read with
+`apiClient.listSurfaces()` only with `surfaces.view`, and takes any other resource in a text box
+with **Add** (`workload-issuer-editor-resource-input`, `-add-resource-button`).
+`EditWorkloadIssuerPage/workloadIssuerForm.ts` turns the form into the request body and refuses
+the mistakes the gateway would refuse before sending it; the gateway's own refusal, such as the
+`409` for an issuer another registration already accepts, shows in
+`workload-issuer-editor-error` with its status, and the page stays.
+
 ## Credential Tokens and Delegated Access tabs
 
 The Credentials page keeps its **Credential Tokens** tab (`pages/CredentialsPage/CredentialTokensTab.tsx`,

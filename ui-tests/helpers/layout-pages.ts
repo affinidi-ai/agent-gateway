@@ -50,6 +50,7 @@ const CREDENTIALS_TABS = tabs('credentials', [
     'credential-tokens',
     'delegated-access',
     'sts-clients',
+    'workload-issuers',
 ]);
 const CREDENTIALS = ['credentials-search-input', ...CREDENTIALS_TABS];
 
@@ -180,6 +181,17 @@ const SIDEBAR_PAGES: LayoutPage[] = [
             'sts-clients-add-button',
             `sts-client-edit-button-${FIXTURE_ID.stsClient}`,
             `sts-client-delete-button-${FIXTURE_ID.stsClient}`,
+        ],
+    },
+    {
+        id: 'credentials-workload-issuers',
+        route: '/credentials?tab=workload-issuers',
+        testIds: ['page-credentials', `workload-issuer-row-${FIXTURE_ID.workloadIssuer}`],
+        actions: [
+            ...CREDENTIALS,
+            'workload-issuers-add-button',
+            `workload-issuer-edit-button-${FIXTURE_ID.workloadIssuer}`,
+            `workload-issuer-delete-button-${FIXTURE_ID.workloadIssuer}`,
         ],
     },
     {
@@ -685,6 +697,18 @@ const CREATE_PAGES: LayoutPage[] = [
         route: '/sts-clients/new',
         testIds: ['page-sts-client-editor'],
         actions: ['sts-client-editor-back-button', 'sts-client-editor-save-button', 'sts-client-editor-cancel-button'],
+    },
+    {
+        id: 'workload-issuer-new',
+        route: '/workload-issuers/new',
+        testIds: ['page-workload-issuer-editor'],
+        actions: [
+            'workload-issuer-editor-back-button',
+            'workload-issuer-editor-check-jwks-button',
+            'workload-issuer-editor-add-resource-button',
+            'workload-issuer-editor-save-button',
+            'workload-issuer-editor-cancel-button',
+        ],
     },
 ];
 

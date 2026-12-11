@@ -3473,7 +3473,7 @@ async fn request_sent_with_mismatched_identity_extension(world: &mut SurfaceWorl
     send_json_request_and_record(world, body, vec![]).await;
 }
 
-async fn ask_mcp_surface_for_available_tools_with_headers(
+pub(crate) async fn ask_mcp_surface_for_available_tools_with_headers(
     world: &mut SurfaceWorld,
     headers: Vec<(String, String)>,
 ) {

@@ -1324,7 +1324,7 @@ authentication, so it cannot be combined with
 | --- | --- | --- |
 | Setting | `mcp_http.authorization`, with `sts.mcp_issuer` in the network configuration | `access_point.caller_authentication.protected_resource` on a JWT Bearer caller authentication |
 | Who issues tokens | The gateway's STS profile | An authorization server you run, for example Ory Hydra, Auth0 or Microsoft Entra ID |
-| Clients | Pre-registered confidential clients that exchange tokens with the gateway STS (token exchange, ID-JAG redemption) | Standard MCP clients that discover the authorization server and sign in there |
+| Clients | Pre-registered confidential clients that exchange tokens with the gateway STS (token exchange, ID-JAG redemption), and agents of registered workload issuers presenting Workload Authorization Grants | Standard MCP clients that discover the authorization server and sign in there |
 | Token check | EdDSA `at+jwt` from the profile issuer, audience equal to the resource, every configured scope required | The JWT verification strategy, audience equal to the resource; scopes are advertised, not required |
 | Refusal | `401`, or `403 insufficient_scope` for a missing scope, with a challenge | `401` with a challenge |
 | Metadata names | The gateway STS profile issuer | The configured authorization servers |
@@ -1386,7 +1386,11 @@ public signing keys at `/api/oauth2/mcp/jwks.json`, and discovery at
 `/.well-known/oauth-authorization-server/api/oauth2/mcp`. The configured
 issuer controls every advertised URL; Host and forwarding headers cannot
 change them. Metadata advertises only token exchange and JWT-bearer ID-JAG
-redemption with pre-registered confidential clients. There is no hosted browser
+redemption with pre-registered confidential clients, and, in
+`authorization_grant_profiles_supported`, the Workload Authorization Grant profile
+(`urn:ietf:params:oauth:grant-profile:wag`), which an agent of a registered workload issuer
+presents without client authentication (see
+[`STS.md`](STS.md#workload-authorization-grants)). There is no hosted browser
 login, authorization-code grant, authorization endpoint, PKCE authorization
 endpoint, dynamic registration, or refresh-token grant. Authorization-code-only
 MCP clients remain unsupported. The profile does not yet advertise the full
@@ -1435,10 +1439,11 @@ grant issuer and token ID; grant TTL is at most `sts.id_jag_max_lifetime_secs`
 (900 seconds by default). `embedded` records
 redemptions in the gateway's
 [single-use store](CONFIGURATION_REFERENCE.md#single-use-store) (namespace
-`mcp-id-jag`), so they survive a restart and, when `single_use_store` is
+`mcp-id-jag`, and `workload-grant` for Workload Authorization Grants), so they survive a restart and, when `single_use_store` is
 DynamoDB, are shared by every node; its `capacity` (1 to 100000) is still
 validated but no longer bounds anything. `dynamodb` uses an atomic conditional
-PutItem under `StsMcpReplay#<digest>` PK/SK and numeric `expires_at`. Configure
+PutItem under `StsMcpReplay#<digest>` (`StsWorkloadGrant#<digest>` for a Workload
+Authorization Grant) PK/SK and numeric `expires_at`. Configure
 TTL cleanup and grant `dynamodb:PutItem` on the table. Failed or timed-out
 writes fail closed, never fall back to memory. Real DynamoDB multi-replica and
 IAM conformance remain required.

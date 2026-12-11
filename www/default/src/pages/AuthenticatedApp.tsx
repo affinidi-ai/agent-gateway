@@ -82,6 +82,7 @@ const AddMediatorWizardPage = lazy(() => import('./AddMediatorWizardPage'));
 const AddTrustRegistryWizardPage = lazy(() => import('./AddTrustRegistryWizardPage'));
 const EditJwtVerificationStrategyPage = lazy(() => import('./EditJwtVerificationStrategyPage'));
 const EditStsClientPage = lazy(() => import('./EditStsClientPage'));
+const EditWorkloadIssuerPage = lazy(() => import('./EditWorkloadIssuerPage'));
 const ConnectTrustAgentWizardPage = lazy(() => import('./ConnectTrustAgentWizardPage'));
 const EditAccessTokenPage = lazy(() => import('./EditAccessTokenPage'));
 const EditPolicyDefinitionPage = lazy(() => import('./SettingsPage/EditPolicyDefinitionPage'));
@@ -831,6 +832,22 @@ const AppContent: React.FC<AuthenticatedAppProps> = ({ onLogout }) => {
                   element={
                     <ProtectedRoute permission="sts_clients.edit">
                       <EditStsClientPage />
+                    </ProtectedRoute>
+                  }
+                />
+                <Route
+                  path="/workload-issuers/new"
+                  element={
+                    <ProtectedRoute permission="workload_issuers.edit">
+                      <EditWorkloadIssuerPage />
+                    </ProtectedRoute>
+                  }
+                />
+                <Route
+                  path="/workload-issuers/:id"
+                  element={
+                    <ProtectedRoute permission="workload_issuers.edit">
+                      <EditWorkloadIssuerPage />
                     </ProtectedRoute>
                   }
                 />

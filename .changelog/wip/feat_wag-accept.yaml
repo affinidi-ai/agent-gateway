@@ -1,0 +1,43 @@
+branch: feat/wag-accept
+changes:
+  added:
+    - timestamp: '2026-12-10T12:00:00Z'
+      title: Accept Workload Authorization Grants at the MCP issuer
+      description: >-
+        The MCP issuer's token endpoint exchanges a Workload Authorization Grant
+        (draft-carleton-workload-authz-grant-02), a short-lived JWT typed
+        oauth-wag+jwt that an agent platform such as Claude Managed Agents signs
+        for one of its agents, for an access token to one MCP Access Point,
+        without client authentication. Operators register each trusted platform
+        as a workload issuer through /v1/sts/workload-issuers (workload_issuers.*
+        permissions, administrators by default): its issuer URL, its keys, an
+        optional required claim that picks one customer out of a shared issuer,
+        and the resources, scopes and token lifetime its agents may get. A grant
+        is verified only with its issuer's keys, must be for this authorization
+        server alone, and is redeemed once; policy sees the grant under
+        input.sts.workload. The MCP issuer's metadata lists the grant profile.
+        The draft is exploratory and may change.
+    - timestamp: '2026-12-11T09:00:00Z'
+      title: Manage workload issuers from the Credentials page
+      description: >-
+        A Workload Issuers tab on the Credentials page lists the registered
+        agent platforms, and an editor creates and changes one: its issuer URL,
+        its keys, a required claim for an issuer several customers share, the
+        MCP Access Points its agents may get a token for, picked from those the
+        surfaces declare, its scopes and its token lifetime. The JWT
+        verification strategy editor and the new editor share one key source
+        field.
+    - timestamp: '2026-12-11T09:00:00Z'
+      title: Accept untyped grants from a workload issuer that allows them
+      description: >-
+        A workload issuer's accept_untyped_grants (off by default) accepts its
+        grants whose header has no typ or typ JWT, for a platform that does not
+        type them as the draft requires, such as Claude Tag. A grant typed as
+        any other kind of token is still refused, and an unauthenticated
+        jwt-bearer request at the MCP issuer that is not typed as an ID-JAG is
+        now checked as a grant.
+  changed: []
+  fixed: []
+  removed: []
+  security: []
+  breaking: []
