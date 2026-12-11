@@ -163,6 +163,31 @@ fn too_many_operators() -> String {
     format!("Policy chains too many operators in one expression: the limit is {MAX_REGO_OPERATORS}")
 }
 
+/// Whether a line ending in `byte` leaves its expression open for the next line to continue.
+fn continues_expression(byte: u8) -> bool {
+    is_binary_operator(byte) || matches!(byte, b'-' | b',' | b'(' | b'[' | b'{')
+}
+
+fn is_binary_operator(byte: u8) -> bool {
+    matches!(byte, b'+' | b'*' | b'/' | b'%' | b'|' | b'&' | b'<' | b'>' | b'=' | b'!')
+}
+
+/// Count one operator at the innermost level. An enclosing level's operators stay in the total
+/// while a nested one is open, so a chain cannot be split by the commas of the terms inside it.
+fn count_operator(operators: &mut [usize]) -> Result<(), String> {
+    *operators
+        .last_mut()
+        .expect("operator levels") += 1;
+    if operators
+        .iter()
+        .sum::<usize>()
+        > MAX_REGO_OPERATORS
+    {
+        return Err(too_many_operators());
+    }
+    Ok(())
+}
+
 /// Refuse a Rego body too large, too deeply nested or with too long an operator chain to compile
 /// safely.
 ///
@@ -178,25 +203,14 @@ pub fn check_rego_complexity(policy: &str) -> Result<(), String> {
     }
     let bytes = policy.as_bytes();
     let mut open: Vec<u8> = Vec::new();
-    let (mut negations, mut operators, mut i) = (0usize, 0usize, 0usize);
+    let mut operators: Vec<usize> = vec![0];
+    let (mut negations, mut i) = (0usize, 0usize);
+    let (mut last, mut line_break) = (0u8, false);
     while i < bytes.len() {
-        match bytes[i] {
-            b'-' => {
-                negations += 1;
-                operators += 1;
-                if open.len() + negations > MAX_REGO_NESTING {
-                    return Err(too_deep());
-                }
-                if operators > MAX_REGO_OPERATORS {
-                    return Err(too_many_operators());
-                }
-                i += 1;
-                continue;
-            }
+        let byte = bytes[i];
+        match byte {
             b'\n' => {
-                if !matches!(open.last(), Some(b'(' | b'[')) {
-                    operators = 0;
-                }
+                line_break = true;
                 i += 1;
                 continue;
             }
@@ -210,9 +224,28 @@ pub fn check_rego_complexity(policy: &str) -> Result<(), String> {
                 }
                 continue;
             }
-            _ => negations = 0,
+            _ => {}
         }
-        match bytes[i] {
+        if line_break {
+            line_break = false;
+            if !matches!(open.last(), Some(b'(' | b'[')) && !continues_expression(last) && !is_binary_operator(byte) {
+                *operators
+                    .last_mut()
+                    .expect("operator levels") = 0;
+            }
+        }
+        last = byte;
+        if byte == b'-' {
+            negations += 1;
+            if open.len() + negations > MAX_REGO_NESTING {
+                return Err(too_deep());
+            }
+            count_operator(&mut operators)?;
+            i += 1;
+            continue;
+        }
+        negations = 0;
+        match byte {
             b'"' => {
                 i += 1;
                 while i < bytes.len() && bytes[i] != b'"' && bytes[i] != b'\n' {
@@ -230,21 +263,23 @@ pub fn check_rego_complexity(policy: &str) -> Result<(), String> {
                 }
             }
             b'[' | b'(' | b'{' => {
-                open.push(bytes[i]);
+                open.push(byte);
+                operators.push(0);
                 if open.len() > MAX_REGO_NESTING {
                     return Err(too_deep());
                 }
             }
             b']' | b')' | b'}' => {
-                open.pop();
-            }
-            b',' | b';' => operators = 0,
-            b'+' | b'*' | b'/' | b'%' | b'|' | b'&' | b'<' | b'>' | b'=' | b'!' => {
-                operators += 1;
-                if operators > MAX_REGO_OPERATORS {
-                    return Err(too_many_operators());
+                if open.pop().is_some() {
+                    operators.pop();
                 }
             }
+            b',' | b';' => {
+                *operators
+                    .last_mut()
+                    .expect("operator levels") = 0
+            }
+            _ if is_binary_operator(byte) => count_operator(&mut operators)?,
             _ => {}
         }
         i += 1;
@@ -1510,6 +1545,35 @@ mod tests {
             let error = check_rego_complexity(&format!("package surface.policy\n{chain}\n")).unwrap_err();
             assert!(error.contains("too many operators"), "{error}");
         }
+    }
+
+    #[test]
+    fn complexity_guard_counts_a_chain_split_across_lines_outside_brackets() {
+        let operators = MAX_REGO_OPERATORS + 1;
+        let chains = [
+            format!("x := 1{}", "\n+ 1".repeat(operators)),
+            format!("x := 1{}", " +\n1".repeat(operators)),
+            format!("x := 1{}", "\n  +1 # more\n".repeat(operators)),
+        ];
+        for chain in chains {
+            let rego = format!("package surface.policy\nallow if {{\n{chain}\n}}\n");
+            let error = check_rego_complexity(&rego).unwrap_err();
+            assert!(error.contains("too many operators"), "{error}");
+        }
+    }
+
+    #[test]
+    fn complexity_guard_counts_a_chain_whose_terms_hold_commas() {
+        let chain = format!("x := 1{}", " + count([1, 1])".repeat(MAX_REGO_OPERATORS));
+        let error = check_rego_complexity(&format!("package surface.policy\n{chain}\n")).unwrap_err();
+        assert!(error.contains("too many operators"), "{error}");
+    }
+
+    #[test]
+    fn complexity_guard_starts_a_new_statement_after_a_line_that_cannot_continue() {
+        let statements = "x := 1 + 1\ny := 2\n".repeat(5000);
+        let rego = format!("package surface.policy\nallow if {{\n{statements}}}\n");
+        assert_eq!(check_rego_complexity(&rego), Ok(()));
     }
 
     #[test]
