@@ -580,8 +580,8 @@ async fn sync_gateway_did_log(
 #[cfg(feature = "didwebvh")]
 const GATEWAY_DID_REPAIR_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// On the Active node, lists the gateway signing key under `assertionMethod` and
-/// `authentication` in the gateway DID document where it is missing, then brings the resolver
+/// On the Active node, lists the gateway signing key under the relationships it belongs to in
+/// the gateway DID document where it is missing, then brings the resolver
 /// index up to the gateway DID log.
 /// A Standby node shares both with the Active node, so it writes neither.
 #[cfg(feature = "didwebvh")]
@@ -647,10 +647,7 @@ async fn repair_and_sync_gateway_did_within(
                 .authorize_signing_key_while(held, || !crate::server::mode::is_standby())
                 .await
             {
-                warn!(
-                    "Could not list the gateway signing key under assertionMethod and authentication in the gateway \
-                     DID document: {e:#}"
-                );
+                warn!("Could not list the gateway signing key in the gateway DID document: {e:#}");
             }
         }
         LockOutcome::Unavailable(e) => {

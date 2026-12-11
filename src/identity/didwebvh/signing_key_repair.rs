@@ -19,6 +19,10 @@ const DID_CONTEXT: &str = "https://www.w3.org/ns/did/v1";
 /// signs claim one of them as their proof purpose.
 pub(crate) const SIGNING_KEY_RELATIONSHIPS: [&str; 2] = ["assertionMethod", "authentication"];
 
+/// Verification relationships the Ed25519 Multikey of a DID that issues credentials with another
+/// key is listed under: `assertionMethod` lists only the key that signs credentials.
+pub(crate) const AUTHENTICATION_ONLY: [&str; 1] = ["authentication"];
+
 /// How long to wait before appending a log version after one dated `previous_time`: a
 /// version's `versionTime`, in whole seconds, must be later than the previous one's, which a
 /// log published earlier in the same startup can share. A `versionTime` further ahead comes
@@ -43,6 +47,16 @@ pub(crate) fn add_signing_key_to_relationships(
     multikey_id: &str,
     signing_key: &JWK,
 ) -> Result<bool> {
+    add_signing_key_under(document, multikey_id, signing_key, &SIGNING_KEY_RELATIONSHIPS)
+}
+
+/// [`add_signing_key_to_relationships`] for the given `relationships`.
+pub(crate) fn add_signing_key_under(
+    document: &mut Value,
+    multikey_id: &str,
+    signing_key: &JWK,
+    relationships: &[&str],
+) -> Result<bool> {
     let expected_key = crate::identity::ssi::did_utils::jwk_to_multibase_ed25519(signing_key)?;
     let mut matching = document["verificationMethod"]
         .as_array()
@@ -57,14 +71,14 @@ pub(crate) fn add_signing_key_to_relationships(
         published["type"] == "Multikey" && published["publicKeyMultibase"] == expected_key.as_str(),
         "DID document publishes a key other than the signing key as {multikey_id}"
     );
-    for relationship in SIGNING_KEY_RELATIONSHIPS {
+    for relationship in relationships {
         anyhow::ensure!(document[relationship].is_array(), "DID document has no {relationship}");
     }
 
     let mut changed = false;
-    for relationship in SIGNING_KEY_RELATIONSHIPS {
+    for relationship in relationships {
         let ids = document
-            .get_mut(relationship)
+            .get_mut(*relationship)
             .and_then(Value::as_array_mut)
             .with_context(|| format!("DID document has no {relationship}"))?;
         if !ids
@@ -88,8 +102,18 @@ pub(crate) fn publish_signing_key(
     multikey_id: &str,
     signing_key: &JWK,
 ) -> Result<bool> {
+    publish_signing_key_under(document, did, multikey_id, signing_key, &SIGNING_KEY_RELATIONSHIPS)
+}
+
+fn publish_signing_key_under(
+    document: &mut Value,
+    did: &str,
+    multikey_id: &str,
+    signing_key: &JWK,
+    relationships: &[&str],
+) -> Result<bool> {
     let mut published = document.clone();
-    let changed = publish_signing_key_into(&mut published, did, multikey_id, signing_key)?;
+    let changed = publish_signing_key_into(&mut published, did, multikey_id, signing_key, relationships)?;
     *document = published;
     Ok(changed)
 }
@@ -99,6 +123,7 @@ fn publish_signing_key_into(
     did: &str,
     multikey_id: &str,
     signing_key: &JWK,
+    relationships: &[&str],
 ) -> Result<bool> {
     let object = document
         .as_object_mut()
@@ -125,13 +150,13 @@ fn publish_signing_key_into(
         add_multikey_context(object)?;
         changed = true;
     }
-    for relationship in SIGNING_KEY_RELATIONSHIPS {
-        if !object.contains_key(relationship) {
+    for relationship in relationships {
+        if !object.contains_key(*relationship) {
             object.insert(relationship.to_string(), json!([]));
             changed = true;
         }
     }
-    Ok(add_signing_key_to_relationships(document, multikey_id, signing_key)? || changed)
+    Ok(add_signing_key_under(document, multikey_id, signing_key, relationships)? || changed)
 }
 
 fn add_multikey_context(document: &mut serde_json::Map<String, Value>) -> Result<()> {
@@ -259,7 +284,7 @@ pub(crate) enum LogUpdateKey {
 }
 
 /// Appends to `log`, the `did.jsonl` in `log_dir`, a version whose document lists the signing
-/// Multikey of `signing_key` under [`SIGNING_KEY_RELATIONSHIPS`], signed as `update_key` says.
+/// Multikey of `signing_key` under `relationships`, signed as `update_key` says.
 /// With `publish_if_missing` the key is first published when the document has none. The whole
 /// log, and the new version with it, must verify. The version is appended only while
 /// `still_active` holds once it is ready, and only if the file still holds `log`.
@@ -269,6 +294,7 @@ pub(crate) async fn append_signing_key_version(
     did: &str,
     signing_key: &JWK,
     update_key: LogUpdateKey,
+    relationships: &[&str],
     publish_if_missing: bool,
     still_active: &(dyn Fn() -> bool + Sync),
 ) -> Result<Repair> {
@@ -285,9 +311,9 @@ pub(crate) async fn append_signing_key_version(
         .context("DID log entry has no state")?;
     let multikey_id = signing_key_id(did);
     let changed = if publish_if_missing {
-        publish_signing_key(&mut document, did, &multikey_id, signing_key)?
+        publish_signing_key_under(&mut document, did, &multikey_id, signing_key, relationships)?
     } else {
-        add_signing_key_to_relationships(&mut document, &multikey_id, signing_key)?
+        add_signing_key_under(&mut document, &multikey_id, signing_key, relationships)?
     };
     if !changed {
         return Ok(Repair::Unchanged { state: latest["state"].clone() });
@@ -447,7 +473,17 @@ mod tests {
         key: &JWK,
     ) -> Result<Repair> {
         let log = read_log(dir).await;
-        append_signing_key_version(dir, &log, did, key, LogUpdateKey::SigningKey, true, &|| true).await
+        append_signing_key_version(
+            dir,
+            &log,
+            did,
+            key,
+            LogUpdateKey::SigningKey,
+            &SIGNING_KEY_RELATIONSHIPS,
+            true,
+            &|| true,
+        )
+        .await
     }
 
     #[tokio::test]
@@ -753,10 +789,18 @@ mod tests {
         let (did, key) = agent_log(dir.path(), true).await;
         let log = read_log(dir.path()).await;
 
-        let outcome =
-            append_signing_key_version(dir.path(), &log, &did, &key, LogUpdateKey::SigningKey, true, &|| false)
-                .await
-                .unwrap();
+        let outcome = append_signing_key_version(
+            dir.path(),
+            &log,
+            &did,
+            &key,
+            LogUpdateKey::SigningKey,
+            &SIGNING_KEY_RELATIONSHIPS,
+            true,
+            &|| false,
+        )
+        .await
+        .unwrap();
 
         assert!(matches!(outcome, Repair::SteppedDown), "{outcome:?}");
         assert_eq!(read_log(dir.path()).await, log);

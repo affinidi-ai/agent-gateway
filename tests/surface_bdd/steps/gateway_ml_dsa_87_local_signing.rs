@@ -248,3 +248,73 @@ async fn issued_token_is_signed_with_eddsa(world: &mut SurfaceWorld) {
         .verify(signing_input.as_bytes(), &signature)
         .expect("the token verifies under the published key");
 }
+
+/// The algorithm of the key `document` publishes as `method_id`.
+fn key_algorithm(
+    document: &Value,
+    method_id: &str,
+) -> &'static str {
+    let method = document["verificationMethod"]
+        .as_array()
+        .and_then(|methods| {
+            methods
+                .iter()
+                .find(|method| method["id"] == method_id)
+        })
+        .unwrap_or_else(|| panic!("the gateway DID does not publish {method_id}: {document}"));
+    if method["publicKeyJwk"]["crv"] == "Ed25519" {
+        return "Ed25519";
+    }
+    let (_, bytes) = multibase::decode(
+        method["publicKeyMultibase"]
+            .as_str()
+            .expect("a publicKeyMultibase"),
+    )
+    .expect("multibase");
+    match bytes.get(..2) {
+        Some([0xed, 0x01]) => "Ed25519",
+        Some(prefix) if prefix == ML_DSA_87_MULTICODEC => "ML-DSA-87",
+        _ => panic!("{method_id} is neither an Ed25519 nor an ML-DSA-87 key: {method}"),
+    }
+}
+
+#[then(expr = "the gateway DID lists only {string} keys under {string}")]
+async fn gateway_did_lists_one_algorithm_under(
+    world: &mut SurfaceWorld,
+    algorithm: String,
+    relationship: String,
+) {
+    let document = gateway_did_document(world).await;
+    let listed = document[relationship.as_str()]
+        .as_array()
+        .unwrap_or_else(|| panic!("the gateway DID has no {relationship}: {document}"));
+    assert!(!listed.is_empty(), "{relationship} lists no key: {document}");
+    for id in listed {
+        let id = id
+            .as_str()
+            .expect("a verification method id");
+        assert_eq!(key_algorithm(&document, id), algorithm, "{id} under {relationship}: {document}");
+    }
+}
+
+#[then(expr = "the gateway DID lists its Ed25519 key {string} under {string}")]
+async fn gateway_did_lists_its_ed25519_key_under(
+    world: &mut SurfaceWorld,
+    fragment: String,
+    relationship: String,
+) {
+    let document = gateway_did_document(world).await;
+    let did = document["id"]
+        .as_str()
+        .expect("the gateway DID document names its DID");
+    let method_id = format!("{did}#{fragment}");
+    assert!(
+        document[relationship.as_str()]
+            .as_array()
+            .is_some_and(|ids| ids
+                .iter()
+                .any(|id| *id == method_id.as_str())),
+        "{method_id} is not listed under {relationship}: {document}"
+    );
+    assert_eq!(key_algorithm(&document, &method_id), "Ed25519", "{document}");
+}

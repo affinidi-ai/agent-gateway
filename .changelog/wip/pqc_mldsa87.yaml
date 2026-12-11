@@ -193,6 +193,14 @@ changes:
         A JWT bearer strategy stored without an audience allow-list logged a warning for
         classical tokens but not for ML-DSA-87 ones, which are accepted the same way. The
         warning is now logged for both.
+    - timestamp: '2026-12-11T21:20:00Z'
+      title: List only the ML-DSA-87 key under assertionMethod and fix the signing algorithm
+      description: >-
+        An ML-DSA-87 gateway listed its Ed25519 and ML-DSA-87 keys under assertionMethod but
+        signed each credential with one proof, so verifiers that require a proof per listed
+        algorithm refused them. It now lists only #key-3 there; Ed25519 stays under
+        authentication, and the startup repair no longer adds #key-2 back. The algorithm is
+        fixed when the identity is created: a gateway set to the other one refuses to start.
   removed: []
   security:
     - timestamp: '2026-12-10T22:00:00Z'

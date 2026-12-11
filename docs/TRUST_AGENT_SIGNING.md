@@ -34,24 +34,26 @@ code path; ML-DSA-87 signatures (below) are made in the gateway process too.
   `eddsa-jcs-2022`: an agent's by the agent's Ed25519 key, the gateway's own by pre-rotated update
   keys, never its signing key (see [Update keys and pre-rotation](#update-keys-and-pre-rotation)).
 - **ML-DSA-87.** `did.signing_key_algorithm` in `gateway.json` (`ed25519` or `mldsa87`) chooses
-  the key the gateway signs with. Only `mldsa87` opts in to ML-DSA-87: a gateway creating its
-  identity with it mints an ML-DSA-87 key beside its Ed25519 one. Absent or `ed25519`, a new
-  gateway mints none, and its DID document lists only Ed25519 keys under `assertionMethod`, so a
-  verifier that requires a proof per published algorithm accepts its single-proof credentials.
-  An existing gateway keeps the keys it has published and signs as it did; `ed25519` always signs
-  with the Ed25519 key. The ML-DSA-87 seed is stored in `issuer_config.json`, encrypted at rest
-  like the other keys, and the gateway's `did:webvh` publishes the key as the Multikey
-  `{did}#key-3` under `assertionMethod` and `authentication`. Credentials then carry an
+  the key the gateway signs with, and is fixed when the gateway creates its identity. Only
+  `mldsa87` opts in to ML-DSA-87: a gateway creating its identity with it mints an ML-DSA-87 key
+  beside its Ed25519 one. Absent or `ed25519`, a new gateway mints none. Either way its DID
+  document lists only the key that signs its credentials under `assertionMethod`, so a verifier
+  that requires a proof per algorithm published there accepts their single proof. An existing
+  gateway signs with the algorithm its identity was created with when the setting is absent;
+  set to the other one, it refuses to start: switching algorithm takes a new gateway identity.
+  The ML-DSA-87 seed is stored in `issuer_config.json`, encrypted at rest like the other keys,
+  and the gateway's `did:webvh` publishes the key as the Multikey `{did}#key-3`, the only key
+  under `assertionMethod`; the Ed25519 keys stay under `authentication` beside it, and the
+  startup repair never lists `#key-2` under its `assertionMethod`. Credentials then carry an
   `mldsa87-jcs-2024` proof (SHA-512 over the JCS proof configuration, which carries the
   credential's `@context`, and the JCS credential; `proofValue` base58btc), and tokens
   (agent identity credentials, STS access tokens, ID-JAGs, the Fabric issuer attestation) name
   `alg: ML-DSA-87` with `kid` `{did}#key-3`, the same values a trust agent's ML-DSA-87 key gives.
-  The JWKS publishes the key as an `AKP` JWK beside the Ed25519 one, and keeps publishing a stored
-  ML-DSA-87 key after a switch to `ed25519`, so tokens it signed before still verify. Signing is done in the
+  The JWKS publishes the key as an `AKP` JWK beside the Ed25519 one. Signing is done in the
   gateway with `affinidi-data-integrity` (`mldsa87-jcs-2024` named explicitly) and
   `affinidi-crypto`, since the released `vta-signing` has no ML-DSA. A peer gateway verifies
-  them only from the release that verifies `mldsa87-jcs-2024` and ML-DSA-87 tokens; against an
-  older one, set `ed25519`.
+  them only from the release that verifies `mldsa87-jcs-2024` and ML-DSA-87 tokens; to serve an
+  older one, create a new gateway identity without `mldsa87`.
 - Not covered: DIDComm (the messaging library needs the key material for key agreement), the
   HMAC transit token, third-party client assertion keys, x402 chain keys, and the control key
   the gateway authenticates to a trust agent with.

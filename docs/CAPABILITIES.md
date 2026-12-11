@@ -104,7 +104,9 @@ issuers, trust registries, and Connection Points each at their own path. Each do
 carries the verification methods and service endpoints another system needs to check a
 signature. The gateway's DID and managed agent DIDs list the Multikey that signs their
 credentials and presentations (`#key-2`) under `assertionMethod` and `authentication`, so strict
-Data Integrity verifiers accept them. An agent's presentations claim `authentication`, the proof
+Data Integrity verifiers accept them. A gateway whose identity was created with ML-DSA-87 lists
+only its ML-DSA-87 key (`#key-3`) under `assertionMethod`, and `#key-2` under `authentication`
+(see [Local signing](TRUST_AGENT_SIGNING.md#local-signing)). An agent's presentations claim `authentication`, the proof
 purpose presentations conventionally claim, once its `did:webvh` DID log lists the key there, and
 `assertionMethod` before; a legacy `did:web` agent keeps claiming `assertionMethod`. An agent DID
 that got the key listed by a repair claims `authentication` only 65 minutes after that version: the
@@ -120,7 +122,8 @@ those times, with a new log version signed by the agent's own key; an agent DID 
 does not publish the Multikey gets it published too, as the agent key it already holds, and an
 agent document that lacks either relationship gets it. No key is created or replaced: the new
 version and the stored `did.json` differ from what they held only by the Multikey added to
-`assertionMethod` and `authentication`. A gateway document that lacks either relationship, and
+`assertionMethod` and `authentication`, or to `authentication` alone for a gateway whose identity
+was created with ML-DSA-87. A gateway document that lacks either relationship, and
 any document that publishes another key as its own `#key-2` or publishes `#key-2` more than once,
 is left as it is; a stored `did.json` that is missing or does not parse is written again from the
 latest log version. A log that does not verify, or whose latest version

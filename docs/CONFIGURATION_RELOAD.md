@@ -253,8 +253,8 @@ boots Active; a Standby node and a configuration reload revoke none (see
 [Provider keys when a surface goes live](SOURCE_AUTH.md#provider-keys-when-a-surface-goes-live)).
 
 The gateway DID log is shared storage too, so only an Active node adds the gateway signing key
-to the gateway DID document's `assertionMethod` and `authentication` when the document leaves it
-out: a node that boots Active does it at startup, and a Standby node in the background once it
+to the gateway DID document's `assertionMethod` and `authentication` (`authentication` alone for
+an ML-DSA-87 identity) when the document leaves it out: a node that boots Active does it at startup, and a Standby node in the background once it
 becomes Active and admits traffic, since signing does not wait for the document (see [Resolvable
 identities](CAPABILITIES.md#resolvable-identities)). After that repair the same Active node
 brings the `/v1/resolve` index up to the gateway DID log; a Standby node writes neither. After

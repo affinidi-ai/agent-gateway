@@ -3,7 +3,9 @@ Feature: The gateway signs with its own ML-DSA-87 key
   with an ML-DSA-87 key that its did:webvh publishes as {did}#key-3. Its credentials carry an
   mldsa87-jcs-2024 proof and its tokens name ML-DSA-87 with that key as their kid, as a trust
   agent's ML-DSA-87 key signs them. A gateway set to ed25519 keeps signing as it always did:
-  eddsa-rdfc-2022 proofs and EdDSA tokens. Every version of its DID log commits to the next
+  eddsa-rdfc-2022 proofs and EdDSA tokens. Its DID document lists only the key that signs its
+  credentials under assertionMethod, so a verifier that wants a proof per algorithm listed there
+  accepts their single proof. Every version of its DID log commits to the next
   update key, and none is signed by a key the DID publishes.
 
   Scenario: Gateway signs locally with ML-DSA-87
@@ -22,6 +24,20 @@ Feature: The gateway signs with its own ML-DSA-87 key
     Then the response status is 200
     And every version of the gateway DID log commits to its next update key
     And no version of the gateway DID log is signed by a key the gateway DID publishes
+
+  Scenario: An ML-DSA-87 gateway lists only its ML-DSA-87 key under assertionMethod
+    Given the gateway signs with its own "mldsa87" key
+    When the caller fetches the gateway DID log
+    Then the response status is 200
+    And the gateway DID lists only "ML-DSA-87" keys under "assertionMethod"
+    And the gateway DID lists its Ed25519 key "key-2" under "authentication"
+
+  Scenario: An Ed25519 gateway lists only Ed25519 keys under assertionMethod
+    Given the gateway signs with its own "ed25519" key
+    When the caller fetches the gateway DID log
+    Then the response status is 200
+    And the gateway DID lists only "Ed25519" keys under "assertionMethod"
+    And the gateway DID lists its Ed25519 key "key-2" under "authentication"
 
   Scenario: Gateway signs a token locally with ML-DSA-87
     Given the gateway signs with its own "mldsa87" key
