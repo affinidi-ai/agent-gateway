@@ -718,7 +718,7 @@ operator hosts (`auth_did`) is rotated where it is published, and a `did:key` ro
 another Ed25519 `did:key`, so `{"algorithm": "mldsa87"}` is refused for it.
 `GET /v1/vta/status` reports `control_key.pqc_rotation_available`, derived when it is read:
 `true` only behind the `did:webvh` the gateway publishes, on the active node, with no rotation
-running.
+running and none in the last 10 minutes (when an on-demand rotation would answer `429`).
 
 - **On demand**: the **Rotate control key** button on the tab's Control key card, or
   `POST /v1/vta/control-key/rotate` (`key_management.edit`). It answers `404` when `[vta]` holds

@@ -104,20 +104,25 @@ pub fn status() -> Option<ControlKeyStatus> {
             .as_deref()
             .map(|live| &live.key),
         crate::server::mode::is_standby(),
+        seconds_until_allowed(status.rotated_at, Utc::now()).is_some(),
     );
     Some(status)
 }
 
 /// Whether the `[vta]` block's key can be rotated to ML-DSA-87 now: a file key
 /// behind the `did:webvh` the gateway publishes, on the active node, with no
-/// rotation running. A `did:key`, an `env://` or ephemeral key and an
-/// operator-hosted `auth_did` have no such rotation.
+/// rotation running and the last one at least [`MIN_MANUAL_INTERVAL`] ago. A
+/// `did:key`, an `env://` or ephemeral key and an operator-hosted `auth_did`
+/// have no such rotation.
 fn pqc_rotation_available(
     key: Option<&super::RotatableKey>,
     standby: bool,
+    too_soon: bool,
 ) -> bool {
     match key {
-        Some(super::RotatableKey::PublishedWebvh { path, .. }) => !standby && !control_rotation::is_rotating(path),
+        Some(super::RotatableKey::PublishedWebvh { path, .. }) => {
+            !standby && !too_soon && !control_rotation::is_rotating(path)
+        }
         Some(super::RotatableKey::DidKey(_)) | None => false,
     }
 }
@@ -617,11 +622,15 @@ mod tests {
             did: "did:webvh:Qm:gw.example:vta-auth".to_string(),
             auth_dir: PathBuf::from("/keys/vta_auth"),
         };
-        assert!(pqc_rotation_available(Some(&published), false));
-        assert!(!pqc_rotation_available(Some(&published), true), "a standby never rotates");
+        assert!(pqc_rotation_available(Some(&published), false, false));
+        assert!(!pqc_rotation_available(Some(&published), true, false), "a standby never rotates");
+        assert!(
+            !pqc_rotation_available(Some(&published), false, true),
+            "not while a rotation asked for now would be refused as too soon"
+        );
         let did_key = crate::vta::RotatableKey::DidKey(PathBuf::from("/keys/control"));
-        assert!(!pqc_rotation_available(Some(&did_key), false));
-        assert!(!pqc_rotation_available(None, false), "env, ephemeral and operator-hosted keys");
+        assert!(!pqc_rotation_available(Some(&did_key), false, false));
+        assert!(!pqc_rotation_available(None, false, false), "env, ephemeral and operator-hosted keys");
     }
 
     #[test]

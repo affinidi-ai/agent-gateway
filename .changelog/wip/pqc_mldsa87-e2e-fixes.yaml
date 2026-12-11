@@ -42,6 +42,12 @@ changes:
         agent-gateway --vta-print-control-did failed unless [vta] set auth_key_source to a file://
         path. It now prints the DID of the appliance's stored control key, the key the gateway
         signs in with by default.
+    - timestamp: '2026-12-11T15:00:00Z'
+      title: Do not offer a rotation to ML-DSA-87 while one would be refused as too soon
+      description: >-
+        GET /v1/vta/status reported control_key.pqc_rotation_available as true in the 10 minutes
+        after a rotation, when an on-demand rotation answers 429. It is now false until one may be
+        asked for again.
   removed: []
   security: []
   breaking: []

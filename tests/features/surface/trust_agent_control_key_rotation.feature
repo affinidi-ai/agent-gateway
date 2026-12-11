@@ -64,6 +64,12 @@ Feature: The gateway rotates the control key it uses with its trust agent
     When the operator reads the trust agent status
     Then the status offers a rotation to ML-DSA-87
 
+  Scenario: The status does not offer a rotation to ML-DSA-87 moments after a rotation
+    Given a trust agent that knows the gateway by its published did:webvh
+    When the operator rotates the control key
+    Then the admin API response status is 200
+    And the status does not offer a rotation to ML-DSA-87
+
   Scenario: A control did:key does not offer a rotation to ML-DSA-87 and refuses one
     Given a trust agent that knows the gateway by its control did:key
     When the operator rotates the control key to ML-DSA-87
