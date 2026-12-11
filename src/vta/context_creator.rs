@@ -1183,6 +1183,177 @@ mod live_tests {
         eprintln!("LIVE_OK context={parent} issuer={issuer_did}");
     }
 
+    const TASK_KEYS_SIGN_JWS: &str = "https://trusttasks.org/spec/keys/sign-jws/0.1";
+    const WORKLOAD_GRANT_TYP: &str = "oauth-wag+jwt";
+
+    /// Mints an internal key of `key_type` the way the connect flow mints the
+    /// gateway's token key, and returns its id and multibase public key.
+    async fn mint_token_key(
+        client: &VtaRestClient,
+        key_type: &str,
+    ) -> (String, String) {
+        let key_id = format!("gateway-jwt-live-{}", uuid::Uuid::new_v4());
+        let created: Value = client
+            .dispatch_signed(
+                TASK_KEYS_CREATE,
+                json!({ "keyType": key_type, "keyId": key_id, "label": "gateway-jwt-live", "internal": true }),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("mint an internal {key_type} key: {}", e.log_detail()));
+        let public_key = public_key_of(payload_of(&created)).expect("the created key carries its public key");
+        (key_id, public_key)
+    }
+
+    fn workload_grant_claims() -> Value {
+        let now = chrono::Utc::now().timestamp();
+        json!({
+            "iss": "https://gateway.example/oauth2/workload",
+            "sub": "agent-live",
+            "aud": "https://authorization-server.example",
+            "iat": now,
+            "exp": now + 60,
+            "jti": uuid::Uuid::new_v4().to_string(),
+            "scope": "tools:read",
+            "tenant": "tenant-live",
+        })
+    }
+
+    async fn sign_token(
+        client: &VtaRestClient,
+        key_id: &str,
+        header: Value,
+        claims: &Value,
+    ) -> Result<Value, VtaError> {
+        client
+            .dispatch_signed::<Value>(
+                TASK_KEYS_SIGN_JWS,
+                json!({ "keyId": key_id, "header": header, "payload": claims }),
+            )
+            .await
+            .map(|signed| payload_of(&signed).clone())
+    }
+
+    /// The trust agent signs a token of whatever `typ` the gateway names: an
+    /// Ed25519 token key signs a Workload Authorization Grant, and the token
+    /// passes the check every token the gateway publishes passes.
+    #[tokio::test]
+    #[ignore = "requires a running vta-service with the gateway's grant; run manually"]
+    async fn live_an_ed25519_token_key_signs_a_workload_authorization_grant() {
+        use crate::vta::authority::{ReturnedToken, verify_returned_token};
+
+        let (client, _parent) = live_client();
+        let (key_id, public_key) = mint_token_key(&client, "ed25519").await;
+        let claims = workload_grant_claims();
+
+        let signed = sign_token(&client, &key_id, json!({ "typ": WORKLOAD_GRANT_TYP, "kid": key_id }), &claims)
+            .await
+            .unwrap_or_else(|e| panic!("sign the grant: {}", e.log_detail()));
+
+        verify_returned_token(
+            &ReturnedToken {
+                jws: signed["jws"]
+                    .as_str()
+                    .expect("jws"),
+                key_id: signed["keyId"]
+                    .as_str()
+                    .expect("keyId"),
+                alg: signed["alg"]
+                    .as_str()
+                    .expect("alg"),
+            },
+            &key_id,
+            &key_id,
+            WORKLOAD_GRANT_TYP,
+            &claims,
+            &public_key,
+        )
+        .expect("the grant is the token asked for, signed by the minted key");
+        eprintln!("LIVE_GRANT_OK alg=EdDSA key={key_id}");
+    }
+
+    /// The gateway's grant is enough for an ES256 token: `key-mint` creates an
+    /// internal P-256 key, and the trust agent signs a Workload Authorization
+    /// Grant with it as ES256, which the public key it returned verifies.
+    #[tokio::test]
+    #[ignore = "requires a running vta-service with the gateway's grant; run manually"]
+    async fn live_an_internal_p256_key_signs_a_workload_authorization_grant_as_es256() {
+        use base64::Engine as _;
+
+        let (client, _parent) = live_client();
+        let (key_id, public_key) = mint_token_key(&client, "p256").await;
+        let claims = workload_grant_claims();
+
+        let signed = sign_token(&client, &key_id, json!({ "typ": WORKLOAD_GRANT_TYP, "kid": key_id }), &claims)
+            .await
+            .unwrap_or_else(|e| panic!("sign the grant: {}", e.log_detail()));
+
+        assert_eq!(signed["alg"], "ES256", "the key decides the algorithm: {signed}");
+        assert_eq!(signed["keyId"], key_id, "the trust agent echoes the key it signed with");
+        let jws = signed["jws"]
+            .as_str()
+            .expect("a compact JWS");
+        let (signing_input, signature) = jws
+            .rsplit_once('.')
+            .expect("a compact JWS");
+        let (header, payload) = signing_input
+            .split_once('.')
+            .expect("a compact JWS");
+        let decode = |part: &str| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(part)
+                .expect("base64url")
+        };
+        let header: Value = serde_json::from_slice(&decode(header)).expect("header json");
+        assert_eq!(header["alg"], "ES256");
+        assert_eq!(header["typ"], WORKLOAD_GRANT_TYP);
+        assert_eq!(header["kid"], key_id);
+        assert_eq!(serde_json::from_slice::<Value>(&decode(payload)).expect("payload json"), claims);
+
+        let key = crate::identity::did_keys::verification_key_from_did_document(
+            &json!({ "verificationMethod": [{ "id": "#token-key", "publicKeyMultibase": public_key }] }),
+            None,
+        )
+        .expect("the public key the trust agent returned decodes");
+        assert_eq!(key.algorithm(), "ES256", "the minted key is a P-256 key");
+        let signature = decode(signature);
+        assert_eq!(signature.len(), 64, "a JWS carries an ES256 signature as r || s");
+        key.verify(signing_input.as_bytes(), &signature)
+            .expect("the returned public key verifies the grant");
+        assert!(
+            key.verify(format!("{signing_input}x").as_bytes(), &signature)
+                .is_err(),
+            "the signature must cover this grant only"
+        );
+        eprintln!("LIVE_GRANT_OK alg=ES256 key={key_id} public_key={public_key}");
+    }
+
+    /// The key alone decides a token's algorithm: the trust agent refuses a
+    /// header that names one, so a P-256 key signs nothing labelled otherwise.
+    #[tokio::test]
+    #[ignore = "requires a running vta-service with the gateway's grant; run manually"]
+    async fn live_a_token_header_that_names_an_algorithm_is_refused() {
+        let (client, _parent) = live_client();
+        let (key_id, _public_key) = mint_token_key(&client, "p256").await;
+
+        let refusal = sign_token(
+            &client,
+            &key_id,
+            json!({ "typ": WORKLOAD_GRANT_TYP, "kid": key_id, "alg": "EdDSA" }),
+            &workload_grant_claims(),
+        )
+        .await
+        .expect_err("a header that names an algorithm must be refused");
+
+        assert_eq!(
+            refusal
+                .trust_task_code()
+                .as_deref(),
+            Some("keys/sign-jws:headerMemberForbidden"),
+            "{}",
+            refusal.log_detail()
+        );
+    }
+
     /// The DIDs the live tests authenticate as, for the operator to grant:
     /// the gateway (seed 42) and a context admin standing in for the operator
     /// (seed 44).
