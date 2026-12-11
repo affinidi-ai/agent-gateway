@@ -360,6 +360,17 @@ fn verify_signature(
             key.verify(signing_input, &sig)
                 .map_err(|_| DidAuthVerifyError::BadSignature)
         }
+        crate::jwt_bearer::ml_dsa::ALG => {
+            let crate::identity::did_keys::DidVerificationKey::MlDsa87(key) =
+                crate::identity::did_keys::verification_key_from_method(verification_method)
+                    .map_err(|_| DidAuthVerifyError::UnsupportedVerificationMethod { kid: kid.to_string() })?
+            else {
+                return Err(DidAuthVerifyError::UnsupportedVerificationMethod { kid: kid.to_string() });
+            };
+            crate::jwt_bearer::ml_dsa::verifies(&key, signing_input, signature)
+                .then_some(())
+                .ok_or(DidAuthVerifyError::BadSignature)
+        }
         _ => Err(DidAuthVerifyError::AlgorithmRejected { alg: alg.to_string() }),
     }
 }
@@ -774,5 +785,92 @@ mod tests {
             ..happy_path_config()
         };
         verify_challenge_response_with_doc(did(), &jws, "abc", &cfg, &doc).unwrap();
+    }
+
+    fn ml_dsa_87_document(public: &[u8]) -> Value {
+        let mut multicodec = crate::jwt_bearer::ml_dsa::MULTICODEC.to_vec();
+        multicodec.extend_from_slice(public);
+        serde_json::json!({
+            "id": did(),
+            "verificationMethod": [{
+                "id": kid(), "type": "Multikey", "controller": did(),
+                "publicKeyMultibase": format!("z{}", bs58::encode(&multicodec).into_string()),
+            }]
+        })
+    }
+
+    fn ml_dsa_87_jws(seed: &[u8; 32]) -> String {
+        let now = Utc::now().timestamp();
+        crate::jwt_bearer::ml_dsa::test_key::sign(
+            seed,
+            &serde_json::json!({ "alg": "ML-DSA-87", "kid": kid() }),
+            &serde_json::json!({ "challenge": "abc", "iat": now, "exp": now + 300 }),
+        )
+    }
+
+    fn ml_dsa_87_config() -> DidAuthAuthConfig {
+        DidAuthAuthConfig {
+            allowed_algorithms: vec!["ML-DSA-87".to_string()],
+            ..happy_path_config()
+        }
+    }
+
+    #[test]
+    fn pipeline_accepts_an_ml_dsa_87_response_when_the_algorithm_is_allowed() {
+        let (seed, public) = crate::jwt_bearer::ml_dsa::test_key::key(7);
+        let verified = verify_challenge_response_with_doc(
+            did(),
+            &ml_dsa_87_jws(&seed),
+            "abc",
+            &ml_dsa_87_config(),
+            &ml_dsa_87_document(&public),
+        )
+        .unwrap();
+        assert_eq!(verified.did, did());
+        assert_eq!(verified.alg, "ML-DSA-87");
+    }
+
+    #[test]
+    fn pipeline_refuses_an_ml_dsa_87_response_by_default() {
+        let (seed, public) = crate::jwt_bearer::ml_dsa::test_key::key(7);
+        let err = verify_challenge_response_with_doc(
+            did(),
+            &ml_dsa_87_jws(&seed),
+            "abc",
+            &happy_path_config(),
+            &ml_dsa_87_document(&public),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "algorithm_rejected");
+    }
+
+    #[test]
+    fn pipeline_refuses_an_ml_dsa_87_response_another_key_signed() {
+        let (_, public) = crate::jwt_bearer::ml_dsa::test_key::key(7);
+        let (other, _) = crate::jwt_bearer::ml_dsa::test_key::key(8);
+        let err = verify_challenge_response_with_doc(
+            did(),
+            &ml_dsa_87_jws(&other),
+            "abc",
+            &ml_dsa_87_config(),
+            &ml_dsa_87_document(&public),
+        )
+        .unwrap_err();
+        assert!(matches!(err, DidAuthVerifyError::BadSignature), "{err:?}");
+    }
+
+    #[test]
+    fn pipeline_refuses_an_ml_dsa_87_response_against_an_ed25519_method() {
+        let (seed, _) = crate::jwt_bearer::ml_dsa::test_key::key(7);
+        let doc = did_doc(
+            did(),
+            kid(),
+            &signing_key()
+                .verifying_key()
+                .to_bytes(),
+        );
+        let err = verify_challenge_response_with_doc(did(), &ml_dsa_87_jws(&seed), "abc", &ml_dsa_87_config(), &doc)
+            .unwrap_err();
+        assert!(matches!(err, DidAuthVerifyError::UnsupportedVerificationMethod { .. }), "{err:?}");
     }
 }

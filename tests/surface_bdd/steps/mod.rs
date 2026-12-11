@@ -45,6 +45,7 @@ pub mod transit_point_identity;
 pub mod trust_agent_connection_key_rotation;
 pub mod trust_agent_context_did;
 pub mod trust_agent_control_key_rotation;
+pub mod trust_agent_ml_dsa_87_credentials;
 pub mod trust_agent_ml_dsa_87_sign_in;
 pub mod trust_agent_ml_dsa_87_tokens;
 pub mod trust_agent_security_records;

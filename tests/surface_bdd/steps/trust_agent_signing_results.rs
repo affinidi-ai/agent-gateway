@@ -105,7 +105,7 @@ pub(crate) async fn connect_signing_trust_agent(
     "enabled": true,
     "transport": "https",
     "endpoint": agent.url,
-    "vta_did": agent.context_did(),
+    "vta_did": agent.vta_did(),
     "default_context_id": context_id,
     });
     body.as_object_mut()
@@ -290,7 +290,16 @@ async fn mcp_server_received_credential_issued_by_the_context(
     world: &mut SurfaceWorld,
     server_name: String,
 ) {
-    let request = crate::steps::then::get_mcp_request_for_actor(world, &server_name);
+    let credential = forwarded_credential(world, &server_name);
+    assert_issued_by_the_trust_agent_context(world, &credential);
+}
+
+/// The first credential of the identity presentation a forwarded MCP request carries.
+pub(crate) fn forwarded_credential(
+    world: &SurfaceWorld,
+    server_name: &str,
+) -> Value {
+    let request = crate::steps::then::get_mcp_request_for_actor(world, server_name);
     let body = request.json_body();
     let meta = body
         .pointer("/params/_meta")
@@ -300,8 +309,7 @@ async fn mcp_server_received_credential_issued_by_the_context(
         .get(AGENT_IDENTITY_BINDING_URI)
         .or_else(|| meta.get("io.affinidi.fabric/agent-identity-binding"))
         .unwrap_or_else(|| panic!("the forwarded request carries no identity binding: {meta}"));
-    let credential = first_credential(&binding["verifiablePresentation"]);
-    assert_issued_by_the_trust_agent_context(world, &credential);
+    first_credential(&binding["verifiablePresentation"])
 }
 
 #[then("the agent card carries a presentation whose credential the trust agent context issued")]

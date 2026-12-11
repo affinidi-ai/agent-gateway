@@ -28,7 +28,7 @@
 //! own verification methods, which would put the authority to impersonate the
 //! agent right back on the gateway and make the migration cosmetic.
 //!
-//! **How the signer is named.** `keys/sign-document/0.1` reads the signer from a
+//! **How the signer is named.** `keys/sign-document` reads the signer from a
 //! document's `issuer` or `controller`, and signs only as that DID with a key
 //! its own document lists for the requested relationship. A presentation names
 //! its holder with `holder`, which that task does not read. So the presentation
@@ -434,6 +434,33 @@ mod tests {
         assert_eq!(vp["proof"]["verificationMethod"], json!(vta.verification_method()));
         assert_eq!(vp["proof"]["proofPurpose"], json!("authentication"));
         assert_eq!(vp["proof"]["cryptosuite"], json!("eddsa-jcs-2022"));
+        assert_eq!(local.0.load(Ordering::SeqCst), 0, "no gateway-held key may be involved");
+    }
+
+    /// An agent whose context signs as a `did:webvh` with an ML-DSA-87 key
+    /// presents with an `mldsa87-jcs-2024` holder proof binding the challenge
+    /// and domain.
+    #[tokio::test]
+    async fn an_ml_dsa_87_agent_presents_with_mldsa87_jcs_2024() {
+        let vta =
+            crate::vta::context_identity::mock::MockMlDsa87ContextVta::with_did("gw/agent-1", "agent-1-issuer").await;
+        let url = vta.spawn().await;
+        let local = Arc::new(CountingLocal::default());
+        let client = vta.client(&url, crate::vta::control_key::ControlKey::from_seed([7u8; 32]));
+        let issuer = issuer(client, Arc::new(FixedContext("gw/agent-1")), &local);
+        let agent_did: &'static str = Box::leak(vta.did().into_boxed_str());
+
+        let vp = issuer
+            .issue(credentials(agent_did, Some("nonce-1"), Some("verifier.example")))
+            .await
+            .expect("the agent's ML-DSA-87 context signs its presentation");
+
+        assert_eq!(vp["holder"], json!(agent_did));
+        assert_eq!(vp["proof"]["cryptosuite"], json!("mldsa87-jcs-2024"));
+        assert_eq!(vp["proof"]["verificationMethod"], json!(vta.verification_method()));
+        assert_eq!(vp["proof"]["proofPurpose"], json!("authentication"));
+        assert_eq!(vp["proof"]["challenge"], json!("nonce-1"));
+        assert_eq!(vp["proof"]["domain"], json!("verifier.example"));
         assert_eq!(local.0.load(Ordering::SeqCst), 0, "no gateway-held key may be involved");
     }
 

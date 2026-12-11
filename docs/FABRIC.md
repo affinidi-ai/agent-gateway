@@ -188,7 +188,9 @@ through: a `did:key`, or a `did:webvh` with `[vta] context_did_method = "did_web
 receiver resolves from its hosted log and which keeps the same DID across a key rotation. An issuer attestation
 ([`issuer_attestation.rs`](../src/gateways/issuer_attestation.rs)) is a typed JWT
 (`gateway-issuer-attestation+jwt`) binding those two DIDs together: `sub` is the sender's Connection
-Point DID, `aud` the receiver's temporary DID, and `nonce` the handshake thread id.
+Point DID, `aud` the receiver's temporary DID, and `nonce` the handshake thread id. It is signed with
+`EdDSA`, `ES256` or, by a trust agent context whose `did:webvh` lists an ML-DSA-87 key, `ML-DSA-87`;
+the receiver accepts each only under a key of that type in the issuer's DID document.
 
 Each Remote gateway record therefore carries a set of **connection issuers**
 ([`gateways::types::PeerIssuers`](../src/gateways/types.rs)):

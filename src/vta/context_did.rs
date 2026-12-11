@@ -55,6 +55,8 @@ pub enum Hosting {
 pub struct ContextDidPolicy {
     pub method: ContextDidMethod,
     pub hosting: Hosting,
+    /// The issuer key algorithm of a new `did:webvh` context.
+    pub key_algorithm: crate::config::vta::ControlKeyAlgorithm,
 }
 
 impl ContextDidPolicy {
@@ -90,6 +92,9 @@ impl ContextDidPolicy {
         Ok(Self {
             method: config.context_did_method,
             hosting,
+            key_algorithm: config
+                .context_key_algorithm
+                .unwrap_or(crate::config::vta::ControlKeyAlgorithm::MlDsa87),
         })
     }
 }
@@ -263,14 +268,40 @@ pub async fn webvh_log_entries(
         .ok_or_else(|| VtaError::Protocol(format!("the trust agent returned no log length for `{did}`")))
 }
 
+/// The document of a context `did:webvh` that signs with an ML-DSA-87 key the
+/// context holds, `public_key` (multibase). The trust agent fills in `{DID}`
+/// and signs the log with an Ed25519 update key of its own, which the document
+/// does not list: only the ML-DSA-87 key signs as the DID.
+pub fn ml_dsa_87_context_document(public_key: &str) -> Value {
+    json!({
+        "@context": ["https://www.w3.org/ns/did/v1", "https://www.w3.org/ns/cid/v1"],
+        "id": "{DID}",
+        "verificationMethod": [{
+            "id": "{DID}#key-0",
+            "type": "Multikey",
+            "controller": "{DID}",
+            "publicKeyMultibase": public_key,
+        }],
+        "authentication": ["{DID}#key-0"],
+        "assertionMethod": ["{DID}#key-0"],
+    })
+}
+
 /// Have the trust agent create the `did:webvh` of `context_id`, and publish its
 /// log when this gateway hosts it. Returns the DID.
+///
+/// `document`, when given, is the DID document to publish instead of the one
+/// the trust agent composes (see [`ml_dsa_87_context_document`]).
 pub async fn create_context_webvh(
     client: &VtaRestClient,
     context_id: &str,
     hosting: &Hosting,
+    document: Option<Value>,
 ) -> Result<String, VtaError> {
     let mut request = json!({ "contextId": context_id, "label": "agent-gateway context identity" });
+    if let Some(document) = document {
+        request["didDocument"] = document;
+    }
     let token = hosting_token(client.vta_did(), context_id);
     match hosting {
         Hosting::Gateway { domain, .. } => {
@@ -441,6 +472,23 @@ mod tests {
     }
 
     #[test]
+    fn a_new_context_key_is_ml_dsa_87_unless_set_to_ed25519() {
+        use crate::config::vta::ControlKeyAlgorithm;
+        let policy = |algorithm: Option<ControlKeyAlgorithm>| {
+            let mut config = config(ContextDidMethod::DidWebvh, ContextDidHosting::VtaServer, Some("host-1"));
+            config.context_key_algorithm = algorithm;
+            ContextDidPolicy::from_config(&config, PathBuf::from("/srv"), None)
+                .unwrap()
+                .key_algorithm
+        };
+        assert_eq!(policy(None), ControlKeyAlgorithm::MlDsa87);
+        assert_eq!(policy(Some(ControlKeyAlgorithm::Ed25519)), ControlKeyAlgorithm::Ed25519);
+        assert_eq!(policy(Some(ControlKeyAlgorithm::MlDsa87)), ControlKeyAlgorithm::MlDsa87);
+        let parsed: VtaConfig = toml::from_str("context_key_algorithm = \"ed25519\"").expect("parse");
+        assert_eq!(parsed.context_key_algorithm, Some(ControlKeyAlgorithm::Ed25519));
+    }
+
+    #[test]
     fn gateway_hosting_needs_a_domain_to_serve_at() {
         let err = ContextDidPolicy::from_config(
             &config(ContextDidMethod::DidWebvh, ContextDidHosting::Gateway, None),
@@ -574,6 +622,7 @@ mod live_tests {
                 storage: storage.clone(),
                 domain,
             },
+            key_algorithm: crate::config::vta::ControlKeyAlgorithm::Ed25519,
         }));
         (creator, storage, dir)
     }

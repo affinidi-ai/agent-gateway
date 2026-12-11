@@ -1,11 +1,14 @@
-//! `eddsa-jcs-2022` Data-Integrity verification.
+//! `eddsa-jcs-2022` and `mldsa87-jcs-2024` Data-Integrity verification.
 //!
 //! `ssi` implements no JCS cryptosuite at any released version, and none exists
 //! upstream either — so a credential signed by the Verifiable Trust Agent
-//! (which signs `eddsa-jcs-2022`) cannot be verified through the `ssi` pipeline
-//! the rest of this module uses. This supplies that one suite itself — the
-//! procedure the VTA signs with, which `affinidi-data-integrity` cannot verify
-//! for a proof bound to a challenge or a domain.
+//! (which signs `eddsa-jcs-2022` with an Ed25519 key and `mldsa87-jcs-2024`
+//! with an ML-DSA-87 one) cannot be verified through the `ssi` pipeline the
+//! rest of this module uses. This supplies those two suites itself — the
+//! procedure the VTA signs with: `H(JCS(proof options)) || H(JCS(document))`,
+//! SHA-256 and Ed25519 for `eddsa-jcs-2022`, SHA-512 and ML-DSA-87 for
+//! `mldsa87-jcs-2024`. Each suite is defined over one key type, and a proof is
+//! accepted only under a key of that type.
 //!
 //! **Scope is deliberately narrow.** This decides nothing: it answers "do these
 //! bytes verify under this key" and nothing else. Proof presence, the
@@ -21,16 +24,71 @@
 //! context resolution at all, which is why only this direction works.
 
 use affinidi_data_integrity::DataIntegrityError;
+use affinidi_data_integrity::crypto_suites::CryptoSuite;
 use affinidi_data_integrity::did_vm::{DidKeyResolver, ResolvedKey, VerificationMethodResolver};
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
+use affinidi_secrets_resolver::multicodec::{ML_DSA_87_PUB, MultiEncoded};
 use affinidi_secrets_resolver::secrets::KeyType;
 use anyhow::{Context as AnyhowContext, Result};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use std::sync::Arc;
 
-const JCS_CRYPTOSUITE: &str = "eddsa-jcs-2022";
+/// Bytes of an ML-DSA-87 public key.
+const ML_DSA_87_PUBLIC_KEY_LEN: usize = 2592;
+
+/// A JCS Data Integrity cryptosuite this module verifies, each defined over
+/// exactly one key type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JcsSuite {
+    EddsaJcs2022,
+    MlDsa87Jcs2024,
+}
+
+impl JcsSuite {
+    /// The suite a proof's `cryptosuite` names, `None` for any other.
+    pub fn named(name: &str) -> Option<Self> {
+        match name {
+            "eddsa-jcs-2022" => Some(Self::EddsaJcs2022),
+            "mldsa87-jcs-2024" => Some(Self::MlDsa87Jcs2024),
+            _ => None,
+        }
+    }
+
+    /// The suite of `proof`, `None` when it names no suite this module verifies.
+    pub fn of(proof: &Value) -> Option<Self> {
+        proof
+            .get("cryptosuite")
+            .and_then(Value::as_str)
+            .and_then(Self::named)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::EddsaJcs2022 => "eddsa-jcs-2022",
+            Self::MlDsa87Jcs2024 => "mldsa87-jcs-2024",
+        }
+    }
+
+    /// The one key type the suite is defined over.
+    pub fn key_type(self) -> KeyType {
+        match self {
+            Self::EddsaJcs2022 => KeyType::Ed25519,
+            Self::MlDsa87Jcs2024 => KeyType::MlDsa87,
+        }
+    }
+
+    fn digest(
+        self,
+        data: &[u8],
+    ) -> Vec<u8> {
+        match self {
+            Self::EddsaJcs2022 => Sha256::digest(data).to_vec(),
+            Self::MlDsa87Jcs2024 => Sha512::digest(data).to_vec(),
+        }
+    }
+}
 
 /// Resolves a `verificationMethod` URI to its public key, for DID methods the
 /// gateway already serves.
@@ -158,11 +216,12 @@ fn find_verification_method(
     None
 }
 
-/// Extract Ed25519 public key bytes from a verification method.
+/// Extract the public key of a verification method: Ed25519 (multibase or
+/// JWK) or ML-DSA-87 (multibase).
 ///
-/// Only Ed25519 is accepted: `eddsa-jcs-2022` is defined over Ed25519 alone, so
-/// a key of any other type here means the proof and the key disagree, which is
-/// a rejection rather than something to coerce.
+/// Any other key type is a rejection rather than something to coerce: each
+/// suite is defined over one key type, and the caller checks the proof's suite
+/// against the type returned here.
 fn public_key_from_method(
     method: &Value,
     vm: &str,
@@ -173,17 +232,7 @@ fn public_key_from_method(
         .get("publicKeyMultibase")
         .and_then(|k| k.as_str())
     {
-        let (_base, bytes) =
-            multibase::decode(multibase).map_err(|e| bad(format!("{vm}: publicKeyMultibase is not multibase: {e}")))?;
-        // Multicodec `ed25519-pub` is 0xed 0x01, followed by the 32 key bytes.
-        let key = match bytes.as_slice() {
-            [0xed, 0x01, rest @ ..] => rest,
-            _ => return Err(bad(format!("{vm}: publicKeyMultibase is not an Ed25519 key"))),
-        };
-        if key.len() != 32 {
-            return Err(bad(format!("{vm}: Ed25519 key is {} bytes, expected 32", key.len())));
-        }
-        return Ok(ResolvedKey::new(KeyType::Ed25519, key.to_vec()));
+        return public_key_from_multibase(multibase).map_err(|e| bad(format!("{vm}: {e}")));
     }
 
     if let Some(jwk) = method.get("publicKeyJwk") {
@@ -210,6 +259,31 @@ fn public_key_from_method(
     Err(bad(format!("{vm}: verification method carries neither publicKeyMultibase nor publicKeyJwk")))
 }
 
+/// The key a `publicKeyMultibase` encodes: multicodec `ed25519-pub` (`0xed01`)
+/// with 32 key bytes, or `mldsa-87-pub` with 2,592.
+fn public_key_from_multibase(multibase: &str) -> std::result::Result<ResolvedKey, String> {
+    let (_base, bytes) =
+        multibase::decode(multibase).map_err(|e| format!("publicKeyMultibase is not multibase: {e}"))?;
+    if let [0xed, 0x01, key @ ..] = bytes.as_slice() {
+        if key.len() != 32 {
+            return Err(format!("Ed25519 key is {} bytes, expected 32", key.len()));
+        }
+        return Ok(ResolvedKey::new(KeyType::Ed25519, key.to_vec()));
+    }
+    match MultiEncoded::new(&bytes) {
+        Ok(encoded) if encoded.codec() == ML_DSA_87_PUB => {
+            if encoded.data().len() != ML_DSA_87_PUBLIC_KEY_LEN {
+                return Err(format!(
+                    "ML-DSA-87 key is {} bytes, expected {ML_DSA_87_PUBLIC_KEY_LEN}",
+                    encoded.data().len()
+                ));
+            }
+            Ok(ResolvedKey::new(KeyType::MlDsa87, encoded.data().to_vec()))
+        }
+        _ => Err("publicKeyMultibase is not an Ed25519 or ML-DSA-87 key".to_string()),
+    }
+}
+
 fn base64_url_decode(s: &str) -> Result<Vec<u8>> {
     use base64::Engine;
     base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -217,61 +291,55 @@ fn base64_url_decode(s: &str) -> Result<Vec<u8>> {
         .context("invalid base64url")
 }
 
-/// Verify one `eddsa-jcs-2022` proof over `document`.
+/// Verify one `eddsa-jcs-2022` or `mldsa87-jcs-2024` proof over `document`.
 ///
 /// `document` must be the credential or presentation **with its `proof` member
 /// already removed** — JCS canonicalization is presence-sensitive, so hashing a
 /// document that still carried a proof reproduces nothing a signer produced.
 ///
-/// The signed bytes are `SHA-256(JCS(proof options)) || SHA-256(JCS(document))`,
-/// where the proof options are every member of the proof except `proofValue`.
-/// That includes a `challenge` and a `domain` when the proof carries them, which
-/// is the reason this is done here rather than by `affinidi-data-integrity`:
-/// its proof type has no such members, so it drops them and then reconstructs
-/// bytes nobody signed — a proof bound to a challenge could never verify.
+/// The signed bytes are `H(JCS(proof options)) || H(JCS(document))`, where the
+/// proof options are every member of the proof except `proofValue` and `H` is
+/// the suite's hash. That includes a `challenge`, a `domain` and an `@context`
+/// when the proof carries them, which is the reason this is done here rather
+/// than by `affinidi-data-integrity`'s typed proof: every member the signer
+/// hashed is hashed again, whatever it is.
 ///
-/// Only `eddsa-jcs-2022` is accepted, so this cannot be reached with a proof it
-/// was not chosen for. Key resolution is the same [`GatewayVmResolver`] as
-/// before; what the key is *allowed* to sign for stays decided in
-/// [`super::verifier`].
+/// The key the verification method resolves to must be the suite's key type,
+/// so a proof cannot be checked under a weaker key than its suite names. What
+/// the key is *allowed* to sign for stays decided in [`super::verifier`].
 pub async fn verify_jcs_proof(
     document: &Value,
     proof: &Value,
     did_cache: Arc<DIDCacheClient>,
 ) -> Result<()> {
     let signed = JcsSigningInput::of(document, proof)?;
+    let suite = signed.suite.name();
     let key = GatewayVmResolver::new(did_cache)
         .resolve_for_purpose(signed.verification_method, signed.purpose)
         .await
-        .map_err(|e| anyhow::anyhow!("eddsa-jcs-2022 proof verification failed: {e}"))?;
-    if key.key_type != KeyType::Ed25519 {
-        anyhow::bail!("eddsa-jcs-2022 proof verification failed: {} is not an Ed25519 key", signed.verification_method);
-    }
-    signed.verify_with(&key.public_key_bytes)
+        .map_err(|e| anyhow::anyhow!("{suite} proof verification failed: {e}"))?;
+    signed.verify_with(&key)
 }
 
-/// Verify an `eddsa-jcs-2022` `proof` over `document` against a known Ed25519
-/// public key (multibase, `z`-prefixed `0xed01 ++ key`), without resolving the
-/// DID it names: for a signer whose key is already known.
+/// Verify an `eddsa-jcs-2022` or `mldsa87-jcs-2024` `proof` over `document`
+/// against a known public key (`publicKeyMultibase`), without resolving the DID
+/// it names: for a signer whose key is already known.
 pub fn verify_jcs_proof_with_key(
     document: &Value,
     proof: &Value,
     public_key_multibase: &str,
 ) -> Result<()> {
-    let (_, bytes) = multibase::decode(public_key_multibase).context("the public key is not multibase")?;
-    let key = match bytes.as_slice() {
-        [0xed, 0x01, key @ ..] => key,
-        _ => anyhow::bail!("the public key is not an Ed25519 multibase key"),
-    };
-    JcsSigningInput::of(document, proof)?.verify_with(key)
+    let key = public_key_from_multibase(public_key_multibase).map_err(|e| anyhow::anyhow!("the public key: {e}"))?;
+    JcsSigningInput::of(document, proof)?.verify_with(&key)
 }
 
-/// What an `eddsa-jcs-2022` proof signs, and its signature.
+/// What a JCS proof signs, and its signature.
 struct JcsSigningInput<'a> {
+    suite: JcsSuite,
     verification_method: &'a str,
     purpose: &'a str,
     hash_data: Vec<u8>,
-    signature: Signature,
+    signature: Vec<u8>,
 }
 
 impl<'a> JcsSigningInput<'a> {
@@ -290,28 +358,36 @@ impl<'a> JcsSigningInput<'a> {
         if text("type") != Some("DataIntegrityProof") {
             anyhow::bail!("proof is not a Data Integrity proof");
         }
-        if text("cryptosuite") != Some(JCS_CRYPTOSUITE) {
-            anyhow::bail!("eddsa-jcs-2022 verification was given a {:?} proof", text("cryptosuite"));
-        }
+        let suite = text("cryptosuite")
+            .and_then(JcsSuite::named)
+            .ok_or_else(|| anyhow::anyhow!("JCS verification was given a {:?} proof", text("cryptosuite")))?;
+        let name = suite.name();
         let verification_method =
             text("verificationMethod").ok_or_else(|| anyhow::anyhow!("proof names no verification method"))?;
         let purpose = text("proofPurpose").ok_or_else(|| anyhow::anyhow!("proof names no proofPurpose"))?;
         let proof_value = text("proofValue").ok_or_else(|| anyhow::anyhow!("proof carries no proofValue"))?;
 
-        let (_, signature) = multibase::decode(proof_value).context("proofValue is not multibase")?;
-        let signature = Signature::from_slice(&signature)
-            .map_err(|e| anyhow::anyhow!("proofValue is not an Ed25519 signature: {e}"))?;
+        let (base, signature) = multibase::decode(proof_value).context("proofValue is not multibase")?;
+        match suite {
+            JcsSuite::EddsaJcs2022 => {
+                Signature::from_slice(&signature)
+                    .map_err(|e| anyhow::anyhow!("proofValue is not an Ed25519 signature: {e}"))?;
+            }
+            JcsSuite::MlDsa87Jcs2024 if base != multibase::Base::Base58Btc => {
+                anyhow::bail!("{name} proofValue is not base58btc");
+            }
+            JcsSuite::MlDsa87Jcs2024 => {}
+        }
 
         let mut options = members.clone();
         options.remove("proofValue");
         let canonical = |value: &Value| {
-            serde_json_canonicalizer::to_string(value)
-                .map_err(|e| anyhow::anyhow!("canonicalising for eddsa-jcs-2022: {e}"))
+            serde_json_canonicalizer::to_string(value).map_err(|e| anyhow::anyhow!("canonicalising for {name}: {e}"))
         };
-        let mut hash_data = Vec::with_capacity(64);
-        hash_data.extend_from_slice(&Sha256::digest(canonical(&Value::Object(options))?.as_bytes()));
-        hash_data.extend_from_slice(&Sha256::digest(canonical(document)?.as_bytes()));
+        let mut hash_data = suite.digest(canonical(&Value::Object(options))?.as_bytes());
+        hash_data.extend_from_slice(&suite.digest(canonical(document)?.as_bytes()));
         Ok(Self {
+            suite,
             verification_method,
             purpose,
             hash_data,
@@ -319,23 +395,194 @@ impl<'a> JcsSigningInput<'a> {
         })
     }
 
+    /// Verify under `key`, which must be of the suite's key type.
     fn verify_with(
         &self,
-        public_key: &[u8],
+        key: &ResolvedKey,
     ) -> Result<()> {
-        let key: [u8; 32] = public_key
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("eddsa-jcs-2022 proof verification failed: the key is not 32 bytes"))?;
-        VerifyingKey::from_bytes(&key)
-            .and_then(|key| key.verify_strict(&self.hash_data, &self.signature))
-            .map_err(|e| anyhow::anyhow!("eddsa-jcs-2022 proof verification failed: {e}"))
+        let name = self.suite.name();
+        if key.key_type != self.suite.key_type() {
+            anyhow::bail!(
+                "{name} proof verification failed: {} is not an {:?} key",
+                self.verification_method,
+                self.suite.key_type()
+            );
+        }
+        match self.suite {
+            JcsSuite::EddsaJcs2022 => {
+                let public: [u8; 32] = key
+                    .public_key_bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("{name} proof verification failed: the key is not 32 bytes"))?;
+                let signature = Signature::from_slice(&self.signature)
+                    .map_err(|e| anyhow::anyhow!("proofValue is not an Ed25519 signature: {e}"))?;
+                VerifyingKey::from_bytes(&public)
+                    .and_then(|public| public.verify_strict(&self.hash_data, &signature))
+                    .map_err(|e| anyhow::anyhow!("{name} proof verification failed: {e}"))
+            }
+            JcsSuite::MlDsa87Jcs2024 => CryptoSuite::MlDsa87Jcs2024
+                .verify(&key.public_key_bytes, &self.hash_data, &self.signature)
+                .map_err(|e| anyhow::anyhow!("{name} proof verification failed: {e}")),
+        }
     }
+}
+
+/// Attach an `mldsa87-jcs-2024` proof to `config` over `document`, the way the
+/// trust agent builds one: `config` is every proof member but `proofValue`.
+#[cfg(test)]
+pub(crate) async fn ml_dsa_87_jcs_proof(
+    document: &Value,
+    mut config: Value,
+    key: &dyn crate::vta::control_key::SignerKeyProvider,
+) -> Value {
+    let suite = JcsSuite::MlDsa87Jcs2024;
+    let jcs = |value: &Value| serde_json_canonicalizer::to_string(value).expect("canonical JSON");
+    let mut hash_data = suite.digest(jcs(&config).as_bytes());
+    hash_data.extend_from_slice(&suite.digest(jcs(document).as_bytes()));
+    let signature = key
+        .sign(&hash_data)
+        .await
+        .expect("ML-DSA-87 signs");
+    config["proofValue"] = Value::String(multibase::encode(multibase::Base::Base58Btc, signature));
+    config
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    use crate::vta::control_key::ControlKey;
+
+    fn ml_dsa_87_key(seed: u8) -> ControlKey {
+        ControlKey::ml_dsa_87_from_seeds([seed; 32], [seed.wrapping_add(1); 32])
+    }
+
+    fn credential() -> Value {
+        json!({
+            "@context": ["https://www.w3.org/ns/credentials/v2"],
+            "type": ["VerifiableCredential"],
+            "issuer": "did:webvh:QmScid:vta.example",
+            "credentialSubject": { "id": "did:key:zAgent" },
+        })
+    }
+
+    fn ml_dsa_87_config() -> Value {
+        json!({
+            "@context": ["https://www.w3.org/ns/credentials/v2"],
+            "type": "DataIntegrityProof",
+            "cryptosuite": "mldsa87-jcs-2024",
+            "created": "2026-01-01T00:00:00Z",
+            "verificationMethod": "did:webvh:QmScid:vta.example#key-0",
+            "proofPurpose": "assertionMethod",
+            "challenge": "nonce-1",
+            "domain": "verifier.example",
+        })
+    }
+
+    #[tokio::test]
+    async fn an_ml_dsa_87_proof_verifies_under_its_key_with_every_member_it_carries() {
+        let key = ml_dsa_87_key(11);
+        let proof = ml_dsa_87_jcs_proof(&credential(), ml_dsa_87_config(), &key).await;
+        verify_jcs_proof_with_key(&credential(), &proof, &key.public_key_multibase()).expect("verifies");
+    }
+
+    #[tokio::test]
+    async fn an_ml_dsa_87_proof_over_another_document_or_from_another_key_is_refused() {
+        let key = ml_dsa_87_key(11);
+        let proof = ml_dsa_87_jcs_proof(&credential(), ml_dsa_87_config(), &key).await;
+
+        let mut altered = credential();
+        altered["credentialSubject"]["id"] = json!("did:key:zSomeoneElse");
+        let err = verify_jcs_proof_with_key(&altered, &proof, &key.public_key_multibase())
+            .expect_err("a changed document does not verify");
+        assert!(
+            err.to_string()
+                .contains("mldsa87-jcs-2024 proof verification failed"),
+            "{err}"
+        );
+
+        let forger = ml_dsa_87_key(12);
+        let forged = ml_dsa_87_jcs_proof(&credential(), ml_dsa_87_config(), &forger).await;
+        verify_jcs_proof_with_key(&credential(), &forged, &key.public_key_multibase())
+            .expect_err("a proof from another ML-DSA-87 key does not verify");
+
+        let mut rebound = proof.clone();
+        rebound["challenge"] = json!("nonce-2");
+        verify_jcs_proof_with_key(&credential(), &rebound, &key.public_key_multibase())
+            .expect_err("a proof moved to another challenge does not verify");
+    }
+
+    /// Each suite is checked only under its own key type, so a proof cannot be
+    /// passed off under a key its suite does not name.
+    #[tokio::test]
+    async fn a_suite_is_checked_only_under_its_own_key_type() {
+        let ml_dsa = ml_dsa_87_key(11);
+        let ed25519 = ControlKey::from_seed([5u8; 32]);
+        let ed25519_key = crate::vta::control_key::SignerKeyProvider::did(&ed25519)
+            .strip_prefix("did:key:")
+            .expect("a did:key")
+            .to_string();
+
+        let ml_dsa_proof = ml_dsa_87_jcs_proof(&credential(), ml_dsa_87_config(), &ml_dsa).await;
+        let err = verify_jcs_proof_with_key(&credential(), &ml_dsa_proof, &ed25519_key)
+            .expect_err("an ML-DSA-87 proof under an Ed25519 key");
+        assert!(
+            err.to_string()
+                .contains("is not an MlDsa87 key"),
+            "{err}"
+        );
+
+        let mut claimed = ml_dsa_proof.clone();
+        claimed["cryptosuite"] = json!("eddsa-jcs-2022");
+        verify_jcs_proof_with_key(&credential(), &claimed, &ml_dsa.public_key_multibase())
+            .expect_err("an ML-DSA-87 signature relabelled eddsa-jcs-2022");
+
+        let mut relabelled = ml_dsa_proof.clone();
+        relabelled["cryptosuite"] = json!("mldsa44-jcs-2024");
+        let err = verify_jcs_proof_with_key(&credential(), &relabelled, &ml_dsa.public_key_multibase())
+            .expect_err("a suite this module does not verify");
+        assert!(
+            err.to_string()
+                .contains("mldsa44-jcs-2024"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_ml_dsa_87_proof_value_must_be_base58btc() {
+        let key = ml_dsa_87_key(11);
+        let mut proof = ml_dsa_87_jcs_proof(&credential(), ml_dsa_87_config(), &key).await;
+        let (_, signature) = multibase::decode(
+            proof["proofValue"]
+                .as_str()
+                .expect("a proofValue"),
+        )
+        .expect("multibase");
+        proof["proofValue"] = json!(multibase::encode(multibase::Base::Base64Url, signature));
+        let err = verify_jcs_proof_with_key(&credential(), &proof, &key.public_key_multibase())
+            .expect_err("base64url is not the suite's encoding");
+        assert!(
+            err.to_string()
+                .contains("base58btc"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_multibase_ml_dsa_87_key_is_extracted() {
+        let key = ml_dsa_87_key(11);
+        let method = json!({ "id": "did:webvh:x#key-0", "publicKeyMultibase": key.public_key_multibase() });
+        let resolved = public_key_from_method(&method, "did:webvh:x#key-0").expect("key extracted");
+        assert_eq!(resolved.key_type, KeyType::MlDsa87);
+        assert_eq!(
+            resolved
+                .public_key_bytes
+                .len(),
+            ML_DSA_87_PUBLIC_KEY_LEN
+        );
+    }
 
     #[test]
     fn a_multibase_ed25519_key_is_extracted() {

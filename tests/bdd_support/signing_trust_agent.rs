@@ -8,7 +8,10 @@
 //! Stopping it leaves the gateway with an agent it cannot reach. It can also
 //! hold an ML-DSA-87 token key, named as a verification method of a
 //! `did:webvh` the way a trust agent names such keys, and signing
-//! `keys/sign-jws` with `alg: ML-DSA-87`.
+//! `keys/sign-jws` with `alg: ML-DSA-87`. Started with an ML-DSA-87 context,
+//! that `did:webvh` is real: the context signs as it, the mock serves its log,
+//! and `keys/sign-document/0.3` signs `mldsa87-jcs-2024` with the key, while
+//! the trust agent's own DID stays the `did:key` of its Ed25519 key.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,7 +24,7 @@ use axum::{Json, Router};
 use base64::Engine;
 use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
@@ -40,6 +43,55 @@ struct MlDsaTokenKey {
     key_id: String,
     seed: [u8; 32],
     public: Vec<u8>,
+    /// The context's `did:webvh` and its log, when the context signs as it.
+    context: Option<MlDsaContext>,
+}
+
+#[derive(Debug)]
+struct MlDsaContext {
+    did: String,
+    log: String,
+    /// Sign the context's documents with another ML-DSA-87 key.
+    forge: AtomicBool,
+}
+
+fn ml_dsa_87_multibase(public: &[u8]) -> String {
+    let mut multicodec = vec![0x92, 0x24];
+    multicodec.extend_from_slice(public);
+    multibase::encode(multibase::Base::Base58Btc, &multicodec)
+}
+
+fn mldsa87_jcs_hash(
+    config: &Value,
+    document: &Value,
+) -> Vec<u8> {
+    let mut hash = Sha512::digest(jcs(config).as_bytes()).to_vec();
+    hash.extend(Sha512::digest(jcs(document).as_bytes()));
+    hash
+}
+
+/// The proof configuration `keys/sign-document` builds for `request`, in `cryptosuite`.
+fn proof_config(
+    cryptosuite: &str,
+    verification_method: String,
+    request: &Value,
+) -> Value {
+    let mut proof = json!({
+        "type": "DataIntegrityProof",
+        "cryptosuite": cryptosuite,
+        "created": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "verificationMethod": verification_method,
+        "proofPurpose": request["proofPurpose"].as_str().unwrap_or("assertionMethod"),
+    });
+    if let Some(context) = request["document"].get("@context") {
+        proof["@context"] = context.clone();
+    }
+    for member in ["challenge", "domain"] {
+        if let Some(value) = request[member].as_str() {
+            proof[member] = json!(value);
+        }
+    }
+    proof
 }
 
 impl MlDsaTokenKey {
@@ -47,12 +99,33 @@ impl MlDsaTokenKey {
         &self,
         context_id: &str,
     ) -> Value {
-        let mut multicodec = vec![0x92, 0x24];
-        multicodec.extend_from_slice(&self.public);
         json!({
             "keyId": self.key_id, "keyType": "mldsa87", "status": "active",
-            "publicKey": multibase::encode(multibase::Base::Base58Btc, &multicodec), "contextId": context_id,
+            "publicKey": ml_dsa_87_multibase(&self.public), "contextId": context_id,
         })
+    }
+
+    /// `keys/sign-document/0.3` as the context's `did:webvh`.
+    fn sign_document(
+        &self,
+        context: &MlDsaContext,
+        request: &Value,
+    ) -> Value {
+        let mut document = request["document"].clone();
+        let mut proof = proof_config("mldsa87-jcs-2024", self.key_id.clone(), request);
+        let seed = if context
+            .forge
+            .load(Ordering::SeqCst)
+        {
+            [42u8; 32]
+        } else {
+            self.seed
+        };
+        let signature = affinidi_crypto::ml_dsa::sign_ml_dsa_87(&seed, &mldsa87_jcs_hash(&proof, &document))
+            .expect("ML-DSA-87 sign");
+        proof["proofValue"] = json!(multibase::encode(multibase::Base::Base58Btc, signature));
+        document["proof"] = proof.clone();
+        json!({ "document": document, "proof": proof, "keyId": self.key_id, "signerDid": context.did })
     }
 
     fn sign_jws(
@@ -77,6 +150,21 @@ impl MlDsaTokenKey {
 impl Agent {
     fn did(&self) -> String {
         format!("did:key:{}", self.public_multibase)
+    }
+
+    fn ml_dsa_context(&self) -> Option<(&MlDsaTokenKey, &MlDsaContext)> {
+        self.ml_dsa_token_key
+            .as_ref()
+            .and_then(|key| {
+                key.context
+                    .as_ref()
+                    .map(|context| (key, context))
+            })
+    }
+
+    fn context_did(&self) -> String {
+        self.ml_dsa_context()
+            .map_or_else(|| self.did(), |(_, context)| context.did.clone())
     }
 
     fn verification_method(&self) -> String {
@@ -174,27 +262,22 @@ fn sign_document(
     request: &Value,
 ) -> Value {
     let mut document = request["document"].clone();
-    let mut proof = json!({
-        "type": "DataIntegrityProof",
-        "cryptosuite": "eddsa-jcs-2022",
-        "created": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        "verificationMethod": agent.verification_method(),
-        "proofPurpose": request["proofPurpose"].as_str().unwrap_or("assertionMethod"),
-    });
-    if let Some(context) = document.get("@context") {
-        proof["@context"] = context.clone();
-    }
-    for member in ["challenge", "domain"] {
-        if let Some(value) = request[member].as_str() {
-            proof[member] = json!(value);
-        }
-    }
+    let mut proof = proof_config("eddsa-jcs-2022", agent.verification_method(), request);
     let signature = agent
         .signing
         .sign(&eddsa_jcs_hash(&proof, &document));
     proof["proofValue"] = json!(multibase::encode(multibase::Base::Base58Btc, signature.to_bytes()));
     document["proof"] = proof.clone();
     json!({ "document": document, "proof": proof, "keyId": agent.key_id, "signerDid": agent.did() })
+}
+
+/// How a trust agent refuses a request it cannot serve.
+fn refusal(code: &str) -> axum::response::Response {
+    let refusal = json!({
+        "type": "https://trusttasks.org/spec/trust-task-error/0.5",
+        "payload": { "code": code, "message": code },
+    });
+    (StatusCode::UNPROCESSABLE_ENTITY, Json(refusal)).into_response()
 }
 
 /// How a release that serves `keys/list/0.1` only refuses a newer version.
@@ -241,7 +324,15 @@ async fn trust_tasks(
         }));
     }
     if task.contains("contexts/get") {
-        return answer(json!({ "id": agent.context_id, "did": agent.did() }));
+        return answer(json!({ "id": agent.context_id, "did": agent.context_did() }));
+    }
+    if let Some((_, context)) = agent.ml_dsa_context() {
+        if task.contains("dids/list") {
+            return answer(json!({ "dids": [{ "did": context.did, "contextId": agent.context_id }] }));
+        }
+        if task.contains("webvh/dids/get") {
+            return answer(json!({ "log": context.log, "record": { "logEntryCount": 1 } }));
+        }
     }
     if task.contains("keys/list") {
         if agent
@@ -269,6 +360,14 @@ async fn trust_tasks(
         }
         if task.contains("keys/sign-jws") {
             return answer(key.sign_jws(request));
+        }
+        if let Some(context) = &key.context
+            && task.contains("keys/sign-document")
+        {
+            if !task.ends_with("/0.3") {
+                return refusal("keys/sign-document:keyTypeUnsupported");
+            }
+            return answer(key.sign_document(context, request));
         }
     }
     if task.contains("keys/show") && request["keyId"] == agent.key_id {
@@ -308,6 +407,64 @@ impl SigningTrustAgent {
             key_id: format!("{did}#key-0"),
             seed,
             public,
+            context: None,
+        };
+        Self::spawn(context_id, &format!("{context_id}-ed25519"), Some(key)).await
+    }
+
+    /// An agent whose context signs as a real `did:webvh` listing an ML-DSA-87
+    /// key, under `assertionMethod` and `authentication`; [`Self::key_id`]
+    /// names that key, `#key-0` of the DID.
+    pub async fn start_with_ml_dsa_87_context(context_id: &str) -> Self {
+        use didwebvh_rs::prelude::{CreateDIDConfig, KeyType, Parameters, create_did, generate_did_key};
+        let mut seed = [0u8; 32];
+        seed.copy_from_slice(
+            &uuid::Uuid::new_v4()
+                .as_bytes()
+                .repeat(2),
+        );
+        let public = affinidi_crypto::ml_dsa::generate_ml_dsa_87(Some(&seed))
+            .public_bytes
+            .clone();
+        let (_, update_key) = generate_did_key(KeyType::Ed25519).expect("an update key");
+        let document = json!({
+            "@context": ["https://www.w3.org/ns/did/v1", "https://www.w3.org/ns/cid/v1"],
+            "id": "{DID}",
+            "verificationMethod": [{
+                "id": "{DID}#key-0", "type": "Multikey", "controller": "{DID}",
+                "publicKeyMultibase": ml_dsa_87_multibase(&public),
+            }],
+            "authentication": ["{DID}#key-0"],
+            "assertionMethod": ["{DID}#key-0"],
+        });
+        let created = create_did(
+            CreateDIDConfig::builder()
+                .address(format!("https://trust-agent.example.com/{context_id}"))
+                .authorization_key(update_key.clone())
+                .did_document(document)
+                .parameters(Parameters {
+                    update_keys: Some(Arc::new(vec![didwebvh_rs::Multibase::new(
+                        update_key
+                            .get_public_keymultibase()
+                            .expect("a multibase key"),
+                    )])),
+                    ..Default::default()
+                })
+                .build()
+                .expect("a did:webvh create config"),
+        )
+        .await
+        .expect("create the context did:webvh");
+        let did = created.did().to_string();
+        let key = MlDsaTokenKey {
+            key_id: format!("{did}#key-0"),
+            seed,
+            public,
+            context: Some(MlDsaContext {
+                log: serde_json::to_string(created.log_entry()).expect("a log entry"),
+                did,
+                forge: AtomicBool::new(false),
+            }),
         };
         Self::spawn(context_id, &format!("{context_id}-ed25519"), Some(key)).await
     }
@@ -402,14 +559,38 @@ impl SigningTrustAgent {
         affinidi_crypto::ml_dsa::verify_ml_dsa_87(self.ml_dsa_87_public_key(), input.as_bytes(), &signature).is_ok()
     }
 
-    /// The DID the context signs as: the `did:key` of the key it holds.
+    /// The DID the context signs as: the `did:key` of its Ed25519 key, or its
+    /// ML-DSA-87 `did:webvh`.
     pub fn context_did(&self) -> String {
+        self.agent.context_did()
+    }
+
+    /// The trust agent's own DID, which signs its answers.
+    pub fn vta_did(&self) -> String {
         self.agent.did()
     }
 
+    /// Sign the ML-DSA-87 context's documents with another key from now on.
+    pub fn forge_ml_dsa_87_proofs(&self) {
+        self.agent
+            .ml_dsa_context()
+            .expect("an ML-DSA-87 context")
+            .1
+            .forge
+            .store(true, Ordering::SeqCst);
+    }
+
+    /// The method the context's documents are proved with.
     pub fn verification_method(&self) -> String {
         self.agent
-            .verification_method()
+            .ml_dsa_context()
+            .map_or_else(
+                || {
+                    self.agent
+                        .verification_method()
+                },
+                |(key, _)| key.key_id.clone(),
+            )
     }
 
     /// The public key as the `x` of an Ed25519 JWK.
@@ -447,8 +628,9 @@ impl SigningTrustAgent {
             .is_ok()
     }
 
-    /// Whether a document carries an `eddsa-jcs-2022` proof made by this
-    /// agent's key over exactly its content.
+    /// Whether a document carries an `eddsa-jcs-2022` proof, or an
+    /// `mldsa87-jcs-2024` one for an ML-DSA-87 context, made by the context's
+    /// key over exactly its content.
     pub fn proved_document(
         &self,
         document: &Value,
@@ -462,9 +644,6 @@ impl SigningTrustAgent {
         else {
             return false;
         };
-        let Ok(signature) = ed25519_dalek::Signature::from_slice(&signature) else {
-            return false;
-        };
         let mut unsecured = document.clone();
         unsecured
             .as_object_mut()
@@ -473,6 +652,18 @@ impl SigningTrustAgent {
         config
             .as_object_mut()
             .map(|members| members.remove("proofValue"));
+        if let Some((key, _)) = self.agent.ml_dsa_context() {
+            return proof["cryptosuite"] == "mldsa87-jcs-2024"
+                && affinidi_crypto::ml_dsa::verify_ml_dsa_87(
+                    &key.public,
+                    &mldsa87_jcs_hash(&config, &unsecured),
+                    &signature,
+                )
+                .is_ok();
+        }
+        let Ok(signature) = ed25519_dalek::Signature::from_slice(&signature) else {
+            return false;
+        };
         self.verifying_key()
             .verify(&eddsa_jcs_hash(&config, &unsecured), &signature)
             .is_ok()
