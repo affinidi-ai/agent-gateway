@@ -144,7 +144,7 @@ caller context the gateway and surface policies get:
 | `input.mcp.protocol_version`, `client_capabilities`, `client_info` | Set for a modern (`2026-07-28`) request only. |
 | `input.jwt` | The claims of the bearer token in the request's `Authorization` header, absent without one; on Fabric receive, of the header the sending gateway forwarded. The gateway decodes these claims without verifying the token. A tool policy that reads `input.jwt` belongs only on a closed Access Point whose Caller Context methods are all JWT Bearer reading the `Authorization` header with the `Bearer` scheme. |
 | `input.channel` | The surface's `name`, `id` (the surface id) and `protocol` (`mcp`). |
-| `input.request` | `source_ip` (`fabric` on Fabric receive), `method` and `path`. |
+| `input.request` | `source_ip`, `method` and `path`. `source_ip` is the caller's address: the TCP peer, or the `X-Forwarded-For` address only when the peer is in `client_ip.trusted_proxies` ([`gateway.json`](CONFIGURATION_REFERENCE.md#gatewayjson)); `fabric` on Fabric receive. |
 
 The input has no `source_auth`, `agent`, `extension_identity` or `trust_check_results`.
 
@@ -1074,9 +1074,10 @@ response policy whole is checked whole. On an HTTP Target, directly, over Fabric
 response custom metadata is added, and before the gateway adds a payment receipt. On a `tools/list` answer the
 policy sees the list after MCP tool gating has removed the tools the caller may not see,
 directly and over Fabric, on every Target kind. Responses the gateway makes itself are not
-checked, nor is the public agent card, nor an empty answer from a Legacy SSE session (the answer
-to a notification), nor the empty `202` a peer gateway sends back to a surface with a
-`fabric://` Target for a notification. A direct request for a well-known card path is always
+checked (the `202` it gives a notification or client answer a Legacy SSE-only Target refused
+among them), nor is the public agent card, nor the empty `202` a peer gateway sends back to a
+surface with a `fabric://` Target for a notification. The empty `202` an HTTP Target gives a
+forwarded MCP notification or client answer is its answer, and is checked. A direct request for a well-known card path is always
 answered with the card the gateway builds; over Fabric only a `GET` or `HEAD` of a well-known
 card path (the path without its query), or a `GET` of the surface's configured card location
 that is sent to the card URL, skips the policy. Any other method to a card path, and a
@@ -1095,7 +1096,9 @@ them, as error answers (`input.response.is_error`, true for a status of `400` or
 JSON body with a non-null `error`, such as a JSON-RPC error sent with `200`, on every path), so
 a policy that denies by default refuses them with its own `403`. Such a policy should allow the answers its callers need, for example by
 `input.response.status_code`, to keep a peer's payment challenge (`402`), its retry hint
-(`429`) or a payment it holds for review (a `202` that carries a body). A refusal by the sending surface does not void a payment the receiving surface already
+(`429`) or a payment it holds for review (a `202` that carries a body), and on an MCP surface the
+empty `202` an MCP server gives a forwarded notification or client answer (`status_code` `202`,
+`body` `null`), without which an MCP client's handshake fails. A refusal by the sending surface does not void a payment the receiving surface already
 captured for the answer. A denied answer is refused with `403 response_policy_denied`,
 or, on an MCP Proxy Target, with a JSON-RPC `-32000` error that carries the deny reason. A
 denied modern MCP result ends its stream when the Target answered with an event stream, and is
@@ -1108,6 +1111,15 @@ set only when a presentation from one of the peer's connection issuers carried i
 written for direct callers may refuse Fabric callers. The decision is recorded with flow
 `fabric` and `via_fabric: true`, as every policy decision made on a request received over
 Fabric is.
+
+The gateway does not decompress, so a Target whose answer a response policy reads is asked for
+an uncompressed one, `Accept-Encoding: identity` in place of the caller's value, on an Access
+Point and on a Transit Point. An answer compressed all the same is refused with `502`
+(`Upstream response is compressed` on an Access Point) rather than passed on unchecked. Without a
+response policy the caller's `Accept-Encoding` is kept only when nothing else reads the answer:
+MCP surfaces, A2A streaming methods, agent cards, a Target bound by consent, extension inspection
+on an Access Point and Fabric receive, for example, ask for `identity` too (see
+[`PROTOCOLS.md`](PROTOCOLS.md)).
 
 A Transit Point's response policy gets `input.transit`, `input.extension_identity` while the
 managed agent has an identity, and `input.source_auth` when the Transit Point authenticated a

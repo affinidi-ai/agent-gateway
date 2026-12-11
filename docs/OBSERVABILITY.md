@@ -1365,8 +1365,8 @@ the `owner`'s, one account for every caller, or the caller's own.
   the caller chooses it, so it is kept without control characters and cut to 128 characters.
 - `outcome` `forwarded`: the call was sent with the grant and the vendor answered with this
   status; `status_class` is its class, `2xx` to `5xx`. The record is written when the vendor's
-  status arrives, so it stands even if the gateway then refuses the answer (an MCP answer
-  compressed although none was accepted, or a body that times out, is too large or cannot be
+  status arrives, so it stands even if the gateway then refuses the answer (an answer
+  compressed although none was accepted, on an MCP Transit Point or one with a response policy, or a body that times out, is too large or cannot be
   read) and the caller is answered with an error: the vendor has acted on the call. A call the
   vendor rejected for its token and the gateway retried with a refreshed one is one record,
   carrying the retry's answer. Each send is also logged as `token_injected`. A call that got no answer from the vendor at all records no `connector_call`.

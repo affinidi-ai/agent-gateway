@@ -556,7 +556,10 @@ limit on `/api/saml/login` is off by default: set `login_throttle.enabled` to `t
 `Retry-After` past that. With SAML sign-in, signing out leaves the identity provider session
 in place ([`saml.json`](CONFIGURATION_REFERENCE.md#samljson)).
 
-The SAML, OIDC and CLI login limits count by client IP, taken from the TCP connection.
+The SAML, OIDC and CLI login limits count by client IP, taken from the TCP connection. An MCP
+tool policy's `input.request.source_ip`, the source address of connection metrics and of an agent
+card fetch, and the `subscriptions/listen` limit of a caller without an identity use the same
+client IP.
 `X-Forwarded-For` is only read when the connection comes from an address in
 `client_ip.trusted_proxies` (`gateway.json`), and then from the right, skipping trusted hops.
 Every listed proxy must append the address it saw to `X-Forwarded-For`, or overwrite the
