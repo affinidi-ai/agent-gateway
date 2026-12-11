@@ -35,19 +35,20 @@ pub(crate) async fn create_webvh_did(
     did_document: serde_json::Value,
     base_url: &str,
 ) -> Result<WebVhCreateResult> {
-    create_webvh_did_committing(ed25519_private_jwk, did_document, base_url, None).await
+    let auth_signer = crate::vta::local::VtaDiSigner::from_jwk(ed25519_private_jwk)
+        .map_err(|e| anyhow::anyhow!("Failed to build the signing key: {}", e.log_detail()))?;
+    create_webvh_did_committing(auth_signer, did_document, base_url, None).await
 }
 
 /// [`create_webvh_did`], with the birth entry committing `next_key_hash` as
-/// its `nextKeyHashes` when given, which turns on key pre-rotation.
+/// its `nextKeyHashes` when given, which turns on key pre-rotation. The birth
+/// entry is signed by `auth_signer`, an Ed25519 key.
 pub(crate) async fn create_webvh_did_committing(
-    ed25519_private_jwk: &serde_json::Value,
+    auth_signer: crate::vta::local::VtaDiSigner,
     did_document: serde_json::Value,
     base_url: &str,
     next_key_hash: Option<String>,
 ) -> Result<WebVhCreateResult> {
-    let auth_signer = crate::vta::local::VtaDiSigner::from_jwk(ed25519_private_jwk)
-        .map_err(|e| anyhow::anyhow!("Failed to build the signing key: {}", e.log_detail()))?;
     let multibase_pubkey = auth_signer
         .public_multibase()
         .to_string();

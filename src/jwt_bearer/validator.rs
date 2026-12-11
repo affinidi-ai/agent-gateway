@@ -114,6 +114,15 @@ impl JwtBearerVerifier {
             JwksSource::Static { jwks } => crate::jwt_bearer::jwks::get_static_key(jwks, &kid)?,
         };
 
+        // A save refuses an empty list; one stored before that rule skips the
+        // audience check, so a token minted for another service of the same
+        // issuer is accepted.
+        if audience_claim.is_aud() && audiences.is_empty() {
+            warn!(
+                strategy_id = %strategy.id,
+                "No audience allow-list configured: a token minted for another service of the same issuer will be accepted"
+            );
+        }
         let claims = match classical {
             Some(classical) => verify_with_jsonwebtoken(token, &classical, &jwk, strategy, audiences, audience_claim)?,
             None => verify_ml_dsa_87(token, &header, &jwk, &strategy.expected_issuer, audiences, audience_claim)?,
@@ -178,16 +187,7 @@ fn verify_with_jsonwebtoken(
 
     let mut required_spec_claims = vec!["iss", "exp"];
 
-    // A save refuses an empty list; one stored before that rule skips the
-    // audience check, so a token minted for another service of the same
-    // issuer is accepted.
-    if !audience_claim.is_aud() {
-        validation.validate_aud = false;
-    } else if audiences.is_empty() {
-        warn!(
-            strategy_id = %strategy.id,
-            "No audience allow-list configured: a token minted for another service of the same issuer will be accepted"
-        );
+    if !audience_claim.is_aud() || audiences.is_empty() {
         validation.validate_aud = false;
     } else {
         validation.set_audience(audiences);

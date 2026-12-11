@@ -89,6 +89,12 @@ changes:
         that do not verify mldsa87-jcs-2024 or ML-DSA-87 tokens, cannot verify what a new
         gateway signs; set did.signing_key_algorithm to ed25519 to stay classical.
   changed:
+    - timestamp: '2026-12-11T21:20:00Z'
+      title: Record the from and to key algorithms of a control key rotation
+      description: >-
+        The trust_agent_control_key_rotated security record now carries
+        previous_control_key_algorithm and control_key_algorithm, so a rotation that moves an
+        ML-DSA-87 control key back to Ed25519 is visible in the audit log.
     - timestamp: '2026-12-10T09:44:18Z'
       title: Validate remote did:webvh logs with didwebvh-rs 0.9
       description: >-
@@ -173,6 +179,12 @@ changes:
         through keys/create/0.3 and an ML-DSA-87 key signs tokens through keys/sign-jws/0.3, as
         it already signed credentials through keys/sign-document/0.3. Ed25519 keys keep the 0.1
         versions, so released trust agents keep working.
+    - timestamp: '2026-12-11T21:10:00Z'
+      title: Warn about a missing audience allow-list for ML-DSA-87 tokens too
+      description: >-
+        A JWT bearer strategy stored without an audience allow-list logged a warning for
+        classical tokens but not for ML-DSA-87 ones, which are accepted the same way. The
+        warning is now logged for both.
   removed: []
   security:
     - timestamp: '2026-12-10T22:00:00Z'
@@ -233,4 +245,11 @@ changes:
         signer's key, such as a trust agent's, could sign as another signer's DID or as the
         gateway. It now verifies only under the keys of the issuer it claims and is refused
         with invalid_grant otherwise. Tokens already issued keep verifying.
+    - timestamp: '2026-12-11T21:10:00Z'
+      title: Keep fresh key seeds and did:webvh update key seeds in zeroized memory
+      description: >-
+        New control key, ML-DSA-87 and did:webvh update key seeds were drawn into a plain
+        array before they were wrapped, and the update key that signs a did:webvh log entry
+        went through a JSON private key. Seeds are now filled in place in zeroizing memory,
+        and the log signer is built from the seed directly, so no unwiped copy is left behind.
   breaking: []

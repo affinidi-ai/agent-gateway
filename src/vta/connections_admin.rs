@@ -2115,6 +2115,8 @@ pub async fn rotate_control_key(
                         .clone(),
                 ),
                 current: Some(report.control_did.clone()),
+                previous_algorithm: Some(report.previous_algorithm),
+                algorithm: Some(report.algorithm),
             },
         ),
         Err(crate::vta::control_key_live::RotateNowError::Failed(_)) => security_records::control_key_rotated(
@@ -2235,17 +2237,20 @@ pub async fn rotate_connection_control_key(
         )
             .into_response();
     };
-    if let Err(e) = rotator
+    let algorithms = match rotator
         .start(&id, Some(&user_id), algorithm)
         .await
     {
-        if matches!(e, crate::vta::connection_key_rotation::StartError::InProgress(_)) {
-            let driver = Arc::clone(&rotator);
-            let driven_id = id.clone();
-            tokio::spawn(async move { driver.drive(&driven_id).await });
+        Ok(algorithms) => algorithms,
+        Err(e) => {
+            if matches!(e, crate::vta::connection_key_rotation::StartError::InProgress(_)) {
+                let driver = Arc::clone(&rotator);
+                let driven_id = id.clone();
+                tokio::spawn(async move { driver.drive(&driven_id).await });
+            }
+            return rotation_start_refusal(e);
         }
-        return rotation_start_refusal(e);
-    }
+    };
     let driver = Arc::clone(&rotator);
     let driven_id = id.clone();
     let actor = security_records::actor();
@@ -2253,6 +2258,8 @@ pub async fn rotate_connection_control_key(
     let dids = security_records::ControlDids {
         previous: None,
         current: loaded.control_did,
+        previous_algorithm: Some(algorithms.previous),
+        algorithm: Some(algorithms.next),
     };
     let recorded = (actor.clone(), tenant_id.clone(), dids.clone());
     let mut task = tokio::spawn(async move {
@@ -2342,6 +2349,8 @@ pub async fn cancel_connection_control_key_rotation(
                 security_records::ControlDids {
                     previous: None,
                     current: loaded.control_did,
+                    previous_algorithm: None,
+                    algorithm: None,
                 },
             );
             (StatusCode::OK, Json(view)).into_response()

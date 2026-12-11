@@ -1653,7 +1653,7 @@ impl VCIssuer {
         let next = update_keys::fresh_seed();
         update_keys::store_seed(storage_path, &next).await?;
         let result = create_webvh_did_committing(
-            &update_keys::private_jwk(&birth),
+            update_keys::signer(&birth)?,
             did_doc_value,
             &base_url,
             Some(update_keys::commitment(&next)?),

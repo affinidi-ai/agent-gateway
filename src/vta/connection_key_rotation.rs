@@ -93,6 +93,13 @@ pub struct RotationView {
     pub last_error: Option<String>,
 }
 
+/// The algorithm of the key a rotation replaces and of the key it mints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RotationAlgorithms {
+    pub previous: ControlKeyAlgorithm,
+    pub next: ControlKeyAlgorithm,
+}
+
 pub fn view_of(connection: &VtaConnection) -> RotationView {
     let state = &connection.control_key_state;
     let rotation = state.rotation.as_ref();
@@ -358,7 +365,7 @@ impl ConnectionKeyRotator {
         id: &str,
         user: Option<&str>,
         algorithm: Option<ControlKeyAlgorithm>,
-    ) -> Result<RotationView, StartError> {
+    ) -> Result<RotationAlgorithms, StartError> {
         let _running = Running::begin(&self.running, id).ok_or(StartError::Busy)?;
         let mut connection = self
             .load(id)
@@ -389,7 +396,11 @@ impl ConnectionKeyRotator {
             .plain_key(&key_ref)
             .await
             .map_err(StartError::Failed)?;
-        let algorithm = algorithm.unwrap_or_else(|| current.algorithm());
+        let algorithms = RotationAlgorithms {
+            previous: current.algorithm(),
+            next: algorithm.unwrap_or_else(|| current.algorithm()),
+        };
+        let algorithm = algorithms.next;
 
         let webvh = connection
             .control_did
@@ -491,7 +502,7 @@ impl ConnectionKeyRotator {
             user_id = user.unwrap_or(""),
             "started rotating a connection's control key",
         );
-        Ok(view_of(&connection))
+        Ok(algorithms)
     }
 
     /// Carry a rotation through every remaining phase.
@@ -2083,10 +2094,18 @@ mod tests {
     #[tokio::test]
     async fn a_connection_rotates_to_the_algorithm_of_its_key_unless_another_is_asked_for() {
         let f = fixture(&["key-1", "key-2", "key-3"]).await;
-        f.rotator
+        let kept = f
+            .rotator
             .start(ID, None, None)
             .await
             .unwrap();
+        assert_eq!(
+            kept,
+            RotationAlgorithms {
+                previous: ControlKeyAlgorithm::Ed25519,
+                next: ControlKeyAlgorithm::Ed25519
+            }
+        );
         f.rotator
             .drive(ID)
             .await
@@ -2098,10 +2117,18 @@ mod tests {
             .unwrap();
         assert_eq!(second.algorithm(), ControlKeyAlgorithm::Ed25519);
 
-        f.rotator
+        let moved = f
+            .rotator
             .start(ID, None, Some(ControlKeyAlgorithm::MlDsa87))
             .await
             .unwrap();
+        assert_eq!(
+            moved,
+            RotationAlgorithms {
+                previous: ControlKeyAlgorithm::Ed25519,
+                next: ControlKeyAlgorithm::MlDsa87
+            }
+        );
         f.rotator
             .drive(ID)
             .await
@@ -2706,11 +2733,11 @@ mod tests {
     #[tokio::test]
     async fn the_view_never_carries_a_secret_reference() {
         let f = fixture(&["key-1", "key-2"]).await;
-        let view = f
-            .rotator
+        f.rotator
             .start(ID, None, Some(ControlKeyAlgorithm::MlDsa87))
             .await
             .unwrap();
+        let view = view_of(&f.record().await);
 
         let json = serde_json::to_string(&view).unwrap();
 
@@ -2739,11 +2766,11 @@ mod tests {
             .await
             .unwrap();
 
-        let view = f
-            .rotator
+        f.rotator
             .start(ID, None, Some(ControlKeyAlgorithm::MlDsa87))
             .await
             .expect("second rotation");
+        let view = view_of(&f.record().await);
         f.rotator
             .drive(ID)
             .await

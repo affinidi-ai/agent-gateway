@@ -25,11 +25,20 @@ const UPDATE_KEYS_FILE: &str = "update_keys";
 pub(crate) type Seed = Zeroizing<[u8; 32]>;
 
 pub(crate) fn fresh_seed() -> Seed {
-    Zeroizing::new(rand::random::<[u8; 32]>())
+    crate::vta::control_key::random_seed()
 }
 
-/// The update key with `seed` as a private JWK, which is what the `did:webvh`
-/// signer takes: a log is signed with `eddsa-jcs-2022`.
+/// The `did:webvh` log signer of the update key with `seed`: a log is signed
+/// with `eddsa-jcs-2022`. The seed goes straight into the signer's zeroizing
+/// buffer, never into a JSON value.
+pub(crate) fn signer(seed: &[u8; 32]) -> Result<crate::vta::local::VtaDiSigner> {
+    vta_signing::SigningSecret::ed25519_from_slice(seed)
+        .map(crate::vta::local::VtaDiSigner::from_secret)
+        .map_err(|e| anyhow::anyhow!("build the update key: {e}"))
+}
+
+/// The update key with `seed` as a private JWK.
+#[cfg(test)]
 pub(crate) fn private_jwk(seed: &[u8; 32]) -> Value {
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -147,8 +156,7 @@ impl NextEntryKeys {
     }
 
     pub(crate) fn signing_key(&self) -> Result<crate::vta::local::VtaDiSigner> {
-        crate::vta::local::VtaDiSigner::from_jwk(&private_jwk(&self.signer))
-            .map_err(|e| anyhow::anyhow!("build the update key: {}", e.log_detail()))
+        signer(&self.signer)
     }
 }
 
@@ -275,7 +283,7 @@ mod tests {
             "id": "did:webvh:{SCID}:example.com",
         });
         let created = crate::identity::didwebvh::create::create_webvh_did_committing(
-            &private_jwk(&fresh_seed()),
+            signer(&fresh_seed()).unwrap(),
             document,
             "https://example.com/",
             Some(commitment(&next).unwrap()),

@@ -216,10 +216,10 @@ async fn ensure_did_at(
         ControlKeyAlgorithm::Ed25519 => update_keys::fresh_seed(),
         ControlKeyAlgorithm::MlDsa87 => control_key.log_signing_seed(),
     };
-    let private_jwk = ed25519_jwk(&birth);
+    let signer = update_keys::signer(&birth).map_err(|e| VtaError::Config(format!("[vta] auth DID {e:#}")))?;
     let base_url = base_url_for_domain(domain);
     let created = crate::identity::didwebvh::create::create_webvh_did_committing(
-        &private_jwk,
+        signer,
         document,
         &base_url,
         Some(update_key_hash(&next)?),
@@ -245,6 +245,7 @@ async fn ensure_did_at(
     Ok(created.final_did)
 }
 
+#[cfg(test)]
 fn ed25519_jwk(seed: &[u8; 32]) -> Value {
     update_keys::private_jwk(seed)
 }

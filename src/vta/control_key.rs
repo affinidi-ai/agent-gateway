@@ -137,10 +137,21 @@ pub(crate) fn push_hex(
     }
 }
 
+/// A fresh 32-byte seed from the CSPRNG, filled in place so no copy outlives it.
+pub(crate) fn random_seed() -> Zeroizing<[u8; 32]> {
+    let mut seed = Zeroizing::new([0u8; 32]);
+    rand::fill(seed.as_mut_slice());
+    seed
+}
+
 impl ControlKey {
     /// Build an Ed25519 key from a 32-byte seed (the private scalar seed).
     pub fn from_seed(seed: [u8; 32]) -> Self {
-        let signing = SigningKey::from_bytes(&seed);
+        Self::ed25519_from(&Zeroizing::new(seed))
+    }
+
+    fn ed25519_from(seed: &[u8; 32]) -> Self {
+        let signing = SigningKey::from_bytes(seed);
         let mb = ed25519_multibase(&signing);
         let did = format!("did:key:{mb}");
         // A did:key names its verification method as `<did>#<multibase-key>`.
@@ -157,22 +168,28 @@ impl ControlKey {
     ///
     /// It has no identity until [`with_stable_did`](Self::with_stable_did)
     /// gives it one: an ML-DSA-87 `did:key` is too large to authenticate as.
+    #[cfg(test)]
     pub fn ml_dsa_87_from_seeds(
         seed: [u8; 32],
         update_seed: [u8; 32],
     ) -> Self {
-        let seed = Zeroizing::new(seed);
+        Self::ml_dsa_87_from(Zeroizing::new(seed), &Zeroizing::new(update_seed))
+    }
+
+    fn ml_dsa_87_from(
+        seed: Zeroizing<[u8; 32]>,
+        update_seed: &[u8; 32],
+    ) -> Self {
         let secret = affinidi_secrets_resolver::secrets::Secret::generate_ml_dsa_87(None, Some(&seed));
         let public_multibase = secret
             .get_public_keymultibase()
             .expect("an ML-DSA-87 key generated from a seed has a multikey encoding");
-        let update_seed = Zeroizing::new(update_seed);
         Self {
             material: Material::MlDsa87 {
                 seed,
                 secret: Box::new(secret),
                 public_multibase,
-                update: SigningKey::from_bytes(&update_seed),
+                update: SigningKey::from_bytes(update_seed),
             },
             did: String::new(),
             verification_method: String::new(),
@@ -184,19 +201,14 @@ impl ControlKey {
         // `rand` (rand_core 0.9) and `ed25519-dalek` (rand_core 0.6) disagree on
         // the `RngCore` version, so seed via raw random bytes rather than
         // `SigningKey::generate`.
-        let seed = Zeroizing::new(rand::random::<[u8; 32]>());
-        Self::from_seed(*seed)
+        Self::ed25519_from(&random_seed())
     }
 
     /// Generate a fresh random control key of `algorithm`.
     pub fn generate_for(algorithm: ControlKeyAlgorithm) -> Self {
         match algorithm {
             ControlKeyAlgorithm::Ed25519 => Self::generate(),
-            ControlKeyAlgorithm::MlDsa87 => {
-                let seed = Zeroizing::new(rand::random::<[u8; 32]>());
-                let update_seed = Zeroizing::new(rand::random::<[u8; 32]>());
-                Self::ml_dsa_87_from_seeds(*seed, *update_seed)
-            }
+            ControlKeyAlgorithm::MlDsa87 => Self::ml_dsa_87_from(random_seed(), &random_seed()),
         }
     }
 
@@ -214,13 +226,13 @@ impl ControlKey {
                 })?;
             let seed = Zeroizing::new(super::decode_hex_seed(seed)?);
             let update_seed = Zeroizing::new(super::decode_hex_seed(update_seed)?);
-            return Ok(Self::ml_dsa_87_from_seeds(*seed, *update_seed));
+            return Ok(Self::ml_dsa_87_from(seed, &update_seed));
         }
         if value.contains(':') {
             return Err(VtaError::Config("[vta] the stored control key names an unknown algorithm".to_string()));
         }
         let seed = Zeroizing::new(super::decode_hex_seed(value)?);
-        Ok(Self::from_seed(*seed))
+        Ok(Self::ed25519_from(&seed))
     }
 
     /// The key as it is persisted at rest, with its algorithm: an Ed25519 key

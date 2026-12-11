@@ -38,7 +38,7 @@ impl std::fmt::Debug for MlDsa87Key {
 impl MlDsa87Key {
     /// A new key from a CSPRNG seed.
     pub fn generate() -> Self {
-        Self::from_seed(Zeroizing::new(rand::random::<[u8; 32]>()))
+        Self::from_seed(crate::vta::control_key::random_seed())
     }
 
     pub fn from_seed(seed: Zeroizing<[u8; 32]>) -> Self {

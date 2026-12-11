@@ -255,6 +255,8 @@ pub enum RotateNowError {
 pub struct Report {
     pub previous_control_did: String,
     pub control_did: String,
+    pub previous_algorithm: ControlKeyAlgorithm,
+    pub algorithm: ControlKeyAlgorithm,
     pub rotated_at: DateTime<Utc>,
     pub next_rotation_at: Option<DateTime<Utc>>,
 }
@@ -333,6 +335,9 @@ async fn perform(
         .vta_did
         .as_deref()
         .ok_or(RotateNowError::NotConfigured)?;
+    let previous_algorithm = live
+        .client
+        .control_algorithm();
     let rotated = match &live.key {
         super::RotatableKey::DidKey(_) if algorithm == Some(ControlKeyAlgorithm::MlDsa87) => {
             return Err(RotateNowError::CannotRotate(DID_KEY_STAYS_ED25519));
@@ -381,6 +386,10 @@ async fn perform(
     Ok(Report {
         previous_control_did: rotated.previous_did,
         control_did: rotated.new_did,
+        previous_algorithm,
+        algorithm: live
+            .client
+            .control_algorithm(),
         rotated_at: now,
         next_rotation_at: next,
     })
@@ -520,6 +529,8 @@ mod tests {
         Report {
             previous_control_did: "did:key:z6MkOld".to_string(),
             control_did: "did:key:z6MkNew".to_string(),
+            previous_algorithm: ControlKeyAlgorithm::Ed25519,
+            algorithm: ControlKeyAlgorithm::Ed25519,
             rotated_at: at(90),
             next_rotation_at: Some(at(180)),
         }
