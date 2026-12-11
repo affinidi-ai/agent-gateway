@@ -5,15 +5,14 @@ changes:
       title: ⭐ Sign in to trust agents and sign Trust Tasks with ML-DSA-87 control keys
       description: >-
         A control key can be ML-DSA-87. The gateway then signs its sign-in and every Trust Task
-        with the mldsa87-jcs-2024 cryptosuite, and publishes the key in its did:webvh. New
-        did:webvh connections and a [vta] block that publishes a did:webvh get an ML-DSA-87 key
-        by default; did:key identities stay Ed25519. Choose with control_key_algorithm
-        (ed25519 or mldsa87) on connection creation or in [vta]. Keys are stored with their
+        with the mldsa87-jcs-2024 cryptosuite, and publishes the key in its did:webvh. A new
+        did:webvh connection or a [vta] block that publishes a did:webvh gets an ML-DSA-87 key
+        when control_key_algorithm = "mldsa87" is set on connection creation or in [vta];
+        otherwise, and for did:key identities, it gets Ed25519. Keys are stored with their
         algorithm, so existing Ed25519 keys are kept and never read as ML-DSA-87. A trust agent
         that refuses an ML-DSA-87 sign-in leaves the connection unusable with an error saying it
         may not support ML-DSA-87; the gateway never falls back to Ed25519. An ML-DSA-87 sign-in
-        needs a trust agent that verifies mldsa87-jcs-2024: against an older one, set
-        control_key_algorithm = "ed25519" before the key is minted.
+        needs a trust agent that verifies mldsa87-jcs-2024.
     - timestamp: '2026-12-10T20:00:00Z'
       title: ⭐ Rotate a gateway's trust agent control key to ML-DSA-87
       description: >-
@@ -63,9 +62,9 @@ changes:
         keys/sign-document 0.3; Ed25519 contexts keep eddsa-jcs-2022 through 0.1. The gateway
         verifies each answer under the context's key and accepts only the cryptosuite of that
         key. Each did:webvh context the gateway creates gets an issuer key of [vta]
-        context_key_algorithm, mldsa87 by default and independent of the control key, which needs
-        a trust agent serving keys/sign-document 0.3; existing contexts keep their key and did:key
-        contexts stay Ed25519. The credential verifier and the
+        context_key_algorithm, ed25519 unless set to mldsa87 and independent of the control key;
+        mldsa87 needs a trust agent serving keys/sign-document 0.3. Existing contexts keep their
+        key and did:key contexts stay Ed25519. The credential verifier and the
         presentation replay check accept mldsa87-jcs-2024 proofs, each only under an ML-DSA-87 key.
     - timestamp: '2026-12-11T01:00:00Z'
       title: Accept ML-DSA-87 peer issuer attestations and DID-auth responses
