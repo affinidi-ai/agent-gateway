@@ -562,17 +562,17 @@ impl VtaRestClient {
         type_uris: &[&str],
         payload: Value,
     ) -> Result<T, VtaError> {
-        let mut unserved = None;
-        for type_uri in type_uris {
-            match self
-                .dispatch_signed(type_uri, payload.clone())
-                .await
-            {
-                Err(e) if e.is_unserved_task() => unserved = Some(e),
-                other => return other,
-            }
-        }
-        Err(unserved.unwrap_or_else(|| VtaError::Config("no trust task type to dispatch".to_string())))
+        first_served(type_uris, |type_uri| self.dispatch_signed(type_uri, payload.clone())).await
+    }
+
+    /// [`dispatch`](Self::dispatch) over `type_uris`, newest first, as
+    /// [`dispatch_signed_newest`](Self::dispatch_signed_newest) does.
+    pub async fn dispatch_newest<T: DeserializeOwned>(
+        &self,
+        type_uris: &[&str],
+        payload: Value,
+    ) -> Result<T, VtaError> {
+        first_served(type_uris, |type_uri| self.dispatch(type_uri, payload.clone())).await
     }
 
     async fn dispatch_signed_once<T: DeserializeOwned>(
@@ -605,6 +605,27 @@ impl VtaRestClient {
         answer
     }
 }
+
+/// `send` over `type_uris`, newest first: a type the trust agent does not serve
+/// gives way to the next, and the last such refusal is returned when none is.
+async fn first_served<'a, T, F, Fut>(
+    type_uris: &[&'a str],
+    mut send: F,
+) -> Result<T, VtaError>
+where
+    F: FnMut(&'a str) -> Fut,
+    Fut: std::future::Future<Output = Result<T, VtaError>>,
+{
+    let mut unserved = None;
+    for &type_uri in type_uris {
+        match send(type_uri).await {
+            Err(e) if e.is_unserved_task() => unserved = Some(e),
+            other => return other,
+        }
+    }
+    Err(unserved.unwrap_or_else(|| VtaError::Config("no trust task type to dispatch".to_string())))
+}
+
 /// A refused sign-in with an ML-DSA-87 key, said as one: the VTA refuses a
 /// cryptosuite it does not have exactly as it refuses a bad proof. Nothing
 /// retries with another algorithm.

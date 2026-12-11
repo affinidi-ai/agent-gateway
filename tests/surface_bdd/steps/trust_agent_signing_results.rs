@@ -211,6 +211,11 @@ async fn trust_agent_is_an_older_release(world: &mut SurfaceWorld) {
     agent(world).become_older_release();
 }
 
+#[given("that trust agent is a released trust agent that serves keys/list 0.2 and keys/show 0.1")]
+async fn trust_agent_is_a_released_trust_agent(world: &mut SurfaceWorld) {
+    agent(world).become_released_trust_agent();
+}
+
 #[given("the trust agent can no longer be reached")]
 async fn trust_agent_can_no_longer_be_reached(world: &mut SurfaceWorld) {
     agent(world).stop();
@@ -273,6 +278,57 @@ async fn trust_agent_signed_every_token_through(
             .iter()
             .all(|asked| *asked == expected),
         "expected only {expected}: {tasks:?}"
+    );
+}
+
+/// The `keys/list` or `keys/show` requests the trust agent was sent, of the
+/// task `task` names a version of.
+fn key_reads_of(
+    world: &SurfaceWorld,
+    task: &str,
+) -> Vec<String> {
+    let family = task
+        .rsplit_once('/')
+        .map_or(task, |(family, _)| family);
+    let family = format!("https://trusttasks.org/spec/{family}/");
+    agent(world)
+        .key_read_tasks()
+        .into_iter()
+        .filter(|asked| asked.starts_with(&family))
+        .collect()
+}
+
+#[then(expr = "the trust agent read keys only through Trust Task {string}")]
+async fn trust_agent_read_keys_only_through(
+    world: &mut SurfaceWorld,
+    task: String,
+) {
+    let asked = key_reads_of(world, &task);
+    let expected = format!("https://trusttasks.org/spec/{task}");
+    assert!(!asked.is_empty(), "the trust agent was asked for no key through {task}");
+    assert!(
+        asked
+            .iter()
+            .all(|a| *a == expected),
+        "expected only {expected}: {asked:?}"
+    );
+}
+
+#[then(expr = "the trust agent read keys through Trust Task {string} after refusing {string}")]
+async fn trust_agent_read_keys_through_after_refusing(
+    world: &mut SurfaceWorld,
+    served: String,
+    refused: String,
+) {
+    let asked = key_reads_of(world, &served);
+    let expected = [refused, served].map(|task| format!("https://trusttasks.org/spec/{task}"));
+    assert!(!asked.is_empty(), "the trust agent was asked for no key");
+    assert!(
+        asked.len().is_multiple_of(2)
+            && asked
+                .chunks(2)
+                .all(|pair| pair == expected),
+        "expected each read as {expected:?}: {asked:?}"
     );
 }
 

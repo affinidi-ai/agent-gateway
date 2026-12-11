@@ -33,8 +33,11 @@ pub(crate) const TASK_KEYS_SIGN_JWS: &str = "https://trusttasks.org/spec/keys/si
 /// `keys/sign-jws/0.3`, the first version that signs with an ML-DSA-87 key.
 pub(crate) const TASK_KEYS_SIGN_JWS_ML_DSA_87: &str = "https://trusttasks.org/spec/keys/sign-jws/0.3";
 
-/// `keys/show/0.1` — read a key record (public key only; no secret material).
-const TASK_KEYS_SHOW: &str = "https://trusttasks.org/spec/keys/show/0.1";
+/// `keys/show` — read a key record (public key only; no secret material):
+/// `0.3`, the first version that shows an ML-DSA-87 key, then `0.1` for a
+/// trust agent that does not serve it.
+const TASKS_KEYS_SHOW: [&str; 2] =
+    ["https://trusttasks.org/spec/keys/show/0.3", "https://trusttasks.org/spec/keys/show/0.1"];
 
 /// The public half of a token-signing key, read from the multibase public key
 /// the trust agent records: Ed25519 (`EdDSA`) or ML-DSA-87 (`ML-DSA-87`, RFC
@@ -305,7 +308,7 @@ impl VtaCredentialAuthority {
             None => {
                 let result: KeyShowResult = self
                     .client
-                    .dispatch(TASK_KEYS_SHOW, json!({ "keyId": self.signing_key_id }))
+                    .dispatch_newest(&TASKS_KEYS_SHOW, json!({ "keyId": self.signing_key_id }))
                     .await?;
                 result.key.public_key
             }
@@ -363,7 +366,7 @@ impl VtaCredentialAuthority {
         }
         let result: KeyShowResult = self
             .client
-            .dispatch(TASK_KEYS_SHOW, json!({ "keyId": key_id }))
+            .dispatch_newest(&TASKS_KEYS_SHOW, json!({ "keyId": key_id }))
             .await?;
         Ok(self
             .token_key(&result.key.public_key)?
@@ -744,6 +747,11 @@ mod live_tests {
         key_id_echo_override: Arc<Mutex<Option<String>>>,
         /// When set, the returned JWS is not the token asked for.
         tamper: Arc<Mutex<Option<Tamper>>>,
+        /// The `type` of every `keys/show` request.
+        show_tasks: Arc<Mutex<Vec<String>>>,
+        /// When set, the one `keys/show` version served, as a released trust
+        /// agent serving `keys/show/0.1` only.
+        served_show: Arc<Mutex<Option<&'static str>>>,
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -761,6 +769,44 @@ mod live_tests {
         base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(s)
             .expect("base64url")
+    }
+
+    /// A `keys/show` version this release does not serve is refused as
+    /// `vta-service` refuses it; everything else goes to [`trust_tasks`].
+    async fn release(
+        State(vta): State<MockVta>,
+        Json(body): Json<Value>,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        let type_uri = body["type"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        if type_uri.contains("keys/show") {
+            vta.show_tasks
+                .lock()
+                .unwrap()
+                .push(type_uri.clone());
+            let served = *vta
+                .served_show
+                .lock()
+                .unwrap();
+            if let Some(served) = served
+                && type_uri != served
+            {
+                let refusal = json!({
+                    "type": "https://trusttasks.org/spec/trust-task-error/0.5",
+                    "payload": {
+                        "code": "unsupportedVersion",
+                        "details": { "requestedType": type_uri, "servedVersions": [served] },
+                    },
+                });
+                return (axum::http::StatusCode::UNPROCESSABLE_ENTITY, Json(refusal)).into_response();
+            }
+        }
+        trust_tasks(State(vta), Json(body))
+            .await
+            .into_response()
     }
 
     async fn trust_tasks(
@@ -860,9 +906,11 @@ mod live_tests {
             sign_tasks: Arc::new(Mutex::new(Vec::new())),
             key_id_echo_override: Arc::new(Mutex::new(None)),
             tamper: Arc::new(Mutex::new(None)),
+            show_tasks: Arc::new(Mutex::new(Vec::new())),
+            served_show: Arc::new(Mutex::new(None)),
         };
         let app = Router::new()
-            .route("/trust-tasks", post(trust_tasks))
+            .route("/trust-tasks", post(release))
             .with_state(vta.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -922,6 +970,24 @@ mod live_tests {
                 .load(Ordering::SeqCst),
             1
         );
+    }
+
+    /// A released trust agent that serves `keys/show/0.1` but not 0.3 still
+    /// publishes an Ed25519 signing key.
+    #[tokio::test]
+    async fn a_trust_agent_without_keys_show_0_3_is_read_through_0_1() {
+        let signing = Arc::new(SigningKey::from_bytes(&[15u8; 32]));
+        let (base, vta) = spawn(Arc::clone(&signing)).await;
+        *vta.served_show
+            .lock()
+            .unwrap() = Some(TASKS_KEYS_SHOW[1]);
+        let auth = authority(&base, "key-gateway-jwt");
+        let jwks = auth
+            .issuer_jwks()
+            .await
+            .expect("the key falls back to keys/show/0.1");
+        assert_eq!(jwks["keys"][0]["kid"], "key-gateway-jwt");
+        assert_eq!(*vta.show_tasks.lock().unwrap(), TASKS_KEYS_SHOW.map(str::to_string));
     }
 
     /// A key recorded with a supplied public key is one the agent signs with:
@@ -1776,6 +1842,38 @@ mod ml_dsa_87_tests {
                 .iter()
                 .all(|task| task == TASK_KEYS_SIGN_JWS_ML_DSA_87),
             "an ML-DSA-87 key signs through keys/sign-jws/0.3: {key_tasks:?}"
+        );
+    }
+
+    /// An ML-DSA-87 signing key is read through `keys/show/0.3`: an older
+    /// version answers it absent.
+    #[tokio::test]
+    async fn test_an_ml_dsa_87_signing_key_is_read_through_keys_show_0_3() {
+        use crate::identity::authority::CredentialAuthority;
+        use crate::vta::control_key::ControlKey;
+
+        let (vta, url, method) = ml_dsa_87_trust_agent().await;
+        let authority = VtaCredentialAuthority::new(vta.client(&url, ControlKey::from_seed([1u8; 32])), method, None);
+        let jwks = authority
+            .issuer_jwks()
+            .await
+            .expect("a key set");
+        assert_eq!(jwks["keys"][0]["alg"], "ML-DSA-87");
+        let shows: Vec<String> = vta
+            .state
+            .lock()
+            .unwrap()
+            .read_tasks
+            .iter()
+            .filter(|task| task.contains("keys/show"))
+            .cloned()
+            .collect();
+        assert!(!shows.is_empty());
+        assert!(
+            shows
+                .iter()
+                .all(|task| task == TASKS_KEYS_SHOW[0]),
+            "{shows:?}"
         );
     }
 

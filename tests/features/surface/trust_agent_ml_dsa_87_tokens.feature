@@ -8,7 +8,7 @@ Feature: Tokens a trust agent signs with an ML-DSA-87 key
   key does not verify or whose header names another algorithm than the key's. A key named as a
   did:webvh verification method signs only when that DID publishes it under that name. The gateway
   asks for its tokens through keys/sign-jws 0.3, the first version that lists ML-DSA-87, while an
-  Ed25519 key keeps 0.1.
+  Ed25519 key keeps 0.1, and reads the key through keys/show 0.3, the first version that shows it.
 
   Scenario: Gateway gets an ML-DSA-87 JWT from the VTA
     Given the operator has connected, with control_key_algorithm "mldsa87", a trust agent whose context "orders" signs tokens with an ML-DSA-87 key
@@ -35,6 +35,13 @@ Feature: Tokens a trust agent signs with an ML-DSA-87 key
     And the gateway signs through that trust agent by default
     When a verifier reads the gateway's published token keys
     Then the published token keys include the trust agent's ML-DSA-87 key
+
+  Scenario: The gateway reads an ML-DSA-87 token key through keys/show 0.3, the first version showing it
+    Given the operator has connected, with control_key_algorithm "mldsa87", a trust agent whose context "orders" signs tokens with an ML-DSA-87 key
+    And the gateway signs through that trust agent by default
+    When a verifier reads the gateway's published token keys
+    Then the published token keys include the trust agent's ML-DSA-87 key
+    And the trust agent read keys only through Trust Task "keys/show/0.3"
 
   Scenario: The gateway accepts an ML-DSA-87 ID-JAG it issued
     Given the operator has connected, with control_key_algorithm "mldsa87", a trust agent whose context "orders" signs tokens with an ML-DSA-87 key

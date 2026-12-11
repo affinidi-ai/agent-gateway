@@ -358,8 +358,8 @@ internal ML-DSA-87 key), then asks for the `did:webvh` with a document that list
 under `assertionMethod` and `authentication`, as `#mldsa87-0`, a name no key the trust agent mints
 for the DID takes, and checks that the published document lists it. The trust agent still signs the
 log with an Ed25519 update key of its own, which it records as `#key-0`. With `ed25519` the gateway leaves the document to the trust agent, as before.
-An ML-DSA-87 context needs a trust agent that serves `keys/create/0.3`, `keys/sign-document/0.3` and
-`keys/sign-jws/0.3`; against one that does not, every credential and presentation it signs fails with
+An ML-DSA-87 context needs a trust agent that serves `keys/create/0.3`, `keys/sign-document/0.3`,
+`keys/sign-jws/0.3`, `keys/list/0.4` and `keys/show/0.3`; against one that does not, every credential and presentation it signs fails with
 `UnsupportedTaskType`. No released trust agent serves them yet, so the default stays `ed25519`: set
 `context_key_algorithm = "mldsa87"` only against a trust agent you know serves them.
 Such a context signs its tokens, including the fabric issuer attestation, with `ML-DSA-87`, and
@@ -822,10 +822,13 @@ for, it adds the oldest release that works; when every one is newer, it says to 
 gateway; otherwise it names no side.
 
 An Ed25519 key is minted and signs through `keys/create/0.1`, `keys/sign-jws/0.1` and
-`keys/sign-document/0.1`, the versions those releases serve. An ML-DSA-87 key needs a trust agent
-that serves `keys/create/0.3`, `keys/sign-jws/0.3` and `keys/sign-document/0.3`, the first versions
-that list `mldsa87`; a conforming trust agent refuses `mldsa87` at the older ones. No released
-trust agent serves them yet.
+`keys/sign-document/0.1`, the versions those releases serve. The gateway reads keys through
+`keys/list/0.4` and `keys/show/0.3`, and through `keys/list/0.2` and `keys/show/0.1` when the trust
+agent refuses the newer version as `unsupportedVersion` or `unsupportedType`. An ML-DSA-87 key
+needs a trust agent that serves `keys/create/0.3`, `keys/sign-jws/0.3`, `keys/sign-document/0.3`,
+`keys/list/0.4` and `keys/show/0.3`, the first versions that list `mldsa87`; a conforming trust
+agent refuses `mldsa87` at the older create and sign versions, leaves it out of older `keys/list`
+pages and answers it absent at older `keys/show`. No released trust agent serves them yet.
 
 ### From the dashboard
 

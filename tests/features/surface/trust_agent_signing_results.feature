@@ -93,6 +93,26 @@ Feature: What the gateway signs through a trust agent verifies against the trust
     And the response body does not contain "ledger"
     And the response body does not contain "keys/list"
 
+  Scenario: A released trust agent without keys/list 0.4 still signs its context's agent card credential
+    Given A2A surface "orders" is defined for route "/orders" with managed agent "bravo" as its target
+    And the surface has managed identity enabled
+    And managed agent "bravo" publishes the agent-identity extension on its agent card
+    And the operator has connected a trust agent that signs as its context "orders" with key "orders-key"
+    And the surface signs through that trust agent
+    And that trust agent is a released trust agent that serves keys/list 0.2 and keys/show 0.1
+    When the caller fetches the agent card for surface "orders"
+    Then the response status is 200
+    And the agent card carries a presentation whose credential the trust agent context issued
+    And the trust agent read keys through Trust Task "keys/list/0.2" after refusing "keys/list/0.4"
+
+  Scenario: A released trust agent without keys/show 0.3 still has its token key published
+    Given the operator has connected a trust agent that signs as its context "orders" with key "orders-key"
+    And the gateway signs through that trust agent by default
+    And that trust agent is a released trust agent that serves keys/list 0.2 and keys/show 0.1
+    When a verifier reads the gateway's published token keys
+    Then the published token keys include the trust agent's key
+    And the trust agent read keys through Trust Task "keys/show/0.1" after refusing "keys/show/0.3"
+
   Scenario: A token the trust agent signed is still accepted after Gateway signing moves off it
     Given the operator has connected a trust agent that signs as its context "orders" with key "orders-key"
     And the gateway signs through that trust agent by default

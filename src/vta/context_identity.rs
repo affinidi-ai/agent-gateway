@@ -34,12 +34,14 @@ use crate::vta::client::VtaRestClient;
 /// `vta/contexts/get/1.0`.
 const TASK_CONTEXTS_GET: &str = "https://trusttasks.org/spec/vta/contexts/get/1.0";
 
-/// `keys/list/0.2`.
+/// `keys/list/0.4`, the first version that lists an ML-DSA-87 key, then
+/// `keys/list/0.2` for a trust agent that does not serve it.
 ///
 /// Not `keys/show`: that refuses an **internal** key outright, because the
 /// guard is on the key's origin rather than on what is read. `list` returns the
 /// same public records.
-const TASK_KEYS_LIST: &str = "https://trusttasks.org/spec/keys/list/0.2";
+const TASKS_KEYS_LIST: [&str; 2] =
+    ["https://trusttasks.org/spec/keys/list/0.4", "https://trusttasks.org/spec/keys/list/0.2"];
 
 /// `keys/sign-document/0.1`, for an Ed25519 key.
 const TASK_KEYS_SIGN_DOCUMENT: &str = "https://trusttasks.org/spec/keys/sign-document/0.1";
@@ -85,7 +87,7 @@ pub(crate) fn payload_of(response: &Value) -> &Value {
 
 /// Every key record in `context_id`, following the listing's cursor to the end.
 ///
-/// `keys/list/0.2` is paged and says a producer that stops while it still
+/// `keys/list` is paged and says a producer that stops while it still
 /// returns a `nextCursor` has silently skipped every key past the page
 /// boundary. A caller looking for one key would then report it missing when it
 /// was merely on the next page, so the whole listing is read.
@@ -105,7 +107,7 @@ pub(crate) async fn list_context_keys(
             request["cursor"] = json!(cursor);
         }
         let response = client
-            .dispatch_signed::<Value>(TASK_KEYS_LIST, request)
+            .dispatch_signed_newest::<Value>(&TASKS_KEYS_LIST, request)
             .await
             .map_err(|e| anyhow!("listing the keys of context `{context_id}`: {e}"))?;
         let page = payload_of(&response);
@@ -714,8 +716,13 @@ pub(crate) mod mock {
         /// caller that stops at the first `nextCursor` would miss it.
         pub paged_listing: Arc<Mutex<bool>>,
         pub list_requests: Arc<Mutex<Vec<Value>>>,
+        /// The `type` of every `keys/list` request.
+        pub list_types: Arc<Mutex<Vec<String>>>,
         /// Answer like a trust agent release that serves `keys/list/0.1` only.
         pub older_release: Arc<Mutex<bool>>,
+        /// Answer like a released trust agent that serves `keys/list/0.2` but
+        /// not `keys/list/0.4`.
+        pub released_listing: Arc<Mutex<bool>>,
     }
 
     impl MockContextVta {
@@ -750,7 +757,9 @@ pub(crate) mod mock {
                 refuse_signing: Arc::new(Mutex::new(false)),
                 paged_listing: Arc::new(Mutex::new(false)),
                 list_requests: Arc::new(Mutex::new(Vec::new())),
+                list_types: Arc::new(Mutex::new(Vec::new())),
                 older_release: Arc::new(Mutex::new(false)),
+                released_listing: Arc::new(Mutex::new(false)),
             }
         }
 
@@ -805,8 +814,9 @@ pub(crate) mod mock {
         }
     }
 
-    /// What a release that serves `keys/list/0.1` only answers `keys/list/0.2`
-    /// with, as `vta-service` builds it.
+    /// What a release answers a `keys/list` version it does not serve with, as
+    /// `vta-service` builds it: one serving `keys/list/0.1` only refuses 0.4
+    /// and 0.2, one serving 0.2 refuses 0.4.
     async fn handle_release(
         State(vta): State<MockContextVta>,
         Json(body): Json<Value>,
@@ -815,11 +825,30 @@ pub(crate) mod mock {
         let type_uri = body["type"]
             .as_str()
             .unwrap_or_default();
-        if *vta
+        if type_uri.contains("keys/list") {
+            vta.list_types
+                .lock()
+                .unwrap()
+                .push(type_uri.to_string());
+        }
+        let served = if *vta
             .older_release
             .lock()
             .unwrap()
-            && type_uri == TASK_KEYS_LIST
+        {
+            Some("https://trusttasks.org/spec/keys/list/0.1")
+        } else if *vta
+            .released_listing
+            .lock()
+            .unwrap()
+        {
+            Some(TASKS_KEYS_LIST[1])
+        } else {
+            None
+        };
+        if let Some(served) = served
+            && type_uri.contains("keys/list")
+            && type_uri != served
         {
             let refusal = json!({
                 "type": "https://trusttasks.org/spec/trust-task-error/0.5",
@@ -828,7 +857,7 @@ pub(crate) mod mock {
                     "inResponseTo": { "typeUri": type_uri },
                     "details": {
                         "requestedType": type_uri,
-                        "servedVersions": ["https://trusttasks.org/spec/keys/list/0.1"],
+                        "servedVersions": [served],
                     },
                 },
             });
@@ -1037,13 +1066,16 @@ pub(crate) mod mock {
         pub update_key: Option<String>,
         /// The `keyId` of every `keys/sign-jws` request.
         pub jws_key_ids: Vec<String>,
+        /// The `type` of every `keys/list` and `keys/show` request.
+        pub read_tasks: Vec<String>,
     }
 
     /// A trust agent holding one context whose `did:webvh` signs with an
     /// ML-DSA-87 key, as `vta-service` serves `keys/sign-document/0.3`: the
     /// `mldsa87-jcs-2024` proof over `SHA-512(JCS(config)) || SHA-512(JCS(document))`,
     /// carrying the document's `@context`. Older versions refuse the key with
-    /// `keyTypeUnsupported`, and an internal ML-DSA-87 key is refused.
+    /// `keyTypeUnsupported`, `keys/list` before 0.4 leaves it out, `keys/show`
+    /// before 0.3 answers it absent, and an internal ML-DSA-87 key is refused.
     #[derive(Clone)]
     pub(crate) struct MockMlDsa87ContextVta {
         pub context_id: String,
@@ -1297,12 +1329,20 @@ pub(crate) mod mock {
             state.key_minted = true;
             return envelope(json!({ "key": key_record() }));
         }
+        if type_uri.contains("keys/list") || type_uri.contains("keys/show") {
+            vta.state
+                .lock()
+                .unwrap()
+                .read_tasks
+                .push(type_uri.clone());
+        }
         if type_uri.contains("keys/list") {
             let mut keys = if vta
                 .state
                 .lock()
                 .unwrap()
                 .key_minted
+                && type_uri.ends_with("/0.4")
             {
                 vec![key_record()]
             } else {
@@ -1318,6 +1358,9 @@ pub(crate) mod mock {
             }
             if payload["keyId"] != json!(vta.key_id) {
                 return refusal("keys:notFound");
+            }
+            if !type_uri.ends_with("/0.3") {
+                return envelope(json!({ "key": null }));
             }
             return envelope(json!({ "key": key_record() }));
         }
@@ -1795,6 +1838,25 @@ mod tests {
         );
     }
 
+    /// A released trust agent that serves `keys/list/0.2` but not 0.4 still
+    /// gives an Ed25519 context its identity.
+    #[tokio::test]
+    async fn a_trust_agent_without_keys_list_0_4_is_listed_through_0_2() {
+        let vta = MockContextVta::new("gw/ctx", "ctx-issuer");
+        *vta.released_listing
+            .lock()
+            .unwrap() = true;
+        let url = vta.spawn().await;
+        let resolver = ContextIdentityResolver::new(vta.client(&url), "gw/ctx".to_string());
+
+        let identity = resolver
+            .identity()
+            .await
+            .expect("the listing falls back to keys/list/0.2");
+
+        assert_eq!(identity.key_id, "ctx-issuer");
+        assert_eq!(*vta.list_types.lock().unwrap(), TASKS_KEYS_LIST.map(str::to_string));
+    }
     #[tokio::test]
     async fn the_identity_is_resolved_once() {
         let vta = MockContextVta::new("gw/ctx", "ctx-issuer");
@@ -1820,6 +1882,39 @@ mod tests {
             vta.sign_calls
                 .load(Ordering::SeqCst),
             2
+        );
+    }
+
+    /// An ML-DSA-87 context key is found through `keys/list/0.4`: an older
+    /// listing leaves it out.
+    #[tokio::test]
+    async fn an_ml_dsa_87_context_identity_is_listed_through_keys_list_0_4() {
+        let vta = MockMlDsa87ContextVta::with_did("gw/ctx", "ctx-issuer-mldsa87").await;
+        let url = vta.spawn().await;
+        let resolver = ContextIdentityResolver::new(
+            vta.client(&url, crate::vta::control_key::ControlKey::from_seed([7u8; 32])),
+            "gw/ctx".to_string(),
+        )
+        .with_hosted_logs(None);
+
+        let identity = resolver
+            .identity()
+            .await
+            .expect("identity");
+
+        assert_eq!(identity.key_id, "ctx-issuer-mldsa87");
+        let read_tasks = vta
+            .state
+            .lock()
+            .unwrap()
+            .read_tasks
+            .clone();
+        assert!(!read_tasks.is_empty());
+        assert!(
+            read_tasks
+                .iter()
+                .all(|task| task == TASKS_KEYS_LIST[0]),
+            "{read_tasks:?}"
         );
     }
 

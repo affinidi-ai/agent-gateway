@@ -179,6 +179,14 @@ changes:
         through keys/create/0.3 and an ML-DSA-87 key signs tokens through keys/sign-jws/0.3, as
         it already signed credentials through keys/sign-document/0.3. Ed25519 keys keep the 0.1
         versions, so released trust agents keep working.
+    - timestamp: '2026-12-11T21:20:00Z'
+      title: Read ML-DSA-87 trust agent keys through keys/list 0.4 and keys/show 0.3
+      description: >-
+        A conforming trust agent leaves mldsa87 keys out of keys/list before 0.4 and answers
+        them absent at keys/show before 0.3, while the gateway sent keys/list/0.2 and
+        keys/show/0.1, so an ML-DSA-87 context identity or token key could not be read. The
+        gateway now asks for keys/list/0.4 and keys/show/0.3 first, and falls back to 0.2 and
+        0.1 when the trust agent does not serve them, so released trust agents keep working.
     - timestamp: '2026-12-11T21:10:00Z'
       title: Warn about a missing audience allow-list for ML-DSA-87 tokens too
       description: >-

@@ -9,10 +9,12 @@
 //! hold an ML-DSA-87 token key, named as a verification method of a
 //! `did:webvh` the way a trust agent names such keys, and signing
 //! `keys/sign-jws/0.3` with `alg: ML-DSA-87`, refusing it at older versions as
-//! a conforming trust agent does. Started with an ML-DSA-87 context,
-//! that `did:webvh` is real: the context signs as it, the mock serves its log,
-//! and `keys/sign-document/0.3` signs `mldsa87-jcs-2024` with the key, while
-//! the trust agent's own DID stays the `did:key` of its Ed25519 key.
+//! a conforming trust agent does, as it leaves the key out of `keys/list`
+//! before 0.4 and answers it absent at `keys/show` before 0.3. Started with an
+//! ML-DSA-87 context, that `did:webvh` is real: the context signs as it, the
+//! mock serves its log, and `keys/sign-document/0.3` signs `mldsa87-jcs-2024`
+//! with the key, while the trust agent's own DID stays the `did:key` of its
+//! Ed25519 key.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,10 +38,19 @@ struct Agent {
     signing: SigningKey,
     public_multibase: String,
     older_release: AtomicBool,
+    /// Serve `keys/list/0.2` and `keys/show/0.1` only, as a released trust
+    /// agent does.
+    released: AtomicBool,
     ml_dsa_token_key: Option<MlDsaTokenKey>,
     /// The `type` of every `keys/sign-jws` request.
     sign_jws_tasks: std::sync::Mutex<Vec<String>>,
+    /// The `type` of every `keys/list` and `keys/show` request.
+    key_read_tasks: std::sync::Mutex<Vec<String>>,
 }
+
+const KEYS_LIST_0_1: &str = "https://trusttasks.org/spec/keys/list/0.1";
+const KEYS_LIST_0_2: &str = "https://trusttasks.org/spec/keys/list/0.2";
+const KEYS_SHOW_0_1: &str = "https://trusttasks.org/spec/keys/show/0.1";
 
 #[derive(Debug)]
 struct MlDsaTokenKey {
@@ -211,6 +222,29 @@ impl Agent {
         format!("did:key:{}", self.public_multibase)
     }
 
+    /// The one version of the `keys/list` or `keys/show` `task` this release
+    /// serves, when it does not serve them all.
+    fn served_key_read(
+        &self,
+        task: &str,
+    ) -> Option<&'static str> {
+        let listing = task.contains("keys/list");
+        if listing
+            && self
+                .older_release
+                .load(Ordering::SeqCst)
+        {
+            return Some(KEYS_LIST_0_1);
+        }
+        self.released
+            .load(Ordering::SeqCst)
+            .then_some(if listing {
+                KEYS_LIST_0_2
+            } else {
+                KEYS_SHOW_0_1
+            })
+    }
+
     fn ml_dsa_context(&self) -> Option<(&MlDsaTokenKey, &MlDsaContext)> {
         self.ml_dsa_token_key
             .as_ref()
@@ -342,8 +376,11 @@ fn refusal(code: &str) -> axum::response::Response {
     (StatusCode::UNPROCESSABLE_ENTITY, Json(refusal)).into_response()
 }
 
-/// How a release that serves `keys/list/0.1` only refuses a newer version.
-fn older_release_refusal(task: &str) -> axum::response::Response {
+/// How a release refuses a `task` version it does not serve, naming the one it does.
+fn unserved_refusal(
+    task: &str,
+    served: &str,
+) -> axum::response::Response {
     let refusal = json!({
         "type": "https://trusttasks.org/spec/trust-task-error/0.5",
         "payload": {
@@ -351,7 +388,7 @@ fn older_release_refusal(task: &str) -> axum::response::Response {
             "inResponseTo": { "typeUri": task },
             "details": {
                 "requestedType": task,
-                "servedVersions": ["https://trusttasks.org/spec/keys/list/0.1"],
+                "servedVersions": [served],
             },
         },
     });
@@ -406,20 +443,28 @@ async fn trust_tasks(
     {
         return answer(json!({ "log": key.log, "record": { "logEntryCount": 1 } }));
     }
-    if task.contains("keys/list") {
-        if agent
-            .older_release
-            .load(Ordering::SeqCst)
+    if task.contains("keys/list") || task.contains("keys/show") {
+        agent
+            .key_read_tasks
+            .lock()
+            .expect("the key read log")
+            .push(task.to_string());
+        if let Some(served) = agent.served_key_read(task)
+            && task != served
         {
-            return older_release_refusal(task);
+            return unserved_refusal(task, served);
         }
+    }
+    if task.contains("keys/list") {
         let mut keys = vec![agent.key_record()];
-        keys.extend(
-            agent
-                .ml_dsa_token_key
-                .iter()
-                .map(|key| key.record(&agent.context_id)),
-        );
+        if task.ends_with("/0.4") {
+            keys.extend(
+                agent
+                    .ml_dsa_token_key
+                    .iter()
+                    .map(|key| key.record(&agent.context_id)),
+            );
+        }
         return answer(json!({ "keys": keys }));
     }
     if let Some(key) = agent
@@ -428,6 +473,9 @@ async fn trust_tasks(
         .filter(|key| request["keyId"] == key.key_id)
     {
         if task.contains("keys/show") {
+            if !task.ends_with("/0.3") {
+                return answer(json!({ "key": null }));
+            }
             return answer(json!({ "key": key.record(&agent.context_id) }));
         }
         if task.contains("keys/sign-jws") {
@@ -514,8 +562,10 @@ impl SigningTrustAgent {
             public_multibase: multibase::encode(multibase::Base::Base58Btc, &multicodec),
             signing,
             older_release: AtomicBool::new(false),
+            released: AtomicBool::new(false),
             ml_dsa_token_key,
             sign_jws_tasks: std::sync::Mutex::new(Vec::new()),
+            key_read_tasks: std::sync::Mutex::new(Vec::new()),
         });
         let app = Router::new()
             .route("/health", get(health))
@@ -546,6 +596,23 @@ impl SigningTrustAgent {
         self.agent
             .older_release
             .store(true, Ordering::SeqCst);
+    }
+
+    /// Answer from now on like a released trust agent, which serves
+    /// `keys/list/0.2` and `keys/show/0.1` but no newer version of either.
+    pub fn become_released_trust_agent(&self) {
+        self.agent
+            .released
+            .store(true, Ordering::SeqCst);
+    }
+
+    /// The `type` of every `keys/list` and `keys/show` request this agent was sent.
+    pub fn key_read_tasks(&self) -> Vec<String> {
+        self.agent
+            .key_read_tasks
+            .lock()
+            .expect("the key read log")
+            .clone()
     }
 
     /// The `type` of every `keys/sign-jws` request this agent was sent.
