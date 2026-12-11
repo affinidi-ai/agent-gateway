@@ -97,6 +97,21 @@ impl std::fmt::Debug for ControlKey {
     }
 }
 
+/// The algorithm of a public key in multikey form, from its multicodec:
+/// `0xed` Ed25519, `0x1212` ML-DSA-87; `None` for anything else.
+pub fn multikey_algorithm(multibase: &str) -> Option<ControlKeyAlgorithm> {
+    use affinidi_secrets_resolver::multicodec::{ED25519_PUB, ML_DSA_87_PUB, MultiEncoded};
+    let (_, bytes) = multibase::decode(multibase).ok()?;
+    match MultiEncoded::new(&bytes)
+        .ok()?
+        .codec()
+    {
+        ED25519_PUB => Some(ControlKeyAlgorithm::Ed25519),
+        ML_DSA_87_PUB => Some(ControlKeyAlgorithm::MlDsa87),
+        _ => None,
+    }
+}
+
 /// The multibase public key of the Ed25519 key with `seed`.
 pub(crate) fn ed25519_seed_multibase(seed: &[u8; 32]) -> String {
     ed25519_multibase(&SigningKey::from_bytes(seed))
@@ -383,6 +398,19 @@ mod tests {
             .expect("vm has a fragment");
         assert_eq!(d, did);
         assert_eq!(format!("did:key:{frag}"), did, "fragment repeats the multibase key");
+    }
+
+    #[test]
+    fn a_public_key_names_its_algorithm_by_its_multicodec() {
+        assert_eq!(
+            multikey_algorithm(&ControlKey::from_seed([7u8; 32]).public_key_multibase()),
+            Some(ControlKeyAlgorithm::Ed25519)
+        );
+        assert_eq!(
+            multikey_algorithm(&ControlKey::generate_for(ControlKeyAlgorithm::MlDsa87).public_key_multibase()),
+            Some(ControlKeyAlgorithm::MlDsa87)
+        );
+        assert_eq!(multikey_algorithm("not-multibase"), None);
     }
 
     #[test]

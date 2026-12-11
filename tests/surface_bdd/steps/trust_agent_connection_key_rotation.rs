@@ -367,6 +367,21 @@ async fn shows_rotation_time(world: &mut SurfaceWorld) {
     );
 }
 
+#[then(expr = "the custom connection names its control key's algorithm as {string}")]
+async fn names_control_key_algorithm(
+    world: &mut SurfaceWorld,
+    algorithm: String,
+) {
+    let list = body(world)
+        .as_array()
+        .expect("a list");
+    let custom = list
+        .iter()
+        .find(|c| c["name"] == NAME)
+        .expect("the custom connection");
+    assert_eq!(custom["control_key_state"]["control_key_algorithm"], algorithm.as_str(), "{custom}");
+}
+
 #[then("the custom connection is no longer connected and names the DID that answered")]
 async fn not_connected_naming_the_signer(world: &mut SurfaceWorld) {
     let pairing = &body(world)["pairing"];

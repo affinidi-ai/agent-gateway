@@ -60,8 +60,8 @@ Rotation gives the Gateway a new Ed25519 control key and moves its access entry 
 
 The **Control key** card on Connections → Verifiable Trust Agent shows the current control ID, when it was last rotated and when the next
 rotation is due. `GET /v1/vta/status` reports the same under `control_key`
-(`control_did`, `rotated_at`, `next_rotation_at`, `rotation_days`); it is absent when the
-Gateway holds no control key it can rotate.
+(`control_did`, `control_key_algorithm`, `rotated_at`, `next_rotation_at`, `rotation_days`,
+`pqc_rotation_available`); it is absent when the Gateway holds no control key it can rotate.
 
 The Gateway keeps running during a rotation. Requests that are in flight finish normally, and
 the next request uses the new key.

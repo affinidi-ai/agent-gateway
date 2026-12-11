@@ -161,6 +161,10 @@ pub struct ControlKeyState {
     /// when the API shows the connection; never stored.
     #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub pqc_rotation_available: Option<bool>,
+    /// The control key's algorithm, filled in only when the API shows the
+    /// connection; never stored.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub control_key_algorithm: Option<crate::config::vta::ControlKeyAlgorithm>,
 }
 
 impl ControlKeyState {

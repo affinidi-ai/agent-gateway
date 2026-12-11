@@ -45,6 +45,18 @@ Feature: The gateway rotates the control key of a connection the operator added
     Then the admin API response status is 200
     And the custom connection shows when its control key was rotated and no rotation under way
 
+  Scenario: The connection list names the algorithm of a connection's control key
+    Given the operator has connected a custom trust agent that reads the gateway's published DID
+    When the operator lists the trust agent connections
+    Then the admin API response status is 200
+    And the custom connection names its control key's algorithm as "mldsa87"
+
+  Scenario: The connection list names an Ed25519 control key as such
+    Given the operator has connected a custom trust agent with an Ed25519 key that reads the gateway's published DID
+    When the operator lists the trust agent connections
+    Then the admin API response status is 200
+    And the custom connection names its control key's algorithm as "ed25519"
+
   Scenario: A user without key management rights cannot rotate a connection's control key
     Given the operator has connected a custom trust agent that reads the gateway's published DID
     And human user "uma" lacks permission to manage keys on the custom connection

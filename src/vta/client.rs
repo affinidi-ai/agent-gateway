@@ -149,6 +149,13 @@ impl VtaRestClient {
             .to_string()
     }
 
+    /// The algorithm of the control key this client currently authenticates with.
+    pub fn control_algorithm(&self) -> crate::config::vta::ControlKeyAlgorithm {
+        self.current_control()
+            .1
+            .algorithm()
+    }
+
     /// Authenticate as `key` from now on.
     ///
     /// The cached session is dropped (its token is zeroized), so the next call

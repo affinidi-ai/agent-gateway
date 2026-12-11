@@ -796,15 +796,84 @@ pub async fn create_connection(
     }
 }
 
+/// Every connection in `connections` as the API shows it.
+async fn present_all(
+    state: &VtaConnectionAdminState,
+    connections: Vec<VtaConnection>,
+) -> Vec<VtaConnection> {
+    let mut shown = Vec::with_capacity(connections.len());
+    for connection in connections {
+        shown.push(present_one(state, connection).await);
+    }
+    shown
+}
+
+/// A stored connection as the API shows it, with what is derived from its
+/// public key and this gateway.
+async fn present_one(
+    state: &VtaConnectionAdminState,
+    connection: VtaConnection,
+) -> VtaConnection {
+    let algorithm = control_key_algorithm(state, &connection).await;
+    present(connection, state.key_rotator.is_some(), algorithm)
+}
+
+/// The algorithm of the connection's control key, read from its public key,
+/// never from the secrets store: a `did:key` names an Ed25519 key, and a
+/// published `did:webvh` declares the key at the connection's verification
+/// method. `None` when the connection holds no key or the log cannot be read.
+async fn control_key_algorithm(
+    state: &VtaConnectionAdminState,
+    connection: &VtaConnection,
+) -> Option<crate::config::vta::ControlKeyAlgorithm> {
+    connection
+        .control_key_ref
+        .as_ref()?;
+    let did = match connection
+        .control_did
+        .as_deref()
+    {
+        None => return Some(crate::config::vta::ControlKeyAlgorithm::Ed25519),
+        Some(did) => did,
+    };
+    if let Some(multibase) = did.strip_prefix("did:key:") {
+        return crate::vta::control_key::multikey_algorithm(multibase);
+    }
+    let dir = state
+        .auth_did_publisher
+        .as_ref()?
+        .dir(&connection.id)
+        .ok()?;
+    let raw = crate::storage::did_artifacts::read_did_log_raw(&dir)
+        .await
+        .ok()??;
+    let fragment = connection
+        .control_key_state
+        .verification_method
+        .as_deref()
+        .unwrap_or("#key-1")
+        .rsplit('#')
+        .next()?
+        .to_string();
+    crate::vta::auth_did::declared_keys(&raw)
+        .into_iter()
+        .find(|key| key.fragment == fragment)
+        .and_then(|key| crate::vta::control_key::multikey_algorithm(&key.multibase))
+}
+
 /// A stored connection as the API shows it.
 fn present(
     mut connection: VtaConnection,
     can_publish: bool,
+    algorithm: Option<crate::config::vta::ControlKeyAlgorithm>,
 ) -> VtaConnection {
     connection
         .control_key_state
         .pqc_rotation_available =
         Some(crate::vta::connection_key_rotation::pqc_rotation_available(&connection, can_publish));
+    connection
+        .control_key_state
+        .control_key_algorithm = algorithm;
     // A rotation under way names the secrets-store entries of both keys; what
     // the page needs is the phase and the times.
     if let Some(rotation) = connection
@@ -878,11 +947,7 @@ pub async fn list_connections(
     match state.store.list().await {
         Ok(mut connections) => {
             connections.retain(|connection| connection_allowed(connection, &context, &scope));
-            let can_publish = state.key_rotator.is_some();
-            let connections: Vec<VtaConnection> = connections
-                .into_iter()
-                .map(|connection| present(connection, can_publish))
-                .collect();
+            let connections = present_all(&state, connections).await;
             (StatusCode::OK, Json(connections)).into_response()
         }
         Err(e) => {
@@ -917,7 +982,7 @@ pub async fn get_connection(
     }
     match state.store.get(&id).await {
         Ok(Some(connection)) if connection_allowed(&connection, &context, &scope) => {
-            (StatusCode::OK, Json(present(connection, state.key_rotator.is_some()))).into_response()
+            (StatusCode::OK, Json(present_one(&state, connection).await)).into_response()
         }
         Ok(_) => not_found().into_response(),
         Err(e) => {
@@ -2341,11 +2406,7 @@ pub async fn key_inventory(
             // inventory must not become a way to enumerate connections the
             // caller cannot otherwise see.
             connections.retain(|connection| connection_allowed(connection, &context, &scope));
-            let can_publish = state.key_rotator.is_some();
-            connections
-                .into_iter()
-                .map(|connection| present(connection, can_publish))
-                .collect::<Vec<_>>()
+            present_all(&state, connections).await
         }
         Err(e) => {
             error!("Failed to list VTA connections for the key inventory: {}", e);
@@ -2863,7 +2924,7 @@ mod tests {
             moving_from: None,
         });
 
-        let shown = serde_json::to_string(&present(connection, true)).unwrap();
+        let shown = serde_json::to_string(&present(connection, true, None)).unwrap();
 
         assert!(!shown.contains("vta-control-key"), "{shown}");
         assert!(shown.contains("#key-2"), "{shown}");
@@ -2884,6 +2945,35 @@ mod tests {
                 Some(StatusCode::BAD_REQUEST)
             );
         }
+    }
+
+    #[test]
+    fn a_connection_holding_a_control_key_is_shown_with_its_algorithm_and_never_stores_it() {
+        use crate::config::vta::ControlKeyAlgorithm;
+        let mut connection = new_connection();
+        let shown = serde_json::to_value(present(connection.clone(), true, None)).unwrap();
+        assert!(
+            shown["control_key_state"]
+                .get("control_key_algorithm")
+                .is_none()
+        );
+
+        connection.control_key_ref = Some("vta-control-key-c".to_string());
+        let shown =
+            serde_json::to_value(present(connection.clone(), true, Some(ControlKeyAlgorithm::MlDsa87))).unwrap();
+        assert_eq!(shown["control_key_state"]["control_key_algorithm"], "mldsa87");
+
+        let reread: VtaConnection = serde_json::from_value(shown).unwrap();
+        assert_eq!(
+            reread
+                .control_key_state
+                .control_key_algorithm,
+            None
+        );
+        assert!(
+            serde_json::to_value(&connection).unwrap()["control_key_state"].is_null(),
+            "a stored record carries no algorithm"
+        );
     }
 
     #[test]
@@ -4119,6 +4209,37 @@ mod tests {
     /// The identifier the operator is asked to grant is the published
     /// `did:webvh`, it names the connection, and the key it declares is the
     /// ML-DSA-87 key stored, with its algorithm, in the secrets store.
+    /// The algorithm is read from the published key: no registry, and so no
+    /// secrets store, is there to read the stored key from.
+    #[tokio::test]
+    async fn listing_names_the_control_key_algorithm_without_reading_the_secret() {
+        let storage = tempfile::tempdir().expect("storage");
+        let (state, _dir) = state_publishing_under(storage.path()).await;
+        assert!(state.registry.is_none());
+        let store: Arc<dyn SecretsStore> = Arc::new(RecordingSecrets(Default::default()));
+        let mut published = new_connection();
+        give_connection_a_control_identity(&state, &store, &mut published, ControlIdentity::Webvh, None)
+            .await
+            .expect("provisioned");
+        let mut did_key = new_connection();
+        did_key.id = "did-key-connection".to_string();
+        did_key.control_key_ref = Some("vta-control-key-did-key-connection".to_string());
+        let mut keyless = new_connection();
+        keyless.id = "keyless".to_string();
+
+        let shown = present_all(&state, vec![published, did_key, keyless]).await;
+
+        let algorithms: Vec<_> = shown
+            .iter()
+            .map(|c| {
+                c.control_key_state
+                    .control_key_algorithm
+            })
+            .collect();
+        use crate::config::vta::ControlKeyAlgorithm::{Ed25519, MlDsa87};
+        assert_eq!(algorithms, vec![Some(MlDsa87), Some(Ed25519), None]);
+    }
+
     #[tokio::test]
     async fn a_new_connection_authenticates_as_a_published_did_webvh() {
         let storage = tempfile::tempdir().expect("storage");
