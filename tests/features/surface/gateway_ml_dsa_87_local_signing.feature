@@ -1,0 +1,54 @@
+Feature: The gateway signs with its own ML-DSA-87 key
+  With no trust agent signing for it, a gateway whose did.signing_key_algorithm is mldsa87 signs
+  with an ML-DSA-87 key that its did:webvh publishes as {did}#key-3. Its credentials carry an
+  mldsa87-jcs-2024 proof and its tokens name ML-DSA-87 with that key as their kid, as a trust
+  agent's ML-DSA-87 key signs them. A gateway set to ed25519 keeps signing as it always did:
+  eddsa-rdfc-2022 proofs and EdDSA tokens.
+
+  Scenario: Gateway signs locally with ML-DSA-87
+    Given the gateway signs with its own "mldsa87" key
+    And MCP surface "alpha" targets MCP server "bravo"
+    And the surface has an explicit inbound identity slot for MCP
+    And MCP server "bravo" supports tool invocation
+    When the caller invokes MCP tool "get_news" with a valid inbound identity payload
+    Then the response status is 200
+    And the credential MCP server "bravo" received carries an "mldsa87-jcs-2024" proof
+    And the credential MCP server "bravo" received verifies under the gateway DID's ML-DSA-87 key
+
+  Scenario: Gateway signs a token locally with ML-DSA-87
+    Given the gateway signs with its own "mldsa87" key
+    And the operator has a managed connection for agent "alpha" allowing audience "/reports"
+    And agent "alpha" holds an identity assertion for subject "did:example:user"
+    When agent "alpha" exchanges the identity assertion for a token scoped to audience "/reports"
+    Then the response status is 200
+    And the issued token is signed with ML-DSA-87 by the gateway DID's key "key-3"
+    And the issued token verifies under the ML-DSA-87 key the gateway publishes for verifiers
+
+  Scenario: A locally signed ML-DSA-87 ID-JAG with a forged signature is refused
+    Given the gateway signs with its own "mldsa87" key
+    And the operator has a managed connection for agent "alpha" that can issue ID-JAG
+    And agent "alpha" holds an identity assertion for subject "did:example:user"
+    And agent "alpha" has obtained an ID-JAG redeemable at the gateway
+    And the signature of agent "alpha"'s ID-JAG is forged
+    When agent "alpha" redeems the ID-JAG for a token scoped to audience "/reports"
+    Then the response status is 400
+    And the response is an "invalid_grant" error
+    And the response says "ML-DSA-87 signature does not verify"
+    And no token is issued
+
+  Scenario: Ed25519 local mode signs credentials as before
+    Given the gateway signs with its own "ed25519" key
+    And MCP surface "alpha" targets MCP server "bravo"
+    And the surface has an explicit inbound identity slot for MCP
+    And MCP server "bravo" supports tool invocation
+    When the caller invokes MCP tool "get_news" with a valid inbound identity payload
+    Then the response status is 200
+    And the credential MCP server "bravo" received carries an "eddsa-rdfc-2022" proof
+
+  Scenario: Ed25519 local mode signs tokens as before
+    Given the gateway signs with its own "ed25519" key
+    And the operator has a managed connection for agent "alpha" allowing audience "/reports"
+    And agent "alpha" holds an identity assertion for subject "did:example:user"
+    When agent "alpha" exchanges the identity assertion for a token scoped to audience "/reports"
+    Then the response status is 200
+    And the issued token is signed with EdDSA by the gateway's own key

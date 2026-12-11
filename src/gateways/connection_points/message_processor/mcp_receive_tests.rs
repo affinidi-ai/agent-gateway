@@ -1418,6 +1418,7 @@ async fn fabric_consent_flow() {
     let holder_key = ssi::jwk::JWK::generate_ed25519().unwrap();
     let holder_did = peer(&holder_key);
     let signing_config = Arc::new(tokio::sync::RwLock::new(crate::identity::VCIssuerConfig {
+        ml_dsa_87_key: None,
         storage_path: Default::default(),
         proxy_did: sender_did.clone(),
         signing_key: sender_key,

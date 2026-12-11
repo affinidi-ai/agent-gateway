@@ -302,17 +302,42 @@ fn managed_request_surface(
     surface_id.filter(|_| role == Some(IdentityOrigin::Managed))
 }
 
+/// The fragment of the gateway DID's ML-DSA-87 verification method.
+pub const ML_DSA_87_KEY_ID: &str = "key-3";
+
 /// VC Issuer configuration
 #[derive(Debug, Clone)]
 pub struct VCIssuerConfig {
     /// The proxy's DID (did:web)
     pub proxy_did: String,
 
-    /// The proxy's signing key
+    /// The proxy's Ed25519 key, which also updates its `did:webvh` log
     pub signing_key: JWK,
+
+    /// The ML-DSA-87 key the gateway signs with in place of `signing_key`, when chosen
+    pub ml_dsa_87_key: Option<Arc<crate::vta::local::MlDsa87Key>>,
 
     /// Storage path for keys and DIDs
     pub storage_path: PathBuf,
+}
+
+impl VCIssuerConfig {
+    /// The verification method of the ML-DSA-87 key, which is also the `kid` of its tokens.
+    pub fn ml_dsa_87_method(&self) -> String {
+        format!("{}#{ML_DSA_87_KEY_ID}", self.proxy_did)
+    }
+
+    /// A compact JWS of `payload` under the explicit `typ`, signed with the gateway's chosen key.
+    pub(crate) fn sign_gateway_jwt(
+        &self,
+        payload: &serde_json::Value,
+        typ: &str,
+    ) -> Result<String> {
+        match &self.ml_dsa_87_key {
+            Some(key) => Ok(key.sign_jwt(&self.ml_dsa_87_method(), typ, payload)?),
+            None => VCIssuer::sign_jwt_with_typ(payload, &self.signing_key, typ),
+        }
+    }
 }
 
 /// Saved issuer configuration
@@ -320,6 +345,102 @@ pub struct VCIssuerConfig {
 struct SavedIssuerConfig {
     proxy_did: String,
     signing_key: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "zeroizing_seed")]
+    ml_dsa_87_seed: Option<zeroize::Zeroizing<String>>,
+}
+
+mod zeroizing_seed {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use zeroize::Zeroizing;
+
+    pub fn serialize<S: Serializer>(
+        seed: &Option<Zeroizing<String>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match seed {
+            Some(seed) => serializer.serialize_some(seed.as_str()),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Zeroizing<String>>, D::Error> {
+        Ok(Option::<String>::deserialize(deserializer)?.map(Zeroizing::new))
+    }
+}
+
+/// The ML-DSA-87 key stored with the gateway identity, if it has one.
+fn stored_ml_dsa_87_key(saved: &SavedIssuerConfig) -> Result<Option<Arc<crate::vta::local::MlDsa87Key>>> {
+    saved
+        .ml_dsa_87_seed
+        .as_deref()
+        .map(|seed| crate::vta::local::MlDsa87Key::from_seed_hex(seed).map(Arc::new))
+        .transpose()
+        .context("issuer_config.json holds an ML-DSA-87 seed that does not parse")
+}
+
+/// The ML-DSA-87 key the gateway signs with: the stored one unless `ed25519` is chosen.
+fn chosen_ml_dsa_87_key(
+    stored: Option<Arc<crate::vta::local::MlDsa87Key>>,
+    algorithm: Option<crate::config::vta::ControlKeyAlgorithm>,
+) -> Option<Arc<crate::vta::local::MlDsa87Key>> {
+    use crate::config::vta::ControlKeyAlgorithm;
+
+    match (algorithm, stored) {
+        (Some(ControlKeyAlgorithm::Ed25519), _) => None,
+        (Some(ControlKeyAlgorithm::MlDsa87), None) => {
+            warn!(
+                "did.signing_key_algorithm is mldsa87, but this gateway's identity was created with an Ed25519 key \
+                 only; it keeps signing with Ed25519, because an ML-DSA-87 key is minted only with a new identity"
+            );
+            None
+        }
+        (_, stored) => stored,
+    }
+}
+
+/// The algorithm a gateway creating its identity signs with: the one chosen, otherwise
+/// ML-DSA-87 where its DID can be a `did:webvh`, and Ed25519 where it cannot.
+fn new_identity_algorithm(
+    algorithm: Option<crate::config::vta::ControlKeyAlgorithm>
+) -> Result<crate::config::vta::ControlKeyAlgorithm> {
+    use crate::config::vta::ControlKeyAlgorithm;
+
+    match algorithm {
+        Some(ControlKeyAlgorithm::MlDsa87) if !cfg!(feature = "didwebvh") => {
+            anyhow::bail!(
+                "did.signing_key_algorithm mldsa87 needs a did:webvh gateway DID, which this build cannot publish"
+            )
+        }
+        Some(algorithm) => Ok(algorithm),
+        None if cfg!(feature = "didwebvh") => Ok(ControlKeyAlgorithm::MlDsa87),
+        None => Ok(ControlKeyAlgorithm::Ed25519),
+    }
+}
+
+/// Publishes `key` in a gateway DID document as the Multikey `{did}#key-3`, under
+/// `assertionMethod` and `authentication`.
+fn publish_ml_dsa_87_key(
+    document: &mut serde_json::Value,
+    did: &str,
+    key: &crate::vta::local::MlDsa87Key,
+) -> Result<()> {
+    let method_id = format!("{did}#{ML_DSA_87_KEY_ID}");
+    document["verificationMethod"]
+        .as_array_mut()
+        .context("gateway DID document has no verificationMethod")?
+        .push(json!({
+            "id": &method_id,
+            "type": "Multikey",
+            "controller": did,
+            "publicKeyMultibase": key.public_key_multibase(),
+        }));
+    for relationship in ["assertionMethod", "authentication"] {
+        document[relationship]
+            .as_array_mut()
+            .with_context(|| format!("gateway DID document has no {relationship}"))?
+            .push(json!(&method_id));
+    }
+    Ok(())
 }
 
 /// Response containing agent DID and credential
@@ -439,12 +560,35 @@ pub struct AgentDidSweep {
 }
 
 impl VCIssuer {
+    /// An issuer whose gateway identity signs with Ed25519.
+    #[cfg(test)]
     pub async fn new(
         storage_path: impl AsRef<std::path::Path>,
         proxy_domain: impl AsRef<str>,
         identity_store: Arc<dyn IdentityStore>,
         vc_issuer: Option<Arc<dyn VcIssuer>>,
         vp_issuer: Option<Arc<dyn VpIssuer>>,
+    ) -> Result<Self> {
+        Self::with_signing_algorithm(
+            storage_path,
+            proxy_domain,
+            identity_store,
+            vc_issuer,
+            vp_issuer,
+            Some(crate::config::vta::ControlKeyAlgorithm::Ed25519),
+        )
+        .await
+    }
+
+    /// An issuer whose gateway identity signs with `signing_algorithm`, as
+    /// `did.signing_key_algorithm` chooses it.
+    pub async fn with_signing_algorithm(
+        storage_path: impl AsRef<std::path::Path>,
+        proxy_domain: impl AsRef<str>,
+        identity_store: Arc<dyn IdentityStore>,
+        vc_issuer: Option<Arc<dyn VcIssuer>>,
+        vp_issuer: Option<Arc<dyn VpIssuer>>,
+        signing_algorithm: Option<crate::config::vta::ControlKeyAlgorithm>,
     ) -> Result<Self> {
         let storage_path = storage_path
             .as_ref()
@@ -457,7 +601,8 @@ impl VCIssuer {
         tokio::fs::create_dir_all(&storage_path).await?;
 
         // Load or generate proxy DID and keys
-        let config = Self::load_or_create_config(storage_path.clone(), proxy_domain.clone()).await?;
+        let config =
+            Self::load_or_create_config_for(storage_path.clone(), proxy_domain.clone(), signing_algorithm).await?;
         if let Some(stored_domain) = stale_localhost_did_domain(&config.proxy_did, &proxy_domain) {
             warn!(
                 gateway_did = %config.proxy_did,
@@ -856,7 +1001,11 @@ impl VCIssuer {
             obj.entry("kid".to_string())
                 .or_insert_with(|| json!("key-1"));
         }
-        Ok(json!({ "keys": [jwk] }))
+        let mut keys = vec![jwk];
+        if let Some(ml_dsa_87) = &config.ml_dsa_87_key {
+            keys.push(ml_dsa_87.public_jwk(&config.ml_dsa_87_method()));
+        }
+        Ok(json!({ "keys": keys }))
     }
 
     /// Get the signing keys as Secrets for DID authentication
@@ -938,14 +1087,18 @@ impl VCIssuer {
                 (format!("{}#key-p256-1", config.proxy_did), serde_json::json!({}))
             };
 
-            gateway_did_document(
+            let mut document = gateway_did_document(
                 &config.proxy_did,
                 &config.signing_key,
                 &x25519_key_id,
                 x25519_public_jwk,
                 &p256_key_id,
                 p256_public_jwk,
-            )
+            )?;
+            if let Some(ml_dsa_87) = &config.ml_dsa_87_key {
+                publish_ml_dsa_87_key(&mut document, &config.proxy_did, ml_dsa_87)?;
+            }
+            Ok(document)
         }
     }
 
@@ -1487,11 +1640,26 @@ impl VCIssuer {
 
     /// Loads the gateway's keys and DID, creating or upgrading them first when they are not all
     /// published yet.
+    #[cfg(test)]
     async fn load_or_create_config(
         storage_path: PathBuf,
         proxy_domain: String,
     ) -> Result<VCIssuerConfig> {
-        Self::load_or_create_config_within(storage_path, proxy_domain, GATEWAY_DID_CREATE_LOCK_TIMEOUT).await
+        Self::load_or_create_config_for(
+            storage_path,
+            proxy_domain,
+            Some(crate::config::vta::ControlKeyAlgorithm::Ed25519),
+        )
+        .await
+    }
+
+    /// [`Self::load_or_create_config`] signing with `algorithm` (see `did.signing_key_algorithm`).
+    async fn load_or_create_config_for(
+        storage_path: PathBuf,
+        proxy_domain: String,
+        algorithm: Option<crate::config::vta::ControlKeyAlgorithm>,
+    ) -> Result<VCIssuerConfig> {
+        Self::load_or_create_config_within(storage_path, proxy_domain, algorithm, GATEWAY_DID_CREATE_LOCK_TIMEOUT).await
     }
 
     /// A gateway whose keys and DID are all in place only reads them. Any other start creates
@@ -1504,11 +1672,12 @@ impl VCIssuer {
     async fn load_or_create_config_within(
         storage_path: PathBuf,
         proxy_domain: String,
+        algorithm: Option<crate::config::vta::ControlKeyAlgorithm>,
         lock_timeout: std::time::Duration,
     ) -> Result<VCIssuerConfig> {
         use crate::storage::file_lock::LockOutcome;
 
-        if let Some(config) = Self::load_published_config(&storage_path).await? {
+        if let Some(config) = Self::load_published_config(&storage_path, algorithm).await? {
             return Ok(config);
         }
         let _lock = match lock_gateway_did(&storage_path, lock_timeout).await {
@@ -1527,14 +1696,14 @@ impl VCIssuer {
                 None
             }
             LockOutcome::TimedOut => {
-                return Self::load_published_config(&storage_path)
+                return Self::load_published_config(&storage_path, algorithm)
                     .await?
                     .context(
                         "Timed out waiting for the gateway DID lock held by another gateway creating the gateway DID",
                     );
             }
         };
-        Self::create_or_complete_config(storage_path, proxy_domain).await
+        Self::create_or_complete_config(storage_path, proxy_domain, algorithm).await
     }
 
     /// Whether a gateway identity is already in place: its config, both key agreement keys,
@@ -1558,7 +1727,10 @@ impl VCIssuer {
     /// The saved config of a gateway whose keys, DID document and, with `didwebvh`, `did:webvh`
     /// DID are all in place, read without creating anything; `None` when any is missing. A key
     /// file that does not parse is an error, as it is when the keys are created.
-    async fn load_published_config(storage_path: &Path) -> Result<Option<VCIssuerConfig>> {
+    async fn load_published_config(
+        storage_path: &Path,
+        algorithm: Option<crate::config::vta::ControlKeyAlgorithm>,
+    ) -> Result<Option<VCIssuerConfig>> {
         if !tokio::fs::try_exists(storage_path.join("did.json")).await? {
             return Ok(None);
         }
@@ -1580,9 +1752,11 @@ impl VCIssuer {
         {
             return Ok(None);
         }
+        let ml_dsa_87_key = chosen_ml_dsa_87_key(stored_ml_dsa_87_key(&saved)?, algorithm);
         Ok(Some(VCIssuerConfig {
             proxy_did: saved.proxy_did,
             signing_key: serde_json::from_value(saved.signing_key)?,
+            ml_dsa_87_key,
             storage_path: storage_path.to_path_buf(),
         }))
     }
@@ -1591,10 +1765,13 @@ impl VCIssuer {
     async fn create_or_complete_config(
         storage_path: PathBuf,
         proxy_domain: String,
+        algorithm: Option<crate::config::vta::ControlKeyAlgorithm>,
     ) -> Result<VCIssuerConfig> {
         let config_path = storage_path.join("issuer_config.json");
 
-        let (key, proxy_did, is_new_config) = if let Some(content) = read_issuer_file(&config_path).await? {
+        let (key, proxy_did, stored_ml_dsa_87, is_new_config) = if let Some(content) =
+            read_issuer_file(&config_path).await?
+        {
             // Load existing config
             let saved: SavedIssuerConfig = serde_json::from_str(&content)?;
             if stored_challenge_setting_is_true(&content) {
@@ -1606,15 +1783,19 @@ impl VCIssuer {
                 );
             }
 
-            (serde_json::from_value(saved.signing_key)?, saved.proxy_did, false)
+            let stored = stored_ml_dsa_87_key(&saved)?;
+            (serde_json::from_value(saved.signing_key)?, saved.proxy_did, stored, false)
         } else {
             // Generate new key pair
             let key = JWK::generate_ed25519().context("Failed to generate Ed25519 key")?;
+            let ml_dsa_87_key = (new_identity_algorithm(algorithm)?
+                == crate::config::vta::ControlKeyAlgorithm::MlDsa87)
+                .then(|| Arc::new(crate::vta::local::MlDsa87Key::generate()));
 
             // Create did:web DID
             let proxy_did = format!("did:web:{}", proxy_domain.replace(":", "%3A"));
 
-            (key, proxy_did, true)
+            (key, proxy_did, ml_dsa_87_key, true)
         };
 
         // Save config if it's new
@@ -1622,6 +1803,9 @@ impl VCIssuer {
             let saved = SavedIssuerConfig {
                 proxy_did: proxy_did.clone(),
                 signing_key: serde_json::to_value(&key)?,
+                ml_dsa_87_seed: stored_ml_dsa_87
+                    .as_ref()
+                    .map(|key| key.seed_hex()),
             };
 
             let content = serde_json::to_string_pretty(&saved)?;
@@ -1691,7 +1875,7 @@ impl VCIssuer {
         let restored = false;
 
         if should_update_did_doc && !restored {
-            let did_doc = gateway_did_document(
+            let mut did_doc = gateway_did_document(
                 &proxy_did,
                 &key,
                 &x25519_secret.id,
@@ -1699,6 +1883,9 @@ impl VCIssuer {
                 &p256_secret.id,
                 public_key_agreement_jwk(&p256_secret, "P-256")?,
             )?;
+            if let Some(ml_dsa_87) = &stored_ml_dsa_87 {
+                publish_ml_dsa_87_key(&mut did_doc, &proxy_did, ml_dsa_87)?;
+            }
 
             let did_doc_json = serde_json::to_string_pretty(&did_doc)?;
             crate::storage::did_artifacts::write_did_document(&storage_path, &did_doc_json).await?;
@@ -1716,6 +1903,9 @@ impl VCIssuer {
                     let saved = SavedIssuerConfig {
                         proxy_did: new_did.clone(),
                         signing_key: serde_json::to_value(&key)?,
+                        ml_dsa_87_seed: stored_ml_dsa_87
+                            .as_ref()
+                            .map(|key| key.seed_hex()),
                     };
                     write_issuer_file(&config_path, &serde_json::to_string_pretty(&saved)?).await?;
 
@@ -1733,6 +1923,7 @@ impl VCIssuer {
         Ok(VCIssuerConfig {
             proxy_did,
             signing_key: key,
+            ml_dsa_87_key: chosen_ml_dsa_87_key(stored_ml_dsa_87, algorithm),
             storage_path,
         })
     }
@@ -2121,10 +2312,12 @@ impl VCIssuer {
         // `.await` on the authority — the local connector re-enters this same
         // `RwLock` to read the signing key, and tokio's write-preferring lock
         // would deadlock on a reentrant read if a writer were queued.
-        let (local_signing_key, local_issuer_did) = {
-            let config = self.config.read().await;
-            (config.signing_key.clone(), config.proxy_did.clone())
-        };
+        let local = self
+            .config
+            .read()
+            .await
+            .clone();
+        let local_issuer_did = local.proxy_did.clone();
 
         // The `issuer` claim must name whoever actually holds the signing key,
         // otherwise the credential cannot be verified against the published
@@ -2173,7 +2366,7 @@ impl VCIssuer {
                     .sign_token(&payload)
                     .await?
             }
-            None => Self::sign_jwt(&payload, &local_signing_key)?,
+            None => local.sign_gateway_jwt(&payload, "JWT")?,
         };
 
         Ok(jwt)
@@ -2344,7 +2537,7 @@ impl VCIssuer {
     ) -> Result<String> {
         let config = self.config.read().await;
         let gateway_did = config.proxy_did.clone();
-        let jwt = Self::sign_jwt(payload, &config.signing_key)?;
+        let jwt = config.sign_gateway_jwt(payload, "JWT")?;
         drop(config);
         info!(did = %gateway_did, "✍️ Signed JWT with gateway key");
         Ok(jwt)
@@ -2360,7 +2553,7 @@ impl VCIssuer {
     ) -> Result<String> {
         let config = self.config.read().await;
         let gateway_did = config.proxy_did.clone();
-        let jwt = Self::sign_jwt_with_typ(payload, &config.signing_key, typ)?;
+        let jwt = config.sign_gateway_jwt(payload, typ)?;
         drop(config);
         info!(did = %gateway_did, typ = typ, "✍️ Signed typed JWT with gateway key");
         Ok(jwt)
@@ -3831,6 +4024,7 @@ mod tests {
         let started = VCIssuer::load_or_create_config_within(
             dir.to_path_buf(),
             "example.com".to_string(),
+            Some(crate::config::vta::ControlKeyAlgorithm::Ed25519),
             std::time::Duration::from_millis(50),
         )
         .await;
@@ -3867,6 +4061,7 @@ mod tests {
         let started = VCIssuer::load_or_create_config_within(
             dir.to_path_buf(),
             "example.com".to_string(),
+            Some(crate::config::vta::ControlKeyAlgorithm::Ed25519),
             std::time::Duration::from_millis(50),
         )
         .await;
@@ -5292,6 +5487,253 @@ mod tests {
         };
         key.verify(signing_input.as_bytes(), &signature)
             .is_ok()
+    }
+
+    async fn ml_dsa_87_issuer(
+        dir: &std::path::Path,
+        algorithm: Option<crate::config::vta::ControlKeyAlgorithm>,
+    ) -> VCIssuer {
+        crate::gateways::did_cache::init_shared_resolver()
+            .await
+            .unwrap();
+        VCIssuer::with_signing_algorithm(
+            dir,
+            "example.com",
+            Arc::new(MockIdentityStore::new()) as Arc<dyn IdentityStore>,
+            None,
+            None,
+            algorithm,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn test_new_identity_without_a_choice_signs_with_an_ml_dsa_87_key_its_did_publishes() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let issuer = ml_dsa_87_issuer(temp_dir.path(), None).await;
+        let config = issuer
+            .config
+            .read()
+            .await
+            .clone();
+        let key = config
+            .ml_dsa_87_key
+            .clone()
+            .expect("a new identity mints an ML-DSA-87 key");
+        assert!(
+            config
+                .proxy_did
+                .starts_with("did:webvh:"),
+            "{}",
+            config.proxy_did
+        );
+
+        let log = crate::storage::did_artifacts::read_did_log_raw(temp_dir.path())
+            .await
+            .unwrap()
+            .expect("a DID log");
+        let state = crate::identity::didwebvh::signing_key_repair::latest_entry(&log).unwrap()["state"].clone();
+        let method_id = config.ml_dsa_87_method();
+        assert_eq!(method_id, format!("{}#key-3", config.proxy_did));
+        let method = state["verificationMethod"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|method| method["id"] == method_id.as_str())
+            .unwrap_or_else(|| panic!("{method_id} is not published: {state}"))
+            .clone();
+        assert_eq!(
+            method["publicKeyMultibase"],
+            key.public_key_multibase()
+                .as_str()
+        );
+        for relationship in ["assertionMethod", "authentication"] {
+            assert!(
+                state[relationship]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|id| id == method_id.as_str()),
+                "{relationship}: {state}"
+            );
+        }
+        let served = issuer
+            .get_did_document()
+            .await
+            .unwrap();
+        assert!(
+            served
+                .to_string()
+                .contains(&key.public_key_multibase()),
+            "did.json publishes it too"
+        );
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn test_ml_dsa_87_key_is_kept_across_restarts_and_ed25519_choice_signs_with_ed25519() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let first = ml_dsa_87_issuer(temp_dir.path(), None).await;
+        let minted = first
+            .config
+            .read()
+            .await
+            .ml_dsa_87_key
+            .clone()
+            .expect("minted");
+        drop(first);
+
+        let again = ml_dsa_87_issuer(temp_dir.path(), None).await;
+        assert_eq!(
+            again
+                .config
+                .read()
+                .await
+                .ml_dsa_87_key
+                .as_ref()
+                .map(|key| key.public_key_multibase()),
+            Some(minted.public_key_multibase()),
+            "the stored seed survives the did:webvh upgrade and a restart"
+        );
+
+        let ed25519 = ml_dsa_87_issuer(temp_dir.path(), Some(crate::config::vta::ControlKeyAlgorithm::Ed25519)).await;
+        let jwt = ed25519
+            .sign_jwt_with_gateway_key(&json!({"sub": "s"}))
+            .await
+            .unwrap();
+        let header: serde_json::Value = serde_json::from_slice(
+            &base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, jwt.split('.').next().unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(header["alg"], "EdDSA");
+        assert_eq!(
+            ed25519
+                .signing_public_jwks()
+                .await
+                .unwrap()["keys"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1,
+            "only the Ed25519 key is published while it signs"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_new_identity_choosing_ed25519_has_no_ml_dsa_87_key() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let issuer = ml_dsa_87_issuer(temp_dir.path(), Some(crate::config::vta::ControlKeyAlgorithm::Ed25519)).await;
+
+        assert!(
+            issuer
+                .config
+                .read()
+                .await
+                .ml_dsa_87_key
+                .is_none()
+        );
+        let saved = read_issuer_file(
+            &temp_dir
+                .path()
+                .join("issuer_config.json"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!saved.contains("ml_dsa_87_seed"), "{saved}");
+    }
+
+    #[tokio::test]
+    async fn test_existing_ed25519_identity_choosing_ml_dsa_87_keeps_signing_with_ed25519() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        drop(ml_dsa_87_issuer(temp_dir.path(), Some(crate::config::vta::ControlKeyAlgorithm::Ed25519)).await);
+
+        let issuer = ml_dsa_87_issuer(temp_dir.path(), Some(crate::config::vta::ControlKeyAlgorithm::MlDsa87)).await;
+
+        assert!(
+            issuer
+                .config
+                .read()
+                .await
+                .ml_dsa_87_key
+                .is_none()
+        );
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn test_ml_dsa_87_gateway_signs_tokens_and_credentials_under_its_did_key() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let issuer = ml_dsa_87_issuer(temp_dir.path(), None).await;
+        let config = issuer
+            .config
+            .read()
+            .await
+            .clone();
+        let key = config
+            .ml_dsa_87_key
+            .clone()
+            .unwrap();
+
+        let jwt = issuer
+            .sign_jwt_with_gateway_key_typ(&json!({"sub": "s"}), "at+jwt")
+            .await
+            .unwrap();
+        let header: serde_json::Value = serde_json::from_slice(
+            &base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, jwt.split('.').next().unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(header["alg"], "ML-DSA-87");
+        assert_eq!(
+            header["kid"],
+            config
+                .ml_dsa_87_method()
+                .as_str()
+        );
+        let jwks = issuer
+            .signing_public_jwks()
+            .await
+            .unwrap();
+        let published = jwks["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|jwk| jwk["kid"] == header["kid"])
+            .cloned()
+            .unwrap_or_else(|| panic!("the ML-DSA-87 key is not published: {jwks}"));
+        let public = crate::jwt_bearer::ml_dsa::public_key_of(&serde_json::from_value(published).unwrap()).unwrap();
+        crate::jwt_bearer::ml_dsa::verify_compact(&jwt, &public).expect("verifies under the published key");
+
+        let credential = crate::identity::ssi::vc_issuer::VcSigner::sign(
+            &LocalVcSigner::new(Arc::clone(&issuer.config)),
+            json!({
+                "@context": ["https://www.w3.org/ns/credentials/v2"],
+                "type": ["VerifiableCredential"],
+                "issuer": config.proxy_did,
+                "credentialSubject": { "id": "did:example:agent" },
+            }),
+        )
+        .await
+        .unwrap();
+        let mut document = credential.clone();
+        let proof = document
+            .as_object_mut()
+            .unwrap()
+            .remove("proof")
+            .unwrap();
+        assert_eq!(proof["cryptosuite"], "mldsa87-jcs-2024");
+        assert_eq!(
+            proof["verificationMethod"],
+            config
+                .ml_dsa_87_method()
+                .as_str()
+        );
+        crate::identity::ssi::di_jcs::verify_jcs_proof_with_key(&document, &proof, &key.public_key_multibase())
+            .expect("verifies under the gateway's ML-DSA-87 key");
     }
 
     #[tokio::test]

@@ -7,6 +7,7 @@
 //! The gateway adds none of the VTA's key custody, access control or audit: it
 //! signs with keys it already holds in memory.
 
+mod ml_dsa;
 mod signers;
 
 use base64::Engine as _;
@@ -18,6 +19,7 @@ use zeroize::Zeroizing;
 
 use super::error::VtaError;
 
+pub use ml_dsa::MlDsa87Key;
 pub use signers::{VtaDiSigner, VtaSsiSigner};
 
 /// The Ed25519 key of a JWK's private part (`d`).

@@ -15,9 +15,9 @@ anything within its grant until that grant is revoked.
 ## Local signing
 
 With no trust agent chosen, the gateway signs with its own keys: the same keys, the same DIDs,
-the same JWKS and the same `kid`s as always. Every signature is made by the VTA signing library,
-`vta-signing`, running inside the gateway process, so local and remote signing share one code
-path.
+the same JWKS and the same `kid`s as always. Every Ed25519 signature is made by the VTA signing
+library, `vta-signing`, running inside the gateway process, so local and remote signing share one
+code path; ML-DSA-87 signatures (below) are made in the gateway process too.
 
 - The key files stay the source of truth (`issuer_config.json`, agent identity records,
   `did:webvh` key pairs). Nothing new is persisted: the gateway holds each private key in
@@ -28,9 +28,25 @@ path.
 - Tokens are signed over the exact payload bytes the gateway builds, so claims are not
   reserialised. The only difference a verifier can see is the order of the header members,
   which the library sorts.
-- Credential and presentation proofs are `eddsa-rdfc-2022`: the gateway builds the canonical
-  hash data and the library signs those bytes, so gateways that predate `eddsa-jcs-2022`
-  verification still accept them. `did:webvh` log entries are signed the same way.
+- With the Ed25519 key, credential and presentation proofs are `eddsa-rdfc-2022`: the gateway
+  builds the canonical hash data and the library signs those bytes, so gateways that predate
+  `eddsa-jcs-2022` verification still accept them. `did:webvh` log entries are signed the same
+  way, always with the Ed25519 key, which stays the log's update key.
+- **ML-DSA-87.** `did.signing_key_algorithm` in `gateway.json` (`ed25519` or `mldsa87`) chooses
+  the key the gateway signs with. Absent, a gateway creating its identity mints an ML-DSA-87 key
+  beside its Ed25519 one, and an existing gateway keeps signing as it did; `ed25519` always signs
+  with the Ed25519 key. The ML-DSA-87 seed is stored in `issuer_config.json`, encrypted at rest
+  like the other keys, and the gateway's `did:webvh` publishes the key as the Multikey
+  `{did}#key-3` under `assertionMethod` and `authentication`. Credentials then carry an
+  `mldsa87-jcs-2024` proof (SHA-512 over the JCS proof configuration, which carries the
+  credential's `@context`, and the JCS credential; `proofValue` base58btc), and tokens
+  (agent identity credentials, STS access tokens, ID-JAGs, the Fabric issuer attestation) name
+  `alg: ML-DSA-87` with `kid` `{did}#key-3`, the same values a trust agent's ML-DSA-87 key gives.
+  The JWKS publishes the key as an `AKP` JWK beside the Ed25519 one. Signing is done in the
+  gateway with `affinidi-data-integrity` (`mldsa87-jcs-2024` named explicitly) and
+  `affinidi-crypto`, since the released `vta-signing` has no ML-DSA. A peer gateway verifies
+  them only from the release that verifies `mldsa87-jcs-2024` and ML-DSA-87 tokens; against an
+  older one, set `ed25519`.
 - Not covered: DIDComm (the messaging library needs the key material for key agreement), the
   HMAC transit token, third-party client assertion keys, x402 chain keys, and the control key
   the gateway authenticates to a trust agent with.
@@ -932,7 +948,14 @@ staying scoped to one context, which each such test names.
 
 - **The gateway's own keys live in its files.** Local signing is one code path, not a custody
   improvement; a KMS or HSM would plug in behind the library's `Signer` trait.
-- **Credential proofs are `eddsa-rdfc-2022`** until every peer verifies `eddsa-jcs-2022`.
+- **Ed25519 credential proofs are `eddsa-rdfc-2022`** until every peer verifies `eddsa-jcs-2022`.
+- **An existing gateway does not move to ML-DSA-87.** An ML-DSA-87 key is minted only when the
+  gateway creates its identity; `mldsa87` on a gateway created with Ed25519 only is logged and
+  ignored. Choosing `ed25519` on a gateway with an ML-DSA-87 key stops publishing that key in
+  the JWKS at the next start, so ML-DSA-87 tokens it signed before stop verifying there.
+- **Agent presentations stay Ed25519.** The holder proof of a presentation is made with the
+  agent's own key, which the gateway mints as Ed25519, so a presentation it signs locally is
+  `eddsa-rdfc-2022` whichever key signs its credentials.
 - **AP2 gateway presentations always sign locally**, even when a trust agent is chosen.
 
 ### Transports

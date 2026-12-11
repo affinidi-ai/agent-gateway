@@ -1142,6 +1142,7 @@ mod tests {
         key: &JWK,
     ) -> Arc<RwLock<VCIssuerConfig>> {
         Arc::new(RwLock::new(VCIssuerConfig {
+            ml_dsa_87_key: None,
             storage_path: Default::default(),
             proxy_did: did.to_string(),
             signing_key: key.clone(),
@@ -1708,6 +1709,7 @@ mod tests {
         let holder_key = JWK::generate_ed25519().unwrap();
         let holder_did = two_key_peer_did(&holder_key);
         let config = Arc::new(RwLock::new(VCIssuerConfig {
+            ml_dsa_87_key: None,
             storage_path: Default::default(),
             proxy_did: issuer_did,
             signing_key,

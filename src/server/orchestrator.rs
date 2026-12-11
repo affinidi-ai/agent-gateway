@@ -1207,7 +1207,7 @@ pub async fn run_axum_proxy(
     );
 
     let vc_issuer = Some(Arc::new(
-        crate::identity::VCIssuer::new(
+        crate::identity::VCIssuer::with_signing_algorithm(
             &bootstrap_config
                 .storage_paths
                 .vc_keys,
@@ -1215,6 +1215,9 @@ pub async fn run_axum_proxy(
             identity_store,
             None,
             None,
+            network_config
+                .did
+                .signing_key_algorithm,
         )
         .await?,
     ));

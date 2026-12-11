@@ -135,6 +135,8 @@ pub struct SurfaceConfigBuilder {
     /// The gateway logs at info level, which shows its `audit` target events and its
     /// delegation events.
     pub logs_at_info: bool,
+    /// The gateway's `did.signing_key_algorithm`; the harness pins `ed25519` when absent.
+    pub signing_key_algorithm: Option<&'static str>,
     /// The tenant that owns the surface; appliance-wide when absent.
     pub tenant_id: Option<String>,
     /// The `[credential_policy]` rules the gateway starts with set to `enforce`.
@@ -399,6 +401,7 @@ impl Default for SurfaceConfigBuilder {
             audit_log_keeps_every_event: false,
             feature_flags_on: Vec::new(),
             logs_at_info: false,
+            signing_key_algorithm: None,
             tenant_id: None,
             enforced_credential_rules: Vec::new(),
             token_request_timeout_secs: None,
