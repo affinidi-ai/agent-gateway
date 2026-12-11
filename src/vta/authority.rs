@@ -598,14 +598,12 @@ impl CredentialAuthority for VtaCredentialAuthority {
         }
 
         let mut keys: Vec<Value> = Vec::with_capacity(1 + self.retiring_keys.len() + self.carried_over_jwks.len());
+        let public_key = self
+            .signing_key_public_multibase()
+            .await?;
         keys.push(
-            self.resolve_jwk(
-                &self.signing_key_id,
-                self.signing_key_public
-                    .as_deref(),
-            )
-            .await
-            .map_err(anyhow::Error::from)?,
+            self.token_key(&public_key)?
+                .jwk(&self.signing_key_id),
         );
         for (key_id, public_key) in &self.retiring_keys {
             // A retiring key that cannot be resolved must not take the whole
@@ -682,6 +680,7 @@ mod live_tests {
     struct MockVta {
         signing: Arc<SigningKey>,
         sign_calls: Arc<AtomicUsize>,
+        show_calls: Arc<AtomicUsize>,
         last_key_id: Arc<Mutex<Option<String>>>,
         /// When set, the `keys/sign-jws` response echoes this `keyId` instead of
         /// the requested one — used to drive the fail-closed attribution check.
@@ -725,6 +724,8 @@ mod live_tests {
             }));
         }
         if type_uri.contains("keys/show") {
+            vta.show_calls
+                .fetch_add(1, Ordering::SeqCst);
             // Return the signing key's public key as the VTA records it:
             // multibase base58btc of `0xed01 ++ ed25519-pubkey`.
             let pub_bytes = vta
@@ -793,6 +794,7 @@ mod live_tests {
         let vta = MockVta {
             signing,
             sign_calls: Arc::new(AtomicUsize::new(0)),
+            show_calls: Arc::new(AtomicUsize::new(0)),
             last_key_id: Arc::new(Mutex::new(None)),
             key_id_echo_override: Arc::new(Mutex::new(None)),
             tamper: Arc::new(Mutex::new(None)),
@@ -837,6 +839,27 @@ mod live_tests {
             .expect("the JWS verifies against the VTA signing key");
         let decode = |s: &str| serde_json::from_slice::<Value>(&unb64(s)).expect("json part");
         (decode(parts[0]), decode(parts[1]))
+    }
+
+    /// The issuer and the key set of a cold authority read the key once.
+    #[tokio::test]
+    async fn the_signing_key_is_read_once_for_the_issuer_and_the_key_set() {
+        let signing = Arc::new(SigningKey::from_bytes(&[15u8; 32]));
+        let (base, vta) = spawn(Arc::clone(&signing)).await;
+        let auth = authority(&base, "key-gateway-jwt");
+        auth.issuer_did()
+            .await
+            .expect("issuer");
+        let jwks = auth
+            .issuer_jwks()
+            .await
+            .expect("key set");
+        assert_eq!(jwks["keys"][0]["kid"], "key-gateway-jwt");
+        assert_eq!(
+            vta.show_calls
+                .load(Ordering::SeqCst),
+            1
+        );
     }
 
     /// A key recorded with a supplied public key is one the agent signs with:
@@ -1610,7 +1633,7 @@ mod ml_dsa_87_tests {
     /// `{DID}#key-0` though the document does not list it. A signing key named
     /// `{DID}#key-0` is that update key, whether the document gives the name to
     /// the context's ML-DSA-87 key (as one composed before this was fixed did)
-    /// or to nothing: nothing is signed with it.
+    /// or to nothing: nothing is signed with it and it is not published.
     #[tokio::test]
     async fn test_a_key_whose_did_publishes_another_key_under_its_name_signs_nothing() {
         use crate::identity::authority::CredentialAuthority;
@@ -1639,6 +1662,10 @@ mod ml_dsa_87_tests {
             for refused in [
                 authority
                     .issuer_did()
+                    .await
+                    .map(|_| ()),
+                authority
+                    .issuer_jwks()
                     .await
                     .map(|_| ()),
                 authority

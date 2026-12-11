@@ -17,6 +17,12 @@ changes:
         A JWKS request read the same trust agent's keys up to four times, and each read signed in
         again when the trust agent refused, about 7 KB per ML-DSA-87 sign-in. A refused sign-in is
         now the answer for 5 seconds, until the control key changes.
+    - timestamp: '2026-12-11T13:00:00Z'
+      title: Read a trust agent signing key once for the issuer and the published keys
+      description: >-
+        On a cold start the gateway asked the trust agent for its signing key twice, once for the
+        token issuer and once for the JWKS, 4.6 KB each for an ML-DSA-87 key. The JWKS now reuses
+        the key read and checked for the issuer, so a key refused for signing is not published.
   removed: []
   security: []
   breaking: []
