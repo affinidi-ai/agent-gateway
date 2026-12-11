@@ -188,4 +188,10 @@ changes:
         its next entry, signed by the key it already trusts. The update_keys file keeps every
         unspent seed, and a pre-rotated entry is appended only under the gateway DID lock: on a
         volume without file locks the repair waits for the next start or promotion.
+    - timestamp: '2026-12-11T18:00:00Z'
+      title: Redact the issuer keys from debug output of the stored gateway identity
+      description: >-
+        The stored gateway identity (issuer_config.json as read) printed its Ed25519 private
+        JWK and its ML-DSA-87 seed in debug output. Its debug output now shows the DID only
+        and marks both keys as redacted.
   breaking: []

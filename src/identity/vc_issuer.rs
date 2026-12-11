@@ -345,12 +345,35 @@ impl VCIssuerConfig {
 }
 
 /// Saved issuer configuration
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct SavedIssuerConfig {
     proxy_did: String,
     signing_key: serde_json::Value,
     #[serde(default, skip_serializing_if = "Option::is_none", with = "zeroizing_seed")]
     ml_dsa_87_seed: Option<zeroize::Zeroizing<String>>,
+}
+
+impl std::fmt::Debug for SavedIssuerConfig {
+    fn fmt(
+        &self,
+        f: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        let Self {
+            proxy_did,
+            signing_key: _,
+            ml_dsa_87_seed,
+        } = self;
+        f.debug_struct("SavedIssuerConfig")
+            .field("proxy_did", proxy_did)
+            .field("signing_key", &"<redacted>")
+            .field(
+                "ml_dsa_87_seed",
+                &ml_dsa_87_seed
+                    .as_ref()
+                    .map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 mod zeroizing_seed {
@@ -6862,6 +6885,23 @@ mod tests {
         .expect("an issuer_config.json written before the setting was removed must still load");
 
         assert_eq!(saved.proxy_did, "did:web:gateway.example.com");
+    }
+
+    #[test]
+    fn saved_issuer_config_debug_prints_no_key_material() {
+        let saved: SavedIssuerConfig = serde_json::from_value(json!({
+            "proxy_did": "did:web:gateway.example.com",
+            "signing_key": {"kty": "OKP", "crv": "Ed25519", "x": "public-x", "d": "private-d-value"},
+            "ml_dsa_87_seed": "5eed5eed5eed5eed"
+        }))
+        .expect("issuer config parses");
+
+        let printed = format!("{saved:?}");
+
+        assert!(printed.contains("did:web:gateway.example.com"), "{printed}");
+        for secret in ["private-d-value", "5eed5eed5eed5eed"] {
+            assert!(!printed.contains(secret), "Debug output leaks key material: {printed}");
+        }
     }
 
     #[test]
