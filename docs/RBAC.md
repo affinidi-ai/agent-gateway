@@ -232,6 +232,23 @@ owner's role. Trust agent connections are tenant-owned records: see
 [`ACCESS_TOKENS.md`](ACCESS_TOKENS.md#tenant-ownership) and
 [`TRUST_AGENT_SIGNING.md`](TRUST_AGENT_SIGNING.md#tenancy).
 
+## Workload issuers
+
+The agent platforms whose Workload Authorization Grants the MCP issuer accepts are managed by
+their own permission family ([`workload_issuer_admin.rs`](../src/sts/workload_issuer_admin.rs)):
+
+| Routes | Permission |
+| --- | --- |
+| `GET /v1/sts/workload-issuers`, `GET /v1/sts/workload-issuers/{id}` | `workload_issuers.view` |
+| `POST /v1/sts/workload-issuers`, `PUT /v1/sts/workload-issuers/{id}` | `workload_issuers.edit` |
+| `DELETE /v1/sts/workload-issuers/{id}` | `workload_issuers.delete` |
+
+The built-in defaults grant all three to `administrator` only. A workload issuer belongs to a
+tenant, or to the appliance when it names none, and a tenant's personal access token reads its
+own and the appliance's workload issuers and changes only its own. A personal access token limited
+to named resources is refused all five routes. See
+[`STS.md`](STS.md#workload-authorization-grants).
+
 ## Maintenance and welcome routes
 
 `POST /v1/logs/truncate` removes the rotated `agent-gateway*.log*` files and keeps the current

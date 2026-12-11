@@ -7,6 +7,7 @@ import CredentialProvidersTab from './SettingsPage/CredentialProvidersTab';
 import CredentialTokensTab from './CredentialsPage/CredentialTokensTab';
 import DelegatedAccessTab from './CredentialsPage/DelegatedAccessTab';
 import StsClientsTab from './CredentialsPage/StsClientsTab';
+import WorkloadIssuersTab from './CredentialsPage/WorkloadIssuersTab';
 import { useDelegationVault } from './CredentialsPage/useDelegationVault';
 import { usePermissions } from '../context/PermissionsContext';
 import {
@@ -20,13 +21,15 @@ type TabKey =
   | 'credential-providers'
   | 'credential-tokens'
   | 'delegated-access'
-  | 'sts-clients';
+  | 'sts-clients'
+  | 'workload-issuers';
 const VALID_TABS: TabKey[] = [
   'jwt-verification',
   'credential-providers',
   'credential-tokens',
   'delegated-access',
   'sts-clients',
+  'workload-issuers',
 ];
 const VAULT_TABS: TabKey[] = ['credential-tokens', 'delegated-access'];
 
@@ -49,12 +52,14 @@ const CredentialsPage: React.FC = () => {
   const [searchTerm, setSearchTerm] = useState('');
   const canViewAudit = !permissionsLoading && hasPermission('audit.view');
   const canViewSts = !permissionsLoading && hasPermission('sts_clients.view');
+  const canViewWorkloadIssuers = !permissionsLoading && hasPermission('workload_issuers.view');
   const vault = useDelegationVault();
 
   useEffect(() => {
     if (permissionsLoading) return;
     const hidden =
       (activeTab === 'sts-clients' && !canViewSts) ||
+      (activeTab === 'workload-issuers' && !canViewWorkloadIssuers) ||
       (activeTab === 'credential-providers' && !canViewProviders) ||
       (activeTab === 'jwt-verification' && !canViewStrategies) ||
       (VAULT_TABS.includes(activeTab) && !canViewVault);
@@ -66,6 +71,7 @@ const CredentialsPage: React.FC = () => {
     activeTab,
     defaultTab,
     canViewSts,
+    canViewWorkloadIssuers,
     canViewProviders,
     canViewStrategies,
     canViewVault,
@@ -178,6 +184,20 @@ const CredentialsPage: React.FC = () => {
             }
           >
             <StsClientsTab externalSearchTerm={searchTerm} />
+          </Tab>
+        )}
+
+        {canViewWorkloadIssuers && (
+          <Tab
+            eventKey="workload-issuers"
+            tabAttrs={{ 'data-testid': 'credentials-workload-issuers-tab-trigger' }}
+            title={
+              <>
+                <i className="fas fa-robot"></i> Workload Issuers
+              </>
+            }
+          >
+            <WorkloadIssuersTab externalSearchTerm={searchTerm} />
           </Tab>
         )}
       </Tabs>

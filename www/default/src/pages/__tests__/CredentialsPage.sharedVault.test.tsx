@@ -22,6 +22,7 @@ jest.mock('../../context/PermissionsContext', () => ({
 jest.mock('../../utils/toaster', () => ({ showToast: jest.fn() }));
 jest.mock('../SettingsPage/StrategiesTab', () => () => null);
 jest.mock('../CredentialsPage/StsClientsTab', () => () => null);
+jest.mock('../CredentialsPage/WorkloadIssuersTab', () => () => null);
 
 const mockFetch = apiClient.fetch as jest.Mock;
 

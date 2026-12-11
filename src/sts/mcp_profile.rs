@@ -190,6 +190,7 @@ impl McpIssuerProfile {
             "token_endpoint": format!("{}/token", self.issuer),
             "jwks_uri": format!("{}/jwks.json", self.issuer),
             "grant_types_supported": [super::types::GRANT_TYPE_TOKEN_EXCHANGE, super::types::GRANT_TYPE_JWT_BEARER],
+            "authorization_grant_profiles_supported": [super::workload_grant::WORKLOAD_GRANT_PROFILE],
             "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
             "subject_token_types_supported": [super::types::TOKEN_TYPE_JWT, super::types::TOKEN_TYPE_ID_TOKEN],
             "requested_token_types_supported": [super::types::TOKEN_TYPE_ACCESS_TOKEN, super::types::TOKEN_TYPE_JWT, super::types::TOKEN_TYPE_ID_JAG]
@@ -222,11 +223,7 @@ impl McpIssuerProfile {
         }
         if scopes.len() > 128
             || scopes.iter().any(|scope| {
-                scope.is_empty()
-                    || scope.len() > 256
-                    || scope
-                        .bytes()
-                        .any(|byte| !matches!(byte, 0x21 | 0x23..=0x5b | 0x5d..=0x7e))
+                !is_scope_token(scope)
                     || !client
                         .allowed_scopes
                         .contains(scope)
@@ -287,6 +284,15 @@ impl McpIssuerProfile {
         }
         Ok(resource.to_string())
     }
+}
+
+/// A scope token as RFC 6749 §3.3 spells one, at most 256 bytes.
+pub(crate) fn is_scope_token(scope: &str) -> bool {
+    !scope.is_empty()
+        && scope.len() <= 256
+        && scope
+            .bytes()
+            .all(|byte| matches!(byte, 0x21 | 0x23..=0x5b | 0x5d..=0x7e))
 }
 
 pub fn canonical_https_url(value: &str) -> Result<Url, StsError> {
@@ -477,6 +483,16 @@ mod tests {
         assert_eq!(metadata["issuer"], profile.issuer);
         assert_eq!(metadata["token_endpoint"], "https://gateway.example/api/oauth2/mcp/token");
         assert_eq!(metadata["jwks_uri"], "https://gateway.example/api/oauth2/mcp/jwks.json");
+        assert_eq!(
+            metadata["authorization_grant_profiles_supported"],
+            serde_json::json!([crate::sts::workload_grant::WORKLOAD_GRANT_PROFILE])
+        );
+        assert!(
+            metadata["grant_types_supported"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!(super::super::types::GRANT_TYPE_JWT_BEARER))
+        );
         assert!(
             metadata
                 .get("authorization_endpoint")
