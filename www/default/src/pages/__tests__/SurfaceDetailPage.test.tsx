@@ -106,6 +106,14 @@ function MockSurfaceFormShell(props: any) {
         Undo Public access
       </button>
       <button onClick={() => props.setJsonOverride('{ "name": ')}>Type unfinished config</button>
+      <button
+        onClick={() => {
+          const target = props.builder.state.nodes.find((n: any) => n.id === 'target');
+          props.builder.handleNodeUpdate('target', { ...target.config, target_auth_secret_id: '' });
+        }}
+      >
+        Clear the Target authentication secret
+      </button>
       <output data-testid="config-text">{props.jsonOverride ?? ''}</output>
       <output data-testid="access-point-route-suffix">
         {String(accessPoint()?.config?.route_suffix)}
@@ -1207,6 +1215,35 @@ describe('SurfaceDetailPage drafts', () => {
     expect(await screen.findByTestId('access-point-public')).toHaveTextContent('undefined');
     expect(screen.queryByTestId('surface-draft-banner')).toBeNull();
     expect(localStorage.getItem(key)).toBeNull();
+  });
+
+  it('keeps no new draft while Target authentication has no secret picked, so the stored one stays', async () => {
+    (apiClient.getSurface as jest.Mock).mockImplementation(async (id: string) => ({
+      ...surface,
+      surface_id: id,
+      target: {
+        endpoint: 'https://agent.example',
+        auth: {
+          method: {
+            static_secret: {
+              secret_id: 'sec-1',
+              header_name: 'Authorization',
+              header_format: 'Bearer {value}',
+            },
+          },
+          fallback: 'reject',
+        },
+      },
+    }));
+    renderDraftPage();
+    await editAndKeep();
+    const kept = readDraft('user-1', 's1')!;
+    expect(JSON.parse(kept.snapshot).payload.target.auth).toBeDefined();
+
+    fireEvent.click(screen.getByText('Clear the Target authentication secret'));
+    await act(() => new Promise<void>(resolve => setTimeout(resolve, 0)));
+
+    expect(readDraft('user-1', 's1')).toEqual(kept);
   });
 
   it('keeps the Config view text that does not parse yet with the draft', async () => {

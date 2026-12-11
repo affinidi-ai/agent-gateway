@@ -17,6 +17,7 @@ import { useSaveShortcut } from '../components/surface-builder/hooks/useSaveShor
 import { useSurfaceDraft } from '../components/surface-builder/hooks/useSurfaceDraft';
 import { useDraftOwner } from '../context/DraftOwnerContext';
 import { configTextOf, readDraft, withConfigText } from '../utils/surfaceDrafts';
+import { hasPendingTargetAuth } from '../components/surface-builder/elements/targetAuthPending';
 import { withoutNodePositions } from '../utils/surfaceDirtySignature';
 import SurfaceFormShell, {
   type SurfaceFormView,
@@ -602,7 +603,12 @@ const AddSurfacePage: React.FC = () => {
     signature: currentSignature,
     hasChanges,
     capture: () =>
-      withConfigText(JSON.stringify({ payload: buildSurfacePayload(), customName }), jsonOverride),
+      hasPendingTargetAuth(builder.state.nodes)
+        ? ''
+        : withConfigText(
+            JSON.stringify({ payload: buildSurfacePayload(), customName }),
+            jsonOverride
+          ),
     restore: snapshot => {
       try {
         const kept = JSON.parse(snapshot) as {

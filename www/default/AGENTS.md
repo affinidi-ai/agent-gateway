@@ -1082,6 +1082,11 @@ version until the draft is saved.
   that is not a draft, including one whose snapshot is not a JSON object with a `payload` object,
   and never throws when the browser refuses storage. A draft also keeps the Config view's text
   while it does not parse (`withConfigText`, `configTextOf`), and reopening puts it back.
+  While a Managed Agent or Transit Point has Target authentication on with no secret or provider
+  picked (`hasPendingTargetAuth`, `elements/targetAuthPending.ts`), the editors keep no new
+  draft and the earlier one stays: a draft is built from the payload, which carries no
+  Target authentication for that element, so reopening it would show Target authentication off
+  and Save would remove a stored one.
   `savedSurfaceFingerprint` fingerprints a saved surface without what the gateway reports
   without a save, so it changes only when someone saves.
 - **Owner.** `App.tsx` reads `user_id` from `/api/auth/check` on every check, also after a

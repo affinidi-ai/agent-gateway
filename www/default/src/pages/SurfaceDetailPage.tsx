@@ -31,6 +31,7 @@ import {
   savedSurfaceFingerprint,
   withConfigText,
 } from '../utils/surfaceDrafts';
+import { hasPendingTargetAuth } from '../components/surface-builder/elements/targetAuthPending';
 import { useDraftOwner } from '../context/DraftOwnerContext';
 import { formatDateTime } from '../utils/stringUtils';
 import SurfaceFormShell, {
@@ -1748,7 +1749,10 @@ const SurfaceDetailPage: React.FC = () => {
     busy: saving || deleting,
     signature: currentSignature,
     hasChanges: hasChangesToKeep,
-    capture: () => withConfigText(captureSnapshot(), jsonOverride),
+    capture: () =>
+      hasPendingTargetAuth(builder.state.nodes)
+        ? ''
+        : withConfigText(captureSnapshot(), jsonOverride),
     restore: snapshot => {
       applyRef.current(snapshot);
       setJsonOverride(configTextOf(snapshot));
