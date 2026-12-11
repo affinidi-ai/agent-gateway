@@ -685,6 +685,12 @@ pub enum SurfaceSourceAuthConfig {
     JwtBearer(JwtSourceAuthConfig),
     ApiKey(ApiKeySourceAuthConfig),
     ApiKeyProvider(ApiKeyProviderSourceAuthConfig),
+    DidAuth(DidAuthSourceAuthConfig),
+}
+
+#[derive(Debug, Clone)]
+pub struct DidAuthSourceAuthConfig {
+    pub header_name: String,
 }
 
 #[derive(Debug, Clone)]
@@ -1060,7 +1066,9 @@ mod tests {
                 assert_eq!(config.jwks_url, "https://issuer.example/.well-known/jwks.json");
                 assert_eq!(config.issuer, "https://issuer.example");
             }
-            super::SurfaceSourceAuthConfig::ApiKey(_) | super::SurfaceSourceAuthConfig::ApiKeyProvider(_) => {
+            super::SurfaceSourceAuthConfig::ApiKey(_)
+            | super::SurfaceSourceAuthConfig::ApiKeyProvider(_)
+            | super::SurfaceSourceAuthConfig::DidAuth(_) => {
                 panic!("expected JWT Bearer config");
             }
         }
@@ -1070,7 +1078,9 @@ mod tests {
                 assert_eq!(config.secret_id, "secret");
                 assert_eq!(config.valid_key, "valid");
             }
-            super::SurfaceSourceAuthConfig::JwtBearer(_) | super::SurfaceSourceAuthConfig::ApiKeyProvider(_) => {
+            super::SurfaceSourceAuthConfig::JwtBearer(_)
+            | super::SurfaceSourceAuthConfig::ApiKeyProvider(_)
+            | super::SurfaceSourceAuthConfig::DidAuth(_) => {
                 panic!("expected API Key config");
             }
         }
@@ -1082,7 +1092,9 @@ mod tests {
                 assert_eq!(config.client_id, "client");
                 assert_eq!(config.valid_key, "valid");
             }
-            super::SurfaceSourceAuthConfig::JwtBearer(_) | super::SurfaceSourceAuthConfig::ApiKey(_) => {
+            super::SurfaceSourceAuthConfig::JwtBearer(_)
+            | super::SurfaceSourceAuthConfig::ApiKey(_)
+            | super::SurfaceSourceAuthConfig::DidAuth(_) => {
                 panic!("expected API Key Provider config")
             }
         }

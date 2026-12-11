@@ -29,9 +29,10 @@ pub struct StartedSignIn {
 
 pub use crate::bdd_support::config::single_surface_fixture::{
     ApiKeyProviderSourceAuthConfig, ApiKeySourceAuthConfig, CallerKeyFixture, CredentialProviderKind,
-    DelegatedCredentialInjection, JwtSourceAuthConfig, RequestPolicyFixture, SurfaceConfigBuilder,
-    SurfaceCredentialDelegationConfig, SurfaceCustomMetadataConfig, SurfaceSourceAuthConfig, SurfaceTargetAuthConfig,
-    SurfaceTransitPointConfig, TransitPointHeaderMetadataMappingRow, TransitPointManagedIdentityConfig,
+    DelegatedCredentialInjection, DidAuthSourceAuthConfig, JwtSourceAuthConfig, RequestPolicyFixture,
+    SurfaceConfigBuilder, SurfaceCredentialDelegationConfig, SurfaceCustomMetadataConfig, SurfaceSourceAuthConfig,
+    SurfaceTargetAuthConfig, SurfaceTransitPointConfig, TransitPointHeaderMetadataMappingRow,
+    TransitPointManagedIdentityConfig,
 };
 
 use tempfile::TempDir;
@@ -169,6 +170,8 @@ pub struct SurfaceWorld {
     pub affinidi_well_available: bool,
     pub affinidi_terms_manifest: serde_json::Value,
     pub caller_did: Option<String>,
+    /// The caller of a DID Auth surface: its key, challenge and session.
+    pub did_auth_caller: Option<crate::steps::did_auth::DidAuthCaller>,
     pub external_agent_card_did: Option<String>,
     pub derived_identity_schema: Option<serde_json::Value>,
     pub captured_mcp_identity_schema: Option<serde_json::Value>,
@@ -329,6 +332,7 @@ impl SurfaceWorld {
                 "published_at": "2026-08-31T13:24:23Z"
             }),
             caller_did: None,
+            did_auth_caller: None,
             external_agent_card_did: None,
             derived_identity_schema: None,
             captured_mcp_identity_schema: None,

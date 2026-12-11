@@ -31,6 +31,13 @@ pub fn caller_authentication_method_json(config: &SurfaceSourceAuthConfig) -> Va
             method
         }
         SurfaceSourceAuthConfig::ApiKey(cfg) => api_key_source_auth_method_json(&cfg.header_name, &cfg.secret_id),
+        SurfaceSourceAuthConfig::DidAuth(cfg) => json!({
+            "type": "did_auth",
+            "extraction": {
+                "source": "http_header",
+                "field": cfg.header_name,
+            },
+        }),
         SurfaceSourceAuthConfig::ApiKeyProvider(cfg) => json!({
             "type": "api_key_provider",
             "extraction": {

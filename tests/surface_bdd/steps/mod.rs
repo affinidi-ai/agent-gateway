@@ -12,6 +12,7 @@ pub mod credential_references;
 pub mod credential_save;
 pub mod dashboard_routes;
 pub mod delegation_log;
+pub mod did_auth;
 pub mod gateway_caller_rule;
 pub mod gateway_did;
 pub mod gateway_ml_dsa_87_local_signing;

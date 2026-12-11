@@ -815,7 +815,7 @@ pub(crate) async fn build_new_surface_payload(
     payload
 }
 
-fn record_caller_response(
+pub(crate) fn record_caller_response(
     world: &mut SurfaceWorld,
     response: RecordedHttpResponse,
 ) {
@@ -1011,7 +1011,7 @@ async fn send_raw_string_request_with_headers_and_record(
     record_replacement_mock_observation(world).await;
 }
 
-async fn send_request_to_path_and_record(
+pub(crate) async fn send_request_to_path_and_record(
     world: &mut SurfaceWorld,
     path_and_query: &str,
     headers: Vec<(String, String)>,
@@ -2918,7 +2918,7 @@ fn api_key_source_auth(world: &SurfaceWorld) -> (String, String) {
             SurfaceSourceAuthConfig::ApiKeyProvider(config) => {
                 Some((config.header_name.clone(), config.valid_key.clone()))
             }
-            SurfaceSourceAuthConfig::JwtBearer(_) => None,
+            SurfaceSourceAuthConfig::JwtBearer(_) | SurfaceSourceAuthConfig::DidAuth(_) => None,
         })
         .expect("api key source_auth must be configured")
 }
