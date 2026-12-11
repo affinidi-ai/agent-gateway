@@ -347,14 +347,15 @@ pub async fn discard_pending(control_key_path: &Path) {
 }
 
 /// Replace the key inside the `did:webvh` the gateway publishes for its `[vta]`
-/// block with a new key of `algorithm`, through the running `client`. The DID,
-/// and the grant on the trust agent, stay as they are.
+/// block with a new key of `algorithm`, or else of the current key's algorithm,
+/// through the running `client`. The DID, and the grant on the trust agent,
+/// stay as they are.
 pub async fn rotate_published_webvh(
     client: &VtaRestClient,
     auth_dir: &Path,
     did: &str,
     control_key_path: &Path,
-    algorithm: crate::config::vta::ControlKeyAlgorithm,
+    algorithm: Option<crate::config::vta::ControlKeyAlgorithm>,
 ) -> Result<Rotated, RotateLiveError> {
     use super::auth_did::{introduce_key, keep_only_key, next_key_fragment, settle_to_key};
 
@@ -375,7 +376,7 @@ pub async fn rotate_published_webvh(
         .map_err(|e| VtaError::Config(format!("could not read the auth DID log: {e}")))?
         .unwrap_or_default();
     let next_fragment = next_key_fragment(&raw);
-    let next = ControlKey::generate_for(algorithm);
+    let next = ControlKey::generate_for(algorithm.unwrap_or_else(|| current.algorithm()));
     let pending = pending_key_path(control_key_path);
     write_seed(&pending, &next).await?;
     if let Err(e) = introduce_key(auth_dir, did, &current, &next_fragment, &next).await {
@@ -953,10 +954,15 @@ mod tests {
         let (path, old, did, client) = published_webvh_gateway(&mock, dir.path(), &url).await;
         let auth_dir = super::super::auth_did::auth_did_dir(dir.path());
 
-        let rotated =
-            rotate_published_webvh(&client, &auth_dir, &did, &path, crate::config::vta::ControlKeyAlgorithm::MlDsa87)
-                .await
-                .expect("rotate");
+        let rotated = rotate_published_webvh(
+            &client,
+            &auth_dir,
+            &did,
+            &path,
+            Some(crate::config::vta::ControlKeyAlgorithm::MlDsa87),
+        )
+        .await
+        .expect("rotate");
 
         assert_eq!((rotated.previous_did.as_str(), rotated.new_did.as_str()), (did.as_str(), did.as_str()));
         assert_eq!(client.control_did(), did);
@@ -1004,14 +1010,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_published_did_webvh_rotates_to_the_algorithm_asked_for() {
+    async fn a_published_did_webvh_asked_for_no_algorithm_keeps_its_keys_algorithm() {
         let mock = new_mock();
         let dir = tempfile::tempdir().unwrap();
         let url = serve(&mock).await;
-        let (path, _old, did, client) = published_webvh_gateway(&mock, dir.path(), &url).await;
+        let (path, old, did, client) = published_webvh_gateway(&mock, dir.path(), &url).await;
+        assert_eq!(old.algorithm(), crate::config::vta::ControlKeyAlgorithm::Ed25519);
         let auth_dir = super::super::auth_did::auth_did_dir(dir.path());
 
-        rotate_published_webvh(&client, &auth_dir, &did, &path, crate::config::vta::ControlKeyAlgorithm::Ed25519)
+        rotate_published_webvh(&client, &auth_dir, &did, &path, None)
             .await
             .expect("rotate");
 
@@ -1035,9 +1042,14 @@ mod tests {
             .unwrap()
             .refused_fragment = Some("key-2".to_string());
 
-        let refused =
-            rotate_published_webvh(&client, &auth_dir, &did, &path, crate::config::vta::ControlKeyAlgorithm::MlDsa87)
-                .await;
+        let refused = rotate_published_webvh(
+            &client,
+            &auth_dir,
+            &did,
+            &path,
+            Some(crate::config::vta::ControlKeyAlgorithm::MlDsa87),
+        )
+        .await;
 
         assert!(
             matches!(refused, Err(RotateLiveError::Failed(VtaError::MlDsa87SignInRefused { status: 403, .. }))),
@@ -1083,7 +1095,7 @@ mod tests {
         let url = serve(&mock).await;
         let (path, _, did, client) = published_webvh_gateway(&mock, dir.path(), &url).await;
         let auth_dir = super::super::auth_did::auth_did_dir(dir.path());
-        rotate_published_webvh(&client, &auth_dir, &did, &path, crate::config::vta::ControlKeyAlgorithm::MlDsa87)
+        rotate_published_webvh(&client, &auth_dir, &did, &path, Some(crate::config::vta::ControlKeyAlgorithm::MlDsa87))
             .await
             .expect("to ML-DSA-87");
         let first = read_key(&path)
@@ -1091,7 +1103,7 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        rotate_published_webvh(&client, &auth_dir, &did, &path, crate::config::vta::ControlKeyAlgorithm::MlDsa87)
+        rotate_published_webvh(&client, &auth_dir, &did, &path, Some(crate::config::vta::ControlKeyAlgorithm::MlDsa87))
             .await
             .expect("to another ML-DSA-87 key");
 

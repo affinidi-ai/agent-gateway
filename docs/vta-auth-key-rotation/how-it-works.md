@@ -21,8 +21,9 @@ lets the Gateway *ask* the trust agent to sign.
 There are two ways to replace a control key, one for each kind of ID. Neither is needed for the
 Gateway to sign with its own keys.
 
-A control key is Ed25519 or ML-DSA-87, a post-quantum signature. A rotation keeps the algorithm
-(for the `[vta]` block, the configured `control_key_algorithm`) unless it asks for ML-DSA-87, so
+A control key is Ed25519 or ML-DSA-87, a post-quantum signature. ML-DSA-87 is the default for a
+new key. A rotation keeps the current key's algorithm (for the `[vta]` block, unless
+`control_key_algorithm` is set) unless it asks for ML-DSA-87, so
 rotating is also how an existing Gateway moves to ML-DSA-87. ML-DSA-87 is used only behind a
 `did:webvh`: its public key is too large for a `did:key`. A Gateway with no domain to publish a
 `did:webvh` under keeps its Ed25519 key.
@@ -145,12 +146,15 @@ There is no schedule for it.
 The published document is changed with separate Ed25519 **update keys**, because a `did:webvh`
 log can only be signed with Ed25519. Each change is signed by an update key the previous change
 committed to only by its hash (pre-rotation), and that key is used once, so no public key anyone
-can read today can sign the next change.
+can read today can sign the next change. The next update key is kept in an `update_keys` file
+beside the DID's log in the Gateway's storage. A full backup includes it; if it is lost, the DID
+cannot be changed again and the connection has to be added again.
 
 The `[vta]` block's own `did:webvh`, published at `/vta-auth/did.jsonl` when its key is kept in a
 file, rotates the same way, from the **Control key** card or `POST /v1/vta/control-key/rotate`, on
-demand or on the `control_key_rotation_days` schedule, to a key of `control_key_algorithm`
-(ML-DSA-87 unless set). If the trust agent refuses the new key, the
+demand or on the `control_key_rotation_days` schedule, to a key of the algorithm asked for, else
+of `control_key_algorithm` when set, else of the current key's algorithm. If the trust agent
+refuses the new key, the
 old one is put back at once and stays the only one published. The key file and the published log
 are all the state it needs: if the Gateway stops halfway, the next start keeps whichever key is in
 the file and removes the other from the document. A key from `env://` or one made at each start

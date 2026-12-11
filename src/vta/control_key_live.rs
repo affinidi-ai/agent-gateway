@@ -284,6 +284,17 @@ async fn record_rotation(
     save_record(storage, &record).await
 }
 
+/// The algorithm a rotation of the published `did:webvh` key mints: the one
+/// asked for, else an explicit `control_key_algorithm`, else `None`, which keeps
+/// the current key's. The `mldsa87` default is for minting a first key only, so
+/// a published Ed25519 key with the setting unset keeps rotating Ed25519.
+fn published_rotation_algorithm(
+    requested: Option<ControlKeyAlgorithm>,
+    config: &VtaConfig,
+) -> Option<ControlKeyAlgorithm> {
+    requested.or(config.control_key_algorithm)
+}
+
 /// The `did:key` `[vta]` rotates with `acl/swap-key` stays Ed25519.
 const DID_KEY_STAYS_ED25519: &str =
     "the [vta] block's control key is a did:key, which rotates only to another Ed25519 key";
@@ -307,11 +318,7 @@ async fn perform(
             control_rotation::rotate_live(&live.client, &live.config, vta_did, key_path).await
         }
         super::RotatableKey::PublishedWebvh { path, did, auth_dir } => {
-            let algorithm = algorithm
-                .or(live
-                    .config
-                    .control_key_algorithm)
-                .unwrap_or(ControlKeyAlgorithm::MlDsa87);
+            let algorithm = published_rotation_algorithm(algorithm, &live.config);
             control_rotation::rotate_published_webvh(&live.client, auth_dir, did, path, algorithm).await
         }
     }
@@ -562,6 +569,20 @@ mod tests {
     async fn a_missing_record_reads_as_none() {
         let dir = tempfile::tempdir().expect("tempdir");
         assert_eq!(load_record(dir.path()).await, None);
+    }
+
+    #[test]
+    fn a_published_key_rotates_to_the_requested_then_the_set_then_its_own_algorithm() {
+        let unset = config_with_days(30);
+        assert_eq!(unset.control_key_algorithm, None);
+        assert_eq!(published_rotation_algorithm(None, &unset), None, "keeps the current key's algorithm");
+        let mut set = config_with_days(30);
+        set.control_key_algorithm = Some(ControlKeyAlgorithm::MlDsa87);
+        assert_eq!(published_rotation_algorithm(None, &set), Some(ControlKeyAlgorithm::MlDsa87));
+        assert_eq!(
+            published_rotation_algorithm(Some(ControlKeyAlgorithm::Ed25519), &set),
+            Some(ControlKeyAlgorithm::Ed25519)
+        );
     }
 
     #[test]

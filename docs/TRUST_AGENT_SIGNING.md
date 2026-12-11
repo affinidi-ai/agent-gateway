@@ -358,6 +358,13 @@ The update keys stay Ed25519: `did:webvh` 1.0 signs logs with `eddsa-jcs-2022` o
 keeps each one hidden behind a hash until it signs; once revealed it can no longer sign, so a key
 broken from its published public key cannot rewrite the log.
 
+The `update_keys` file beside each log (`<issuers>/vta_auth/update_keys` for the `[vta]` block,
+`<issuers>/vta_auth/connections/<id>/update_keys` for a connection) is the only thing that can
+update that DID. A full `.agbak` backup covers it, since it lies under `_storage`; a volume
+snapshot or file copy must include it with its log, from the same moment. If it is lost, the DID
+can no longer be changed: its control key cannot be rotated, and the connection has to be added
+again (for the `[vta]` block, a new `did:webvh` granted again on the trust agent).
+
 - A connection created through the API takes `"control_key_algorithm": "ed25519" | "mldsa87"`.
   Absent, it is `mldsa87` when the gateway publishes a `did:webvh` for the connection and
   `ed25519` otherwise. `mldsa87` for a connection that would authenticate as a `did:key`
@@ -589,8 +596,10 @@ The gateway rotates the `[vta]` block's control key while it runs when it holds 
 - Behind a `did:key` (`control_did_method = "did_key"`, no `auth_did`), it moves the access entry
   to a new Ed25519 `did:key` with `acl/swap-key`, as below.
 - Behind the `did:webvh` the gateway publishes at `/vta-auth/did.jsonl`, it keeps the DID and
-  replaces the key inside it with a new key of `control_key_algorithm` (ML-DSA-87 unless set; a
-  request's `{"algorithm": "ed25519" | "mldsa87"}` overrides it for one rotation), as for a
+  replaces the key inside it with a new key of the algorithm the request names
+  (`{"algorithm": "ed25519" | "mldsa87"}`), else of `control_key_algorithm` when it is set, else
+  of the current key's algorithm, so a published Ed25519 key with the setting unset keeps rotating
+  Ed25519, on demand and on schedule, until a rotation asks for ML-DSA-87. This is as for a
   connection you added: a log entry adds the new key beside the current one, the running client
   signs in with it, the new key is saved over the old one in the key file and a log entry retires
   the old one. Both entries are signed by pre-rotated update keys. A refused sign-in puts the current key back as the only one published, and nothing

@@ -6,8 +6,9 @@ changes:
       description: >-
         Rotating a control key can now move it to ML-DSA-87 without a new grant: send
         {"algorithm": "mldsa87"} to a connection's or the [vta] block's rotate endpoint. Without
-        it, a connection keeps its key's algorithm and the [vta] block uses its configured
-        control_key_algorithm, so a gateway set to ed25519 keeps rotating Ed25519. Connections and
+        it, a connection keeps its key's algorithm and the [vta] block uses control_key_algorithm
+        when it is set, else its key's algorithm, so an existing Ed25519 key keeps rotating Ed25519
+        until a rotation asks for ML-DSA-87. Connections and
         the [vta] status report pqc_rotation_available when a rotation to ML-DSA-87 can be tried
         now. A connection created as a did:key moves to a did:webvh when rotated to ML-DSA-87: the
         gateway publishes one with the current key and the new one, and moves the grant to it with
@@ -15,7 +16,8 @@ changes:
         did:key, and a move whose answer was lost is settled by signing in as the did:key first.
         The [vta] block's control key behind the did:webvh the gateway publishes can now be rotated
         too, on demand or on its schedule. Every log entry these rotations write is signed by a
-        pre-rotated Ed25519 update key. A gateway with no domain to publish under keeps its Ed25519
+        pre-rotated Ed25519 update key; the update_keys file beside each log is the only key that
+        can update that DID, so keep it in backups. A gateway with no domain to publish under keeps its Ed25519
         key, and a [vta] key from env:// or generated at each start is refused with the reason.
   changed: []
   fixed: []
