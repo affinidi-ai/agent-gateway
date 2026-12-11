@@ -2218,6 +2218,7 @@ const SurfaceDetailPage: React.FC = () => {
             <button
               type="button"
               className="btn btn-secondary btn-sm"
+              data-testid="surface-back-button"
               onClick={e => handleBack(e.currentTarget)}
               disabled={saving || deleting}
               title="Back to surfaces"

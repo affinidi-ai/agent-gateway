@@ -1122,7 +1122,7 @@ version until the draft is saved.
   - **Discard** in the banner and **Discard changes** in the header ask first
     (`surface-draft-discard-confirm`), then delete the draft and read the saved surface again from
     the gateway. The question's text waits for the designer's wording.
-  - Back leaves without a question and keeps the draft. The page shows no "Leave site?" dialog
+  - Back (`surface-back-button`) leaves without a question and keeps the draft. The page shows no "Leave site?" dialog
     and no Undo toast, unless the browser refuses the draft or nobody is signed in with an id:
     then closing the tab asks first, and Back with changes asks the same Discard question
     (`surface-draft-discard-confirm`), leaving only on **Discard**, as the changes are kept
