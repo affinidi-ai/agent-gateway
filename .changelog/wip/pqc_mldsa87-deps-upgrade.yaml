@@ -1,0 +1,15 @@
+branch: pqc/mldsa87-deps-upgrade
+changes:
+  added: []
+  changed:
+    - timestamp: '2026-12-10T09:44:18Z'
+      title: Validate remote did:webvh logs with didwebvh-rs 0.9
+      description: >-
+        The resolver the gateway uses to validate remote `did:webvh` logs moves from `didwebvh-rs`
+        0.8.3 to 0.9.0, and Trust Task and `eddsa-jcs-2022` signing move to
+        `affinidi-data-integrity` 0.10, `affinidi-secrets-resolver` 0.7 and `trust-tasks-proof`
+        0.46. Resolution, signing and verification behave as before.
+  fixed: []
+  removed: []
+  security: []
+  breaking: []
