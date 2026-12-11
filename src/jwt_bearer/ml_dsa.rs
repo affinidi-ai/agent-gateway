@@ -37,10 +37,14 @@ pub fn public_jwk(
 }
 
 /// The raw public key of an `AKP` JWK for `ML-DSA-87`. Any other key type,
-/// algorithm or length is refused, so the key alone decides the algorithm.
+/// algorithm or length is refused, so the key alone decides the algorithm, and
+/// so is a JWK carrying the private key.
 pub fn public_key_of(jwk: &Jwk) -> JwtBearerResult<Vec<u8>> {
     if jwk.kty != KTY || jwk.alg.as_deref() != Some(ALG) {
         return Err(JwtBearerError::InvalidToken(format!("an {ALG} token needs an {KTY} key whose alg is {ALG}")));
+    }
+    if jwk.carries_private_key {
+        return Err(JwtBearerError::InvalidToken(format!("a public {KTY} JWK must not carry 'priv'")));
     }
     let public_key = jwk
         .public_key
@@ -144,6 +148,26 @@ mod tests {
         for jwk in [other_alg, other_kty, short] {
             assert!(matches!(public_key_of(&jwk_of(jwk.clone())), Err(JwtBearerError::InvalidToken(_))), "{jwk}");
         }
+    }
+
+    #[test]
+    fn test_public_key_of_refuses_a_jwk_carrying_priv() {
+        let (_, public) = key(1);
+        let mut with_priv = public_jwk(&public, "k");
+        with_priv["priv"] = json!("c2VjcmV0LXNlZWQ");
+        let jwk = jwk_of(with_priv);
+
+        let err = public_key_of(&jwk).expect_err("a JWK with 'priv' is not a public key");
+        assert!(matches!(&err, JwtBearerError::InvalidToken(reason) if reason.contains("'priv'")), "{err:?}");
+        let printed = format!("{jwk:?}");
+        assert!(!printed.contains("c2VjcmV0LXNlZWQ"), "the private key is never kept: {printed}");
+        assert!(
+            !serde_json::to_value(&jwk)
+                .expect("serialises")
+                .as_object()
+                .expect("object")
+                .contains_key("priv")
+        );
     }
 
     #[test]

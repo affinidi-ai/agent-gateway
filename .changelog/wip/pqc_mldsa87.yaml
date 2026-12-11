@@ -202,4 +202,10 @@ changes:
         one surface's key could sign a token claiming another surface's DID. The token's kid
         must now be a method of the DID it claims; otherwise it is refused with
         invalid_grant.
+    - timestamp: '2026-12-11T18:20:00Z'
+      title: Refuse an ML-DSA-87 public key that carries its private key
+      description: >-
+        An AKP JWK carrying priv was read as an ML-DSA-87 public key, because unknown JWK
+        members were dropped. It is now refused, as RFC 9964 tooling refuses it, so a JWKS
+        that publishes a private key surfaces as an error. The private key is never kept.
   breaking: []

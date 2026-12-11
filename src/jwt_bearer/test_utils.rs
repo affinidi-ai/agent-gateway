@@ -50,6 +50,7 @@ pub fn static_okp_strategy(
                 x: Some(x.to_string()),
                 y: None,
                 public_key: None,
+                carries_private_key: false,
             }],
         },
         created_at: chrono::Utc::now(),

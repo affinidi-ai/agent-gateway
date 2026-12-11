@@ -171,6 +171,14 @@ pub struct Jwk {
     /// `AKP` public key (RFC 9964), base64url.
     #[serde(rename = "pub", skip_serializing_if = "Option::is_none")]
     pub public_key: Option<String>,
+
+    /// Whether the JWK carries an `AKP` private key (`priv`); its value is never kept.
+    #[serde(rename = "priv", default, deserialize_with = "member_present", skip_serializing)]
+    pub carries_private_key: bool,
+}
+
+fn member_present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(deserializer).map(|_| true)
 }
 
 /// Response from a JWKS endpoint.
@@ -1909,6 +1917,7 @@ mod tests {
             x: None,
             y: None,
             public_key: None,
+            carries_private_key: false,
         }
     }
 

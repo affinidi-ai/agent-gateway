@@ -868,6 +868,7 @@ BNGV7kU9kiKxYO6H5k+Yb+kp
             x: None,
             y: None,
             public_key: None,
+            carries_private_key: false,
         };
         JwtVerificationStrategy {
             principal_claim: None,

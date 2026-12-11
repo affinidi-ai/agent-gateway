@@ -210,7 +210,8 @@ instead, by its `key_id`, with **Rotate** (`POST /v1/vta/connections/{id}/rotate
 `/oauth2/jwks.json` publishes the key as an `AKP` JWK (`kty`, `alg: ML-DSA-87`, `pub`). The
 gateway's own checks (token exchange and ID-JAG redemption, the MCP Resource Server) accept
 exactly the algorithm of the key a token's `kid` selects: a token whose header names another
-algorithm, `none`, or a signature the key does not verify is refused.
+algorithm, `none`, or a signature the key does not verify is refused, and so is a token whose
+`AKP` key carries the private key (`priv`).
 
 An ML-DSA-87 signature is 4,627 bytes, so a token is about 7 KB. Each kind of token fits where it
 travels:
