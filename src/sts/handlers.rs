@@ -425,6 +425,13 @@ impl StsSubjectVerifier for JwtBearerSubjectVerifier {
                 .await
             && (jwks_publishes_did_key(&jwks, &iss) || jwks_publishes_method_of(&jwks, &iss))
         {
+            if iss.starts_with("did:webvh:")
+                && !jose_header_string(token, "kid").is_some_and(|kid| is_method_of(&kid, &iss))
+            {
+                return Err(StsError::InvalidGrant(
+                    "assertion kid is not a verification method of its iss".to_string(),
+                ));
+            }
             return self
                 .verify_local_jwt(token, &iss)
                 .await
@@ -1955,16 +1962,25 @@ fn jwks_publishes_method_of(
     if !did.starts_with("did:webvh:") {
         return false;
     }
-    let prefix = format!("{did}#");
     jwks.get("keys")
         .and_then(Value::as_array)
         .is_some_and(|keys| {
             keys.iter().any(|k| {
                 k.get("kid")
                     .and_then(Value::as_str)
-                    .is_some_and(|kid| kid.len() > prefix.len() && kid.starts_with(&prefix))
+                    .is_some_and(|kid| is_method_of(kid, did))
             })
         })
+}
+
+/// Whether `kid` names a verification method of `did`: `{did}#` and a non-empty fragment.
+fn is_method_of(
+    kid: &str,
+    did: &str,
+) -> bool {
+    kid.strip_prefix(did)
+        .and_then(|rest| rest.strip_prefix('#'))
+        .is_some_and(|fragment| !fragment.is_empty())
 }
 
 /// Read the (unverified) `iss` from a JWT for strategy selection. The signature
@@ -1988,6 +2004,14 @@ fn decode_unverified_issuer(token: &str) -> Option<String> {
 /// signature has verified — the header is part of the signed input, so a
 /// verified token's `typ` is authentic and cannot be forged in transit.
 fn parse_jose_typ(token: &str) -> Option<String> {
+    jose_header_string(token, "typ")
+}
+
+/// Read a string member of a compact JWS's JOSE header, unverified.
+fn jose_header_string(
+    token: &str,
+    member: &str,
+) -> Option<String> {
     let mut parts = token.split('.');
     let header = parts.next()?;
     let _payload = parts.next()?;
@@ -1997,7 +2021,7 @@ fn parse_jose_typ(token: &str) -> Option<String> {
         .ok()?;
     let value: Value = serde_json::from_slice(&decoded).ok()?;
     value
-        .get("typ")?
+        .get(member)?
         .as_str()
         .map(|s| s.to_string())
 }
@@ -5163,6 +5187,97 @@ mod tests {
             .await
             .expect_err("a gateway-issued ID-JAG is redeemed through jwt-bearer, never exchanged");
         assert!(matches!(err, StsError::UnsupportedTokenType(_)), "got {err:?}");
+    }
+
+    /// A gateway publishing the keys of two surfaces, each a method of the surface's own `did:webvh`.
+    struct SurfaceKeysAuthority {
+        jwks: Value,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::identity::authority::CredentialAuthority for SurfaceKeysAuthority {
+        async fn issuer_did(&self) -> anyhow::Result<String> {
+            Ok(GATEWAY_DID.to_string())
+        }
+
+        async fn issuer_jwks(&self) -> anyhow::Result<Value> {
+            Ok(self.jwks.clone())
+        }
+
+        async fn sign_token(
+            &self,
+            _claims: &Value,
+        ) -> anyhow::Result<String> {
+            unimplemented!("not exercised by this test")
+        }
+
+        async fn sign_token_typ(
+            &self,
+            _claims: &Value,
+            _typ: &str,
+        ) -> anyhow::Result<String> {
+            unimplemented!("not exercised by this test")
+        }
+    }
+
+    /// A `did:webvh` token is the gateway's own only under a key of the DID it claims: one
+    /// signed by surface B's published key but claiming surface A's DID is refused.
+    #[tokio::test]
+    async fn a_did_webvh_token_verifies_only_under_a_key_of_its_own_iss() {
+        const SURFACE_A: &str = "did:webvh:QmScid:gateway.example.com:a";
+        const SURFACE_B: &str = "did:webvh:QmScid:gateway.example.com:b";
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        let key_a = ed25519_dalek::SigningKey::from_bytes(&[0xa1; 32]);
+        let key_b = ed25519_dalek::SigningKey::from_bytes(&[0xb2; 32]);
+        let jwk = |key: &ed25519_dalek::SigningKey, kid: String| json!({ "kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "x": b64(key.verifying_key().as_bytes()), "kid": kid });
+        let verifier = JwtBearerSubjectVerifier::new(
+            Arc::new(crate::jwt_bearer::JwtBearerVerifier::new(Arc::new(crate::jwt_bearer::JwksClient::new()))),
+            Arc::new(EmptyStrategies),
+            Arc::new(SurfaceKeysAuthority {
+                jwks: json!({ "keys": [
+                    jwk(&key_a, format!("{SURFACE_A}#key-0")),
+                    jwk(&key_b, format!("{SURFACE_B}#key-0")),
+                ]}),
+            }),
+        );
+        let now = now_secs();
+        let sign = |key: &ed25519_dalek::SigningKey, kid: String| {
+            let claims = json!({ "iss": SURFACE_A, "sub": "user-1", "iat": now, "exp": now + 300 });
+            let signing_input = format!(
+                "{}.{}",
+                b64(json!({ "alg": "EdDSA", "typ": "JWT", "kid": kid })
+                    .to_string()
+                    .as_bytes()),
+                b64(claims.to_string().as_bytes()),
+            );
+            let signature = ed25519_dalek::Signer::sign(key, signing_input.as_bytes());
+            format!("{signing_input}.{}", b64(&signature.to_bytes()))
+        };
+
+        let own = verifier
+            .verify_jwt(&sign(&key_a, format!("{SURFACE_A}#key-0")), None)
+            .await
+            .expect("a token signed by a key of its own iss verifies");
+        assert!(own.issued_here);
+
+        let err = verifier
+            .verify_jwt(&sign(&key_b, format!("{SURFACE_B}#key-0")), None)
+            .await
+            .expect_err("surface B's key cannot sign as surface A");
+        assert!(
+            matches!(&err, StsError::InvalidGrant(reason) if reason.contains("not a verification method of its iss")),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn a_kid_is_a_method_of_a_did_only_with_a_fragment() {
+        let did = "did:webvh:QmScid:gateway.example.com:a";
+        assert!(is_method_of(&format!("{did}#key-0"), did));
+        assert!(!is_method_of(&format!("{did}#"), did));
+        assert!(!is_method_of(did, did));
+        assert!(!is_method_of(&format!("{did}:b#key-0"), did));
+        assert!(!is_method_of("did:webvh:QmScid:gateway.example.com:b#key-0", did));
     }
 
     #[test]

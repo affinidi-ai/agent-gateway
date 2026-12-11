@@ -194,4 +194,12 @@ changes:
         The stored gateway identity (issuer_config.json as read) printed its Ed25519 private
         JWK and its ML-DSA-87 seed in debug output. Its debug output now shows the DID only
         and marks both keys as redacted.
+    - timestamp: '2026-12-11T18:10:00Z'
+      title: Accept a did:webvh token as the gateway's own only under a key of that DID
+      description: >-
+        A token claiming a did:webvh issuer counted as the gateway's own when any published
+        key was a method of that DID, and was then checked against every published key, so
+        one surface's key could sign a token claiming another surface's DID. The token's kid
+        must now be a method of the DID it claims; otherwise it is refused with
+        invalid_grant.
   breaking: []
