@@ -208,7 +208,9 @@ async fn ensure_did_at(
     let document = auth_did_document(&placeholder, &control_key.public_key_multibase());
 
     let next = update_keys::fresh_seed();
-    write_update_seeds(&dir, &[&next]).await?;
+    update_keys::store_seed(&dir, &next)
+        .await
+        .map_err(|e| VtaError::Config(format!("[vta] auth DID {e:#}")))?;
     let private_jwk = ed25519_jwk(&control_key.log_signing_seed());
     let base_url = base_url_for_domain(domain);
     let created = crate::identity::didwebvh::create::create_webvh_did_committing(
@@ -253,6 +255,7 @@ async fn read_update_seeds(dir: &Path) -> Result<Vec<update_keys::Seed>, VtaErro
         .map_err(|e| VtaError::Config(format!("[vta] auth DID {e:#}")))
 }
 
+#[cfg(test)]
 async fn write_update_seeds(
     dir: &Path,
     seeds: &[&[u8; 32]],
@@ -1073,11 +1076,22 @@ mod tests {
         introduce_key(&dir, &did, &old, "key-2", &new)
             .await
             .expect("introduce after a crash before publishing");
-        let next = read_update_seeds(&dir)
+        let stored = read_update_seeds(&dir)
             .await
             .expect("seeds");
-        let [next] = next.as_slice() else { panic!("one next seed") };
-        write_update_seeds(&dir, &[committed, next])
+        assert_eq!(stored.len(), 2, "the abandoned key stays beside the next one");
+        assert!(
+            stored
+                .iter()
+                .all(|seed| **seed != **committed),
+            "the spent key is dropped"
+        );
+        let mut kept: Vec<&[u8; 32]> = stored
+            .iter()
+            .map(|seed| &**seed)
+            .collect();
+        kept.push(committed);
+        write_update_seeds(&dir, &kept)
             .await
             .expect("spent key not yet dropped");
 

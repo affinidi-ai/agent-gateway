@@ -443,7 +443,14 @@ The `update_keys` file beside each log (`<issuers>/vta_auth/update_keys` for the
 update that DID. A full `.agbak` backup covers it, since it lies under `_storage`; a volume
 snapshot or file copy must include it with its log, from the same moment. If it is lost, the DID
 can no longer be changed: its control key cannot be rotated, and the connection has to be added
-again (for the `[vta]` block, a new `did:webvh` granted again on the trust agent).
+again (for the `[vta]` block, a new `did:webvh` granted again on the trust agent). The gateway's
+own `did:webvh` log keeps its `update_keys` file beside its `did.jsonl`, in the `[storage_paths]
+vc_keys` folder, and the same applies: back it up with the log, and if it is lost the gateway DID
+can no longer be changed, so its document can no longer be repaired or get a new key.
+
+Each file keeps every unspent seed: a write adds the next one, and a seed is removed only once an
+entry it signed is published. The gateway's own log is appended to only under the gateway DID
+lock; on a volume without file locks its repair waits for the next start or promotion.
 
 - A connection created through the API takes `"control_key_algorithm": "ed25519" | "mldsa87"`.
   Absent, it is `mldsa87` when the gateway publishes a `did:webvh` for the connection and

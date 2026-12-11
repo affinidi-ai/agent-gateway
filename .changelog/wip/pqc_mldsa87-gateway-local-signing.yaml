@@ -28,5 +28,7 @@ changes:
         key anyone can read can rewrite it. The next seed is kept beside the log in an
         owner-only secret file, encrypted at rest when encryption is on, and stored before the
         entry that commits to it is published. A log written before turns pre-rotation on at
-        its next entry, signed by the key it already trusts.
+        its next entry, signed by the key it already trusts. The update_keys file keeps every
+        unspent seed, and a pre-rotated entry is appended only under the gateway DID lock: on a
+        volume without file locks the repair waits for the next start or promotion.
   breaking: []

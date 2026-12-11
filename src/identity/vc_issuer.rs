@@ -1108,7 +1108,23 @@ impl VCIssuer {
 
     #[cfg(all(test, feature = "didwebvh"))]
     pub async fn authorize_signing_key(&self) -> Result<bool> {
-        self.authorize_signing_key_while(|| true)
+        self.authorize_signing_key_locked_while(|| true)
+            .await
+    }
+
+    /// [`Self::authorize_signing_key_while`] under the gateway DID lock, taken here.
+    #[cfg(all(test, feature = "didwebvh"))]
+    pub async fn authorize_signing_key_locked_while(
+        &self,
+        still_active: impl Fn() -> bool + Sync,
+    ) -> Result<bool> {
+        let crate::storage::file_lock::LockOutcome::Acquired(held) = self
+            .lock_gateway_did(std::time::Duration::from_secs(5))
+            .await
+        else {
+            anyhow::bail!("the gateway DID lock was not taken");
+        };
+        self.authorize_signing_key_while(&held, still_active)
             .await
     }
 
@@ -1118,10 +1134,13 @@ impl VCIssuer {
     /// change; the stored `did.json` gets the same addition, also when only it still lacks the
     /// key. The version is appended only while `still_active` holds once it is ready, so a node
     /// that stepped down meanwhile writes nothing. No key is created or replaced, and nothing
-    /// else in either document changes. Returns whether a document changed.
+    /// else in either document changes. Returns whether a document changed. `_held_lock` is the
+    /// gateway DID lock (see [`Self::lock_gateway_did`]): a version signed with a pre-rotated
+    /// update key is never appended without it.
     #[cfg(feature = "didwebvh")]
     pub async fn authorize_signing_key_while(
         &self,
+        _held_lock: &std::fs::File,
         still_active: impl Fn() -> bool + Sync,
     ) -> Result<bool> {
         let config = self
@@ -1610,7 +1629,7 @@ impl VCIssuer {
 
         let birth = update_keys::fresh_seed();
         let next = update_keys::fresh_seed();
-        update_keys::write_seeds(storage_path, &[&next]).await?;
+        update_keys::store_seed(storage_path, &next).await?;
         let result = create_webvh_did_committing(
             &update_keys::private_jwk(&birth),
             did_doc_value,
@@ -4460,7 +4479,7 @@ mod tests {
         let doc_before = std::fs::read_to_string(dir.join("did.json")).unwrap();
 
         let changed = issuer
-            .authorize_signing_key_while(|| false)
+            .authorize_signing_key_locked_while(|| false)
             .await
             .unwrap();
 
@@ -4908,7 +4927,7 @@ mod tests {
 
         assert!(
             !issuer
-                .authorize_signing_key_while(|| false)
+                .authorize_signing_key_locked_while(|| false)
                 .await
                 .unwrap()
         );
@@ -4924,13 +4943,20 @@ mod tests {
                 .await
                 .unwrap()
         );
-        let next = update_keys::read_seeds(&dir)
+        let mut kept = update_keys::read_seeds(&dir)
             .await
             .unwrap();
-        let [next] = next.as_slice() else { panic!("one next key") };
-        update_keys::write_seeds(&dir, &[&stored[0], next])
-            .await
-            .unwrap();
+        assert_eq!(kept.len(), 2, "the abandoned key stays beside the next one");
+        kept.push(zeroize::Zeroizing::new(*stored[0]));
+        update_keys::write_seeds(
+            &dir,
+            &kept
+                .iter()
+                .map(|seed| &**seed)
+                .collect::<Vec<_>>(),
+        )
+        .await
+        .unwrap();
         unlist_signing_key_for_authentication(&issuer).await;
         assert!(
             issuer

@@ -615,7 +615,8 @@ async fn repair_sync_and_evict_gateway_did(
 /// whole log, is left as it is without taking the lock. Anything else runs under the gateway
 /// DID lock, so two nodes Active at once repair the gateway DID and sync the index one after
 /// the other, and the second finds nothing left to do. A volume
-/// without the lock runs both unlocked, as before the lock; a lock held past `lock_timeout`
+/// without the lock syncs the index unlocked and leaves the repair, which appends to the DID log
+/// only under the lock, to the next start or promotion; a lock held past `lock_timeout`
 /// leaves both to the holder and to the next start or promotion. Returns whether this node is done
 /// with the gateway DID, repaired or not, so its resolver cache may be refreshed: false on a
 /// Standby node and while another node holds the lock.
@@ -641,9 +642,22 @@ async fn repair_and_sync_gateway_did_within(
         return false;
     }
     match &lock {
-        LockOutcome::Acquired(_) => {}
+        LockOutcome::Acquired(held) => {
+            if let Err(e) = issuer
+                .authorize_signing_key_while(held, || !crate::server::mode::is_standby())
+                .await
+            {
+                warn!(
+                    "Could not list the gateway signing key under assertionMethod and authentication in the gateway \
+                     DID document: {e:#}"
+                );
+            }
+        }
         LockOutcome::Unavailable(e) => {
-            warn!("Gateway DID lock unavailable ({e:#}); repairing the gateway DID without it");
+            warn!(
+                "Gateway DID lock unavailable ({e:#}); the gateway DID repair waits for the next start or promotion, \
+                 since its DID log is never updated without the lock"
+            );
         }
         LockOutcome::TimedOut => {
             warn!(
@@ -652,15 +666,6 @@ async fn repair_and_sync_gateway_did_within(
             );
             return false;
         }
-    }
-    if let Err(e) = issuer
-        .authorize_signing_key_while(|| !crate::server::mode::is_standby())
-        .await
-    {
-        warn!(
-            "Could not list the gateway signing key under assertionMethod and authentication in the gateway DID \
-             document: {e:#}"
-        );
     }
 
     let gateway_did = match issuer.get_issuer_did().await {
@@ -5748,6 +5753,54 @@ mod tests {
         assert_eq!(
             indexed_assertion_method(&storage, &did).await,
             vec![format!("{did}#key-1"), format!("{did}#key-2")]
+        );
+    }
+
+    /// Without the gateway DID lock, as on a volume without file locks, the repair appends
+    /// nothing to the gateway DID log and stores no update key, and the index is still synced.
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn without_the_gateway_did_lock_the_gateway_did_log_is_left_as_it_is() {
+        let (issuer, _keys) = crate::identity::test_helpers::test_vc_issuer_without_assertion_multikey().await;
+        let dir = issuer
+            .get_storage_path()
+            .await;
+        std::fs::remove_file(dir.join(".gateway_did.lock")).unwrap();
+        std::fs::create_dir(dir.join(".gateway_did.lock")).unwrap();
+        let log_before = std::fs::read_to_string(dir.join("did.jsonl")).unwrap();
+        let keys_before = crate::identity::didwebvh::update_keys::read_seeds(&dir)
+            .await
+            .unwrap()
+            .len();
+        let index_dir = tempfile::tempdir().unwrap();
+        let storage = index(index_dir.path());
+
+        crate::server::mode::in_test_mode(
+            crate::server::mode::ServerMode::Active,
+            super::repair_and_sync_gateway_did(&issuer, &storage),
+        )
+        .await;
+
+        assert_eq!(std::fs::read_to_string(dir.join("did.jsonl")).unwrap(), log_before);
+        assert_eq!(
+            crate::identity::didwebvh::update_keys::read_seeds(&dir)
+                .await
+                .unwrap()
+                .len(),
+            keys_before
+        );
+        let did = issuer
+            .get_issuer_did()
+            .await
+            .unwrap();
+        assert_eq!(
+            storage
+                .load_all(&did)
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "the index is synced"
         );
     }
 
