@@ -119,6 +119,33 @@ fn extract_domain_from_proxy_did(proxy_did: &str) -> String {
     crate::identity::utils::extract_domain_from_did(proxy_did)
 }
 
+/// The localhost domain a stored gateway DID was created on, when it is not the configured
+/// `did.domain`. Other gateways look the DID up at the domain inside it, so a gateway whose
+/// localhost domain moved, for example from its HTTPS port to its HTTP one, keeps a DID they
+/// cannot resolve and they reject its issuer attestation.
+fn stale_localhost_did_domain(
+    proxy_did: &str,
+    configured_domain: &str,
+) -> Option<String> {
+    // The host and port, with the host lower-cased and without a trailing root dot,
+    // when the host is a `localhost` or `*.localhost` name.
+    let loopback_authority = |domain: &str| {
+        let url = url::Url::parse(&format!("http://{domain}")).ok()?;
+        let host = url.host_str()?;
+        crate::url_validation::is_loopback_host_name(host).then(|| {
+            (
+                host.trim_end_matches('.')
+                    .to_ascii_lowercase(),
+                url.port(),
+            )
+        })
+    };
+    let stored = extract_domain_from_proxy_did(proxy_did);
+    let stored_authority = loopback_authority(&stored)?;
+    let configured_authority = loopback_authority(configured_domain)?;
+    (stored_authority != configured_authority).then_some(stored)
+}
+
 /// The public JWK of a DIDComm key-agreement secret, without its private `d` parameter.
 pub(crate) fn public_key_agreement_jwk(
     secret: &affinidi_tdk_common::secrets_resolver::secrets::Secret,
@@ -430,7 +457,20 @@ impl VCIssuer {
         tokio::fs::create_dir_all(&storage_path).await?;
 
         // Load or generate proxy DID and keys
-        let config = Self::load_or_create_config(storage_path.clone(), proxy_domain).await?;
+        let config = Self::load_or_create_config(storage_path.clone(), proxy_domain.clone()).await?;
+        if let Some(stored_domain) = stale_localhost_did_domain(&config.proxy_did, &proxy_domain) {
+            warn!(
+                gateway_did = %config.proxy_did,
+                "The gateway DID is on '{stored_domain}' but did.domain is '{proxy_domain}', so other local \
+                 gateways cannot resolve it and reject its pairing requests. Stop the gateway and move only its \
+                 identity files in {} aside: issuer_config.json, x25519_key.json and p256_key.json and any \
+                 .enc copies of them, did.json and did.jsonl. Leave everything else there, such as vta_auth/ and \
+                 vta-issuer/. Start it again, so a new DID is created on '{proxy_domain}', and pair again. A \
+                 trust-agent auth DID or hosted issuer DID created on '{stored_domain}' stays there: see \
+                 \"Which scheme a DID is fetched with\" in docs/FABRIC.md.",
+                storage_path.display()
+            );
+        }
         let config = Arc::new(RwLock::new(config));
         let vc_issuer = if let Some(provided_vc_issuer) = vc_issuer {
             provided_vc_issuer
@@ -2645,6 +2685,29 @@ mod tests {
     use crate::identity::test_helpers::MockIdentityStore;
     use serde_json::json;
     use std::collections::HashMap;
+
+    #[test]
+    fn stale_localhost_did_domain_names_a_moved_localhost_port() {
+        assert_eq!(
+            stale_localhost_did_domain("did:webvh:z6MkScid123:localhost%3A8443", "localhost:8080"),
+            Some("localhost:8443".to_string())
+        );
+    }
+
+    #[test]
+    fn stale_localhost_did_domain_ignores_a_matching_or_public_domain() {
+        assert_eq!(stale_localhost_did_domain("did:webvh:z6MkScid123:localhost%3A8080", "localhost:8080"), None);
+        assert_eq!(stale_localhost_did_domain("did:webvh:z6MkScid123:gw.example.com", "gw2.example.com"), None);
+        assert_eq!(stale_localhost_did_domain("did:webvh:z6MkScid123:localhost%3A8080", "LocalHost.:8080"), None);
+    }
+
+    #[test]
+    fn stale_localhost_did_domain_names_a_moved_localhost_subdomain_port() {
+        assert_eq!(
+            stale_localhost_did_domain("did:webvh:z6MkScid123:gw.localhost%3A8443", "gw.localhost:8080"),
+            Some("gw.localhost:8443".to_string())
+        );
+    }
 
     #[test]
     fn extract_domain_from_proxy_did_supports_didwebvh() {

@@ -32,8 +32,13 @@ use crate::{channel_debug, channel_error, channel_info, channel_warn};
 mod a2a_stream;
 pub(crate) mod agent_card;
 pub(crate) mod agent_pay_gate;
+mod policy_refusal;
 mod response_policy;
 pub(crate) mod surface_payment;
+
+use policy_refusal::{
+    gateway_policy_refusal, legacy_sse_message, surface_policy_refusal, surface_policy_refusal_plain_on_legacy_sse,
+};
 
 use response_policy::{
     DirectRequest, DirectResponsePolicy, DirectToolsListRequest, direct_caller_identity, filter_direct_tools_list,
@@ -1450,7 +1455,7 @@ pub(crate) fn replace_request_header(
     name: &str,
     value: &str,
 ) -> reqwest::RequestBuilder {
-    match (axum::http::HeaderName::from_bytes(name.as_bytes()), axum::http::HeaderValue::from_str(value)) {
+    match (axum::http::HeaderName::from_bytes(name.as_bytes()), axum::http::HeaderValue::from_bytes(value.as_bytes())) {
         (Ok(name), Ok(value)) => request.headers(HeaderMap::from_iter([(name, value)])),
         _ => request.header(name, value),
     }
@@ -3742,6 +3747,7 @@ async fn proxy_charged_request(
     // caller; the gateway caller rule (`caller_deny`) runs after identity
     // resolution and sees the caller, but not trust check results.
     let mut trust_check_results: Option<crate::trust_registry_verification::TrustCheckResultsContext> = None;
+    let legacy_sse_message = legacy_sse_message(&state.surface, &method, &uri, modern_request.is_some());
 
     // ── Appliance-wide (global) gateway policy ───────────────────────────────
     // Enforced deny-overrides ahead of the per-gateway policy on every direct
@@ -3794,7 +3800,12 @@ async fn proxy_charged_request(
             connection_guard
                 .decrement()
                 .await;
-            return Err(create_error_response(StatusCode::FORBIDDEN, "Request blocked by appliance-wide policy"));
+            return Err(gateway_policy_refusal(
+                &state.surface,
+                &body_bytes,
+                crate::policies::APPLIANCE_POLICY_REFUSAL,
+                legacy_sse_message,
+            ));
         }
     }
 
@@ -3877,7 +3888,12 @@ async fn proxy_charged_request(
                 connection_guard
                     .decrement()
                     .await;
-                return Err(create_error_response(StatusCode::FORBIDDEN, "Request blocked by gateway policy"));
+                return Err(gateway_policy_refusal(
+                    &state.surface,
+                    &body_bytes,
+                    crate::policies::GATEWAY_POLICY_REFUSAL,
+                    legacy_sse_message,
+                ));
             }
             Err(e) => {
                 channel_warn!(config_id, "Gateway policy evaluation error (denying request): {}", e);
@@ -3901,7 +3917,12 @@ async fn proxy_charged_request(
                 connection_guard
                     .decrement()
                     .await;
-                return Err(create_error_response(StatusCode::FORBIDDEN, "Request blocked by gateway policy"));
+                return Err(gateway_policy_refusal(
+                    &state.surface,
+                    &body_bytes,
+                    crate::policies::GATEWAY_POLICY_REFUSAL,
+                    legacy_sse_message,
+                ));
             }
         }
     }
@@ -4308,6 +4329,7 @@ async fn proxy_charged_request(
                     mcp_continuations: mcp_continuations.clone(),
                     payment: payment.as_ref(),
                     agent_context: agent_context.as_ref(),
+                    legacy_sse_message,
                 },
             ))
             .await;
@@ -4581,6 +4603,7 @@ async fn proxy_charged_request(
                 mcp_continuations,
                 payment: payment.as_ref(),
                 agent_context: agent_context.as_ref(),
+                legacy_sse_message,
             },
         ))
         .await;
@@ -4889,6 +4912,7 @@ async fn proxy_charged_request(
                 mcp_context.as_ref(),
                 payment_context.as_ref(),
                 &trace_id,
+                legacy_sse_message,
             )
             .await
             {
@@ -4949,6 +4973,7 @@ async fn proxy_charged_request(
                 mcp_context.as_ref(),
                 payment_context.as_ref(),
                 &trace_id,
+                legacy_sse_message,
             )
             .await
             {
@@ -5055,6 +5080,7 @@ async fn proxy_charged_request(
                 mcp_context.as_ref(),
                 payment_context.as_ref(),
                 &trace_id,
+                legacy_sse_message,
             )
             .await
             {
@@ -5186,6 +5212,7 @@ async fn proxy_charged_request(
                 mcp_context.as_ref(),
                 payment_context.as_ref(),
                 &trace_id,
+                legacy_sse_message,
             )
             .await
             {
@@ -5853,7 +5880,11 @@ async fn proxy_charged_request(
             return Err(refuse_presentation(&audit_facts));
         }
         Err(e) => {
-            warn!(channel = channel_name, error = %e, "Identity binding VP present but invalid");
+            warn!(
+                channel = channel_name,
+                error = %crate::audit::request_events::capped_identity_binding_detail(&e.to_string()),
+                "Identity binding VP present but invalid"
+            );
             None // Continue without binding context — OPA can decide
         }
     };
@@ -5940,7 +5971,7 @@ async fn proxy_charged_request(
         connection_guard
             .decrement()
             .await;
-        return Err(create_error_response(StatusCode::FORBIDDEN, refusal.message()));
+        return Err(gateway_policy_refusal(&state.surface, &body_bytes, refusal.message(), legacy_sse_message));
     }
 
     // ── Identity binding VP: minted later ────────────────────────────────
@@ -6324,13 +6355,12 @@ async fn proxy_charged_request(
             connection_guard
                 .decrement()
                 .await;
-            return Err(axum::response::Response::builder()
-                .status(axum::http::StatusCode::FORBIDDEN)
-                .header("Content-Type", "application/json")
-                .body(axum::body::Body::from(
-                    r#"{"error":"Forbidden","message":"Agent trust policy denied the request"}"#,
-                ))
-                .unwrap());
+            return Err(surface_policy_refusal_plain_on_legacy_sse(
+                &state.surface,
+                &body_bytes,
+                None,
+                legacy_sse_message,
+            ));
         };
         let (inbound_policy_name, inbound_policy_version, inbound_policy_hash) = policy_manager
             .resolve_policy_decision_evidence(inbound_policy_def_id)
@@ -6383,19 +6413,15 @@ async fn proxy_charged_request(
                 connection_guard
                     .decrement()
                     .await;
-                if crate::mcp::is_tools_call_request(&body_bytes) {
-                    return Err(crate::mcp::build_tools_call_policy_denied_response(
-                        &body_bytes,
-                        decision.reason.as_deref(),
-                    ));
-                }
-                return Err(axum::response::Response::builder()
-                    .status(axum::http::StatusCode::FORBIDDEN)
-                    .header("Content-Type", "application/json")
-                    .body(axum::body::Body::from(
-                        r#"{"error":"Forbidden","message":"Agent trust policy denied the request"}"#,
-                    ))
-                    .unwrap());
+                return Err(surface_policy_refusal(
+                    &state.surface,
+                    &body_bytes,
+                    decision
+                        .authored_reason
+                        .as_deref(),
+                    crate::policies::SURFACE_POLICY_REFUSAL,
+                    legacy_sse_message,
+                ));
             }
             Err(e) => {
                 channel_warn!(
@@ -6423,19 +6449,13 @@ async fn proxy_charged_request(
                 connection_guard
                     .decrement()
                     .await;
-                if crate::mcp::is_tools_call_request(&body_bytes) {
-                    return Err(crate::mcp::build_tools_call_policy_denied_response(
-                        &body_bytes,
-                        Some("policy evaluation error"),
-                    ));
-                }
-                return Err(axum::response::Response::builder()
-                    .status(axum::http::StatusCode::FORBIDDEN)
-                    .header("Content-Type", "application/json")
-                    .body(axum::body::Body::from(
-                        r#"{"error":"Forbidden","message":"Agent trust policy denied the request"}"#,
-                    ))
-                    .unwrap());
+                return Err(surface_policy_refusal(
+                    &state.surface,
+                    &body_bytes,
+                    None,
+                    crate::policies::SURFACE_POLICY_REFUSAL,
+                    legacy_sse_message,
+                ));
             }
         }
     }
@@ -6495,10 +6515,12 @@ async fn proxy_charged_request(
             connection_guard
                 .decrement()
                 .await;
-            if crate::mcp::is_tools_call_request(&body_bytes) {
-                return Err(crate::mcp::build_tools_call_policy_denied_response(&body_bytes, gd.reason.as_deref()));
-            }
-            return Err(create_error_response(StatusCode::FORBIDDEN, "Request blocked by appliance-wide policy"));
+            return Err(gateway_policy_refusal(
+                &state.surface,
+                &body_bytes,
+                crate::policies::APPLIANCE_POLICY_REFUSAL,
+                legacy_sse_message,
+            ));
         }
     }
 
@@ -6568,19 +6590,13 @@ async fn proxy_charged_request(
             connection_guard
                 .decrement()
                 .await;
-            if crate::mcp::is_tools_call_request(&body_bytes) {
-                return Err(crate::mcp::build_tools_call_policy_denied_response(
-                    &body_bytes,
-                    Some("no policy is loaded for this channel"),
-                ));
-            }
-            return Err(axum::response::Response::builder()
-                .status(axum::http::StatusCode::FORBIDDEN)
-                .header("Content-Type", "application/json")
-                .body(axum::body::Body::from(
-                    r#"{"error":"Forbidden","message":"OPA policy enforcement is enabled but no policy is loaded for this channel"}"#,
-                ))
-                .unwrap());
+            return Err(surface_policy_refusal(
+                &state.surface,
+                &body_bytes,
+                None,
+                "OPA policy enforcement is enabled but no policy is loaded for this channel",
+                legacy_sse_message,
+            ));
         };
         let channel_opa_def_id = state
             .surface
@@ -6636,19 +6652,15 @@ async fn proxy_charged_request(
                 connection_guard
                     .decrement()
                     .await;
-                if crate::mcp::is_tools_call_request(&body_bytes) {
-                    return Err(crate::mcp::build_tools_call_policy_denied_response(
-                        &body_bytes,
-                        decision.reason.as_deref(),
-                    ));
-                }
-                return Err(axum::response::Response::builder()
-                    .status(axum::http::StatusCode::FORBIDDEN)
-                    .header("Content-Type", "application/json")
-                    .body(axum::body::Body::from(
-                        r#"{"error":"Forbidden","message":"Agent trust policy denied the request"}"#,
-                    ))
-                    .unwrap());
+                return Err(surface_policy_refusal(
+                    &state.surface,
+                    &body_bytes,
+                    decision
+                        .authored_reason
+                        .as_deref(),
+                    crate::policies::SURFACE_POLICY_REFUSAL,
+                    legacy_sse_message,
+                ));
             }
             Err(e) => {
                 channel_warn!(config_id_str, "Surface-level OPA policy evaluation error (denying request): {}", e);
@@ -6672,19 +6684,13 @@ async fn proxy_charged_request(
                 connection_guard
                     .decrement()
                     .await;
-                if crate::mcp::is_tools_call_request(&body_bytes) {
-                    return Err(crate::mcp::build_tools_call_policy_denied_response(
-                        &body_bytes,
-                        Some("policy evaluation error"),
-                    ));
-                }
-                return Err(axum::response::Response::builder()
-                    .status(axum::http::StatusCode::FORBIDDEN)
-                    .header("Content-Type", "application/json")
-                    .body(axum::body::Body::from(
-                        r#"{"error":"Forbidden","message":"Agent trust policy denied the request"}"#,
-                    ))
-                    .unwrap());
+                return Err(surface_policy_refusal(
+                    &state.surface,
+                    &body_bytes,
+                    None,
+                    crate::policies::SURFACE_POLICY_REFUSAL,
+                    legacy_sse_message,
+                ));
             }
         }
     }
@@ -9535,10 +9541,7 @@ async fn proxy_charged_request(
                 .await
                 .map_err(|e| {
                     error!(channel = channel_name, error = %e, "Failed to inject identity credential into agent card");
-                    create_error_response(
-                        StatusCode::BAD_GATEWAY,
-                        &format!("Agent card identity credential injection failed: {}", e),
-                    )
+                    create_error_response(StatusCode::BAD_GATEWAY, "Agent card identity credential injection failed")
                 })?;
                 bytes::Bytes::from(serde_json::to_vec(&card).map_err(|e| {
                     create_error_response(
@@ -11654,8 +11657,8 @@ impl GatewayCallerRefusal {
     /// The refusal a gateway deny of the same plane answers with.
     pub(crate) fn message(&self) -> &'static str {
         match self {
-            Self::Appliance => "Request blocked by appliance-wide policy",
-            Self::Gateway => "Request blocked by gateway policy",
+            Self::Appliance => crate::policies::APPLIANCE_POLICY_REFUSAL,
+            Self::Gateway => crate::policies::GATEWAY_POLICY_REFUSAL,
         }
     }
 }
@@ -12132,6 +12135,9 @@ struct FabricSend<'a> {
     mcp_continuations: Option<Arc<crate::mcp::continuations::config::ContinuationRuntime>>,
     payment: Option<&'a agent_pay_gate::Intake>,
     agent_context: Option<&'a crate::surface_context::AgentContext>,
+    /// Whether the request is a message POST on a Legacy SSE session this gateway holds, whose
+    /// policy refusals keep the answers that transport carried before.
+    legacy_sse_message: bool,
 }
 
 /// Handle requests through the fabric:// protocol by forwarding via gateway
@@ -12183,6 +12189,7 @@ async fn handle_fabric_request_inner(
         mcp_continuations,
         payment,
         agent_context,
+        legacy_sse_message,
     } = request;
     let egress_trace_id = outgoing_trace
         .trace_id()
@@ -12374,7 +12381,11 @@ async fn handle_fabric_request_inner(
             }));
         }
         Err(e) => {
-            channel_warn!(config_id, "Identity binding VP present but invalid error={}", e);
+            channel_warn!(
+                config_id,
+                "Identity binding VP present but invalid error={}",
+                crate::audit::request_events::capped_identity_binding_detail(&e.to_string())
+            );
             None
         }
     };
@@ -12729,7 +12740,7 @@ async fn handle_fabric_request_inner(
         connection_guard
             .decrement()
             .await;
-        return Err(create_error_response(StatusCode::FORBIDDEN, refusal.message()));
+        return Err(gateway_policy_refusal(&state.surface, &body_bytes, refusal.message(), legacy_sse_message));
     }
 
     // Access-Point Inbound OPA Policy check (fabric:// path).
@@ -12837,13 +12848,12 @@ async fn handle_fabric_request_inner(
             connection_guard
                 .decrement()
                 .await;
-            return Err(axum::response::Response::builder()
-                .status(axum::http::StatusCode::FORBIDDEN)
-                .header("Content-Type", "application/json")
-                .body(axum::body::Body::from(
-                    r#"{"error":"Forbidden","message":"Agent trust policy denied the request"}"#,
-                ))
-                .unwrap());
+            return Err(surface_policy_refusal_plain_on_legacy_sse(
+                &state.surface,
+                &body_bytes,
+                None,
+                legacy_sse_message,
+            ));
         };
         let (inbound_policy_name, inbound_policy_version, inbound_policy_hash) = policy_manager
             .resolve_policy_decision_evidence(inbound_policy_def_id)
@@ -12896,19 +12906,15 @@ async fn handle_fabric_request_inner(
                 connection_guard
                     .decrement()
                     .await;
-                if crate::mcp::is_tools_call_request(&body_bytes) {
-                    return Err(crate::mcp::build_tools_call_policy_denied_response(
-                        &body_bytes,
-                        decision.reason.as_deref(),
-                    ));
-                }
-                return Err(axum::response::Response::builder()
-                    .status(axum::http::StatusCode::FORBIDDEN)
-                    .header("Content-Type", "application/json")
-                    .body(axum::body::Body::from(
-                        r#"{"error":"Forbidden","message":"Agent trust policy denied the request"}"#,
-                    ))
-                    .unwrap());
+                return Err(surface_policy_refusal(
+                    &state.surface,
+                    &body_bytes,
+                    decision
+                        .authored_reason
+                        .as_deref(),
+                    crate::policies::SURFACE_POLICY_REFUSAL,
+                    legacy_sse_message,
+                ));
             }
             Err(e) => {
                 channel_warn!(
@@ -12936,19 +12942,13 @@ async fn handle_fabric_request_inner(
                 connection_guard
                     .decrement()
                     .await;
-                if crate::mcp::is_tools_call_request(&body_bytes) {
-                    return Err(crate::mcp::build_tools_call_policy_denied_response(
-                        &body_bytes,
-                        Some("policy evaluation error"),
-                    ));
-                }
-                return Err(axum::response::Response::builder()
-                    .status(axum::http::StatusCode::FORBIDDEN)
-                    .header("Content-Type", "application/json")
-                    .body(axum::body::Body::from(
-                        r#"{"error":"Forbidden","message":"Agent trust policy denied the request"}"#,
-                    ))
-                    .unwrap());
+                return Err(surface_policy_refusal(
+                    &state.surface,
+                    &body_bytes,
+                    None,
+                    crate::policies::SURFACE_POLICY_REFUSAL,
+                    legacy_sse_message,
+                ));
             }
         }
     }
@@ -13131,13 +13131,14 @@ async fn handle_fabric_request_inner(
                     connection_guard
                         .decrement()
                         .await;
-                    return Err(axum::response::Response::builder()
-                        .status(axum::http::StatusCode::FORBIDDEN)
-                        .header("Content-Type", "application/json")
-                        .body(axum::body::Body::from(
-                            r#"{"error":"Forbidden","message":"Agent trust policy denied the request"}"#,
-                        ))
-                        .unwrap());
+                    return Err(surface_policy_refusal_plain_on_legacy_sse(
+                        &state.surface,
+                        &body_bytes,
+                        decision
+                            .authored_reason
+                            .as_deref(),
+                        legacy_sse_message,
+                    ));
                 }
                 Err(e) => {
                     channel_warn!(config_id_str, "Surface-level OPA policy evaluation error (denying request): {}", e);
@@ -13160,13 +13161,12 @@ async fn handle_fabric_request_inner(
                     connection_guard
                         .decrement()
                         .await;
-                    return Err(axum::response::Response::builder()
-                        .status(axum::http::StatusCode::FORBIDDEN)
-                        .header("Content-Type", "application/json")
-                        .body(axum::body::Body::from(
-                            r#"{"error":"Forbidden","message":"Agent trust policy denied the request"}"#,
-                        ))
-                        .unwrap());
+                    return Err(surface_policy_refusal_plain_on_legacy_sse(
+                        &state.surface,
+                        &body_bytes,
+                        None,
+                        legacy_sse_message,
+                    ));
                 }
             }
         }
@@ -13835,7 +13835,7 @@ async fn handle_fabric_request_inner(
                     let name = axum::http::HeaderName::from_bytes(header_name.as_bytes()).map_err(|_| {
                         create_error_response(StatusCode::BAD_GATEWAY, "Invalid Target authentication header")
                     })?;
-                    let value = axum::http::HeaderValue::from_str(&header_value).map_err(|_| {
+                    let value = axum::http::HeaderValue::from_bytes(header_value.as_bytes()).map_err(|_| {
                         create_error_response(StatusCode::BAD_GATEWAY, "Invalid Target authentication value")
                     })?;
                     stream_headers.insert(name, value);
@@ -15215,7 +15215,7 @@ async fn handle_fabric_request_inner(
                                 .await;
                             return Err(create_error_response(
                                 StatusCode::BAD_GATEWAY,
-                                &format!("Agent card identity credential injection failed: {}", e),
+                                "Agent card identity credential injection failed",
                             ));
                         }
                         serde_json::to_string(&card).unwrap_or(response_body)
@@ -16653,26 +16653,8 @@ async fn evaluate_mcp_proxy_opa_policies(
     mcp_context: Option<&crate::surface_context::McpContext>,
     payment_context: Option<&crate::surface_context::PaymentContext>,
     trace_id: &str,
+    legacy_sse_message: bool,
 ) -> Result<crate::surface_context::PolicyInput, Response> {
-    /// Build a deny response for the MCP proxy OPA gate. For `tools/call`
-    /// requests, returns a JSON-RPC error (HTTP 200); for everything else,
-    /// returns HTTP 403 with a JSON error body.
-    fn mcp_proxy_deny_response(
-        body_bytes: &[u8],
-        reason: Option<&str>,
-        message: &str,
-    ) -> Response {
-        if crate::mcp::is_tools_call_request(body_bytes) {
-            crate::mcp::build_tools_call_policy_denied_response(body_bytes, reason)
-        } else {
-            axum::response::Response::builder()
-                .status(axum::http::StatusCode::FORBIDDEN)
-                .header("Content-Type", "application/json")
-                .body(axum::body::Body::from(format!(r#"{{"error":"Forbidden","message":"{}"}}"#, message)))
-                .unwrap()
-        }
-    }
-
     let mut policy_input = crate::surface_context::PolicyInput::new(
         method,
         uri.path(),
@@ -16793,7 +16775,13 @@ async fn evaluate_mcp_proxy_opa_policies(
                 identity: authenticated_identity,
                 ..Default::default()
             });
-            return Err(mcp_proxy_deny_response(body_bytes, None, "Agent trust policy denied the request"));
+            return Err(surface_policy_refusal(
+                &state.surface,
+                body_bytes,
+                None,
+                crate::policies::SURFACE_POLICY_REFUSAL,
+                legacy_sse_message,
+            ));
         };
         let (inbound_policy_name, inbound_policy_version, inbound_policy_hash) = policy_manager
             .resolve_policy_decision_evidence(inbound_policy_def_id)
@@ -16841,10 +16829,14 @@ async fn evaluate_mcp_proxy_opa_policies(
                     identity: authenticated_identity,
                     ..Default::default()
                 });
-                return Err(mcp_proxy_deny_response(
+                return Err(surface_policy_refusal(
+                    &state.surface,
                     body_bytes,
-                    decision.reason.as_deref(),
-                    "Agent trust policy denied the request",
+                    decision
+                        .authored_reason
+                        .as_deref(),
+                    crate::policies::SURFACE_POLICY_REFUSAL,
+                    legacy_sse_message,
                 ));
             }
             Err(e) => {
@@ -16869,10 +16861,12 @@ async fn evaluate_mcp_proxy_opa_policies(
                     identity: authenticated_identity,
                     ..Default::default()
                 });
-                return Err(mcp_proxy_deny_response(
+                return Err(surface_policy_refusal(
+                    &state.surface,
                     body_bytes,
-                    Some("policy evaluation error"),
-                    "Agent trust policy denied the request",
+                    None,
+                    crate::policies::SURFACE_POLICY_REFUSAL,
+                    legacy_sse_message,
                 ));
             }
         }
@@ -16914,10 +16908,12 @@ async fn evaluate_mcp_proxy_opa_policies(
                 identity: authenticated_identity,
                 ..Default::default()
             });
-            return Err(mcp_proxy_deny_response(
+            return Err(surface_policy_refusal(
+                &state.surface,
                 body_bytes,
-                Some("no policy is loaded for this channel"),
+                None,
                 "OPA policy enforcement is enabled but no policy is loaded for this channel",
+                legacy_sse_message,
             ));
         };
         let channel_opa_def_id = state
@@ -16969,10 +16965,14 @@ async fn evaluate_mcp_proxy_opa_policies(
                     identity: authenticated_identity,
                     ..Default::default()
                 });
-                return Err(mcp_proxy_deny_response(
+                return Err(surface_policy_refusal(
+                    &state.surface,
                     body_bytes,
-                    decision.reason.as_deref(),
-                    "Agent trust policy denied the request",
+                    decision
+                        .authored_reason
+                        .as_deref(),
+                    crate::policies::SURFACE_POLICY_REFUSAL,
+                    legacy_sse_message,
                 ));
             }
             Err(e) => {
@@ -16993,10 +16993,12 @@ async fn evaluate_mcp_proxy_opa_policies(
                     identity: authenticated_identity,
                     ..Default::default()
                 });
-                return Err(mcp_proxy_deny_response(
+                return Err(surface_policy_refusal(
+                    &state.surface,
                     body_bytes,
-                    Some("policy evaluation error"),
-                    "Agent trust policy denied the request",
+                    None,
+                    crate::policies::SURFACE_POLICY_REFUSAL,
+                    legacy_sse_message,
                 ));
             }
         }
@@ -26400,6 +26402,7 @@ allow if {
                 None,
                 None,
                 "trace-mcp-proxy",
+                false,
             )
             .await
             .unwrap()
@@ -29654,6 +29657,7 @@ mod fabric_send_tests {
                 mcp_continuations: None,
                 payment: None,
                 agent_context: None,
+                legacy_sse_message: false,
             },
         ))
         .await;
@@ -29741,6 +29745,7 @@ mod fabric_send_tests {
                 mcp_continuations: None,
                 payment: None,
                 agent_context: None,
+                legacy_sse_message: false,
             },
         )))
         .await;
@@ -29855,6 +29860,7 @@ mod fabric_send_tests {
                 mcp_continuations: None,
                 payment: None,
                 agent_context: None,
+                legacy_sse_message: false,
             },
         ))
         .await;
@@ -31399,6 +31405,7 @@ mod fabric_send_tests {
                 mcp_continuations: None,
                 payment: None,
                 agent_context: None,
+                legacy_sse_message: false,
             },
         )))
         .await
@@ -31475,6 +31482,7 @@ mod fabric_send_tests {
                 mcp_continuations: None,
                 payment: None,
                 agent_context: None,
+                legacy_sse_message: false,
             },
         )))
         .await;
@@ -31539,6 +31547,7 @@ mod fabric_send_tests {
                 mcp_continuations: None,
                 payment: None,
                 agent_context: None,
+                legacy_sse_message: false,
             },
         )))
         .await;
@@ -31714,6 +31723,7 @@ mod fabric_send_tests {
                 mcp_continuations: None,
                 payment: None,
                 agent_context: None,
+                legacy_sse_message: false,
             },
         ))
         .await;
@@ -31809,6 +31819,7 @@ mod fabric_send_tests {
                 mcp_continuations: None,
                 payment: None,
                 agent_context: None,
+                legacy_sse_message: false,
             },
         ))
         .await;
@@ -31871,6 +31882,7 @@ mod fabric_send_tests {
                 mcp_continuations: None,
                 payment: None,
                 agent_context: None,
+                legacy_sse_message: false,
             },
         )
         .await;
@@ -31983,6 +31995,7 @@ mod fabric_send_tests {
                 mcp_continuations: None,
                 payment: None,
                 agent_context: None,
+                legacy_sse_message: false,
             },
         )))
         .await;
@@ -33104,7 +33117,8 @@ mod fabric_send_tests {
 
         let (status, _, body) =
             answer(post(&peer.state, "https://gateway.example/mcp", &tool_call("free_tool"), None).await).await;
-        assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "a request that is not chargeable is denied: {body}");
+        assert_eq!(status, axum::http::StatusCode::OK, "a request that is not chargeable is denied: {body}");
+        assert_eq!(body["error"]["message"], "Tool 'free_tool' is not allowed by policy");
         assert_eq!(gate.calls(), 0);
 
         let (status, _, body) =
@@ -33507,6 +33521,7 @@ mod fabric_send_tests {
                 mcp_continuations: None,
                 payment: None,
                 agent_context: None,
+                legacy_sse_message: false,
             },
         ))
         .await;
@@ -33695,6 +33710,7 @@ mod fabric_send_tests {
                     mcp_continuations: None,
                     payment: None,
                     agent_context: None,
+                    legacy_sse_message: false,
                 },
             ))
             .await;

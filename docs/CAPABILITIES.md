@@ -300,17 +300,34 @@ A request carries only the fields of its transport; any other field, a missing o
 that is not a DID is refused with `400` before anything is stored. TRQP queries are the same on
 both transports.
 
-A `connection_point` connection moves from Connecting to Awaiting approval to Connected only on
-setup messages sent by that registry's own DID, and never moves back. A rejection from the
-registry or its mediator marks the connection Failed, and it stays Failed until an operator
-reconnects it. Messages about the connection from any other sender are ignored. An `admin_did`
+A `connection_point` connection moves from Connecting to Awaiting approval to Connected on setup
+messages sent by that registry's own DID, and never moves back on them. The gateway records that
+the registry approved it (`registry_approved` in the registry's response). When the registry's
+reader starts, a Connected registry stored before that record existed is marked, trusting its
+stored status. A rejection sent by the registry's own DID withdraws the approval; a refusal the
+registry's mediator relays, such as a queue limit, does not.
+
+A reconnect does not repeat the setup messages. After a reconnect from the API, and when the
+gateway starts, a connection that shows Connecting and was approved is sent a tr-admin request, a
+read of one record, and becomes Connected when the registry answers it. An unanswered request is
+sent again after 10 and 30 seconds, and no more once the record changes or three have gone
+unanswered. A public trust query
+does not count, because the registry answers it whether or not it approved this connection. A
+connection the registry never approved, or whose approval was withdrawn, stays as it is, and so
+does a registry that got stuck at Connecting before this record existed: it becomes Connected when
+the registry approves again, or when the connection is created again.
+A rejection from the registry or its mediator marks the connection Failed, and it stays Failed
+until an operator reconnects it. Messages about the connection from any other sender are ignored.
+An `admin_did`
 connection ignores setup messages: only an access check moves it to Connected.
 
-An `admin_did` registry's `registry_did` and `mediator_did` must each be a `did:web` or
-`did:peer`; a `did:web` with a port (`did:web:registry.example%3A8443`) is read from that
-port. The mediator's document must list a DIDComm endpoint, and every endpoint it lists
-must be an address the strict egress policy allows; each DIDComm endpoint the registry's
-document lists must be the mediator DID or such an address (see
+An `admin_did` registry's `registry_did` and `mediator_did` must each be a `did:web`,
+`did:webvh` or `did:peer`, and a DID rather than a DID URL (no path, query or fragment); a `did:web` with a port (`did:web:registry.example%3A8443`) is read
+from that port. A `did:webvh`'s log is fetched like a `did:web` document and must verify, and a
+deactivated `did:webvh` is refused. A `did:web` document is read up to 256 KiB and a
+`did:webvh`'s log or witness proofs up to 200 KiB. The mediator's document must list a DIDComm endpoint, and
+every endpoint it lists must be an address the strict egress policy allows; each DIDComm
+endpoint the registry's document lists must be the mediator DID or such an address (see
 [`POLICY.md`](POLICY.md#trust-registry-mediators)). Otherwise the request is refused with `400`
 (`mediator_did: …` or `registry_did: …`) and nothing is stored. The checks run again whenever
 the connection is built.

@@ -460,6 +460,24 @@ pub(crate) async fn ensure_context_can_issue(
         .await
     {
         Ok(()) => true,
+        Err(e) if e.is_trust_agent_too_old() => {
+            tracing::error!(
+                target: "vta_audit",
+                context_id = %context_id,
+                error = %e,
+                "the trust agent is older than this gateway supports, so the context cannot sign",
+            );
+            false
+        }
+        Err(e) if e.is_unserved_task() => {
+            tracing::error!(
+                target: "vta_audit",
+                context_id = %context_id,
+                error = %e,
+                "the trust agent and this gateway share no version of a task, so the context cannot sign",
+            );
+            false
+        }
         Err(e) => {
             tracing::warn!(
                 target: "vta_audit",
@@ -1122,6 +1140,47 @@ mod live_tests {
             "refused for the wrong reason (the request was not signed): {detail}"
         );
         eprintln!("LIVE_TOP_LEVEL_REFUSED detail={detail}");
+    }
+
+    /// An issuer that signs in the granted context itself, with no sub-context,
+    /// once the trust agent's operator gave that context a `did:key`
+    /// (`vta create-did-key --context <context>`): the gateway reads the
+    /// context's keys and issues a credential that verifies as its DID.
+    #[tokio::test]
+    #[ignore = "requires a running vta-service with the gateway's grant and a did:key on the granted context; run manually"]
+    async fn live_a_credential_is_issued_in_the_granted_context() {
+        let (client, parent) = live_client();
+        let issuer = crate::vta::vc_issuer::VtaVcIssuer::new(Arc::clone(&client), parent.clone())
+            .with_contexts(crate::identity::ssi::vc_issuer::CredentialContexts::Published);
+        let credential = issuer
+            .issue(IssueVcPayload::AgentIdentity(AgentIdentity {
+                did: Cow::Borrowed("did:peer:live-agent"),
+                identity_fields: Cow::Owned(HashMap::new()),
+                workload_binding: None,
+                display_name: None,
+            }))
+            .await
+            .unwrap_or_else(|e| panic!("issue in the granted context: {e:#}"));
+
+        let issuer_did = credential["issuer"]
+            .as_str()
+            .expect("the credential names its issuer")
+            .to_string();
+        let public_key = issuer_did
+            .strip_prefix("did:key:")
+            .expect("the granted context signs as a did:key");
+        let proof: affinidi_data_integrity::DataIntegrityProof =
+            serde_json::from_value(credential["proof"].clone()).expect("proof deserialises");
+        let mut unsigned = credential.clone();
+        unsigned
+            .as_object_mut()
+            .expect("credential is an object")
+            .remove("proof");
+        let (_base, public_bytes) = multibase::decode(public_key).expect("multibase public key");
+        proof
+            .verify_with_public_key(&unsigned, &public_bytes[2..], affinidi_data_integrity::VerifyOptions::default())
+            .expect("the credential verifies as the granted context's DID");
+        eprintln!("LIVE_OK context={parent} issuer={issuer_did}");
     }
 
     /// The DIDs the live tests authenticate as, for the operator to grant:

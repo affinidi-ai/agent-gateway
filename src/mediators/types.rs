@@ -115,6 +115,10 @@ pub struct MediatorResponse {
     /// still refuses while something uses the record.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub deletable: bool,
+    /// Whether the mediator's HTTP endpoint is on this machine or a private network,
+    /// so it can resolve a did:web or did:webvh on a local DID domain. `false` when
+    /// the endpoint can't be resolved.
+    pub endpoint_is_local: bool,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
@@ -136,6 +140,8 @@ impl From<Mediator> for MediatorResponse {
             updated_at,
         } = mediator;
         let registered = our_did.is_some() && our_secrets.is_some();
+        let endpoint_is_local =
+            crate::gateways::connection_points::did_reach::mediator_endpoint_is_local(&did, did_document.as_ref());
         Self {
             id,
             tenant_id,
@@ -148,6 +154,7 @@ impl From<Mediator> for MediatorResponse {
             registered,
             provided,
             deletable: false,
+            endpoint_is_local,
             created_at,
             updated_at,
         }

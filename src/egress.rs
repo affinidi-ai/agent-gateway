@@ -608,6 +608,9 @@ pub(crate) async fn guarded_send_inner(
                 .url
                 .join(location)
                 .map_err(|e| EgressError::Parse(format!("invalid redirect target: {e}")))?;
+            if leaves_https(&target.url, &next) {
+                return Err(EgressError::Blocked(format!("a redirect from https to {} is refused", next.scheme())));
+            }
 
             if next.origin() != target.url.origin() {
                 headers.remove(AUTHORIZATION);
@@ -624,6 +627,14 @@ pub(crate) async fn guarded_send_inner(
     }
 
     Err(EgressError::TooManyRedirects)
+}
+
+/// Whether a redirect from `from` to `to` drops TLS: `from` is https and `to` is not.
+fn leaves_https(
+    from: &Url,
+    to: &Url,
+) -> bool {
+    from.scheme() == "https" && to.scheme() != "https"
 }
 
 /// Vet `raw` as [`guarded_send_inner`] does before it sends: the strict policy,
@@ -1140,6 +1151,15 @@ mod tests {
             matches!(result, Err(EgressError::TooManyRedirects)),
             "self-redirect loop must hit the hop cap, got {result:?}"
         );
+    }
+
+    #[test]
+    fn a_redirect_that_drops_tls_is_detected() {
+        let url = |raw: &str| Url::parse(raw).unwrap();
+        assert!(leaves_https(&url("https://a.example/x"), &url("http://a.example/x")));
+        assert!(!leaves_https(&url("https://a.example/x"), &url("https://b.example/y")));
+        assert!(!leaves_https(&url("http://a.example/x"), &url("http://b.example/y")));
+        assert!(!leaves_https(&url("http://a.example/x"), &url("https://a.example/x")));
     }
 
     #[tokio::test]

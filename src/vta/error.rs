@@ -38,6 +38,9 @@ impl fmt::Display for VtaError {
             Self::Signing(_) => write!(f, "VTA auth document signing failed"),
             Self::Transport(_) => write!(f, "VTA transport error"),
             Self::Http { status, .. } => match self.trust_task_code() {
+                Some(code) if self.is_unserved_task() => {
+                    write!(f, "VTA returned HTTP {status} ({code}): {}", self.unserved_task_summary())
+                }
                 // The Trust-Task error `code` is a namespaced contract slug with
                 // no secrets (the body it comes from stays in logs), so naming
                 // it makes a contract violation diagnosable at the call site.
@@ -96,6 +99,84 @@ impl VtaError {
                 .as_deref(),
             Some("unsupportedVersion" | "unsupportedType")
         )
+    }
+
+    /// The task the trust agent refused and the versions it serves instead, as
+    /// it sent them: `details.requestedType` (else the request it answers) and
+    /// `details.servedVersions`, at most four.
+    fn unserved_task_versions(&self) -> (Option<String>, Vec<String>) {
+        let Self::Http { body, .. } = self else {
+            return (None, Vec::new());
+        };
+        let doc: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+        let payload = doc
+            .get("payload")
+            .unwrap_or(&doc);
+        let requested = payload
+            .pointer("/details/requestedType")
+            .or_else(|| payload.pointer("/inResponseTo/typeUri"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let served = payload
+            .pointer("/details/servedVersions")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .take(4)
+            .map(str::to_owned)
+            .collect();
+        (requested, served)
+    }
+
+    /// Which side of an unserved task is behind, where the versions say so.
+    fn unserved_task_age(&self) -> TaskVersionAge {
+        let (requested, served) = self.unserved_task_versions();
+        requested
+            .map(|requested| TaskVersionAge::of(&requested, &served))
+            .unwrap_or(TaskVersionAge::Unordered)
+    }
+
+    /// The trust agent serves only older versions of the task asked for, so it
+    /// is a release older than this gateway supports.
+    pub fn is_trust_agent_too_old(&self) -> bool {
+        self.is_unserved_task() && self.unserved_task_age() == TaskVersionAge::TrustAgentBehind
+    }
+
+    /// Which task the trust agent does not serve, what it serves instead, and
+    /// which side to upgrade when the versions say so.
+    ///
+    /// The type URIs come from the trust agent's answer, so each is reduced to
+    /// the characters a type URI uses and capped before it reaches a log line.
+    fn unserved_task_summary(&self) -> String {
+        let (requested, served) = self.unserved_task_versions();
+        let age = requested
+            .as_deref()
+            .map(|requested| TaskVersionAge::of(requested, &served))
+            .unwrap_or(TaskVersionAge::Unordered);
+        let requested = requested
+            .as_deref()
+            .map(task_name)
+            .unwrap_or_else(|| "the task asked for".to_string());
+        let served: Vec<String> = served
+            .iter()
+            .map(|uri| task_name(uri))
+            .collect();
+        let served = if served.is_empty() {
+            String::new()
+        } else {
+            format!(" (it serves {})", served.join(", "))
+        };
+        let hint = match age {
+            TaskVersionAge::TrustAgentBehind => {
+                format!("; this gateway needs VTA {} or later", crate::vta::onboarding::MIN_VTA_VERSION)
+            }
+            TaskVersionAge::GatewayBehind => {
+                "; the trust agent is newer than this gateway, so upgrade the gateway".to_string()
+            }
+            TaskVersionAge::Unordered => String::new(),
+        };
+        format!("the trust agent does not serve {requested}{served}{hint}")
     }
 
     /// The trust agent ended this session because the same DID signed in again:
@@ -165,9 +246,189 @@ impl VtaError {
     pub const MAX_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
 }
 
+/// Which side of an unserved task is behind: every served version newer than
+/// the one asked for means the gateway is, every one older means the trust
+/// agent is. Anything else, including no served versions (a trust agent built
+/// without the task says none), does not say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TaskVersionAge {
+    TrustAgentBehind,
+    GatewayBehind,
+    Unordered,
+}
+
+impl TaskVersionAge {
+    fn of(
+        requested: &str,
+        served: &[String],
+    ) -> Self {
+        fn version(uri: &str) -> Option<(u32, u32)> {
+            let (major, minor) = uri
+                .rsplit('/')
+                .next()?
+                .split_once('.')?;
+            Some((major.parse().ok()?, minor.parse().ok()?))
+        }
+        let Some(asked) = version(requested) else {
+            return Self::Unordered;
+        };
+        let Some(served) = served
+            .iter()
+            .map(|uri| version(uri))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Self::Unordered;
+        };
+        if served.is_empty() {
+            Self::Unordered
+        } else if served
+            .iter()
+            .all(|v| *v < asked)
+        {
+            Self::TrustAgentBehind
+        } else if served
+            .iter()
+            .all(|v| *v > asked)
+        {
+            Self::GatewayBehind
+        } else {
+            Self::Unordered
+        }
+    }
+}
+
+/// A Trust Task type URI as a short name (`keys/list/0.2`), keeping only the
+/// characters a type URI is made of and at most 80 of them.
+fn task_name(type_uri: &str) -> String {
+    type_uri
+        .strip_prefix("https://trusttasks.org/spec/")
+        .unwrap_or(type_uri)
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_' | ':'))
+        .take(80)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unserved(body: serde_json::Value) -> VtaError {
+        VtaError::Http {
+            status: 422,
+            body: body.to_string(),
+        }
+    }
+
+    #[test]
+    fn an_unserved_task_names_the_task_the_served_versions_and_the_oldest_supported_release() {
+        let err = unserved(serde_json::json!({
+            "type": "https://trusttasks.org/spec/trust-task-error/0.5",
+            "payload": {
+                "code": "unsupportedVersion",
+                "inResponseTo": { "typeUri": "https://trusttasks.org/spec/keys/list/0.2" },
+                "details": {
+                    "requestedType": "https://trusttasks.org/spec/keys/list/0.2",
+                    "servedVersions": ["https://trusttasks.org/spec/keys/list/0.1"],
+                },
+            },
+        }));
+        assert_eq!(
+            err.to_string(),
+            "VTA returned HTTP 422 (unsupportedVersion): the trust agent does not serve keys/list/0.2 \
+             (it serves keys/list/0.1); this gateway needs VTA 0.79.0 or later"
+        );
+    }
+
+    #[test]
+    fn an_unserved_task_without_details_is_named_from_the_request_it_answers() {
+        let err = unserved(serde_json::json!({
+            "payload": {
+                "code": "unsupportedType",
+                "inResponseTo": { "typeUri": "https://trusttasks.org/spec/vta/contexts/create/1.0" },
+            },
+        }));
+        assert_eq!(
+            err.to_string(),
+            "VTA returned HTTP 422 (unsupportedType): the trust agent does not serve vta/contexts/create/1.0"
+        );
+    }
+
+    #[test]
+    fn an_unserved_task_names_no_more_than_the_trust_agent_can_be_trusted_to_say() {
+        let err = unserved(serde_json::json!({
+            "payload": {
+                "code": "unsupportedVersion",
+                "details": {
+                    "requestedType": "keys/list/0.2\nFORGED log line",
+                    "servedVersions": ["x".repeat(500)],
+                },
+            },
+        }));
+        let text = err.to_string();
+        assert!(!text.contains('\n'), "a line break from the trust agent must not reach a log line: {text}");
+        assert!(text.contains("keys/list/0.2FORGEDlogline"), "{text}");
+        assert!(text.len() < 400, "a served version is capped: {} chars", text.len());
+    }
+
+    fn refusal_of(
+        requested: &str,
+        served: &[&str],
+    ) -> VtaError {
+        let served: Vec<String> = served
+            .iter()
+            .map(|v| format!("https://trusttasks.org/spec/keys/list/{v}"))
+            .collect();
+        unserved(serde_json::json!({
+            "payload": {
+                "code": "unsupportedVersion",
+                "details": {
+                    "requestedType": format!("https://trusttasks.org/spec/keys/list/{requested}"),
+                    "servedVersions": served,
+                },
+            },
+        }))
+    }
+
+    #[test]
+    fn a_trust_agent_serving_only_older_versions_is_named_as_too_old() {
+        let err = refusal_of("0.2", &["0.1"]);
+        assert!(err.is_trust_agent_too_old());
+        assert!(
+            err.to_string()
+                .ends_with("this gateway needs VTA 0.79.0 or later"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_trust_agent_serving_only_newer_versions_says_the_gateway_is_behind() {
+        let err = refusal_of("0.2", &["0.3", "0.4"]);
+        assert!(!err.is_trust_agent_too_old());
+        assert_eq!(
+            err.to_string(),
+            "VTA returned HTTP 422 (unsupportedVersion): the trust agent does not serve keys/list/0.2 \
+             (it serves keys/list/0.3, keys/list/0.4); the trust agent is newer than this gateway, so upgrade the gateway"
+        );
+    }
+
+    #[test]
+    fn versions_that_do_not_order_name_no_side_to_upgrade() {
+        for err in [refusal_of("0.2", &["0.1", "0.3"]), refusal_of("0.2", &[]), refusal_of("latest", &["0.1"])] {
+            assert!(!err.is_trust_agent_too_old(), "{err}");
+            let text = err.to_string();
+            assert!(!text.contains("upgrade") && !text.contains("needs VTA"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_that_is_not_about_the_task_version_keeps_its_terse_form() {
+        let err = VtaError::Http {
+            status: 403,
+            body: serde_json::json!({ "payload": { "code": "permissionDenied" } }).to_string(),
+        };
+        assert_eq!(err.to_string(), "VTA returned HTTP 403 (permissionDenied)");
+    }
 
     #[test]
     fn a_superseded_session_is_recognised_by_its_status_and_message_only() {

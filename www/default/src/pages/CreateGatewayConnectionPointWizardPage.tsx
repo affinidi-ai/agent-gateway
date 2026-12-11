@@ -13,6 +13,8 @@ import {
   mediatorAccessRefusal,
   mediatorAccessExpired,
 } from '../utils/mediatorAccess';
+import { useDidMethodSupport } from '../utils/didMethods';
+import type { MediatorOption } from '../components/gateway-create-connection-point/mediatorOptions';
 
 // Import step components
 import SelectMediatorStep from '../components/gateway-create-connection-point/SelectMediatorStep';
@@ -28,12 +30,14 @@ interface ConnectionPointDetails {
   description: string;
   secret: string;
   expirySeconds?: number;
+  /** Empty until the user creates with one, so the details step offers the default. */
   didMethod: string;
 }
 
 interface WizardState extends ConnectionPointDetails {
   currentStep: WizardStep;
   mediatorId: string | null;
+  mediatorEndpointIsLocal: boolean;
   connectionPoint: any;
   mediatorAccess: MediatorAccess | null;
 }
@@ -46,15 +50,17 @@ const CreateGatewayConnectionPointWizardPage: React.FC = () => {
   const [wizardState, setWizardState] = useState<WizardState>({
     currentStep: 'select-mediator',
     mediatorId: null,
+    mediatorEndpointIsLocal: false,
     gatewayId: null,
     name: '',
     description: '',
     secret: '',
-    didMethod: 'web',
+    didMethod: '',
     connectionPoint: null,
     mediatorAccess: null,
   });
 
+  const { support: didMethodSupport, loading: didMethodLoading } = useDidMethodSupport();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [continuing, setContinuing] = useState(false);
@@ -206,8 +212,12 @@ const CreateGatewayConnectionPointWizardPage: React.FC = () => {
     }
   };
 
-  const handleMediatorSelected = (mediatorId: string) => {
-    setWizardState(prev => ({ ...prev, mediatorId }));
+  const handleMediatorSelected = (mediatorId: string, mediator?: MediatorOption) => {
+    setWizardState(prev => ({
+      ...prev,
+      mediatorId,
+      mediatorEndpointIsLocal: mediator?.endpoint_is_local === true,
+    }));
     nextStep();
   };
 
@@ -364,6 +374,9 @@ const CreateGatewayConnectionPointWizardPage: React.FC = () => {
             initialSecret={wizardState.secret}
             initialExpirySeconds={wizardState.expirySeconds}
             initialDidMethod={wizardState.didMethod}
+            didMethodSupport={didMethodSupport}
+            didMethodLoading={didMethodLoading}
+            mediatorEndpointIsLocal={wizardState.mediatorEndpointIsLocal}
           />
         );
       case 'mediator-access':

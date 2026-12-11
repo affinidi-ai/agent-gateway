@@ -465,6 +465,7 @@ fn is_private_or_link_local_v6(ip: std::net::Ipv6Addr) -> bool {
 ///
 /// - RFC 1918 private ranges (10/8, 172.16/12, 192.168/16)
 /// - Full IPv4 link-local (169.254/16, including metadata IPs)
+/// - The shared (100.64/10), benchmarking (198.18/15) and reserved (240/4) ranges
 /// - IPv6 unique-local (fc00::/7)
 /// - IPv6 link-local (fe80::/10)
 /// - IPv4-mapped, 6to4 and NAT64 forms of any of the above
@@ -477,14 +478,14 @@ pub fn validate_webhook_url(raw: &str) -> Result<Url, String> {
     let host = parsed.host().unwrap(); // safe: validate_url_not_cloud_metadata verified host exists
 
     let blocked = match &host {
-        Host::Ipv4(ip) => is_private_or_link_local_v4(*ip),
-        Host::Ipv6(ip) => is_private_or_link_local_v6(*ip),
+        Host::Ipv4(ip) => is_private_or_link_local_v4(*ip) || is_non_public_v4(*ip),
+        Host::Ipv6(ip) => is_private_or_link_local_v6(*ip) || embedded_ipv4(*ip).is_some_and(is_non_public_v4),
         Host::Domain(_) => false,
     };
 
     if blocked {
         return Err(format!(
-            "URL host '{}' is blocked: private and link-local addresses \
+            "URL host '{}' is blocked: private, link-local and non-public addresses \
              are not allowed as webhook or payment proxy endpoints",
             host
         ));
@@ -496,16 +497,27 @@ pub fn validate_webhook_url(raw: &str) -> Result<Url, String> {
 /// Returns `true` if the resolved `IpAddr` must be blocked for a webhook target.
 ///
 /// Combines the base block-list of [`is_blocked_resolved_ip`] (cloud metadata +
-/// loopback) with the private/link-local ranges that have no legitimate use for
+/// loopback) with the private/link-local ranges and the [non-public
+/// ranges](is_non_public_v4) that have no legitimate use for
 /// externally-reachable webhook endpoints.
 pub(crate) fn is_blocked_resolved_webhook_ip(ip: std::net::IpAddr) -> bool {
     if is_blocked_resolved_ip(ip) {
         return true;
     }
     match ip {
-        std::net::IpAddr::V4(v4) => is_private_or_link_local_v4(v4),
-        std::net::IpAddr::V6(v6) => is_private_or_link_local_v6(v6),
+        std::net::IpAddr::V4(v4) => is_private_or_link_local_v4(v4) || is_non_public_v4(v4),
+        std::net::IpAddr::V6(v6) => is_private_or_link_local_v6(v6) || embedded_ipv4(v6).is_some_and(is_non_public_v4),
     }
+}
+
+/// Returns `true` if the IPv4 address is in a range no public host is reached
+/// at: the shared address space `100.64.0.0/10` (carrier-grade NAT, and overlay
+/// networks such as Tailscale), the benchmarking range `198.18.0.0/15`, and the
+/// reserved `240.0.0.0/4`, broadcast included. Only the strict webhook policy
+/// refuses these; whether a host is local is decided without them.
+fn is_non_public_v4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    is_shared_address_space_v4(ip) || (a == 198 && (b & 0xfe) == 18) || a >= 240
 }
 
 /// DNS-aware strict SSRF validator for webhook-style outbound endpoints.
@@ -520,6 +532,7 @@ pub(crate) fn is_blocked_resolved_webhook_ip(ip: std::net::IpAddr) -> bool {
 /// - Loopback / unspecified addresses
 /// - RFC 1918 private ranges (10/8, 172.16/12, 192.168/16)
 /// - Full IPv4 link-local (169.254/16)
+/// - The shared (100.64/10), benchmarking (198.18/15) and reserved (240/4) ranges
 /// - IPv6 unique-local (fc00::/7) and link-local (fe80::/10)
 /// - IPv4-mapped, 6to4 and NAT64 forms of any of the above
 ///
@@ -566,10 +579,165 @@ pub fn validate_resolved_webhook_url(raw: &str) -> Result<Url, String> {
     Ok(parsed)
 }
 
+// ── Locality ────────────────────────────────────────────────────────────────
+
+/// The lower-case form of a host name, without a trailing dot.
+fn normalised_host_name(domain: &str) -> String {
+    let lower = domain.to_ascii_lowercase();
+    match lower.strip_suffix('.') {
+        Some(stripped) => stripped.to_string(),
+        None => lower,
+    }
+}
+
+/// Returns `true` if only this machine can reach `host`: `localhost` or a
+/// `*.localhost` name, or a loopback or unspecified address, also in a form
+/// [`embedded_ipv4`] decodes. A host name is not resolved.
+fn is_loopback_host(host: &Host<&str>) -> bool {
+    match host {
+        Host::Ipv4(ip) => is_loopback_or_unspecified_v4(*ip),
+        Host::Ipv6(ip) => is_loopback_or_unspecified_v6(*ip),
+        Host::Domain(domain) => is_loopback_host_name(domain),
+    }
+}
+
+/// Returns `true` if `host` is `localhost` or a `*.localhost` name, in any case and
+/// with or without a trailing root dot. An address is not a name, so `127.0.0.1` is not.
+pub fn is_loopback_host_name(host: &str) -> bool {
+    let h = normalised_host_name(host);
+    h == "localhost" || h.ends_with(".localhost")
+}
+
+/// The scheme other gateways and mediators fetch a did:webvh on `host` with: `http`
+/// for a `localhost` or `*.localhost` name, as `didwebvh-rs` does under
+/// `HostPolicy::AllowPrivate`, and `https` for every other host, loopback and private
+/// addresses included. A did:web is always fetched over `https`, whatever its host.
+pub fn did_webvh_fetch_scheme(host: &str) -> &'static str {
+    if is_loopback_host_name(host) {
+        "http"
+    } else {
+        "https"
+    }
+}
+
+/// Returns `true` if `host` is only reachable from this machine or its private
+/// network: a [loopback host](is_loopback_host), or an RFC 1918, link-local or
+/// unique-local address, also in a form [`embedded_ipv4`] decodes. A host name is
+/// not resolved.
+fn is_local_host(host: &Host<&str>) -> bool {
+    is_loopback_host(host)
+        || match host {
+            Host::Ipv4(ip) => is_private_or_link_local_v4(*ip),
+            Host::Ipv6(ip) => is_private_or_link_local_v6(*ip),
+            Host::Domain(_) => false,
+        }
+}
+
+/// Returns `true` if the IPv4 address is in the shared address space
+/// `100.64.0.0/10` (RFC 6598), which carrier-grade NAT and overlay networks such
+/// as Tailscale hand out.
+fn is_shared_address_space_v4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    a == 100 && (b & 0xc0) == 64
+}
+
+/// Returns `true` if a DID domain's `host` is likely out of a hosted mediator's
+/// reach: a [local host](is_local_host), an address in the shared address space
+/// `100.64.0.0/10`, or an mDNS `*.local` name. For DID domains only: no egress
+/// check treats the shared address space or `*.local` as local (the strict
+/// policy refuses the shared address space as [non-public](is_non_public_v4)).
+fn is_likely_local_did_host(host: &Host<&str>) -> bool {
+    is_local_host(host)
+        || match host {
+            Host::Ipv4(ip) => is_shared_address_space_v4(*ip),
+            Host::Ipv6(ip) => embedded_ipv4(*ip).is_some_and(is_shared_address_space_v4),
+            Host::Domain(domain) => normalised_host_name(domain).ends_with(".local"),
+        }
+}
+
+/// Whether the host of a DID domain, the `host[:port]` a did:web or did:webvh
+/// names (e.g. `localhost:8451`, `[::1]:80`, `10.0.0.5`), passes `is_host`. The
+/// port may be percent-encoded as in the DID (`localhost%3A8451`), and a path after
+/// the host is ignored. A value that is not a host never passes.
+fn did_domain_host_is(
+    domain: &str,
+    is_host: fn(&Host<&str>) -> bool,
+) -> bool {
+    let decoded = domain
+        .trim()
+        .replace("%3A", ":")
+        .replace("%3a", ":");
+    let authority = decoded
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    if authority.is_empty() {
+        return false;
+    }
+    Url::parse(&format!("http://{authority}"))
+        .ok()
+        .is_some_and(|url| {
+            url.host()
+                .is_some_and(|host| is_host(&host))
+        })
+}
+
+/// Whether a DID domain is on this machine only: `localhost`, a `*.localhost`
+/// name, or a loopback or unspecified address, with or without a port. Nothing
+/// off this machine can fetch a DID document served there.
+pub(crate) fn is_loopback_did_domain(domain: &str) -> bool {
+    did_domain_host_is(domain, is_loopback_host)
+}
+
+/// Whether a DID domain's host is a `localhost` or `*.localhost` name, where a
+/// did:webvh is fetched over HTTP ([`did_webvh_fetch_scheme`]) but a did:web over
+/// HTTPS. The gateway's own did:webvh needs `did.domain` on its HTTP listener, so a
+/// did:web there is fetched over HTTPS from a plain-HTTP port and never resolves.
+pub(crate) fn is_loopback_name_did_domain(domain: &str) -> bool {
+    did_domain_host_is(domain, |host| matches!(host, Host::Domain(name) if is_loopback_host_name(name)))
+}
+
+/// Whether a DID domain is likely out of a hosted mediator's reach: a
+/// [loopback DID domain](is_loopback_did_domain), a private, link-local,
+/// unique-local or shared (`100.64.0.0/10`) address, or an mDNS `*.local` name.
+/// Nothing is resolved: a public-looking name that only a local resolver knows
+/// counts as public.
+pub(crate) fn is_local_did_domain(domain: &str) -> bool {
+    did_domain_host_is(domain, is_likely_local_did_host)
+}
+
+/// Whether `raw`, an absolute URL such as a mediator's endpoint, names a host on
+/// this machine or a private network: `localhost`, a `*.localhost` name, or a
+/// loopback, unspecified, private, link-local or unique-local address. A URL that
+/// does not parse or has no host is not local.
+pub(crate) fn is_local_url(raw: &str) -> bool {
+    Url::parse(raw)
+        .ok()
+        .is_some_and(|url| {
+            url.host()
+                .is_some_and(|host| is_local_host(&host))
+        })
+}
+
 // ── Tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_strict_policy_refuses_shared_benchmarking_and_reserved_ipv4() {
+        for ip in ["100.64.0.1", "100.127.255.254", "198.18.0.1", "198.19.255.255", "240.0.0.1", "255.255.255.255"] {
+            let v4: std::net::Ipv4Addr = ip.parse().unwrap();
+            assert!(is_blocked_resolved_webhook_ip(v4.into()), "{ip}");
+            assert!(is_blocked_resolved_webhook_ip(v4.to_ipv6_mapped().into()), "{ip} mapped");
+            assert!(validate_webhook_url(&format!("https://{ip}/hook")).is_err(), "{ip}");
+        }
+        for ip in ["100.63.255.255", "100.128.0.1", "198.17.255.255", "198.20.0.1", "8.8.8.8"] {
+            let v4: std::net::Ipv4Addr = ip.parse().unwrap();
+            assert!(!is_blocked_resolved_webhook_ip(v4.into()), "{ip}");
+            assert!(validate_webhook_url(&format!("https://{ip}/hook")).is_ok(), "{ip}");
+        }
+    }
+
     use super::*;
 
     // ── helpers ──────────────────────────────────────────────────────────
@@ -1200,5 +1368,108 @@ mod tests {
     fn resolved_webhook_rejects_localhost_domain() {
         // localhost resolves to 127.0.0.1 — blocked by base check before DNS.
         resolved_webhook_must_block("http://localhost/hook");
+    }
+
+    // ── locality ─────────────────────────────────────────────────────────
+
+    /// DID domains only this machine can reach.
+    const LOOPBACK_DID_DOMAINS: &[&str] = &[
+        "localhost",
+        "localhost:8451",
+        "localhost%3A8451",
+        "localhost%3a8451",
+        "LOCALHOST.:8451",
+        "foo.localhost",
+        "gw.foo.localhost:9000",
+        "127.0.0.1:9000",
+        "127.8.9.10",
+        "0.0.0.0",
+        "[::1]:80",
+        "[::]",
+        "[::ffff:127.0.0.1]",
+        "localhost:8451/gateway",
+    ];
+
+    /// DID domains on a private, link-local, unique-local or shared network, or an
+    /// mDNS name: likely out of a hosted mediator's reach, but not loopback.
+    const PRIVATE_DID_DOMAINS: &[&str] = &[
+        "10.0.0.5",
+        "172.16.4.1:8443",
+        "192.168.1.2",
+        "192.168.1.2%3A9000",
+        "169.254.10.10",
+        "[fd00::1]:443",
+        "[fe80::1]",
+        "[::ffff:192.168.1.2]",
+        "100.64.0.1",
+        "100.127.255.254:8451",
+        "[::ffff:100.100.1.1]",
+        "gateway.local",
+        "GATEWAY.LOCAL.:8451",
+        "test.local",
+    ];
+
+    /// DID domains a hosted mediator may reach.
+    const PUBLIC_DID_DOMAINS: &[&str] = &[
+        "gateway.example.com",
+        "gateway.example.com:8443",
+        "localhost.example.com",
+        "local.example.com",
+        "notlocalhost",
+        "notlocal",
+        "8.8.8.8",
+        "172.32.0.1",
+        "100.63.255.255",
+        "100.128.0.1",
+        "[2001:db8::1]",
+        "",
+        "   ",
+    ];
+
+    #[test]
+    fn a_did_domain_on_this_machine_is_loopback_and_local() {
+        for domain in LOOPBACK_DID_DOMAINS {
+            assert!(is_loopback_did_domain(domain), "{domain} is loopback");
+            assert!(is_local_did_domain(domain), "{domain} is local");
+        }
+    }
+
+    #[test]
+    fn a_did_domain_on_a_private_network_is_local_but_not_loopback() {
+        for domain in PRIVATE_DID_DOMAINS {
+            assert!(is_local_did_domain(domain), "{domain} is local");
+            assert!(!is_loopback_did_domain(domain), "{domain} is not loopback");
+        }
+    }
+
+    #[test]
+    fn a_public_did_domain_is_neither_local_nor_loopback() {
+        for domain in PUBLIC_DID_DOMAINS {
+            assert!(!is_local_did_domain(domain), "{domain:?} is not local");
+            assert!(!is_loopback_did_domain(domain), "{domain:?} is not loopback");
+        }
+    }
+
+    #[test]
+    fn a_url_is_local_by_its_host() {
+        assert!(is_local_url("http://localhost:7037"));
+        assert!(is_local_url("https://127.0.0.1:7037/mediator/v1"));
+        assert!(is_local_url("http://[::1]:7037"));
+        assert!(is_local_url("https://192.168.0.10"));
+        assert!(!is_local_url("https://mediator.example.com"));
+        assert!(!is_local_url("https://mediator.example/mediator/v1"));
+        assert!(!is_local_url("not a url"));
+        assert!(!is_local_url("localhost:7037"));
+    }
+
+    /// The shared address space and mDNS names count only for a DID domain: a
+    /// mediator endpoint there is not local. Strict egress refuses the shared
+    /// address space as non-public, and still allows an mDNS name.
+    #[test]
+    fn a_shared_address_or_mdns_url_is_not_a_local_url() {
+        assert!(!is_local_url("http://100.64.0.1:7037"));
+        assert!(!is_local_url("http://mediator.local:7037"));
+        assert!(validate_webhook_url("https://100.64.0.1/hook").is_err());
+        assert!(validate_webhook_url("https://mediator.local/hook").is_ok());
     }
 }

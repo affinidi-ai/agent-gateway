@@ -4,7 +4,7 @@ use reqwest::Method;
 use serde_json::{Value, json};
 
 use crate::bdd_support::signing_trust_agent::SigningTrustAgent;
-use crate::steps::credential_save::send;
+use crate::support::send;
 use crate::world::{RecordedResponse, SurfaceWorld};
 
 const CONNECTION: &str = "Signing trust agent";
@@ -185,6 +185,11 @@ async fn surface_signs_through_the_trust_agent(world: &mut SurfaceWorld) {
     surface["signing"] = signing_block(world);
     let saved = send(world, Method::PUT, &path, Some(&surface)).await;
     assert_eq!(saved.status, 200, "saving the surface signing through the trust agent: {}", saved.body);
+}
+
+#[given("that trust agent is a release older than the gateway supports")]
+async fn trust_agent_is_an_older_release(world: &mut SurfaceWorld) {
+    agent(world).become_older_release();
 }
 
 #[given("the trust agent can no longer be reached")]

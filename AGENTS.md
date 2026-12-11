@@ -179,9 +179,17 @@ Builder_ in
 [`www/default/AGENTS.md`](www/default/AGENTS.md#surface-builder) and
 [`docs/SOURCE_AUTH.md`](docs/SOURCE_AUTH.md#workload-binding-caller-claims).
 
-The Surface Builder palette offers the A2A Transit Point only on A2A and AP2 surfaces and the MCP
-Transit Point only on MCP surfaces; existing Transit Points stay editable; see _Surface Builder_ in
+The Surface Builder palette offers the A2A Transit Point and the MCP Transit Point on A2A, AP2 and
+MCP surfaces alike, so one surface can hold both; a Transit Point's protocol is its target's, and
+a save refuses one that disagrees with a `proxy://` MCP Proxy target, and any `a2a-proxy://` target; existing Transit
+Points stay editable; see _Surface Builder_ in
 [`www/default/AGENTS.md`](www/default/AGENTS.md#surface-builder).
+
+A Transit Point's Agent Identity offers **From transit token (fixed identity)**, a fixed set of
+identity fields presented to every holder of the Transit Point's transit token, which needs
+`require_transit_token`; see _Surface Builder_ in
+[`www/default/AGENTS.md`](www/default/AGENTS.md#surface-builder) and
+[`docs/SOURCE_AUTH.md`](docs/SOURCE_AUTH.md#transit-point-identity-from-its-transit-token).
 
 The Surface Builder labels an Access Point's URL **Entry point URL**, with a copy button in the
 Access Point panel and on the canvas, and names a new surface `<protocol>_surface_<n>`; see
@@ -220,7 +228,8 @@ A connection added by hand with a `did:webvh` identity has a Rotate control key 
 row, with a rotation-under-way state and Cancel. **Revoke** needs `vta_connections.delete`: the
 first click arms it with a toast, the next sends it, and a `409` naming what stops signing needs
 one more click to acknowledge. The connect wizard's grant step names the four capabilities the
-grant gives, never "sign-only", and its **Done** waits for the signing key to be minted. The
+grant gives, never "sign-only", and says to run its `pnm acl create` command with `pnm` 0.58.0 or
+later against a VTA at 0.79.0 or later; its **Done** waits for the signing key to be minted. The
 gateway-wide default is **Settings → Security → Gateway signing**, editable only with both
 `settings.edit` and `key_management.edit`, follows the `[vta]` configuration block while that is
 enabled and nothing is chosen, and is saved only after a confirmation dialog that lists what
@@ -453,6 +462,19 @@ opens its page, as the Add Gateway wizard's **View Connection** does; see _Media
 The Gateways list shows, under a remote gateway's status, when its peer was last heard from
 (`peer_last_seen_at` on `GET /v1/gateways`), apart from this gateway's own mediator link; see
 _Elsewhere_ under remote gateway issuer DIDs in [`www/default/AGENTS.md`](www/default/AGENTS.md).
+
+On a gateway whose DID domain is likely local (`did_host_is_local` on
+`GET /v1/connection-points/did-methods`, or `GET /v1/payment-gateways/did-methods` for the payment
+gateway wizard), the pairing wizards start on the `recommended` did:peer
+([`www/default/src/utils/didMethods.ts`](www/default/src/utils/didMethods.ts)), and their shared
+`DidMethodField` explains did:web and did:webvh. Only on a loopback DID domain
+(`did_host_is_loopback`) does the API refuse them for a hosted mediator, so only there does the
+field disable them for a known hosted one. On a `localhost` or `*.localhost` name
+(`did_web_unresolvable`) the API refuses did:web for every mediator, since it is fetched over HTTPS
+from a plain-HTTP port, so the field always disables Web there. A `400 did_method_unreachable` or a `502` unresolvable
+DID shows as an error, not the allow-list step; see _DID method in the pairing wizards_ in
+[`www/default/AGENTS.md`](www/default/AGENTS.md#did-method-in-the-pairing-wizards) and
+[`docs/FABRIC.md`](docs/FABRIC.md#did-methods-on-a-local-did-domain).
 
 A Trust Recorder dropped on a Managed Agent → Transit Point arrow is that Transit Point's own,
 saved to `transit.points[i].trust_recorder` with the same panels as the surface's on the

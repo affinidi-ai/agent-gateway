@@ -266,15 +266,39 @@ fn merge_directory_entries(
     stored: Vec<Mediator>,
     listed_at: chrono::DateTime<chrono::Utc>,
 ) -> Vec<MediatorResponse> {
-    entries
+    let mut items: Vec<MediatorResponse> = entries
         .iter()
-        .map(|entry| MediatorResponse::from(directory_mediator(entry, listed_at)))
-        .chain(
-            stored
-                .into_iter()
-                .map(MediatorResponse::from),
-        )
-        .collect()
+        .map(|entry| directory_entry_response(entry, &stored, listed_at))
+        .collect();
+    items.extend(
+        stored
+            .into_iter()
+            .map(MediatorResponse::from),
+    );
+    items
+}
+
+/// A directory entry as listed. Its `endpoint_is_local` is read from the endpoint a
+/// Connection Point created on the entry signs in at: the document of the provided
+/// record that creation reuses (the oldest stored for the DID). Without such a record,
+/// creation first resolves the DID, which listing does not do over the network, so the
+/// DID's own host stands in.
+fn directory_entry_response(
+    entry: &DirectoryEntry,
+    stored: &[Mediator],
+    listed_at: chrono::DateTime<chrono::Utc>,
+) -> MediatorResponse {
+    let mut item = MediatorResponse::from(directory_mediator(entry, listed_at));
+    let reused_document = stored
+        .iter()
+        .filter(|mediator| mediator.provided && mediator.did == entry.did)
+        .min_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)))
+        .and_then(|mediator| mediator.did_document.as_ref());
+    if let Some(document) = reused_document {
+        item.endpoint_is_local =
+            crate::gateways::connection_points::did_reach::mediator_endpoint_is_local(&entry.did, Some(document));
+    }
+    item
 }
 
 fn directory_mediator(
@@ -1649,6 +1673,64 @@ mod tests {
         assert_eq!(&ids[1..], ["operator", "provided", "stale"]);
         assert!(items[2].provided, "the stored provided record stays known by its own id");
         assert!(!items[1].provided);
+    }
+
+    fn document_at(
+        did: &str,
+        endpoint: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "id": did,
+            "service": [{
+                "id": format!("{did}#didcomm"),
+                "type": "DIDCommMessaging",
+                "serviceEndpoint": [{"uri": endpoint, "accept": ["didcomm/v2"]}],
+            }],
+        })
+    }
+
+    /// A Connection Point created on the entry reuses the provided record, so the
+    /// entry is as local as the endpoint in that record's document, not its DID's host.
+    #[test]
+    fn a_directory_entry_is_as_local_as_the_endpoint_of_the_record_creation_reuses() {
+        let did = "did:web:mediator.example.com";
+        let mut newer = record(did, true, 10, "newer");
+        newer.did_document = Some(document_at(did, "https://mediator.example.com"));
+        let mut reused = record(did, true, 100, "reused");
+        reused.did_document = Some(document_at(did, "http://192.168.1.10:7037"));
+
+        let items = super::merge_directory_entries(vec![entry(did)], vec![newer, reused], chrono::Utc::now());
+
+        assert!(
+            items[0]
+                .id
+                .starts_with("directory:"),
+            "the entry comes first"
+        );
+        assert!(items[0].endpoint_is_local, "the reused record's endpoint is on a private network");
+        assert!(
+            items[0]
+                .did_document
+                .is_none(),
+            "the entry still lists no document"
+        );
+    }
+
+    #[test]
+    fn a_directory_entry_without_a_stored_record_is_as_local_as_its_did_host() {
+        let operator_added = {
+            let mut mediator = record("did:web:mediator.example.com", false, 100, "operator");
+            mediator.did_document = Some(document_at("did:web:mediator.example.com", "http://192.168.1.10:7037"));
+            mediator
+        };
+        let items = super::merge_directory_entries(
+            vec![entry("did:web:mediator.example.com"), entry("did:web:localhost%3A7037")],
+            vec![operator_added],
+            chrono::Utc::now(),
+        );
+
+        assert!(!items[0].endpoint_is_local, "an operator-added record is never reused for an entry");
+        assert!(items[1].endpoint_is_local);
     }
 
     #[test]

@@ -185,6 +185,10 @@ pub fn build_gateway_deny_all_policy() -> String {
     "package gateway.policy\n\ndefault allow := false\n".to_string()
 }
 
+pub fn build_gateway_deny_all_with_reason_policy(reason: &str) -> String {
+    format!("package gateway.policy\n\ndefault allow := false\n\ndeny_reason := {}\n", serde_json::json!(reason))
+}
+
 /// Gateway-level policy that denies callers whose source authentication failed.
 /// A caller-attributable source-auth failure is non-blocking and surfaces to
 /// policy as `input.source_auth.method == "failed"`; this policy is how an

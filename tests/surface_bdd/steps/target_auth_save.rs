@@ -4,8 +4,9 @@ use serde_json::{Value, json};
 
 use crate::bdd_support::config::single_surface_fixture::PROTECTED_RESOURCE_PUBLIC_ORIGIN;
 use crate::steps::credential_references::provider_record_id;
-use crate::steps::credential_save::{save_surface, send, stored_surface};
+use crate::steps::credential_save::{save_surface, stored_surface};
 use crate::steps::when::build_primary_target_surface_payload;
+use crate::support::send;
 use crate::world::SurfaceWorld;
 
 const UNREACHABLE_HTTPS_TARGET: &str = "https://127.0.0.1:9/";

@@ -2076,8 +2076,8 @@ async fn extract_caller_identity_inbound(
                                 presentation_rejected = true;
                                 channel_warn!(
                                     config_id,
-                                    "✗ GW2: VP verification FAILED: {:#} - request carries no caller identity",
-                                    e
+                                    "✗ GW2: VP verification FAILED: {} - request carries no caller identity",
+                                    crate::audit::request_events::capped_identity_binding_detail(&format!("{e:#}"))
                                 );
                             }
                         }
@@ -2091,7 +2091,7 @@ async fn extract_caller_identity_inbound(
                         channel_warn!(
                             config_id,
                             "⚠ GW2: Ignoring DID claim from credential extension without a verified VP: {}",
-                            did
+                            crate::audit::request_events::capped_identity_binding_detail(did)
                         );
                         if let Some(vc_issuer) = vc_issuer {
                             let identity_store = vc_issuer.get_identity_store();
@@ -2185,8 +2185,8 @@ async fn extract_caller_identity_inbound(
                                 presentation_rejected = true;
                                 channel_warn!(
                                     config_id,
-                                    "✗ GW2: Binding VP verification FAILED: {:#} - request carries no caller identity",
-                                    e
+                                    "✗ GW2: Binding VP verification FAILED: {} - request carries no caller identity",
+                                    crate::audit::request_events::capped_identity_binding_detail(&format!("{e:#}"))
                                 );
                             }
                         }
@@ -2388,8 +2388,8 @@ async fn extract_caller_identity_inbound(
                             presentation_rejected = true;
                             channel_warn!(
                                 config_id,
-                                "✗ GW2: VP verification FAILED (from _meta): {:#} - request carries no caller identity",
-                                e
+                                "✗ GW2: VP verification FAILED (from _meta): {} - request carries no caller identity",
+                                crate::audit::request_events::capped_identity_binding_detail(&format!("{e:#}"))
                             );
                             if let Some(did) = credential_ext
                                 .get("did")
@@ -3105,7 +3105,19 @@ async fn enrich_and_evaluate_surface_policies(
             trace_id: binding_trace_id.as_deref(),
             via_fabric: true,
         };
-        crate::observability::identity_binding_audit::audit_extraction(&binding_facts, None, &binding_result);
+        // A presentation travels in the request body, so a bodiless GET or HEAD,
+        // such as an agent-card fetch at whatever card location the sending
+        // gateway asks for, and a DIDComm message record no identity binding.
+        let bodiless_read = (method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD"))
+            && original_caller_body.is_empty();
+        let expects_presentation = matches!(
+            surface.channel_protocol(),
+            crate::config::ChannelProtocol::A2a | crate::config::ChannelProtocol::Ap2
+        ) && !is_agent_card_request
+            && !bodiless_read;
+        if expects_presentation {
+            crate::observability::identity_binding_audit::audit_extraction(&binding_facts, None, &binding_result);
+        }
         if let Err(crate::protocols::extensions::BindingVpError {
             refusal: Some(crate::identity::ssi::vp_replay::PresentationRefusal::Receiver(refusal)),
             ..
@@ -3151,7 +3163,11 @@ async fn enrich_and_evaluate_surface_policies(
                 binding
             }
             Err(e) => {
-                channel_warn!(config_id, "GW2: Identity binding VP present but invalid: {}", e);
+                channel_warn!(
+                    config_id,
+                    "GW2: Identity binding VP present but invalid: {}",
+                    crate::audit::request_events::capped_identity_binding_detail(&e.to_string())
+                );
                 None
             }
         }
@@ -4829,7 +4845,7 @@ fn lenient_headers(headers: Option<&serde_json::Map<String, Value>>) -> axum::ht
         .filter_map(|(name, value)| {
             Some((
                 axum::http::HeaderName::from_bytes(name.as_bytes()).ok()?,
-                axum::http::HeaderValue::from_str(value.as_str()?).ok()?,
+                axum::http::HeaderValue::from_bytes(value.as_str()?.as_bytes()).ok()?,
             ))
         })
         .collect()
@@ -11286,6 +11302,133 @@ mod tests {
         (result, decisions)
     }
 
+    /// Runs the Fabric surface-policy stage on a request without a presentation,
+    /// on a surface with no policy, and returns the identity bindings it recorded.
+    async fn recorded_identity_bindings(
+        surface: &crate::config::agent_surface::AgentSurface,
+        method: &str,
+        path: &str,
+    ) -> Vec<crate::delegation_vault::audit::DelegationAuditAction> {
+        let peer_issuers = crate::gateways::types::PeerIssuers {
+            attested: None,
+            trusted: Vec::new(),
+        };
+        let body: &'static [u8] = if method == "GET" || method == "HEAD" {
+            b""
+        } else {
+            GATED_BODY
+        };
+        let (_, events) = crate::audit::producer::capture(Box::pin(enrich_and_evaluate_surface_policies(
+            None,
+            None,
+            surface,
+            "gated",
+            "gated",
+            method,
+            path,
+            &bytes::Bytes::from_static(body),
+            None,
+            Some("did:web:peer.example".into()),
+            None,
+            None,
+            crate::surface_context::IdentityVerification::Unverified,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &peer_issuers,
+            None,
+            RECEIVING_CONNECTION_POINT_DID,
+            &mut Default::default(),
+            None,
+            &mut None,
+        )))
+        .await;
+        events
+            .into_iter()
+            .map(|event| event.event)
+            .filter(|event| {
+                matches!(
+                    event,
+                    crate::delegation_vault::audit::DelegationAuditAction::IdentityBindingVerified { .. }
+                        | crate::delegation_vault::audit::DelegationAuditAction::IdentityBindingFailed { .. }
+                )
+            })
+            .collect()
+    }
+
+    fn surface_speaking(protocol: &str) -> crate::config::agent_surface::AgentSurface {
+        serde_json::from_value(serde_json::json!({
+            "surface_id": "gated", "name": "gated",
+            "access_point": {"listen_address": "https://gateway.example", "route": "/gated", "protocol": protocol},
+            "target": {"endpoint": "https://agent.example"}
+        }))
+        .unwrap()
+    }
+
+    fn assert_absent(recorded: &[crate::delegation_vault::audit::DelegationAuditAction]) {
+        match recorded {
+            [crate::delegation_vault::audit::DelegationAuditAction::IdentityBindingFailed { outcome, .. }] => {
+                assert_eq!(*outcome, crate::audit::events::IdentityBindingFailure::Absent);
+            }
+            other => panic!("expected one absent identity binding, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_a2a_request_without_a_presentation_received_over_fabric_is_recorded_as_absent() {
+        assert_absent(&recorded_identity_bindings(&surface_speaking("a2a"), "POST", "/rpc").await);
+    }
+
+    #[tokio::test]
+    async fn an_ap2_request_without_a_presentation_received_over_fabric_is_recorded_as_absent() {
+        assert_absent(&recorded_identity_bindings(&surface_speaking("ap2"), "POST", "/rpc").await);
+    }
+
+    #[tokio::test]
+    async fn an_agent_card_fetch_received_over_fabric_records_no_identity_binding() {
+        let recorded =
+            recorded_identity_bindings(&surface_speaking("a2a"), "GET", "/.well-known/agent-card.json").await;
+
+        assert!(recorded.is_empty(), "{recorded:?}");
+    }
+
+    #[tokio::test]
+    async fn an_agent_card_fetch_at_a_configured_card_location_received_over_fabric_records_no_identity_binding() {
+        let surface: crate::config::agent_surface::AgentSurface = serde_json::from_value(serde_json::json!({
+            "surface_id": "gated", "name": "gated",
+            "access_point": {
+                "listen_address": "https://gateway.example", "route": "/gated", "protocol": "a2a",
+                "agent_card_path": "/cards/alpha"
+            },
+            "target": {"endpoint": "https://agent.example"}
+        }))
+        .unwrap();
+        for method in ["GET", "HEAD"] {
+            let recorded = recorded_identity_bindings(&surface, method, "/cards/alpha").await;
+
+            assert!(recorded.is_empty(), "{method}: {recorded:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_card_fetch_at_a_card_location_set_only_by_the_sending_gateway_records_no_identity_binding() {
+        for method in ["GET", "HEAD"] {
+            let recorded = recorded_identity_bindings(&surface_speaking("a2a"), method, "/cards/alpha").await;
+
+            assert!(recorded.is_empty(), "{method}: {recorded:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_didcomm_request_received_over_fabric_records_no_identity_binding() {
+        let recorded = recorded_identity_bindings(&surface_speaking("didcomm"), "POST", "/rpc").await;
+
+        assert!(recorded.is_empty(), "{recorded:?}");
+    }
+
     /// Runs the Fabric surface-policy stage, which verifies the request's
     /// identity binding presentation, on an A2A request whose binding extension
     /// carries `presentation`, on a surface with no policy. Returns its result,
@@ -11743,6 +11886,24 @@ mod tests {
             "tools/list"
         );
         assert!(!result.contains_key("x-unrelated"));
+    }
+
+    #[test]
+    fn lenient_headers_keep_non_ascii_values_and_skip_control_characters() {
+        let headers = serde_json::json!({
+            "x-api-key": "clé-secrète",
+            "x-broken": "a\nb"
+        });
+
+        let result = lenient_headers(headers.as_object());
+
+        assert_eq!(
+            result
+                .get("x-api-key")
+                .map(axum::http::HeaderValue::as_bytes),
+            Some("clé-secrète".as_bytes())
+        );
+        assert!(!result.contains_key("x-broken"));
     }
 
     #[test]

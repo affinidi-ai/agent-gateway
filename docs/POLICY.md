@@ -21,28 +21,43 @@ gateway deny is final. Using the wrong package name fails closed.
 There are exactly two policy planes — **Gateway** (appliance-to-appliance) and
 **Agent Surface**. Legacy `package channel.policy` is auto-migrated to
 `surface.policy` at boot. Deny reason: `data.surface.policy.deny_reason` /
-`data.gateway.policy.deny_reason`. A Transit Point's own policy and a surface policy refusing a
-request reached over Fabric send their deny reason to the caller, so it must not include `input`
-data the caller should not see. A gateway policy's `deny_reason` never reaches a caller, on the
+`data.gateway.policy.deny_reason`. A Transit Point's own policy, a surface policy refusing a
+request reached over Fabric, and an Access Point or surface policy refusing a single MCP JSON-RPC
+request on any path send their deny reason to the caller, so it must not include `input` data the
+caller should not see. A gateway policy's `deny_reason` never reaches a caller, on the
 direct path or over Fabric; it is recorded in the audit only. A gateway policy may also define
 `data.gateway.policy.caller_deny`, evaluated once the caller's identity is resolved; see
 [Gateway caller rule](#gateway-caller-rule).
 
-On Fabric receive, a gateway-level (appliance-wide or per-gateway) or surface policy that refuses
-a single JSON-RPC request on an MCP surface answers it with an MCP error under the request's id,
-which the sending gateway relays to its caller on the legacy and modern (`2026-07-28`) paths
-alike. A `tools/call`, with or without `"jsonrpc": "2.0"`, gets the tool policy error (`200`,
+A gateway-level (appliance-wide or per-gateway), Access Point or surface policy that refuses a
+single JSON-RPC request on an MCP surface answers it with an MCP error under the request's id, on
+every path: a direct request, the sending gateway of a `fabric://` surface (before anything crosses
+Fabric), a `proxy://` MCP Proxy, and Fabric receive, whose answer the sending gateway relays to its
+caller on the legacy and modern (`2026-07-28`) paths alike. The [gateway caller
+rule](#gateway-caller-rule) answers the same way on the paths where it runs, which leave out
+some, such as MCP session-revision requests to a `proxy://` MCP Proxy. A message POST on a Legacy
+SSE session this gateway holds (a `proxy://` MCP Proxy at a session revision, or a `fabric://`
+surface) is the exception and is answered on the POST as before: a `tools/call` an Access Point or
+surface policy refuses with its decision gets the tool policy error with `200`, and any other
+refusal a plain `403`. On a `fabric://` surface the session then carries that tool policy error,
+or a `-32603` `Fabric forwarding failed` message for a plain `403`; on a `proxy://` MCP Proxy the
+session carries nothing, so a client that reads only the stream does not see the refusal. A
+message POST on a Legacy SSE session an `http(s)` Target holds is not told apart from other
+requests and gets the answers below, so a refused `tools/call` there gets `200`, which such a
+client does not see either. A `tools/call`, with or without `"jsonrpc": "2.0"`, gets the tool policy error (`200`,
 `-32001`, `Tool '<name>' is not allowed by policy`); any other method gets `403` with `-32001`
 and `Request blocked by appliance-wide policy`, `Request blocked by gateway policy` or `Agent
 trust policy denied the request`. An id that is not a string or an integer is answered as
-`null` (a `2026-07-28` request with such an id is refused at admission, before policy). A JSON-RPC
-notification, a `tools/call` included, gets `403` and an error with no id, as an HTTP transport
-answers a notification it does not accept. On a surface with MCP tool policies, a `tools/call`
+`null` (a `2026-07-28` request with such an id is refused at admission, before policy). On Fabric
+receive and on a `proxy://` MCP Proxy, a refused JSON-RPC notification, a `tools/call` included,
+gets `403` and an error with no id, as an HTTP transport answers a notification it does not
+accept. A notification sent directly to an Access Point at an MCP session revision is answered
+`204` before the surface policy runs, so no refusal reaches it. On Fabric receive, on a surface with MCP tool policies, a `tools/call`
 notification that gateway policy and the caller rule allow is refused before the surface policy
 runs, with `400` and a `-32600` error with no id, since a tool call needs an id to be checked and
 answered; any other notification passes the tool policies, as on direct requests, and reaches the
-surface policy and, once allowed, the Target. These notification answers reach only a peer
-that sends a notification over Fabric. This gateway's own callers never see them: a notification
+surface policy and, once allowed, the Target. Over Fabric these notification answers reach only a
+peer that sends a notification. This gateway's own callers never get them from Fabric: a notification
 sent over HTTP to an MCP surface with a `fabric://` Target, at any protocol revision, is answered
 `204` by the sending gateway and never crosses Fabric, and one sent on a Legacy SSE session is
 forwarded but gets no session message, only the `202` the session answers every notification
@@ -51,10 +66,9 @@ without an id is not a notification and gets `null`. A surface policy's message 
 `: <deny_reason>` when the policy itself sets one; a surface policy that sets none, defines no
 `allow` or has no engine loaded adds nothing, though the gateway still records its own reason for
 the decision. A gateway-level refusal (appliance-wide or per-gateway, the [gateway caller
-rule](#gateway-caller-rule) included) adds no reason, as on direct requests. The appliance-wide
-Agent Surface plane adds no reason over Fabric, while a direct `tools/call` it refuses carries
-the plane's text after the tool error. The gateway records its own text and a gateway policy's
-`deny_reason` in the audit only. A policy that could not be evaluated adds nothing. Any other request refused by
+rule](#gateway-caller-rule) included) and the appliance-wide Agent Surface plane add no reason.
+The gateway records its own text and a gateway policy's `deny_reason` in the audit only. A policy
+that could not be evaluated, or a surface whose policy is not loaded, adds nothing. Any other request refused by
 policy on Fabric receive (any request on an A2A or AP2 surface, a `tools/call` included, or an MCP
 object that is neither a JSON-RPC request nor a `tools/call`) gets a `403` with the message
 alone, except that a surface policy's `403` also carries its deny reason. An MCP batch or a body
@@ -934,11 +948,10 @@ A policy that defines `caller_deny` still defines `allow`. Across the gateway's 
 appliance-wide set, one member's reason denies the request; an appliance-wide member that is
 monitor-only logs the deny it would make, with its reason, or its evaluation error, and does not
 block. A caller-rule deny is final: no
-surface policy runs. The caller gets the same answer as for a gateway deny: `403` with the
-detail `Request blocked by gateway policy`, or `Request blocked by appliance-wide policy` when an
-appliance-wide caller rule refused it, never the reasons. On Fabric receive the sending gateway
-gets the same refusal as for a gateway deny on that path (an MCP error on an MCP surface), with
-no reason. A public discovery read skips the caller rule, as it skips surface policy; an
+surface policy runs. The caller gets the same answer as for a gateway deny, never the reasons:
+`Request blocked by gateway policy`, or `Request blocked by appliance-wide policy` when an
+appliance-wide caller rule refused it. Outside an MCP JSON-RPC request that is a `403` with that
+detail; on an MCP surface it is the MCP error described above, directly and on Fabric receive. A public discovery read skips the caller rule, as it skips surface policy; an
 appliance-wide gateway `allow` still judges it.
 
 Caller-rule decisions are recorded like gateway decisions, with scope `gateway`, plus
@@ -1296,7 +1309,24 @@ endpoints itself, so the gateway cannot pin those connections. It vets them inst
 registry is added and each time its connection is built (`vet_admin_did_route` in
 [`src/trust_registries/communication.rs`](../src/trust_registries/communication.rs)):
 
-- Both DIDs must be a `did:web` (its document fetched through the Strict guard) or a `did:peer`.
+- Both DIDs must be a `did:web` (its document fetched through the Strict guard), a `did:webvh`
+  or a `did:peer`. A `did:webvh`'s log (`did.jsonl`), and its witness proofs
+  (`did-witness.json`) when the log names witnesses, are fetched through the Strict guard and
+  verified before the document is used: the SCID, the hash chain, each entry's proof and the
+  witness threshold. The fetch URL is built with didwebvh-rs's own host policy (public hosts only,
+  unless `AG_ALLOW_LOCAL_OOB` is set), and verification runs on a blocking thread. A log that does
+  not verify, a log naming more than 16 witnesses, a missing `did-witness.json`, a deactivated DID
+  and a document whose `id` is not the DID asked for are refused. A `did:webvh` is accepted only in
+  a build with the `didwebvh` feature (on by default). A `did:web` document is read up to 256 KiB,
+  and a `did:webvh`'s log or witness proofs up to 200 KiB each (the limit didwebvh-rs's resolver
+  applies); a larger one is refused. Resolving one DID, fetches and verification together, is
+  given 30 seconds, and at most 4 logs are verified at once.
+- A `did:webvh` cannot be rolled back. The version (`versionId`) vetted last for each DID is kept
+  on the registry's record (`vetted_did_versions`), and a log served later must hold that entry:
+  a log that ends before it, or a fork that holds another entry at its number, is refused. The
+  stored version only ever rises. A registry's DIDs are vetted once when it is added, and the
+  route vetted then is the one its first connection uses.
+- Each DID must be a DID, not a DID URL: one with a path, query or fragment is refused.
 - The mediator's document must list a DIDComm endpoint, and every endpoint must be `http`,
   `https`, `ws` or `wss` with a host the Strict policy allows at every address it resolves to
   (`egress::vet_strict`).
@@ -1323,7 +1353,8 @@ The same pin-once-then-`resolve_to_addrs` primitive closes the DNS-rebinding
 TOCTOU on the remaining validate-then-connect fetch sinks.
 
 - `egress::pinned_strict_client` (Strict policy — blocks cloud metadata,
-  loopback, RFC 1918, link-local and unique-local) pins the caller-supplied
+  loopback, RFC 1918, link-local, unique-local, and the shared `100.64.0.0/10`,
+  benchmarking `198.18.0.0/15` and reserved `240.0.0.0/4` ranges) pins the caller-supplied
   **MCP tool discovery** dial (`src/mcp_proxies/handlers.rs`, incl. the
   Legacy-SSE fallbacks — whose session POST URL is additionally
   **origin-locked** to the SSE host via
@@ -1531,7 +1562,8 @@ TOCTOU on the remaining validate-then-connect fetch sinks.
   DID document, so the caller chooses it. It goes through
   `egress::guarded_send_inner` with the Strict policy, which validates and pins
   the URL and re-validates and re-pins each of at most five manually followed
-  redirects. The fetch has a 5-second timeout and a 64 KiB limit and runs in the
+  redirects. `guarded_send_inner` refuses a redirect from `https` to any other
+  scheme, under every policy. The fetch has a 5-second timeout and a 64 KiB limit and runs in the
   background, off the request path. A blocked URL or a failed fetch yields no
   name; see [`SOURCE_AUTH.md`](SOURCE_AUTH.md#external-callers).
 - An **external consent provider's issuer metadata** is read when the provider

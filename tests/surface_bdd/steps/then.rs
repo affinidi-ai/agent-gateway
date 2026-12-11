@@ -2453,6 +2453,25 @@ fn named_mcp_server_received_header_with_the_proven_agent_did(
     assert_collaborator_header_value(&request.headers, &header_name, &did, &context);
 }
 
+#[then(expr = "MCP server {string} received a valid presentation from the managed agent")]
+fn named_mcp_server_received_a_valid_presentation_from_the_managed_agent(
+    world: &mut SurfaceWorld,
+    server_name: String,
+) {
+    let context = format!("MCP server '{server_name}'");
+    let request = get_mcp_request_for_actor(world, &server_name);
+    let body = request.json_body();
+    let credential = body["params"]["_meta"]
+        .get(AGENT_IDENTITY_CREDENTIAL_URI)
+        .or_else(|| body["_meta"].get(AGENT_IDENTITY_CREDENTIAL_URI))
+        .unwrap_or_else(|| panic!("{context} should receive an agent identity credential, got {body}"));
+    let vp = &credential["verifiablePresentation"];
+    assert!(is_valid_vp(vp), "{context} identity VP should be valid, got: {vp}");
+    let did = get_holder_did_from_vp(vp);
+    assert!(did.starts_with("did:"), "{context} presentation holder should be a DID, got {did}");
+    assert_eq!(credential["did"], did, "{context}");
+}
+
 #[then(
     expr = "MCP server {string} received the forwarded request with a VP proving the Agent DID of the token's subject"
 )]
@@ -3017,6 +3036,24 @@ fn mcp_response_result_matches_named_mcp_server(
         &expected,
         &format!("MCP server '{}'", server_name),
     );
+}
+
+#[then(expr = "the response says {string}")]
+fn response_says(
+    world: &mut SurfaceWorld,
+    expected: String,
+) {
+    let text = get_response_body_value(world).to_string();
+    assert!(text.contains(&expected), "response {text:?} does not contain {expected:?}");
+}
+
+#[then(expr = "the response does not say {string}")]
+fn response_does_not_say(
+    world: &mut SurfaceWorld,
+    unexpected: String,
+) {
+    let text = get_response_body_value(world).to_string();
+    assert!(!text.contains(&unexpected), "response {text:?} contains {unexpected:?}");
 }
 
 #[then(expr = "the MCP response is a JSON-RPC error with code {int}")]

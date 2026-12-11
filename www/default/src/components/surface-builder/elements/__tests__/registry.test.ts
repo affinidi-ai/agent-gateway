@@ -173,15 +173,13 @@ describe('ElementRegistry', () => {
       expect(registry.get('payment')).toBeDefined();
     });
 
-    it('offers each Transit Point variant only on surfaces that speak its protocol', () => {
+    it('offers both Transit Point variants on every A2A, AP2 and MCP surface', () => {
       const types = (protocol: 'a2a' | 'ap2' | 'mcp') =>
         registry.paletteItems(protocol).map(d => d.type);
-      expect(types('a2a')).toContain('transit-point-a2a');
-      expect(types('a2a')).not.toContain('transit-point-mcp');
-      expect(types('mcp')).toContain('transit-point-mcp');
-      expect(types('mcp')).not.toContain('transit-point-a2a');
-      expect(types('ap2')).toContain('transit-point-a2a');
-      expect(types('ap2')).not.toContain('transit-point-mcp');
+      for (const protocol of ['a2a', 'ap2', 'mcp'] as const) {
+        expect(types(protocol)).toContain('transit-point-a2a');
+        expect(types(protocol)).toContain('transit-point-mcp');
+      }
       for (const other of ['didcomm', 'http'] as const) {
         expect(registry.paletteItems(other as never).map(d => d.type)).not.toContain(
           'transit-point-a2a'

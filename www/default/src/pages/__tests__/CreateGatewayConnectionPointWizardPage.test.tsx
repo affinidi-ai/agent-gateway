@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter, useNavigate } from 'react-router-dom';
 import CreateGatewayConnectionPointWizardPage from '../CreateGatewayConnectionPointWizardPage';
 import { ApiError, apiClient } from '../../api';
+import { DID_METHODS_TIMEOUT_MS } from '../../utils/didMethods';
 
 jest.mock('../../api', () => ({
   ApiError: jest.requireActual('../../api').ApiError,
@@ -12,20 +13,43 @@ jest.mock('../../api', () => ({
 jest.mock(
   '../../components/gateway-create-connection-point/SelectMediatorStep',
   () =>
-    ({ onNext }: { onNext: (id: string) => void }) => (
-      <button onClick={() => onNext('mediator-1')}>pick mediator</button>
+    ({ onNext }: { onNext: (id: string, mediator?: unknown) => void }) => (
+      <button
+        onClick={() =>
+          onNext('mediator-1', { id: 'mediator-1', did: 'did:web:m', endpoint_is_local: false })
+        }
+      >
+        pick mediator
+      </button>
     )
 );
 
 jest.mock(
   '../../components/gateway-create-connection-point/EnterDetailsStep',
   () =>
-    ({ onCreate }: { onCreate: (...args: unknown[]) => void }) => (
-      <button
-        onClick={() => onCreate('gw-1', 'Partner link', 'For the partner', 's3cr3t', 3600, 'peer')}
-      >
-        create
-      </button>
+    ({
+      onCreate,
+      didMethodSupport,
+      didMethodLoading,
+      mediatorEndpointIsLocal,
+    }: {
+      onCreate: (...args: unknown[]) => void;
+      didMethodSupport?: { did_host: string } | null;
+      didMethodLoading?: boolean;
+      mediatorEndpointIsLocal?: boolean;
+    }) => (
+      <>
+        <button
+          onClick={() =>
+            onCreate('gw-1', 'Partner link', 'For the partner', 's3cr3t', 3600, 'peer')
+          }
+        >
+          create
+        </button>
+        <span data-testid="stub-did-host">{didMethodSupport?.did_host ?? 'unknown'}</span>
+        <span data-testid="stub-mediator-local">{String(mediatorEndpointIsLocal)}</span>
+        <span data-testid="stub-did-loading">{String(didMethodLoading)}</span>
+      </>
     )
 );
 
@@ -82,6 +106,77 @@ test('a failed creation shows why and stays on the details', async () => {
 
   expect(await screen.findByRole('alert')).toHaveTextContent('Mediator unreachable (502)');
   expect(await screen.findByText('create')).toBeInTheDocument();
+});
+
+test('the details step gets where the DIDs live and whether the picked mediator is local', async () => {
+  (apiClient.get as jest.Mock).mockImplementation((url: string) =>
+    Promise.resolve(
+      url === '/connection-points/did-methods'
+        ? {
+            data: {
+              did_host: 'localhost:8976',
+              did_host_is_local: true,
+              did_host_is_loopback: true,
+              recommended: 'peer',
+            },
+          }
+        : { data: [] }
+    )
+  );
+  renderWizard();
+
+  fireEvent.click(screen.getByText('pick mediator'));
+
+  expect(await screen.findByText('localhost:8976')).toBeInTheDocument();
+  expect(screen.getByTestId('stub-mediator-local')).toHaveTextContent('false');
+  expect(screen.getByTestId('stub-did-loading')).toHaveTextContent('false');
+  expect(apiClient.get).toHaveBeenCalledWith('/connection-points/did-methods', {
+    timeout: DID_METHODS_TIMEOUT_MS,
+  });
+});
+
+test('the details step knows while the DID methods are still loading', async () => {
+  let answer: (value: unknown) => void = () => {};
+  (apiClient.get as jest.Mock).mockImplementation((url: string) =>
+    url === '/connection-points/did-methods'
+      ? new Promise(resolve => (answer = resolve))
+      : Promise.resolve({ data: [] })
+  );
+  renderWizard();
+
+  fireEvent.click(screen.getByText('pick mediator'));
+  expect(screen.getByTestId('stub-did-loading')).toHaveTextContent('true');
+  expect(screen.getByTestId('stub-did-host')).toHaveTextContent('unknown');
+
+  await act(async () => answer({ data: [] }));
+  expect(screen.getByTestId('stub-did-loading')).toHaveTextContent('false');
+});
+
+test('a DID method the mediator cannot reach shows the reason and stays on the details', async () => {
+  const message =
+    "did:web needs a public host: the mediator can't fetch it from localhost:8976 (400)";
+  post.mockRejectedValue(
+    new ApiError(
+      message,
+      400,
+      'did_method_unreachable',
+      JSON.stringify({
+        code: 'did_method_unreachable',
+        did_method: 'web',
+        did_host: 'localhost:8976',
+        mediator_host: 'mediator.example.com',
+        message: "did:web needs a public host: the mediator can't fetch it from localhost:8976",
+      })
+    )
+  );
+  renderWizard();
+
+  fireEvent.click(screen.getByText('pick mediator'));
+  fireEvent.click(screen.getByText('create'));
+
+  expect(await screen.findByRole('alert')).toHaveTextContent(message);
+  expect(await screen.findByText('create')).toBeInTheDocument();
+  expect(screen.queryByTestId('mediator-access-explanation')).not.toBeInTheDocument();
 });
 
 const paused = {
@@ -196,6 +291,47 @@ test('another failure of the first try offers to try again instead of the DIDs t
 
   expect(await screen.findByText('created Partner link')).toBeInTheDocument();
   expect(post).toHaveBeenLastCalledWith('/connection-points/cp-1/continue', {});
+});
+
+const cannotResolve = () =>
+  new ApiError(
+    "The mediator can't resolve did:webvh:localhost%3A8976:cp: DID document not found (502)",
+    502,
+    undefined,
+    JSON.stringify({
+      message: "The mediator can't resolve did:webvh:localhost%3A8976:cp: DID document not found",
+    })
+  );
+
+test('a mediator that cannot resolve the DIDs on the first try says so, not the DIDs to allow', async () => {
+  post.mockResolvedValueOnce(paused).mockRejectedValueOnce(cannotResolve());
+  renderWizard();
+
+  fireEvent.click(screen.getByText('pick mediator'));
+  fireEvent.click(screen.getByText('create'));
+
+  expect(await screen.findByTestId('first-try-error')).toHaveTextContent(
+    "The mediator can't resolve did:webvh:localhost%3A8976:cp"
+  );
+  expect(screen.queryByTestId('mediator-access-explanation')).not.toBeInTheDocument();
+  expect(screen.queryByText('Mediator Access')).not.toBeInTheDocument();
+});
+
+test('Continue that the mediator cannot resolve shows why, not a refusal', async () => {
+  post
+    .mockResolvedValueOnce(paused)
+    .mockRejectedValueOnce(refused())
+    .mockRejectedValueOnce(cannotResolve());
+  renderWizard();
+
+  fireEvent.click(screen.getByText('pick mediator'));
+  fireEvent.click(screen.getByText('create'));
+  fireEvent.click(await screen.findByTestId('mediator-access-continue-button'));
+
+  expect(await screen.findByTestId('mediator-access-error')).toHaveTextContent(
+    "The mediator can't resolve did:webvh"
+  );
+  expect(screen.queryByTestId('mediator-access-refused')).not.toBeInTheDocument();
 });
 
 test('a resume that cannot load says why and offers the way back to Connections', async () => {
