@@ -11,6 +11,14 @@ changes:
         key. A gateway that signs in with an ML-DSA-87 control key gives each did:webvh context it
         creates an ML-DSA-87 key; did:key contexts stay Ed25519. The credential verifier and the
         presentation replay check accept mldsa87-jcs-2024 proofs, each only under an ML-DSA-87 key.
+    - timestamp: '2026-12-11T01:00:00Z'
+      title: Accept ML-DSA-87 peer issuer attestations and DID-auth responses
+      description: >-
+        A peer gateway whose trust agent context signs as a did:webvh listing an ML-DSA-87 key
+        sends its fabric issuer attestation signed with ML-DSA-87, and the receiving gateway now
+        verifies it against that DID's key. DID-auth accepts ML-DSA-87 challenge responses when
+        did_auth.allowed_algorithms lists ML-DSA-87; the default stays EdDSA only. Each
+        algorithm is accepted only under a key of its own type.
   changed: []
   fixed: []
   removed: []

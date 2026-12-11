@@ -322,8 +322,8 @@ the context (`keys/create`, derived from the trust agent's seed, since the trust
 internal ML-DSA-87 key), then asks for the `did:webvh` with a document that lists only that key,
 under `assertionMethod` and `authentication`. The trust agent still signs the log with an Ed25519
 update key of its own. An Ed25519 control key leaves the document to the trust agent, as before.
-Such a context signs credentials and presentations only: the gateway checks a token the trust
-agent returns against an Ed25519 key, so a token asked of an ML-DSA-87 context is refused.
+Such a context signs its tokens, including the fabric issuer attestation, with `ML-DSA-87`, and
+names its `did:webvh` as their issuer, so a peer verifies the attestation against that DID's key.
 A `did:key` context is always Ed25519: an ML-DSA-87 `did:key` is longer than a DID resolver or
 `keys/sign-document/0.3` accepts.
 

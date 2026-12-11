@@ -1334,6 +1334,27 @@ pub(crate) mod mock {
                 "signerDid": vta.did(),
             }));
         }
+        if type_uri.contains("keys/sign-jws") {
+            if payload["keyId"] != json!(vta.key_id) {
+                return refusal("keys:notFound");
+            }
+            let b64 = |bytes: &[u8]| base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, bytes);
+            let mut header = payload["header"].clone();
+            header["alg"] = json!(crate::jwt_bearer::ml_dsa::ALG);
+            let input = format!(
+                "{}.{}",
+                b64(&serde_json::to_vec(&header).expect("header")),
+                b64(&serde_json::to_vec(&payload["payload"]).expect("payload")),
+            );
+            let signature = crate::vta::control_key::SignerKeyProvider::sign(vta.signing.as_ref(), input.as_bytes())
+                .await
+                .expect("ML-DSA-87 signs");
+            return envelope(json!({
+                "jws": format!("{input}.{}", b64(&signature)),
+                "alg": crate::jwt_bearer::ml_dsa::ALG,
+                "keyId": vta.key_id,
+            }));
+        }
         Json(json!({ "error": "unexpected task" })).into_response()
     }
 }
