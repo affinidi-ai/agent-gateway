@@ -14,7 +14,9 @@ changes:
         optional required claim that picks one customer out of a shared issuer,
         and the resources, scopes and token lifetime its agents may get. A grant
         is verified only with its issuer's keys, must be for this authorization
-        server alone, and is redeemed once; policy sees the grant under
+        server alone, and is redeemed once, recorded only after its token is
+        signed so a grant whose token could not be signed can be presented
+        again; policy sees the grant under
         input.sts.workload. The MCP issuer's metadata lists the grant profile.
         The draft is exploratory and may change, so all of it sits behind the
         workload_authorization_grants feature flag (Settings › Admin › Feature
