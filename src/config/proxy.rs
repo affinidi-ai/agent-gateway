@@ -624,13 +624,33 @@ pub const OPEN_DID_AUTH_WARNING: &str = "DID Auth accepts any DID (no allowed_di
      for a DID they choose, and each answer makes the gateway fetch that DID's document. Set \
      allowed_dids to the DIDs that may sign in";
 
-/// [`OPEN_DID_AUTH_WARNING`] for each surface whose DID Auth has an empty `allowed_dids`.
+/// [`OPEN_DID_AUTH_WARNING`] for each surface whose DID Auth has an empty `allowed_dids`. A
+/// variant can bring its own caller authentication, so when the base accepts only listed DIDs,
+/// or uses another method, each enabled variant whose DID Auth accepts any DID is named instead.
 pub fn open_did_auth_warnings(surfaces: &[crate::config::agent_surface::AgentSurface]) -> Vec<String> {
-    surfaces
-        .iter()
-        .filter(|surface| surface.admits_self_named_callers())
-        .map(|surface| format!("Surface '{}' ({}): {OPEN_DID_AUTH_WARNING}", surface.name, surface.surface_id))
-        .collect()
+    let mut warnings = Vec::new();
+    for surface in surfaces {
+        if surface.admits_self_named_callers() {
+            warnings.push(format!("Surface '{}' ({}): {OPEN_DID_AUTH_WARNING}", surface.name, surface.surface_id));
+            continue;
+        }
+        for variant in surface
+            .variants
+            .iter()
+            .filter(|variant| variant.enabled)
+        {
+            let open = surface
+                .resolve_variant(Some(&variant.alias))
+                .is_ok_and(|served| served.admits_self_named_callers());
+            if open {
+                warnings.push(format!(
+                    "Surface '{}' ({}), variant '{}': {OPEN_DID_AUTH_WARNING}",
+                    surface.name, surface.surface_id, variant.alias
+                ));
+            }
+        }
+    }
+    warnings
 }
 
 /// Log [`open_did_auth_warnings`] for `surfaces` at `WARN`, as the gateway does once when it
@@ -1842,6 +1862,38 @@ mod tests {
         ]);
 
         assert_eq!(warnings, vec![format!("Surface 'open' (open): {OPEN_DID_AUTH_WARNING}")]);
+    }
+
+    #[test]
+    fn an_enabled_variant_whose_did_auth_accepts_any_did_is_warned_about_at_startup() {
+        let did_auth = |allowed: serde_json::Value| {
+            serde_json::json!({ "methods": [{
+                "type": "did_auth",
+                "extraction": { "source": "http_header", "field": "X-DID-Auth-Session" },
+                "allowed_dids": allowed
+            }] })
+        };
+        let variant = |id: &str, enabled: bool| {
+            serde_json::json!({
+                "id": id, "alias": id, "name": id, "enabled": enabled,
+                "overrides": { "access_point": { "caller_authentication": did_auth(serde_json::json!([])) } }
+            })
+        };
+        let surface: crate::config::agent_surface::AgentSurface = serde_json::from_value(serde_json::json!({
+            "surface_id": "listed",
+            "name": "listed",
+            "access_point": {
+                "listen_address": "0.0.0.0:8443", "route": "/listed", "protocol": "mcp",
+                "caller_authentication": did_auth(serde_json::json!(["did:example:alice"]))
+            },
+            "target": { "endpoint": "https://agent.internal" },
+            "variants": [variant("open", true), variant("parked", false)]
+        }))
+        .unwrap();
+
+        let warnings = open_did_auth_warnings(&[surface]);
+
+        assert_eq!(warnings, vec![format!("Surface 'listed' (listed), variant 'open': {OPEN_DID_AUTH_WARNING}")]);
     }
 
     /// A stored DID Auth session TTL above the longest loads, named in one line

@@ -15,7 +15,7 @@ use std::sync::Arc;
 use tracing::{debug, info, warn};
 
 use super::sessions::DidAuthSessionStore;
-use super::verify::{DidAuthVerifyError, verify_challenge_response};
+use super::verify::{DidAuthVerifyError, ResolutionAdmission};
 use crate::observability::loggable;
 use crate::source_auth::models::DidAuthAuthConfig;
 
@@ -184,6 +184,13 @@ pub async fn authenticate_handler(
     info!(surface = %state.surface_id, did = %req.did, "DID Auth authentication requested");
     let start = std::time::Instant::now();
 
+    // Admitted before the challenge is taken, so an answer refused as busy, or for a DID that
+    // failed to resolve moments ago, keeps its challenge for a retry.
+    let admission = match ResolutionAdmission::admit(&req.did, &state.config).await {
+        Ok(admission) => admission,
+        Err(err) => return verification_refused(&state, &req.did, &err, start.elapsed().as_secs_f64()),
+    };
+
     let challenge = match state
         .session_store
         .take_pending_challenge(&req.did)
@@ -227,9 +234,9 @@ pub async fn authenticate_handler(
     }
 
     let resolver = crate::gateways::did_cache::shared_resolver();
-    let verify_result =
-        verify_challenge_response(&req.did, &req.challenge_response, &challenge.challenge, &state.config, resolver)
-            .await;
+    let verify_result = admission
+        .verify_challenge_response(&req.did, &req.challenge_response, &challenge.challenge, &state.config, resolver)
+        .await;
 
     let duration = start.elapsed().as_secs_f64();
 
@@ -275,31 +282,35 @@ pub async fn authenticate_handler(
             )
                 .into_response()
         }
-        Err(err) => {
-            warn!(
-                surface = %state.surface_id,
-                did = %req.did,
-                code = %err.code(),
-                error = %err,
-                "DID Auth verification failed"
-            );
-            let status = verify_status(&err);
-            crate::metrics::backends::prometheus::track_didauth_authenticate(
-                &state.surface_id,
-                err.code(),
-                Some(duration),
-            );
-            (
-                status,
-                Json(ErrorResponse {
-                    error: "DID Auth verification failed".to_string(),
-                    details: Some(err.to_string()),
-                    code: Some(err.code().to_string()),
-                }),
-            )
-                .into_response()
-        }
+        Err(err) => verification_refused(&state, &req.did, &err, duration),
     }
+}
+
+/// The answer to a DID Auth answer refused with `err`: logged with the full error, counted, and
+/// told to the caller with [`DidAuthVerifyError::caller_detail`].
+fn verification_refused(
+    state: &DidAuthHandlerState,
+    did: &str,
+    err: &DidAuthVerifyError,
+    duration: f64,
+) -> Response {
+    warn!(
+        surface = %state.surface_id,
+        did = %did,
+        code = %err.code(),
+        error = %err,
+        "DID Auth verification failed"
+    );
+    crate::metrics::backends::prometheus::track_didauth_authenticate(&state.surface_id, err.code(), Some(duration));
+    (
+        verify_status(err),
+        Json(ErrorResponse {
+            error: "DID Auth verification failed".to_string(),
+            details: Some(err.caller_detail()),
+            code: Some(err.code().to_string()),
+        }),
+    )
+        .into_response()
 }
 
 fn verify_status(err: &DidAuthVerifyError) -> StatusCode {
@@ -425,5 +436,77 @@ mod tests {
         assert!(text.contains("Minted DID Auth session"), "{text}");
         assert!(text.contains(&format!("session_id={}", loggable::secret(&session_id))), "{text}");
         assert!(!text.contains(&session_id), "{text}");
+    }
+
+    fn any_did_config() -> DidAuthAuthConfig {
+        DidAuthAuthConfig {
+            extraction: crate::source_auth::models::CredentialExtraction::HttpHeader {
+                field: "X-DID-Auth-Session".to_string(),
+            },
+            allowed_dids: vec![],
+            challenge_ttl_seconds: None,
+            session_ttl_seconds: None,
+            audience: None,
+            allowed_algorithms: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_refused_before_its_did_is_resolved_keeps_its_challenge() {
+        crate::gateways::did_cache::init_shared_resolver()
+            .await
+            .unwrap();
+        let signing_key = SigningKey::from_bytes(&[71u8; 32]);
+        let did = did_key(&signing_key);
+        let state = DidAuthHandlerState {
+            session_store: Arc::new(DidAuthSessionStore::new()),
+            config: Arc::new(any_did_config()),
+            surface_id: "surface-1".to_string(),
+            variant_id: None,
+        };
+        let challenge = state
+            .session_store
+            .create_challenge(did.clone(), 60)
+            .await;
+        crate::didauth::verify::remember_failed_resolution(&did);
+        let request = AuthenticateRequest {
+            challenge_response: signed_challenge(&signing_key, &did, &challenge),
+            did: did.clone(),
+            channel: None,
+        };
+
+        let response = authenticate_handler(State(state.clone()), Json(request)).await;
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert!(
+            state
+                .session_store
+                .take_pending_challenge(&did)
+                .await
+                .is_some(),
+            "the refused answer used up its challenge"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_did_auth_answer_failure_does_not_refuse_a_connection_setup_proof() {
+        crate::gateways::did_cache::init_shared_resolver()
+            .await
+            .unwrap();
+        let signing_key = SigningKey::from_bytes(&[73u8; 32]);
+        let did = did_key(&signing_key);
+        crate::didauth::verify::remember_failed_resolution(&did);
+        let proof = signed_challenge(&signing_key, &did, "setup-challenge");
+
+        let verified = crate::didauth::verify::verify_challenge_response(
+            &did,
+            &proof,
+            "setup-challenge",
+            &any_did_config(),
+            crate::gateways::did_cache::shared_resolver(),
+        )
+        .await;
+
+        assert!(verified.is_ok(), "{verified:?}");
     }
 }

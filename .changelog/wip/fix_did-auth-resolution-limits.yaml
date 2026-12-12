@@ -10,8 +10,11 @@ changes:
       description: >-
         On a DID Auth surface without allowed_dids, anyone can start a sign-in for a DID they
         choose, and each answer made the gateway fetch that DID's document, so a client could
-        keep the resolver busy fetching from hosts it picked. At most 8 answers now resolve at
-        once across the gateway, an answer that waits more than 2 seconds for its turn gets 503,
-        and a DID that failed to resolve is refused for 60 seconds without another fetch. Such a
-        surface is also named in a warning at startup.
+        keep the resolver busy fetching from hosts it picked. Answers on surfaces that accept any
+        DID now share 8 resolution slots, and surfaces with allowed_dids share another 8. An
+        answer that waits more than 2 seconds for a slot gets 503 and keeps its challenge, a
+        resolution that gives nothing within 10 seconds fails, and a DID that failed to resolve is
+        refused for 60 seconds without another fetch. A failed answer no longer returns the
+        resolver's error text. Such a surface, or an enabled variant whose own DID Auth accepts
+        any DID, is named in a warning at startup.
   breaking: []
