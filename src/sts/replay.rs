@@ -115,6 +115,37 @@ impl McpReplay {
             .await
     }
 
+    /// Whether a workload authorization grant is already recorded as redeemed,
+    /// read without recording it, so a replay is refused before a token is
+    /// signed. [`Self::record_workload_grant`] stays the authoritative check
+    /// against two redemptions at once.
+    pub async fn workload_grant_redeemed(
+        &self,
+        profile_issuer: &str,
+        grant_issuer: &str,
+        jti: &str,
+        now: u64,
+    ) -> Result<bool, StsError> {
+        let (namespace, item_type, name) = McpGrant::Workload.record();
+        let digest = binding_digest(&(profile_issuer, grant_issuer, jti))?;
+        let redeemed = match self {
+            Self::Embedded(store) => store
+                .is_recorded(namespace, &digest, now)
+                .await
+                .map_err(|error| error.to_string()),
+            Self::Dynamodb { client, table } => {
+                crate::storage::single_use::dynamodb_record_expiry(client, table, item_type, &digest)
+                    .await
+                    .map(|expiry| expiry.is_some_and(|expiry| expiry > now))
+                    .map_err(|error| error.to_string())
+            }
+        };
+        redeemed.map_err(|error| {
+            tracing::error!(%error, "Failed to read the redemption of an {name}");
+            StsError::ServerError("MCP replay storage unavailable".into())
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn record(
         &self,
@@ -126,10 +157,7 @@ impl McpReplay {
         now: u64,
         max_lifetime_secs: u64,
     ) -> Result<bool, StsError> {
-        let (namespace, item_type, name) = match grant {
-            McpGrant::IdJag => (Namespace::McpIdJag, "StsMcpReplay", "MCP ID-JAG"),
-            McpGrant::Workload => (Namespace::WorkloadGrant, "StsWorkloadGrant", "workload authorization grant"),
-        };
+        let (namespace, item_type, name) = grant.record();
         if profile_issuer.is_empty()
             || profile_issuer.len() > 4096
             || grant_issuer.is_empty()
@@ -168,6 +196,16 @@ enum McpGrant {
     Workload,
 }
 
+impl McpGrant {
+    /// Its single-use namespace, its DynamoDB item type and its name in logs.
+    fn record(self) -> (Namespace, &'static str, &'static str) {
+        match self {
+            Self::IdJag => (Namespace::McpIdJag, "StsMcpReplay", "MCP ID-JAG"),
+            Self::Workload => (Namespace::WorkloadGrant, "StsWorkloadGrant", "workload authorization grant"),
+        }
+    }
+}
+
 /// Records the redemption of the ID-JAG `jti` issued by `issuer` until
 /// `expiry`: `true` on its first redemption, `false` on a replay. A store
 /// failure is a server error, so no grant is issued.
@@ -199,6 +237,49 @@ mod tests {
     use super::*;
 
     const PROFILE: &str = "https://gateway.example/oauth2/mcp";
+
+    #[tokio::test]
+    async fn a_workload_grant_reads_as_redeemed_only_once_recorded() {
+        let replay = McpReplay::Embedded(Arc::new(SingleUseStore::in_memory()));
+        let redeemed =
+            |jti: &'static str, now: u64| replay.workload_grant_redeemed(PROFILE, "https://platform.example", jti, now);
+        assert!(
+            !redeemed("grant", 10)
+                .await
+                .unwrap(),
+            "nothing is recorded yet"
+        );
+        assert!(
+            replay
+                .record_workload_grant(PROFILE, "https://platform.example", "grant", 100, 10, 900)
+                .await
+                .unwrap()
+        );
+        assert!(
+            redeemed("grant", 10)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !redeemed("other", 10)
+                .await
+                .unwrap(),
+            "another grant is not"
+        );
+        assert!(
+            !redeemed("grant", 100)
+                .await
+                .unwrap(),
+            "an expired record no longer counts"
+        );
+        assert!(
+            replay
+                .record_unique(PROFILE, "https://platform.example", "grant", 100, 10, 900)
+                .await
+                .unwrap(),
+            "an ID-JAG with the same jti is another record"
+        );
+    }
 
     #[tokio::test]
     async fn mcp_replay_is_issuer_scoped_atomic_and_lifetime_capped() {

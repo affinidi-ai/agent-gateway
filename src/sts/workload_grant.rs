@@ -510,19 +510,14 @@ pub(crate) async fn handle_workload_grant(
         .mcp_replay
         .as_ref()
         .ok_or_else(|| StsError::ServerError("MCP replay storage is not configured".into()))?;
-    let unique = replay
-        .record_workload_grant(
-            &profile.issuer,
-            &agent.issuer,
-            &agent.jti,
-            agent
-                .expires_at
-                .saturating_add(CLOCK_LEEWAY_SECS),
-            now,
-            max_lifetime_secs.saturating_add(CLOCK_LEEWAY_SECS),
-        )
-        .await?;
-    if !unique {
+    // A replay is refused before a token is signed, and the grant is recorded
+    // only once its token is: one whose token could not be signed is still
+    // redeemable. The record stays the authoritative check, so of two
+    // redemptions at once only one returns its token.
+    if replay
+        .workload_grant_redeemed(&profile.issuer, &agent.issuer, &agent.jti, now)
+        .await?
+    {
         return Err(StsError::InvalidGrant("the grant has already been redeemed".into()));
     }
 
@@ -546,6 +541,21 @@ pub(crate) async fn handle_workload_grant(
         .signer
         .sign_mcp_access_token(&token_claims)
         .await?;
+    let unique = replay
+        .record_workload_grant(
+            &profile.issuer,
+            &agent.issuer,
+            &agent.jti,
+            agent
+                .expires_at
+                .saturating_add(CLOCK_LEEWAY_SECS),
+            now,
+            max_lifetime_secs.saturating_add(CLOCK_LEEWAY_SECS),
+        )
+        .await?;
+    if !unique {
+        return Err(StsError::InvalidGrant("the grant has already been redeemed".into()));
+    }
     tracing::info!(
         target: "sts_audit",
         grant = WORKLOAD_GRANT_POLICY_LABEL,
@@ -1046,6 +1056,77 @@ mod tests {
             .await
             .expect("first redemption");
         assert!(matches!(exchange(&state, &HeaderMap::new(), &request).await, Err(StsError::InvalidGrant(_))));
+    }
+
+    /// Counts its signatures, and fails the first while `fails_first` is set.
+    struct CountingSigner {
+        signatures: std::sync::atomic::AtomicUsize,
+        fails_first: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl StsSigner for CountingSigner {
+        async fn issuer(&self) -> Result<String, StsError> {
+            Ok("did:web:gateway.example".into())
+        }
+        async fn sign(
+            &self,
+            claims: &Value,
+        ) -> Result<String, StsError> {
+            let attempt = self
+                .signatures
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fails_first && attempt == 0 {
+                return Err(StsError::ServerError("the signer is unavailable".into()));
+            }
+            Ok(claims.to_string())
+        }
+        async fn sign_id_jag(
+            &self,
+            claims: &Value,
+        ) -> Result<String, StsError> {
+            Ok(claims.to_string())
+        }
+        async fn public_jwks(&self) -> Result<Value, StsError> {
+            Ok(json!({ "keys": [] }))
+        }
+    }
+
+    async fn state_with_signer(fails_first: bool) -> (StsState, Arc<CountingSigner>, tempfile::TempDir) {
+        let (mut state, dir) = state_with(vec![workload_issuer()], Arc::new(Recording(Default::default()))).await;
+        let signer = Arc::new(CountingSigner {
+            signatures: Default::default(),
+            fails_first,
+        });
+        state.signer = signer.clone();
+        (state, signer, dir)
+    }
+
+    #[tokio::test]
+    async fn a_grant_whose_token_could_not_be_signed_stays_redeemable() {
+        let (state, _signer, _dir) = state_with_signer(true).await;
+        let request = form(&signed(&live_grant()), Some(RESOURCE), None);
+        assert!(matches!(exchange(&state, &HeaderMap::new(), &request).await, Err(StsError::ServerError(_))));
+        exchange(&state, &HeaderMap::new(), &request)
+            .await
+            .expect("the grant is redeemed once the signer recovers");
+    }
+
+    #[tokio::test]
+    async fn a_replayed_grant_is_refused_without_signing_another_token() {
+        let (state, signer, _dir) = state_with_signer(false).await;
+        let request = form(&signed(&live_grant()), Some(RESOURCE), None);
+        exchange(&state, &HeaderMap::new(), &request)
+            .await
+            .expect("first redemption");
+        assert!(matches!(exchange(&state, &HeaderMap::new(), &request).await, Err(StsError::InvalidGrant(_))));
+        assert_eq!(
+            signer
+                .signatures
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a replay costs no signature"
+        );
     }
 
     #[tokio::test]
