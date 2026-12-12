@@ -12,7 +12,7 @@ export const INBOUND_API_KEY_NEEDS_API_KEY_CALLER =
   "Identity 'From API Key' needs an API Key or API Key Provider Caller Context method";
 
 export const INBOUND_JWT_CLAIM_NEEDS_JWT_CALLER =
-  'From JWT Claims needs a JWT Bearer Caller Context method. Add one, or change this extraction type.';
+  'From JWT Claims needs a JWT Bearer Caller Context method or Gateway Tokens (STS/WAG). Add one, or change this extraction type.';
 
 const callerMethods = (allNodes: CanvasNode[]) => {
   const callerAuth = allNodes.find(n => n.type === 'caller-auth');
@@ -142,9 +142,11 @@ export const identityDefinition: NodeDefinition = {
       message: 'Extension rules with default_action=reject need an identity extraction type',
     },
     {
-      description: 'Inbound from_jwt_claim needs a JWT Bearer method',
+      description: 'Inbound from_jwt_claim needs a JWT Bearer method or Gateway Tokens',
       condition: (c, _ctx, node) => c.type === 'from_jwt_claim' && isInboundIdentity(node),
-      check: (_c, ctx) => callerMethods(ctx.allNodes).some(m => m.method_type === 'jwt_bearer'),
+      check: (_c, ctx) =>
+        callerMethods(ctx.allNodes).some(m => m.method_type === 'jwt_bearer') ||
+        ctx.allNodes.some(n => n.type === 'gateway-tokens'),
       severity: 'error',
       message: INBOUND_JWT_CLAIM_NEEDS_JWT_CALLER,
     },
