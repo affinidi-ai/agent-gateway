@@ -100,7 +100,8 @@ DEPS := jq mdbook plantuml pre-commit gitleaks shellcheck
 # --require-hashes here and in the workflows under .github/workflows; edit
 # requirements.in and run 'make python-deps-lock' to change them.
 # An existing venv is never rebuilt or cleared, since it may be the developer's
-# own: one whose directory or bin/ is not owned by the current user is left as
+# own: one whose directory or bin/ is not owned by the current user, or that git
+# tracks (a clone owns every file it checks out), is left as
 # it is without running anything in it, one without a working python3 is left as
 # it is, with a warning to remove it, as is one whose python3 is not in a virtual environment (no pyvenv.cfg),
 # so pip never installs into another interpreter's site-packages, and one
@@ -109,7 +110,7 @@ DEPS := jq mdbook plantuml pre-commit gitleaks shellcheck
 # the venv, and treats one that fails it as absent: lint-changelog and
 # CHANGELOG_PY fall back to the python3 on PATH.
 override VENV := .venv
-VENV_OWNED = { [ -O "$(VENV)" ] && [ -O "$(VENV)/bin" ]; }
+VENV_OWNED = { [ -O "$(VENV)" ] && [ -O "$(VENV)/bin" ] && ! git ls-files --error-unmatch -- "$(VENV)" >/dev/null 2>&1; }
 VENV_FOREIGN = { [ -d "$(VENV)/bin" ] && ! $(VENV_OWNED); }
 VENV_HAS_YAML = { $(VENV_OWNED) && [ -x "$(VENV)/bin/python3" ] && "$(VENV)/bin/python3" -c 'import yaml' >/dev/null 2>&1; }
 VENV_ISOLATED = "$(VENV)/bin/python3" -c 'import sys; sys.exit(sys.prefix == sys.base_prefix)' >/dev/null 2>&1
@@ -204,7 +205,7 @@ install-python-deps: ## Install the Python packages the changelog tooling needs,
 	if [ ! -e "$(VENV)" ] && [ ! -L "$(VENV)" ]; then python3 -m venv $(VENV) || true; fi; \
 	if $(VENV_FOREIGN); then \
 		kept=1; \
-		echo "$(YELLOW)⚠️  $(VENV) is not owned by you, so nothing in it was run and it was left as it is.$(NC)"; \
+		echo "$(YELLOW)⚠️  $(VENV) is not owned by you or is tracked by git, so nothing in it was run and it was left as it is.$(NC)"; \
 		echo "$(YELLOW)   Remove it with 'rm -rf $(VENV)', then re-run 'make install-python-deps'.$(NC)"; \
 	elif { [ -e "$(VENV)" ] || [ -L "$(VENV)" ]; } && ! "$(VENV)/bin/python3" -c 'import sys' >/dev/null 2>&1; then \
 		kept=1; \
@@ -243,7 +244,7 @@ install-python-deps: ## Install the Python packages the changelog tooling needs,
 
 python-deps-lock: ## Regenerate the hash-pinned .github/scripts/requirements.txt from requirements.in, in .venv
 	@if $(VENV_FOREIGN); then \
-		echo "$(RED)❌ $(VENV) is not owned by you, so nothing in it was run. Remove it with 'rm -rf $(VENV)', then run 'make install-python-deps'.$(NC)"; \
+		echo "$(RED)❌ $(VENV) is not owned by you or is tracked by git, so nothing in it was run. Remove it with 'rm -rf $(VENV)', then run 'make install-python-deps'.$(NC)"; \
 		exit 1; \
 	fi; \
 	[ -x "$(VENV)/bin/python3" ] && $(VENV_OWNED) || { echo "$(RED)❌ $(VENV) not found. Run 'make install-python-deps' first.$(NC)"; exit 1; }; \
@@ -381,7 +382,7 @@ install-deps: ## Install all local development dependencies (macOS)
 		echo "$(YELLOW)   Remove it with 'rm -rf $(VENV)', then re-run 'make install-python-deps'.$(NC)"; \
 	elif [ "$$python_ok" = 0 ] && [ "$$foreign" = 1 ]; then \
 		echo ""; \
-		echo "$(YELLOW)⚠️  Python dependencies were NOT installed: $(VENV) is not owned by you, so nothing in it was run.$(NC)"; \
+		echo "$(YELLOW)⚠️  Python dependencies were NOT installed: $(VENV) is not owned by you or is tracked by git, so nothing in it was run.$(NC)"; \
 		echo "$(YELLOW)   Remove it with 'rm -rf $(VENV)', then re-run 'make install-python-deps'.$(NC)"; \
 	elif [ "$$python_ok" = 0 ]; then \
 		echo ""; \
@@ -394,7 +395,7 @@ install-deps: ## Install all local development dependencies (macOS)
 			echo "$(YELLOW)   'make lint-changelog' falls back to the python3 on PATH, which has PyYAML, so it still works.$(NC)"; \
 			echo "$(YELLOW)   Remove it with 'rm -rf $(VENV)', then re-run 'make install-python-deps'.$(NC)"; \
 		elif [ "$$foreign" = 1 ]; then \
-			echo "$(YELLOW)⚠️  $(VENV) is not owned by you, so nothing in it was run; see the warning above.$(NC)"; \
+			echo "$(YELLOW)⚠️  $(VENV) is not owned by you or is tracked by git, so nothing in it was run; see the warning above.$(NC)"; \
 			echo "$(YELLOW)   'make lint-changelog' falls back to the python3 on PATH, which has PyYAML, so it still works.$(NC)"; \
 			echo "$(YELLOW)   Remove it with 'rm -rf $(VENV)', then re-run 'make install-python-deps'.$(NC)"; \
 		else \

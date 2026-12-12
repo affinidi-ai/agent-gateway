@@ -470,6 +470,67 @@ called changelog-invalid-no-errexit "python3 .github/scripts/changelog.py check"
 not_called changelog-invalid-no-errexit "python3 .github/scripts/changelog.py check --require"
 not_said changelog-invalid-no-errexit "✅ Changelog fragments are valid!"
 
+foreign_venv() { # case: points .venv at /usr, which root owns and whose bin/ may hold a python3
+    setup "$1"
+    ln -s /usr "${TEMP_DIR}/$1/repo/.venv"
+}
+
+if [ "$(id -u)" = 0 ]; then
+    echo "⏭ venv-foreign: skipped as root, which owns /usr"
+else
+    foreign_venv venv-foreign
+    run_case venv-foreign 0 install-python-deps STUB_SYS_YAML=1
+    said venv-foreign ".venv is not owned by you or is tracked by git, so nothing in it was run and it was left as it is."
+    said venv-foreign "Remove it with 'rm -rf .venv', then re-run 'make install-python-deps'."
+    said venv-foreign "falls back to the python3 on PATH, which has PyYAML, so it still works."
+    not_said venv-foreign "has no working python3"
+    not_said venv-foreign "does not run in a virtual environment"
+    not_called venv-foreign "python3 -m venv"
+    [ -L "${TEMP_DIR}/venv-foreign/repo/.venv" ] || fail "venv-foreign: .venv symlink was removed"
+
+    foreign_venv deps-venv-foreign
+    run_case deps-venv-foreign 0 install-deps
+    said deps-venv-foreign "Python dependencies were NOT installed: .venv is not owned by you or is tracked by git, so nothing in it was run."
+    said_times deps-venv-foreign 2 "Remove it with 'rm -rf .venv', then re-run 'make install-python-deps'."
+    not_said deps-venv-foreign "has no working python3"
+
+    foreign_venv deps-venv-foreign-fallback
+    run_case deps-venv-foreign-fallback 0 install-deps STUB_SYS_YAML=1
+    said deps-venv-foreign-fallback ".venv is not owned by you or is tracked by git, so nothing in it was run; see the warning above."
+    said_times deps-venv-foreign-fallback 2 "falls back to the python3 on PATH, which has PyYAML, so it still works."
+    not_said deps-venv-foreign-fallback "to repair"
+    not_said deps-venv-foreign-fallback "Python dependencies were NOT installed"
+
+    foreign_venv lock-venv-foreign
+    run_case lock-venv-foreign 2 python-deps-lock
+    said lock-venv-foreign ".venv is not owned by you or is tracked by git, so nothing in it was run."
+    not_said lock-venv-foreign ".venv not found."
+
+    foreign_venv changelog-venv-foreign
+    committed changelog-venv-foreign -B main
+    run_case changelog-venv-foreign 0 lint-changelog STUB_SYS_YAML=1
+    called changelog-venv-foreign "python3 .github/scripts/changelog.py check"
+    said changelog-venv-foreign "✅ Changelog fragments are valid!"
+fi
+
+setup venv-tracked
+run_case venv-tracked 0 install-python-deps
+case_git venv-tracked add .venv
+committed venv-tracked -B main
+: >"${TEMP_DIR}/venv-tracked.calls"
+run_case venv-tracked 0 lint-changelog STUB_SYS_YAML=1
+called venv-tracked "python3 .github/scripts/changelog.py check"
+not_called venv-tracked "venv-python3"
+: >"${TEMP_DIR}/venv-tracked.calls"
+run_case venv-tracked 0 install-python-deps STUB_SYS_YAML=1
+said venv-tracked ".venv is not owned by you or is tracked by git, so nothing in it was run and it was left as it is."
+said venv-tracked "falls back to the python3 on PATH, which has PyYAML, so it still works."
+not_called venv-tracked "venv-python3"
+: >"${TEMP_DIR}/venv-tracked.calls"
+run_case venv-tracked 2 python-deps-lock
+said venv-tracked ".venv is not owned by you or is tracked by git, so nothing in it was run."
+not_called venv-tracked "venv-python3"
+
 if [ "${failures}" -ne 0 ]; then
     echo "❌ setup targets: ${failures} check(s) failed" >&2
     exit 1
