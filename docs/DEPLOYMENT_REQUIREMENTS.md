@@ -205,7 +205,8 @@ you open any listener:
   failed client logins through the balancer locks every STS client out for
   `lockout_secs`. The passkey, SAML and CLI login limits, when enabled, share one budget the
   same way, and so does the OIDC sign-in limit, which is always on: every person signing in
-  through the balancer spends the balancer address's one budget and lockout. The
+  through the balancer spends the balancer address's one budget and lockout, and an MCP tool
+  policy that reads `input.request.source_ip` sees the balancer's address for every caller. The
   balancer must append the caller's address to `X-Forwarded-For` or overwrite it, and set
   or strip `X-Forwarded-Host` and `X-Forwarded-Proto` rather than pass a caller's through.
 - **Register the first administrator before anyone else can reach the gateway.** With

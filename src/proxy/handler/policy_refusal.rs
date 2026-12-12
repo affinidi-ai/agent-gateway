@@ -455,19 +455,42 @@ mod tests {
     }
 
     #[test]
-    fn a_direct_notification_is_acknowledged_before_the_surface_policy_runs() {
+    fn a_direct_request_without_an_id_is_acknowledged_before_the_surface_policy_runs() {
         run_on_large_stack(async {
-            for notification in [
-                json!({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "get_news", "arguments": {}}}),
-                json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}}),
-            ] {
-                let (router, _policy) =
-                    router_with_request_policy(surface("mcp", "http://127.0.0.1:9/mcp"), DENY_WITH_REASON).await;
+            let request =
+                json!({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "get_news", "arguments": {}}});
+            let (router, _policy) =
+                router_with_request_policy(surface("mcp", "http://127.0.0.1:9/mcp"), DENY_WITH_REASON).await;
 
-                let (status, body) = post(router, &notification).await;
+            let (status, body) = post(router, &request).await;
 
-                assert_eq!(status, axum::http::StatusCode::NO_CONTENT, "{notification}: {body}");
-            }
+            assert_eq!(status, axum::http::StatusCode::NO_CONTENT, "{body}");
+        });
+    }
+
+    #[test]
+    fn a_direct_notification_meets_the_surface_policy_and_gets_its_reason() {
+        // A `notifications/…` message is forwarded to the MCP server, so it meets the
+        // surface policy as a forwarded request does.
+        run_on_large_stack(async {
+            let notification =
+                json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}});
+            let (router, _policy) =
+                router_with_request_policy(surface("mcp", "http://127.0.0.1:9/mcp"), DENY_WITH_REASON).await;
+
+            let (status, body) = post(router, &notification).await;
+
+            assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
+            assert_eq!(
+                body,
+                json!({
+                    "jsonrpc": "2.0",
+                    "error": {
+                        "code": -32001,
+                        "message": "Agent trust policy denied the request: listing tools is not allowed",
+                    },
+                })
+            );
         });
     }
 

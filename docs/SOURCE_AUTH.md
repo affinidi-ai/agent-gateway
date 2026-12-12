@@ -2613,6 +2613,44 @@ its callers' credentials read back as versions of the Managed Agent. Before roll
 every Transit Point with its own `from_jwt_claim` to another identity mode, or turn its identity
 injection off.
 
+### Transit Point identity from its transit token
+
+A Transit Point's own `managed_identity` can present a fixed identity, written in the
+configuration, instead of reading one from the request:
+
+```json
+{ "type": "from_transit_token", "fields": { "name": "Agent MCP Client", "version": "1.0.0" } }
+```
+
+Every caller holding the Transit Point's transit token is presented to the destination with these
+fields. The gateway derives the managed agent's DID from the fields, so the same fields always give
+the same DID while the identity hash pepper is unchanged (see
+[Identity hash pepper](#identity-hash-pepper)), as for the other credential-derived modes. The request payload is never read, so a request with
+no identity metadata is served. The identity counts as `unverified` in policy input: it is fixed by
+configuration, not proven by the request.
+
+One identity applies to every holder of any valid transit token of the Transit Point; callers
+are not told apart. The identity hash also covers the surface's tenant, so the same fields on
+Transit Points of different tenants give different DIDs, while Transit Points of one tenant (and a
+surface with no tenant) that set the same fields share one.
+
+The fixed identity rides in an A2A message, so it is presented on requests that carry one. An A2A
+request with no message, such as `tasks/get` or `tasks/cancel`, is forwarded without it, as for
+every managed identity mode.
+
+A save is refused unless the Transit Point sets `require_transit_token` and `fields` has at
+least one entry, each with a plain name (not empty, not padded with whitespace, not
+`credential_type`) and no NUL character in a name or a value; the same checks run on each variant's Transit Points. The mode is for a Transit Point's own `managed_identity`; a save that sets it on the
+inbound, protected or external slot is refused. The identity schema and rules are not applied to
+the fixed fields. A stored Transit Point that sets the mode without `require_transit_token` (a
+file edited by hand) refuses every request with `500` instead of presenting the identity to
+callers that hold no token; the response is the generic `Caller identity could not be resolved`
+and the gateway log names the Transit Point and the missing setting.
+
+Before rolling back to a release without `from_transit_token`, change or remove this identity on
+every base and variant Transit Point. The earlier release cannot deserialize this mode and skips
+the entire surface, so neither its Access Point nor its Transit Points are served.
+
 ### `from_jwt_claim`
 
 Requires a `jwt_bearer` source auth method on the same surface, so the token is cryptographically

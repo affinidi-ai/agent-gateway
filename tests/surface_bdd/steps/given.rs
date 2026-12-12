@@ -20,9 +20,9 @@ use crate::bdd_support::gateway_process::SURFACE_TEST_AUTH_TOKEN as TEST_AUTH_TO
 use crate::bdd_support::mock_server::{MockAgentFixture, MockResponse, MockStream};
 use crate::bdd_support::policies::{
     build_gateway_request_path_policy, build_mcp_tool_allow_all_policy, build_mcp_tool_allow_policy,
-    build_mcp_tool_deny_all_policy, build_surface_a2a_method_policy, build_surface_request_content_policy,
-    build_surface_request_path_policy, build_surface_response_content_type_policy,
-    build_transit_point_request_path_policy,
+    build_mcp_tool_deny_all_policy, build_mcp_tool_source_ip_policy, build_surface_a2a_method_policy,
+    build_surface_request_content_policy, build_surface_request_path_policy,
+    build_surface_response_content_type_policy, build_transit_point_request_path_policy,
 };
 use crate::world::{
     ApiKeyProviderSourceAuthConfig, ApiKeySourceAuthConfig, CallerKeyFixture, CredentialProviderKind,
@@ -1614,11 +1614,7 @@ fn agent_serves_a_gzip_compressed_agent_card(
         "defaultOutputModes": ["text/plain"],
         "skills": []
     }));
-    response.stream = if when == "when asked" {
-        MockStream::GzipWhenAsked
-    } else {
-        MockStream::Gzip
-    };
+    response.stream = gzip_stream(&when);
     set_target_response_for_actor(world, &agent_name, response);
 }
 
@@ -2570,7 +2566,22 @@ fn surface_has_every_response_policy(
         Some(surface_name.as_str()),
         "the response policy must be set on the configured surface"
     );
-    let rego = match decision.as_str() {
+    set_every_response_policy(world, &decision);
+}
+
+#[given(regex = r#"^the surface has a response policy that (allows|denies) every response$"#)]
+fn the_surface_has_every_response_policy(
+    world: &mut SurfaceWorld,
+    decision: String,
+) {
+    set_every_response_policy(world, &decision);
+}
+
+fn set_every_response_policy(
+    world: &mut SurfaceWorld,
+    decision: &str,
+) {
+    let rego = match decision {
         "allows" => "package surface.policy\n\ndefault allow := true\n",
         _ => "package surface.policy\n\ndefault allow := false\n",
     };
@@ -2620,6 +2631,29 @@ fn a2a_surface_targeting_managed_agent(
 ) {
     register_primary_managed_agent(world, &agent_name);
     world.surface_config.protocol = "a2a".to_string();
+}
+
+#[given(regex = r#"^managed agent "([^"]+)" compresses its replies with gzip (when asked|even when not asked)$"#)]
+fn managed_agent_compresses_its_replies(
+    world: &mut SurfaceWorld,
+    agent_name: String,
+    when: String,
+) {
+    world
+        .actors
+        .expect_target_kind(&agent_name, TargetActorKind::ManagedAgent);
+    let mut response = MockResponse::json(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+            "kind": "message",
+            "messageId": "msg-gzip",
+            "role": "agent",
+            "parts": [{"kind": "text", "text": "a compressed reply"}]
+        }
+    }));
+    response.stream = gzip_stream(&when);
+    set_target_response_for_actor(world, &agent_name, response);
 }
 
 #[given(expr = "managed agent {string} is failing with status {int}")]
@@ -3094,6 +3128,19 @@ fn mcp_surface_enforces_wildcard_policy_denying_caller_claims(world: &mut Surfac
         .mcp_wildcard_tool_policy = Some(McpWildcardToolPolicyFixture {
         policy_definition_id: "bdd-mcp-wildcard-no-caller-claims-policy".to_string(),
         rego: caller_claims_denying_policy("input.mcp.params._meta"),
+    });
+}
+
+#[given(expr = "the MCP surface enforces a wildcard default tool policy that allows only source address {string}")]
+fn mcp_surface_enforces_wildcard_source_ip_policy(
+    world: &mut SurfaceWorld,
+    source_ip: String,
+) {
+    world
+        .surface_config
+        .mcp_wildcard_tool_policy = Some(McpWildcardToolPolicyFixture {
+        policy_definition_id: "bdd-mcp-wildcard-source-ip-policy".to_string(),
+        rego: build_mcp_tool_source_ip_policy(&source_ip),
     });
 }
 
@@ -4091,7 +4138,50 @@ fn mcp_server_publishes_tool_catalog(
     world
         .actors
         .expect_target_kind(&server_name, TargetActorKind::McpServer);
-    let response = serde_json::json!({
+    set_target_response_for_actor(world, &server_name, mcp_tool_catalog_fixture());
+}
+
+#[given(expr = "MCP server {string} accepts messages without an answer")]
+fn mcp_server_accepts_messages_without_an_answer(
+    world: &mut SurfaceWorld,
+    server_name: String,
+) {
+    world
+        .actors
+        .expect_target_kind(&server_name, TargetActorKind::McpServer);
+    set_target_response_for_actor(world, &server_name, MockResponse::accepted());
+}
+
+#[given(expr = "MCP server {string} compresses its tool catalog when asked")]
+fn mcp_server_compresses_its_tool_catalog_when_asked(
+    world: &mut SurfaceWorld,
+    server_name: String,
+) {
+    world
+        .actors
+        .expect_target_kind(&server_name, TargetActorKind::McpServer);
+    let mut response = MockResponse::json(mcp_tool_catalog_fixture());
+    response.stream = MockStream::GzipWhenAsked;
+    set_target_response_for_actor(world, &server_name, response);
+}
+
+#[given(expr = "MCP server {string} publishes its tool catalog as an event stream")]
+fn mcp_server_publishes_its_tool_catalog_as_an_event_stream(
+    world: &mut SurfaceWorld,
+    server_name: String,
+) {
+    world
+        .actors
+        .expect_target_kind(&server_name, TargetActorKind::McpServer);
+    set_target_response_for_actor(
+        world,
+        &server_name,
+        MockResponse::streamed(mcp_tool_catalog_fixture(), MockStream::Sse),
+    );
+}
+
+fn mcp_tool_catalog_fixture() -> serde_json::Value {
+    serde_json::json!({
         "jsonrpc": "2.0",
         "id": "server-placeholder",
         "result": {
@@ -4120,8 +4210,7 @@ fn mcp_server_publishes_tool_catalog(
                 }
             ]
         }
-    });
-    set_target_response_for_actor(world, &server_name, response);
+    })
 }
 
 fn set_mcp_server_identity_response(world: &mut SurfaceWorld) {
@@ -4474,6 +4563,73 @@ fn mcp_server_supports_initialization(
         .actors
         .expect_target_kind(&server_name, TargetActorKind::McpServer);
     set_target_response_for_actor(world, &server_name, build_mcp_initialize_fixture(serde_json::json!(1)));
+}
+
+#[given(expr = "MCP server {string} streams its tool results as gzip-compressed events even when not asked")]
+fn mcp_server_streams_gzip_compressed_tool_results(
+    world: &mut SurfaceWorld,
+    server_name: String,
+) {
+    world
+        .actors
+        .expect_target_kind(&server_name, TargetActorKind::McpServer);
+    let event = build_mcp_tools_call_fixture(serde_json::json!(1));
+    set_target_response_for_actor(world, &server_name, gzip_compressed_events(&event));
+}
+
+/// One SSE `message` event carrying `event`, gzip-compressed, labelled
+/// `text/event-stream` with `Content-Encoding: gzip`.
+fn gzip_compressed_events(event: &serde_json::Value) -> MockResponse {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder
+        .write_all(format!("event: message\ndata: {event}\n\n").as_bytes())
+        .unwrap();
+    let compressed = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, encoder.finish().unwrap());
+    let mut response = MockResponse::streamed(serde_json::Value::String(compressed), MockStream::Bytes);
+    response
+        .headers
+        .insert("content-encoding".to_string(), "gzip".to_string());
+    response
+}
+
+#[given(regex = r#"^MCP server \"([^\"]+)\" compresses its tool results (when asked|even when not asked)$"#)]
+fn mcp_server_compresses_its_tool_results(
+    world: &mut SurfaceWorld,
+    server_name: String,
+    when: String,
+) {
+    world
+        .actors
+        .expect_target_kind(&server_name, TargetActorKind::McpServer);
+    let mut response = MockResponse::json(build_mcp_tools_call_fixture(serde_json::json!(1)));
+    response.stream = gzip_stream(&when);
+    set_target_response_for_actor(world, &server_name, response);
+}
+
+#[given(expr = "managed agent {string} streams gzip-compressed events even when not asked")]
+fn managed_agent_streams_gzip_compressed_events(
+    world: &mut SurfaceWorld,
+    agent_name: String,
+) {
+    world
+        .actors
+        .expect_target_kind(&agent_name, TargetActorKind::ManagedAgent);
+    let event = serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {
+        "kind": "message", "messageId": "msg-gzip-stream", "role": "agent",
+        "parts": [{"kind": "text", "text": "a compressed event"}]
+    }});
+    set_target_response_for_actor(world, &agent_name, gzip_compressed_events(&event));
+}
+
+/// The gzip mock for "when asked" (only when the request accepts gzip) or
+/// "even when not asked" (always).
+fn gzip_stream(when: &str) -> MockStream {
+    if when == "when asked" {
+        MockStream::GzipWhenAsked
+    } else {
+        MockStream::Gzip
+    }
 }
 
 #[given(expr = "MCP server {string} supports tool invocation")]

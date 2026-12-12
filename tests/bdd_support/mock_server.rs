@@ -110,6 +110,8 @@ pub enum MockStream {
     GzipWhenAsked,
     /// One JSON body, gzip-compressed whatever the request accepts.
     Gzip,
+    /// No body, as a `202 Accepted` to a notification or a client's answer.
+    Empty,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -127,6 +129,16 @@ impl MockResponse {
             headers: std::collections::HashMap::from([("content-type".to_string(), "application/json".to_string())]),
             body,
             stream: MockStream::None,
+        }
+    }
+
+    /// A `202 Accepted` with no body.
+    pub fn accepted() -> Self {
+        Self {
+            status: 202,
+            headers: HashMap::new(),
+            body: serde_json::Value::Null,
+            stream: MockStream::Empty,
         }
     }
 
@@ -182,16 +194,19 @@ enum MockBehavior {
     },
     /// A Legacy SSE MCP server: a plain POST is refused with `404`, a `GET` of a path ending in
     /// `/sse` opens a stream whose first event advertises `endpoint`, and a POST to a path ending
-    /// in `/messages` is accepted and answered on that stream.
+    /// in `/messages` is accepted and answered on that stream. With `compressed`, the stream
+    /// carries `Content-Encoding: gzip` whatever the request asked for.
     LegacySse {
         endpoint: String,
         events: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+        compressed: bool,
     },
 }
 
 /// What a [`MockBehavior::LegacySse`] mock answers a request with.
 enum LegacySseAnswer {
     Stream(String, tokio::sync::mpsc::UnboundedReceiver<String>),
+    CompressedStream,
     Accepted,
     NotFound,
 }
@@ -633,6 +648,22 @@ impl MockServer {
             .behavior = MockBehavior::LegacySse {
             endpoint: endpoint.into(),
             events: None,
+            compressed: false,
+        };
+    }
+
+    /// [`Self::serve_legacy_sse`] whose session stream is gzip-compressed even when not asked.
+    pub async fn serve_compressed_legacy_sse(
+        &self,
+        endpoint: impl Into<String>,
+    ) {
+        self.state
+            .lock()
+            .await
+            .behavior = MockBehavior::LegacySse {
+            endpoint: endpoint.into(),
+            events: None,
+            compressed: true,
         };
     }
 
@@ -834,6 +865,19 @@ fn legacy_sse_response(answer: LegacySseAnswer) -> Response<Body> {
                 .body(Body::from_stream(body))
                 .unwrap()
         }
+        LegacySseAnswer::CompressedStream => {
+            use std::io::Write;
+            let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder
+                .write_all(b"event: endpoint\ndata: /messages\n\n")
+                .unwrap();
+            Response::builder()
+                .status(200)
+                .header("content-type", "text/event-stream")
+                .header("content-encoding", "gzip")
+                .body(Body::from(encoder.finish().unwrap()))
+                .unwrap()
+        }
         LegacySseAnswer::Accepted => Response::builder()
             .status(202)
             .body(Body::empty())
@@ -893,12 +937,14 @@ async fn handler(
                 content_type,
                 path_and_query: path_and_query.clone(),
             });
-        if let MockBehavior::LegacySse { endpoint, events } = &mut state.behavior {
+        if let MockBehavior::LegacySse { endpoint, events, compressed } = &mut state.behavior {
             let path = path_and_query
                 .split('?')
                 .next()
                 .unwrap_or_default();
-            let answer = if method == "GET" && path.ends_with("/sse") {
+            let answer = if method == "GET" && path.ends_with("/sse") && *compressed {
+                LegacySseAnswer::CompressedStream
+            } else if method == "GET" && path.ends_with("/sse") {
                 let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
                 *events = Some(sender);
                 LegacySseAnswer::Stream(endpoint.clone(), receiver)
@@ -963,6 +1009,7 @@ async fn handler(
             Body::from(encoder.finish().unwrap())
         }
         MockStream::Sse => Body::from(sse_event(&response_body_value)),
+        MockStream::Empty => Body::empty(),
         MockStream::Bytes => Body::from(
             base64::Engine::decode(
                 &base64::engine::general_purpose::STANDARD,

@@ -1624,7 +1624,7 @@ pub async fn update_transit_point_listen_path(
     transit_point: &str,
     new_path: &str,
 ) {
-    let response = send_transit_point_listen_path(world, transit_point, new_path).await;
+    let response = send_transit_point_edit(world, transit_point, &[("listen_path", serde_json::json!(new_path))]).await;
     assert_eq!(
         response.status, 200,
         "updating Transit Point listen_path should succeed, got status {} body {}",
@@ -1637,10 +1637,10 @@ pub async fn update_transit_point_listen_path(
 /// whatever the appliance answered: a caller that expects the save to succeed
 /// uses [`update_transit_point_listen_path`], one that expects a refusal keeps
 /// the response.
-async fn send_transit_point_listen_path(
+async fn send_transit_point_edit(
     world: &mut SurfaceWorld,
     transit_point: &str,
-    new_path: &str,
+    edits: &[(&str, serde_json::Value)],
 ) -> crate::world::RecordedResponse {
     ensure_admin_session(world).await;
     let surface_id = get_tracked_surface_id(world, "updating the Transit Point listen_path");
@@ -1680,7 +1680,9 @@ async fn send_transit_point_listen_path(
         .unwrap_or_else(|| {
             panic!("surface '{}' has no Transit Point named or aliased '{}'", surface_id, transit_point)
         });
-    point["listen_path"] = serde_json::json!(new_path);
+    for (field, value) in edits {
+        point[*field] = value.clone();
+    }
 
     client
         .update_surface_recorded(&surface_id, &payload)
@@ -1694,7 +1696,41 @@ async fn operator_sets_transit_point_listen_path(
     transit_point: String,
     new_path: String,
 ) {
-    let response = send_transit_point_listen_path(world, &transit_point, &new_path).await;
+    let response =
+        send_transit_point_edit(world, &transit_point, &[("listen_path", serde_json::json!(new_path))]).await;
+    record_admin_response(world, response);
+}
+
+#[when(
+    expr = "the operator sets Transit Point {string} to take a fixed identity from a transit token it does not require"
+)]
+async fn operator_sets_transit_token_identity_without_transit_token(
+    world: &mut SurfaceWorld,
+    transit_point: String,
+) {
+    let response = send_transit_point_edit(
+        world,
+        &transit_point,
+        &[
+            (
+                "managed_identity",
+                serde_json::json!({ "type": "from_transit_token", "fields": { "name": "Agent MCP Client" } }),
+            ),
+            ("require_transit_token", serde_json::json!(false)),
+            ("allow_unauthenticated_callers", serde_json::json!(true)),
+        ],
+    )
+    .await;
+    record_admin_response(world, response);
+}
+
+#[when(expr = "the operator sets the protocol of Transit Point {string} to {string}")]
+async fn operator_sets_transit_point_protocol(
+    world: &mut SurfaceWorld,
+    transit_point: String,
+    protocol: String,
+) {
+    let response = send_transit_point_edit(world, &transit_point, &[("protocol", serde_json::json!(protocol))]).await;
     record_admin_response(world, response);
 }
 
@@ -2584,8 +2620,14 @@ async fn caller_sends_streaming_message(world: &mut SurfaceWorld) {
         .await
         .expect("the event stream ends");
     world.a2a_stream_ended = raw.is_ok();
+    let raw = raw.unwrap_or_default();
+    // A refusal the gateway answers instead of a stream is one JSON body.
+    let refusal = (!headers
+        .get("content-type")
+        .is_some_and(|value| value.starts_with("text/event-stream")))
+    .then(|| serde_json::from_str::<serde_json::Value>(&raw).ok())
+    .flatten();
     world.a2a_stream_events = raw
-        .unwrap_or_default()
         .split("\n\n")
         .map(crate::bdd_support::sse_client::parse_sse_frame)
         .filter(|(_, data)| !data.is_empty())
@@ -2594,11 +2636,13 @@ async fn caller_sends_streaming_message(world: &mut SurfaceWorld) {
     world.caller_response = Some(RecordedResponse {
         status,
         headers,
-        body: world
-            .a2a_stream_events
-            .first()
-            .cloned()
-            .unwrap_or_default(),
+        body: refusal.unwrap_or_else(|| {
+            world
+                .a2a_stream_events
+                .first()
+                .cloned()
+                .unwrap_or_default()
+        }),
     });
     record_mock_observation(world).await;
 }
@@ -3699,6 +3743,60 @@ async fn ask_for_tools_through_transit_point_with_its_token_and_headers(
 }
 
 #[when(
+    expr = "managed agent {string} initializes MCP through Transit Point {string} with its transit token and its identity in the MCP metadata"
+)]
+async fn managed_agent_initializes_mcp_through_transit_point_with_identity(
+    world: &mut SurfaceWorld,
+    agent_name: String,
+    transit_point: String,
+) {
+    let mut body = build_mcp_initialize_body(serde_json::json!("1"));
+    body["_meta"] = serde_json::json!({ "agentIdentity": build_mcp_agent_identity_payload() });
+    let headers = with_transit_token(world, Vec::new());
+    let path = transit_point_path(world, &transit_point);
+    send_mcp_request_through_transit_point_path_with_headers(world, &agent_name, &path, body, headers).await;
+}
+
+#[when(
+    expr = "managed agent {string} initializes MCP through Transit Point {string} with its transit token and no identity"
+)]
+async fn managed_agent_initializes_mcp_through_transit_point_without_identity(
+    world: &mut SurfaceWorld,
+    agent_name: String,
+    transit_point: String,
+) {
+    let body = build_mcp_initialize_body(serde_json::json!("1"));
+    let headers = with_transit_token(world, Vec::new());
+    let path = transit_point_path(world, &transit_point);
+    send_mcp_request_through_transit_point_path_with_headers(world, &agent_name, &path, body, headers).await;
+}
+
+#[when(expr = "managed agent {string} initializes MCP through Transit Point {string} without a transit token")]
+async fn managed_agent_initializes_mcp_through_transit_point_without_token(
+    world: &mut SurfaceWorld,
+    agent_name: String,
+    transit_point: String,
+) {
+    let body = build_mcp_initialize_body(serde_json::json!("1"));
+    let path = transit_point_path(world, &transit_point);
+    send_mcp_request_through_transit_point_path_with_headers(world, &agent_name, &path, body, Vec::new()).await;
+}
+
+#[when(
+    expr = "managed agent {string} initializes MCP through Transit Point {string} with a transit token the gateway did not issue"
+)]
+async fn managed_agent_initializes_mcp_through_transit_point_with_foreign_token(
+    world: &mut SurfaceWorld,
+    agent_name: String,
+    transit_point: String,
+) {
+    let body = build_mcp_initialize_body(serde_json::json!("1"));
+    let path = transit_point_path(world, &transit_point);
+    let headers = vec![("x-transit-token".to_string(), "not-a-token-this-gateway-issued".to_string())];
+    send_mcp_request_through_transit_point_path_with_headers(world, &agent_name, &path, body, headers).await;
+}
+
+#[when(
     expr = "managed agent {string} invokes MCP tool {string} through Transit Point {string} with its transit token and header {string} set to {string}"
 )]
 async fn managed_agent_invokes_tool_through_transit_point_with_its_token_and_header(
@@ -4341,6 +4439,16 @@ async fn mcp_tool_call_sent(
     send_json_request_and_record(world, body, vec![]).await;
 }
 
+#[when(expr = "the caller invokes MCP tool {string} with an X-Forwarded-For of {string}")]
+async fn mcp_tool_call_with_forwarded_for(
+    world: &mut SurfaceWorld,
+    tool_name: String,
+    forwarded_for: String,
+) {
+    let body = build_mcp_tool_call_body(&tool_name, serde_json::json!({}));
+    send_json_request_and_record(world, body, vec![("x-forwarded-for".to_string(), forwarded_for)]).await;
+}
+
 /// The caller invokes `tool_name` without its arguments, which the MCP proxy
 /// refuses before it sends anything to its REST API: the scenario's tools
 /// all take a required argument.
@@ -4495,10 +4603,66 @@ async fn mcp_initialize_sent_over_streamable_http(world: &mut SurfaceWorld) {
     send_json_request_and_record(world, body, vec![("accept".to_string(), "text/event-stream".to_string())]).await;
 }
 
+#[when(expr = "the caller sends an MCP initialize request accepting {string}")]
+async fn mcp_initialize_sent_accepting(
+    world: &mut SurfaceWorld,
+    accept: String,
+) {
+    let body = build_mcp_initialize_body(serde_json::json!(4242));
+    send_json_request_and_record(world, body, vec![("accept".to_string(), accept)]).await;
+}
+
+#[when(expr = "the caller invokes MCP tool {string} accepting {string}")]
+async fn mcp_tool_call_sent_accepting(
+    world: &mut SurfaceWorld,
+    tool_name: String,
+    accept: String,
+) {
+    let body = build_mcp_tool_call_body(&tool_name, serde_json::json!({}));
+    send_json_request_and_record(world, body, vec![("accept".to_string(), accept)]).await;
+}
+
+#[when(expr = "the caller invokes MCP tool {string} accepting {string} and gzip-compressed answers")]
+async fn mcp_tool_call_sent_accepting_gzip(
+    world: &mut SurfaceWorld,
+    tool_name: String,
+    accept: String,
+) {
+    let body = build_mcp_tool_call_body(&tool_name, serde_json::json!({}));
+    let headers = vec![("accept".to_string(), accept), ("accept-encoding".to_string(), "gzip".to_string())];
+    send_json_request_and_record(world, body, headers).await;
+}
+
 #[when("the caller sends an MCP initialize request")]
 async fn mcp_initialize_sent_to_surface(world: &mut SurfaceWorld) {
     let body = build_mcp_initialize_body(serde_json::json!(4242));
     send_json_request_and_record(world, body, vec![]).await;
+}
+
+#[when(regex = r#"^the caller sends an MCP tools/list request accepting "([^"]+)"$"#)]
+async fn mcp_tools_list_sent_accepting(
+    world: &mut SurfaceWorld,
+    accept: String,
+) {
+    let body = build_mcp_list_tools_body_with_id(serde_json::json!("mcp-tools-list-alpha"));
+    send_json_request_and_record(world, body, vec![("accept".to_string(), accept)]).await;
+}
+
+#[when(expr = "the caller invokes the MCP tool {string} for city {string} accepting {string}")]
+async fn mcp_tool_call_with_city_argument_accepting(
+    world: &mut SurfaceWorld,
+    tool_name: String,
+    city: String,
+    accept: String,
+) {
+    let body = build_mcp_tool_call_body(&tool_name, serde_json::json!({ "city": city }));
+    send_json_request_and_record(world, body, vec![("accept".to_string(), accept)]).await;
+}
+
+#[when("the caller sends an MCP tools/list request accepting gzip-compressed answers")]
+async fn mcp_tools_list_sent_accepting_gzip(world: &mut SurfaceWorld) {
+    let body = build_mcp_list_tools_body_with_id(serde_json::json!("mcp-tools-list-alpha"));
+    send_json_request_and_record(world, body, vec![("accept-encoding".to_string(), "gzip".to_string())]).await;
 }
 
 #[when("the caller sends an MCP tools/list request")]
@@ -5402,6 +5566,12 @@ async fn caller_asks_mcp_surface_with_header(
 #[when("the caller sends an MCP request without a method")]
 async fn mcp_request_without_method_sent(world: &mut SurfaceWorld) {
     let body = build_mcp_request_without_method_body(serde_json::json!("mcp-missing-method"));
+    send_json_request_and_record(world, body, vec![]).await;
+}
+
+#[when("the caller answers a request from the MCP server")]
+async fn mcp_client_answer_sent(world: &mut SurfaceWorld) {
+    let body = serde_json::json!({"jsonrpc": "2.0", "id": "server-request-1", "result": {"roots": []}});
     send_json_request_and_record(world, body, vec![]).await;
 }
 

@@ -179,6 +179,51 @@ async fn transit_point_has_own_managed_identity(
     .await;
 }
 
+#[given(expr = "Transit Point {string} takes the managed agent's identity from MCP metadata field {string}")]
+async fn transit_point_takes_identity_from_mcp_metadata(
+    world: &mut SurfaceWorld,
+    transit_point: String,
+    meta_field: String,
+) {
+    let managed_identity = serde_json::json!({
+        "type": "payload_extraction",
+        "meta_field": meta_field,
+        "fields": [format!("{meta_field}.softwareInfo.name"), format!("{meta_field}.softwareInfo.version"), format!("{meta_field}.cloudProvider")],
+        "json_schema": {
+            "type": "object",
+            "properties": { meta_field.as_str(): crate::bdd_support::config::managed_identity::default_identity_payload_schema() },
+            "required": [meta_field.as_str()],
+        },
+    });
+    edit_transit_point(world, &transit_point, "taking the Transit Point's identity from MCP metadata", |point| {
+        point["managed_identity"] = managed_identity;
+    })
+    .await;
+}
+
+#[given(
+    expr = "Transit Point {string} takes the fixed identity named {string} version {string} from its transit token"
+)]
+async fn transit_point_takes_fixed_identity_from_transit_token(
+    world: &mut SurfaceWorld,
+    transit_point: String,
+    name: String,
+    version: String,
+) {
+    edit_transit_point(
+        world,
+        &transit_point,
+        "binding a fixed identity to the Transit Point's transit token",
+        |point| {
+            point["managed_identity"] =
+                serde_json::json!({ "type": "from_transit_token", "fields": { "name": name, "version": version } });
+            point["identity_injection"]["inject_vp"] = Value::Bool(true);
+            point["require_transit_token"] = Value::Bool(true);
+        },
+    )
+    .await;
+}
+
 #[given(expr = "Transit Point {string} presents the managed agent's identity to its destination")]
 async fn transit_point_presents_managed_agent_identity(
     world: &mut SurfaceWorld,

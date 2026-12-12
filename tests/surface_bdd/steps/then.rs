@@ -2453,6 +2453,25 @@ fn named_mcp_server_received_header_with_the_proven_agent_did(
     assert_collaborator_header_value(&request.headers, &header_name, &did, &context);
 }
 
+#[then(expr = "MCP server {string} received a valid presentation from the managed agent")]
+fn named_mcp_server_received_a_valid_presentation_from_the_managed_agent(
+    world: &mut SurfaceWorld,
+    server_name: String,
+) {
+    let context = format!("MCP server '{server_name}'");
+    let request = get_mcp_request_for_actor(world, &server_name);
+    let body = request.json_body();
+    let credential = body["params"]["_meta"]
+        .get(AGENT_IDENTITY_CREDENTIAL_URI)
+        .or_else(|| body["_meta"].get(AGENT_IDENTITY_CREDENTIAL_URI))
+        .unwrap_or_else(|| panic!("{context} should receive an agent identity credential, got {body}"));
+    let vp = &credential["verifiablePresentation"];
+    assert!(is_valid_vp(vp), "{context} identity VP should be valid, got: {vp}");
+    let did = get_holder_did_from_vp(vp);
+    assert!(did.starts_with("did:"), "{context} presentation holder should be a DID, got {did}");
+    assert_eq!(credential["did"], did, "{context}");
+}
+
 #[then(
     expr = "MCP server {string} received the forwarded request with a VP proving the Agent DID of the token's subject"
 )]
@@ -3666,6 +3685,17 @@ fn named_rest_api_received_exactly_n_requests(
 fn response_status_is_gateway_error(world: &mut SurfaceWorld) {
     let status = get_response_status_value(world);
     assert!(status == 502 || status == 503, "expected gateway error status (502 or 503), got {}", status);
+}
+
+#[then("the response says the Target's answer is compressed")]
+fn response_says_the_targets_answer_is_compressed(world: &mut SurfaceWorld) {
+    let body = get_response_body_value(world);
+    assert!(
+        body.to_string()
+            .contains("Upstream response is compressed"),
+        "expected the compressed-answer refusal, got: {}",
+        body
+    );
 }
 
 #[then("the response body is a gateway error message")]
