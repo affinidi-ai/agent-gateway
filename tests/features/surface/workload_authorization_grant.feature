@@ -123,3 +123,18 @@ Feature: Workload Authorization Grants at the MCP issuer
     When the operator reads the surface routing settings
     Then the admin API response status is 200
     And the surface routing settings name the gateway's MCP issuer
+
+  Scenario: A surface deriving the inbound identity from the token's subject gives a WAG agent a DID of its own
+    Given the surface derives the inbound identity from a JWT claim
+    And the operator registers workload issuer "platform" for the MCP Access Point with scope "read"
+    And agent "triage" of workload issuer "platform" holds a workload authorization grant
+    And agent "triage" has presented its workload authorization grant for the MCP Access Point
+    When agent "triage" asks the MCP Access Point for available tools with the token it was issued
+    Then the response status is 200
+    And MCP server "bravo" received the forwarded request with a VP proving the Agent DID of agent "triage"'s token subject
+    And MCP server "bravo" received header "x-caller-did" with the Agent DID its identity proof names
+
+  Scenario: An operator can save a surface that derives a WAG agent's DID from its token
+    Given the surface derives the inbound identity from a JWT claim
+    When the operator saves the surface with the description "WAG agents get a DID each"
+    Then the admin API response status is 200

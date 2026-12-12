@@ -318,23 +318,12 @@ async fn client_reads_mcp_issuer_metadata(world: &mut SurfaceWorld) {
 
 #[then("the issued token is scoped to the MCP Access Point")]
 fn issued_token_is_for_the_access_point(world: &mut SurfaceWorld) {
-    use base64::Engine as _;
     let token = world
         .caller_response
         .as_ref()
         .and_then(|response| response.body["access_token"].as_str())
-        .expect("a token was issued")
-        .to_string();
-    let payload = token
-        .split('.')
-        .nth(1)
-        .expect("a compact JWT");
-    let claims: Value = serde_json::from_slice(
-        &base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(payload)
-            .expect("base64url"),
-    )
-    .expect("JSON claims");
+        .expect("a token was issued");
+    let claims = crate::steps::sts::token_claims(token);
     assert_eq!(claims["aud"], access_point_resource(world), "{claims}");
     assert_eq!(claims["iss"], mcp_issuer(), "{claims}");
 }
@@ -463,5 +452,30 @@ fn surface_routing_settings_name_no_mcp_issuer(world: &mut SurfaceWorld) {
         body.get("mcp_issuer")
             .is_some_and(Value::is_null),
         "surface routing settings: {body}"
+    );
+}
+
+#[then(
+    expr = "MCP server {string} received the forwarded request with a VP proving the Agent DID of agent {string}'s token subject"
+)]
+fn mcp_server_received_a_vp_for_the_agents_token_subject(
+    world: &mut SurfaceWorld,
+    server_name: String,
+    agent: String,
+) {
+    let token = world
+        .sts_issued_tokens
+        .get(&agent)
+        .expect("the agent must have been issued a token");
+    let subject = crate::steps::sts::token_claims(token)["sub"]
+        .as_str()
+        .expect("the issued token names a subject")
+        .to_string();
+    let context = format!("MCP server '{server_name}'");
+    let request = crate::steps::then::get_mcp_request_for_actor(world, &server_name);
+    crate::steps::then::assert_binding_vp_identifies(
+        &crate::steps::then::get_mcp_binding_extension(request, &context),
+        &context,
+        &[("credential_type", "jwt_claim"), ("claim", "sub"), ("value", &subject)],
     );
 }

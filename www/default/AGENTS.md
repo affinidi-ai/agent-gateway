@@ -757,8 +757,11 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
   notice names none. An error-level dependency blocks
   Save unless a Caller Context method is API Key or API Key Provider, with the gateway's own
   message (`INBOUND_API_KEY_NEEDS_API_KEY_CALLER`). An inbound From JWT Claims blocks Save unless
-  a Caller Context method is JWT Bearer, with the dashboard's own message
-  (`INBOUND_JWT_CLAIM_NEEDS_JWT_CALLER`); on the protected or external Identity every method
+  a Caller Context method is JWT Bearer or the surface has a Gateway Tokens (STS/WAG) element,
+  with the dashboard's own message (`INBOUND_JWT_CLAIM_NEEDS_JWT_CALLER`). Beside Gateway Tokens
+  the claim field shows `identity-panel-gateway-tokens-claim-hint`: the MCP issuer's tokens name
+  the caller in `sub`, one value per WAG agent or per user an STS client acts for, with **Use
+  sub** (`identity-panel-gateway-tokens-use-sub-button`) while the claim is anything else; on the protected or external Identity every method
   must be JWT Bearer, and on a Transit Point that Transit Point's own caller authentication
   (`TRANSIT_POINT_JWT_CLAIM_NEEDS_JWT_CALLER`). Callers of the other methods get no identity. `incompleteReason(config, node?)` receives the node so a rule can tell the slots
   apart. Rules only the gateway enforces (an MCP `proxy://` target, `mcp_http.authorization`)

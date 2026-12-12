@@ -388,7 +388,9 @@ issuer never share a subject. It carries the grant's own `iss` and `sub` in `wor
 `workload_issuer_id` in place of `connection_id`: an MCP Access Point accepts the token only
 while that workload issuer exists and its tenant may reach the Access Point, as for an STS
 client's token (see [Tenant check of STS tokens](SOURCE_AUTH.md#tenant-check-of-sts-tokens)).
-It has no `client_id` and no `act`. Its lifetime is the STS default (300 seconds), capped by the
+It has no `client_id` and no `act`. An MCP Access Point whose inbound identity is `from_jwt_claim`
+with `claim: "sub"` gives each agent a DID of its own from that subject (see
+[`from_jwt_claim`](SOURCE_AUTH.md#from_jwt_claim)). Its lifetime is the STS default (300 seconds), capped by the
 workload issuer's `max_ttl_secs` and the STS maximum, and is not cut to the grant's `exp`: a
 grant may live 45 seconds and its agent still needs a usable token. No refresh token is issued.
 

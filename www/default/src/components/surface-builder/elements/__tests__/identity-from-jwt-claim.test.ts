@@ -47,6 +47,17 @@ describe('identity From JWT Claims — Save rules', () => {
     ).toEqual([]);
   });
 
+  it('passes on the inbound Identity beside Gateway Tokens, whose tokens verify every caller', () => {
+    const tokens = {
+      id: 'gateway-tokens',
+      type: 'gateway-tokens',
+      label: '',
+      configured: true,
+      config: { resource: 'https://gw.example/api', scopes: [] },
+    } as CanvasNode;
+    expect(saveErrors([accessPoint, tokens, inbound], inbound)).toEqual([]);
+  });
+
   it('is an error on the inbound Identity when no Caller Context method is JWT Bearer', () => {
     expect(saveErrors([accessPoint, callerAuth('api_key'), inbound], inbound)).toEqual([
       INBOUND_JWT_CLAIM_NEEDS_JWT_CALLER,

@@ -198,7 +198,9 @@ _Surface Builder_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#surface-bui
 The Surface Builder's inbound Identity **From API Key** shows no key picker, since each caller is
 identified by the API key it presents, and blocks Save unless a Caller Context method is API Key
 or API Key Provider. An inbound **From JWT Claims** blocks Save unless a Caller Context method is
-JWT Bearer; on the protected or external Identity it needs every method to be JWT Bearer, and on a
+JWT Bearer or the surface has **Gateway Tokens (STS/WAG)**, whose tokens name the caller in `sub`
+(the panel then offers **Use sub**, so each WAG agent or STS user gets a DID of its own); on the
+protected or external Identity it needs every method to be JWT Bearer, and on a
 Transit Point that Transit Point's own caller authentication to be JWT Bearer. Callers of the
 other methods get no identity. The protected and external Identities'
 key picker lists only the surface's own active keys. See _Surface Builder_ in

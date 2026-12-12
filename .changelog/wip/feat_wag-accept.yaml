@@ -63,6 +63,17 @@ changes:
         gateway started with, or null while sts.mcp_issuer is unset, so the
         dashboard can tell an operator that an Access Point taking its tokens
         answers 503 until it is set.
+    - timestamp: '2026-12-12T17:00:00Z'
+      title: Give each WAG agent its own DID with From JWT Claims and Gateway Tokens
+      description: >-
+        A surface protected by the gateway's MCP issuer (mcp_http.authorization,
+        the Gateway Tokens element) can now take its inbound identity
+        from_jwt_claim from the resource token, which a save refused before as
+        needing a JWT Bearer caller method. With claim sub, each agent of a
+        workload issuer, or each user an STS client acts for, gets a stable DID
+        of its own, which the Target is told in x-caller-did. The Surface
+        Builder allows it beside Gateway Tokens and offers to set the claim to
+        sub.
   changed:
     - timestamp: '2026-12-12T14:00:00Z'
       title: Remove an MCP Access Point's resource authorization with a surface PUT

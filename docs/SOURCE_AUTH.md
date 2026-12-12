@@ -1707,7 +1707,7 @@ slot on the surface, and a Transit Point may override it for its own outbound le
 | `from_api_key` | On the other slots, a stored API key named by `api_key_id`. On the inbound slot, the API key the caller presents; see [below](#from_api_key-on-the-inbound-slot). On a Transit Point without `api_key_id`, the API key the Transit Point's caller presents; see [Transit Point identity from its caller](#transit-point-identity-from-its-caller). | `unverified`, except an API Key Provider key the caller presents, on the inbound slot or a Transit Point: `source_auth` |
 | `from_mtls` | A stored certificate named by `certificate_id`. On a Transit Point without `certificate_id`, the client certificate the Transit Point's caller presented; see [Transit Point identity from its caller](#transit-point-identity-from-its-caller). | `unverified`, except a Transit Point caller's client certificate: `source_auth` |
 | `static` | A fixed `did`, for test fixtures and stub agents | `unverified` |
-| `from_jwt_claim` | A claim on a JWT already verified by source auth: the Access Point's, or on a Transit Point's own identity, the Transit Point's; see [Transit Point identity from its caller](#transit-point-identity-from-its-caller) | `source_auth` |
+| `from_jwt_claim` | A claim on a JWT already verified by source auth: the Access Point's, including the resource token of its `mcp_http.authorization`, or on a Transit Point's own identity, the Transit Point's; see [Transit Point identity from its caller](#transit-point-identity-from-its-caller) | `source_auth` |
 
 `from_jwt_claim`, inbound `from_api_key`, and a Transit Point's `from_api_key` without
 `api_key_id` or `from_mtls` without `certificate_id` are request-bound. The other modes read a stored
@@ -2658,7 +2658,12 @@ the entire surface, so neither its Access Point nor its Transit Points are serve
 ### `from_jwt_claim`
 
 Requires a `jwt_bearer` source auth method on the same surface, so the token is cryptographically
-verified before the DID is derived. On a direct or fabric-routed Access Point, a caller whose
+verified before the DID is derived. On the inbound slot of an MCP Access Point,
+`mcp_http.authorization` does instead: the resource token the gateway's MCP issuer issued is the
+verified JWT read. Such a token names its caller in `sub`, one value per agent of a workload
+issuer (see [Workload Authorization Grants](STS.md#workload-authorization-grants)) or per user an
+STS client acts for, so `claim: "sub"` gives each of them a DID of its own. The protected and
+external slots still need `jwt_bearer` as the only method. On a direct or fabric-routed Access Point, a caller whose
 credential is missing or invalid, for any method, is refused with `401` before the target is
 called; a caller verified by another method, such as an API key, is served with no identity (see
 [Several methods on one Access Point](#several-methods-on-one-access-point)). A token caller's

@@ -2863,7 +2863,7 @@ fn mcp_response_has_raw_identity(world: &mut SurfaceWorld) {
     );
 }
 
-fn get_mcp_binding_extension(
+pub(crate) fn get_mcp_binding_extension(
     request: &crate::bdd_support::mock_server::ReceivedRequest,
     context: &str,
 ) -> serde_json::Value {
@@ -2939,7 +2939,7 @@ pub(crate) fn get_holder_did_from_vp(vp: &serde_json::Value) -> String {
         .unwrap_or_else(|| panic!("identity-binding VP should contain holder DID, got: {}", decoded))
 }
 
-fn get_did_from_mcp_binding_request(
+pub(crate) fn get_did_from_mcp_binding_request(
     request: &crate::bdd_support::mock_server::ReceivedRequest,
     context: &str,
 ) -> String {
@@ -3289,7 +3289,7 @@ fn assert_managed_agent_vp_identifies(
     assert_binding_vp_identifies(&get_a2a_binding_extension(request, &context), &context, expected);
 }
 
-fn assert_binding_vp_identifies(
+pub(crate) fn assert_binding_vp_identifies(
     binding: &serde_json::Value,
     context: &str,
     expected: &[(&str, &str)],
