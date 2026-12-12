@@ -1290,7 +1290,9 @@ pub async fn delete_connection(
 fn operator_message(error: &crate::vta::VtaError) -> String {
     use crate::vta::VtaError as E;
     match error {
-        E::Http { .. } | E::MlDsa87SignInRefused { .. } | E::Transport(_) | E::Protocol(_) => error.to_string(),
+        E::Http { .. } | E::MlDsa87SignInRefused { .. } | E::Transport(_) | E::Protocol(_) | E::KeyNotFound(_) => {
+            error.to_string()
+        }
         E::Signing(_) | E::Config(_) | E::QuotaExceeded(_) => error.log_detail().to_string(),
     }
 }

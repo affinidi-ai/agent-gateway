@@ -13,6 +13,7 @@
 //! never sees the private key.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -38,6 +39,10 @@ pub(crate) const TASK_KEYS_SIGN_JWS_ML_DSA_87: &str = "https://trusttasks.org/sp
 /// trust agent that does not serve it.
 const TASKS_KEYS_SHOW: [&str; 2] =
     ["https://trusttasks.org/spec/keys/show/0.3", "https://trusttasks.org/spec/keys/show/0.1"];
+
+/// How long a signing key the trust agent does not hold is taken as missing
+/// before it is asked for again.
+const KEY_NOT_FOUND_RETRY: Duration = Duration::from_secs(60);
 
 /// The public half of a token-signing key, read from the multibase public key
 /// the trust agent records: Ed25519 (`EdDSA`) or ML-DSA-87 (`ML-DSA-87`, RFC
@@ -122,8 +127,10 @@ impl TokenKey {
 
 /// The issuer DID tokens signed by `key_id` claim. An Ed25519 key claims its
 /// own `did:key`. An ML-DSA-87 `did:key` is about 3.5 KB, too long for a token,
-/// so an ML-DSA-87 key must be a `did:webvh` verification method
-/// (`{did}#key-N`, the id the trust agent gives such a key) and claims that DID.
+/// so an ML-DSA-87 key named here must be a `did:webvh` verification method
+/// (`{did}#key-N`, the id the trust agent gives such a key) and claims that
+/// DID; one named by its record goes through
+/// [`VtaCredentialAuthority::context_signer`] instead.
 fn token_issuer_did(
     key_id: &str,
     public_key_mb: &str,
@@ -155,28 +162,51 @@ struct SignJwsResult {
     key_id: String,
 }
 
-/// The `keys/show` result body (public fields only). `key` is **not** optional:
+/// The `keys/show` result body (public fields only). `key` must be present:
 /// a required field makes the client reject the VTA's `#response` envelope on a
 /// flat parse and fall through to unwrap its `payload` (where the record is),
-/// rather than quietly matching the envelope with `key = None`.
+/// rather than quietly matching the envelope with `key = None`. A present
+/// `null` is the trust agent saying it holds no such key.
 #[derive(Debug, Deserialize)]
 struct KeyShowResult {
-    key: KeyPublic,
+    #[serde(deserialize_with = "Option::deserialize")]
+    key: Option<KeyPublic>,
 }
 
 #[derive(Debug, Deserialize)]
 struct KeyPublic {
     #[serde(rename = "publicKey", alias = "public_key")]
     public_key: String,
+    #[serde(default, rename = "contextId", alias = "context_id")]
+    context_id: Option<String>,
+}
+
+/// The record of `key_id` from the trust agent; [`VtaError::KeyNotFound`]
+/// when it holds none.
+async fn show_key(
+    client: &VtaRestClient,
+    key_id: &str,
+) -> Result<KeyPublic, VtaError> {
+    let result: KeyShowResult = client
+        .dispatch_newest(&TASKS_KEYS_SHOW, json!({ "keyId": key_id }))
+        .await?;
+    result
+        .key
+        .ok_or_else(|| VtaError::KeyNotFound(key_id.to_string()))
+}
+
+/// The key that signs the gateway's tokens as they name it: its multibase
+/// public key, the `kid` they carry and the `iss` they claim.
+#[derive(Debug, Clone)]
+struct TokenSigner {
+    public_key: String,
+    kid: String,
+    issuer: String,
 }
 
 /// [`CredentialAuthority`] backed by a VTA.
 pub struct VtaCredentialAuthority {
     client: Arc<VtaRestClient>,
-    /// The `iss` the tokens claim, derived from the signing key (see
-    /// [`Self::issuer_did`]). Cached once resolved: a key's public half cannot
-    /// change.
-    issuer_did_cache: RwLock<Option<String>>,
     /// The pinned VTA key record id that signs the gateway's tokens. The
     /// gateway names the key; the VTA holds it.
     signing_key_id: String,
@@ -199,10 +229,12 @@ pub struct VtaCredentialAuthority {
     /// publishing it (`/oauth2/jwks.json`) is not a per-call VTA hop — and so
     /// **verification stays a local public-key operation**.
     jwks_cache: RwLock<Option<Value>>,
-    /// The signing key's public key read from the agent, so each returned
-    /// token is verified locally without asking again. Checked by
-    /// [`Self::token_key`] wherever it is read.
-    public_key_cache: RwLock<Option<String>>,
+    /// The signing key's public key, `kid` and `iss`, so each returned token is
+    /// verified locally without asking again. Cached once resolved: a key's
+    /// public half cannot change.
+    signer_cache: RwLock<Option<TokenSigner>>,
+    /// When the trust agent last answered that it holds no signing key.
+    key_missing_at: RwLock<Option<Instant>>,
     /// Optional, bounded, non-blocking audit sink for signing events.
     audit: Option<VtaAuditSink>,
     /// Caps how many signatures may be minted per window.
@@ -217,14 +249,14 @@ impl VtaCredentialAuthority {
     ) -> Self {
         Self {
             client,
-            issuer_did_cache: RwLock::new(None),
             signing_key_id,
             retiring_keys: Vec::new(),
             signing_key_public: None,
             carried_over_jwks: Vec::new(),
             carried_over_did: None,
             jwks_cache: RwLock::new(None),
-            public_key_cache: RwLock::new(None),
+            signer_cache: RwLock::new(None),
+            key_missing_at: RwLock::new(None),
             audit,
             quota: SignQuota::new(0, 0),
         }
@@ -290,37 +322,105 @@ impl VtaCredentialAuthority {
         TokenKey::from_multibase(public_key_mb)
     }
 
-    /// The signing key's multibase public key (`z6Mk…` for Ed25519): the
+    /// The signing key as tokens name it. Its public key is the
     /// operator-supplied value when present, else from the VTA via
-    /// `keys/show`. Checked by [`Self::token_key`] and
+    /// `keys/show`, and is checked by [`Self::token_key`] and
     /// [`Self::check_published_method`] before anything signs with it.
-    async fn signing_key_public_multibase(&self) -> Result<String, VtaError> {
+    async fn signer(&self) -> Result<TokenSigner, VtaError> {
         if let Some(cached) = self
-            .public_key_cache
+            .signer_cache
             .read()
             .await
             .clone()
         {
             return Ok(cached);
         }
+        let mut shown = None;
         let public_key = match &self.signing_key_public {
             Some(public_key) => public_key.clone(),
-            None => {
-                let result: KeyShowResult = self
-                    .client
-                    .dispatch_newest(&TASKS_KEYS_SHOW, json!({ "keyId": self.signing_key_id }))
-                    .await?;
-                result.key.public_key
-            }
+            None => shown
+                .insert(
+                    self.show_signing_key()
+                        .await?,
+                )
+                .public_key
+                .clone(),
         };
-        self.token_key(&public_key)?;
+        let key = self.token_key(&public_key)?;
         self.check_published_method(&public_key)
             .await?;
+        let signer = if matches!(key, TokenKey::MlDsa87(_))
+            && !self
+                .signing_key_id
+                .starts_with("did:webvh:")
+        {
+            let shown = match shown {
+                Some(shown) => shown,
+                None => {
+                    self.show_signing_key()
+                        .await?
+                }
+            };
+            self.context_signer(shown.context_id.as_deref(), public_key)
+                .await?
+        } else {
+            TokenSigner {
+                issuer: token_issuer_did(&self.signing_key_id, &public_key)?,
+                kid: self.signing_key_id.clone(),
+                public_key,
+            }
+        };
         *self
-            .public_key_cache
+            .signer_cache
             .write()
-            .await = Some(public_key.clone());
-        Ok(public_key)
+            .await = Some(signer.clone());
+        Ok(signer)
+    }
+
+    /// The signing key's record. A key the trust agent does not hold stays
+    /// missing for [`KEY_NOT_FOUND_RETRY`] rather than being asked for again
+    /// on every request.
+    async fn show_signing_key(&self) -> Result<KeyPublic, VtaError> {
+        if self
+            .key_missing_at
+            .read()
+            .await
+            .is_some_and(|at| at.elapsed() < KEY_NOT_FOUND_RETRY)
+        {
+            return Err(VtaError::KeyNotFound(self.signing_key_id.clone()));
+        }
+        let shown = show_key(&self.client, &self.signing_key_id).await;
+        if matches!(shown, Err(VtaError::KeyNotFound(_))) {
+            *self
+                .key_missing_at
+                .write()
+                .await = Some(Instant::now());
+        }
+        shown
+    }
+
+    /// An ML-DSA-87 key named by its record signs as the `did:webvh` of its
+    /// context, under the assertion method of it that publishes the key, as
+    /// the context signs credentials. Fails closed when there is none.
+    async fn context_signer(
+        &self,
+        context_id: Option<&str>,
+        public_key: String,
+    ) -> Result<TokenSigner, VtaError> {
+        let refused = |why: &str| {
+            VtaError::Config(format!(
+                "ML-DSA-87 signing key `{}` {why}, so tokens it signs would have no did:webvh issuer and kid",
+                self.signing_key_id
+            ))
+        };
+        let context_id = context_id.ok_or_else(|| refused("is in no context"))?;
+        let did = crate::vta::context_did::context_webvh(&self.client, context_id)
+            .await?
+            .ok_or_else(|| refused("is in a context with no did:webvh"))?;
+        let document = crate::vta::context_did::verified_document(&self.client, &did).await?;
+        let kid = crate::vta::context_did::assertion_method_carrying(&document, &did, &public_key)
+            .ok_or_else(|| refused("is not an assertion method of its context's did:webvh"))?;
+        Ok(TokenSigner { public_key, kid, issuer: did })
     }
 
     /// A signing key named as a `did:webvh` verification method must be the
@@ -364,12 +464,9 @@ impl VtaCredentialAuthority {
                 .token_key(public_key)?
                 .jwk(key_id));
         }
-        let result: KeyShowResult = self
-            .client
-            .dispatch_newest(&TASKS_KEYS_SHOW, json!({ "keyId": key_id }))
-            .await?;
+        let key = show_key(&self.client, key_id).await?;
         Ok(self
-            .token_key(&result.key.public_key)?
+            .token_key(&key.public_key)?
             .jwk(key_id))
     }
 
@@ -392,17 +489,15 @@ impl VtaCredentialAuthority {
         // asked to sign, so the limit bounds signatures rather than merely
         // reporting on them.
         self.quota.claim()?;
-        let public_key = self
-            .signing_key_public_multibase()
-            .await?;
+        let signer = self.signer().await?;
         let request = json!({
             "keyId": self.signing_key_id,
-            "header": { "typ": typ, "kid": self.signing_key_id },
+            "header": { "typ": typ, "kid": signer.kid },
             "payload": claims,
         });
         let response: SignJwsResult = self
             .client
-            .dispatch_signed(sign_jws_task(&public_key)?, request)
+            .dispatch_signed(sign_jws_task(&signer.public_key)?, request)
             .await?;
         verify_returned_token(
             &ReturnedToken {
@@ -411,10 +506,10 @@ impl VtaCredentialAuthority {
                 alg: &response.alg,
             },
             &self.signing_key_id,
-            &self.signing_key_id,
+            &signer.kid,
             typ,
             claims,
-            &public_key,
+            &signer.public_key,
         )?;
         if let Some(audit) = &self.audit {
             let subject = claims
@@ -583,25 +678,9 @@ impl CredentialAuthority for VtaCredentialAuthority {
     /// point it at another key. It is also unique to the key, so two gateways
     /// sharing a VTA never claim the same issuer. For an ML-DSA-87 key, the
     /// `did:webvh` whose verification method the key is (see
-    /// [`token_issuer_did`]).
+    /// [`token_issuer_did`]) or, named by its record, of its context.
     async fn issuer_did(&self) -> Result<String> {
-        if let Some(did) = self
-            .issuer_did_cache
-            .read()
-            .await
-            .clone()
-        {
-            return Ok(did);
-        }
-        let public_key = self
-            .signing_key_public_multibase()
-            .await?;
-        let did = token_issuer_did(&self.signing_key_id, &public_key)?;
-        *self
-            .issuer_did_cache
-            .write()
-            .await = Some(did.clone());
-        Ok(did)
+        Ok(self.signer().await?.issuer)
     }
 
     async fn issuer_jwks(&self) -> Result<Value> {
@@ -625,12 +704,10 @@ impl CredentialAuthority for VtaCredentialAuthority {
         }
 
         let mut keys: Vec<Value> = Vec::with_capacity(1 + self.retiring_keys.len() + self.carried_over_jwks.len());
-        let public_key = self
-            .signing_key_public_multibase()
-            .await?;
+        let signer = self.signer().await?;
         keys.push(
-            self.token_key(&public_key)?
-                .jwk(&self.signing_key_id),
+            self.token_key(&signer.public_key)?
+                .jwk(&signer.kid),
         );
         for (key_id, public_key) in &self.retiring_keys {
             // A retiring key that cannot be resolved must not take the whole
@@ -838,6 +915,9 @@ mod live_tests {
             let mut prefixed = vec![0xed_u8, 0x01];
             prefixed.extend_from_slice(&pub_bytes);
             let mb = multibase::encode(multibase::Base::Base58Btc, &prefixed);
+            if body["payload"]["keyId"] == MISSING_KEY {
+                return Json(json!({ "key": null }));
+            }
             return Json(json!({ "key": { "keyId": body["payload"]["keyId"], "publicKey": mb } }));
         }
         if type_uri.contains("keys/sign-jws") {
@@ -896,6 +976,9 @@ mod live_tests {
         }
         Json(json!({ "error": "unexpected task" }))
     }
+
+    /// A key id the mock answers `keys/show` for as `vta-service` answers one it does not hold.
+    const MISSING_KEY: &str = "missing-key";
 
     async fn spawn(signing: Arc<SigningKey>) -> (String, MockVta) {
         let vta = MockVta {
@@ -1230,6 +1313,46 @@ mod live_tests {
             .await
             .expect("cached jwks");
         assert_eq!(jwks, jwks_again);
+    }
+
+    /// A signing key the trust agent does not hold is reported as missing, not
+    /// as a transport fault, and is not asked for again on every request.
+    #[tokio::test]
+    async fn a_signing_key_the_agent_does_not_hold_is_not_found_and_not_asked_again() {
+        let signing = Arc::new(SigningKey::from_bytes(&[15u8; 32]));
+        let (base, vta) = spawn(signing).await;
+        let auth = authority(&base, MISSING_KEY);
+        for _ in 0..3 {
+            let issuer = auth
+                .issuer_did()
+                .await
+                .expect_err("no key, no issuer");
+            assert!(
+                matches!(issuer.downcast_ref::<VtaError>(), Some(VtaError::KeyNotFound(id)) if id == MISSING_KEY),
+                "{issuer:#}"
+            );
+            let jwks = auth
+                .issuer_jwks()
+                .await
+                .expect_err("no key, no key set");
+            assert!(matches!(jwks.downcast_ref::<VtaError>(), Some(VtaError::KeyNotFound(_))), "{jwks:#}");
+            assert!(
+                !jwks
+                    .to_string()
+                    .contains("transport"),
+                "{jwks:#}"
+            );
+        }
+        assert_eq!(
+            vta.show_calls
+                .load(Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            vta.sign_calls
+                .load(Ordering::SeqCst),
+            0
+        );
     }
 
     /// The claimed issuer is the `did:key` of the signing key: resolving it
@@ -1928,6 +2051,113 @@ mod ml_dsa_87_tests {
                         .contains("misconfigured"),
                     "{error:#}"
                 );
+            }
+            assert!(
+                vta.state
+                    .lock()
+                    .unwrap()
+                    .jws_key_ids
+                    .is_empty(),
+                "nothing was signed"
+            );
+        }
+    }
+
+    fn jose_kid(jws: &str) -> Value {
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(jws.split('.').next().unwrap())
+            .unwrap();
+        serde_json::from_slice::<Value>(&header).unwrap()["kid"].clone()
+    }
+
+    /// An ML-DSA-87 key named by its record, as the gateway provisions a
+    /// context's key, signs as its context's `did:webvh` under the method that
+    /// publishes its public key.
+    #[tokio::test]
+    async fn test_an_ml_dsa_87_key_named_by_its_record_signs_as_its_context_did() {
+        use crate::identity::authority::CredentialAuthority;
+        use crate::vta::control_key::ControlKey;
+
+        let vta = MockMlDsa87ContextVta::with_did("gw/orders", "orders-issuer-mldsa87").await;
+        let url = vta.spawn().await;
+        let method = vta.verification_method();
+        let authority = VtaCredentialAuthority::new(
+            vta.client(&url, ControlKey::from_seed([1u8; 32])),
+            "orders-issuer-mldsa87".to_string(),
+            None,
+        );
+        assert_eq!(
+            authority
+                .issuer_did()
+                .await
+                .expect("an issuer"),
+            vta.did()
+        );
+        let jwks = authority
+            .issuer_jwks_of(&vta.did())
+            .await
+            .expect("a key set");
+        assert_eq!(
+            jwks["keys"]
+                .as_array()
+                .map(Vec::len),
+            Some(1),
+            "{jwks}"
+        );
+        assert_eq!(jwks["keys"][0]["alg"], "ML-DSA-87");
+        assert_eq!(jwks["keys"][0]["kid"], json!(method));
+        let token = authority
+            .sign_token(&json!({ "sub": "a" }))
+            .await
+            .expect("signed");
+        assert_eq!(jose_kid(&token), json!(method));
+        assert_eq!(
+            vta.state
+                .lock()
+                .unwrap()
+                .jws_key_ids,
+            ["orders-issuer-mldsa87"]
+        );
+    }
+
+    /// An ML-DSA-87 key named by its record signs nothing when its context has
+    /// no `did:webvh`, or one that does not publish the key.
+    #[tokio::test]
+    async fn test_an_ml_dsa_87_key_its_context_did_does_not_publish_signs_nothing() {
+        use crate::identity::authority::CredentialAuthority;
+        use crate::vta::control_key::ControlKey;
+
+        let other = multibase_of(&key(22).1);
+        let agents = [
+            MockMlDsa87ContextVta::with_document("gw/orders", "orders-issuer-mldsa87", |_| {
+                crate::vta::context_did::ml_dsa_87_context_document(&other)
+            })
+            .await,
+            MockMlDsa87ContextVta::empty("gw/orders", "orders-issuer-mldsa87"),
+        ];
+        for vta in agents {
+            let url = vta.spawn().await;
+            let authority = VtaCredentialAuthority::new(
+                vta.client(&url, ControlKey::from_seed([1u8; 32])),
+                "orders-issuer-mldsa87".to_string(),
+                None,
+            );
+            for refused in [
+                authority
+                    .issuer_did()
+                    .await
+                    .map(|_| ()),
+                authority
+                    .issuer_jwks()
+                    .await
+                    .map(|_| ()),
+                authority
+                    .sign_token(&json!({ "sub": "a" }))
+                    .await
+                    .map(|_| ()),
+            ] {
+                let error = refused.expect_err("no published method, no token");
+                assert!(matches!(error.downcast_ref::<VtaError>(), Some(VtaError::Config(_))), "{error:#}");
             }
             assert!(
                 vta.state

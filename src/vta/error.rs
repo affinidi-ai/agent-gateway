@@ -21,6 +21,8 @@ pub enum VtaError {
     Protocol(String),
     /// The connector is misconfigured (missing coordinates, bad DID, etc.).
     Config(String),
+    /// The VTA holds no key under the id the gateway names. The id is for logs.
+    KeyNotFound(String),
     /// The signing quota for the current window is exhausted. The
     /// detail names the limit and a retry hint; it carries no secrets.
     QuotaExceeded(String),
@@ -54,6 +56,8 @@ impl fmt::Display for VtaError {
             },
             Self::Protocol(_) => write!(f, "VTA response was not understood"),
             Self::Config(_) => write!(f, "VTA connector is misconfigured"),
+            // The id is the gateway's own configuration, not a VTA internal.
+            Self::KeyNotFound(key_id) => write!(f, "VTA holds no key `{key_id}`"),
             // Safe to surface: the detail is a limit and a retry hint, built by
             // the gateway from its own configuration — no VTA internals.
             Self::QuotaExceeded(detail) => write!(f, "VTA signing quota exceeded: {detail}"),
@@ -74,7 +78,12 @@ impl VtaError {
     /// carry their own redacted `Debug`).
     pub fn log_detail(&self) -> &str {
         match self {
-            Self::Signing(d) | Self::Transport(d) | Self::Protocol(d) | Self::Config(d) | Self::QuotaExceeded(d) => d,
+            Self::Signing(d)
+            | Self::Transport(d)
+            | Self::Protocol(d)
+            | Self::Config(d)
+            | Self::KeyNotFound(d)
+            | Self::QuotaExceeded(d) => d,
             Self::Http { body, .. } | Self::MlDsa87SignInRefused { body, .. } => body,
         }
     }

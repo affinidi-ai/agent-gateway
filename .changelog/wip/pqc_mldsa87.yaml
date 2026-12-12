@@ -214,6 +214,15 @@ changes:
         algorithm refused them. It now lists only #key-3 there; Ed25519 stays under
         authentication, and the startup repair no longer adds #key-2 back. The algorithm is
         fixed when the identity is created: a gateway set to the other one refuses to start.
+    - timestamp: '2026-12-12T12:00:00Z'
+      title: Sign STS tokens with an ML-DSA-87 context key named by its trust agent record
+      description: >-
+        An ML-DSA-87 signing key named by the record the gateway provisions for a context
+        refused to sign, and naming it by its did:webvh method failed because the trust agent
+        holds no key under that id. A key named by its record now signs as its context's
+        did:webvh, with the method publishing its public key as kid, and signs nothing when
+        that DID publishes no such method. A key the trust agent does not hold is reported as
+        not found instead of a transport error, and is asked for again at most once a minute.
   removed: []
   security:
     - timestamp: '2026-12-10T22:00:00Z'

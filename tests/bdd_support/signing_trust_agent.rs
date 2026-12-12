@@ -432,7 +432,7 @@ async fn trust_tasks(
     if task.contains("contexts/get") {
         return answer(json!({ "id": agent.context_id, "did": agent.context_did() }));
     }
-    if let Some((key, _)) = agent.ml_dsa_context()
+    if let Some(key) = &agent.ml_dsa_token_key
         && task.contains("dids/list")
     {
         return answer(json!({ "dids": [{ "did": key.did, "contextId": agent.context_id }] }));
@@ -518,6 +518,14 @@ impl SigningTrustAgent {
     /// names that key.
     pub async fn start_with_ml_dsa_87_token_key(context_id: &str) -> Self {
         let key = MlDsaTokenKey::published(context_id, None).await;
+        Self::spawn(context_id, &format!("{context_id}-ed25519"), Some(key)).await
+    }
+
+    /// [`Self::start_with_ml_dsa_87_token_key`], but holding the key under a
+    /// record name, as the gateway provisions a context's key.
+    pub async fn start_with_ml_dsa_87_token_key_by_record(context_id: &str) -> Self {
+        let mut key = MlDsaTokenKey::published(context_id, None).await;
+        key.key_id = format!("{context_id}-issuer-mldsa87");
         Self::spawn(context_id, &format!("{context_id}-ed25519"), Some(key)).await
     }
 
@@ -643,6 +651,17 @@ impl SigningTrustAgent {
             .ml_dsa_token_key
             .as_ref()
             .map_or(&self.agent.key_id, |key| &key.key_id)
+    }
+
+    /// The `did:webvh` that publishes the ML-DSA-87 token key, and its method
+    /// that does.
+    pub fn ml_dsa_87_method(&self) -> (String, String) {
+        let key = self
+            .agent
+            .ml_dsa_token_key
+            .as_ref()
+            .expect("the agent holds an ML-DSA-87 token key");
+        (key.did.clone(), format!("{}#key-0", key.did))
     }
 
     /// The raw public key of the ML-DSA-87 token key.

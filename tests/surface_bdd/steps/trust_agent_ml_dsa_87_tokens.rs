@@ -56,6 +56,19 @@ async fn operator_has_connected_a_trust_agent_naming_its_update_key_as_the_ml_ds
     connect_signing_trust_agent(world, agent, control).await;
 }
 
+#[given(
+    expr = "the operator has connected a trust agent whose context {string} signs tokens with an ML-DSA-87 key it names by its record"
+)]
+async fn operator_has_connected_an_ml_dsa_87_trust_agent_naming_its_key_by_record(
+    world: &mut SurfaceWorld,
+    context_id: String,
+) {
+    crate::steps::when::ensure_gateway_running(world).await;
+    let agent = SigningTrustAgent::start_with_ml_dsa_87_token_key_by_record(&context_id).await;
+    let control = json!({ "control_identity": "webvh", "control_key_algorithm": "ed25519" });
+    connect_signing_trust_agent(world, agent, control).await;
+}
+
 #[given(expr = "the signature of agent {string}'s ID-JAG is forged")]
 async fn id_jag_signature_is_forged(
     world: &mut SurfaceWorld,
@@ -107,6 +120,20 @@ async fn issued_token_names_the_did_webvh(world: &mut SurfaceWorld) {
         .expect("the key is a verification method");
     assert!(did.starts_with("did:webvh:"), "{did}");
     assert_eq!(claims["iss"], json!(did), "{claims}");
+}
+
+#[then(
+    "the issued token names its context's did:webvh as its issuer and that DID's method publishing the key as its kid"
+)]
+async fn issued_token_names_the_context_did_webvh_method(world: &mut SurfaceWorld) {
+    let token = issued_token(world);
+    let (header, claims) = jwt_parts(&token);
+    let agent = agent(world);
+    let (did, method) = agent.ml_dsa_87_method();
+    assert_eq!(header["alg"], "ML-DSA-87", "{header}");
+    assert_eq!(header["kid"], json!(method), "{header}");
+    assert_eq!(claims["iss"], json!(did), "{claims}");
+    assert!(agent.signed_ml_dsa_87_jws(&token), "the trust agent's ML-DSA-87 key did not sign {token}");
 }
 
 #[then("the issued token fits in a request's headers within the gateway's 16 KiB limit")]

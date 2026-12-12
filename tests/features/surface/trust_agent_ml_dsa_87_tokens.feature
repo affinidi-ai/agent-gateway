@@ -6,7 +6,8 @@ Feature: Tokens a trust agent signs with an ML-DSA-87 key
   embedded key, and claim that did:webvh as their issuer. The gateway publishes the key as an
   ML-DSA-87 JWK and accepts its own ML-DSA-87 tokens back, but refuses one whose signature the
   key does not verify or whose header names another algorithm than the key's. A key named as a
-  did:webvh verification method signs only when that DID publishes it under that name. The gateway
+  did:webvh verification method signs only when that DID publishes it under that name; a key named
+  by its record signs as its context's did:webvh, under the method that publishes it. The gateway
   asks for its tokens through keys/sign-jws 0.3, the first version that lists ML-DSA-87, while an
   Ed25519 key keeps 0.1, and reads the key through keys/show 0.3, the first version that shows it.
 
@@ -20,6 +21,15 @@ Feature: Tokens a trust agent signs with an ML-DSA-87 key
     And the issued token is signed with ML-DSA-87 by the trust agent's key
     And the issued token names the did:webvh of the trust agent's key as its issuer
     And the issued token fits in a request's headers within the gateway's 16 KiB limit
+
+  Scenario: An ML-DSA-87 key named by its record signs as its context's did:webvh
+    Given the operator has connected a trust agent whose context "orders" signs tokens with an ML-DSA-87 key it names by its record
+    And the gateway signs through that trust agent by default
+    And the operator has a managed connection for agent "alpha" allowing audience "/reports"
+    And agent "alpha" holds an identity assertion for subject "did:example:user"
+    When agent "alpha" exchanges the identity assertion for a token scoped to audience "/reports"
+    Then the response status is 200
+    And the issued token names its context's did:webvh as its issuer and that DID's method publishing the key as its kid
 
   Scenario: The gateway asks for an ML-DSA-87 key's tokens through keys/sign-jws 0.3, the first version listing it
     Given the operator has connected, with control_key_algorithm "ed25519", a trust agent whose context "orders" signs tokens with an ML-DSA-87 key

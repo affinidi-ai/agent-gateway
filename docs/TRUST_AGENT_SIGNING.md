@@ -201,18 +201,25 @@ with and publishes an ML-DSA-87 key it names, as one with an ML-DSA-87 control k
 An ML-DSA-87 `did:key` is about 3.5 KB, so the issuer would not fit a token. An ML-DSA-87 token key
 must therefore be a verification method of a `did:webvh`, which is how the trust agent names such
 a key (`{did}#key-N`): tokens carry `kid: {did}#key-N` and `iss: {did}`, never an embedded key, and
-a key with any other id refuses to sign. Before a key named as a `did:webvh` method signs or is
-published, the gateway reads that DID's log from the trust agent, verifies it, and checks that the
-method with that id is the same key; otherwise it signs nothing with it. A trust agent also records
-the keys it mints for a DID under `#key-N` ids the document need not list (its Ed25519 update key is
-`#key-0`), so a name alone does not say which key it is.
+never a `did:key`. Before a key named as a `did:webvh` method signs or is published, the gateway
+reads that DID's log from the trust agent, verifies it, and checks that the method with that id is
+the same key; otherwise it signs nothing with it. A trust agent also records the keys it mints for a
+DID under `#key-N` ids the document need not list (its Ed25519 update key is `#key-0`), so a name
+alone does not say which key it is.
+
+An ML-DSA-87 key named by its trust agent record instead, such as the one the gateway provisions
+for a context (`…-issuer-mldsa87`, published as `{did}#mldsa87-0`), signs as its context's
+`did:webvh`: the gateway reads the key's context from `keys/show`, verifies that context's DID log,
+and uses the `assertionMethod` carrying the key's public key as `kid`, with `iss: {did}`. A context
+with no `did:webvh`, or one that publishes no such method, signs nothing. A key the trust agent does
+not hold is reported as not found, and is asked for again at most once a minute.
 
 The gateway asks for an ML-DSA-87 key's tokens through `keys/sign-jws/0.3`, the first version that
 lists `mldsa87`, so the trust agent must serve it (see [Set up](#set-up)); an Ed25519 key keeps `0.1`.
 
 A connection's **Provision a signing key** still mints an Ed25519 key, since a key created alone
-is not a method of any `did:webvh`. Name an ML-DSA-87 key the trust agent holds in a `did:webvh`
-instead, by its `key_id`, with **Rotate** (`POST /v1/vta/connections/{id}/rotate`; given its
+is not a method of any `did:webvh`. Name an ML-DSA-87 key a `did:webvh` publishes instead, by
+its method or its record `key_id`, with **Rotate** (`POST /v1/vta/connections/{id}/rotate`; given its
 `public_key`, the trust agent first signs with the key under it) or in a `signing` block.
 
 `/oauth2/jwks.json` publishes the key as an `AKP` JWK (`kty`, `alg: ML-DSA-87`, `pub`). The
