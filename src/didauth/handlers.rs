@@ -314,6 +314,7 @@ fn verify_status(err: &DidAuthVerifyError) -> StatusCode {
         | DidAuthVerifyError::Expired
         | DidAuthVerifyError::IatOutOfRange
         | DidAuthVerifyError::BadSignature => StatusCode::UNAUTHORIZED,
+        DidAuthVerifyError::ResolverBusy => StatusCode::SERVICE_UNAVAILABLE,
         DidAuthVerifyError::ResolverError { .. }
         | DidAuthVerifyError::VerificationMethodNotFound { .. }
         | DidAuthVerifyError::UnsupportedVerificationMethod { .. } => StatusCode::BAD_GATEWAY,

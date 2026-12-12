@@ -41,6 +41,9 @@ pub enum DidAuthVerifyError {
     #[error("DID Document resolution failed for {did}: {reason}")]
     ResolverError { did: String, reason: String },
 
+    #[error("too many DID Documents are being resolved")]
+    ResolverBusy,
+
     #[error("verification method '{kid}' not found in DID Document for {did}")]
     VerificationMethodNotFound { did: String, kid: String },
 
@@ -77,6 +80,7 @@ impl DidAuthVerifyError {
             Self::AlgorithmRejected { .. } => "algorithm_rejected",
             Self::KidMismatch { .. } => "kid_mismatch",
             Self::ResolverError { .. } => "resolver_error",
+            Self::ResolverBusy => "resolver_busy",
             Self::VerificationMethodNotFound { .. } => "verification_method_not_found",
             Self::UnsupportedVerificationMethod { .. } => "unsupported_verification_method",
             Self::BadSignature => "bad_signature",
@@ -275,16 +279,105 @@ fn parse_compact_jws(jws: &str) -> Result<(JwsHeader, Vec<u8>, String, Vec<u8>),
     Ok((header, payload_bytes, signing_input, signature_bytes))
 }
 
+/// How many DID Auth answers resolve a DID at once. Without `allowed_dids` anyone can start a
+/// sign-in for a DID they choose, and each answer makes the gateway fetch that DID's document.
+const MAX_CONCURRENT_RESOLUTIONS: usize = 8;
+
+/// How long an answer waits for a free resolution slot before it is refused as busy.
+const RESOLUTION_SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long a DID that failed to resolve is refused without another fetch.
+const FAILED_RESOLUTION_MEMORY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How many failed DIDs are remembered at once. Past this, new failures are not remembered.
+const MAX_REMEMBERED_FAILURES: usize = 10_000;
+
+static RESOLUTION_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_CONCURRENT_RESOLUTIONS);
+
+static FAILED_RESOLUTIONS: std::sync::LazyLock<FailedResolutions> =
+    std::sync::LazyLock::new(|| FailedResolutions::new(FAILED_RESOLUTION_MEMORY, MAX_REMEMBERED_FAILURES));
+
+/// DIDs whose document failed to resolve, each refused without a fetch for a short while.
+struct FailedResolutions {
+    memory: std::time::Duration,
+    capacity: usize,
+    failed_at: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+}
+
+impl FailedResolutions {
+    fn new(
+        memory: std::time::Duration,
+        capacity: usize,
+    ) -> Self {
+        Self {
+            memory,
+            capacity,
+            failed_at: std::sync::Mutex::default(),
+        }
+    }
+
+    fn failed_recently(
+        &self,
+        did: &str,
+        now: std::time::Instant,
+    ) -> bool {
+        self.lock()
+            .get(did)
+            .is_some_and(|failed_at| now.duration_since(*failed_at) < self.memory)
+    }
+
+    fn remember(
+        &self,
+        did: &str,
+        now: std::time::Instant,
+    ) {
+        let mut failed_at = self.lock();
+        if failed_at.len() >= self.capacity {
+            failed_at.retain(|_, at| now.duration_since(*at) < self.memory);
+        }
+        if failed_at.len() < self.capacity || failed_at.contains_key(did) {
+            failed_at.insert(did.to_string(), now);
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, std::time::Instant>> {
+        self.failed_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// A free resolution slot, or [`DidAuthVerifyError::ResolverBusy`] when none frees up within
+/// [`RESOLUTION_SLOT_WAIT`].
+async fn resolution_slot(
+    slots: &tokio::sync::Semaphore
+) -> Result<tokio::sync::SemaphorePermit<'_>, DidAuthVerifyError> {
+    tokio::time::timeout(RESOLUTION_SLOT_WAIT, slots.acquire())
+        .await
+        .map_err(|_| DidAuthVerifyError::ResolverBusy)?
+        .map_err(|_| DidAuthVerifyError::ResolverBusy)
+}
+
 async fn resolve_did_doc_as_json(
     resolver: &Arc<DIDCacheClient>,
     did: &str,
 ) -> Result<Value, DidAuthVerifyError> {
+    if FAILED_RESOLUTIONS.failed_recently(did, std::time::Instant::now()) {
+        return Err(DidAuthVerifyError::ResolverError {
+            did: did.to_string(),
+            reason: "it failed to resolve moments ago".to_string(),
+        });
+    }
+    let _slot = resolution_slot(&RESOLUTION_SLOTS).await?;
     let result = resolver
         .resolve(did)
         .await
-        .map_err(|e| DidAuthVerifyError::ResolverError {
-            did: did.to_string(),
-            reason: e.to_string(),
+        .map_err(|e| {
+            FAILED_RESOLUTIONS.remember(did, std::time::Instant::now());
+            DidAuthVerifyError::ResolverError {
+                did: did.to_string(),
+                reason: e.to_string(),
+            }
         })?;
     serde_json::to_value(&result.doc).map_err(|e| DidAuthVerifyError::ResolverError {
         did: did.to_string(),
@@ -445,6 +538,54 @@ fn extract_p256_public_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_did_that_failed_to_resolve_is_refused_for_a_while() {
+        let failed = FailedResolutions::new(std::time::Duration::from_secs(60), 10);
+        let now = std::time::Instant::now();
+
+        failed.remember("did:web:gone.example", now);
+
+        assert!(failed.failed_recently("did:web:gone.example", now + std::time::Duration::from_secs(59)));
+        assert!(!failed.failed_recently("did:web:gone.example", now + std::time::Duration::from_secs(60)));
+        assert!(!failed.failed_recently("did:web:other.example", now));
+    }
+
+    #[test]
+    fn failures_past_the_capacity_are_not_remembered_until_older_ones_expire() {
+        let failed = FailedResolutions::new(std::time::Duration::from_secs(60), 2);
+        let now = std::time::Instant::now();
+        failed.remember("did:web:a.example", now);
+        failed.remember("did:web:b.example", now);
+
+        failed.remember("did:web:c.example", now);
+        let later = now + std::time::Duration::from_secs(61);
+        failed.remember("did:web:d.example", later);
+
+        assert!(!failed.failed_recently("did:web:c.example", now));
+        assert!(failed.failed_recently("did:web:d.example", later));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_is_refused_as_busy_while_every_resolution_slot_is_taken() {
+        let slots = tokio::sync::Semaphore::new(1);
+        let _taken = slots.acquire().await.unwrap();
+
+        let refused = resolution_slot(&slots).await;
+
+        assert!(matches!(refused, Err(DidAuthVerifyError::ResolverBusy)));
+        assert_eq!(DidAuthVerifyError::ResolverBusy.code(), "resolver_busy");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_free_resolution_slot_is_taken_at_once() {
+        let slots = tokio::sync::Semaphore::new(1);
+
+        let slot = resolution_slot(&slots).await;
+
+        assert!(slot.is_ok());
+        assert_eq!(slots.available_permits(), 0);
+    }
     use ed25519_dalek::{Signer, SigningKey};
 
     fn b64u(bytes: &[u8]) -> String {
