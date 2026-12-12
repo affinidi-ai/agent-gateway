@@ -120,6 +120,12 @@ export function scopeProblem(scope: string): string | null {
     : 'A scope is 1 to 256 printable characters without spaces, quotes or backslashes';
 }
 
+/** Why a list of scopes is not one the gateway accepts, or null. */
+export function scopeListProblem(scopes: readonly string[]): string | null {
+  if (scopes.length > MAX_SCOPES) return `List at most ${MAX_SCOPES} scopes`;
+  return scopes.map(scopeProblem).find(Boolean) ?? null;
+}
+
 /** True when the JWT Bearer method sends the token in the `Authorization` header, as `buildPayload` writes it. */
 export function readsAuthorizationHeader(config: Record<string, unknown>): boolean {
   const header = typeof config.jwt_token_header === 'string' ? config.jwt_token_header : '';
@@ -194,10 +200,7 @@ export function discoveryProblems(
       });
     }
   }
-  const scopeError =
-    setting.scopes.length > MAX_SCOPES
-      ? `List at most ${MAX_SCOPES} scopes`
-      : setting.scopes.map(scopeProblem).find(Boolean);
+  const scopeError = scopeListProblem(setting.scopes);
   if (scopeError) problems.push({ field: DISCOVERY_FIELDS.scopes, message: scopeError });
   return problems;
 }

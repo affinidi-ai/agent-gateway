@@ -1,3 +1,4 @@
+use axum::response::IntoResponse;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -183,27 +184,49 @@ impl McpIssuerProfile {
         Ok(())
     }
 
-    pub fn metadata(&self) -> Result<serde_json::Value, StsError> {
+    /// The issuer's RFC 8414 metadata. It lists the Workload Authorization
+    /// Grant profile only while `workload_grants` says grants are turned on.
+    pub fn metadata(
+        &self,
+        workload_grants: bool,
+    ) -> Result<serde_json::Value, StsError> {
         self.validate()?;
-        Ok(serde_json::json!({
+        let mut metadata = serde_json::json!({
             "issuer": self.issuer,
             "token_endpoint": format!("{}/token", self.issuer),
             "jwks_uri": format!("{}/jwks.json", self.issuer),
             "grant_types_supported": [super::types::GRANT_TYPE_TOKEN_EXCHANGE, super::types::GRANT_TYPE_JWT_BEARER],
-            "authorization_grant_profiles_supported": [super::workload_grant::WORKLOAD_GRANT_PROFILE],
             "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
             "subject_token_types_supported": [super::types::TOKEN_TYPE_JWT, super::types::TOKEN_TYPE_ID_TOKEN],
             "requested_token_types_supported": [super::types::TOKEN_TYPE_ACCESS_TOKEN, super::types::TOKEN_TYPE_JWT, super::types::TOKEN_TYPE_ID_JAG]
-        }))
+        });
+        if workload_grants {
+            metadata["authorization_grant_profiles_supported"] =
+                serde_json::json!([super::workload_grant::WORKLOAD_GRANT_PROFILE]);
+        }
+        Ok(metadata)
     }
 
-    pub fn discovery_router(&self) -> Result<axum::Router, StsError> {
-        let metadata = self.metadata()?;
+    /// Serves the metadata at its well-known path, asking `workload_grants`
+    /// on every request so turning grants on or off shows at once.
+    pub fn discovery_router(
+        &self,
+        workload_grants: fn() -> bool,
+    ) -> Result<axum::Router, StsError> {
+        self.metadata(false)?;
+        let profile = self.clone();
         Ok(axum::Router::new().route(
             &self.metadata_path()?,
             axum::routing::get(move || {
-                let metadata = metadata.clone();
-                async move { ([(axum::http::header::CACHE_CONTROL, "no-store")], axum::Json(metadata)) }
+                let metadata = profile.metadata(workload_grants());
+                async move {
+                    match metadata {
+                        Ok(metadata) => {
+                            ([(axum::http::header::CACHE_CONTROL, "no-store")], axum::Json(metadata)).into_response()
+                        }
+                        Err(error) => error.into_response(),
+                    }
+                }
             }),
         ))
     }
@@ -331,6 +354,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_grant_profile_is_advertised_only_while_grants_are_turned_on() {
+        let profile = McpIssuerProfile {
+            issuer: "https://gateway.example/api/oauth2/mcp".into(),
+        };
+        let on = profile
+            .metadata(true)
+            .unwrap();
+        assert_eq!(
+            on["authorization_grant_profiles_supported"],
+            json!([crate::sts::workload_grant::WORKLOAD_GRANT_PROFILE])
+        );
+        let off = profile
+            .metadata(false)
+            .unwrap();
+        assert!(
+            off.get("authorization_grant_profiles_supported")
+                .is_none()
+        );
+        assert_eq!(off["grant_types_supported"], on["grant_types_supported"]);
+    }
+
+    #[test]
+    fn the_shipped_example_turns_the_mcp_issuer_on_at_its_https_listener() {
+        let config = crate::config::NetworkConfig::load_from_file(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/config/examples/gateway.example.json"
+        ))
+        .expect("the shipped example config loads, its MCP issuer valid for its listeners");
+        assert_eq!(
+            config
+                .sts
+                .mcp_issuer
+                .map(|profile| profile.issuer),
+            Some("https://localhost:8443/api/oauth2/mcp".to_string())
+        );
+        assert!(
+            config
+                .sts
+                .mcp_replay
+                .is_default(),
+            "the example states the default MCP replay store"
+        );
+    }
+
+    #[test]
     fn profile_subjects_are_issuer_namespaced_and_local_redemption_is_stable() {
         let profile = McpIssuerProfile {
             issuer: "https://gateway.example/oauth2/mcp".into(),
@@ -456,7 +524,7 @@ mod tests {
                 .is_ok()
         );
         let response = profile
-            .discovery_router()
+            .discovery_router(|| true)
             .unwrap()
             .oneshot(
                 axum::http::Request::builder()

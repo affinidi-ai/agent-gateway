@@ -1726,7 +1726,7 @@ pub async fn build_port_router(
         .as_ref()
     {
         profile.validate_network(&network_config)?;
-        app = app.merge(profile.discovery_router()?);
+        app = app.merge(profile.discovery_router(crate::sts::workload_grant::grants_enabled)?);
     }
     match crate::protocols::protected_resource::metadata_path_owner(&network_config) {
         Some(prefix) => warn!(

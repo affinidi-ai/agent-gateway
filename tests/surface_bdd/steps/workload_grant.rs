@@ -13,6 +13,34 @@ const WORKLOAD_GRANT_TYP: &str = "oauth-wag+jwt";
 const WORKLOAD_GRANT_PROFILE: &str = "urn:ietf:params:oauth:grant-profile:wag";
 const MCP_TOKEN_ENDPOINT: &str = "/api/oauth2/mcp/token";
 const MCP_ISSUER_METADATA: &str = "/.well-known/oauth-authorization-server/api/oauth2/mcp";
+const GRANTS_FLAG: &str = "workload_authorization_grants";
+
+/// Turns the grants feature flag on or off: at once on a running gateway, or as soon as the
+/// admin session opens on one that has not started.
+async fn turn_grants(
+    world: &mut SurfaceWorld,
+    turned_on: bool,
+) {
+    match world.admin_client.clone() {
+        Some(admin) => admin
+            .set_feature_flags(&[(GRANTS_FLAG, turned_on)])
+            .await
+            .expect("set the workload authorization grants feature flag"),
+        None => world
+            .pending_feature_flags
+            .push((GRANTS_FLAG.to_string(), turned_on)),
+    }
+}
+
+#[given("workload authorization grants are turned on")]
+async fn grants_are_turned_on(world: &mut SurfaceWorld) {
+    turn_grants(world, true).await;
+}
+
+#[given("workload authorization grants are turned off")]
+async fn grants_are_turned_off(world: &mut SurfaceWorld) {
+    turn_grants(world, false).await;
+}
 
 /// The issuer URL of the agent platform a scenario names.
 fn platform_issuer(platform: &str) -> String {
@@ -87,7 +115,8 @@ async fn present_grant(
     resource: &str,
     client_credentials: bool,
 ) -> RecordedResponse {
-    crate::steps::when::ensure_gateway_running(world).await;
+    // Opens the admin session too, which applies feature flags chosen before the gateway started.
+    crate::steps::when::ensure_admin_session(world).await;
     let port = world
         .infra
         .as_ref()
@@ -263,7 +292,8 @@ async fn agent_lists_tools_with_issued_token(
 
 #[when("a caller reads the MCP issuer's authorization server metadata")]
 async fn client_reads_mcp_issuer_metadata(world: &mut SurfaceWorld) {
-    crate::steps::when::ensure_gateway_running(world).await;
+    // Opens the admin session too, which applies feature flags chosen before the gateway started.
+    crate::steps::when::ensure_admin_session(world).await;
     let port = world
         .infra
         .as_ref()
@@ -309,6 +339,21 @@ fn issued_token_is_for_the_access_point(world: &mut SurfaceWorld) {
     assert_eq!(claims["iss"], mcp_issuer(), "{claims}");
 }
 
+#[then("the metadata does not list the workload authorization grant profile")]
+fn metadata_does_not_list_the_profile(world: &mut SurfaceWorld) {
+    let body = &world
+        .caller_response
+        .as_ref()
+        .expect("the metadata was read")
+        .body;
+    assert!(
+        body.get("authorization_grant_profiles_supported")
+            .is_none(),
+        "{body}"
+    );
+    assert!(body["issuer"].is_string(), "the MCP issuer still answers: {body}");
+}
+
 #[then("the metadata lists the workload authorization grant profile")]
 fn metadata_lists_the_profile(world: &mut SurfaceWorld) {
     let body = &world
@@ -322,5 +367,101 @@ fn metadata_lists_the_profile(world: &mut SurfaceWorld) {
             .as_array()
             .is_some_and(|grants| grants.contains(&json!(GRANT_JWT_BEARER))),
         "{body}"
+    );
+}
+
+/// Saves the stored surface with its `mcp_http.authorization` changed by `edit`, as the Surface
+/// Builder's PUT does, and checks the save succeeded.
+async fn save_surface_resource_authorization(
+    world: &mut SurfaceWorld,
+    edit: impl FnOnce(&mut serde_json::Map<String, Value>),
+) {
+    crate::steps::when::ensure_admin_session(world).await;
+    let mut surface = crate::steps::credential_save::stored_surface(world).await;
+    let http = surface["mcp_http"]
+        .as_object_mut()
+        .expect("the stored surface protects its MCP Access Point");
+    edit(http);
+    crate::steps::credential_save::save_surface(world, &surface).await;
+    let saved = world
+        .admin_response
+        .take()
+        .expect("the admin API must answer");
+    assert_eq!(saved.status, 200, "saving the surface: {}", saved.body);
+}
+
+#[given("the operator has saved the surface without its resource authorization")]
+async fn operator_has_saved_surface_without_resource_authorization(world: &mut SurfaceWorld) {
+    save_surface_resource_authorization(world, |http| {
+        http.remove("authorization");
+    })
+    .await;
+}
+
+#[given("the operator has saved the surface with its resource authorization set to null")]
+async fn operator_has_saved_surface_with_null_resource_authorization(world: &mut SurfaceWorld) {
+    save_surface_resource_authorization(world, |http| {
+        http.insert("authorization".to_string(), Value::Null);
+    })
+    .await;
+}
+
+#[when("a caller reads the MCP Access Point's protected resource metadata")]
+async fn caller_reads_access_point_protected_resource_metadata(world: &mut SurfaceWorld) {
+    crate::steps::when::ensure_admin_session(world).await;
+    let port = world
+        .infra
+        .as_ref()
+        .expect("gateway infra must be running")
+        .gateway_port;
+    let response = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{port}/.well-known/oauth-protected-resource{}", world.surface_config.route))
+        .send()
+        .await
+        .expect("read the protected resource metadata");
+    let status = response.status().as_u16();
+    let body = response
+        .json::<Value>()
+        .await
+        .unwrap_or(Value::Null);
+    world.caller_response = Some(RecordedResponse {
+        status,
+        headers: Default::default(),
+        body,
+    });
+}
+
+#[then("the metadata names the gateway's MCP issuer as the authorization server")]
+fn metadata_names_the_mcp_issuer(world: &mut SurfaceWorld) {
+    let body = &world
+        .caller_response
+        .as_ref()
+        .expect("the metadata must have been read")
+        .body;
+    assert_eq!(body["resource"], json!(access_point_resource(world)), "{body}");
+    assert_eq!(body["authorization_servers"], json!([mcp_issuer()]), "{body}");
+}
+
+fn surface_routing_settings(world: &SurfaceWorld) -> &Value {
+    &world
+        .admin_response
+        .as_ref()
+        .expect("the surface routing settings must have been read")
+        .body
+}
+
+#[then("the surface routing settings name the gateway's MCP issuer")]
+fn surface_routing_settings_name_the_mcp_issuer(world: &mut SurfaceWorld) {
+    let body = surface_routing_settings(world);
+    assert_eq!(body["mcp_issuer"], json!(mcp_issuer()), "surface routing settings: {body}");
+}
+
+#[then("the surface routing settings name no MCP issuer")]
+fn surface_routing_settings_name_no_mcp_issuer(world: &mut SurfaceWorld) {
+    let body = surface_routing_settings(world);
+    assert!(
+        body.get("mcp_issuer")
+            .is_some_and(Value::is_null),
+        "surface routing settings: {body}"
     );
 }

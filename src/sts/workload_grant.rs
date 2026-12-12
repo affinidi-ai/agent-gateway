@@ -19,6 +19,15 @@ use crate::sts::mcp_profile::McpIssuerProfile;
 use crate::sts::types::{TokenEndpointForm, TokenExchangeResponse};
 use crate::sts::workload_issuers::{WorkloadIssuer, WorkloadIssuerStorage};
 
+/// The system feature flag that turns Workload Authorization Grants on; off
+/// unless the system settings set it.
+pub const FLAG_WORKLOAD_AUTHORIZATION_GRANTS: &str = "workload_authorization_grants";
+
+/// Whether the system settings turn Workload Authorization Grants on.
+pub fn grants_enabled() -> bool {
+    crate::storage::settings_store::system_flag_enabled(FLAG_WORKLOAD_AUTHORIZATION_GRANTS)
+}
+
 /// The JOSE `typ` of a Workload Authorization Grant.
 pub const WORKLOAD_GRANT_JWT_TYP: &str = "oauth-wag+jwt";
 
@@ -128,6 +137,8 @@ impl WorkloadGrantVerifier for DisabledWorkloadGrantVerifier {
 pub struct WorkloadGrants {
     pub issuers: Option<Arc<dyn WorkloadIssuerStorage>>,
     pub verifier: Arc<dyn WorkloadGrantVerifier>,
+    /// Whether grants are turned on, read on every request: [`grants_enabled`].
+    pub enabled: fn() -> bool,
 }
 
 impl Default for WorkloadGrants {
@@ -135,6 +146,7 @@ impl Default for WorkloadGrants {
         Self {
             issuers: None,
             verifier: Arc::new(DisabledWorkloadGrantVerifier),
+            enabled: grants_enabled,
         }
     }
 }
@@ -917,6 +929,7 @@ mod tests {
             workload: WorkloadGrants {
                 issuers: Some(Arc::new(store)),
                 verifier: Arc::new(Verifier),
+                enabled: || true,
             },
             config: StsConfig {
                 mcp_issuer: Some(McpIssuerProfile { issuer: PROFILE_ISSUER.into() }),
@@ -1224,6 +1237,34 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), axum::http::StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn with_the_feature_flag_off_the_mcp_issuer_reads_a_grant_as_it_did_before_grants_existed() {
+        let (mut state, _dir) = state_with(vec![workload_issuer()], Arc::new(Recording(Default::default()))).await;
+        state.workload.enabled = || false;
+        let response = crate::sts::handlers::mcp_token_endpoint(
+            axum::extract::State(state),
+            None,
+            None,
+            HeaderMap::new(),
+            crate::sts::mcp_profile::McpTokenForm(form(&signed(&live_grant()), Some(RESOURCE), None)),
+        )
+        .await;
+        assert_eq!(response.status(), axum::http::StatusCode::UNAUTHORIZED);
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["error"], "invalid_client", "a jwt-bearer request with no client, as before");
+    }
+
+    #[test]
+    fn grants_are_off_unless_the_system_flag_turns_them_on() {
+        assert!(!grants_enabled(), "no settings store in a unit test, so the flag reads off");
+        assert!(crate::storage::settings_store::SYSTEM_ONLY_FLAGS.contains(&FLAG_WORKLOAD_AUTHORIZATION_GRANTS));
     }
 
     #[tokio::test]

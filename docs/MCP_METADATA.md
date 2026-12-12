@@ -179,11 +179,17 @@ Transit Points in the base and variant catalogs by stable IDs; merge PATCH
 removes the Access Point value with null. To clear a Transit Point value
 through RFC 7396, replace its points array with records without that field,
 since arrays merge wholesale. Explicit `{}` restores default HTTP settings.
-`authorization` is preserved on its own: a PUT that sends an `mcp_http` block
-without it leaves the stored requirement in place, because an unrelated edit
-must not silently unauthenticate the endpoint.
-Removing it takes a PATCH that sets `mcp_http.authorization` (or `mcp_http`) to
-`null`.
+`authorization` is preserved on its own: a PUT that leaves it out, or sends no
+`mcp_http` block, leaves the stored requirement in place, because an unrelated
+edit must not silently unauthenticate the endpoint. A surface PUT whose body
+sets `mcp_http.authorization` to `null` removes it, keeping the rest of the
+`mcp_http` block it sends, and so does a PATCH that sets
+`mcp_http.authorization` (or `mcp_http`) to `null`. The dashboard sets and
+removes it with the Surface Builder's **Gateway Tokens (STS/WAG)** element on
+MCP surfaces. `GET /v1/config/surface-routing` reports the issuer as
+`mcp_issuer`, the value the gateway started with, or `null` while
+`sts.mcp_issuer` is unset, so the element can say an Access Point protected
+this way answers `503`.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
@@ -1381,13 +1387,23 @@ origin and the root or `/api` identity mount followed by `/oauth2/mcp`:
 }
 ```
 
+The shipped `config/examples/gateway.example.json` turns the profile on at
+`https://localhost:8443/api/oauth2/mcp`, its HTTPS listener's origin, with the default
+`sts.mcp_replay`, so an environment `scripts/_prepare.sh` creates from it serves the MCP issuer
+on its own HTTPS port. Agents that reach the gateway from elsewhere need the issuer at an origin
+they reach, one of the inbound listeners' public `external_urls`; a config made from the example
+whose listeners are then edited must keep one listener at the issuer's origin, or the gateway
+refuses to start. The A2A and MCP conformance harnesses and the MCP discovery demo, which replace
+the example's listeners, leave the issuer out.
+
 That profile serves tokens at `/api/oauth2/mcp/token`, the existing gateway
 public signing keys at `/api/oauth2/mcp/jwks.json`, and discovery at
 `/.well-known/oauth-authorization-server/api/oauth2/mcp`. The configured
 issuer controls every advertised URL; Host and forwarding headers cannot
 change them. Metadata advertises only token exchange and JWT-bearer ID-JAG
 redemption with pre-registered confidential clients, and, in
-`authorization_grant_profiles_supported`, the Workload Authorization Grant profile
+`authorization_grant_profiles_supported` while the `workload_authorization_grants` feature flag
+is on, the Workload Authorization Grant profile
 (`urn:ietf:params:oauth:grant-profile:wag`), which an agent of a registered workload issuer
 presents without client authentication (see
 [`STS.md`](STS.md#workload-authorization-grants)). There is no hosted browser

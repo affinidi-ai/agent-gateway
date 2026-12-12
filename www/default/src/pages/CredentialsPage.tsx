@@ -10,6 +10,7 @@ import StsClientsTab from './CredentialsPage/StsClientsTab';
 import WorkloadIssuersTab from './CredentialsPage/WorkloadIssuersTab';
 import { useDelegationVault } from './CredentialsPage/useDelegationVault';
 import { usePermissions } from '../context/PermissionsContext';
+import { useWorkloadGrantsFlag } from '../utils/featureFlags';
 import {
   DELEGATION_CATEGORIES,
   DELEGATION_ENDED_CATEGORIES,
@@ -52,11 +53,13 @@ const CredentialsPage: React.FC = () => {
   const [searchTerm, setSearchTerm] = useState('');
   const canViewAudit = !permissionsLoading && hasPermission('audit.view');
   const canViewSts = !permissionsLoading && hasPermission('sts_clients.view');
-  const canViewWorkloadIssuers = !permissionsLoading && hasPermission('workload_issuers.view');
+  const workloadGrants = useWorkloadGrantsFlag();
+  const canViewWorkloadIssuers =
+    !permissionsLoading && workloadGrants.enabled && hasPermission('workload_issuers.view');
   const vault = useDelegationVault();
 
   useEffect(() => {
-    if (permissionsLoading) return;
+    if (permissionsLoading || !workloadGrants.loaded) return;
     const hidden =
       (activeTab === 'sts-clients' && !canViewSts) ||
       (activeTab === 'workload-issuers' && !canViewWorkloadIssuers) ||
@@ -76,6 +79,7 @@ const CredentialsPage: React.FC = () => {
     canViewStrategies,
     canViewVault,
     permissionsLoading,
+    workloadGrants.loaded,
     setSearchParams,
   ]);
 

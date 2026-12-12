@@ -246,8 +246,9 @@ their own permission family ([`workload_issuer_admin.rs`](../src/sts/workload_is
 The built-in defaults grant all three to `administrator` only. A workload issuer belongs to a
 tenant, or to the appliance when it names none, and a tenant's personal access token reads its
 own and the appliance's workload issuers and changes only its own. A personal access token limited
-to named resources is refused all five routes. See
-[`STS.md`](STS.md#workload-authorization-grants).
+to named resources is refused all five routes. The routes work whether or not the
+`workload_authorization_grants` feature flag is on; the dashboard shows the Workload Issuers tab
+only while it is. See [`STS.md`](STS.md#workload-authorization-grants).
 
 ## Maintenance and welcome routes
 

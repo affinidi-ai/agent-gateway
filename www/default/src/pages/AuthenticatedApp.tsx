@@ -8,6 +8,7 @@ import { PageTitleProvider } from '../context/PageTitleContext';
 import Sidebar from '../components/Sidebar';
 import ProtectedRoute from '../components/ProtectedRoute';
 import AgentPayRoute from '../components/AgentPayRoute';
+import WorkloadGrantsRoute from '../components/WorkloadGrantsRoute';
 import { connectionsPermissions, useAgentPayFlag } from '../utils/featureFlags';
 import ScrollToTop from '../components/ScrollToTop';
 import Header from '../components/Header';
@@ -839,7 +840,9 @@ const AppContent: React.FC<AuthenticatedAppProps> = ({ onLogout }) => {
                   path="/workload-issuers/new"
                   element={
                     <ProtectedRoute permission="workload_issuers.edit">
-                      <EditWorkloadIssuerPage />
+                      <WorkloadGrantsRoute>
+                        <EditWorkloadIssuerPage />
+                      </WorkloadGrantsRoute>
                     </ProtectedRoute>
                   }
                 />
@@ -847,7 +850,9 @@ const AppContent: React.FC<AuthenticatedAppProps> = ({ onLogout }) => {
                   path="/workload-issuers/:id"
                   element={
                     <ProtectedRoute permission="workload_issuers.edit">
-                      <EditWorkloadIssuerPage />
+                      <WorkloadGrantsRoute>
+                        <EditWorkloadIssuerPage />
+                      </WorkloadGrantsRoute>
                     </ProtectedRoute>
                   }
                 />

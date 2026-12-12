@@ -1,3 +1,4 @@
+import { useTokenSources } from './elements/gateway-tokens/useTokenSources';
 import React from 'react';
 import { apiClient, type AgentSurface, type SurfaceTemplate } from '../../api';
 import type { Protocol, SurfaceSigning } from './elements/types';
@@ -357,6 +358,7 @@ const SurfaceFormShell: React.FC<SurfaceFormShellProps> = ({
   variantsWithoutResponseAuth,
   onCopyResponseAuthToVariants,
 }) => {
+  const tokenSources = useTokenSources(builder.state.nodes.some(n => n.type === 'gateway-tokens'));
   const surfacePolicyIds =
     surfacePolicyLoadState.status === 'loaded' ? surfacePolicyLoadState.ids : null;
 
@@ -874,6 +876,7 @@ const SurfaceFormShell: React.FC<SurfaceFormShellProps> = ({
         apiKeyStatuses,
         authorityDids,
         changedNodeIds,
+        tokenSources,
         variantsWithoutResponseAuth,
         onCopyResponseAuthToVariants,
         onConfigureAuthentication: handleConfigureAuthentication,

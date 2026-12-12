@@ -38,6 +38,19 @@ export function usePolicyInputCaptureFlag(): {
   };
 }
 
+/** Whether Workload Authorization Grants are on: `feature_flags.workload_authorization_grants`, off unless `true`. */
+export const workloadGrantsEnabled = (settings: Settings | null | undefined): boolean =>
+  settings?.feature_flags?.workload_authorization_grants === true;
+
+/**
+ * `workload_authorization_grants` from the loaded settings, and whether they have
+ * loaded yet: before they have, the flag reads off.
+ */
+export function useWorkloadGrantsFlag(): { enabled: boolean; loaded: boolean } {
+  const { state } = useApp();
+  return { enabled: workloadGrantsEnabled(state.settings), loaded: state.settings !== null };
+}
+
 /** Permissions any one of which opens Connections: a payment-gateways-only caller only while agent-pay is on, and a trust-agents-only caller always. */
 export const connectionsPermissions = (agentPayOn: boolean): readonly string[] =>
   agentPayOn
