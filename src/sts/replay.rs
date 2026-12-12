@@ -117,8 +117,9 @@ impl McpReplay {
 
     /// Whether a workload authorization grant is already recorded as redeemed,
     /// read without recording it, so a replay is refused before a token is
-    /// signed. [`Self::record_workload_grant`] stays the authoritative check
-    /// against two redemptions at once.
+    /// signed. [`Self::record_workload_grant`] stays the authoritative check,
+    /// against two redemptions at once and when this read fails: a store that
+    /// cannot be read (a DynamoDB table without `GetItem`) answers `false`.
     pub async fn workload_grant_redeemed(
         &self,
         profile_issuer: &str,
@@ -140,10 +141,10 @@ impl McpReplay {
                     .map_err(|error| error.to_string())
             }
         };
-        redeemed.map_err(|error| {
-            tracing::error!(%error, "Failed to read the redemption of an {name}");
-            StsError::ServerError("MCP replay storage unavailable".into())
-        })
+        Ok(redeemed.unwrap_or_else(|error| {
+            tracing::warn!(%error, "Could not read whether an {name} was redeemed; recording it decides");
+            false
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -316,6 +317,31 @@ mod tests {
             "the configured cap, not a fixed one, bounds the lifetime"
         );
         assert!(McpReplay::new(&McpReplayConfig::Dynamodb { table: "replays".into() }, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_store_that_cannot_be_read_is_no_redemption_and_still_refuses_to_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let open =
+            || SingleUseStore::open(&crate::storage::single_use::SingleUseStoreConfig::Disk {}, dir.path(), None, 10);
+        let _holder = open().await.unwrap();
+        let replay = McpReplay::Embedded(Arc::new(open().await.unwrap()));
+        assert!(
+            matches!(
+                replay
+                    .workload_grant_redeemed(PROFILE, "https://platform.example", "grant", 10)
+                    .await,
+                Ok(false)
+            ),
+            "a read that fails leaves the decision to the record"
+        );
+        assert!(
+            replay
+                .record_workload_grant(PROFILE, "https://platform.example", "grant", 100, 10, 900)
+                .await
+                .is_err(),
+            "the record still fails closed"
+        );
     }
 
     #[tokio::test]
