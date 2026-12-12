@@ -48,7 +48,7 @@ make run-debug
 `make install-deps` runs every step even when one cannot finish, and each warning says what to run next, so read its closing lines:
 
 - Git hooks are not installed when `core.hooksPath` is set in your Git configuration (the warning prints the commands for the configuration that holds it), or when you run `make install-deps SKIP_GIT_HOOKS=1` to manage this repository's hooks yourself. Without them the pre-commit checks, gitleaks included, do not run locally; `make install-git-hooks` installs them once the cause is resolved. A refused hook install is the one outcome that leaves the target non-zero, after the warnings; the acknowledged skip and every other warning end at zero.
-- The Python packages go into `.venv`. If that step cannot finish, everything else still completes and only `make lint-changelog` is affected; `make install-python-deps` retries it on its own.
+- The Python packages go into `.venv`. If that step cannot finish, everything else still completes and only `make lint-changelog` is affected; `make install-python-deps` retries it on its own. An existing `.venv` is never rebuilt: one without pip gets it back from `ensurepip`, one whose directory or `bin/` you do not own, or that git tracks, is left as it is without running anything in it, and one without a working `python3`, whose `python3` does not run in a virtual environment, or whose pip `ensurepip` cannot restore, is left as it is, with a warning to remove it (`rm -rf .venv`) and re-run `make install-python-deps`. No target runs anything in a `.venv` you do not own or that git tracks: `make lint-changelog` and the CI targets use the `python3` on your `PATH` instead, and `make python-deps-lock` refuses it, as it refuses one whose `python3` does not run in a virtual environment.
 
 During initial configuration, the setup may ask for public inbound and outbound URLs. Press Enter to use the local defaults unless you are intentionally testing through a configured public tunnel.
 
@@ -75,14 +75,14 @@ to opt it in.
 
 `make install-deps` and `make install-rust-deps` are macOS/Homebrew only. On Linux, install the build dependencies yourself, then use the same run target.
 
-Install the native libraries and tools (Debian/Ubuntu shown — the native build dependencies the [`Dockerfile`](../../Dockerfile) base stage installs, plus `jq` for the run scripts):
+Install the native libraries and tools (Debian/Ubuntu shown — the native build dependencies the [`Dockerfile`](../../Dockerfile) base stage installs, plus `jq` for the run scripts and `shellcheck` for `make lint`):
 
 ```bash
 sudo apt-get update
 sudo apt-get install -y --no-install-recommends \
   build-essential cmake jq libclang-dev libcurl4-openssl-dev libdbus-1-dev \
   libsasl2-dev libsasl2-modules libssl-dev libxml2-dev libxmlsec1-dev \
-  pkg-config protobuf-compiler xmlsec1
+  pkg-config protobuf-compiler shellcheck xmlsec1
 ```
 
 Then install [rustup](https://rustup.rs) and Node.js 22.23.4 or newer with npm. The Rust toolchain

@@ -1,0 +1,65 @@
+branch: feat/shared-tooling-findings-to-fix-in-agent-gateway-f
+changes:
+  added:
+    - timestamp: '2026-12-05T00:00:00Z'
+      title: Install ShellCheck with make install-deps
+      description: >-
+        make install-deps now installs shellcheck with the other Homebrew tools, since make lint
+        runs make shellcheck, and the Linux setup docs list it among the packages to install.
+  changed: []
+  fixed:
+    - timestamp: '2026-12-05T00:00:00Z'
+      title: Keep an existing .venv when make install-python-deps finds it broken
+      description: >-
+        make install-python-deps no longer clears a .venv whose python3 cannot run, which deleted
+        a developer's own environment, also when .venv is a dangling symlink. It leaves it as it
+        is, and both it and make install-deps say to remove it with rm -rf .venv and re-run
+        make install-python-deps. Tests with stand-ins now cover make install-deps,
+        make install-python-deps, make install-git-hooks and make lint-changelog, success and
+        failure, in the local tooling CI job.
+    - timestamp: '2026-12-05T00:00:00Z'
+      title: Validate every changelog fragment in make lint-changelog on feature branches
+      description: >-
+        make lint-changelog now checks every fragment before requiring the branch's own, so a
+        malformed fragment from another branch fails locally as it does in CI, also under the
+        make 3.81 that macOS ships.
+    - timestamp: '2026-12-07T00:00:00Z'
+      title: Restore pip in an existing .venv in make install-python-deps
+      description: >-
+        make install-python-deps now runs ensurepip in a .venv that has a working python3 but no
+        pip, as an interrupted install leaves it, so re-running it repairs the venv instead of
+        failing silently. When ensurepip cannot add pip, it says to remove .venv and re-run.
+    - timestamp: '2026-12-07T00:00:00Z'
+      title: Install nothing through a .venv python3 that is not a virtual environment
+      description: >-
+        make install-python-deps now leaves an existing .venv untouched when its python3 runs
+        outside a virtual environment, such as a symlink to a system Python with no pyvenv.cfg,
+        so pip never installs PyYAML into that interpreter's site-packages. It says to remove
+        .venv and re-run.
+  removed: []
+  security:
+    - timestamp: '2026-12-08T00:00:00Z'
+      title: Run nothing from a .venv another user owns or git tracks in any make target
+      description: >-
+        make install-python-deps now leaves an existing .venv alone, without running its python3
+        or pip, when the .venv directory or its bin directory is not owned by the current user,
+        or when git tracks the .venv, so an interpreter placed in a shared checkout by someone
+        else, or committed to the repository, is never executed. It says
+        to remove .venv and re-run. make install-deps, make lint-changelog and the CI targets that
+        run the changelog tooling treat such a .venv as absent and use the python3 on PATH, and
+        make python-deps-lock refuses it.
+    - timestamp: '2026-12-08T00:00:00Z'
+      title: Install pip-tools only into a .venv python3 that runs in a virtual environment
+      description: >-
+        make python-deps-lock now refuses a .venv whose python3 runs outside a virtual
+        environment, such as a symlink to a system Python, before installing pip-tools, so it
+        never changes that interpreter's site-packages. It says to remove .venv and re-run
+        make install-python-deps.
+    - timestamp: '2026-12-08T00:00:00Z'
+      title: Install the changelog tooling's PyYAML only with verified hashes
+      description: >-
+        make install-python-deps and the CI and release workflows now install PyYAML from the
+        hash-pinned .github/scripts/requirements.txt with --require-hashes, so pip refuses any
+        file the index serves that does not match. make python-deps-lock regenerates the hashes
+        from requirements.in when the pin changes.
+  breaking: []
