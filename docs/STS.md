@@ -377,13 +377,16 @@ The checks run in this order:
    and its `claims` without `nickname`, which never decides access. A deny is `invalid_grant`
    with the policy's `deny_reason`, since there is no client to be unauthorized.
 6. **Once.** A grant already recorded as redeemed is `invalid_grant`, read before a token is
-   signed, so a replay costs no signature. The token is then signed, and only once it is the
+   signed, so a replay costs no signature. That read only saves a signature: a store that cannot
+   be read (a DynamoDB table without `dynamodb:GetItem`, for example) logs a warning and leaves
+   the decision to the record below. The token is then signed, and only once it is the
    grant recorded as redeemed under its `iss` and `jti` in the MCP replay store
    (`sts.mcp_replay`), in its own namespace (`workload-grant`, or the `StsWorkloadGrant` item
    type on DynamoDB), until 60 seconds after its `exp`. That record is atomic: of two
    redemptions at once, one gets the token and the other `invalid_grant`, its signed token
    discarded. A grant refused earlier, or whose token could not be signed (a trust agent that
-   cannot be reached, for example), is not recorded and can be presented again.
+   cannot be reached, for example), is not recorded and can be presented again. A record that
+   fails is `server_error`, and no token is returned.
 
 The issued `at+jwt` names the MCP issuer as `iss` and the resource as `aud`. Its `sub` is
 `urn:affinidi:mcp:subject:` and the SHA-256 of the JCS array `[iss, sub]`, or `[iss, sub, claim,
