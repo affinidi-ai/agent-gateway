@@ -1,6 +1,6 @@
 use axum::{
     Extension, Form, Json,
-    extract::{Query, State},
+    extract::{Query, State, rejection::FormRejection},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Redirect, Response},
 };
@@ -154,15 +154,22 @@ fn acs_return_target(
 /// Assertion Consumer Service - receives SAML response from Azure AD
 /// POST /saml/acs
 ///
-/// A client IP over its ACS limit gets 429 before its response is read. While every signature
-/// verification slot stays taken the answer is a 503 page, which is not counted as a failed
-/// sign-in.
+/// The identity provider sends the browser here with a form the page opens, so a post that is
+/// not a page the browser opens, such as another site's hidden frame or background request, is
+/// refused ([`not_navigation`]) before it counts against the ACS limit. A client IP over its ACS
+/// limit gets 429 before its response is read; a post that is not a readable form counts too.
+/// While every signature verification slot stays taken the answer is a 503 page, which is not
+/// counted as a failed sign-in.
 pub async fn saml_acs(
     Extension(metric_store): Extension<Option<Arc<MetricsStore>>>,
     State(saml_state): State<Arc<SamlState>>,
     client_ip: Option<Extension<ClientIp>>,
-    Form(form): Form<SamlLoginForm>,
+    headers: HeaderMap,
+    form: Result<Form<SamlLoginForm>, FormRejection>,
 ) -> Result<Response, SessionFinalizationError> {
+    if let Some(refusal) = not_navigation(&headers, "SAML") {
+        return Ok(refusal);
+    }
     info!("Processing SAML response at ACS endpoint");
 
     if let Some(retry_after) = saml_state
@@ -172,6 +179,15 @@ pub async fn saml_acs(
         warn!("Throttling SAML responses from a source over its limit");
         return Ok(throttled_sign_in_page(retry_after));
     }
+
+    let Ok(Form(form)) = form else {
+        warn!("Refusing a SAML response post that is not a readable form");
+        return Ok(sign_in_error_page(
+            StatusCode::BAD_REQUEST,
+            "Sign-in failed",
+            "The identity provider's answer could not be read. Please sign in again.",
+        ));
+    };
 
     // Validate SAML response and extract assertion
     let assertion = match saml_state
@@ -669,6 +685,18 @@ mod tests {
         peer: &str,
         saml_response: &str,
     ) -> Response {
+        let form = format!("SAMLResponse={}", urlencoding::encode(saml_response));
+        acs_post_with(state, peer, &[(header::CONTENT_TYPE.as_str(), "application/x-www-form-urlencoded")], form).await
+    }
+
+    /// Posts `body` with `headers` to the ACS from a TCP connection at `peer`, through the client
+    /// IP layer.
+    async fn acs_post_with(
+        state: &Arc<SamlState>,
+        peer: &str,
+        headers: &[(&str, &str)],
+        body: String,
+    ) -> Response {
         use tower::ServiceExt;
 
         let router = axum::Router::new()
@@ -687,9 +715,12 @@ mod tests {
             ));
         let mut request = axum::http::Request::builder()
             .method("POST")
-            .uri("/saml/acs")
-            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(axum::body::Body::from(format!("SAMLResponse={}", urlencoding::encode(saml_response))))
+            .uri("/saml/acs");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let mut request = request
+            .body(axum::body::Body::from(body))
             .unwrap();
         request
             .extensions_mut()
@@ -731,6 +762,60 @@ mod tests {
 
         assert_ne!(login.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(acs.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn an_acs_post_from_another_sites_frame_or_script_is_refused_and_spends_no_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = saml_state_with_throttle(dir.path(), throttle_of(true, 1)).await;
+        let form = format!("SAMLResponse={}", urlencoding::encode("not-a-saml-response"));
+
+        for destination in ["iframe", "empty", "image"] {
+            let refused = acs_post_with(
+                &state,
+                "198.51.100.7",
+                &[
+                    (header::CONTENT_TYPE.as_str(), "application/x-www-form-urlencoded"),
+                    ("sec-fetch-dest", destination),
+                    ("sec-fetch-site", "cross-site"),
+                ],
+                form.clone(),
+            )
+            .await;
+
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{destination}");
+            assert!(
+                page_text(refused)
+                    .await
+                    .contains("Open the sign-in page to sign in.")
+            );
+        }
+
+        let page = acs_post_with(
+            &state,
+            "198.51.100.7",
+            &[(header::CONTENT_TYPE.as_str(), "application/x-www-form-urlencoded"), ("sec-fetch-dest", "document")],
+            form,
+        )
+        .await;
+        let over = acs_post(&state, "198.51.100.7", "not-a-saml-response").await;
+
+        assert_eq!(page.status(), StatusCode::UNAUTHORIZED, "the client's one response in the window is still unspent");
+        assert_eq!(over.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn an_acs_post_that_is_not_a_readable_form_counts_against_the_acs_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = saml_state_with_throttle(dir.path(), throttle_of(true, 1)).await;
+
+        let unreadable =
+            acs_post_with(&state, "198.51.100.7", &[(header::CONTENT_TYPE.as_str(), "text/plain")], "junk".to_string())
+                .await;
+        let next = acs_post(&state, "198.51.100.7", "not-a-saml-response").await;
+
+        assert_eq!(unreadable.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(next.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 
     #[tokio::test]
@@ -1011,10 +1096,11 @@ mod tests {
             Extension(None),
             State(state),
             None,
-            Form(SamlLoginForm {
+            HeaderMap::new(),
+            Ok(Form(SamlLoginForm {
                 saml_response: base64::engine::general_purpose::STANDARD.encode(unsigned),
                 relay_state: None,
-            }),
+            })),
         )
         .await;
 

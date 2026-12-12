@@ -5,6 +5,22 @@ changes:
   fixed: []
   removed: []
   security:
+    - timestamp: '2026-12-12T15:30:00Z'
+      title: Accept a SAML response only for the sign-in its signature names
+      description: >-
+        When only the assertion was signed, the response's own InResponseTo was not covered by
+        the signature, so a captured signed response could be sent again around another
+        unfinished sign-in and sign in once more while the assertion was still valid. The
+        assertion's SubjectConfirmationData must now name the sign-in the response answers;
+        without one, the response itself must be signed.
+    - timestamp: '2026-12-12T15:30:00Z'
+      title: Refuse SAML responses that another site posts from a frame
+      description: >-
+        /saml/acs now refuses a post that is not a page the browser opens, such as one from
+        another site's hidden frame or background request, with a readable 400 page before it
+        counts against the ACS budget, as /saml/login already did. A post that is not a readable
+        form now counts too. The xmlsec1 version read is stopped after 5 seconds and shared by
+        sign-ins that arrive together.
     - timestamp: '2026-12-12T01:30:00Z'
       title: Turn the SAML sign-in throttle on by default behind trusted proxies
       description: >-

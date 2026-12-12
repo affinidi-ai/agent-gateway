@@ -345,7 +345,7 @@ impl SamlService {
         // attack — would otherwise let a forged assertion be trusted while
         // the original, genuinely-signed one is what gets verified.
         reject_multiple_assertions(&response_xml)?;
-        check_signature_covers_the_response(&response_xml)?;
+        let signed = check_signature_covers_the_response(&response_xml)?;
         self.check_answers_an_outstanding_request(&response_xml)?;
 
         // Verify the IdP's XML-DSig signature with the xmlsec1 CLI — which
@@ -358,6 +358,7 @@ impl SamlService {
         verify_xml_signature(response_xml.as_bytes(), &self.config.idp_cert_path).await?;
 
         let response: Response = quick_xml::de::from_str(&response_xml).context("Failed to parse SAML response XML")?;
+        check_answered_request_is_signed(&response, signed)?;
 
         // Validate response
         self.validate_response_structure(&response)?;
@@ -593,7 +594,7 @@ fn response_in_response_to(xml: &str) -> Result<Option<String>> {
 /// canonicalization transforms only. A `Response` inside the root, an `Assertion` that is not a
 /// child of the root, or an `ID` given twice is refused too, so that an element the identity
 /// provider signed for another purpose can't be carried in to satisfy xmlsec1.
-fn check_signature_covers_the_response(xml: &str) -> Result<()> {
+fn check_signature_covers_the_response(xml: &str) -> Result<SignedElement> {
     use quick_xml::NsReader;
     use quick_xml::events::Event;
     use quick_xml::name::ResolveResult;
@@ -710,11 +711,68 @@ fn check_signature_covers_the_response(xml: &str) -> Result<()> {
         }
     }
 
-    if signature.is_none() {
+    let Some((signature_depth, _)) = signature else {
         anyhow::bail!("SAML response is not signed");
-    }
+    };
     if references != 1 {
         anyhow::bail!("SAML signature must hold exactly one Reference, found {references}");
+    }
+    Ok(if signature_depth == 1 {
+        SignedElement::Response
+    } else {
+        SignedElement::Assertion
+    })
+}
+
+/// The element the signature xmlsec1 verifies sits on, found by
+/// [`check_signature_covers_the_response`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SignedElement {
+    /// The root `Response`, and so everything in it.
+    Response,
+    /// The `Assertion` alone: the `Response` around it, its `InResponseTo` included, is not signed.
+    Assertion,
+}
+
+/// Refuse a response unless the request it answers, which [`check_response_structure`] then uses
+/// up, is covered by the verified signature. A signature on the `Response` covers its
+/// `InResponseTo`. A signature on the `Assertion` alone does not, so the assertion's
+/// `SubjectConfirmationData` must name that request; without this, a captured assertion could be
+/// sent again around a different outstanding request.
+fn check_answered_request_is_signed(
+    response: &Response,
+    signed: SignedElement,
+) -> Result<()> {
+    let answered = response
+        .in_response_to
+        .as_deref()
+        .context("SAML response missing InResponseTo (unsolicited responses are not accepted)")?;
+    let confirmed: Vec<&str> = response
+        .assertion
+        .iter()
+        .filter_map(|assertion| assertion.subject.as_ref())
+        .flat_map(|subject| {
+            subject
+                .subject_confirmations
+                .iter()
+                .flatten()
+        })
+        .filter_map(|confirmation| {
+            confirmation
+                .subject_confirmation_data
+                .as_ref()?
+                .in_response_to
+                .as_deref()
+        })
+        .collect();
+    if confirmed
+        .iter()
+        .any(|request| *request != answered)
+    {
+        anyhow::bail!("SAML assertion answers a different AuthnRequest than its response");
+    }
+    if confirmed.is_empty() && signed == SignedElement::Assertion {
+        anyhow::bail!("SAML assertion does not name the AuthnRequest it answers, and its response is not signed");
     }
     Ok(())
 }
@@ -851,9 +909,7 @@ async fn verify_xml_signature(
     std::io::Write::write_all(&mut f, xml_bytes).context("Failed to stage SAML response for verification")?;
     drop(f);
 
-    let needs_lax_key_search = tokio::task::spawn_blocking(xmlsec1_needs_lax_key_search)
-        .await
-        .context("Failed to read the xmlsec1 version")?;
+    let needs_lax_key_search = xmlsec1_needs_lax_key_search().await;
     let mut command = xmlsec1();
     command.arg("--verify");
     if needs_lax_key_search {
@@ -917,15 +973,33 @@ async fn output_within(
         .context("Failed to run xmlsec1")
 }
 
+/// How long the `xmlsec1 --version` read may run before it is killed and counted as failed.
+const XMLSEC1_VERSION_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Whether the installed `xmlsec1` is 1.3 or later.
-fn xmlsec1_needs_lax_key_search() -> bool {
-    static NEEDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+async fn xmlsec1_needs_lax_key_search() -> bool {
+    static NEEDS: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
     lax_key_search_cached(&NEEDS, || {
-        xmlsec1()
-            .arg("--version")
-            .output()
-            .and_then(version_text)
+        let mut command = tokio::process::Command::from(xmlsec1());
+        command.arg("--version");
+        version_output_within(command, XMLSEC1_VERSION_TIME_LIMIT)
     })
+    .await
+}
+
+/// The version text `command` prints, or an error when it fails or is still running after
+/// `limit`, when it is killed.
+async fn version_output_within(
+    mut command: tokio::process::Command,
+    limit: std::time::Duration,
+) -> std::io::Result<String> {
+    command
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(limit, command.output())
+        .await
+        .map_err(|_| std::io::Error::other(format!("xmlsec1 --version did not finish within {limit:?}")))??;
+    version_text(output)
 }
 
 /// The version text of an `xmlsec1 --version` run, or an error when it failed.
@@ -942,28 +1016,35 @@ fn version_text(output: std::process::Output) -> std::io::Result<String> {
 }
 
 /// Whether `xmlsec1` needs `--lax-key-search`, from `cache` or, when it holds
-/// nothing yet, from `read_version`. A version that was read is kept and logged
-/// once. A read that fails is logged and not kept, so the next sign-in asks
-/// again; until then xmlsec1 is treated as 1.2, which on 1.3 refuses the
+/// nothing yet, from `read_version`. One read runs at a time: sign-ins that
+/// arrive during it wait for its answer. A version that was read is kept and
+/// logged once. A read that fails is logged and not kept, so the next sign-in
+/// asks again; until then xmlsec1 is treated as 1.2, which on 1.3 refuses the
 /// response rather than accepting it.
-fn lax_key_search_cached(
-    cache: &std::sync::OnceLock<bool>,
-    read_version: impl FnOnce() -> std::io::Result<String>,
-) -> bool {
-    if let Some(needs) = cache.get() {
-        return *needs;
-    }
-    match read_version() {
-        Ok(version) => {
-            let needs = needs_lax_key_search(&version);
-            info!(version = %version.trim(), lax_key_search = needs, "SAML signature verification uses xmlsec1");
-            *cache.get_or_init(|| needs)
-        }
-        Err(e) => {
-            warn!(error = %e, "Could not read the xmlsec1 version; this SAML sign-in treats it as 1.2");
-            false
-        }
-    }
+async fn lax_key_search_cached<F, Fut>(
+    cache: &tokio::sync::OnceCell<bool>,
+    read_version: F,
+) -> bool
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<String>>,
+{
+    let needs = cache
+        .get_or_try_init(|| async {
+            match read_version().await {
+                Ok(version) => {
+                    let needs = needs_lax_key_search(&version);
+                    info!(version = %version.trim(), lax_key_search = needs, "SAML signature verification uses xmlsec1");
+                    Ok(needs)
+                }
+                Err(e) => {
+                    warn!(error = %e, "Could not read the xmlsec1 version; this SAML sign-in treats it as 1.2");
+                    Err(())
+                }
+            }
+        })
+        .await;
+    needs.is_ok_and(|needs| *needs)
 }
 
 /// Whether `xmlsec1 --version` output, such as `xmlsec1 1.3.13 (openssl)`,
@@ -1273,20 +1354,54 @@ mod tests {
         assert!(!needs_lax_key_search("xmlsec1 unknown"));
     }
 
-    #[test]
-    fn a_failed_xmlsec1_version_read_is_asked_again_and_a_read_version_is_kept() {
-        let cache = std::sync::OnceLock::new();
+    #[tokio::test]
+    async fn a_failed_xmlsec1_version_read_is_asked_again_and_a_read_version_is_kept() {
+        let cache = tokio::sync::OnceCell::new();
 
-        let failed = lax_key_search_cached(&cache, || Err(std::io::Error::other("spawn failed")));
+        let failed = lax_key_search_cached(&cache, || async { Err(std::io::Error::other("spawn failed")) }).await;
         assert!(!failed);
         assert_eq!(cache.get(), None);
 
-        let read = lax_key_search_cached(&cache, || Ok("xmlsec1 1.3.13 (openssl)\n".to_string()));
+        let read = lax_key_search_cached(&cache, || async { Ok("xmlsec1 1.3.13 (openssl)\n".to_string()) }).await;
         assert!(read);
         assert_eq!(cache.get(), Some(&true));
 
-        let kept = lax_key_search_cached(&cache, || panic!("a kept version is not read again"));
+        let kept = lax_key_search_cached(&cache, || async { panic!("a kept version is not read again") }).await;
         assert!(kept);
+    }
+
+    #[tokio::test]
+    async fn sign_ins_that_arrive_together_share_one_xmlsec1_version_read() {
+        let cache = tokio::sync::OnceCell::new();
+        let read_count = std::sync::atomic::AtomicUsize::new(0);
+        let reads = &read_count;
+        let read = move || async move {
+            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            Ok("xmlsec1 1.3.13 (openssl)\n".to_string())
+        };
+
+        let (first, second) = tokio::join!(lax_key_search_cached(&cache, read), lax_key_search_cached(&cache, read));
+
+        assert!(first && second);
+        assert_eq!(read_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_version_read_still_running_at_its_limit_is_killed_and_failed() {
+        let mut command = tokio::process::Command::new("sleep");
+        command.arg("30");
+        let started = std::time::Instant::now();
+
+        let read = version_output_within(command, std::time::Duration::from_millis(200)).await;
+
+        assert!(read.is_err());
+        assert!(
+            read.unwrap_err()
+                .to_string()
+                .contains("did not finish")
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]
@@ -1519,13 +1634,74 @@ mod tests {
     #[test]
     fn a_signature_on_the_assertion_naming_it_covers_the_response() {
         let xml = response(&assertion(&enveloped("#_assertion")));
-        check_signature_covers_the_response(&xml).unwrap();
+        assert_eq!(check_signature_covers_the_response(&xml).unwrap(), SignedElement::Assertion);
     }
 
     #[test]
     fn a_signature_on_the_response_naming_it_covers_the_response() {
         let xml = response(&format!("{}{}", enveloped("#_response"), assertion(&enveloped("#_assertion"))));
-        check_signature_covers_the_response(&xml).unwrap();
+        assert_eq!(check_signature_covers_the_response(&xml).unwrap(), SignedElement::Response);
+    }
+
+    /// A response answering `answered` whose assertion's `SubjectConfirmationData` names
+    /// `confirmed`, or that has none.
+    fn response_confirming(
+        answered: &str,
+        confirmed: Option<&str>,
+    ) -> Response {
+        let confirmation = confirmed.map_or(String::new(), |request| {
+            format!(
+                r#"<saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer"><saml:SubjectConfirmationData InResponseTo="{request}"/></saml:SubjectConfirmation>"#
+            )
+        });
+        quick_xml::de::from_str(&format!(
+            r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_response" Version="2.0" IssueInstant="2026-12-12T00:00:00Z" InResponseTo="{answered}"><saml:Issuer>idp</saml:Issuer><saml:Assertion ID="_assertion" Version="2.0" IssueInstant="2026-12-12T00:00:00Z"><saml:Issuer>idp</saml:Issuer><saml:Subject><saml:NameID>alice</saml:NameID>{confirmation}</saml:Subject></saml:Assertion></samlp:Response>"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn an_assertion_signed_alone_that_names_the_request_its_response_answers_is_accepted() {
+        let response = response_confirming("_request", Some("_request"));
+
+        check_answered_request_is_signed(&response, SignedElement::Assertion).unwrap();
+    }
+
+    #[test]
+    fn an_assertion_signed_alone_must_name_the_request_its_response_answers() {
+        let response = response_confirming("_request", None);
+
+        let error = check_answered_request_is_signed(&response, SignedElement::Assertion).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("does not name the AuthnRequest"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_assertion_naming_another_request_than_its_response_is_refused_however_it_is_signed() {
+        for signed in [SignedElement::Assertion, SignedElement::Response] {
+            let response = response_confirming("_second_request", Some("_first_request"));
+
+            let error = check_answered_request_is_signed(&response, signed).unwrap_err();
+
+            assert!(
+                error
+                    .to_string()
+                    .contains("different AuthnRequest"),
+                "{signed:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_signed_response_covers_its_request_without_one_named_in_its_assertion() {
+        let response = response_confirming("_request", None);
+
+        check_answered_request_is_signed(&response, SignedElement::Response).unwrap();
     }
 
     #[test]
