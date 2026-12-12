@@ -1297,7 +1297,8 @@ response is sent.
   the `[vta]` block (no `connection_id`) came to an `outcome`: `rotated`, `rolled_back`,
   `cancelled`, or `started` when it was still under way as the request was answered (its end is
   recorded when it comes). `previous_control_did` and `control_did` are the DIDs it moved between,
-  where the route knows them.
+  where the route knows them, and `previous_control_key_algorithm` and `control_key_algorithm`
+  (`ed25519` or `mldsa87`) the key algorithms, so a move from ML-DSA-87 back to Ed25519 shows.
 - `trust_agent_change_refused`: a write on those routes was refused. `action` is the change
   attempted (`create_connection`, `update_connection`, `delete_connection`, `pair_connection`,
   `verify_connection`, `revoke_connection`, `rotate_signing_key`, `provision_signing_key`,

@@ -960,7 +960,7 @@ pub(crate) async fn forward_via_fabric(
                     .client
                     .profile(),
                 &forward_request_msg.id,
-                remaining,
+                Some(remaining),
                 true,
             )
             .await;

@@ -25,7 +25,8 @@ authenticates as an OAuth client, not a dashboard session.
   ID-JAG redemption (`grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`).
 - `GET /oauth2/jwks.json` — public keys for verifying issued tokens
   (`VCIssuer::signing_public_jwks`, strips the private `d`, `kid` defaults to
-  `key-1`).
+  `key-1`). `503` with `Retry-After` when the signer's keys cannot be read and no earlier key is
+  published.
 - `GET /.well-known/oauth-authorization-server` — RFC 8414 metadata;
   `token_endpoint` / `jwks_uri` are returned as absolute URLs. The base is
   resolved in precedence order: **(1) the gateway's configured public origin** —
@@ -100,6 +101,8 @@ VP (`urn:affinidi:params:oauth:token-type:vp`).
   that breaks this is refused like one with a bad signature (see
   [Peer issuer DIDs](FABRIC.md#peer-issuer-dids)).
 - **Issued tokens** are EdDSA-signed via `VCIssuer::sign_jwt_with_gateway_key`, which signs through the VTA signing library (see [Local signing](TRUST_AGENT_SIGNING.md#local-signing)),
+  or, through a trust agent, under the algorithm of its key: `ML-DSA-87` for an ML-DSA-87 key
+  (see [ML-DSA-87 token keys](TRUST_AGENT_SIGNING.md#ml-dsa-87-token-keys)),
   verifiable by resolving the gateway DID document or the JWKS endpoint. An
   issued **ID-JAG additionally carries the explicit JOSE `typ:
   oauth-id-jag+jwt` header** (`ID_JAG_JWT_TYP`, via
@@ -192,14 +195,19 @@ flowchart TB
 signature-verified — a **gateway-issued** ID-JAG (whose `iss` is the gateway's
 own DID) is verified against the gateway's **own published JWKS automatically**
 (`JwtBearerSubjectVerifier` synthesizes an in-memory `Static` self-trust
-strategy from `signing_public_jwks()` when `iss == get_issuer_did()`), so
+strategy from the published keys of `iss` when `iss` is the signing authority's issuer DID), so
 loopback redemption where the issuer and the redeeming resource-AS are the same
 gateway needs **no** operator-configured verification strategy for the gateway's
 own DID. The same self-trust covers an `iss` that is an earlier issuer DID of this
 gateway (a signer Gateway signing moved off within the last 20 minutes, or the current
 signer while it cannot be resolved, each only while its trust agent connection is still in
-use, the `[vta]` key, or the gateway's own key while a token it signed may be outstanding) and a
-`did:key` whose key the gateway publishes, each verified against the published JWKS;
+use, the `[vta]` key, or the gateway's own key while a token it signed may be outstanding), a
+`did:key` whose key the gateway publishes, and a `did:webvh` one of whose methods it publishes.
+Each is verified only against the published keys of its `iss` (`CredentialAuthority::issuer_jwks_of`):
+the gateway's own keys for the gateway DID (its Ed25519 key under its bare `kid` `key-1`), the
+key a `did:key` is, and for a `did:webvh` the keys whose `kid` is one of its methods (`{iss}#…`).
+A token signed by any other published key is refused with `invalid_grant`, so no signer's key,
+such as a trust agent's, can sign as another signer's DID or as the gateway's;
 see [`TRUST_AGENT_SIGNING.md`](TRUST_AGENT_SIGNING.md#publication). Genuinely external issuers still resolve a configured strategy by `iss`
 — then required to be an actual ID-JAG — explicit `typ: oauth-id-jag+jwt`
 (`parse_jose_typ`), `aud` = this gateway, present `jti`, unexpired `exp`

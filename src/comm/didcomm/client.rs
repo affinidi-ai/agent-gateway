@@ -762,22 +762,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn without_a_supplied_document_an_unresolvable_mediator_leaves_the_profile_without_one() {
-        let client = super::DIDCommClient::new(
+    async fn without_a_supplied_document_an_unresolvable_mediator_is_an_error() {
+        let created = super::DIDCommClient::new(
             "did:example:connection-point".to_string(),
             Vec::new(),
             Some(UNREACHABLE_MEDIATOR_DID.to_string()),
             None,
         )
-        .await
-        .unwrap();
+        .await;
 
-        assert_eq!(
-            client
-                .profile()
-                .get_mediator_rest_endpoint(),
-            None
-        );
+        let error = created
+            .err()
+            .expect("an unresolvable mediator is refused");
+        assert!(error.starts_with("Failed to create ATM profile"), "{error}");
     }
 
     #[tokio::test]

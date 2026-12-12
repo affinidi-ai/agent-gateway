@@ -659,6 +659,12 @@ pub struct TrustAgentChangeDetails {
     pub previous_control_did: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_did: Option<String>,
+    /// The control key algorithms a rotation moved between, so a move back
+    /// from ML-DSA-87 to Ed25519 is visible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_control_key_algorithm: Option<crate::config::vta::ControlKeyAlgorithm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_key_algorithm: Option<crate::config::vta::ControlKeyAlgorithm>,
     /// On a disconnect: whether the caller acknowledged that what signs through the connection,
     /// and the agents whose keys it holds, stop signing.
     #[serde(default, skip_serializing_if = "Option::is_none")]

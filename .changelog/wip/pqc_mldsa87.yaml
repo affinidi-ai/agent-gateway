@@ -1,0 +1,293 @@
+branch: pqc/mldsa87
+changes:
+  added:
+    - timestamp: '2026-12-10T16:00:00Z'
+      title: ⭐ Sign in to trust agents and sign Trust Tasks with ML-DSA-87 control keys
+      description: >-
+        A control key can be ML-DSA-87. The gateway then signs its sign-in and every Trust Task
+        with the mldsa87-jcs-2024 cryptosuite, and publishes the key in its did:webvh. A new
+        did:webvh connection or a [vta] block that publishes a did:webvh gets an ML-DSA-87 key
+        when control_key_algorithm = "mldsa87" is set on connection creation or in [vta];
+        otherwise, and for did:key identities, it gets Ed25519. Keys are stored with their
+        algorithm, so existing Ed25519 keys are kept and never read as ML-DSA-87. A trust agent
+        that refuses an ML-DSA-87 sign-in leaves the connection unusable with an error saying it
+        may not support ML-DSA-87; the gateway never falls back to Ed25519. An ML-DSA-87 sign-in
+        needs a trust agent that verifies mldsa87-jcs-2024.
+    - timestamp: '2026-12-10T20:00:00Z'
+      title: ⭐ Rotate a gateway's trust agent control key to ML-DSA-87
+      description: >-
+        Rotating a control key can now move it to ML-DSA-87 without a new grant: send
+        {"algorithm": "mldsa87"} to a connection's or the [vta] block's rotate endpoint. Without
+        it, a connection keeps its key's algorithm and the [vta] block uses control_key_algorithm
+        when it is set, else its key's algorithm, so an existing Ed25519 key keeps rotating Ed25519
+        until a rotation asks for ML-DSA-87. Connections and
+        the [vta] status report pqc_rotation_available when a rotation to ML-DSA-87 can be tried
+        now. A connection created as a did:key moves to a did:webvh when rotated to ML-DSA-87: the
+        gateway publishes one with the current key and the new one, and moves the grant to it with
+        acl/swap-key signed by the current key; a refused move leaves the connection on its
+        did:key, and a move whose answer was lost is settled by signing in as the did:key first.
+        The [vta] block's control key behind the did:webvh the gateway publishes can now be rotated
+        too, on demand or on its schedule. Every log entry these rotations write is signed by a
+        pre-rotated Ed25519 update key; the update_keys file beside each log is the only key that
+        can update that DID, so keep it in backups. A gateway with no domain to publish under keeps its Ed25519
+        key, and a [vta] key from env:// or generated at each start is refused with the reason.
+    - timestamp: '2026-12-10T15:04:18Z'
+      title: Prompt to rotate a classical VTA control key to be post-quantum safe
+      description: >-
+        GET /v1/vta/status reports control_key.control_key_algorithm and GET /v1/vta/connections
+        reports control_key_state.control_key_algorithm for a connection whose control key is in
+        the secrets store (ed25519 or mldsa87), derived from its public key, never by reading the
+        secret, and never stored. Where the
+        gateway reports pqc_rotation_available and the key is not mldsa87, the Verifiable Trust
+        Agent tab shows key management editors a "Rotate key to be PQC safe" line on the
+        connection row and on the Control key card; it opens the rotate confirmation and rotates
+        to ML-DSA-87.
+    - timestamp: '2026-12-10T23:30:00Z'
+      title: ⭐ Issue and check ML-DSA-87 tokens through a trust agent
+      description: >-
+        A trust agent key that is ML-DSA-87 now signs the gateway's access tokens, ID-JAGs,
+        MCP access tokens and payment receipts with alg ML-DSA-87 (RFC 9964): naming such a key
+        as the signing key is the opt-in, whatever the connection's control key is. Such a key must
+        be a did:webvh verification method, so tokens carry that short id as kid and the
+        did:webvh as iss instead of a 3.5 KB did:key; a token is about 7 KB and fits the 16 KiB
+        header limits. The JWKS publishes the key as an AKP JWK, and the gateway's own token
+        checks accept exactly the algorithm of the key a token names, refusing none, another
+        algorithm or a forged signature; their exp and nbf may carry a fraction of a second,
+        as RFC 7519 allows, within the 60-second leeway.
+    - timestamp: '2026-12-10T23:30:00Z'
+      title: ⭐ Issue and check ML-DSA-87 credentials and presentations through a trust agent
+      description: >-
+        A trust agent context that signs as a did:webvh listing an ML-DSA-87 key now issues the
+        gateway's credentials and presentations with mldsa87-jcs-2024 proofs, through
+        keys/sign-document 0.3; Ed25519 contexts keep eddsa-jcs-2022 through 0.1. The gateway
+        verifies each answer under the context's key and accepts only the cryptosuite of that
+        key. Each did:webvh context the gateway creates gets an issuer key of [vta]
+        context_key_algorithm, ed25519 unless set to mldsa87 and independent of the control key;
+        mldsa87 needs a trust agent serving keys/sign-document 0.3. Existing contexts keep their
+        key and did:key contexts stay Ed25519. The credential verifier and the
+        presentation replay check accept mldsa87-jcs-2024 proofs, each only under an ML-DSA-87 key.
+    - timestamp: '2026-12-11T01:00:00Z'
+      title: Accept ML-DSA-87 peer issuer attestations and DID-auth responses
+      description: >-
+        A peer gateway whose trust agent context signs as a did:webvh listing an ML-DSA-87 key
+        sends its fabric issuer attestation signed with ML-DSA-87, and the receiving gateway now
+        verifies it against that DID's key. DID-auth accepts ML-DSA-87 challenge responses when
+        did_auth.allowed_algorithms lists ML-DSA-87; the default stays EdDSA only. Each
+        algorithm is accepted only under a key of its own type.
+    - timestamp: '2026-12-11T09:00:00Z'
+      title: ⭐ Sign credentials and tokens with the gateway's own ML-DSA-87 key
+      description: >-
+        With no trust agent signing for it, a gateway can sign with an ML-DSA-87 key of its
+        own, chosen with did.signing_key_algorithm = "mldsa87" in gateway.json when it creates
+        its identity. Absent or ed25519, no ML-DSA-87 key is minted; ed25519 keeps every proof
+        eddsa-rdfc-2022 and every token EdDSA. The key is published in the
+        gateway's did:webvh as {did}#key-3 and in the JWKS as an AKP JWK. Credentials carry
+        mldsa87-jcs-2024 proofs and tokens alg ML-DSA-87 with that kid, as a trust agent's
+        ML-DSA-87 key signs them. Agent presentations keep their Ed25519 holder proof. A stored
+        ML-DSA-87 key stays in the JWKS after a switch to ed25519, so tokens it signed before
+        still verify. Check your peers first: gateways before this release, and relying parties
+        that do not verify mldsa87-jcs-2024 or ML-DSA-87 tokens, cannot verify what a new
+        gateway signs; set did.signing_key_algorithm to ed25519 to stay classical.
+  changed:
+    - timestamp: '2026-12-11T21:20:00Z'
+      title: Record the from and to key algorithms of a control key rotation
+      description: >-
+        The trust_agent_control_key_rotated security record now carries
+        previous_control_key_algorithm and control_key_algorithm, so a rotation that moves an
+        ML-DSA-87 control key back to Ed25519 is visible in the audit log.
+    - timestamp: '2026-12-10T09:44:18Z'
+      title: Validate remote did:webvh logs with didwebvh-rs 0.9
+      description: >-
+        The resolver the gateway uses to validate remote `did:webvh` logs moves from `didwebvh-rs`
+        0.8.3 to 0.9.0, and Trust Task and `eddsa-jcs-2022` signing move to
+        `affinidi-data-integrity` 0.10, `affinidi-secrets-resolver` 0.7 and `trust-tasks-proof`
+        0.46. Resolution, signing and verification behave as before.
+    - timestamp: '2026-12-11T12:00:00Z'
+      title: Keep Ed25519 as the default for keys minted to work with a trust agent
+      description: >-
+        A control key the gateway mints, for a connection or the [vta] block, and the issuer key
+        of a new did:webvh context are Ed25519 unless control_key_algorithm or
+        context_key_algorithm names mldsa87. No released trust agent accepts mldsa87-jcs-2024
+        sign-ins or serves keys/sign-document 0.3 yet, and a refused ML-DSA-87 sign-in has no
+        fallback, so an ML-DSA-87 default would leave a fresh install unable to sign in. Opt in
+        with the setting, or rotate an existing key with {"algorithm": "mldsa87"}, against a
+        trust agent that accepts ML-DSA-87. Stored keys keep their algorithm.
+    - timestamp: '2026-12-12T09:30:00Z'
+      title: Use affinidi-messaging-sdk 0.54 and the matching TDK crates
+      description: >-
+        The gateway moves to affinidi-messaging-sdk 0.54.5, affinidi-messaging-didcomm 0.17.2,
+        affinidi-did-common 0.6.2, affinidi-tdk-common 0.9, affinidi-did-resolver-cache-sdk 0.10
+        and trust-tasks-proof 0.46.1, dropping the older copies of affinidi-data-integrity,
+        affinidi-crypto, affinidi-secrets-resolver and trust-tasks-proof from the build. The SDK
+        now verifies DIDComm messages signed with ML-DSA-44, ML-DSA-65 or ML-DSA-87 against the
+        signer's key; messages the gateway sends stay classical unless the DID documents opt in
+        to the hybrid post-quantum envelope. Creating a DIDComm client now fails when the
+        mediator DID cannot be resolved and no stored document for it exists, so accepting a
+        link uses the stored document of the inviter's mediator, and a failed acceptance
+        removes the keys it generated. Fabric and mediator waits behave as before.
+  fixed:
+    - timestamp: '2026-12-11T12:00:00Z'
+      title: Never sign with a trust agent key its did:webvh gives another key's name
+      description: >-
+        A context did:webvh with an ML-DSA-87 key named that key `#key-0`, the id the trust agent
+        gives the DID's Ed25519 update key, so a signing key named `#key-0` signed EdDSA tokens with
+        the update key. New context documents name the key `#mldsa87-0`, the gateway checks the
+        published document lists it, and a signing key named as a did:webvh method signs only when
+        that DID publishes the same key under that id.
+    - timestamp: '2026-12-11T12:30:00Z'
+      title: Sign in to a refusing trust agent once per request, not once per key read
+      description: >-
+        A JWKS request read the same trust agent's keys up to four times, and each read signed in
+        again when the trust agent refused, about 7 KB per ML-DSA-87 sign-in. A refused sign-in is
+        now the answer for 5 seconds, until the control key changes.
+    - timestamp: '2026-12-11T13:00:00Z'
+      title: Read a trust agent signing key once for the issuer and the published keys
+      description: >-
+        On a cold start the gateway asked the trust agent for its signing key twice, once for the
+        token issuer and once for the JWKS, 4.6 KB each for an ML-DSA-87 key. The JWKS now reuses
+        the key read and checked for the issuer, so a key refused for signing is not published.
+    - timestamp: '2026-12-11T13:30:00Z'
+      title: Answer 503 instead of an empty key set when the signer's keys cannot be read
+      description: >-
+        /oauth2/jwks.json answered 200 with no keys when the gateway-wide signer's trust agent could
+        not be reached or refused the gateway and no earlier key was still published, which tells a
+        verifier the gateway has no keys. It now answers 503 with Retry-After; a set with keys is
+        still 200.
+    - timestamp: '2026-12-11T14:00:00Z'
+      title: Sign the first entry of an Ed25519 control key's did:webvh with a separate key
+      description: >-
+        The first log entry of a did:webvh the gateway creates for an Ed25519 control key was signed
+        by the control key it publishes. It is now signed by a fresh update key used only for it.
+        Logs already written keep working.
+    - timestamp: '2026-12-11T14:30:00Z'
+      title: Print the stored control key's DID when [vta] names no key file
+      description: >-
+        agent-gateway --vta-print-control-did failed unless [vta] set auth_key_source to a file://
+        path. It now prints the DID of the appliance's stored control key, the key the gateway
+        signs in with by default.
+    - timestamp: '2026-12-11T15:00:00Z'
+      title: Do not offer a rotation to ML-DSA-87 while one would be refused as too soon
+      description: >-
+        GET /v1/vta/status reported control_key.pqc_rotation_available as true in the 10 minutes
+        after a rotation, when an on-demand rotation answers 429. It is now false until one may be
+        asked for again.
+    - timestamp: '2026-12-11T15:30:00Z'
+      title: Keep control-key did:webvh logs within what a resolver fetches
+      description: >-
+        Each control-key rotation behind a did:webvh adds about 13.5 KB to its log between ML-DSA-87
+        keys, and a resolver fetches at most 200 KiB. From 75% of that, every entry written logs
+        did_log_nearly_full and GET /v1/vta/status reports control_key.did_log_nearly_full; a
+        rotation, scheduled or on demand, that would pass it is refused before anything is written.
+    - timestamp: '2026-12-11T16:00:00Z'
+      title: Keep only the committed update key seed beside a did:webvh log
+      description: >-
+        Seeds stored for entries that were never published stayed beside the log for good. After
+        each published entry the update key file now keeps only the seed that entry commits to,
+        read back from the published log, and prunes nothing when the log does not confirm it.
+    - timestamp: '2026-12-11T20:00:00Z'
+      title: Use the Trust Task versions that list ML-DSA-87 for ML-DSA-87 trust agent keys
+      description: >-
+        A conforming trust agent lists mldsa87 only from keys/create 0.3 and keys/sign-jws 0.3,
+        and refuses it at 0.1, which the gateway sent. An ML-DSA-87 context key is now minted
+        through keys/create/0.3 and an ML-DSA-87 key signs tokens through keys/sign-jws/0.3, as
+        it already signed credentials through keys/sign-document/0.3. Ed25519 keys keep the 0.1
+        versions, so released trust agents keep working.
+    - timestamp: '2026-12-11T21:20:00Z'
+      title: Read ML-DSA-87 trust agent keys through keys/list 0.4 and keys/show 0.3
+      description: >-
+        A conforming trust agent leaves mldsa87 keys out of keys/list before 0.4 and answers
+        them absent at keys/show before 0.3, while the gateway sent keys/list/0.2 and
+        keys/show/0.1, so an ML-DSA-87 context identity or token key could not be read. The
+        gateway now asks for keys/list/0.4 and keys/show/0.3 first, and falls back to 0.2 and
+        0.1 when the trust agent does not serve them, so released trust agents keep working.
+    - timestamp: '2026-12-11T21:10:00Z'
+      title: Warn about a missing audience allow-list for ML-DSA-87 tokens too
+      description: >-
+        A JWT bearer strategy stored without an audience allow-list logged a warning for
+        classical tokens but not for ML-DSA-87 ones, which are accepted the same way. The
+        warning is now logged for both.
+    - timestamp: '2026-12-11T21:20:00Z'
+      title: List only the ML-DSA-87 key under assertionMethod and fix the signing algorithm
+      description: >-
+        An ML-DSA-87 gateway listed its Ed25519 and ML-DSA-87 keys under assertionMethod but
+        signed each credential with one proof, so verifiers that require a proof per listed
+        algorithm refused them. It now lists only #key-3 there; Ed25519 stays under
+        authentication, and the startup repair no longer adds #key-2 back. The algorithm is
+        fixed when the identity is created: a gateway set to the other one refuses to start.
+    - timestamp: '2026-12-12T12:00:00Z'
+      title: Sign STS tokens with an ML-DSA-87 context key named by its trust agent record
+      description: >-
+        An ML-DSA-87 signing key named by the record the gateway provisions for a context
+        refused to sign, and naming it by its did:webvh method failed because the trust agent
+        holds no key under that id. A key named by its record now signs as its context's
+        did:webvh, with the method publishing its public key as kid, and signs nothing when
+        that DID publishes no such method. A key the trust agent does not hold is reported as
+        not found instead of a transport error, and is asked for again at most once a minute.
+  removed: []
+  security:
+    - timestamp: '2026-12-10T22:00:00Z'
+      title: Pre-rotate the update keys of control-key did:webvh logs
+      description: >-
+        Every did:webvh log the gateway publishes for a trust agent control key now commits, in
+        each entry, to the SHA-256 hash of the one Ed25519 update key that may sign the next
+        entry (nextKeyHashes). Each update key signs once and is published only in the entry it
+        signs, so no published key can rewrite the log. The next seed is stored beside the log,
+        owner-only and encrypted at rest, before the entry committing to it is published. Logs
+        written before turn pre-rotation on at their next entry.
+    - timestamp: '2026-12-11T12:00:00Z'
+      title: Pre-rotate the update keys of the gateway's own did:webvh log
+      description: >-
+        Every entry of the gateway's did:webvh log now commits, as nextKeyHashes, to one fresh
+        Ed25519 update key, and the next entry is signed by that key, which it reveals once in
+        updateKeys. The log is no longer signed by the gateway's published signing key, so no
+        key anyone can read can rewrite it. The next seed is kept beside the log in an
+        owner-only secret file, encrypted at rest when encryption is on, and stored before the
+        entry that commits to it is published. A log written before turns pre-rotation on at
+        its next entry, signed by the key it already trusts. The update_keys file keeps every
+        unspent seed, and a pre-rotated entry is appended only under the gateway DID lock: on a
+        volume without file locks the repair waits for the next start or promotion.
+    - timestamp: '2026-12-11T18:00:00Z'
+      title: Redact the issuer keys from debug output of the stored gateway identity
+      description: >-
+        The stored gateway identity (issuer_config.json as read) printed its Ed25519 private
+        JWK and its ML-DSA-87 seed in debug output. Its debug output now shows the DID only
+        and marks both keys as redacted.
+    - timestamp: '2026-12-11T18:10:00Z'
+      title: Accept a did:webvh token as the gateway's own only under a key of that DID
+      description: >-
+        A token claiming a did:webvh issuer counted as the gateway's own when any published
+        key was a method of that DID, and was then checked against every published key, so
+        one surface's key could sign a token claiming another surface's DID. The token's kid
+        must now be a method of the DID it claims; otherwise it is refused with
+        invalid_grant.
+    - timestamp: '2026-12-11T18:20:00Z'
+      title: Refuse an ML-DSA-87 public key that carries its private key
+      description: >-
+        An AKP JWK carrying priv was read as an ML-DSA-87 public key, because unknown JWK
+        members were dropped. It is now refused, as RFC 9964 tooling refuses it, so a JWKS
+        that publishes a private key surfaces as an error. The private key is never kept.
+    - timestamp: '2026-12-11T19:00:00Z'
+      title: Publish the gateway's ML-DSA-87 key only when signing_key_algorithm opts in
+      description: >-
+        A new gateway minted an ML-DSA-87 key by default and listed it beside its Ed25519
+        keys under assertionMethod while signing each credential with one proof, so
+        verifiers that require a proof under every published algorithm would refuse its
+        credentials. A gateway creating its identity now mints and publishes the key only
+        with did.signing_key_algorithm = mldsa87. An existing gateway keeps the keys it has
+        published, so what it already signed still verifies.
+    - timestamp: '2026-12-11T21:00:00Z'
+      title: Verify a token the gateway issued only under a key of the issuer it claims
+      description: >-
+        A token claiming the gateway's DID, an earlier issuer DID of the gateway or a did:key
+        whose key the gateway publishes was checked against every published key, so one
+        signer's key, such as a trust agent's, could sign as another signer's DID or as the
+        gateway. It now verifies only under the keys of the issuer it claims and is refused
+        with invalid_grant otherwise. Tokens already issued keep verifying.
+    - timestamp: '2026-12-11T21:10:00Z'
+      title: Keep fresh key seeds and did:webvh update key seeds in zeroized memory
+      description: >-
+        New control key, ML-DSA-87 and did:webvh update key seeds were drawn into a plain
+        array before they were wrapped, and the update key that signs a did:webvh log entry
+        went through a JSON private key. Seeds are now filled in place in zeroizing memory,
+        and the log signer is built from the seed directly, so no unwiped copy is left behind.
+  breaking: []

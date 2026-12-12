@@ -11,7 +11,7 @@ const CONNECTION: &str = "Signing trust agent";
 const AGENT_IDENTITY_CREDENTIAL_URI: &str = "https://fabric.affinidi.io/extensions/agent-identity-credential/v1";
 const AGENT_IDENTITY_BINDING_URI: &str = "https://fabric.affinidi.io/extensions/agent-identity-binding/v1";
 
-fn agent(world: &SurfaceWorld) -> &SigningTrustAgent {
+pub(crate) fn agent(world: &SurfaceWorld) -> &SigningTrustAgent {
     world
         .signing_trust_agent
         .as_ref()
@@ -35,7 +35,7 @@ fn decode_segment(segment: &str) -> Value {
     serde_json::from_slice(&bytes).expect("a JSON JWT segment")
 }
 
-fn jwt_parts(jwt: &str) -> (Value, Value) {
+pub(crate) fn jwt_parts(jwt: &str) -> (Value, Value) {
     let parts: Vec<&str> = jwt.split('.').collect();
     assert_eq!(parts.len(), 3, "not a compact JWT: {jwt}");
     (decode_segment(parts[0]), decode_segment(parts[1]))
@@ -88,15 +88,34 @@ async fn operator_has_connected_a_signing_trust_agent(
 ) {
     crate::steps::when::ensure_gateway_running(world).await;
     let agent = SigningTrustAgent::start(&context_id, &key_id).await;
-    let body = json!({
-        "name": CONNECTION,
-        "enabled": true,
-        "transport": "https",
-        "endpoint": agent.url,
-        "vta_did": agent.context_did(),
-        "default_context_id": context_id,
-        "control_identity": "did_key",
+    let control = json!({ "control_identity": "did_key", "control_key_algorithm": "ed25519" });
+    connect_signing_trust_agent(world, agent, control).await;
+}
+
+/// Add, pair and verify a connection to `agent`, which signs from then on,
+/// with the control identity and key algorithm `control` names.
+pub(crate) async fn connect_signing_trust_agent(
+    world: &mut SurfaceWorld,
+    agent: SigningTrustAgent,
+    control: Value,
+) {
+    let context_id = agent.context_id().to_string();
+    let mut body = json!({
+    "name": CONNECTION,
+    "enabled": true,
+    "transport": "https",
+    "endpoint": agent.url,
+    "vta_did": agent.vta_did(),
+    "default_context_id": context_id,
     });
+    body.as_object_mut()
+        .expect("an object")
+        .extend(
+            control
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+        );
     let created = send(world, Method::POST, "/v1/vta/connections", Some(&body)).await;
     assert_eq!(created.status, 201, "creating the connection: {}", created.body);
     let id = created.body["id"]
@@ -192,6 +211,11 @@ async fn trust_agent_is_an_older_release(world: &mut SurfaceWorld) {
     agent(world).become_older_release();
 }
 
+#[given("that trust agent is a released trust agent that serves keys/list 0.2 and keys/show 0.1")]
+async fn trust_agent_is_a_released_trust_agent(world: &mut SurfaceWorld) {
+    agent(world).become_released_trust_agent();
+}
+
 #[given("the trust agent can no longer be reached")]
 async fn trust_agent_can_no_longer_be_reached(world: &mut SurfaceWorld) {
     agent(world).stop();
@@ -219,7 +243,7 @@ async fn verifier_reads_published_token_keys(world: &mut SurfaceWorld) {
     });
 }
 
-fn issued_token(world: &SurfaceWorld) -> String {
+pub(crate) fn issued_token(world: &SurfaceWorld) -> String {
     let body = &world
         .caller_response
         .as_ref()
@@ -239,6 +263,73 @@ async fn issued_token_is_signed_by_the_trust_agent(world: &mut SurfaceWorld) {
     assert_eq!(header["alg"], "EdDSA", "{header}");
     assert_eq!(header["kid"], json!(agent.key_id()), "{header}");
     assert!(agent.signed_jws(&token), "the trust agent's key did not sign {token}");
+}
+
+#[then(expr = "the trust agent was asked for every token through Trust Task {string}")]
+async fn trust_agent_signed_every_token_through(
+    world: &mut SurfaceWorld,
+    task: String,
+) {
+    let tasks = agent(world).sign_jws_tasks();
+    assert!(!tasks.is_empty(), "the trust agent was asked for no token");
+    let expected = format!("https://trusttasks.org/spec/{task}");
+    assert!(
+        tasks
+            .iter()
+            .all(|asked| *asked == expected),
+        "expected only {expected}: {tasks:?}"
+    );
+}
+
+/// The `keys/list` or `keys/show` requests the trust agent was sent, of the
+/// task `task` names a version of.
+fn key_reads_of(
+    world: &SurfaceWorld,
+    task: &str,
+) -> Vec<String> {
+    let family = task
+        .rsplit_once('/')
+        .map_or(task, |(family, _)| family);
+    let family = format!("https://trusttasks.org/spec/{family}/");
+    agent(world)
+        .key_read_tasks()
+        .into_iter()
+        .filter(|asked| asked.starts_with(&family))
+        .collect()
+}
+
+#[then(expr = "the trust agent read keys only through Trust Task {string}")]
+async fn trust_agent_read_keys_only_through(
+    world: &mut SurfaceWorld,
+    task: String,
+) {
+    let asked = key_reads_of(world, &task);
+    let expected = format!("https://trusttasks.org/spec/{task}");
+    assert!(!asked.is_empty(), "the trust agent was asked for no key through {task}");
+    assert!(
+        asked
+            .iter()
+            .all(|a| *a == expected),
+        "expected only {expected}: {asked:?}"
+    );
+}
+
+#[then(expr = "the trust agent read keys through Trust Task {string} after refusing {string}")]
+async fn trust_agent_read_keys_through_after_refusing(
+    world: &mut SurfaceWorld,
+    served: String,
+    refused: String,
+) {
+    let asked = key_reads_of(world, &served);
+    let expected = [refused, served].map(|task| format!("https://trusttasks.org/spec/{task}"));
+    assert!(!asked.is_empty(), "the trust agent was asked for no key");
+    assert!(
+        asked.len().is_multiple_of(2)
+            && asked
+                .chunks(2)
+                .all(|pair| pair == expected),
+        "expected each read as {expected:?}: {asked:?}"
+    );
 }
 
 #[then("the issued token names the trust agent context's DID as its issuer")]
@@ -271,7 +362,16 @@ async fn mcp_server_received_credential_issued_by_the_context(
     world: &mut SurfaceWorld,
     server_name: String,
 ) {
-    let request = crate::steps::then::get_mcp_request_for_actor(world, &server_name);
+    let credential = forwarded_credential(world, &server_name);
+    assert_issued_by_the_trust_agent_context(world, &credential);
+}
+
+/// The first credential of the identity presentation a forwarded MCP request carries.
+pub(crate) fn forwarded_credential(
+    world: &SurfaceWorld,
+    server_name: &str,
+) -> Value {
+    let request = crate::steps::then::get_mcp_request_for_actor(world, server_name);
     let body = request.json_body();
     let meta = body
         .pointer("/params/_meta")
@@ -281,8 +381,7 @@ async fn mcp_server_received_credential_issued_by_the_context(
         .get(AGENT_IDENTITY_BINDING_URI)
         .or_else(|| meta.get("io.affinidi.fabric/agent-identity-binding"))
         .unwrap_or_else(|| panic!("the forwarded request carries no identity binding: {meta}"));
-    let credential = first_credential(&binding["verifiablePresentation"]);
-    assert_issued_by_the_trust_agent_context(world, &credential);
+    first_credential(&binding["verifiablePresentation"])
 }
 
 #[then("the agent card carries a presentation whose credential the trust agent context issued")]

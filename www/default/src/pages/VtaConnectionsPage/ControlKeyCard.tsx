@@ -3,6 +3,8 @@ import { apiClient } from '../../api';
 import { AppButton } from '../../components/shared/AppButton';
 import { CopyButton } from '../../components/shared/CopyButton';
 import { showToast } from '../../utils/toaster';
+import { PqcRotatePrompt } from './PqcRotatePrompt';
+import { offersPqcRotation } from './vtaConnectionHelpers';
 import type { VtaControlKeyStatus } from './types';
 
 interface ControlKeyCardProps {
@@ -50,13 +52,23 @@ export const ControlKeyCard: React.FC<ControlKeyCardProps> = ({
   canRotate,
   onRotated,
 }) => {
-  const [confirming, setConfirming] = useState(false);
+  /** Whether a rotation is being confirmed, and whether it is one to ML-DSA-87. */
+  const [confirming, setConfirming] = useState<false | 'configured' | 'mldsa87'>(false);
   const [busy, setBusy] = useState(false);
 
   const rotate = useCallback(async () => {
     setBusy(true);
     try {
-      const response = await apiClient.fetch(ROTATE_URL, { method: 'POST' });
+      const response = await apiClient.fetch(
+        ROTATE_URL,
+        confirming === 'mldsa87'
+          ? {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ algorithm: 'mldsa87' }),
+            }
+          : { method: 'POST' }
+      );
       if (!response.ok) {
         showToast('error', await refusal(response));
         return;
@@ -73,7 +85,7 @@ export const ControlKeyCard: React.FC<ControlKeyCardProps> = ({
     } finally {
       setBusy(false);
     }
-  }, [onRotated]);
+  }, [confirming, onRotated]);
 
   return (
     <div className="card shadow mb-4" data-testid="vta-control-key">
@@ -94,6 +106,14 @@ export const ControlKeyCard: React.FC<ControlKeyCardProps> = ({
           </code>
           <CopyButton text={controlKey.control_did} title="Copy the DID" />
         </div>
+        {canRotate && !confirming && offersPqcRotation(controlKey) && (
+          <div className="mb-2">
+            <PqcRotatePrompt
+              onRotate={() => setConfirming('mldsa87')}
+              data-testid="vta-control-key-pqc-rotate"
+            />
+          </div>
+        )}
         <div className="small mb-1" data-testid="vta-control-key-rotated-at">
           {controlKey.rotated_at ? `Rotated ${when(controlKey.rotated_at)}` : 'Never rotated'}
         </div>
@@ -108,7 +128,7 @@ export const ControlKeyCard: React.FC<ControlKeyCardProps> = ({
         {canRotate && !confirming && (
           <AppButton
             variant="outline-primary"
-            onClick={() => setConfirming(true)}
+            onClick={() => setConfirming('configured')}
             data-testid="vta-control-key-rotate"
           >
             Rotate control key
@@ -118,8 +138,9 @@ export const ControlKeyCard: React.FC<ControlKeyCardProps> = ({
         {canRotate && confirming && (
           <div className="alert alert-warning mb-0" role="alertdialog">
             <p className="mb-2" data-testid="vta-control-key-confirm-text">
-              The gateway moves its access on the trust agent to a new key. Signing keys and issuer
-              DIDs do not change, and requests in flight keep working.
+              {confirming === 'mldsa87'
+                ? 'The gateway signs in to its trust agent with a new ML-DSA-87 key, which is post-quantum safe. The trust agent must support ML-DSA-87 sign-in. Signing keys and issuer DIDs do not change, and requests in flight keep working.'
+                : 'The gateway moves its access on the trust agent to a new key. Signing keys and issuer DIDs do not change, and requests in flight keep working.'}
             </p>
             <AppButton
               variant="primary"

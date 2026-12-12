@@ -10,7 +10,7 @@ import { DOCS_URL } from '../config/docs';
 import { VtaConnectionsList } from './VtaConnectionsPage/VtaConnectionsList';
 import { ControlKeyCard } from './VtaConnectionsPage/ControlKeyCard';
 import { StrandedAgentsError, useVtaConnections } from './VtaConnectionsPage/useVtaConnections';
-import type { VtaConnection } from './VtaConnectionsPage/types';
+import type { ControlKeyAlgorithm, VtaConnection } from './VtaConnectionsPage/types';
 
 /** What a Verifiable Trust Agent is for, shown while none is connected. */
 const EMPTY_BODY =
@@ -70,10 +70,10 @@ const TrustAgentsPage: React.FC<TrustAgentsPageProps> = ({ externalSearchTerm, o
   }, [anyRotating, refresh]);
 
   const handleRotateKey = useCallback(
-    async (connection: VtaConnection) => {
+    async (connection: VtaConnection, algorithm?: ControlKeyAlgorithm) => {
       setBusyId(connection.id);
       try {
-        const outcome = await rotateControlKey(connection);
+        const outcome = await rotateControlKey(connection, algorithm);
         showToast(
           'success',
           outcome === 'finished'

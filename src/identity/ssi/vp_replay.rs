@@ -345,7 +345,7 @@ fn keyed_form(
             .and_then(Value::as_str)
     };
     match (text("type")?, text("cryptosuite"), jws_alg) {
-        ("DataIntegrityProof", Some("eddsa-rdfc-2022" | "eddsa-jcs-2022"), None)
+        ("DataIntegrityProof", Some("eddsa-rdfc-2022" | "eddsa-jcs-2022" | "mldsa87-jcs-2024"), None)
         | ("Ed25519Signature2020", None, None)
         | ("Ed25519Signature2018" | "JsonWebSignature2020", None, Some("EdDSA")) => Some(KeyedForm::AsIs),
         ("DataIntegrityProof", Some("ecdsa-rdfc-2019" | "ecdsa-jcs-2019"), None)
@@ -1912,6 +1912,7 @@ mod tests {
         let proofs = [
             data_integrity("eddsa-rdfc-2022", base58, &signature),
             data_integrity("eddsa-jcs-2022", base58, &signature),
+            data_integrity("mldsa87-jcs-2024", base58, &[3_u8; 4627]),
             json!({ "type": "Ed25519Signature2020", "proofValue": multibase::encode(base58, signature) }),
             jws_proof("Ed25519Signature2018", "EdDSA", &signature),
             jws_proof("JsonWebSignature2020", "EdDSA", &signature),

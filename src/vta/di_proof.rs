@@ -1,4 +1,11 @@
-//! `eddsa-jcs-2022` Data-Integrity proof over a Trust Task document.
+//! `eddsa-jcs-2022` Data-Integrity proof over a Trust Task document, or
+//! `mldsa87-jcs-2024` when the control key is ML-DSA-87.
+//!
+//! The ML-DSA-87 proof is made by `affinidi-data-integrity`, the library the
+//! VTA verifies with: SHA-512 of each canonical form, so a 128-byte signing
+//! input, signed with pure, deterministic ML-DSA-87 under an empty context. The
+//! suite is opt-in there, so it is always named. The Ed25519 recipe below is
+//! unchanged.
 //!
 //! The VTA authenticates a holder-submitted Trust Task by verifying this proof
 //! with a `did:key` resolver (the proof's `verificationMethod` is the proven
@@ -31,8 +38,10 @@ use sha2::{Digest, Sha256};
 
 use super::control_key::SignerKeyProvider;
 use super::error::VtaError;
+use crate::config::vta::ControlKeyAlgorithm;
 
 pub const CRYPTOSUITE_EDDSA_JCS_2022: &str = "eddsa-jcs-2022";
+pub const CRYPTOSUITE_MLDSA87_JCS_2024: &str = "mldsa87-jcs-2024";
 pub const PROOF_TYPE_DATA_INTEGRITY: &str = "DataIntegrityProof";
 /// The signer proves control of the identifier (not a third-party attestation).
 pub const PROOF_PURPOSE_AUTHENTICATION: &str = "authentication";
@@ -41,9 +50,63 @@ fn jcs(value: &Value) -> Result<String, VtaError> {
     serde_json_canonicalizer::to_string(value).map_err(|e| VtaError::Signing(format!("JCS canonicalisation: {e}")))
 }
 
-/// Produce the `eddsa-jcs-2022` proof object for `document` (which must **not**
-/// already carry a `proof` member) signed by `key` for `proof_purpose`.
+/// Produce the proof object for `document` (which must **not** already carry a
+/// `proof` member) signed by `key` for `proof_purpose`, in the cryptosuite of
+/// the key's algorithm.
 pub async fn sign_document(
+    document: &Value,
+    key: &dyn SignerKeyProvider,
+    proof_purpose: &str,
+) -> Result<Value, VtaError> {
+    match key.algorithm() {
+        ControlKeyAlgorithm::Ed25519 => sign_eddsa_jcs_2022(document, key, proof_purpose).await,
+        ControlKeyAlgorithm::MlDsa87 => sign_mldsa87_jcs_2024(document, key, proof_purpose).await,
+    }
+}
+
+/// The control key as the signer `affinidi-data-integrity` signs through.
+struct LibrarySigner<'a>(&'a dyn SignerKeyProvider);
+
+#[async_trait::async_trait]
+impl affinidi_data_integrity::signer::Signer for LibrarySigner<'_> {
+    fn key_type(&self) -> affinidi_secrets_resolver::secrets::KeyType {
+        affinidi_secrets_resolver::secrets::KeyType::MlDsa87
+    }
+
+    fn verification_method(&self) -> &str {
+        self.0.verification_method()
+    }
+
+    async fn sign(
+        &self,
+        data: &[u8],
+    ) -> Result<Vec<u8>, affinidi_data_integrity::DataIntegrityError> {
+        self.0
+            .sign(data)
+            .await
+            .map_err(affinidi_data_integrity::DataIntegrityError::signing)
+    }
+}
+
+async fn sign_mldsa87_jcs_2024(
+    document: &Value,
+    key: &dyn SignerKeyProvider,
+    proof_purpose: &str,
+) -> Result<Value, VtaError> {
+    use affinidi_data_integrity::{DataIntegrityProof, SignOptions, crypto_suites::CryptoSuite};
+    let proof = DataIntegrityProof::sign(
+        document,
+        &LibrarySigner(key),
+        SignOptions::new()
+            .with_cryptosuite(CryptoSuite::MlDsa87Jcs2024)
+            .with_proof_purpose(proof_purpose),
+    )
+    .await
+    .map_err(|e| VtaError::Signing(format!("{CRYPTOSUITE_MLDSA87_JCS_2024} proof: {e}")))?;
+    serde_json::to_value(proof).map_err(|e| VtaError::Signing(format!("{CRYPTOSUITE_MLDSA87_JCS_2024} proof: {e}")))
+}
+
+async fn sign_eddsa_jcs_2022(
     document: &Value,
     key: &dyn SignerKeyProvider,
     proof_purpose: &str,
@@ -183,6 +246,80 @@ mod tests {
                 .is_some_and(|v| v.starts_with('z')),
             "a numeric claim set still yields a multibase proof value"
         );
+    }
+
+    fn ml_dsa_87_key() -> ControlKey {
+        ControlKey::ml_dsa_87_from_seeds([21u8; 32], [22u8; 32])
+            .with_stable_did("did:webvh:QmScid:gateway.example:vta-auth:c1".to_string(), None)
+            .expect("a did:webvh")
+    }
+
+    fn ml_dsa_87_public_bytes(key: &ControlKey) -> Vec<u8> {
+        let (_, bytes) = multibase::decode(key.public_key_multibase()).expect("multibase");
+        affinidi_secrets_resolver::multicodec::MultiEncoded::new(&bytes)
+            .expect("multicodec")
+            .data()
+            .to_vec()
+    }
+
+    /// The VTA verifies with `affinidi-data-integrity`, so the proof must
+    /// verify there under the key the `did:webvh` publishes.
+    #[tokio::test]
+    async fn an_ml_dsa_87_key_signs_mldsa87_jcs_2024_that_the_library_verifies() {
+        use affinidi_data_integrity::{DataIntegrityProof, VerifyOptions};
+        let key = ml_dsa_87_key();
+        let doc = json!({ "id": "urn:uuid:1", "type": "https://trusttasks.org/spec/auth/authenticate/0.3",
+            "payload": { "challenge": "abc", "iat": 1_761_000_000 } });
+
+        let proof = sign_document(&doc, &key, PROOF_PURPOSE_AUTHENTICATION)
+            .await
+            .expect("signed");
+
+        assert_eq!(proof["cryptosuite"], json!(CRYPTOSUITE_MLDSA87_JCS_2024));
+        assert_eq!(proof["type"], json!(PROOF_TYPE_DATA_INTEGRITY));
+        assert_eq!(proof["proofPurpose"], json!(PROOF_PURPOSE_AUTHENTICATION));
+        assert_eq!(proof["verificationMethod"], json!("did:webvh:QmScid:gateway.example:vta-auth:c1#key-1"));
+        assert!(
+            proof
+                .get("@context")
+                .is_none(),
+            "{proof}"
+        );
+        let proof_value = proof["proofValue"]
+            .as_str()
+            .expect("proofValue");
+        assert!(proof_value.starts_with('z'), "base58btc: {proof_value}");
+        let (_, signature) = multibase::decode(proof_value).expect("multibase");
+        assert_eq!(signature.len(), 4627);
+
+        let parsed: DataIntegrityProof = serde_json::from_value(proof).expect("a Data Integrity proof");
+        parsed
+            .verify_with_public_key(&doc, &ml_dsa_87_public_bytes(&key), VerifyOptions::new())
+            .expect("verifies under the published key");
+
+        let mut tampered = doc.clone();
+        tampered["payload"]["challenge"] = json!("abd");
+        assert!(
+            parsed
+                .verify_with_public_key(&tampered, &ml_dsa_87_public_bytes(&key), VerifyOptions::new())
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_ed25519_key_still_signs_eddsa_jcs_2022() {
+        let proof =
+            sign_document(&json!({ "id": "x" }), &ControlKey::from_seed([3u8; 32]), PROOF_PURPOSE_AUTHENTICATION)
+                .await
+                .expect("signed");
+        assert_eq!(proof["cryptosuite"], json!(CRYPTOSUITE_EDDSA_JCS_2022));
+        let (_, signature) = multibase::decode(
+            proof["proofValue"]
+                .as_str()
+                .expect("proofValue"),
+        )
+        .expect("multibase");
+        assert_eq!(signature.len(), 64);
     }
 
     /// RFC 8785 orders object members by key, so the same claims in a different

@@ -1840,6 +1840,15 @@ fn jwks_keys(jwks: &serde_json::Value) -> Vec<serde_json::Value> {
         .unwrap_or_default()
 }
 
+fn keys_of_did(
+    keys: Vec<serde_json::Value>,
+    did: &str,
+) -> Vec<serde_json::Value> {
+    keys.into_iter()
+        .filter(|key| crate::identity::authority::is_key_of(key, did))
+        .collect()
+}
+
 /// Appends each of `more` that `keys` does not already hold.
 fn merge_keys(
     keys: &mut Vec<serde_json::Value>,
@@ -1864,31 +1873,79 @@ impl CredentialAuthority for ApplianceAuthority {
     /// The current signer's keys, then every earlier and built-in key. A
     /// current signer that cannot be resolved, such as one whose trust agent
     /// cannot be reached, leaves its keys published until the tokens it last
-    /// signed have expired.
+    /// signed have expired. With none of those either, its error: an empty
+    /// set would tell a verifier the gateway has no keys.
     async fn issuer_jwks(&self) -> anyhow::Result<serde_json::Value> {
         let current = match self.current().await {
             Ok(current) => current.issuer_jwks().await,
             Err(e) => Err(e),
         };
-        let mut keys = match current {
-            Ok(current) => jwks_keys(&current),
+        let (mut keys, failed) = match current {
+            Ok(current) => (jwks_keys(&current), None),
             Err(e) => {
                 tracing::warn!(
                     target: "vta_audit",
                     error = %e,
                     "the gateway-wide signer's keys could not be read; publishing the earlier ones",
                 );
-                self.last_signer()
+                let earlier = self
+                    .last_signer()
                     .await
                     .map(|last| last.keys)
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                (earlier, Some(e))
             }
         };
         for signer in self.live_signers().await {
             merge_keys(&mut keys, signer.keys);
         }
         merge_keys(&mut keys, self.built_in_keys().await);
-        Ok(serde_json::json!({ "keys": keys }))
+        match failed {
+            Some(e) if keys.is_empty() => Err(e),
+            _ => Ok(serde_json::json!({ "keys": keys })),
+        }
+    }
+
+    /// The keys of `did` among those [`Self::issuer_jwks`] publishes: as the
+    /// current and built-in signers attribute them, and of the earlier ones'
+    /// those whose own form names `did`.
+    async fn issuer_jwks_of(
+        &self,
+        did: &str,
+    ) -> anyhow::Result<serde_json::Value> {
+        let current = match self.current().await {
+            Ok(current) => current
+                .issuer_jwks_of(did)
+                .await
+                .map(|jwks| jwks_keys(&jwks)),
+            Err(e) => Err(e),
+        };
+        let (mut keys, failed) = match current {
+            Ok(keys) => (keys, None),
+            Err(e) => {
+                let earlier = self
+                    .last_signer()
+                    .await
+                    .map(|last| last.keys)
+                    .unwrap_or_default();
+                (keys_of_did(earlier, did), Some(e))
+            }
+        };
+        for signer in self.live_signers().await {
+            merge_keys(&mut keys, keys_of_did(signer.keys, did));
+        }
+        for authority in self.built_in_signers().await {
+            if let Ok(jwks) = authority
+                .issuer_jwks_of(did)
+                .await
+            {
+                merge_keys(&mut keys, jwks_keys(&jwks));
+            }
+        }
+        match failed {
+            Some(e) if keys.is_empty() => Err(e),
+            _ => Ok(serde_json::json!({ "keys": keys })),
+        }
     }
 
     /// The issuer DIDs of the last signer, while it may have signed
@@ -3382,6 +3439,39 @@ mod tests {
         }
     }
 
+    /// One JWKS request against a trust agent that refuses the gateway's
+    /// sign-in signs in once, though it reads the trust agent's keys for the
+    /// current signer and for the built-in ones.
+    #[tokio::test]
+    async fn one_jwks_request_to_a_refusing_trust_agent_signs_in_once() {
+        let (base, attempts) = crate::vta::client::test_support::spawn_refusing_trust_agent().await;
+        let client = Arc::new(
+            crate::vta::client::VtaRestClient::new(
+                &base,
+                "did:webvh:vta.example",
+                Arc::new(crate::vta::control_key::ControlKey::from_seed([6u8; 32])),
+                std::time::Duration::from_secs(5),
+                4,
+                None,
+            )
+            .expect("client"),
+        );
+        let vta: Arc<dyn CredentialAuthority> =
+            Arc::new(crate::vta::authority::VtaCredentialAuthority::new(client, "appliance-key".to_string(), None));
+        let mut dir = directory_with(Some(vta));
+        dir.defaults
+            .insert(KeyPurpose::Jwt, vta_jwt_ref("appliance-key"));
+        let authority = ApplianceAuthority::new(Arc::new(dir));
+        assert!(
+            authority
+                .issuer_jwks()
+                .await
+                .is_err(),
+            "no keys to publish is an error, not an empty set"
+        );
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
     /// Tokens and their JWKS follow the gateway-wide default as it changes,
     /// with no restart: the authority resolves the key on every call.
     #[tokio::test]
@@ -3489,6 +3579,58 @@ mod tests {
             ),
             vec!["b-1", "a-1"],
             "the signing key first, then the earlier signer's and the gateway's own"
+        );
+    }
+
+    /// A DID's keys are the current signer's own for its DID and, of an earlier
+    /// signer's, those whose form names the DID: a key with a bare kid that an
+    /// earlier signer published names no DID, and no signer's key is another DID's.
+    #[tokio::test]
+    async fn the_keys_of_an_issuer_are_only_the_keys_it_signs_with() {
+        let default = Arc::new(SwitchableDefault(std::sync::Mutex::new(default_signing_with("key-a"))));
+        let dir = directory_with(None);
+        for (key_id, authority) in [
+            ("key-a", StubAuthority::new("did:webvh:a", vec!["did:webvh:a#key-0", "gateway-jwt"])),
+            ("key-b", StubAuthority::new("did:webvh:b", vec!["did:webvh:b#key-0"])),
+        ] {
+            dir.cache
+                .write()
+                .await
+                .insert(vta_jwt_ref(key_id), authority as Arc<dyn CredentialAuthority>);
+        }
+        let authority = ApplianceAuthority::new(Arc::new(
+            dir.with_appliance_default(Arc::clone(&default) as Arc<dyn ApplianceSigningDefault>),
+        ));
+        authority
+            .sign_token(&serde_json::json!({ "sub": "u" }))
+            .await
+            .unwrap();
+        *default.0.lock().unwrap() = default_signing_with("key-b");
+
+        let keys_of = async |did: &str| {
+            kids(
+                &authority
+                    .issuer_jwks_of(did)
+                    .await
+                    .unwrap(),
+            )
+        };
+        assert_eq!(keys_of("did:webvh:b").await, ["did:webvh:b#key-0"], "the current signer's");
+        assert_eq!(keys_of("did:webvh:a").await, ["did:webvh:a#key-0"], "the earlier signer's own method");
+        assert!(
+            keys_of("did:webvh:other")
+                .await
+                .is_empty()
+        );
+        assert_eq!(
+            kids(
+                &authority
+                    .issuer_jwks()
+                    .await
+                    .unwrap()
+            ),
+            ["did:webvh:b#key-0", "did:webvh:a#key-0", "gateway-jwt"],
+            "every key stays published"
         );
     }
 
@@ -4181,15 +4323,13 @@ mod tests {
         std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
 
         let later = restarted(gone, &path).await;
-        assert_eq!(
-            kids(
-                &later
-                    .issuer_jwks()
-                    .await
-                    .unwrap()
-            ),
-            Vec::<String>::new(),
-            "nothing it signed is outstanding, and the gateway's own key signed nothing"
+        assert!(
+            later
+                .issuer_jwks()
+                .await
+                .is_err(),
+            "nothing it signed is outstanding and the gateway's own key signed nothing, so there is no key \
+             set to publish"
         );
         assert!(
             !later

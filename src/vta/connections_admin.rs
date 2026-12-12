@@ -302,6 +302,10 @@ pub struct VtaConnectionRequest {
     /// Applies when the gateway mints the control key (no `control_key_ref`).
     #[serde(default)]
     pub control_identity: ControlIdentity,
+    /// The algorithm of a control key the gateway mints: `ed25519` or
+    /// `mldsa87`. Absent means `ed25519`.
+    #[serde(default)]
+    pub control_key_algorithm: Option<crate::config::vta::ControlKeyAlgorithm>,
 }
 
 #[derive(Debug, Serialize)]
@@ -741,6 +745,7 @@ pub async fn create_connection(
         return response.into_response();
     }
     let control_identity = body.control_identity;
+    let control_key_algorithm = body.control_key_algorithm;
     let mut connection = to_connection(uuid::Uuid::new_v4().to_string(), body, VtaConnectionStatus::Unpaired);
 
     // Every connection gets its **own** control key: revoking one
@@ -754,8 +759,14 @@ pub async fn create_connection(
         .map(|r| r.trim().is_empty())
         .unwrap_or(true)
         && let Some(Extension(secrets)) = secrets_store.as_ref()
-        && let Err(response) =
-            give_connection_a_control_identity(&state, secrets, &mut connection, control_identity).await
+        && let Err(response) = give_connection_a_control_identity(
+            &state,
+            secrets,
+            &mut connection,
+            control_identity,
+            control_key_algorithm,
+        )
+        .await
     {
         return response.into_response();
     }
@@ -784,8 +795,84 @@ pub async fn create_connection(
     }
 }
 
+/// Every connection in `connections` as the API shows it.
+async fn present_all(
+    state: &VtaConnectionAdminState,
+    connections: Vec<VtaConnection>,
+) -> Vec<VtaConnection> {
+    let mut shown = Vec::with_capacity(connections.len());
+    for connection in connections {
+        shown.push(present_one(state, connection).await);
+    }
+    shown
+}
+
+/// A stored connection as the API shows it, with what is derived from its
+/// public key and this gateway.
+async fn present_one(
+    state: &VtaConnectionAdminState,
+    connection: VtaConnection,
+) -> VtaConnection {
+    let algorithm = control_key_algorithm(state, &connection).await;
+    present(connection, state.key_rotator.is_some(), algorithm)
+}
+
+/// The algorithm of the connection's control key, read from its public key,
+/// never from the secrets store: a `did:key` names an Ed25519 key, and a
+/// published `did:webvh` declares the key at the connection's verification
+/// method. `None` when the connection holds no key or the log cannot be read.
+async fn control_key_algorithm(
+    state: &VtaConnectionAdminState,
+    connection: &VtaConnection,
+) -> Option<crate::config::vta::ControlKeyAlgorithm> {
+    connection
+        .control_key_ref
+        .as_ref()?;
+    let did = match connection
+        .control_did
+        .as_deref()
+    {
+        None => return Some(crate::config::vta::ControlKeyAlgorithm::Ed25519),
+        Some(did) => did,
+    };
+    if let Some(multibase) = did.strip_prefix("did:key:") {
+        return crate::vta::control_key::multikey_algorithm(multibase);
+    }
+    let dir = state
+        .auth_did_publisher
+        .as_ref()?
+        .dir(&connection.id)
+        .ok()?;
+    let raw = crate::storage::did_artifacts::read_did_log_raw(&dir)
+        .await
+        .ok()??;
+    let fragment = connection
+        .control_key_state
+        .verification_method
+        .as_deref()
+        .unwrap_or("#key-1")
+        .rsplit('#')
+        .next()?
+        .to_string();
+    crate::vta::auth_did::declared_keys(&raw)
+        .into_iter()
+        .find(|key| key.fragment == fragment)
+        .and_then(|key| crate::vta::control_key::multikey_algorithm(&key.multibase))
+}
+
 /// A stored connection as the API shows it.
-fn present(mut connection: VtaConnection) -> VtaConnection {
+fn present(
+    mut connection: VtaConnection,
+    can_publish: bool,
+    algorithm: Option<crate::config::vta::ControlKeyAlgorithm>,
+) -> VtaConnection {
+    connection
+        .control_key_state
+        .pqc_rotation_available =
+        Some(crate::vta::connection_key_rotation::pqc_rotation_available(&connection, can_publish));
+    connection
+        .control_key_state
+        .control_key_algorithm = algorithm;
     // A rotation under way names the secrets-store entries of both keys; what
     // the page needs is the phase and the times.
     if let Some(rotation) = connection
@@ -799,6 +886,39 @@ fn present(mut connection: VtaConnection) -> VtaConnection {
             .clear();
     }
     connection
+}
+
+/// Body of a control-key rotation request. Every field is optional, and so is
+/// the body.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RotateControlKeyRequest {
+    /// The algorithm of the new key: `ed25519` or `mldsa87`. Absent keeps the
+    /// configured one.
+    #[serde(default)]
+    pub algorithm: Option<crate::config::vta::ControlKeyAlgorithm>,
+}
+
+/// The algorithm a rotation request names: none for an empty body, `400` for
+/// one that does not parse.
+fn requested_algorithm(
+    body: &[u8]
+) -> Result<Option<crate::config::vta::ControlKeyAlgorithm>, axum::response::Response> {
+    if body
+        .iter()
+        .all(u8::is_ascii_whitespace)
+    {
+        return Ok(None);
+    }
+    serde_json::from_slice::<RotateControlKeyRequest>(body)
+        .map(|request| request.algorithm)
+        .map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                ErrorBody::json("the body may only name an algorithm: {\"algorithm\": \"ed25519\" | \"mldsa87\"}"),
+            )
+                .into_response()
+        })
 }
 
 /// `GET /v1/vta/connections` — list connections.
@@ -826,10 +946,7 @@ pub async fn list_connections(
     match state.store.list().await {
         Ok(mut connections) => {
             connections.retain(|connection| connection_allowed(connection, &context, &scope));
-            let connections: Vec<VtaConnection> = connections
-                .into_iter()
-                .map(present)
-                .collect();
+            let connections = present_all(&state, connections).await;
             (StatusCode::OK, Json(connections)).into_response()
         }
         Err(e) => {
@@ -864,7 +981,7 @@ pub async fn get_connection(
     }
     match state.store.get(&id).await {
         Ok(Some(connection)) if connection_allowed(&connection, &context, &scope) => {
-            (StatusCode::OK, Json(present(connection))).into_response()
+            (StatusCode::OK, Json(present_one(&state, connection).await)).into_response()
         }
         Ok(_) => not_found().into_response(),
         Err(e) => {
@@ -1173,7 +1290,9 @@ pub async fn delete_connection(
 fn operator_message(error: &crate::vta::VtaError) -> String {
     use crate::vta::VtaError as E;
     match error {
-        E::Http { .. } | E::Transport(_) | E::Protocol(_) => error.to_string(),
+        E::Http { .. } | E::MlDsa87SignInRefused { .. } | E::Transport(_) | E::Protocol(_) | E::KeyNotFound(_) => {
+            error.to_string()
+        }
         E::Signing(_) | E::Config(_) | E::QuotaExceeded(_) => error.log_detail().to_string(),
     }
 }
@@ -1606,18 +1725,41 @@ pub async fn connection_status(
 /// key. A publisher that fails is an error, not a fallback: the identifier the
 /// operator is about to grant would otherwise silently differ from the one
 /// they asked for.
+///
+/// The key is ML-DSA-87 when the connection gets a `did:webvh` and Ed25519
+/// otherwise, unless `algorithm` names one. ML-DSA-87 without a `did:webvh` is
+/// refused: its `did:key` is too large to authenticate as.
 async fn give_connection_a_control_identity(
     state: &VtaConnectionAdminState,
     secrets: &Arc<dyn SecretsStore>,
     connection: &mut VtaConnection,
     identity: ControlIdentity,
+    algorithm: Option<crate::config::vta::ControlKeyAlgorithm>,
 ) -> Result<(), (StatusCode, Json<ErrorBody>)> {
-    let key = crate::vta::control_key::ControlKey::generate();
+    use crate::config::vta::{ControlDidMethod, ControlKeyAlgorithm};
+    let publisher = state
+        .auth_did_publisher
+        .as_ref()
+        .filter(|_| identity == ControlIdentity::Webvh);
+    let method = if publisher.is_some() {
+        ControlDidMethod::DidWebvh
+    } else {
+        ControlDidMethod::DidKey
+    };
+    let algorithm = algorithm.unwrap_or(ControlKeyAlgorithm::TRUST_AGENT_DEFAULT);
+    if algorithm == ControlKeyAlgorithm::MlDsa87 && method == ControlDidMethod::DidKey {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            ErrorBody::json(
+                "control_key_algorithm mldsa87 needs a did:webvh control identity, and this connection would \
+                 authenticate as a did:key",
+            ),
+        ));
+    }
+    let key = crate::vta::control_key::ControlKey::generate_for(algorithm);
     connection.control_key_ref =
         Some(store_connection_control_key(secrets, &connection.id, connection.tenant_id.clone(), &key).await?);
-    if identity == ControlIdentity::Webvh
-        && let Some(publisher) = &state.auth_did_publisher
-    {
+    if let Some(publisher) = publisher {
         let did = publisher
             .publish(&connection.id, &key)
             .await
@@ -1630,10 +1772,10 @@ async fn give_connection_a_control_identity(
     Ok(())
 }
 
-/// Store this connection's own Ed25519 control key: the seed goes in the
-/// secrets store, returning the reference to record.
+/// Store this connection's own control key, with its algorithm, in the secrets
+/// store, returning the reference to record.
 ///
-/// The seed never touches the connection record, so a leaked record file
+/// The key never touches the connection record, so a leaked record file
 /// cannot authenticate to the VTA; and the key is per connection, so revoking
 /// one cannot strand the others.
 async fn store_connection_control_key(
@@ -1643,17 +1785,15 @@ async fn store_connection_control_key(
     key: &crate::vta::control_key::ControlKey,
 ) -> Result<String, (StatusCode, Json<ErrorBody>)> {
     let control_did = crate::vta::control_key::SignerKeyProvider::did(key).to_string();
-    let seed = key.seed_hex();
+    let algorithm = key.algorithm().as_str();
     let secret_id = format!("vta-control-key-{connection_id}");
     secrets
         .create(crate::secrets::CreateSecretRequest {
             tenant_id,
             name: format!("VTA control key ({connection_id})"),
             secret_id: secret_id.clone(),
-            description: Some(format!(
-                "Ed25519 control-key seed the gateway authenticates to this VTA with ({control_did})."
-            )),
-            value: seed,
+            description: Some(format!("{algorithm} control key the gateway authenticates to this VTA with.")),
+            value: key.stored_value().to_string(),
             secret_type: "General".to_string(),
             tags: vec!["vta".to_string()],
         })
@@ -1666,6 +1806,7 @@ async fn store_connection_control_key(
         target: "vta_audit",
         connection_id = %connection_id,
         control_did = %control_did,
+        algorithm = %algorithm,
         "minted a per-connection VTA control key",
     );
     Ok(secret_id)
@@ -1750,10 +1891,12 @@ async fn bootstrap_control_did(
     if let Some(did) = vta_config.auth_did.as_deref() {
         return Ok(did.to_string());
     }
-    let key = crate::vta::build_control_key_material(vta_config)
-        .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, ErrorBody::json(e.log_detail())))?;
-    crate::vta::control_key_did(&key.seed_hex()).map_err(|e| (StatusCode::BAD_REQUEST, ErrorBody::json(e.log_detail())))
+    let key =
+        crate::vta::build_control_key_material(vta_config, crate::vta::appliance_control_key_algorithm(vta_config))
+            .await
+            .and_then(crate::vta::control_key::ControlKey::identified)
+            .map_err(|e| (StatusCode::BAD_REQUEST, ErrorBody::json(e.log_detail())))?;
+    Ok(crate::vta::control_key::SignerKeyProvider::did(&key).to_string())
 }
 
 /// `GET /v1/vta/status` — the appliance's signing-deployment tier.
@@ -1900,8 +2043,9 @@ fn rotation_refusal(error: &crate::vta::control_key_live::RotateNowError) -> (St
     use crate::vta::control_key_live::RotateNowError as E;
     match error {
         E::NotConfigured => {
-            (StatusCode::NOT_FOUND, None, "this gateway holds no did:key control key it can rotate".to_string())
+            (StatusCode::NOT_FOUND, None, "this gateway holds no control key it can rotate".to_string())
         }
+        E::CannotRotate(reason) => (StatusCode::CONFLICT, None, (*reason).to_string()),
         E::InProgress => (StatusCode::CONFLICT, None, "a rotation is already running".to_string()),
         E::Standby => (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1921,8 +2065,9 @@ fn rotation_refusal(error: &crate::vta::control_key_live::RotateNowError) -> (St
     }
 }
 
-/// `POST /v1/vta/control-key/rotate` — move the gateway's access entry on its
-/// trust agent to a new control `did:key`, now.
+/// `POST /v1/vta/control-key/rotate` — rotate the control key of the `[vta]`
+/// block now: a `did:key` moves the gateway's access entry to a new `did:key`,
+/// and a `did:webvh` the gateway publishes gets a new ML-DSA-87 key inside it.
 ///
 /// Signing keys and issuer identities are untouched; only the key the gateway
 /// authenticates with changes. Needs key management edit rights.
@@ -1932,6 +2077,7 @@ pub async fn rotate_control_key(
     Extension(rbac_config): Extension<Arc<RbacConfig>>,
     pat: Option<Extension<PatContext>>,
     context: Option<Extension<PatTenantContext>>,
+    body: axum::body::Bytes,
 ) -> axum::response::Response {
     if let Err(e) = require_permission(
         &user_id,
@@ -1952,8 +2098,13 @@ pub async fn rotate_control_key(
         )
             .into_response();
     }
+    let algorithm = match requested_algorithm(&body) {
+        Ok(algorithm) => algorithm,
+        Err(refused) => return refused,
+    };
     let result =
-        crate::vta::control_key_live::rotate_now(crate::vta::control_key_live::Trigger::Api, Some(&user_id)).await;
+        crate::vta::control_key_live::rotate_now(crate::vta::control_key_live::Trigger::Api, Some(&user_id), algorithm)
+            .await;
     match &result {
         Ok(report) => security_records::control_key_rotated(
             security_records::actor(),
@@ -1966,6 +2117,8 @@ pub async fn rotate_control_key(
                         .clone(),
                 ),
                 current: Some(report.control_did.clone()),
+                previous_algorithm: Some(report.previous_algorithm),
+                algorithm: Some(report.algorithm),
             },
         ),
         Err(crate::vta::control_key_live::RotateNowError::Failed(_)) => security_records::control_key_rotated(
@@ -2016,11 +2169,7 @@ fn rotation_start_refusal(error: crate::vta::connection_key_rotation::StartError
                 .to_string(),
         ),
         E::NotUsable(reason) => (StatusCode::CONFLICT, format!("{reason}; connect it before rotating its key")),
-        E::NotWebvh => (
-            StatusCode::CONFLICT,
-            "this connection authenticates as a did:key, whose identifier is its key; rotating it needs a new grant on the trust agent"
-                .to_string(),
-        ),
+        E::Unsupported(reason) => (StatusCode::CONFLICT, reason),
         E::InProgress(view) => return (StatusCode::CONFLICT, Json(*view)).into_response(),
         E::Busy => (StatusCode::CONFLICT, "this connection is being worked on right now".to_string()),
         E::Failed(e) => {
@@ -2032,8 +2181,11 @@ fn rotation_start_refusal(error: crate::vta::connection_key_rotation::StartError
 }
 
 /// `POST /v1/vta/connections/{id}/control-key/rotate` — replace the key the
-/// gateway signs in to a connection with, keeping the connection's `did:webvh`,
-/// so nothing changes on the trust agent.
+/// gateway signs in to a connection with by a new key, keeping the connection's
+/// `did:webvh`, so nothing changes on the trust agent. The new key has the
+/// algorithm of the current one unless the body names one
+/// (`{"algorithm": "mldsa87"}`). A connection on a `did:key` rotates only to
+/// ML-DSA-87, first moving its grant to a `did:webvh` with `acl/swap-key`.
 ///
 /// Answers `200` with the finished rotation, `202` while it is still under way
 /// (it carries on in the background), and `502` when the trust agent refused
@@ -2047,6 +2199,7 @@ pub async fn rotate_connection_control_key(
     pat: Option<Extension<PatContext>>,
     context: Option<Extension<PatTenantContext>>,
     scope: Option<Extension<PatResourceScope>>,
+    body: axum::body::Bytes,
 ) -> axum::response::Response {
     let loaded = match load_for_pairing(
         &user_id,
@@ -2065,6 +2218,10 @@ pub async fn rotate_connection_control_key(
         Ok(connection) => connection,
         Err(e) => return e,
     };
+    let algorithm = match requested_algorithm(&body) {
+        Ok(algorithm) => algorithm,
+        Err(refused) => return refused,
+    };
     if crate::server::mode::is_standby() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -2076,22 +2233,26 @@ pub async fn rotate_connection_control_key(
         return (
             StatusCode::CONFLICT,
             ErrorBody::json(
-                "this gateway has no domain to publish a connection's DID under, so there is no key to rotate",
+                "this gateway has no domain to publish a did:webvh under, and an ML-DSA-87 control key needs one; \
+                 the connection keeps its Ed25519 key",
             ),
         )
             .into_response();
     };
-    if let Err(e) = rotator
-        .start(&id, Some(&user_id))
+    let algorithms = match rotator
+        .start(&id, Some(&user_id), algorithm)
         .await
     {
-        if matches!(e, crate::vta::connection_key_rotation::StartError::InProgress(_)) {
-            let driver = Arc::clone(&rotator);
-            let driven_id = id.clone();
-            tokio::spawn(async move { driver.drive(&driven_id).await });
+        Ok(algorithms) => algorithms,
+        Err(e) => {
+            if matches!(e, crate::vta::connection_key_rotation::StartError::InProgress(_)) {
+                let driver = Arc::clone(&rotator);
+                let driven_id = id.clone();
+                tokio::spawn(async move { driver.drive(&driven_id).await });
+            }
+            return rotation_start_refusal(e);
         }
-        return rotation_start_refusal(e);
-    }
+    };
     let driver = Arc::clone(&rotator);
     let driven_id = id.clone();
     let actor = security_records::actor();
@@ -2099,6 +2260,8 @@ pub async fn rotate_connection_control_key(
     let dids = security_records::ControlDids {
         previous: None,
         current: loaded.control_did,
+        previous_algorithm: Some(algorithms.previous),
+        algorithm: Some(algorithms.next),
     };
     let recorded = (actor.clone(), tenant_id.clone(), dids.clone());
     let mut task = tokio::spawn(async move {
@@ -2188,6 +2351,8 @@ pub async fn cancel_connection_control_key_rotation(
                 security_records::ControlDids {
                     previous: None,
                     current: loaded.control_did,
+                    previous_algorithm: None,
+                    algorithm: None,
                 },
             );
             (StatusCode::OK, Json(view)).into_response()
@@ -2249,10 +2414,7 @@ pub async fn key_inventory(
             // inventory must not become a way to enumerate connections the
             // caller cannot otherwise see.
             connections.retain(|connection| connection_allowed(connection, &context, &scope));
-            connections
-                .into_iter()
-                .map(present)
-                .collect::<Vec<_>>()
+            present_all(&state, connections).await
         }
         Err(e) => {
             error!("Failed to list VTA connections for the key inventory: {}", e);
@@ -2767,12 +2929,59 @@ mod tests {
             started_at: chrono::Utc::now(),
             give_up_at: chrono::Utc::now(),
             attempts: 0,
+            moving_from: None,
         });
 
-        let shown = serde_json::to_string(&present(connection)).unwrap();
+        let shown = serde_json::to_string(&present(connection, true, None)).unwrap();
 
         assert!(!shown.contains("vta-control-key"), "{shown}");
         assert!(shown.contains("#key-2"), "{shown}");
+    }
+
+    #[test]
+    fn a_rotation_request_names_an_algorithm_or_nothing() {
+        use crate::config::vta::ControlKeyAlgorithm;
+        assert_eq!(requested_algorithm(b"").ok(), Some(None));
+        assert_eq!(requested_algorithm(b"{}").ok(), Some(None));
+        assert_eq!(requested_algorithm(br#"{"algorithm":"mldsa87"}"#).ok(), Some(Some(ControlKeyAlgorithm::MlDsa87)));
+        assert_eq!(requested_algorithm(br#"{"algorithm":"ed25519"}"#).ok(), Some(Some(ControlKeyAlgorithm::Ed25519)));
+        for refused in [&br#"{"algorithm":"mldsa44"}"#[..], br#"{"other":1}"#, b"not json"] {
+            assert_eq!(
+                requested_algorithm(refused)
+                    .err()
+                    .map(|r| r.status()),
+                Some(StatusCode::BAD_REQUEST)
+            );
+        }
+    }
+
+    #[test]
+    fn a_connection_holding_a_control_key_is_shown_with_its_algorithm_and_never_stores_it() {
+        use crate::config::vta::ControlKeyAlgorithm;
+        let mut connection = new_connection();
+        let shown = serde_json::to_value(present(connection.clone(), true, None)).unwrap();
+        assert!(
+            shown["control_key_state"]
+                .get("control_key_algorithm")
+                .is_none()
+        );
+
+        connection.control_key_ref = Some("vta-control-key-c".to_string());
+        let shown =
+            serde_json::to_value(present(connection.clone(), true, Some(ControlKeyAlgorithm::MlDsa87))).unwrap();
+        assert_eq!(shown["control_key_state"]["control_key_algorithm"], "mldsa87");
+
+        let reread: VtaConnection = serde_json::from_value(shown).unwrap();
+        assert_eq!(
+            reread
+                .control_key_state
+                .control_key_algorithm,
+            None
+        );
+        assert!(
+            serde_json::to_value(&connection).unwrap()["control_key_state"].is_null(),
+            "a stored record carries no algorithm"
+        );
     }
 
     #[test]
@@ -2780,6 +2989,7 @@ mod tests {
         use crate::vta::control_key_live::RotateNowError as E;
         let cases = [
             (E::NotConfigured, StatusCode::NOT_FOUND, None),
+            (E::CannotRotate("nowhere to keep a new key"), StatusCode::CONFLICT, None),
             (E::InProgress, StatusCode::CONFLICT, None),
             (E::Standby, StatusCode::SERVICE_UNAVAILABLE, None),
             (E::TooSoon(420), StatusCode::TOO_MANY_REQUESTS, Some(420)),
@@ -2799,7 +3009,9 @@ mod tests {
             assert!(!message.contains("secret-internal-detail"), "{message}");
         }
         let (_, _, message) = rotation_refusal(&E::NotConfigured);
-        assert!(message.contains("did:key control key"), "{message}");
+        assert!(message.contains("no control key it can rotate"), "{message}");
+        let (_, _, message) = rotation_refusal(&E::CannotRotate("nowhere to keep a new key"));
+        assert_eq!(message, "nowhere to keep a new key");
     }
 
     #[tokio::test]
@@ -4003,8 +4215,45 @@ mod tests {
     }
 
     /// The identifier the operator is asked to grant is the published
-    /// `did:webvh`, it names the connection, and the key it declares is the one
-    /// the seed in the secrets store derives.
+    /// `did:webvh`, it names the connection, and the key it declares is the
+    /// ML-DSA-87 key stored, with its algorithm, in the secrets store.
+    /// The algorithm is read from the published key: no registry, and so no
+    /// secrets store, is there to read the stored key from.
+    #[tokio::test]
+    async fn listing_names_the_control_key_algorithm_without_reading_the_secret() {
+        let storage = tempfile::tempdir().expect("storage");
+        let (state, _dir) = state_publishing_under(storage.path()).await;
+        assert!(state.registry.is_none());
+        let store: Arc<dyn SecretsStore> = Arc::new(RecordingSecrets(Default::default()));
+        let mut published = new_connection();
+        give_connection_a_control_identity(
+            &state,
+            &store,
+            &mut published,
+            ControlIdentity::Webvh,
+            Some(crate::config::vta::ControlKeyAlgorithm::MlDsa87),
+        )
+        .await
+        .expect("provisioned");
+        let mut did_key = new_connection();
+        did_key.id = "did-key-connection".to_string();
+        did_key.control_key_ref = Some("vta-control-key-did-key-connection".to_string());
+        let mut keyless = new_connection();
+        keyless.id = "keyless".to_string();
+
+        let shown = present_all(&state, vec![published, did_key, keyless]).await;
+
+        let algorithms: Vec<_> = shown
+            .iter()
+            .map(|c| {
+                c.control_key_state
+                    .control_key_algorithm
+            })
+            .collect();
+        use crate::config::vta::ControlKeyAlgorithm::{Ed25519, MlDsa87};
+        assert_eq!(algorithms, vec![Some(MlDsa87), Some(Ed25519), None]);
+    }
+
     #[tokio::test]
     async fn a_new_connection_authenticates_as_a_published_did_webvh() {
         let storage = tempfile::tempdir().expect("storage");
@@ -4013,7 +4262,7 @@ mod tests {
         let store: Arc<dyn SecretsStore> = secrets.clone();
         let mut connection = new_connection();
 
-        give_connection_a_control_identity(&state, &store, &mut connection, ControlIdentity::Webvh)
+        give_connection_a_control_identity(&state, &store, &mut connection, ControlIdentity::Webvh, None)
             .await
             .expect("provisioned");
 
@@ -4041,12 +4290,16 @@ mod tests {
                 .description
                 .as_deref()
                 .unwrap()
-                .contains("did:key:"),
-            "the secret's description names the key's own did:key"
+                .contains("ed25519"),
+            "the secret's description names the key's algorithm"
         );
 
-        let seed = crate::vta::decode_hex_seed(&stored[0].value).expect("seed");
-        let key = crate::vta::control_key::ControlKey::from_seed(seed);
+        let key = crate::vta::control_key::ControlKey::from_stored(&stored[0].value).expect("the stored key");
+        assert_eq!(
+            key.algorithm(),
+            crate::config::vta::ControlKeyAlgorithm::Ed25519,
+            "a connection that names no algorithm gets Ed25519"
+        );
         let log_dir = crate::vta::auth_did::connection_auth_did_dir(storage.path(), &connection.id).expect("dir");
         let raw = crate::storage::did_artifacts::read_did_log_raw(&log_dir)
             .await
@@ -4073,7 +4326,7 @@ mod tests {
         let store: Arc<dyn SecretsStore> = secrets.clone();
         let mut connection = new_connection();
 
-        give_connection_a_control_identity(&state, &store, &mut connection, ControlIdentity::DidKey)
+        give_connection_a_control_identity(&state, &store, &mut connection, ControlIdentity::DidKey, None)
             .await
             .expect("provisioned");
 
@@ -4097,14 +4350,16 @@ mod tests {
     }
 
     /// A gateway with no domain to publish under cannot give a resolvable
-    /// `did:webvh`, so the connection works as a `did:key` rather than not at all.
+    /// `did:webvh`, so the connection works as an Ed25519 `did:key` rather than
+    /// not at all.
     #[tokio::test]
     async fn without_a_domain_a_connection_falls_back_to_its_did_key() {
         let (state, _dir) = admin_state(None).await;
-        let store: Arc<dyn SecretsStore> = Arc::new(RecordingSecrets(Default::default()));
+        let secrets = Arc::new(RecordingSecrets(Default::default()));
+        let store: Arc<dyn SecretsStore> = secrets.clone();
         let mut connection = new_connection();
 
-        give_connection_a_control_identity(&state, &store, &mut connection, ControlIdentity::Webvh)
+        give_connection_a_control_identity(&state, &store, &mut connection, ControlIdentity::Webvh, None)
             .await
             .expect("provisioned");
 
@@ -4118,6 +4373,75 @@ mod tests {
                 .control_key_ref
                 .is_some()
         );
+        let value = secrets.0.lock().unwrap()[0]
+            .value
+            .clone();
+        crate::vta::decode_hex_seed(&value).expect("an Ed25519 seed");
+    }
+
+    #[tokio::test]
+    async fn a_did_webvh_connection_can_ask_for_ed25519() {
+        let storage = tempfile::tempdir().expect("storage");
+        let (state, _dir) = state_publishing_under(storage.path()).await;
+        let secrets = Arc::new(RecordingSecrets(Default::default()));
+        let store: Arc<dyn SecretsStore> = secrets.clone();
+        let mut connection = new_connection();
+
+        give_connection_a_control_identity(
+            &state,
+            &store,
+            &mut connection,
+            ControlIdentity::Webvh,
+            Some(crate::config::vta::ControlKeyAlgorithm::Ed25519),
+        )
+        .await
+        .expect("provisioned");
+
+        let value = secrets.0.lock().unwrap()[0]
+            .value
+            .clone();
+        crate::vta::decode_hex_seed(&value).expect("a bare Ed25519 seed, as before");
+        assert!(
+            connection
+                .control_did
+                .as_deref()
+                .is_some_and(|d| d.starts_with("did:webvh:"))
+        );
+    }
+
+    /// ML-DSA-87 is only offered behind a `did:webvh`: asked for with a
+    /// `did:key`, or where nothing can be published, it is refused before a key
+    /// is stored.
+    #[tokio::test]
+    async fn ml_dsa_87_without_a_did_webvh_is_refused() {
+        let storage = tempfile::tempdir().expect("storage");
+        let (publishing, _dir) = state_publishing_under(storage.path()).await;
+        let (no_domain, _dir2) = admin_state(None).await;
+        for (state, identity) in [(&publishing, ControlIdentity::DidKey), (&no_domain, ControlIdentity::Webvh)] {
+            let secrets = Arc::new(RecordingSecrets(Default::default()));
+            let store: Arc<dyn SecretsStore> = secrets.clone();
+            let mut connection = new_connection();
+
+            let (status, _) = give_connection_a_control_identity(
+                state,
+                &store,
+                &mut connection,
+                identity,
+                Some(crate::config::vta::ControlKeyAlgorithm::MlDsa87),
+            )
+            .await
+            .expect_err("refused");
+
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(
+                secrets
+                    .0
+                    .lock()
+                    .unwrap()
+                    .is_empty(),
+                "no key is stored"
+            );
+        }
     }
 
     /// A publisher that cannot write is an error: granting a different
@@ -4129,9 +4453,10 @@ mod tests {
         let store: Arc<dyn SecretsStore> = Arc::new(RecordingSecrets(Default::default()));
         let mut connection = new_connection();
 
-        let (status, _) = give_connection_a_control_identity(&state, &store, &mut connection, ControlIdentity::Webvh)
-            .await
-            .expect_err("publishing cannot succeed");
+        let (status, _) =
+            give_connection_a_control_identity(&state, &store, &mut connection, ControlIdentity::Webvh, None)
+                .await
+                .expect_err("publishing cannot succeed");
 
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert!(

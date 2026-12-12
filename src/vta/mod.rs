@@ -63,7 +63,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::config::vta::VtaConfig;
+use crate::config::vta::{ControlKeyAlgorithm, VtaConfig};
 use crate::identity::authority::CredentialAuthority;
 use authority::VtaCredentialAuthority;
 use client::VtaRestClient;
@@ -269,7 +269,7 @@ pub async fn select_signing_backends(
                         .map(|k| (k.key_id.clone(), k.public_key.clone()))
                         .collect(),
                 )
-                .with_carried_over_jwks(carried_over_jwks)
+                .with_carried_over_jwks(local.issuer_did().await.ok(), carried_over_jwks)
                 .with_quota(quota::SignQuota::new(config.sign_quota_max, config.sign_quota_window_secs)),
         ),
         di_vc_issuer: Some(di_vc_issuer),
@@ -300,6 +300,46 @@ pub fn rotatable_control_key_path(config: &VtaConfig) -> Option<std::path::PathB
         .map(std::path::PathBuf::from)
 }
 
+/// The control key the `[vta]` block can rotate while the gateway runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RotatableKey {
+    /// A `did:key` held in a file, moved to a new key with `acl/swap-key`.
+    DidKey(std::path::PathBuf),
+    /// A key held in a file behind the `did:webvh` the gateway publishes,
+    /// replaced inside that DID by a new ML-DSA-87 key.
+    PublishedWebvh { path: std::path::PathBuf, did: String, auth_dir: std::path::PathBuf },
+}
+
+/// The key `[vta]` can rotate, or why it has none. `published_auth_dir` is
+/// where the gateway keeps the log of the `did:webvh` it published for this
+/// block at start, when it did; an `auth_did` the operator hosts is rotated
+/// off this host.
+pub fn rotatable_key(
+    config: &VtaConfig,
+    published_auth_dir: Option<&std::path::Path>,
+) -> Result<RotatableKey, &'static str> {
+    if let Some(path) = rotatable_control_key_path(config) {
+        return Ok(RotatableKey::DidKey(path));
+    }
+    let path = config
+        .auth_key_source
+        .as_deref()
+        .and_then(|source| source.strip_prefix("file://"))
+        .map(std::path::PathBuf::from);
+    match (config.auth_did.as_deref(), published_auth_dir, path) {
+        (Some(did), Some(auth_dir), Some(path)) if did.starts_with("did:webvh:") => Ok(RotatableKey::PublishedWebvh {
+            path,
+            did: did.to_string(),
+            auth_dir: auth_dir.to_path_buf(),
+        }),
+        (_, _, None) => {
+            Err("the control key comes from an environment variable or is generated at each start, so the gateway has \
+             nowhere to keep a new one")
+        }
+        _ => Err("the operator hosts this gateway's auth DID, so its key is rotated where that DID is published"),
+    }
+}
+
 /// Where to persist the onboarding record, encrypted at rest: alongside a
 /// `file://` control key (so key + grant travel together). `None` for
 /// ephemeral / `env://` keys, which are not persisted.
@@ -313,22 +353,23 @@ fn onboarding_record_path(config: &VtaConfig) -> Option<std::path::PathBuf> {
         .map(|dir| dir.join(onboarding::ONBOARDING_RECORD_FILE))
 }
 
-/// Source the gateway's Ed25519 control key behind the [`SignerKeyProvider`]
+/// Source the gateway's control key behind the [`SignerKeyProvider`]
 /// seam (so a non-exportable KMS key can replace it later without changing the
-/// handshake).
+/// handshake). An ML-DSA-87 key without a `did:webvh` is refused.
 ///
 /// - no `auth_key_source` → **ephemeral** key (regenerated each start),
-/// - `env://VAR` → a 32-byte hex seed from the environment,
+/// - `env://VAR` → a stored key (a 32-byte Ed25519 hex seed, or `mldsa87:…`)
+///   from the environment,
 /// - `file://path` → a seed persisted **encrypted at rest** (whole-file `.enc`
 ///   via the shared secret-file helper) and generated on first boot.
 async fn build_control_key(config: &VtaConfig) -> Result<Arc<dyn SignerKeyProvider>, VtaError> {
-    let key = build_control_key_material(config).await?;
+    let key = build_control_key_material(config, appliance_control_key_algorithm(config)).await?;
     // A stable identifier is applied *after* the key is sourced, because the
     // two are independent by design: the key rotates, the identifier does not
     //. Nothing here can rewrite the DID document — the update key
     // that could lives off this host.
     let Some(auth_did) = config.auth_did.as_deref() else {
-        return Ok(Arc::new(key));
+        return Ok(Arc::new(key.identified()?));
     };
     let key = key.with_stable_did(
         auth_did.to_string(),
@@ -419,22 +460,38 @@ async fn verify_stable_did_declares_key(key: &ControlKey) -> Result<(), VtaError
 }
 
 /// Source the control key material itself, before any identifier is applied.
-pub(crate) async fn build_control_key_material(config: &VtaConfig) -> Result<ControlKey, VtaError> {
+///
+/// A key minted here gets `algorithm`; a key read back keeps the algorithm it
+/// was stored with.
+pub(crate) async fn build_control_key_material(
+    config: &VtaConfig,
+    algorithm: ControlKeyAlgorithm,
+) -> Result<ControlKey, VtaError> {
     let Some(source) = config
         .auth_key_source
         .as_deref()
     else {
-        return Ok(ControlKey::generate());
+        return Ok(ControlKey::generate_for(algorithm));
     };
     if let Some(var) = source.strip_prefix("env://") {
-        let hex = std::env::var(var)
-            .map_err(|_| VtaError::Config(format!("[vta] auth_key_source env var `{var}` is not set")))?;
-        return Ok(ControlKey::from_seed(decode_hex_seed(hex.trim())?));
+        let value = zeroize::Zeroizing::new(
+            std::env::var(var)
+                .map_err(|_| VtaError::Config(format!("[vta] auth_key_source env var `{var}` is not set")))?,
+        );
+        return ControlKey::from_stored(&value);
     }
     if let Some(path) = source.strip_prefix("file://") {
-        return load_or_create_file_key(std::path::Path::new(path)).await;
+        return load_or_create_file_key(std::path::Path::new(path), algorithm).await;
     }
     Err(VtaError::Config(format!("[vta] auth_key_source scheme is not supported (use env:// or file://): {source}")))
+}
+
+/// The algorithm the `[vta]` block's control key gets when the gateway mints
+/// it: `control_key_algorithm` when set, otherwise Ed25519.
+pub fn appliance_control_key_algorithm(config: &VtaConfig) -> ControlKeyAlgorithm {
+    config
+        .control_key_algorithm
+        .unwrap_or(ControlKeyAlgorithm::TRUST_AGENT_DEFAULT)
 }
 
 /// Where the appliance's own VTA control key is persisted.
@@ -445,27 +502,64 @@ pub fn appliance_control_key_path(issuer_storage: &std::path::Path) -> std::path
     issuer_storage.join("vta_appliance_control_key")
 }
 
-/// Mint the appliance's VTA control key, or adopt the one already stored.
+/// `config` with the appliance's stored control key as its key, when it names
+/// none: the key the gateway signs in with by default.
+pub fn with_default_control_key_source(
+    mut config: VtaConfig,
+    issuer_storage: &std::path::Path,
+) -> VtaConfig {
+    if config
+        .auth_key_source
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .is_none()
+    {
+        config.auth_key_source = Some(format!("file://{}", appliance_control_key_path(issuer_storage).display()));
+    }
+    config
+}
+
+/// Mint the appliance's VTA control key with `algorithm`, or adopt the one
+/// already stored, whatever its algorithm.
 ///
 /// **Idempotent, and that is the whole point.** This key is the gateway's
 /// identity to a trust agent, and an operator grants that identity by hand. A
 /// restart that minted a second key would silently invalidate a grant that had
 /// already been made, and the failure would surface later as an
 /// authentication error with no obvious cause.
-pub async fn ensure_appliance_control_key(issuer_storage: &std::path::Path) -> Result<ControlKey, VtaError> {
-    load_or_create_file_key(&appliance_control_key_path(issuer_storage)).await
+pub async fn ensure_appliance_control_key(
+    issuer_storage: &std::path::Path,
+    algorithm: ControlKeyAlgorithm,
+) -> Result<ControlKey, VtaError> {
+    load_or_create_file_key(&appliance_control_key_path(issuer_storage), algorithm).await
 }
 
-/// Load the control-key seed from `path`, generating and persisting a fresh one
-/// on first boot. Persistence goes through the encrypted secret-file helper, so
-/// the seed is written as a whole-file `.enc` blob when encryption at rest is
-/// active and never lingers in plaintext.
-async fn load_or_create_file_key(path: &std::path::Path) -> Result<ControlKey, VtaError> {
+/// Load the control key from `path`, generating and persisting a fresh one of
+/// `algorithm` on first boot. A stored key keeps its own algorithm.
+/// Persistence goes through the encrypted secret-file helper, so the key is
+/// written as a whole-file `.enc` blob when encryption at rest is active and
+/// never lingers in plaintext.
+async fn load_or_create_file_key(
+    path: &std::path::Path,
+    algorithm: ControlKeyAlgorithm,
+) -> Result<ControlKey, VtaError> {
     match crate::encryption::secret_file::read_secret_file(path).await {
-        Ok(Some(hex)) => Ok(ControlKey::from_seed(decode_hex_seed(hex.trim())?)),
+        Ok(Some(stored)) => {
+            let stored = zeroize::Zeroizing::new(stored);
+            let key = ControlKey::from_stored(&stored)?;
+            if key.algorithm() != algorithm {
+                tracing::debug!(
+                    target: "vta_audit",
+                    stored = key.algorithm().as_str(),
+                    configured = algorithm.as_str(),
+                    "the stored control key keeps its algorithm; the setting applies to keys minted from now on",
+                );
+            }
+            Ok(key)
+        }
         Ok(None) => {
-            let key = ControlKey::generate();
-            crate::encryption::secret_file::write_secret_file(path, &key.seed_hex())
+            let key = ControlKey::generate_for(algorithm);
+            crate::encryption::secret_file::write_secret_file(path, &key.stored_value())
                 .await
                 .map_err(|e| VtaError::Config(format!("[vta] persist control key: {e}")))?;
             Ok(key)
@@ -474,13 +568,14 @@ async fn load_or_create_file_key(path: &std::path::Path) -> Result<ControlKey, V
     }
 }
 
-/// The `did:key` of a control-key seed, without holding the key.
+/// The `did:key` of a stored Ed25519 control key, without holding the key.
 ///
 /// Derived rather than stored on the connection record, so the DID the customer
 /// is asked to grant and the key the gateway will actually authenticate with
-/// cannot drift apart.
-pub fn control_key_did(seed_hex: &str) -> Result<String, VtaError> {
-    Ok(ControlKey::from_seed(decode_hex_seed(seed_hex)?)
+/// cannot drift apart. An ML-DSA-87 key has no `did:key` and is refused.
+pub fn control_key_did(stored: &str) -> Result<String, VtaError> {
+    Ok(ControlKey::from_stored(stored)?
+        .identified()?
         .did()
         .to_string())
 }
@@ -526,10 +621,58 @@ mod tests {
         .expect("parse")
     }
 
+    /// With no key named, the stored appliance key is the one printed and
+    /// rotated; a key named in the block is kept.
+    #[tokio::test]
+    async fn the_stored_appliance_key_is_the_control_key_when_none_is_named() {
+        let storage = tempfile::tempdir().expect("tempdir");
+        let key = ensure_appliance_control_key(storage.path(), ControlKeyAlgorithm::Ed25519)
+            .await
+            .expect("key");
+        let config = with_default_control_key_source(did_key_block("control_did_method = \"did_key\""), storage.path());
+        let path = rotatable_control_key_path(&config).expect("the stored key is rotatable");
+        assert_eq!(path, appliance_control_key_path(storage.path()));
+        assert_eq!(
+            control_rotation::stored_control_did(&path)
+                .await
+                .expect("read"),
+            Some(key.did().to_string())
+        );
+
+        let named = with_default_control_key_source(
+            did_key_block("control_did_method = \"did_key\"\nauth_key_source = \"file:///keys/control\""),
+            storage.path(),
+        );
+        assert_eq!(rotatable_control_key_path(&named), Some(std::path::PathBuf::from("/keys/control")));
+    }
+
     #[test]
     fn a_did_key_control_key_in_a_file_is_rotatable() {
         let config = did_key_block("control_did_method = \"did_key\"\nauth_key_source = \"file:///keys/control\"");
         assert_eq!(rotatable_control_key_path(&config), Some(std::path::PathBuf::from("/keys/control")));
+    }
+
+    #[test]
+    fn a_file_key_behind_a_published_did_webvh_rotates_inside_it_and_others_say_why_not() {
+        let did = "did:webvh:Qm:gw.example:vta-auth";
+        let auth_dir = std::path::Path::new("/storage/vta_auth");
+        let published = did_key_block(&format!("auth_did = \"{did}\"\nauth_key_source = \"file:///keys/control\""));
+        assert_eq!(
+            rotatable_key(&published, Some(auth_dir)),
+            Ok(RotatableKey::PublishedWebvh {
+                path: std::path::PathBuf::from("/keys/control"),
+                did: did.to_string(),
+                auth_dir: auth_dir.to_path_buf(),
+            })
+        );
+        assert!(
+            rotatable_key(&published, None).is_err_and(|why| why.contains("operator hosts")),
+            "an auth DID the gateway did not publish is rotated where it is published"
+        );
+        let from_env = did_key_block(&format!("auth_did = \"{did}\"\nauth_key_source = \"env://CONTROL_SEED\""));
+        assert!(rotatable_key(&from_env, Some(auth_dir)).is_err_and(|why| why.contains("nowhere to keep a new one")));
+        let did_key = did_key_block("control_did_method = \"did_key\"\nauth_key_source = \"file:///keys/control\"");
+        assert_eq!(rotatable_key(&did_key, None), Ok(RotatableKey::DidKey(std::path::PathBuf::from("/keys/control"))));
     }
 
     #[test]
@@ -644,10 +787,10 @@ mod tests {
     async fn the_appliance_control_key_survives_a_restart() {
         let tmp = tempfile::tempdir().expect("tempdir");
 
-        let first = ensure_appliance_control_key(tmp.path())
+        let first = ensure_appliance_control_key(tmp.path(), ControlKeyAlgorithm::Ed25519)
             .await
             .expect("mints on first boot");
-        let second = ensure_appliance_control_key(tmp.path())
+        let second = ensure_appliance_control_key(tmp.path(), ControlKeyAlgorithm::Ed25519)
             .await
             .expect("adopts on the next boot");
 
@@ -661,7 +804,7 @@ mod tests {
         let path = appliance_control_key_path(tmp.path());
         assert!(!path.exists(), "nothing is created before it is asked for");
 
-        let key = ensure_appliance_control_key(tmp.path())
+        let key = ensure_appliance_control_key(tmp.path(), ControlKeyAlgorithm::Ed25519)
             .await
             .expect("mints");
 
@@ -671,5 +814,50 @@ mod tests {
             "the appliance identity must be a resolvable did:key, got {}",
             key.did()
         );
+    }
+
+    #[tokio::test]
+    async fn an_ml_dsa_87_appliance_key_survives_a_restart_with_its_algorithm() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let first = ensure_appliance_control_key(tmp.path(), ControlKeyAlgorithm::MlDsa87)
+            .await
+            .expect("mints");
+        let second = ensure_appliance_control_key(tmp.path(), ControlKeyAlgorithm::Ed25519)
+            .await
+            .expect("adopts");
+
+        assert_eq!(second.algorithm(), ControlKeyAlgorithm::MlDsa87, "the stored algorithm wins over the setting");
+        assert_eq!(first.public_key_multibase(), second.public_key_multibase());
+    }
+
+    /// A gateway that already holds an Ed25519 key keeps it when the setting
+    /// asks new keys to be ML-DSA-87.
+    #[tokio::test]
+    async fn a_stored_ed25519_appliance_key_is_not_read_as_ml_dsa_87() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ed25519 = ensure_appliance_control_key(tmp.path(), ControlKeyAlgorithm::Ed25519)
+            .await
+            .expect("mints");
+        let adopted = ensure_appliance_control_key(tmp.path(), ControlKeyAlgorithm::MlDsa87)
+            .await
+            .expect("adopts");
+
+        assert_eq!(adopted.algorithm(), ControlKeyAlgorithm::Ed25519);
+        assert_eq!(adopted.did(), ed25519.did());
+    }
+
+    #[test]
+    fn a_new_appliance_key_is_ed25519_unless_ml_dsa_87_is_named() {
+        assert_eq!(appliance_control_key_algorithm(&did_key_block("")), ControlKeyAlgorithm::Ed25519);
+        let own = did_key_block("auth_did = \"did:webvh:Qm:gw.example:vta-auth\"");
+        assert_eq!(appliance_control_key_algorithm(&own), ControlKeyAlgorithm::Ed25519);
+        let named = did_key_block("control_key_algorithm = \"mldsa87\"");
+        assert_eq!(appliance_control_key_algorithm(&named), ControlKeyAlgorithm::MlDsa87);
+    }
+
+    #[test]
+    fn an_ml_dsa_87_key_has_no_did_key_to_show() {
+        let stored = ControlKey::ml_dsa_87_from_seeds([1u8; 32], [2u8; 32]).stored_value();
+        assert!(control_key_did(&stored).is_err());
     }
 }

@@ -66,7 +66,16 @@ pub struct VtaRestClient {
     /// Treat the access token as expired this many seconds early, so a call
     /// started just before expiry does not race the VTA's own clock.
     expiry_skew: Duration,
+    /// The last sign-in the trust agent refused, with the key generation it
+    /// was for and when. Calls within [`Self::refused_sign_in_ttl`] get the
+    /// same refusal instead of signing in again: one request can reach the
+    /// same trust agent several times, and an ML-DSA-87 sign-in is ~7 KB.
+    refused: std::sync::Mutex<Option<(u64, Instant, VtaError)>>,
+    refused_sign_in_ttl: Duration,
 }
+
+/// How long a refused sign-in is answered from memory.
+const REFUSED_SIGN_IN_TTL: Duration = Duration::from_secs(5);
 
 impl VtaRestClient {
     /// Build a client for `base_url` with a per-call `timeout`, authenticating
@@ -110,6 +119,8 @@ impl VtaRestClient {
             onboarding,
             key_reloader: None,
             expiry_skew: Duration::from_secs(30),
+            refused: std::sync::Mutex::new(None),
+            refused_sign_in_ttl: REFUSED_SIGN_IN_TTL,
         }
     }
 
@@ -147,6 +158,13 @@ impl VtaRestClient {
             .1
             .did()
             .to_string()
+    }
+
+    /// The algorithm of the control key this client currently authenticates with.
+    pub fn control_algorithm(&self) -> crate::config::vta::ControlKeyAlgorithm {
+        self.current_control()
+            .1
+            .algorithm()
     }
 
     /// Authenticate as `key` from now on.
@@ -234,7 +252,9 @@ impl VtaRestClient {
     /// still refuses is reported as it always was.
     async fn establish(&self) -> Result<(String, Arc<dyn SignerKeyProvider>), VtaError> {
         let first = self.establish_once().await;
-        let Err(VtaError::Http { status: 401 | 403, .. }) = &first else {
+        let (Err(VtaError::Http { status: 401 | 403, .. })
+        | Err(VtaError::MlDsa87SignInRefused { status: 401 | 403, .. })) = &first
+        else {
             return first;
         };
         let Some(reloader) = &self.key_reloader else {
@@ -322,7 +342,8 @@ impl VtaRestClient {
 
         let answer: Value = self
             .post_trust_task("auth", &auth_doc, None)
-            .await?;
+            .await
+            .map_err(|e| refusal_of(key.algorithm(), e))?;
         let auth: AuthenticateResponse = parse_answer(&answer)?;
 
         let expires_at = Instant::now() + Duration::from_secs(auth.tokens.expires_in).saturating_sub(self.expiry_skew);
@@ -354,7 +375,31 @@ impl VtaRestClient {
         if let Some(live) = self.live_session().await {
             return Ok(live);
         }
-        self.establish().await
+        if let Some(refused) = self.recent_refusal() {
+            return Err(refused);
+        }
+        let established = self.establish().await;
+        if let Err(e @ (VtaError::Http { status: 400..=499, .. } | VtaError::MlDsa87SignInRefused { .. })) =
+            &established
+        {
+            *self
+                .refused
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                Some((self.current_control().0, Instant::now(), e.clone()));
+        }
+        established
+    }
+
+    /// The refusal of a sign-in with the current key made moments ago.
+    fn recent_refusal(&self) -> Option<VtaError> {
+        let generation = self.current_control().0;
+        self.refused
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .filter(|(refused_for, at, _)| *refused_for == generation && at.elapsed() < self.refused_sign_in_ttl)
+            .map(|(_, _, error)| error.clone())
     }
 
     async fn live_session(&self) -> Option<(String, Arc<dyn SignerKeyProvider>)> {
@@ -517,17 +562,17 @@ impl VtaRestClient {
         type_uris: &[&str],
         payload: Value,
     ) -> Result<T, VtaError> {
-        let mut unserved = None;
-        for type_uri in type_uris {
-            match self
-                .dispatch_signed(type_uri, payload.clone())
-                .await
-            {
-                Err(e) if e.is_unserved_task() => unserved = Some(e),
-                other => return other,
-            }
-        }
-        Err(unserved.unwrap_or_else(|| VtaError::Config("no trust task type to dispatch".to_string())))
+        first_served(type_uris, |type_uri| self.dispatch_signed(type_uri, payload.clone())).await
+    }
+
+    /// [`dispatch`](Self::dispatch) over `type_uris`, newest first, as
+    /// [`dispatch_signed_newest`](Self::dispatch_signed_newest) does.
+    pub async fn dispatch_newest<T: DeserializeOwned>(
+        &self,
+        type_uris: &[&str],
+        payload: Value,
+    ) -> Result<T, VtaError> {
+        first_served(type_uris, |type_uri| self.dispatch(type_uri, payload.clone())).await
     }
 
     async fn dispatch_signed_once<T: DeserializeOwned>(
@@ -560,6 +605,45 @@ impl VtaRestClient {
         answer
     }
 }
+
+/// `send` over `type_uris`, newest first: a type the trust agent does not serve
+/// gives way to the next, and the last such refusal is returned when none is.
+async fn first_served<'a, T, F, Fut>(
+    type_uris: &[&'a str],
+    mut send: F,
+) -> Result<T, VtaError>
+where
+    F: FnMut(&'a str) -> Fut,
+    Fut: std::future::Future<Output = Result<T, VtaError>>,
+{
+    let mut unserved = None;
+    for &type_uri in type_uris {
+        match send(type_uri).await {
+            Err(e) if e.is_unserved_task() => unserved = Some(e),
+            other => return other,
+        }
+    }
+    Err(unserved.unwrap_or_else(|| VtaError::Config("no trust task type to dispatch".to_string())))
+}
+
+/// A refused sign-in with an ML-DSA-87 key, said as one: the VTA refuses a
+/// cryptosuite it does not have exactly as it refuses a bad proof. Nothing
+/// retries with another algorithm.
+fn refusal_of(
+    algorithm: crate::config::vta::ControlKeyAlgorithm,
+    error: VtaError,
+) -> VtaError {
+    match error {
+        VtaError::Http {
+            status: status @ (400 | 401 | 403 | 422),
+            body,
+        } if algorithm == crate::config::vta::ControlKeyAlgorithm::MlDsa87 => {
+            VtaError::MlDsa87SignInRefused { status, body }
+        }
+        other => other,
+    }
+}
+
 /// Parse a VTA response body: either the flat shape, or a Trust-Task
 /// `#response` document whose `payload` is the body (the VTA emits the latter;
 /// mocks may emit the former).
@@ -586,6 +670,46 @@ fn payload_of<T: DeserializeOwned>(envelope: &Value) -> Result<T, VtaError> {
         .ok_or_else(|| VtaError::Protocol("response has neither the expected shape nor a payload".to_string()))?;
     serde_json::from_value(payload.clone())
         .map_err(|e| VtaError::Protocol(format!("response payload has an unexpected shape: {e}")))
+}
+
+/// Trust agents for tests elsewhere in the crate.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// A trust agent that refuses every sign-in, counting the attempts.
+    pub(crate) async fn spawn_refusing_trust_agent() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use axum::response::IntoResponse;
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&attempts);
+        let app = axum::Router::new().route(
+            TRUST_TASKS_PATH,
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let counted = Arc::clone(&counted);
+                async move {
+                    if body["type"]
+                        .as_str()
+                        .is_some_and(|t| t.contains("auth/authenticate"))
+                    {
+                        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        return (axum::http::StatusCode::FORBIDDEN, axum::Json(json!({ "error": "forbidden" })))
+                            .into_response();
+                    }
+                    axum::Json(json!({ "challenge": "c", "sessionId": "s" })).into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener
+            .local_addr()
+            .expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), attempts)
+    }
 }
 
 #[cfg(test)]
@@ -1234,6 +1358,33 @@ mod tests {
         assert_eq!(auth_count.load(Ordering::SeqCst), 2, "expired token triggers re-auth");
     }
 
+    /// A refused sign-in is the answer for a moment: calls right after it get
+    /// the same refusal without signing in again, until the key changes or the
+    /// moment passes.
+    #[tokio::test]
+    async fn a_refused_sign_in_is_not_repeated_for_a_moment() {
+        let (base, attempts) = test_support::spawn_refusing_trust_agent().await;
+        let mut client = test_client(&base, Arc::new(ControlKey::from_seed([3u8; 32])));
+        for _ in 0..3 {
+            let refused = client
+                .access_token()
+                .await
+                .expect_err("refused");
+            assert!(matches!(refused, VtaError::Http { status: 403, .. }), "{refused:?}");
+        }
+        assert_eq!(attempts.load(Ordering::SeqCst), 1, "one sign-in for three calls");
+
+        client
+            .replace_control_key(Arc::new(ControlKey::from_seed([4u8; 32])))
+            .await;
+        let _ = client.access_token().await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 2, "a new key signs in at once");
+
+        client.refused_sign_in_ttl = Duration::ZERO;
+        let _ = client.access_token().await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 3, "an old refusal is asked again");
+    }
+
     #[tokio::test]
     async fn maps_http_error_without_leaking_body_into_display() {
         // No route for this path → 404; the error must be an Http variant whose
@@ -1328,5 +1479,24 @@ mod tests {
         eprintln!("LIVE_SCOPE: role={} contexts={:?}", scope.role, scope.contexts);
         assert!(scope.is_super_admin(), "the admin-seeded control key is detected as over-privileged");
         assert!(scope.assert_scoped().is_err(), "an admin grant is refused as least-privilege");
+    }
+
+    #[test]
+    fn a_refused_ml_dsa_87_sign_in_says_ml_dsa_87_may_be_unsupported() {
+        use crate::config::vta::ControlKeyAlgorithm;
+        let refused = |status| VtaError::Http {
+            status,
+            body: r#"{"payload":{"code":"proofInvalid"}}"#.to_string(),
+        };
+        for status in [400, 401, 403, 422] {
+            let err = refusal_of(ControlKeyAlgorithm::MlDsa87, refused(status));
+            assert!(matches!(err, VtaError::MlDsa87SignInRefused { .. }), "{status}: {err:?}");
+            let shown = err.to_string();
+            assert!(shown.contains("ML-DSA-87") && shown.contains("may not support"), "{shown}");
+            assert!(!shown.contains("proofInvalid"), "the body stays in logs: {shown}");
+        }
+        assert!(matches!(refusal_of(ControlKeyAlgorithm::Ed25519, refused(422)), VtaError::Http { status: 422, .. }));
+        assert!(matches!(refusal_of(ControlKeyAlgorithm::MlDsa87, refused(503)), VtaError::Http { status: 503, .. }));
+        assert!(matches!(refusal_of(ControlKeyAlgorithm::MlDsa87, refused(429)), VtaError::Http { status: 429, .. }));
     }
 }
