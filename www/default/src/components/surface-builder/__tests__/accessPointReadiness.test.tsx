@@ -27,6 +27,7 @@ jest.mock('../elements/trust-check/MigratedTrustChecksSummary', () => ({
 }));
 jest.mock('../../../utils/featureFlags', () => ({
   useAgentPayFlag: () => ({ enabled: false, loaded: true }),
+  useWorkloadGrantsFlag: () => ({ enabled: false, loaded: true }),
 }));
 
 const NOT_READY = 'Not ready for external access';

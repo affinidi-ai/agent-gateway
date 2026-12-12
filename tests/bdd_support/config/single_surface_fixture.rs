@@ -102,6 +102,9 @@ pub struct SurfaceConfigBuilder {
     /// `sts.id_jag_max_lifetime_secs` in `gateway.json`: the longest remaining lifetime an
     /// ID-JAG presented for redemption may have.
     pub sts_id_jag_max_lifetime_secs: Option<u64>,
+    /// `sts.mcp_issuer` in `gateway.json`, with the inbound listener published at
+    /// [`PROTECTED_RESOURCE_PUBLIC_ORIGIN`], the https origin the issuer must use.
+    pub mcp_issuer: bool,
     pub didwebvh_identity: Option<DidWebVhIdentityFixture>,
     pub caller_trust_check_list: Vec<serde_json::Value>,
     pub trust_recorder_entries: Vec<serde_json::Value>,
@@ -387,6 +390,7 @@ impl Default for SurfaceConfigBuilder {
             transit_token_lifetime_secs: None,
             transit_token_max_lifetime_secs: None,
             sts_id_jag_max_lifetime_secs: None,
+            mcp_issuer: false,
             didwebvh_identity: None,
             caller_trust_check_list: Vec::new(),
             trust_recorder_entries: Vec::new(),

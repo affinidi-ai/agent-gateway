@@ -8,6 +8,7 @@ import { PageTitleProvider } from '../context/PageTitleContext';
 import Sidebar from '../components/Sidebar';
 import ProtectedRoute from '../components/ProtectedRoute';
 import AgentPayRoute from '../components/AgentPayRoute';
+import WorkloadGrantsRoute from '../components/WorkloadGrantsRoute';
 import { connectionsPermissions, useAgentPayFlag } from '../utils/featureFlags';
 import ScrollToTop from '../components/ScrollToTop';
 import Header from '../components/Header';
@@ -82,6 +83,7 @@ const AddMediatorWizardPage = lazy(() => import('./AddMediatorWizardPage'));
 const AddTrustRegistryWizardPage = lazy(() => import('./AddTrustRegistryWizardPage'));
 const EditJwtVerificationStrategyPage = lazy(() => import('./EditJwtVerificationStrategyPage'));
 const EditStsClientPage = lazy(() => import('./EditStsClientPage'));
+const EditWorkloadIssuerPage = lazy(() => import('./EditWorkloadIssuerPage'));
 const ConnectTrustAgentWizardPage = lazy(() => import('./ConnectTrustAgentWizardPage'));
 const EditAccessTokenPage = lazy(() => import('./EditAccessTokenPage'));
 const EditPolicyDefinitionPage = lazy(() => import('./SettingsPage/EditPolicyDefinitionPage'));
@@ -831,6 +833,26 @@ const AppContent: React.FC<AuthenticatedAppProps> = ({ onLogout }) => {
                   element={
                     <ProtectedRoute permission="sts_clients.edit">
                       <EditStsClientPage />
+                    </ProtectedRoute>
+                  }
+                />
+                <Route
+                  path="/workload-issuers/new"
+                  element={
+                    <ProtectedRoute permission="workload_issuers.edit">
+                      <WorkloadGrantsRoute>
+                        <EditWorkloadIssuerPage />
+                      </WorkloadGrantsRoute>
+                    </ProtectedRoute>
+                  }
+                />
+                <Route
+                  path="/workload-issuers/:id"
+                  element={
+                    <ProtectedRoute permission="workload_issuers.edit">
+                      <WorkloadGrantsRoute>
+                        <EditWorkloadIssuerPage />
+                      </WorkloadGrantsRoute>
                     </ProtectedRoute>
                   }
                 />

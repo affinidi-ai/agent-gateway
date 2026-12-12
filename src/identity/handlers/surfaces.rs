@@ -4046,20 +4046,25 @@ fn removes_protected_resource(access_point: Option<&serde_json::Value>) -> bool 
         .is_some_and(serde_json::Value::is_null)
 }
 
-/// The discovery settings a PUT removes, for the surface and by variant id. A
-/// PUT that omits a setting keeps it, so `null` is how a PUT removes one, in
-/// the same request as the rest of the edit. Retention skips them, so a stored
-/// setting the PUT removes is never restored and checked against the edit.
+/// The discovery settings a PUT removes, for the surface and by variant id,
+/// and whether it removes the surface's `mcp_http.authorization`. A PUT that
+/// omits a setting keeps it, so `null` is how a PUT removes one, in the same
+/// request as the rest of the edit. Retention skips them, so a stored setting
+/// the PUT removes is never restored and checked against the edit.
 #[derive(Debug, Default)]
 struct ProtectedResourceRemovals {
     base: bool,
     variant_ids: Vec<String>,
+    resource_authorization: bool,
 }
 
 impl ProtectedResourceRemovals {
     fn of(body: &serde_json::Value) -> Self {
         Self {
             base: removes_protected_resource(body.get("access_point")),
+            resource_authorization: body
+                .pointer("/mcp_http/authorization")
+                .is_some_and(serde_json::Value::is_null),
             variant_ids: body
                 .get("variants")
                 .and_then(serde_json::Value::as_array)
@@ -4388,7 +4393,9 @@ fn retain_mcp_settings(
     network: &crate::config::NetworkConfig,
     removals: &ProtectedResourceRemovals,
 ) -> Result<(), SurfaceApiError> {
-    retain_mcp_http(&mut surface.mcp_http, existing.mcp_http.as_ref());
+    if !removals.resource_authorization {
+        retain_mcp_http(&mut surface.mcp_http, existing.mcp_http.as_ref());
+    }
     let base_retained = !removals.base
         && retain_protected_resource(
             surface
@@ -4712,7 +4719,7 @@ fn retain_transit_points_caller_authentication(
 /// that omits `authorization` — means "unchanged", never "remove". Resource
 /// Server authorization is enforced for every MCP revision, so dropping it on
 /// an unrelated edit would silently unauthenticate the endpoint. Removal is
-/// explicit, via PATCH with a `null`.
+/// explicit: `"authorization": null`, sent with PUT or PATCH.
 fn retain_mcp_http(
     incoming: &mut Option<crate::config::McpHttpConfig>,
     previous: Option<&crate::config::McpHttpConfig>,
@@ -6481,6 +6488,51 @@ mod validation_tests {
                 .and_then(|http| http.authorization),
             None
         );
+    }
+
+    #[test]
+    fn a_put_that_sends_a_null_resource_authorization_removes_it_and_keeps_the_rest_of_mcp_http() {
+        let mut existing = base_surface();
+        existing.mcp_http = Some(crate::config::McpHttpConfig {
+            allowed_origins: vec!["https://app.example".to_string()],
+            authorization: Some(crate::mcp::resource_server::McpResourceServerConfig {
+                resource: "https://gateway.example/api".to_string(),
+                scopes: vec![],
+            }),
+            ..Default::default()
+        });
+        let body = serde_json::json!({
+            "mcp_http": { "allowed_origins": ["https://app.example"], "authorization": null }
+        });
+        let removals = ProtectedResourceRemovals::of(&body);
+        assert!(removals.resource_authorization, "an explicit null asks for removal");
+
+        let mut sent = base_surface();
+        sent.mcp_http = Some(crate::config::McpHttpConfig {
+            allowed_origins: vec!["https://app.example".to_string()],
+            ..Default::default()
+        });
+        retain_mcp_settings(&mut sent, &existing, &discovery_network(), &removals).unwrap();
+        let http = sent
+            .mcp_http
+            .expect("the rest of mcp_http stays");
+        assert_eq!(http.authorization, None, "the removed authorization is not restored");
+        assert_eq!(http.allowed_origins, vec!["https://app.example".to_string()]);
+    }
+
+    #[test]
+    fn only_an_explicit_null_resource_authorization_is_a_removal() {
+        for body in [
+            serde_json::json!({}),
+            serde_json::json!({ "mcp_http": null }),
+            serde_json::json!({ "mcp_http": { "allowed_origins": [] } }),
+            serde_json::json!({ "mcp_http": { "authorization": { "resource": "https://gateway.example/api" } } }),
+        ] {
+            assert!(
+                !ProtectedResourceRemovals::of(&body).resource_authorization,
+                "{body} keeps the stored authorization"
+            );
+        }
     }
 
     #[test]

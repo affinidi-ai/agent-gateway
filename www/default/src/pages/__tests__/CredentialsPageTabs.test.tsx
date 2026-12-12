@@ -18,6 +18,13 @@ jest.mock('../CredentialsPage/useDelegationVault', () => ({
   useDelegationVault: () => ({ tokens: [], providers: {}, loading: false, vaultError: null }),
 }));
 jest.mock('../CredentialsPage/StsClientsTab', () => () => <div data-testid="sts-tab" />);
+jest.mock('../CredentialsPage/WorkloadIssuersTab', () => () => (
+  <div data-testid="workload-issuers-tab" />
+));
+let mockGrantsOn = true;
+jest.mock('../../utils/featureFlags', () => ({
+  useWorkloadGrantsFlag: () => ({ enabled: mockGrantsOn, loaded: true }),
+}));
 
 const Search = () => <div data-testid="search">{useLocation().search}</div>;
 
@@ -31,6 +38,7 @@ const visit = (path: string) =>
 
 afterEach(() => {
   mockGranted = new Set();
+  mockGrantsOn = true;
 });
 
 describe('CredentialsPage tab permissions', () => {
@@ -78,6 +86,36 @@ describe('CredentialsPage tab permissions', () => {
       'aria-selected',
       'true'
     );
+  });
+
+  it('opens the Workload Issuers tab for workload_issuers.view', () => {
+    mockGranted = new Set(['settings.view', 'workload_issuers.view']);
+    visit('/credentials?tab=workload-issuers');
+
+    expect(screen.getByTestId('credentials-workload-issuers-tab-trigger')).toHaveAttribute(
+      'aria-selected',
+      'true'
+    );
+    expect(screen.getByTestId('workload-issuers-tab')).toBeInTheDocument();
+  });
+
+  it('hides the Workload Issuers tab while workload_authorization_grants is off, whatever the permissions', () => {
+    mockGrantsOn = false;
+    mockGranted = new Set(['settings.view', 'workload_issuers.view']);
+    visit('/credentials?tab=workload-issuers');
+
+    expect(screen.queryByTestId('credentials-workload-issuers-tab-trigger')).toBeNull();
+    expect(screen.queryByTestId('workload-issuers-tab')).toBeNull();
+    expect(screen.getByTestId('search')).toHaveTextContent('?tab=jwt-verification');
+  });
+
+  it('leaves the Workload Issuers tab for a user without workload_issuers.view', () => {
+    mockGranted = new Set(['settings.view', 'sts_clients.view']);
+    visit('/credentials?tab=workload-issuers');
+
+    expect(screen.queryByTestId('credentials-workload-issuers-tab-trigger')).toBeNull();
+    expect(screen.queryByTestId('workload-issuers-tab')).toBeNull();
+    expect(screen.getByTestId('search')).toHaveTextContent('?tab=jwt-verification');
   });
 
   it('leaves the Credential Providers tab for a user without credential_providers.view', () => {

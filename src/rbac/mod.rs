@@ -151,6 +151,10 @@ impl Default for RbacConfig {
         permissions.insert("sts_clients.view".to_string(), "administrator".to_string());
         permissions.insert("sts_clients.edit".to_string(), "administrator".to_string());
         permissions.insert("sts_clients.delete".to_string(), "administrator".to_string());
+        // Workload issuers (whose Workload Authorization Grants the MCP issuer accepts) - Admin only
+        permissions.insert("workload_issuers.view".to_string(), "administrator".to_string());
+        permissions.insert("workload_issuers.edit".to_string(), "administrator".to_string());
+        permissions.insert("workload_issuers.delete".to_string(), "administrator".to_string());
         // VTA Connections - Admin only (chooses which agent holds this appliance's signing keys)
         permissions.insert("vta_connections.view".to_string(), "administrator".to_string());
         permissions.insert("vta_connections.edit".to_string(), "administrator".to_string());
@@ -307,6 +311,11 @@ pub enum Feature {
     StsClientsEdit,
     StsClientsDelete,
 
+    // Workload issuers (whose Workload Authorization Grants the MCP issuer accepts)
+    WorkloadIssuersView,
+    WorkloadIssuersEdit,
+    WorkloadIssuersDelete,
+
     // VTA connections (which Verifiable Trust Agent signs for this appliance)
     VtaConnectionsView,
     VtaConnectionsEdit,
@@ -418,6 +427,9 @@ impl Feature {
             Feature::StsClientsView => "sts_clients.view",
             Feature::StsClientsEdit => "sts_clients.edit",
             Feature::StsClientsDelete => "sts_clients.delete",
+            Feature::WorkloadIssuersView => "workload_issuers.view",
+            Feature::WorkloadIssuersEdit => "workload_issuers.edit",
+            Feature::WorkloadIssuersDelete => "workload_issuers.delete",
             Feature::VtaConnectionsView => "vta_connections.view",
             Feature::VtaConnectionsEdit => "vta_connections.edit",
             Feature::VtaConnectionsDelete => "vta_connections.delete",

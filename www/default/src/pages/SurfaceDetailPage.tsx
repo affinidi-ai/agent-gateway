@@ -30,6 +30,7 @@ import { useSurfacePolicyDefinitions } from '../components/surface-builder/hooks
 import { surfacePolicyBlockingReason } from '../components/surface-builder/elements/policy/status';
 import { withA2aValidationSettled } from '../components/surface-builder/elements/access-point/a2aSettings';
 import { withDroppedProtectedResourcesRemoved } from '../components/surface-builder/elements/caller-auth/protectedResource';
+import { withResourceAuthorizationSettled } from '../components/surface-builder/elements/gateway-tokens/settle';
 import { withCallerAccessSettled } from '../components/surface-builder/elements/access-point/publicAccess';
 import {
   accessPointStatus,
@@ -1429,6 +1430,8 @@ const SurfaceDetailPage: React.FC = () => {
       // A PUT that leaves out a stored discovery setting keeps it, so one the
       // operator removed is sent as null, removed only if the save succeeds.
       payload = withDroppedProtectedResourcesRemoved(surface, payload);
+      // The same for WAG Access, whose element writes only `mcp_http.authorization`.
+      payload = withResourceAuthorizationSettled(surface, payload);
       payload = withCallerAccessSettled(payload);
       let headerWarnings: string[] = [];
       const { warnings: bodyWarnings, ...updated } = await apiClient.updateSurface(

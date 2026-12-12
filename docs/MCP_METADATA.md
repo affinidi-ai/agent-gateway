@@ -179,11 +179,17 @@ Transit Points in the base and variant catalogs by stable IDs; merge PATCH
 removes the Access Point value with null. To clear a Transit Point value
 through RFC 7396, replace its points array with records without that field,
 since arrays merge wholesale. Explicit `{}` restores default HTTP settings.
-`authorization` is preserved on its own: a PUT that sends an `mcp_http` block
-without it leaves the stored requirement in place, because an unrelated edit
-must not silently unauthenticate the endpoint.
-Removing it takes a PATCH that sets `mcp_http.authorization` (or `mcp_http`) to
-`null`.
+`authorization` is preserved on its own: a PUT that leaves it out, or sends no
+`mcp_http` block, leaves the stored requirement in place, because an unrelated
+edit must not silently unauthenticate the endpoint. A surface PUT whose body
+sets `mcp_http.authorization` to `null` removes it, keeping the rest of the
+`mcp_http` block it sends, and so does a PATCH that sets
+`mcp_http.authorization` (or `mcp_http`) to `null`. The dashboard sets and
+removes it with the Surface Builder's **Gateway Tokens (STS/WAG)** element on
+MCP surfaces. `GET /v1/config/surface-routing` reports the issuer as
+`mcp_issuer`, the value the gateway started with, or `null` while
+`sts.mcp_issuer` is unset, so the element can say an Access Point protected
+this way answers `503`.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
@@ -1324,7 +1330,7 @@ authentication, so it cannot be combined with
 | --- | --- | --- |
 | Setting | `mcp_http.authorization`, with `sts.mcp_issuer` in the network configuration | `access_point.caller_authentication.protected_resource` on a JWT Bearer caller authentication |
 | Who issues tokens | The gateway's STS profile | An authorization server you run, for example Ory Hydra, Auth0 or Microsoft Entra ID |
-| Clients | Pre-registered confidential clients that exchange tokens with the gateway STS (token exchange, ID-JAG redemption) | Standard MCP clients that discover the authorization server and sign in there |
+| Clients | Pre-registered confidential clients that exchange tokens with the gateway STS (token exchange, ID-JAG redemption), and agents of registered workload issuers presenting Workload Authorization Grants | Standard MCP clients that discover the authorization server and sign in there |
 | Token check | EdDSA `at+jwt` from the profile issuer, audience equal to the resource, every configured scope required | The JWT verification strategy, audience equal to the resource; scopes are advertised, not required |
 | Refusal | `401`, or `403 insufficient_scope` for a missing scope, with a challenge | `401` with a challenge |
 | Metadata names | The gateway STS profile issuer | The configured authorization servers |
@@ -1381,12 +1387,26 @@ origin and the root or `/api` identity mount followed by `/oauth2/mcp`:
 }
 ```
 
+The shipped `config/examples/gateway.example.json` turns the profile on at
+`https://localhost:8443/api/oauth2/mcp`, its HTTPS listener's origin, with the default
+`sts.mcp_replay`, so an environment `scripts/_prepare.sh` creates from it serves the MCP issuer
+on its own HTTPS port. Agents that reach the gateway from elsewhere need the issuer at an origin
+they reach, one of the inbound listeners' public `external_urls`; a config made from the example
+whose listeners are then edited must keep one listener at the issuer's origin, or the gateway
+refuses to start. The A2A and MCP conformance harnesses and the MCP discovery demo, which replace
+the example's listeners, leave the issuer out.
+
 That profile serves tokens at `/api/oauth2/mcp/token`, the existing gateway
 public signing keys at `/api/oauth2/mcp/jwks.json`, and discovery at
 `/.well-known/oauth-authorization-server/api/oauth2/mcp`. The configured
 issuer controls every advertised URL; Host and forwarding headers cannot
 change them. Metadata advertises only token exchange and JWT-bearer ID-JAG
-redemption with pre-registered confidential clients. There is no hosted browser
+redemption with pre-registered confidential clients, and, in
+`authorization_grant_profiles_supported` while the `workload_authorization_grants` feature flag
+is on, the Workload Authorization Grant profile
+(`urn:ietf:params:oauth:grant-profile:wag`), which an agent of a registered workload issuer
+presents without client authentication (see
+[`STS.md`](STS.md#workload-authorization-grants)). There is no hosted browser
 login, authorization-code grant, authorization endpoint, PKCE authorization
 endpoint, dynamic registration, or refresh-token grant. Authorization-code-only
 MCP clients remain unsupported. The profile does not yet advertise the full
@@ -1435,10 +1455,11 @@ grant issuer and token ID; grant TTL is at most `sts.id_jag_max_lifetime_secs`
 (900 seconds by default). `embedded` records
 redemptions in the gateway's
 [single-use store](CONFIGURATION_REFERENCE.md#single-use-store) (namespace
-`mcp-id-jag`), so they survive a restart and, when `single_use_store` is
+`mcp-id-jag`, and `workload-grant` for Workload Authorization Grants), so they survive a restart and, when `single_use_store` is
 DynamoDB, are shared by every node; its `capacity` (1 to 100000) is still
 validated but no longer bounds anything. `dynamodb` uses an atomic conditional
-PutItem under `StsMcpReplay#<digest>` PK/SK and numeric `expires_at`. Configure
+PutItem under `StsMcpReplay#<digest>` (`StsWorkloadGrant#<digest>` for a Workload
+Authorization Grant) PK/SK and numeric `expires_at`. Configure
 TTL cleanup and grant `dynamodb:PutItem` on the table. Failed or timed-out
 writes fail closed, never fall back to memory. Real DynamoDB multi-replica and
 IAM conformance remain required.

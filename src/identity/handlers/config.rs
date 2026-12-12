@@ -598,6 +598,10 @@ pub struct ChannelRoutingConfigResponse {
     /// gateway has no credential provider store.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gateway_base_url: Option<String>,
+    /// The issuer of the gateway's MCP issuer (`sts.mcp_issuer`) as the gateway
+    /// started with it, or `null` while it has none, when an MCP Access Point
+    /// that takes its tokens (`mcp_http.authorization`) answers `503`.
+    pub mcp_issuer: Option<String>,
 }
 
 /// The prefixes the gateway serves, for the Surface Prefix dropdown: one that
@@ -666,6 +670,12 @@ pub async fn get_surface_routing_config(
             .oauth_callback_route
             .clone(),
         gateway_base_url: crate::proxy::server::get_gateway_base_url(),
+        mcp_issuer: state
+            .network_config
+            .sts
+            .mcp_issuer
+            .as_ref()
+            .map(|profile| profile.issuer.clone()),
     };
 
     Ok(Json(config))

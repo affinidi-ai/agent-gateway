@@ -198,7 +198,9 @@ _Surface Builder_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#surface-bui
 The Surface Builder's inbound Identity **From API Key** shows no key picker, since each caller is
 identified by the API key it presents, and blocks Save unless a Caller Context method is API Key
 or API Key Provider. An inbound **From JWT Claims** blocks Save unless a Caller Context method is
-JWT Bearer; on the protected or external Identity it needs every method to be JWT Bearer, and on a
+JWT Bearer or the surface has **Gateway Tokens (STS/WAG)**, whose tokens name the caller in `sub`
+(the panel then offers **Use sub**, so each WAG agent or STS user gets a DID of its own); on the
+protected or external Identity it needs every method to be JWT Bearer, and on a
 Transit Point that Transit Point's own caller authentication to be JWT Bearer. Callers of the
 other methods get no identity. The protected and external Identities'
 key picker lists only the surface's own active keys. See _Surface Builder_ in
@@ -351,6 +353,30 @@ count of those the user can't view; see _JWT verification strategy editor_ in
 The JWT verification strategy editor's Caller identity claim is editable only on a new strategy;
 see _JWT verification strategy editor_ in
 [`www/default/AGENTS.md`](www/default/AGENTS.md#jwt-verification-strategy-editor).
+
+The Credentials page has a **Workload Issuers** tab (`workload_issuers.view`, and only while the
+`workload_authorization_grants` feature flag is on, default off) listing the agent
+platforms whose Workload Authorization Grants the MCP issuer accepts, and an editor at
+`/workload-issuers/new` and `/workload-issuers/:id` (`workload_issuers.edit`) for the issuer URL,
+its keys through the shared JWKS source field, a required claim for an issuer others share,
+**Accept untyped grants** (off by default), the MCP Access Points picked from those the surfaces
+declare or typed in, the scopes and the token lifetime; a delete is the two-step `DeleteButton`.
+While the flag is off the gateway refuses grants and the tokens issued for them, and the
+editor's routes go to Credentials. See _Workload issuers_ and _Feature flags_ in
+[`www/default/AGENTS.md`](www/default/AGENTS.md#workload-issuers).
+
+The Surface Builder's **Gateway Tokens (STS/WAG)** element protects an MCP Access Point with the
+gateway's MCP issuer (`mcp_http.authorization`), so it takes the tokens the issuer gives STS
+clients and WAG agents for its resource. Offered on every MCP surface, it docks on the Access
+Point → Managed Agent request arrow straight after Caller Context's slot, and the arrow holds one or
+the other. Its panel explains both kinds of caller in a call-out and lists, with a status and a
+Configure link each, the gateway's MCP issuer (from `mcp_issuer` on
+`GET /v1/config/surface-routing`), the STS clients and the workload issuers that may get a token;
+the canvas draws it unconfigured while the gateway has no MCP issuer or nothing can get a token for
+its resource. A save sends the surface's
+other `mcp_http` settings with it and `authorization: null` once it is removed, which a PUT
+honours. See _Gateway Tokens (STS/WAG)_ under _Surface Builder_ in
+[`www/default/AGENTS.md`](www/default/AGENTS.md#surface-builder).
 
 The Credentials page keeps its **Credential Tokens** tab, which shows when each consent ends and
 confirms every revoke in place (two clicks, never a modal or a browser dialog; revoke-all asks

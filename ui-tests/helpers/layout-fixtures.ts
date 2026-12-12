@@ -34,6 +34,7 @@ export const FIXTURE_ID = {
     credentialProvider: 'layout-credential-provider-1',
     delegationToken: 'layout-delegation-token-1',
     stsClient: 'layout-sts-client-1',
+    workloadIssuer: 'layout-workload-issuer-1',
     gatewayPolicy: 'layout-gateway-policy-1',
     surfacePolicy: 'layout-surface-policy-1',
     secret: 'layout-secret-1',
@@ -146,6 +147,21 @@ interface StsClientFixture {
     allow_impersonation: boolean;
     max_ttl_secs?: number | null;
     issue_id_jag: boolean;
+    created_at: string;
+    updated_at: string;
+}
+
+/** Mirrors `WorkloadIssuer` in `www/default/src/pages/EditWorkloadIssuerPage/workloadIssuerForm.ts`. */
+interface WorkloadIssuerFixture {
+    id: string;
+    name: string;
+    issuer: string;
+    jwks_source: {type: 'remote'; jwks_uri: string};
+    required_claim?: {name: string; value: string} | null;
+    accept_untyped_grants?: boolean;
+    allowed_resources: string[];
+    allowed_scopes: string[];
+    max_ttl_secs?: number | null;
     created_at: string;
     updated_at: string;
 }
@@ -400,6 +416,22 @@ const stsClients: StsClientFixture[] = [
         allow_impersonation: false,
         max_ttl_secs: 900,
         issue_id_jag: true,
+        created_at: iso(800),
+        updated_at: iso(80),
+    },
+];
+
+const workloadIssuers: WorkloadIssuerFixture[] = [
+    {
+        id: FIXTURE_ID.workloadIssuer,
+        name: `${LONG_NAME} Agent Platform`,
+        issuer: `https://${DOMAIN}/identity/issuers/iss_procurement_reconciliation_emea_production_0001`,
+        jwks_source: {type: 'remote', jwks_uri: `https://${DOMAIN}/identity/agents/jwks.json`},
+        required_claim: {name: 'tenant', value: 'org_enterprise_procurement_purchase_order_reconciliation_emea_0001'},
+        accept_untyped_grants: true,
+        allowed_resources: [LONG_URL],
+        allowed_scopes: ['purchase-orders.read'],
+        max_ttl_secs: 600,
         created_at: iso(800),
         updated_at: iso(80),
     },
@@ -755,6 +787,7 @@ const API_FIXTURES: Record<string, Body> = {
     '/api/v1/credential-providers': credentialProviders,
     '/api/v1/delegation-vault': delegationTokens,
     '/api/v1/sts/clients': stsClients,
+    '/api/v1/sts/workload-issuers': workloadIssuers,
     '/api/v1/policy-definitions': policyDefinitions,
     '/api/v1/secrets/': secrets,
     '/api/v1/api-keys': apiKeys,

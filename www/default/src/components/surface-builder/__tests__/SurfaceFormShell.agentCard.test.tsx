@@ -12,6 +12,7 @@ jest.mock('../../../api', () => ({
 jest.mock('../../../utils/toaster', () => ({ showToast: jest.fn() }));
 jest.mock('../../../utils/featureFlags', () => ({
   useAgentPayFlag: () => ({ enabled: false, loaded: true }),
+  useWorkloadGrantsFlag: () => ({ enabled: false, loaded: true }),
 }));
 jest.mock('../SurfaceCanvas', () => ({ getIncompleteReason: () => null }));
 jest.mock('../SurfaceBuilder', () => {

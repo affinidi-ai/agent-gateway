@@ -688,6 +688,8 @@ pub struct StsState {
     pub throttle: Arc<crate::sts::throttle::TokenEndpointThrottle>,
     /// Which tenants declare an MCP resource, checked before minting for it.
     pub resource_owners: Arc<dyn crate::sts::resource_owners::StsResourceOwners>,
+    /// The registered workload issuers and the verifier of their grants.
+    pub workload: crate::sts::workload_grant::WorkloadGrants,
     pub config: StsConfig,
 }
 
@@ -1043,8 +1045,17 @@ pub fn build_sts_router(
     gateway_policy_manager: Option<Arc<crate::policies::GatewayPolicyManager>>,
     trust_registry_listener_manager: Option<Arc<crate::trust_registries::TrustRegistryListenerManager>>,
     resource_owners: Arc<dyn crate::sts::resource_owners::StsResourceOwners>,
+    workload_issuers: Option<Arc<dyn crate::sts::workload_issuers::WorkloadIssuerStorage>>,
     config: StsConfig,
 ) -> axum::Router {
+    let workload = crate::sts::workload_grant::WorkloadGrants {
+        issuers: workload_issuers,
+        verifier: match &jwks_client {
+            Some(jwks) => Arc::new(crate::sts::workload_grant::JwksWorkloadGrantVerifier::new(Arc::clone(jwks))),
+            None => Arc::new(crate::sts::workload_grant::DisabledWorkloadGrantVerifier),
+        },
+        enabled: crate::sts::workload_grant::grants_enabled,
+    };
     let verifier: Arc<dyn StsSubjectVerifier> = match (jwks_client, strategy_store) {
         (Some(jwks), Some(store)) => {
             let jwt_verifier = Arc::new(crate::jwt_bearer::JwtBearerVerifier::new(jwks));
@@ -1081,6 +1092,7 @@ pub fn build_sts_router(
         replay,
         throttle,
         resource_owners,
+        workload,
         config,
     };
     let mut router = axum::Router::new()
@@ -1118,7 +1130,18 @@ async fn dispatch_with_profile(
 ) -> Result<TokenExchangeResponse, StsError> {
     match form.grant_type.as_deref() {
         Some(GRANT_TYPE_TOKEN_EXCHANGE) => handle_token_exchange(state, headers, form, profile).await,
-        Some(GRANT_TYPE_JWT_BEARER) => handle_jwt_bearer(state, headers, form, profile).await,
+        Some(GRANT_TYPE_JWT_BEARER) => match (profile, form.assertion.as_deref()) {
+            (Some(profile), Some(grant))
+                if (state.workload.enabled)()
+                    && crate::sts::workload_grant::routes_as_workload_grant(
+                        grant,
+                        form.client_secret.is_some() || headers.contains_key(header::AUTHORIZATION),
+                    ) =>
+            {
+                crate::sts::workload_grant::handle_workload_grant(state, headers, &form, grant, profile).await
+            }
+            _ => handle_jwt_bearer(state, headers, form, profile).await,
+        },
         Some(other) => Err(StsError::UnsupportedGrantType(other.to_string())),
         None => Err(StsError::InvalidRequest("grant_type is required".to_string())),
     }
@@ -1952,7 +1975,7 @@ fn decode_unverified_issuer(token: &str) -> Option<String> {
 /// Read the JOSE `typ` header from a compact JWS. Only meaningful after the
 /// signature has verified — the header is part of the signed input, so a
 /// verified token's `typ` is authentic and cannot be forged in transit.
-fn parse_jose_typ(token: &str) -> Option<String> {
+pub(crate) fn parse_jose_typ(token: &str) -> Option<String> {
     let mut parts = token.split('.');
     let header = parts.next()?;
     let _payload = parts.next()?;
@@ -1974,9 +1997,19 @@ fn parse_jose_typ(token: &str) -> Option<String> {
 /// signature verification follows, so a re-spelled header can neither avoid a
 /// rejection nor gain admission.
 fn declares_id_jag_typ(token: &str) -> bool {
-    parse_jose_typ(token).is_some_and(|typ| {
-        let typ = typ.to_ascii_lowercase();
-        let media_type = typ
+    declares_jose_typ(token, ID_JAG_JWT_TYP)
+}
+
+/// Whether a compact JWS's JOSE `typ` is the media type `typ`, compared as RFC
+/// 7515 §4.1.9 compares them: case-insensitive, with an optional
+/// `application/` prefix and ignoring parameters.
+pub(crate) fn declares_jose_typ(
+    token: &str,
+    typ: &str,
+) -> bool {
+    parse_jose_typ(token).is_some_and(|declared| {
+        let declared = declared.to_ascii_lowercase();
+        let media_type = declared
             .split(';')
             .next()
             .unwrap_or_default()
@@ -1984,7 +2017,7 @@ fn declares_id_jag_typ(token: &str) -> bool {
         media_type
             .strip_prefix("application/")
             .unwrap_or(media_type)
-            == ID_JAG_JWT_TYP
+            == typ
     })
 }
 
@@ -2313,6 +2346,7 @@ mod tests {
                 &crate::config::types::TokenEndpointThrottleConfig::default(),
             )),
             resource_owners: Arc::new(crate::sts::resource_owners::NoResourceOwners),
+            workload: Default::default(),
             config: StsConfig {
                 mcp_replay: Some(Arc::new(crate::sts::replay::McpReplay::Embedded(Arc::new(
                     crate::storage::single_use::SingleUseStore::in_memory(),
@@ -4139,6 +4173,7 @@ mod tests {
                 &crate::config::types::TokenEndpointThrottleConfig::default(),
             )),
             resource_owners: Arc::new(crate::sts::resource_owners::NoResourceOwners),
+            workload: Default::default(),
             config: StsConfig::default(),
         };
         let mut form = exchange_form();
