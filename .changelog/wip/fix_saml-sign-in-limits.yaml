@@ -1,0 +1,33 @@
+branch: fix/saml-sign-in-limits
+changes:
+  added: []
+  changed: []
+  fixed: []
+  removed: []
+  security:
+    - timestamp: '2026-12-12T01:30:00Z'
+      title: Turn the SAML sign-in throttle on by default behind trusted proxies
+      description: >-
+        When saml.json leaves login_throttle unset, the per-client-IP limit on SAML login and
+        the ACS is now on exactly when client_ip.trusted_proxies is set, because only then can
+        the gateway tell callers behind a load balancer apart. Without trusted proxies it stays
+        off and SAML mode logs a startup warning. Setting login_throttle in saml.json still
+        decides it either way.
+    - timestamp: '2026-12-11T22:30:00Z'
+      title: Bound the SAML signature checks an unauthenticated client can start
+      description: >-
+        A response posted to the SAML ACS is now refused before its signature is checked when
+        its InResponseTo names no sign-in the gateway started; only a verified response uses
+        that sign-in up. At most four xmlsec1 checks run at once, none holds a server worker
+        while it runs, each is killed after 10 seconds, and xmlsec1 gets only PATH from the
+        gateway's environment. A response that waits more than 2 seconds for a free check gets
+        a 503 page. With login_throttle on, the ACS has its own per-client-IP limit beside the
+        one on SAML login.
+    - timestamp: '2026-12-11T22:30:00Z'
+      title: Keep SAML sign-in open when unfinished sign-ins fill their store
+      description: >-
+        When 100,000 SAML sign-ins are unfinished, starting another now drops the oldest
+        instead of answering 503, so a flood of sign-in starts no longer stops everyone from
+        signing in. To push out one person's sign-in, a client has to start 100,000 others
+        while that person is at the identity provider.
+  breaking: []

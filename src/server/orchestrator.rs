@@ -2018,12 +2018,32 @@ pub async fn run_axum_proxy(
                     warn!("{}", warning);
                 }
 
+                let saml_login_throttle = saml_config.effective_login_throttle(&network_config.client_ip);
                 crate::source_auth::client_ip::warn_if_login_throttle_shares_one_limit(
                     "login_throttle",
-                    &saml_config.login_throttle,
+                    &saml_login_throttle,
                     &network_config.client_ip,
                 );
-                match initialize_saml_state(&bootstrap_config, &saml_config, terms_manager.clone()).await {
+                if !saml_login_throttle.enabled
+                    && network_config
+                        .client_ip
+                        .trusted_proxies
+                        .is_empty()
+                {
+                    warn!(
+                        "SAML sign-in is not throttled per client: client_ip.trusted_proxies is empty, so the \
+                         gateway cannot tell callers behind a load balancer apart. Set client_ip.trusted_proxies \
+                         to turn the throttle on, or set login_throttle in saml.json"
+                    );
+                }
+                match initialize_saml_state(
+                    &bootstrap_config,
+                    &saml_config,
+                    &saml_login_throttle,
+                    terms_manager.clone(),
+                )
+                .await
+                {
                     Ok(state) => {
                         info!("SAML authentication enabled with IdP: {}", saml_config.idp_entity_id);
                         (None, Some(Arc::new(state)), None)
@@ -5275,6 +5295,7 @@ async fn initialize_sso_user_stores(
 async fn initialize_saml_state(
     bootstrap_config: &crate::config::BootstrapConfig,
     saml_config: &crate::auth::SamlConfig,
+    login_throttle: &crate::config::types::LoginThrottleConfig,
     terms_manager: Arc<crate::terms::TermsManager>,
 ) -> anyhow::Result<crate::auth::saml::SamlState> {
     use std::sync::Arc;
@@ -5296,9 +5317,8 @@ async fn initialize_saml_state(
         session_manager,
         avatars_storage_path: avatars_path,
         terms_manager,
-        login_throttle: Arc::new(crate::sts::throttle::TokenEndpointThrottle::per_client_ip(
-            &saml_config.login_throttle,
-        )),
+        login_throttle: Arc::new(crate::sts::throttle::TokenEndpointThrottle::per_client_ip(login_throttle)),
+        acs_throttle: Arc::new(crate::sts::throttle::TokenEndpointThrottle::per_client_ip(login_throttle)),
     })
 }
 

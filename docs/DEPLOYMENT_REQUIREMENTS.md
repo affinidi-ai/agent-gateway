@@ -71,7 +71,9 @@ dashboard: build it with Node 22 by running `www/default/build.sh`, and set the
   and `zlib`. The release is built on GitHub's `ubuntu-latest` runner, so check your
   distribution with `ldd agent-gateway-linux-x86_64`. Install `libxmlsec1-openssl` even
   if `ldd` does not list it, because it is loaded at runtime.
-- **`xmlsec1` command.** Needed only for SAML login (`auth_mode = "saml"`).
+- **`xmlsec1` command.** Needed only for SAML login (`auth_mode = "saml"`). The gateway runs it
+  with only `PATH` from its own environment, so it must be found on `PATH` and need no other
+  environment variable.
 
 ## Storage
 

@@ -550,10 +550,16 @@ sessions (back-channel logout), and signing out of the dashboard signs them out 
 too (RP-initiated logout) ([Signing out of OIDC](CONFIGURATION_REFERENCE.md#signing-out-of-oidc)).
 A SAML sign-in must return from the identity provider within
 five minutes and is accepted once. The gateway holds at most 100,000 unfinished SAML sign-ins;
-past that, `/api/saml/login` answers 503 until older ones expire. An optional per-client-IP
-limit on `/api/saml/login` is off by default: set `login_throttle.enabled` to `true` in
-`saml.json` for 20 sign-ins per client IP per minute (the default `per_ip`), with 429 and
-`Retry-After` past that. With SAML sign-in, signing out leaves the identity provider session
+past that, each new sign-in drops the oldest unfinished one. A response that answers no
+unfinished sign-in is refused before its signature is checked. At most four signatures are
+checked at once, each by an `xmlsec1` run that gets only `PATH` from the gateway's environment
+and is stopped after 10 seconds; a response that waits more than 2 seconds for a free check
+gets a 503 page. A per-client-IP limit on `/api/saml/login` and `/api/saml/acs`, with a budget
+for each, allows 20 requests per client IP per minute on each (the default `per_ip`), with 429
+and `Retry-After` past that. While `saml.json` leaves `login_throttle` unset, the limit is on
+exactly when `client_ip.trusted_proxies` is set, because only then can the gateway tell callers
+behind a load balancer apart; without trusted proxies it is off and SAML mode logs a startup
+warning. Setting `login_throttle` in `saml.json` decides it either way. With SAML sign-in, signing out leaves the identity provider session
 in place ([`saml.json`](CONFIGURATION_REFERENCE.md#samljson)).
 
 The SAML, OIDC and CLI login limits count by client IP, taken from the TCP connection. An MCP
