@@ -1,0 +1,17 @@
+branch: fix/certificate-reads-without-private-key
+changes:
+  added: []
+  changed: []
+  fixed: []
+  removed: []
+  security:
+    - timestamp: '2026-12-12T15:00:00Z'
+      title: Keep certificate private keys out of certificate API answers
+      description: >-
+        Reading, creating or updating a certificate returned its private key, so any caller
+        allowed to read certificates, a tenant token reading an appliance-wide certificate
+        included, received the key. The private key is now write-only: it is accepted on create
+        and update and kept for the gateway's own use, but no certificate answer carries it. The
+        dashboard's edit page shows an empty key field; saving without a key keeps the stored
+        one.
+  breaking: []

@@ -1,6 +1,6 @@
 //! HTTP handlers for certificate endpoints
 
-use super::{CertificateStore, CreateCertificateRequest, UpdateCertificateRequest};
+use super::{CertificateResponse, CertificateStore, CreateCertificateRequest, UpdateCertificateRequest};
 use axum::{
     Extension, Json,
     extract::{Path, State},
@@ -73,7 +73,7 @@ pub async fn get_certificate(
                 &certificate.id,
             ) =>
         {
-            Ok(Json(certificate))
+            Ok(Json(CertificateResponse::from(&certificate)))
         }
         Ok(Some(_)) => Err((StatusCode::NOT_FOUND, format!("Certificate not found: {id}"))),
         Ok(None) => {
@@ -106,7 +106,7 @@ pub async fn create_certificate(
         .create_with_ids(request, id, certificate_id)
         .await
     {
-        Ok(certificate) => Ok((StatusCode::CREATED, Json(certificate))),
+        Ok(certificate) => Ok((StatusCode::CREATED, Json(CertificateResponse::from(&certificate)))),
         Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e)),
     }
 }
@@ -136,7 +136,7 @@ pub async fn update_certificate(
         .update(&id, request)
         .await
     {
-        Ok(certificate) => Ok(Json(certificate)),
+        Ok(certificate) => Ok(Json(CertificateResponse::from(&certificate))),
         Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e)),
     }
 }
@@ -301,6 +301,68 @@ mod tests {
             active: None,
             identity_did: None,
         })
+    }
+
+    async fn json_body(response: axum::response::Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn no_certificate_answer_carries_its_private_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn CertificateStore> = Arc::new(
+            super::super::FilesystemCertificateStore::new(dir.path().to_path_buf())
+                .await
+                .unwrap(),
+        );
+        let request = CreateCertificateRequest {
+            tenant_id: None,
+            name: "Operator certificate".into(),
+            description: None,
+            tags: None,
+            kind: Default::default(),
+            certificate_pem: "pem".into(),
+            private_key_pem: Some("-----BEGIN PRIVATE KEY-----\nkey\n-----END PRIVATE KEY-----".into()),
+            expires_at: None,
+            active: None,
+            identity_did: None,
+        };
+
+        let created = create_certificate(State(store.clone()), None, None, None, Json(request))
+            .await
+            .unwrap();
+        let created = json_body(created.into_response()).await;
+        let id = created["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let read = get_certificate(State(store.clone()), Path(id.clone()), None, None)
+            .await
+            .unwrap();
+        let read = json_body(read.into_response()).await;
+        let updated = update_certificate(State(store.clone()), Path(id.clone()), None, None, rename())
+            .await
+            .unwrap();
+        let updated = json_body(updated.into_response()).await;
+
+        for answer in [&created, &read, &updated] {
+            assert!(
+                answer
+                    .get("private_key_pem")
+                    .is_none(),
+                "{answer}"
+            );
+            assert_eq!(answer["certificate_pem"], "pem", "{answer}");
+        }
+        let kept = store
+            .get(&id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(kept.private_key_pem.is_some(), "the gateway keeps the key for its own use");
     }
 
     #[tokio::test]

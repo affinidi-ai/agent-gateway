@@ -68,6 +68,58 @@ pub struct Certificate {
     pub identity_did: Option<String>,
 }
 
+/// Certificate data returned to API callers: every field of [`Certificate`] except
+/// `private_key_pem`. The private key is write-only: accepted on create and update and stored for
+/// the gateway's own use, but never sent back, so a caller who may read a certificate, a tenant
+/// token reading an appliance-wide one included, never receives the key. Keep in sync with
+/// [`Certificate`].
+#[derive(Debug, Clone, Serialize)]
+pub struct CertificateResponse {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    pub name: String,
+    pub certificate_id: String,
+    pub description: Option<String>,
+    pub tags: Vec<String>,
+    pub kind: CertificateKind,
+    pub certificate_pem: String,
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity_did: Option<String>,
+}
+
+impl From<&Certificate> for CertificateResponse {
+    fn from(certificate: &Certificate) -> Self {
+        Self {
+            id: certificate.id.clone(),
+            tenant_id: certificate.tenant_id.clone(),
+            name: certificate.name.clone(),
+            certificate_id: certificate
+                .certificate_id
+                .clone(),
+            description: certificate
+                .description
+                .clone(),
+            tags: certificate.tags.clone(),
+            kind: certificate.kind,
+            certificate_pem: certificate
+                .certificate_pem
+                .clone(),
+            expires_at: certificate.expires_at,
+            created_at: certificate.created_at,
+            updated_at: certificate.updated_at,
+            active: certificate.active,
+            identity_did: certificate
+                .identity_did
+                .clone(),
+        }
+    }
+}
+
 /// Request to create a new certificate
 #[derive(Debug, Deserialize)]
 pub struct CreateCertificateRequest {
