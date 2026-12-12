@@ -160,8 +160,7 @@ mod tests {
         let store = UserSettingsStore::new(dir.path());
         let system = DashboardSettings {
             prometheus_auth_enabled: true,
-            prometheus_auth_password_hash: "$2b$12$abcdefghijklmnopqrstuuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ012"
-                .to_string(),
+            prometheus_auth_password_hash: bcrypt::hash("scrape-password", 4).expect("hashes"),
             ..DashboardSettings::default()
         };
 

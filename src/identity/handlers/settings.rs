@@ -195,6 +195,51 @@ pub struct UpdateSettingsRequest {
     pub appliance_id: Option<String>,
 }
 
+/// The fewest characters a Prometheus scrape password may have.
+const MIN_PROMETHEUS_PASSWORD_CHARS: usize = 12;
+
+/// Refuses an empty Prometheus scrape password, or one shorter than
+/// [`MIN_PROMETHEUS_PASSWORD_CHARS`].
+fn check_prometheus_password(password: &str) -> Result<(), AppError> {
+    if password.is_empty() {
+        return Err(AppError::BadRequest("Prometheus auth password cannot be empty".to_string()));
+    }
+    if password.chars().count() < MIN_PROMETHEUS_PASSWORD_CHARS {
+        return Err(AppError::BadRequest(format!(
+            "Prometheus auth password must be at least {MIN_PROMETHEUS_PASSWORD_CHARS} characters"
+        )));
+    }
+    Ok(())
+}
+
+/// The settings that decide who can read metrics, what the audit records, or how surfaces sign,
+/// that differ between `before` and `after`. A settings save logs their names with its actor.
+fn security_setting_changes(
+    before: &DashboardSettings,
+    after: &DashboardSettings,
+) -> Vec<&'static str> {
+    [
+        ("prometheus_auth_enabled", before.prometheus_auth_enabled != after.prometheus_auth_enabled),
+        ("prometheus_auth_username", before.prometheus_auth_username != after.prometheus_auth_username),
+        ("prometheus_auth_password", before.prometheus_auth_password_hash != after.prometheus_auth_password_hash),
+        ("audit_enabled", before.audit_enabled != after.audit_enabled),
+        ("audit_events", before.audit_events != after.audit_events),
+        ("appliance_id", before.appliance_id != after.appliance_id),
+        (
+            "default_signing",
+            super::signing_choice::signing_changed(
+                before
+                    .default_signing
+                    .as_ref(),
+                after.default_signing.as_ref(),
+            ),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(name, changed)| changed.then_some(name))
+    .collect()
+}
+
 /// Update settings
 pub async fn update_settings(
     Extension(user_id): Extension<String>,
@@ -209,6 +254,7 @@ pub async fn update_settings(
 
     // Get current settings
     let mut settings = state.settings_store.get();
+    let before = settings.clone();
 
     // Update provided fields
     if let Some(threshold) = req.badge_threshold_minutes {
@@ -300,9 +346,7 @@ pub async fn update_settings(
         settings.prometheus_auth_username = username;
     }
     if let Some(password) = req.prometheus_auth_password {
-        if password.is_empty() {
-            return Err(AppError::BadRequest("Prometheus auth password cannot be empty".to_string()));
-        }
+        check_prometheus_password(&password)?;
         settings.prometheus_auth_password_hash = bcrypt::hash(&password, bcrypt::DEFAULT_COST)
             .map_err(|e| AppError::InternalError(format!("Failed to hash password: {e}")))?;
     }
@@ -333,6 +377,8 @@ pub async fn update_settings(
     crate::audit::sources::rebuild_sinks().await;
 
     info!(
+        user_id = %user_id,
+        security_changes = ?security_setting_changes(&before, &settings),
         "Settings updated: badge_threshold={} minutes, metrics_retention={} minutes, task_activity_window={} seconds, connections_window={} minutes, latency_window={} minutes, temp_channel_ttl={} seconds",
         settings.badge_threshold_minutes,
         settings.metrics_retention_minutes,
@@ -362,6 +408,7 @@ pub async fn reset_settings(
     require_settings_edit(&user_id, &passkey_storage, &rbac_config).await?;
 
     // Reset to default settings
+    let before = state.settings_store.get();
     let default_settings = DashboardSettings::default();
     if super::signing_choice::signing_changed(
         state
@@ -398,7 +445,11 @@ pub async fn reset_settings(
         .map_err(|e| AppError::InternalError(format!("Failed to save settings: {}", e)))?;
     crate::audit::sources::rebuild_sinks().await;
 
-    info!("Settings reset to defaults");
+    info!(
+        user_id = %user_id,
+        security_changes = ?security_setting_changes(&before, &default_settings),
+        "Settings reset to defaults"
+    );
 
     Ok(Json(default_settings.into()))
 }
@@ -406,6 +457,36 @@ pub async fn reset_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_prometheus_password_needs_twelve_characters() {
+        assert!(matches!(check_prometheus_password(""), Err(AppError::BadRequest(_))));
+        assert!(matches!(
+            check_prometheus_password("elevenchars"),
+            Err(AppError::BadRequest(message)) if message.contains("at least 12 characters")
+        ));
+        assert!(check_prometheus_password("twelve-chars").is_ok());
+        // Counted in characters, not bytes.
+        assert!(check_prometheus_password("\u{fc}n\u{ef}c\u{f6}d\u{e9}-\u{fc}n\u{ef}c").is_ok());
+        assert!(check_prometheus_password("\u{fc}n\u{ef}c\u{f6}d\u{e9}-\u{fc}n\u{ef}").is_err());
+    }
+
+    #[test]
+    fn a_settings_save_names_the_security_settings_it_changes() {
+        let before = DashboardSettings::default();
+        let mut after = before.clone();
+        after.badge_threshold_minutes += 1;
+        assert!(security_setting_changes(&before, &after).is_empty());
+
+        after.prometheus_auth_enabled = !before.prometheus_auth_enabled;
+        after.prometheus_auth_password_hash = "changed".to_string();
+        after.audit_enabled = !before.audit_enabled;
+        after.audit_events = vec!["policy_decision".to_string()];
+        assert_eq!(
+            security_setting_changes(&before, &after),
+            ["prometheus_auth_enabled", "prometheus_auth_password", "audit_enabled", "audit_events"]
+        );
+    }
 
     #[tokio::test]
     async fn the_audit_event_catalog_lists_every_event_with_its_group() {

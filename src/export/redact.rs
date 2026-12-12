@@ -247,9 +247,10 @@ mod tests {
 
     #[test]
     fn the_prometheus_password_hash_is_redacted_from_settings() {
+        let hash = bcrypt::hash("scrape-password", 4).expect("hashes");
         let mut val = serde_json::json!({
             "prometheus_auth_enabled": true,
-            "prometheus_auth_password_hash": "$2b$12$abcdefghijklmnopqrstuuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ012",
+            "prometheus_auth_password_hash": hash,
             "refresh_interval_seconds": 5
         });
 

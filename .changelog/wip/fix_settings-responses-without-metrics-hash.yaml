@@ -1,7 +1,13 @@
 branch: fix/settings-responses-without-metrics-hash
 changes:
   added: []
-  changed: []
+  changed:
+    - timestamp: '2026-12-12T17:30:00Z'
+      title: Log who changed settings and which access settings changed
+      description: >-
+        Settings saves and resets now log the acting user and the names of the metrics access,
+        audit, appliance id and default signing settings they changed, so a change to who can
+        read metrics or what the audit records can be attributed.
   fixed: []
   removed: []
   security:
@@ -12,4 +18,9 @@ changes:
         metrics password to every signed-in user, because a user's effective settings carry the
         system settings. Every settings response is now built from a type that clears the hash,
         and exports redact it.
+    - timestamp: '2026-12-12T17:30:00Z'
+      title: Require at least 12 characters for the Prometheus metrics password
+      description: >-
+        A settings save refuses a new Prometheus metrics password shorter than 12 characters
+        with 400. A password already stored keeps working until it is changed.
   breaking: []
