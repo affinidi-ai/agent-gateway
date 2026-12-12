@@ -1439,8 +1439,11 @@ redemptions in the gateway's
 DynamoDB, are shared by every node; its `capacity` (1 to 100000) is still
 validated but no longer bounds anything. `dynamodb` uses an atomic conditional
 PutItem under `StsMcpReplay#<digest>` PK/SK and numeric `expires_at`. Configure
-TTL cleanup and grant `dynamodb:PutItem` on the table. Failed or timed-out
-writes fail closed, never fall back to memory. Real DynamoDB multi-replica and
+TTL cleanup and grant `dynamodb:PutItem` on the table, and `dynamodb:GetItem` so a
+replayed ID-JAG is refused before a token is signed for it. Without `GetItem` that read
+logs a warning and the conditional write still refuses the replay, after signing. A grant
+is recorded only after its token is signed, so one whose token could not be signed can be
+redeemed again. Failed or timed-out writes fail closed, never fall back to memory. Real DynamoDB multi-replica and
 IAM conformance remain required.
 
 An MCP Access Point, independent Transit Point or standalone MCP Proxy opts

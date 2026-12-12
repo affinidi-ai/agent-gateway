@@ -226,6 +226,9 @@ const VP_NOT_VERIFIED: &str = "VP subject_token could not be verified";
 /// How many characters of a VP verification error the token exchange logs.
 const VP_ERROR_LOG_MAX_CHARS: usize = 256;
 
+/// The `error_description` of an ID-JAG already redeemed at this gateway.
+const ID_JAG_ALREADY_REDEEMED: &str = "ID-JAG has already been redeemed";
+
 /// Authenticates a client and loads its managed connection.
 #[async_trait::async_trait]
 pub trait StsClientRegistry: Send + Sync {
@@ -1608,35 +1611,31 @@ async fn handle_jwt_bearer(
     );
     let jti = uuid::Uuid::new_v4().to_string();
 
-    // Consume the single-use grant now that every check has passed, so a benign
-    // failure above never burns a valid ID-JAG. Atomic per-jti: concurrent
-    // redemptions of the same grant cannot both succeed.
-    let unique = if let Some(profile) = profile {
-        state
-            .config
-            .mcp_replay
-            .as_ref()
-            .ok_or_else(|| StsError::ServerError("MCP replay storage is not configured".into()))?
-            .record_unique(
-                &profile.issuer,
-                &id_jag.issuer,
-                &id_jag.jti,
-                id_jag.expires_at,
-                now,
-                state
-                    .config
-                    .id_jag_max_lifetime_secs,
-            )
-            .await?
-    } else {
-        let store = state
-            .replay
-            .as_deref()
-            .ok_or_else(|| StsError::ServerError("ID-JAG replay storage is not configured".into()))?;
-        crate::sts::replay::record_id_jag(store, &id_jag.issuer, &id_jag.jti, id_jag.expires_at, now).await?
+    // A replay is refused before a token is signed, and the grant is recorded
+    // only once its token is, after every other check: one refused above or
+    // whose token could not be signed stays redeemable. The record is atomic
+    // per grant, so of two redemptions at once only one returns its token.
+    let replay = match profile {
+        Some(profile) => IdJagReplay::Mcp(
+            state
+                .config
+                .mcp_replay
+                .as_deref()
+                .ok_or_else(|| StsError::ServerError("MCP replay storage is not configured".into()))?,
+            profile,
+        ),
+        None => IdJagReplay::Gateway(
+            state
+                .replay
+                .as_deref()
+                .ok_or_else(|| StsError::ServerError("ID-JAG replay storage is not configured".into()))?,
+        ),
     };
-    if !unique {
-        return Err(StsError::InvalidGrant("ID-JAG has already been redeemed".to_string()));
+    if replay
+        .redeemed(&id_jag.issuer, &id_jag.jti, now)
+        .await?
+    {
+        return Err(StsError::InvalidGrant(ID_JAG_ALREADY_REDEEMED.to_string()));
     }
 
     // Preserve the grant's delegation actor (RFC 8693 §4.1): a modern ID-JAG
@@ -1671,6 +1670,20 @@ async fn handle_jwt_bearer(
             .sign(&token_claims)
             .await?
     };
+    if !replay
+        .record(
+            &id_jag.issuer,
+            &id_jag.jti,
+            id_jag.expires_at,
+            now,
+            state
+                .config
+                .id_jag_max_lifetime_secs,
+        )
+        .await?
+    {
+        return Err(StsError::InvalidGrant(ID_JAG_ALREADY_REDEEMED.to_string()));
+    }
     emit_issuance_audit(
         "jwt_bearer",
         &client_id,
@@ -1688,6 +1701,49 @@ async fn handle_jwt_bearer(
         expires_in: Some(ttl),
         scope: scope_string(&scopes),
     })
+}
+
+/// Where a redeemed ID-JAG is recorded: the MCP issuer's replay store, keyed
+/// by that issuer too, or the gateway's single-use store.
+enum IdJagReplay<'a> {
+    Mcp(&'a crate::sts::replay::McpReplay, &'a crate::sts::mcp_profile::McpIssuerProfile),
+    Gateway(&'a crate::storage::single_use::SingleUseStore),
+}
+
+impl IdJagReplay<'_> {
+    async fn redeemed(
+        &self,
+        issuer: &str,
+        jti: &str,
+        now: u64,
+    ) -> Result<bool, StsError> {
+        match self {
+            Self::Mcp(replay, profile) => {
+                replay
+                    .id_jag_redeemed(&profile.issuer, issuer, jti, now)
+                    .await
+            }
+            Self::Gateway(store) => crate::sts::replay::id_jag_redeemed(store, issuer, jti, now).await,
+        }
+    }
+
+    async fn record(
+        &self,
+        issuer: &str,
+        jti: &str,
+        expires_at: u64,
+        now: u64,
+        max_lifetime_secs: u64,
+    ) -> Result<bool, StsError> {
+        match self {
+            Self::Mcp(replay, profile) => {
+                replay
+                    .record_unique(&profile.issuer, issuer, jti, expires_at, now, max_lifetime_secs)
+                    .await
+            }
+            Self::Gateway(store) => crate::sts::replay::record_id_jag(store, issuer, jti, expires_at, now).await,
+        }
+    }
 }
 
 /// Claims the proofs of the presentations an exchange was verified from, once,
@@ -5172,9 +5228,12 @@ mod tests {
         }
     }
 
-    /// Signer that fails its first signature and signs every later one.
+    /// Signer that fails its first signature and signs every later one,
+    /// counting every attempt.
+    #[derive(Default)]
     struct FailsOnceSigner {
         failed: std::sync::atomic::AtomicBool,
+        attempts: std::sync::atomic::AtomicUsize,
     }
 
     #[async_trait::async_trait]
@@ -5186,6 +5245,8 @@ mod tests {
             &self,
             claims: &Value,
         ) -> Result<String, StsError> {
+            self.attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if !self
                 .failed
                 .swap(true, std::sync::atomic::Ordering::SeqCst)
@@ -5247,9 +5308,7 @@ mod tests {
             crate::storage::single_use::SingleUseStore::in_memory(),
         ));
         let state = StsState {
-            signer: Arc::new(FailsOnceSigner {
-                failed: std::sync::atomic::AtomicBool::new(false),
-            }),
+            signer: Arc::new(FailsOnceSigner::default()),
             vp_verifier: Arc::new(PresentingVpVerifier {
                 vp: "subject-vp",
                 sub: "did:example:agent",
@@ -5274,5 +5333,88 @@ mod tests {
             .expect("the presentation was given back when signing failed, so it is accepted again");
         let minted: Value = serde_json::from_str(&resp.access_token).unwrap();
         assert_eq!(minted["sub"], "did:example:agent");
+    }
+
+    /// Redeems `form` three times against a signer whose first signature
+    /// fails: the grant stays redeemable after that failure, is redeemed by
+    /// the next attempt, and its replay is refused without another signature.
+    async fn assert_redeemable_after_a_failed_signature(
+        claims: HashMap<String, Value>,
+        record: StsClientRecord,
+        form: TokenEndpointForm,
+        profile: Option<&crate::sts::mcp_profile::McpIssuerProfile>,
+    ) {
+        let signer = Arc::new(FailsOnceSigner::default());
+        let state = StsState {
+            signer: signer.clone(),
+            ..state_with(claims, client(record, Some("s3cret")))
+        };
+        let headers = HeaderMap::new();
+        let redeem = || dispatch_with_profile(&state, &headers, form.clone(), profile);
+
+        assert_eq!(redeem().await.unwrap_err(), StsError::ServerError("signing failed".to_string()));
+        let minted: Value = serde_json::from_str(
+            &redeem()
+                .await
+                .expect("a grant whose token could not be signed is redeemed by the next attempt")
+                .access_token,
+        )
+        .unwrap();
+        assert_eq!(minted["client_id"], "agent-client");
+        assert_eq!(redeem().await.unwrap_err(), StsError::InvalidGrant(ID_JAG_ALREADY_REDEEMED.to_string()));
+        assert_eq!(
+            signer
+                .attempts
+                .load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the replay is refused before anything is signed"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_id_jag_whose_token_could_not_be_signed_stays_redeemable() {
+        let id_jag = json!({
+            "iss": "did:webvh:example:gw", "sub": "user-123", "aud": "did:webvh:example:gw",
+            "client_id": "agent-client", "jti": "grant-signing-failed", "exp": now_secs() + 120
+        });
+        let assertion = id_jag_assertion(&id_jag);
+        let form = TokenEndpointForm {
+            grant_type: Some(GRANT_TYPE_JWT_BEARER.to_string()),
+            assertion: Some(assertion.clone()),
+            client_id: Some("agent-client".to_string()),
+            client_secret: Some("s3cret".to_string()),
+            audience: Some("https://target.example".to_string()),
+            ..Default::default()
+        };
+        assert_redeemable_after_a_failed_signature(HashMap::from([(assertion, id_jag)]), base_record(), form, None)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn an_mcp_id_jag_whose_token_could_not_be_signed_stays_redeemable() {
+        let profile = crate::sts::mcp_profile::McpIssuerProfile {
+            issuer: "https://gateway.example/api/oauth2/mcp".into(),
+        };
+        let resource = "https://gateway.example/surfaces/alpha";
+        let grant = json!({
+            "iss": "https://idp.example/", "sub": "user-123", "aud": profile.issuer,
+            "resource": resource, "exp": now_secs() + 90, "jti": "mcp-grant-signing-failed", "scope": "read",
+            "client_id": "agent-client", "act": {"sub": "verified-agent"}
+        });
+        let assertion = id_jag_assertion(&grant);
+        let mut record = base_record();
+        record.allowed_audiences = vec![resource.into()];
+        record.allowed_scopes = vec!["read".into()];
+        let form = TokenEndpointForm {
+            grant_type: Some(GRANT_TYPE_JWT_BEARER.into()),
+            assertion: Some(assertion.clone()),
+            client_id: Some("agent-client".into()),
+            client_secret: Some("s3cret".into()),
+            resource: Some(resource.into()),
+            scope: Some("read".into()),
+            ..Default::default()
+        };
+        assert_redeemable_after_a_failed_signature(HashMap::from([(assertion, grant)]), record, form, Some(&profile))
+            .await;
     }
 }

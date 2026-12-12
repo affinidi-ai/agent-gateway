@@ -128,7 +128,9 @@ own `_storage` and serve at the same time need `single_use_store` set to the `dy
 or a replayed ID-JAG, Fabric envelope, agent presentation or voided payment receipt is accepted by
 the node that has not seen it (`presentation_replay_store` can give agent presentations a DynamoDB
 table of their own). A DynamoDB single-use table needs `DeleteItem` as well as `PutItem`, since the
-gateway forgets the proof of a released presentation. The file server must grant each lock to one host at a time:
+gateway forgets the proof of a released presentation, and `GetItem`, which reads voided payment
+evidence (refused when the read fails) and whether an ID-JAG was already redeemed before a token is
+signed for it (left to the conditional write when the read fails). The file server must grant each lock to one host at a time:
 
 | Volume | Locks hold across hosts |
 | --- | --- |

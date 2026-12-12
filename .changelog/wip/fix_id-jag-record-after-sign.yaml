@@ -1,0 +1,21 @@
+branch: fix/id-jag-record-after-sign
+changes:
+  added: []
+  changed: []
+  fixed:
+    - timestamp: '2026-12-12T17:00:00Z'
+      title: Keep an ID-JAG redeemable when its access token could not be signed
+      description: >-
+        Redeeming an ID-JAG, at the token endpoint or the MCP issuer, recorded
+        the grant as redeemed before its access token was signed, so a signing
+        failure, such as a trust agent that was briefly unavailable, left the
+        client with no token and a grant refused as a replay on retry. The
+        gateway now reads whether the grant was redeemed and refuses a replay
+        before signing anything, signs the token, and only then records the
+        grant; the record stays atomic, so of two redemptions at once only one
+        returns its token. A store that cannot be read leaves the decision to
+        the record, so a DynamoDB table needs no new permission, though GetItem
+        lets a replay be refused before a token is signed for it.
+  removed: []
+  security: []
+  breaking: []
