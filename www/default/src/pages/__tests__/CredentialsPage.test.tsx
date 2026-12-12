@@ -17,6 +17,9 @@ jest.mock('../SettingsPage/StrategiesTab', () => () => null);
 jest.mock('../SettingsPage/CredentialProvidersTab', () => () => null);
 jest.mock('../CredentialsPage/StsClientsTab', () => () => null);
 jest.mock('../CredentialsPage/WorkloadIssuersTab', () => () => null);
+jest.mock('../../utils/featureFlags', () => ({
+  useWorkloadGrantsFlag: () => ({ enabled: true, loaded: true }),
+}));
 jest.mock(
   '../CredentialsPage/CredentialTokensTab',
   () => (props: { vault: unknown; onViewActivity?: (userHash: string) => void }) => {

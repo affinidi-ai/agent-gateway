@@ -52,6 +52,11 @@ export interface SlotDef {
   payloadPathTemplate: string;
   /** User-facing label for drag-time tooltips. */
   label: string;
+  /**
+   * Slots on the same edge that cannot hold an element while this one does,
+   * because the gateway refuses both settings together.
+   */
+  excludes?: ReadonlyArray<SlotId>;
 }
 
 /**

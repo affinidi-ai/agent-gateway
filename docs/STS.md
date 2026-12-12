@@ -337,8 +337,17 @@ agent posts it to the MCP issuer's token endpoint with
 `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`, the grant in `assertion` and the
 MCP Access Point in `resource`, and authenticates no client: a grant sent with a client secret
 or an `Authorization` header is refused with `invalid_request`, and a `client_id` alone is
-ignored. `/oauth2/token` does not accept grants. The MCP issuer's metadata lists
+ignored. `/oauth2/token` does not accept grants. While grants are turned on, the MCP issuer's metadata lists
 `urn:ietf:params:oauth:grant-profile:wag` in `authorization_grant_profiles_supported`.
+
+Grants are turned on by the `workload_authorization_grants` feature flag (Settings › Admin ›
+Feature Flags), default off and read from the system settings on every request
+(`grants_enabled`). While it is off, the token endpoint routes every `jwt-bearer` request as it
+did before grants existed (a grant, with no client authentication, is `401 invalid_client`), the
+MCP issuer's metadata does not list the grant profile, and the tokens already issued for grants
+reach no surface, so turning it off acts at once. Workload issuers stay stored, and the
+`/v1/sts/workload-issuers` API keeps working, so registrations can be prepared before the flag is
+turned on.
 
 A `jwt-bearer` request at the MCP issuer is checked as a grant when its assertion's `typ` is
 `oauth-wag+jwt`, compared as a media type, and also when the request authenticates no client and
@@ -487,8 +496,11 @@ defaulting to those tagged `sts` with a toggle to show all, reusing the shared
 `allowed_subject_audiences`, the TTL cap, and the ID-JAG / impersonation toggles.
 The same page's **Workload Issuers** tab lists the workload issuers and opens an editor for
 one (`/workload-issuers/new`, `/workload-issuers/:id`), gated by the `workload_issuers.*`
-permissions; it offers as resources the ones the surfaces' MCP Access Points and Transit Points
-declare. The dashboard's permission gating depends on `GET /v1/permissions` enumerating
+permissions and shown only while the `workload_authorization_grants` feature flag is on; it offers as resources the ones the surfaces' MCP Access Points and Transit Points
+declare. The Surface Builder's **Gateway Tokens (STS/WAG)** element protects an MCP Access Point
+with the MCP issuer (`mcp_http.authorization`): its resource is the URL an STS client's
+`allowed_audiences` or a workload issuer's `allowed_resources` lists, its panel shows which of
+them may get a token, and the arrow it docks on takes it or a Caller Context, not both. The dashboard's permission gating depends on `GET /v1/permissions` enumerating
 `sts_clients.view/edit/delete` (in `src/auth_manager/permissions.rs`) — a new
 `Feature` must be added there as well as to the RBAC defaults, or the tab stays
 hidden even for administrators.

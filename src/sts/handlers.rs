@@ -1054,6 +1054,7 @@ pub fn build_sts_router(
             Some(jwks) => Arc::new(crate::sts::workload_grant::JwksWorkloadGrantVerifier::new(Arc::clone(jwks))),
             None => Arc::new(crate::sts::workload_grant::DisabledWorkloadGrantVerifier),
         },
+        enabled: crate::sts::workload_grant::grants_enabled,
     };
     let verifier: Arc<dyn StsSubjectVerifier> = match (jwks_client, strategy_store) {
         (Some(jwks), Some(store)) => {
@@ -1131,10 +1132,11 @@ async fn dispatch_with_profile(
         Some(GRANT_TYPE_TOKEN_EXCHANGE) => handle_token_exchange(state, headers, form, profile).await,
         Some(GRANT_TYPE_JWT_BEARER) => match (profile, form.assertion.as_deref()) {
             (Some(profile), Some(grant))
-                if crate::sts::workload_grant::routes_as_workload_grant(
-                    grant,
-                    form.client_secret.is_some() || headers.contains_key(header::AUTHORIZATION),
-                ) =>
+                if (state.workload.enabled)()
+                    && crate::sts::workload_grant::routes_as_workload_grant(
+                        grant,
+                        form.client_secret.is_some() || headers.contains_key(header::AUTHORIZATION),
+                    ) =>
             {
                 crate::sts::workload_grant::handle_workload_grant(state, headers, &form, grant, profile).await
             }

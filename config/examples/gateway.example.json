@@ -163,6 +163,13 @@
         "window_secs": 60
       },
       "lockout_secs": 300
+    },
+    "mcp_issuer": {
+      "issuer": "https://localhost:8443/api/oauth2/mcp"
+    },
+    "mcp_replay": {
+      "backend": "embedded",
+      "capacity": 100000
     }
   },
   "client_ip": {

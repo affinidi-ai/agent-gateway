@@ -78,6 +78,9 @@ gateway.routes = {
   connection_points_did: gateway.routes.connection_points_did,
   api: gateway.routes.api,
 };
+// The example's MCP issuer names one of the listeners replaced above, so the gateway
+// would refuse it; the demo uses its own authorization server.
+delete gateway.sts?.mcp_issuer;
 fs.writeFileSync(path.join(configDir, 'gateway.json'), `${JSON.stringify(gateway, null, 2)}\n`);
 
 const write = (dir, id, record) => {

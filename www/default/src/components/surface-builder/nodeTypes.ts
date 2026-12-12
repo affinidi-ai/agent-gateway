@@ -23,6 +23,7 @@ export type SurfaceNodeType =
   | 'target-variant'
   | 'transit-config'
   | 'caller-auth'
+  | 'gateway-tokens'
   | 'credential-delegation'
   | 'workload-binding'
   | 'mcp-tool-gating'

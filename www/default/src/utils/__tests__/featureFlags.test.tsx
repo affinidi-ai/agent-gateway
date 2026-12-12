@@ -3,7 +3,8 @@ import { render, screen } from '@testing-library/react';
 import '@testing-library/jest-dom';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import AgentPayRoute from '../../components/AgentPayRoute';
-import { agentPayEnabled, connectionsPermissions } from '../featureFlags';
+import WorkloadGrantsRoute from '../../components/WorkloadGrantsRoute';
+import { agentPayEnabled, connectionsPermissions, workloadGrantsEnabled } from '../featureFlags';
 import type { Settings } from '../../types';
 
 let mockSettings: Partial<Settings> | null = null;
@@ -63,6 +64,57 @@ describe('AgentPayRoute', () => {
     renderRoute();
     expect(screen.queryByTestId('flagged-page')).not.toBeInTheDocument();
     expect(screen.getByTestId('connections')).toBeInTheDocument();
+  });
+});
+
+describe('workloadGrantsEnabled', () => {
+  it('is on only for an explicit true', () => {
+    expect(workloadGrantsEnabled(null)).toBe(false);
+    expect(workloadGrantsEnabled({ feature_flags: {} } as Settings)).toBe(false);
+    expect(
+      workloadGrantsEnabled({ feature_flags: { workload_authorization_grants: false } } as Settings)
+    ).toBe(false);
+    expect(
+      workloadGrantsEnabled({ feature_flags: { workload_authorization_grants: true } } as Settings)
+    ).toBe(true);
+  });
+});
+
+describe('WorkloadGrantsRoute', () => {
+  const renderEditor = () =>
+    render(
+      <MemoryRouter initialEntries={['/workload-issuers/new']}>
+        <Routes>
+          <Route
+            path="/workload-issuers/new"
+            element={
+              <WorkloadGrantsRoute>
+                <div data-testid="flagged-page" />
+              </WorkloadGrantsRoute>
+            }
+          />
+          <Route path="/credentials" element={<div data-testid="credentials" />} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+  it('renders nothing, and does not redirect, while the settings load', () => {
+    mockSettings = null;
+    renderEditor();
+    expect(screen.queryByTestId('flagged-page')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('credentials')).not.toBeInTheDocument();
+  });
+
+  it('renders the editor while grants are on, and goes to Credentials while they are off', () => {
+    mockSettings = { feature_flags: { workload_authorization_grants: true } };
+    const { unmount } = renderEditor();
+    expect(screen.getByTestId('flagged-page')).toBeInTheDocument();
+    unmount();
+
+    mockSettings = { feature_flags: {} };
+    renderEditor();
+    expect(screen.queryByTestId('flagged-page')).not.toBeInTheDocument();
+    expect(screen.getByTestId('credentials')).toBeInTheDocument();
   });
 });
 

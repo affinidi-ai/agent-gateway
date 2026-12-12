@@ -810,6 +810,57 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
   (`withDroppedProtectedResourcesRemoved`), for the surface and each variant. A save that fails
   leaves it in place. The default variant's note says it also answers on the surface's route
   with the resource as written.
+- **Gateway Tokens (STS/WAG)** (`gateway-tokens/`) is the element that protects an MCP Access
+  Point with the gateway's MCP issuer: it writes `mcp_http.authorization` (`resource` and required
+  `scopes`), so the Access Point takes the tokens the MCP issuer issues for that resource, to STS
+  clients (token exchange, ID-JAG redemption) and to agents presenting a Workload Authorization
+  Grant. The palette offers it on every MCP surface, in the Policy group right after Caller
+  Context, whatever the `workload_authorization_grants` flag. It docks on the Access Point →
+  Managed Agent request arrow in its own slot (`request:gateway-tokens`, order 6), straight after
+  Caller Context's; the two slots exclude each other (`SlotDef.excludes`, checked by `tryDrop`),
+  since the gateway refuses `mcp_http.authorization` beside caller authentication, so a drop onto
+  an arrow holding the other is refused with "remove … first". A surface loaded with both (from
+  the API or the JSON editor) blocks Save through the element's feature dependency. The canvas
+  draws it unconfigured (`gatewayTokensCanvasReason`, one of `storedReferenceReason`'s checks),
+  with "No MCP issuer on this gateway" under the node while `GET /v1/config/surface-routing`
+  reports `mcp_issuer: null`, or "Nothing can get a token yet" while no STS client and no
+  workload issuer allows its resource (the variant's own in a variant view) or grants are off
+  (`noTokenSource`). It says nothing about a list the user may not view or that failed to load.
+  Neither blocks Save: the gateway saves the surface, and answers its callers `503` until
+  `sts.mcp_issuer` is set. `SurfaceFormShell` reads the sources with `useTokenSources` only while a
+  Gateway Tokens element is on the canvas and passes them in `SurfaceMetaContext.tokenSources` to
+  the canvas and the panel, which reads them itself only when rendered without that context.
+  Its panel (`GatewayTokensPanel`) opens with a line on what it does and an `InfoBanner` call-out,
+  "What this means for STS clients and WAG agents" (`gateway-tokens-context`, toggle
+  `gateway-tokens-context-toggle`), explaining each kind of caller and where it is allowed. Under
+  **Who can get a token** it lists three rows laid out like Caller Context's method rows, each
+  with a status icon (`-status`, `aria-label` Ready, Not set on this gateway, None yet, Off, Not
+  shown, Loading or Could not load) and a message (`useTokenSources`, `tokenSources.ts`):
+  **MCP issuer** (`gateway-tokens-source-mcp-issuer`), its URL from the routing settings or how to
+  set it; **STS clients** (`gateway-tokens-source-sts-clients`), read with `sts_clients.view`, the
+  clients whose Allowed Audiences list the resource and allow every required scope, with those
+  that list it without a scope named; and **Workload issuers (WAG)**
+  (`gateway-tokens-source-workload-issuers`), read with `workload_issuers.view` while the flag is
+  on, the same for MCP Access Points, or "Workload Authorization Grants are turned off". Each
+  source row has a **Configure ↗** link in a new tab (`-configure-link`, the Credentials tab), or
+  **Turn on ↗** (`-turn-on-link`, `/settings?tab=admin`) while the flag is off. The lists are read
+  again when the window regains focus. With an MCP issuer and no source allowed,
+  `gateway-tokens-no-source-warning` says nothing can get a token yet, by the same rule as the canvas. In a variant view the rows
+  match on the variant's resource, `<resource>$<alias>`. The panel then prefills the resource
+  with the Entry point URL when it is an https URL (`suggestedResource`), offers **Use Entry point
+  URL** when the two differ, checks the resource and scopes with the same rules as discovery
+  (`resourceProblem`, `scopeListProblem`, `resourceMissesRoute`) and edits the scopes in the
+  shared `_shared/ValueListField.tsx`, the discovery section's list editor. The setting is
+  surface-wide: a variant view shows it read-only with the resource that variant accepts. The
+  element writes only `mcp_http.authorization`, so on the edit page
+  `withResourceAuthorizationSettled` (`gateway-tokens/settle.ts`) sends the surface's other stored
+  `mcp_http` settings with it, and sends `authorization: null` when the element was removed,
+  since a PUT that leaves it out keeps it. Other test ids: `gateway-tokens-panel`,
+  `gateway-tokens-sources`, `gateway-tokens-resource-input`,
+  `gateway-tokens-use-entry-point-url-button`, `gateway-tokens-resource-error`,
+  `gateway-tokens-scope-input`, `gateway-tokens-add-scope-button`, `gateway-tokens-scope-<index>`,
+  `gateway-tokens-remove-scope-<index>-button`, `gateway-tokens-scopes-error`,
+  `gateway-tokens-variant-note`.
 
 - A Transit Point's Rate Limit panel (`rate-limit/RateLimitPanel.tsx`) adds a **Per caller
   (optional)** section (`per-caller-rate-limit`) below the shared limit, with its explanation
@@ -1712,7 +1763,8 @@ editor blocks Save until the URI check passes; the workload issuer editor does n
 ## Workload issuers
 
 The Credentials page's **Workload Issuers** tab (`CredentialsPage/WorkloadIssuersTab.tsx`,
-`credentials-workload-issuers-tab-trigger`, shown with `workload_issuers.view`) lists the agent
+`credentials-workload-issuers-tab-trigger`, shown with `workload_issuers.view` while the
+`workload_authorization_grants` feature flag is on; see _Feature flags_) lists the agent
 platforms whose Workload Authorization Grants the gateway's MCP issuer accepts
 (`GET /api/v1/sts/workload-issuers`), in a card titled "Workload Issuers" with **Add Workload
 Issuer** (`workload-issuers-add-button`, `workload_issuers.edit`) in its header. The page's search
@@ -1729,7 +1781,7 @@ an edit button (`workload-issuer-edit-button-<id>`) and the two-step `DeleteButt
 "No workload issuers yet", saying what a workload issuer is.
 
 `/workload-issuers/new` and `/workload-issuers/:id` (`EditWorkloadIssuerPage.tsx`, route
-`workload_issuers.edit`, root `page-workload-issuer-editor`) edit one, in a card like the STS
+`workload_issuers.edit` inside `WorkloadGrantsRoute`, root `page-workload-issuer-editor`) edit one, in a card like the STS
 client editor's, with back, save and cancel buttons (`workload-issuer-editor-back-button`,
 `-save-button`, `-cancel-button`) returning to `/credentials?tab=workload-issuers`. Its fields, in
 order: **Name**; **Issuer URL** (the exact `iss`); the shared key source fields, with **Check
@@ -1740,7 +1792,7 @@ grants** (`workload-issuer-editor-untyped-switch`), off by default; **MCP Access
 (`EditWorkloadIssuerPage/ResourceListField.tsx`); **Allowed Scopes**, one per line; and **Token
 Lifetime (seconds)**, 1 to 900. **MCP Access Points** lists the chosen resources
 (`workload-issuer-editor-resources`), each with the name of the Access Point or Transit Point that
-declares it in `mcp_http.authorization`, or "Not an Access Point this gateway lists", and a remove
+declares it in `mcp_http.authorization` (set with the Surface Builder's **Gateway Tokens (STS/WAG)** element), or "Not an Access Point this gateway lists", and a remove
 button (`workload-issuer-editor-remove-resource-button-<index>`). It offers the resources the
 surfaces declare in a select (`workload-issuer-editor-resource-select`), read with
 `apiClient.listSurfaces()` only with `surfaces.view`, and takes any other resource in a text box
@@ -3975,6 +4027,17 @@ Settings → **Admin** → **Feature Flags** is a table of the shared `FeatureFl
   row's description says to turn it on only once every peer runs a release that verifies the
   published contexts. See _Credential contexts_ in
   [`docs/TRUST_AGENT_SIGNING.md`](../../docs/TRUST_AGENT_SIGNING.md#credential-contexts).
+- `workload_authorization_grants` (`settings-flag-workload_authorization_grants`) is default off
+  and system-only. Read it through `utils/featureFlags.ts` (`workloadGrantsEnabled`,
+  `useWorkloadGrantsFlag`), never inline. While off, Credentials has no **Workload Issuers** tab,
+  whatever the user's permissions, and `/workload-issuers/new` and `/workload-issuers/:id` go to
+  `/credentials` (`components/WorkloadGrantsRoute.tsx`, which renders nothing until the settings
+  have loaded). The gateway reads the same flag: while off it refuses grants and the tokens
+  already issued for them, and its MCP issuer metadata does not offer them; the workload issuer
+  API keeps working. The Surface Builder's **Gateway Tokens (STS/WAG)** element is offered
+  whatever the flag, since STS clients use it too; while the flag is off its Workload issuers row
+  says so, with **Turn on ↗**. See _Workload issuers_ and _Gateway Tokens (STS/WAG)_ under
+  _Surface Builder_.
 - The Connect via OOB wizard's details step
   (`gateway-add-via-oob/EnterDetailsStep.tsx`) shows a mediator picker
   (`wizard-oob-acceptor-mediator`) only to users with `mediators.view`, since it reads

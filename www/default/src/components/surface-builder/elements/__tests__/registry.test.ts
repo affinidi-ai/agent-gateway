@@ -10,7 +10,7 @@ import {
 
 describe('ElementRegistry', () => {
   describe('registration', () => {
-    it('registers all 33 element types', () => {
+    it('registers all 34 element types', () => {
       const types = registry
         .all()
         .map(d => d.type)
@@ -49,6 +49,7 @@ describe('ElementRegistry', () => {
           'transit-point-mcp',
           'trust-check',
           'trust-recorder',
+          'gateway-tokens',
           'workload-binding',
         ].sort()
       );

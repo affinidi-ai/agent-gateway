@@ -16,11 +16,15 @@ changes:
         is verified only with its issuer's keys, must be for this authorization
         server alone, and is redeemed once; policy sees the grant under
         input.sts.workload. The MCP issuer's metadata lists the grant profile.
-        The draft is exploratory and may change.
+        The draft is exploratory and may change, so all of it sits behind the
+        workload_authorization_grants feature flag (Settings › Admin › Feature
+        Flags), default off: while off the gateway refuses grants and the tokens
+        issued for them, and the workload issuer API keeps working.
     - timestamp: '2026-12-11T09:00:00Z'
       title: Manage workload issuers from the Credentials page
       description: >-
-        A Workload Issuers tab on the Credentials page lists the registered
+        While the workload_authorization_grants feature flag is on, a Workload
+        Issuers tab on the Credentials page lists the registered
         agent platforms, and an editor creates and changes one: its issuer URL,
         its keys, a required claim for an issuer several customers share, the
         MCP Access Points its agents may get a token for, picked from those the
@@ -36,7 +40,50 @@ changes:
         any other kind of token is still refused, and an unauthenticated
         jwt-bearer request at the MCP issuer that is not typed as an ID-JAG is
         now checked as a grant.
-  changed: []
+    - timestamp: '2026-12-12T14:00:00Z'
+      title: Protect an MCP Access Point with gateway tokens from the Surface Builder
+      description: >-
+        The Surface Builder offers a Gateway Tokens (STS/WAG) element on MCP
+        surfaces. Dropped on the Access Point to Managed Agent arrow, where
+        Caller Context goes, it sets mcp_http.authorization, so the Access
+        Point takes the tokens the gateway's MCP issuer gives STS clients and
+        agents presenting Workload Authorization Grants. Its panel explains both
+        in a call-out, shows whether the gateway has an MCP issuer and which STS
+        clients and workload issuers may get a token, each with a link to fix
+        it, and sets the resource, which starts as the Entry point URL, and the
+        required scopes. The element is drawn unconfigured while the gateway
+        has no MCP issuer, or while no STS client or workload issuer may get a
+        token for its resource. The arrow holds Gateway Tokens or Caller Context,
+        never both, as the gateway refuses the two together. Until now this was
+        set through the API only.
+    - timestamp: '2026-12-12T15:00:00Z'
+      title: Report the gateway's MCP issuer in the surface routing settings
+      description: >-
+        GET /v1/config/surface-routing now includes mcp_issuer, the issuer the
+        gateway started with, or null while sts.mcp_issuer is unset, so the
+        dashboard can tell an operator that an Access Point taking its tokens
+        answers 503 until it is set.
+  changed:
+    - timestamp: '2026-12-12T14:00:00Z'
+      title: Remove an MCP Access Point's resource authorization with a surface PUT
+      description: >-
+        A surface PUT whose body sets mcp_http.authorization to null now removes
+        it and keeps the rest of the mcp_http block it sends; a PUT that leaves
+        it out still keeps it. Before, only a PATCH could remove it, so a full
+        save, such as the Surface Builder's, could not switch the protection
+        off.
+    - timestamp: '2026-12-12T09:00:00Z'
+      title: Turn on the MCP issuer in the example gateway configuration
+      description: >-
+        config/examples/gateway.example.json now sets sts.mcp_issuer to its HTTPS
+        listener's origin (https://localhost:8443/api/oauth2/mcp) and states the
+        default sts.mcp_replay, so a new environment serves the MCP issuer, and
+        Workload Authorization Grants, without editing gateway.json. The setup
+        script rewrites the port with the listener's. Agents outside the
+        machine need the issuer at a public origin. The A2A and MCP conformance
+        harnesses and the MCP discovery demo leave the issuer out, since they
+        replace the example's listeners. Existing gateways are unaffected: they
+        never read the example.
   fixed: []
   removed: []
   security: []

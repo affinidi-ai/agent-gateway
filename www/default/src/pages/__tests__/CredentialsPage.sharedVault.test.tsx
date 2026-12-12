@@ -23,6 +23,9 @@ jest.mock('../../utils/toaster', () => ({ showToast: jest.fn() }));
 jest.mock('../SettingsPage/StrategiesTab', () => () => null);
 jest.mock('../CredentialsPage/StsClientsTab', () => () => null);
 jest.mock('../CredentialsPage/WorkloadIssuersTab', () => () => null);
+jest.mock('../../utils/featureFlags', () => ({
+  useWorkloadGrantsFlag: () => ({ enabled: true, loaded: true }),
+}));
 
 const mockFetch = apiClient.fetch as jest.Mock;
 

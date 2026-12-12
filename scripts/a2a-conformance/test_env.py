@@ -3,6 +3,7 @@
 import argparse
 import contextlib
 import io
+import json
 import os
 import subprocess
 import sys
@@ -180,6 +181,15 @@ class Arguments(Scratch):
         self.assertEqual(stopped.exception.code, 2)
         self.assertIn('--dir', stderr.getvalue())
         self.assertIn('notes.txt', stderr.getvalue())
+
+
+class GatewayConfig(Scratch):
+    def test_the_example_mcp_issuer_is_left_out_since_the_harness_replaces_its_listeners(self):
+        example = json.loads((env.REPO / 'config' / 'examples' / 'gateway.example.json').read_text())
+        self.assertIn('mcp_issuer', example['sts'])
+        config = env.gateway_config(parse(dir=str(self.scratch / 'env')), 'http://127.0.0.1:18080', 'http://127.0.0.1:18081')
+        self.assertNotIn('mcp_issuer', config['sts'])
+        self.assertEqual(config['sts']['id_jag_max_lifetime_secs'], example['sts']['id_jag_max_lifetime_secs'])
 
 
 def write_env(folder: Path, stop_at: int = 0) -> list[Path]:

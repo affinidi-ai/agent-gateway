@@ -21,6 +21,10 @@ jest.mock('../CredentialsPage/StsClientsTab', () => () => <div data-testid="sts-
 jest.mock('../CredentialsPage/WorkloadIssuersTab', () => () => (
   <div data-testid="workload-issuers-tab" />
 ));
+let mockGrantsOn = true;
+jest.mock('../../utils/featureFlags', () => ({
+  useWorkloadGrantsFlag: () => ({ enabled: mockGrantsOn, loaded: true }),
+}));
 
 const Search = () => <div data-testid="search">{useLocation().search}</div>;
 
@@ -34,6 +38,7 @@ const visit = (path: string) =>
 
 afterEach(() => {
   mockGranted = new Set();
+  mockGrantsOn = true;
 });
 
 describe('CredentialsPage tab permissions', () => {
@@ -92,6 +97,16 @@ describe('CredentialsPage tab permissions', () => {
       'true'
     );
     expect(screen.getByTestId('workload-issuers-tab')).toBeInTheDocument();
+  });
+
+  it('hides the Workload Issuers tab while workload_authorization_grants is off, whatever the permissions', () => {
+    mockGrantsOn = false;
+    mockGranted = new Set(['settings.view', 'workload_issuers.view']);
+    visit('/credentials?tab=workload-issuers');
+
+    expect(screen.queryByTestId('credentials-workload-issuers-tab-trigger')).toBeNull();
+    expect(screen.queryByTestId('workload-issuers-tab')).toBeNull();
+    expect(screen.getByTestId('search')).toHaveTextContent('?tab=jwt-verification');
   });
 
   it('leaves the Workload Issuers tab for a user without workload_issuers.view', () => {
