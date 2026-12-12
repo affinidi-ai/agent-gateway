@@ -112,6 +112,19 @@ changes:
         fallback, so an ML-DSA-87 default would leave a fresh install unable to sign in. Opt in
         with the setting, or rotate an existing key with {"algorithm": "mldsa87"}, against a
         trust agent that accepts ML-DSA-87. Stored keys keep their algorithm.
+    - timestamp: '2026-12-12T09:30:00Z'
+      title: Use affinidi-messaging-sdk 0.54 and the matching TDK crates
+      description: >-
+        The gateway moves to affinidi-messaging-sdk 0.54.5, affinidi-messaging-didcomm 0.17.2,
+        affinidi-did-common 0.6.2, affinidi-tdk-common 0.9, affinidi-did-resolver-cache-sdk 0.10
+        and trust-tasks-proof 0.46.1, dropping the older copies of affinidi-data-integrity,
+        affinidi-crypto, affinidi-secrets-resolver and trust-tasks-proof from the build. The SDK
+        now verifies DIDComm messages signed with ML-DSA-44, ML-DSA-65 or ML-DSA-87 against the
+        signer's key; messages the gateway sends stay classical unless the DID documents opt in
+        to the hybrid post-quantum envelope. Creating a DIDComm client now fails when the
+        mediator DID cannot be resolved and no stored document for it exists, so accepting a
+        link uses the stored document of the inviter's mediator, and a failed acceptance
+        removes the keys it generated. Fabric and mediator waits behave as before.
   fixed:
     - timestamp: '2026-12-11T12:00:00Z'
       title: Never sign with a trust agent key its did:webvh gives another key's name

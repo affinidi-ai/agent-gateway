@@ -122,14 +122,14 @@ hmac = "0.12"
 hex = "0.4"
 zeroize = { version = "1.8", features = ["derive"] }
 vta-signing = "0.1"
-affinidi-did-resolver-cache-sdk = { version = "0.8.57", features = [
+affinidi-did-resolver-cache-sdk = { version = "0.10.2", features = [
     "agent-names",
 ] }
-affinidi-messaging-sdk = "0.47.2"
+affinidi-messaging-sdk = "0.54.5"
 
-affinidi-messaging-didcomm = "0.15.16"
-affinidi-tdk-common = "0.7.3"
-affinidi-did-common = "0.4.10"
+affinidi-messaging-didcomm = "0.17.2"
+affinidi-tdk-common = "0.9.0"
+affinidi-did-common = "0.6.2"
 # Verifies `eddsa-jcs-2022` Data-Integrity proofs, which `ssi` does not implement
 # at any released version (and does not implement upstream either). `ssi` keeps
 # every other suite — see `src/identity/ssi/di_jcs.rs`. The same version as
@@ -138,14 +138,13 @@ affinidi-data-integrity = { version = "0.10.1", features = ["ml-dsa"] }
 # Verifies ML-DSA-87 JWS signatures; the copy `affinidi-data-integrity` uses.
 affinidi-crypto = { version = "0.5.2", features = ["ml-dsa"] }
 # Supplies the `KeyType` that `affinidi-data-integrity`'s resolver trait returns.
-# Must track the version *that* crate uses (0.7.x). Stored secrets are the 0.5
-# `Secret` from `affinidi-tdk-common` (`did-peer` pulls a 0.4 too), so
-# `AdminDidSigner::from_secrets` converts its key to this generation.
+# Must track the version *that* crate uses (0.7.x), which is also the `Secret`
+# `affinidi-tdk-common` stores (`did-peer` still pulls a 0.4).
 affinidi-secrets-resolver = { version = "0.7.2", features = ["ml-dsa"] }
 # Signs the Trust Tasks a trust registry reached by admin DID accepts, with the
-# same `eddsa-jcs-2022` proof the registry's own client produces. Newer than the
-# copy `affinidi-messaging-sdk` uses, to share `affinidi-data-integrity` 0.10.
-trust-tasks-proof = { version = "0.46.0", default-features = false, features = ["affinidi"] }
+# same `eddsa-jcs-2022` proof the registry's own client produces. The copy
+# `affinidi-messaging-sdk` uses, sharing `affinidi-data-integrity` 0.10.
+trust-tasks-proof = { version = "0.46.1", default-features = false, features = ["affinidi"] }
 ssi = "0.16.0"
 ssi-json-ld = "0.3.3"
 ssi-claims-core = "0.2.0"
@@ -283,7 +282,7 @@ rustls-pki-types = "1"
 
 [dev-dependencies]
 # Builds the exact authentication error a mediator returns for a DID it does not admit.
-affinidi-did-authentication = "0.3.13"
+affinidi-did-authentication = "0.5.0"
 tempfile = "3.24.0"
 ts-rs = "11.0"
 cucumber = { version = "0.23", features = ["macros"] }

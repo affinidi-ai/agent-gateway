@@ -192,7 +192,7 @@ pub(crate) enum RegistryTransport {
 /// The key the gateway signs its Trust Tasks to a registry with.
 #[derive(Clone)]
 pub(crate) struct AdminDidSigner {
-    key: Arc<affinidi_secrets_resolver::secrets::Secret>,
+    key: Arc<Secret>,
 }
 
 impl fmt::Debug for AdminDidSigner {
@@ -220,17 +220,7 @@ impl AdminDidSigner {
             .ok_or_else(|| {
                 TrustRegistryError::ConnectionError(format!("the identity {did} has no Ed25519 authentication key"))
             })?;
-        // `trust-tasks-proof` signs with the `affinidi-secrets-resolver` generation it depends on.
-        let unusable =
-            || TrustRegistryError::ConnectionError(format!("the authentication key of {did} could not be loaded"));
-        let private = zeroize::Zeroizing::new(
-            secret
-                .get_private_keymultibase()
-                .map_err(|_| unusable())?,
-        );
-        let key = affinidi_secrets_resolver::secrets::Secret::from_multibase(&private, Some(&secret.id))
-            .map_err(|_| unusable())?;
-        Ok(Self { key: Arc::new(key) })
+        Ok(Self { key: Arc::new(secret.clone()) })
     }
 
     async fn sign(

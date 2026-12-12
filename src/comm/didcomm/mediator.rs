@@ -121,7 +121,7 @@ pub async fn trust_ping(
         let message_id = ping_result.message_id;
         let response = atm
             .message_pickup()
-            .live_stream_get(&session_profile, &message_id, timeout, true)
+            .live_stream_get(&session_profile, &message_id, Some(timeout), true)
             .await;
 
         let elapsed = start.elapsed().as_millis() as u64;

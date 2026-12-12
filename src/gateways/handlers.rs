@@ -3463,17 +3463,28 @@ pub async fn connect_via_oob<
 
     // Create DIDCommClient for the temporary DID (handles TDK, ATM, profiles internally)
     info!("  Creating DIDCommClient for temporary DID...");
-    let mut didcomm_client = crate::comm::didcomm::client::DIDCommClient::new(
+    let mut didcomm_client = match crate::comm::didcomm::client::DIDCommClient::new_with_mediator_document(
         temporary_did.clone(),
         temp_secrets,
         Some(their_mediator_did.clone()),
+        their_mediator_did_document,
         Some(format!("oob-acceptor-{}", temp_cp_id)),
     )
     .await
-    .map_err(|e| {
-        error!("❌ Failed to create DIDCommClient: {}", e);
-        (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to create DIDCommClient: {}", e))
-    })?;
+    {
+        Ok(client) => client,
+        Err(e) => {
+            error!("❌ Failed to create DIDCommClient: {}", e);
+            remove_generated_identities(
+                &bootstrap_config
+                    .storage_paths
+                    .connection_points,
+                &[temp_cp_uuid],
+            )
+            .await;
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to create DIDCommClient: {}", e)).into());
+        }
+    };
     info!("✓ DIDCommClient created for temporary DID");
     info!("");
 
@@ -3487,27 +3498,36 @@ pub async fn connect_via_oob<
     info!("  Secure CP ID: {}", secure_cp_id);
     info!("  Generating identity...");
 
-    let (secure_did, secure_secrets, _secure_doc) =
-        crate::gateways::connection_points::handlers::generate_connection_point_identity(
-            &secure_cp_id,
-            &network_config.did.domain,
-            std::path::Path::new(
+    let secure_identity = crate::gateways::connection_points::handlers::generate_connection_point_identity(
+        &secure_cp_id,
+        &network_config.did.domain,
+        std::path::Path::new(
+            &bootstrap_config
+                .storage_paths
+                .connection_points,
+        ),
+        &acceptor_mediator_endpoint,
+        did_method,
+        #[cfg(feature = "didwebvh")]
+        log_storage.clone(),
+        #[cfg(feature = "didwebvh")]
+        identity_store.clone(),
+    )
+    .await;
+    let (secure_did, secure_secrets, _secure_doc) = match secure_identity {
+        Ok(identity) => identity,
+        Err(e) => {
+            error!("❌ Failed to generate secure DID: {}", e);
+            remove_generated_identities(
                 &bootstrap_config
                     .storage_paths
                     .connection_points,
-            ),
-            &acceptor_mediator_endpoint,
-            did_method,
-            #[cfg(feature = "didwebvh")]
-            log_storage.clone(),
-            #[cfg(feature = "didwebvh")]
-            identity_store.clone(),
-        )
-        .await
-        .map_err(|e| {
-            error!("❌ Failed to generate secure DID: {}", e);
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to generate secure DID: {}", e))
-        })?;
+                &[temp_cp_uuid, secure_cp_uuid],
+            )
+            .await;
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to generate secure DID: {}", e)).into());
+        }
+    };
 
     info!("✓ Secure DID created: {}", secure_did);
     info!("");
@@ -4433,7 +4453,7 @@ async fn recover_ping_after_timeout(
                 .client
                 .profile(),
             &retry_message.id,
-            PING_RESPONSE_TIMEOUT,
+            Some(PING_RESPONSE_TIMEOUT),
             true, // auto_delete
         )
         .await;
@@ -4601,7 +4621,7 @@ pub async fn ping_gateway<S: GatewayStore>(
                 .client
                 .profile(),
             &ping_message.id,
-            PING_RESPONSE_TIMEOUT,
+            Some(PING_RESPONSE_TIMEOUT),
             true, // auto_delete
         )
         .await;
@@ -4895,7 +4915,8 @@ async fn query_gateway(
                 .client
                 .profile(),
             &message.id,
-            wait,
+            // A zero wait blocks until the reply arrives.
+            (!wait.is_zero()).then_some(wait),
             true, // auto_delete
         )
         .await
@@ -6004,11 +6025,14 @@ mod pause_tests {
 
     /// Accepts the link served at `inviter_origin` on a gateway whose DID domain is
     /// `localhost:8451`, with `did_method`, homing the permanent connection on a stored
-    /// mediator at `acceptor_endpoint`, or on the inviter's when `None`.
+    /// mediator at `acceptor_endpoint`, or on the inviter's when `None`. With
+    /// `inviter_mediator_stored`, the inviter's mediator is stored with its DID document,
+    /// as a private did:web mediator the resolver refuses must be.
     async fn accept_link_on_localhost(
         inviter_origin: &str,
         acceptor_endpoint: Option<&str>,
         did_method: &str,
+        inviter_mediator_stored: bool,
     ) -> LocalhostAcceptance {
         use crate::mediators::MediatorStore;
 
@@ -6029,6 +6053,31 @@ mod pause_tests {
                 .await
                 .unwrap(),
         );
+        if inviter_mediator_stored {
+            let did = format!(
+                "did:web:{}",
+                inviter_origin
+                    .trim_start_matches("http://")
+                    .replace(':', "%3A")
+            );
+            let inviter = crate::mediators::types::Mediator::new(
+                "Inviter mediator".into(),
+                String::new(),
+                did.clone(),
+                Some(serde_json::json!({
+                    "id": did,
+                    "service": [{
+                        "id": format!("{did}#didcomm"),
+                        "type": "DIDCommMessaging",
+                        "serviceEndpoint": [{"uri": inviter_origin, "accept": ["didcomm/v2"]}],
+                    }],
+                })),
+            );
+            mediators
+                .create(&inviter)
+                .await
+                .unwrap();
+        }
         let mut acceptor_mediator_id = None;
         if let Some(endpoint) = acceptor_endpoint {
             let host = url::Url::parse(endpoint)
@@ -6181,7 +6230,7 @@ mod pause_tests {
                 tokio::spawn(async move { axum::serve(listener, inviter).await });
 
                 let refused =
-                    accept_link_on_localhost(&inviter_origin, Some("https://mediator.example.com"), "web").await;
+                    accept_link_on_localhost(&inviter_origin, Some("https://mediator.example.com"), "web", true).await;
                 assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
                 let body = refused.json();
                 assert_eq!(body["code"], "did_method_unreachable");
@@ -6223,7 +6272,7 @@ mod pause_tests {
                 // A did:web on a `localhost` name is fetched over HTTPS from the HTTP
                 // listener, so it is refused even with every mediator local.
                 for acceptor_endpoint in [Some("http://localhost:7037"), None] {
-                    let refused = accept_link_on_localhost(&inviter_origin, acceptor_endpoint, "web").await;
+                    let refused = accept_link_on_localhost(&inviter_origin, acceptor_endpoint, "web", true).await;
                     assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
                     let body = refused.json();
                     assert_eq!(body["code"], "did_method_unreachable");
@@ -6240,7 +6289,7 @@ mod pause_tests {
                     (None, "webvh", "did:webvh on the inviter's local mediator alone"),
                 ]);
                 for (acceptor_endpoint, did_method, case) in accepted_cases {
-                    let accepted = accept_link_on_localhost(&inviter_origin, acceptor_endpoint, did_method).await;
+                    let accepted = accept_link_on_localhost(&inviter_origin, acceptor_endpoint, did_method, true).await;
                     assert!(
                         !accepted.refused_for_reach(),
                         "{case} is not refused by the reach check: {} {}",
@@ -6253,6 +6302,25 @@ mod pause_tests {
                         "{case} goes on past minting its DIDs"
                     );
                 }
+
+                // Without its stored document the inviter's loopback mediator can't be
+                // resolved, so no client is built and the temporary DID's keys are removed.
+                let unresolved =
+                    accept_link_on_localhost(&inviter_origin, Some("https://mediator.example.com"), "peer", false)
+                        .await;
+                assert_eq!(unresolved.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", unresolved.body);
+                assert!(
+                    unresolved
+                        .body
+                        .starts_with("Failed to create DIDCommClient"),
+                    "{}",
+                    unresolved.body
+                );
+                assert_eq!(
+                    std::fs::read_dir(&unresolved.keys).map_or(0, |entries| entries.count()),
+                    0,
+                    "no DID or key is left behind"
+                );
             });
     }
 
