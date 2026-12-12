@@ -3,26 +3,33 @@ use serde::Deserialize;
 use tracing::info;
 
 use crate::identity::state::IdentityApiState;
-use crate::storage::settings_store::{DashboardSettings, UserSettings};
+use crate::storage::settings_store::{DashboardSettings, SettingsResponse, UserSettings};
 use std::collections::HashMap;
 
 use super::settings::AppError;
 
 fn with_runtime_feature_flags(
-    mut settings: DashboardSettings,
+    settings: DashboardSettings,
     state: &IdentityApiState,
-) -> DashboardSettings {
+) -> SettingsResponse {
+    settings_response(settings, state.network_config.terms)
+}
+
+fn settings_response(
+    mut settings: DashboardSettings,
+    terms: bool,
+) -> SettingsResponse {
     settings
         .feature_flags
-        .insert("terms".to_string(), state.network_config.terms);
-    settings
+        .insert("terms".to_string(), terms);
+    settings.into()
 }
 
 /// Get effective settings for the current user (user overrides merged with system defaults)
 pub async fn get_user_settings(
     State(state): State<IdentityApiState>,
     Extension(user_id): Extension<String>,
-) -> Result<Json<DashboardSettings>, AppError> {
+) -> Result<Json<SettingsResponse>, AppError> {
     let user_settings = state
         .user_settings_store
         .get(&user_id)
@@ -67,7 +74,7 @@ pub async fn update_user_settings(
     State(state): State<IdentityApiState>,
     Extension(user_id): Extension<String>,
     Json(req): Json<UpdateUserSettingsRequest>,
-) -> Result<Json<DashboardSettings>, AppError> {
+) -> Result<Json<SettingsResponse>, AppError> {
     // Load existing user settings and merge in the updates
     let mut user_settings = state
         .user_settings_store
@@ -128,7 +135,7 @@ pub async fn update_user_settings(
 pub async fn reset_user_settings(
     State(state): State<IdentityApiState>,
     Extension(user_id): Extension<String>,
-) -> Result<Json<DashboardSettings>, AppError> {
+) -> Result<Json<SettingsResponse>, AppError> {
     state
         .user_settings_store
         .delete(&user_id)
@@ -140,4 +147,29 @@ pub async fn reset_user_settings(
     // Return system defaults
     let system_settings = state.settings_store.get();
     Ok(Json(with_runtime_feature_flags(system_settings, &state)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::settings_store::UserSettingsStore;
+
+    #[test]
+    fn effective_user_settings_carry_no_prometheus_password_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UserSettingsStore::new(dir.path());
+        let system = DashboardSettings {
+            prometheus_auth_enabled: true,
+            prometheus_auth_password_hash: "$2b$12$abcdefghijklmnopqrstuuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ012"
+                .to_string(),
+            ..DashboardSettings::default()
+        };
+
+        let effective = store.merge_with_system(&UserSettings::default(), &system);
+        let response = serde_json::to_value(settings_response(effective, true)).unwrap();
+
+        assert_eq!(response["prometheus_auth_password_hash"], "");
+        assert_eq!(response["prometheus_auth_enabled"], true);
+        assert_eq!(response["feature_flags"]["terms"], true);
+    }
 }

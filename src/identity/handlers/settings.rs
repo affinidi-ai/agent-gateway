@@ -12,7 +12,7 @@ use tracing::{error, info, warn};
 use crate::auth::storage::PasskeyStorage;
 use crate::identity::state::IdentityApiState;
 use crate::rbac::{Feature, RbacConfig};
-use crate::storage::settings_store::DashboardSettings;
+use crate::storage::settings_store::{DashboardSettings, SettingsResponse};
 
 /// Application error type for settings handlers
 #[derive(Debug)]
@@ -56,16 +56,14 @@ struct ErrorResponse {
 }
 
 /// Get current settings
-pub async fn get_settings(State(state): State<IdentityApiState>) -> Result<Json<DashboardSettings>, AppError> {
+pub async fn get_settings(State(state): State<IdentityApiState>) -> Result<Json<SettingsResponse>, AppError> {
     let mut settings = state.settings_store.get();
 
-    // Never expose the password hash to API consumers
-    settings.prometheus_auth_password_hash = String::new();
     settings
         .feature_flags
         .insert("terms".to_string(), state.network_config.terms);
 
-    Ok(Json(settings))
+    Ok(Json(settings.into()))
 }
 
 /// One selectable audit event, as the dashboard lists it.
@@ -205,7 +203,7 @@ pub async fn update_settings(
     State(state): State<IdentityApiState>,
     pat: Option<Extension<crate::auth_manager::pat::PatContext>>,
     Json(req): Json<UpdateSettingsRequest>,
-) -> Result<Json<DashboardSettings>, AppError> {
+) -> Result<Json<SettingsResponse>, AppError> {
     // RBAC: require settings.edit permission
     require_settings_edit(&user_id, &passkey_storage, &rbac_config).await?;
 
@@ -349,10 +347,7 @@ pub async fn update_settings(
         .ws_state
         .broadcast(crate::server::WsUpdate::RefreshDashboard);
 
-    // Never expose the password hash to API consumers
-    settings.prometheus_auth_password_hash = String::new();
-
-    Ok(Json(settings))
+    Ok(Json(settings.into()))
 }
 
 /// Reset settings to defaults
@@ -362,7 +357,7 @@ pub async fn reset_settings(
     Extension(rbac_config): Extension<Arc<RbacConfig>>,
     State(state): State<IdentityApiState>,
     pat: Option<Extension<crate::auth_manager::pat::PatContext>>,
-) -> Result<Json<DashboardSettings>, AppError> {
+) -> Result<Json<SettingsResponse>, AppError> {
     // RBAC: require settings.edit permission
     require_settings_edit(&user_id, &passkey_storage, &rbac_config).await?;
 
@@ -405,7 +400,7 @@ pub async fn reset_settings(
 
     info!("Settings reset to defaults");
 
-    Ok(Json(default_settings))
+    Ok(Json(default_settings.into()))
 }
 
 #[cfg(test)]
