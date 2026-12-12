@@ -5,6 +5,14 @@ changes:
   fixed: []
   removed: []
   security:
+    - timestamp: '2026-12-12T01:30:00Z'
+      title: Turn the SAML sign-in throttle on by default behind trusted proxies
+      description: >-
+        When saml.json leaves login_throttle unset, the per-client-IP limit on SAML login and
+        the ACS is now on exactly when client_ip.trusted_proxies is set, because only then can
+        the gateway tell callers behind a load balancer apart. Without trusted proxies it stays
+        off and SAML mode logs a startup warning. Setting login_throttle in saml.json still
+        decides it either way.
     - timestamp: '2026-12-11T22:30:00Z'
       title: Bound the SAML signature checks an unauthenticated client can start
       description: >-

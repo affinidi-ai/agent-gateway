@@ -80,9 +80,10 @@ pub struct SamlConfig {
     #[serde(default)]
     pub graph_api: Option<GraphApiConfig>,
 
-    /// Per-client-IP limit on starting a SAML sign-in.
+    /// Per-client-IP limit on starting a SAML sign-in and on posting to the ACS. Unset, see
+    /// [`SamlConfig::effective_login_throttle`].
     #[serde(default)]
-    pub login_throttle: crate::config::types::LoginThrottleConfig,
+    pub login_throttle: Option<crate::config::types::LoginThrottleConfig>,
 }
 
 /// Microsoft Graph API configuration
@@ -212,6 +213,23 @@ fn default_true() -> bool {
 }
 
 impl SamlConfig {
+    /// The SAML sign-in throttle in effect. Unset in `saml.json`, it is on exactly when
+    /// `client_ip.trusted_proxies` is set: behind a load balancer the gateway can tell callers
+    /// apart only through trusted proxies, and without them every caller would share one budget.
+    pub fn effective_login_throttle(
+        &self,
+        client_ip: &crate::config::types::ClientIpConfig,
+    ) -> crate::config::types::LoginThrottleConfig {
+        self.login_throttle
+            .clone()
+            .unwrap_or_else(|| crate::config::types::LoginThrottleConfig {
+                enabled: !client_ip
+                    .trusted_proxies
+                    .is_empty(),
+                ..Default::default()
+            })
+    }
+
     /// Load SAML configuration from a JSON file
     pub fn load_from_file<P: AsRef<Path>>(path: P) -> Result<Self, String> {
         let content =
@@ -504,7 +522,58 @@ mod tests {
     }
 
     #[test]
-    fn the_saml_login_throttle_is_off_unless_saml_json_enables_it() {
+    fn an_unset_saml_login_throttle_is_on_exactly_when_trusted_proxies_are_set() {
+        let config = SamlConfig {
+            login_throttle: None,
+            ..config_with(serde_json::json!({}), serde_json::Value::Null)
+        };
+        let no_proxies = crate::config::types::ClientIpConfig { trusted_proxies: vec![] };
+        let proxies = crate::config::types::ClientIpConfig {
+            trusted_proxies: vec!["10.0.0.0/8".parse().unwrap()],
+        };
+
+        assert!(
+            !config
+                .effective_login_throttle(&no_proxies)
+                .enabled
+        );
+        assert!(
+            config
+                .effective_login_throttle(&proxies)
+                .enabled
+        );
+    }
+
+    #[test]
+    fn a_saml_login_throttle_set_in_saml_json_is_used_as_set() {
+        let no_proxies = crate::config::types::ClientIpConfig { trusted_proxies: vec![] };
+        let proxies = crate::config::types::ClientIpConfig {
+            trusted_proxies: vec!["10.0.0.0/8".parse().unwrap()],
+        };
+        let off = SamlConfig {
+            login_throttle: Some(crate::config::types::LoginThrottleConfig::default()),
+            ..config_with(serde_json::json!({}), serde_json::Value::Null)
+        };
+        let on = SamlConfig {
+            login_throttle: Some(crate::config::types::LoginThrottleConfig {
+                enabled: true,
+                ..Default::default()
+            }),
+            ..config_with(serde_json::json!({}), serde_json::Value::Null)
+        };
+
+        assert!(
+            !off.effective_login_throttle(&proxies)
+                .enabled
+        );
+        assert!(
+            on.effective_login_throttle(&no_proxies)
+                .enabled
+        );
+    }
+
+    #[test]
+    fn the_saml_login_throttle_is_read_from_saml_json() {
         let minimal = serde_json::json!({
             "idp_entity_id": "idp",
             "idp_sso_url": "https://idp.example/sso",
@@ -515,19 +584,18 @@ mod tests {
             "sp_cert_path": null,
         });
         let config: SamlConfig = serde_json::from_value(minimal.clone()).unwrap();
-        assert!(!config.login_throttle.enabled);
+        assert!(
+            config
+                .login_throttle
+                .is_none()
+        );
 
         let mut enabled = minimal;
         enabled["login_throttle"] = serde_json::json!({ "enabled": true });
         let config: SamlConfig = serde_json::from_value(enabled).unwrap();
-        assert!(config.login_throttle.enabled);
-        assert_eq!(
-            config
-                .login_throttle
-                .per_ip
-                .requests,
-            20
-        );
+        let throttle = config.login_throttle.unwrap();
+        assert!(throttle.enabled);
+        assert_eq!(throttle.per_ip.requests, 20);
     }
 
     fn saml_json(extra: &str) -> String {
