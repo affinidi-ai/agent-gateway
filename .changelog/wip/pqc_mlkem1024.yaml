@@ -21,6 +21,14 @@ changes:
         meanwhile; with did.refuse_didcomm_downgrade = true the message is also dropped,
         as it is when the record cannot be read. Classical messages to classical
         identities are never recorded, and at most 10,000 peer and identity pairs are kept.
+    - timestamp: '2026-12-14T12:00:00Z'
+      title: Re-resolve a peer's DID document when it starts sending post-quantum messages
+      description: >-
+        A post-quantum message from a peer whose cached DID document has no ML-KEM keys means
+        the peer has added them. The gateway now re-resolves that document at once, in its DID
+        cache on disk and in memory and in every client resolver, instead of encrypting
+        classically to the peer until the cache expires a day later. At most once a minute
+        per peer.
   changed:
     - timestamp: '2026-12-14T09:00:00Z'
       title: Move to the tdk-rs 0.10 release line

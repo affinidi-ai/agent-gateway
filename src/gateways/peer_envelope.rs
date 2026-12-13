@@ -310,7 +310,8 @@ fn sender_and_recipient<'a>(
 /// keys; without it nothing is expected to be post-quantum. `receiver` names the receiving
 /// connection in logs and the alert, e.g. `Connection point 'acme'`. `admitted` says whether the
 /// receiver's inbound ACL lets the authenticated sender DID in; only admitted senders are
-/// recorded.
+/// recorded, and only their post-quantum messages refresh a cached classical document of theirs
+/// (see [`crate::gateways::peer_document`]).
 pub async fn check_inbound(
     receiver: &str,
     metadata: &UnpackMetadata,
@@ -363,6 +364,9 @@ async fn check_inbound_in(
         return false;
     }
     let post_quantum = metadata.post_quantum;
+    if post_quantum {
+        crate::gateways::peer_document::on_post_quantum_from(peer_did).await;
+    }
     let observation = match store
         .observe(peer_did, recipient_did, post_quantum)
         .await

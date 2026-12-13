@@ -11,6 +11,7 @@ pub mod mediator_access;
 pub mod payment_case;
 pub mod payment_logos;
 pub mod payment_manifest;
+pub mod peer_document;
 pub mod peer_envelope;
 pub mod pending_connections;
 pub mod role_scope;

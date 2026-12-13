@@ -872,6 +872,16 @@ impl TrustRegistryListenerManager {
             .clone()
     }
 
+    /// The DID resolvers the connections' clients pack messages with.
+    pub async fn tdk_states(&self) -> Vec<Arc<affinidi_tdk_common::TDKSharedState>> {
+        self.connections
+            .read()
+            .await
+            .values()
+            .map(|connection| Arc::clone(connection.client.tdk_state()))
+            .collect()
+    }
+
     /// Attach the dashboard WebSocket broadcaster so stream readers can push
     /// connection-status changes. Called once during orchestrator init.
     pub async fn set_ws_state(

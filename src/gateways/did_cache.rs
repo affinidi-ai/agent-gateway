@@ -444,6 +444,35 @@ impl DIDCache {
         }
     }
 
+    /// The cached document of `did`, expired or not, without resolving it.
+    pub async fn peek(
+        &self,
+        did: &str,
+    ) -> Option<affinidi_did_common::Document> {
+        self.cache
+            .read()
+            .await
+            .get(did)
+            .map(|entry| entry.document.clone())
+    }
+
+    /// Re-resolves `did` past this cache and the shared resolver's, replacing the entry in
+    /// memory and on disk. On failure the old entry stays, as the fallback it already was.
+    pub async fn refresh(
+        &self,
+        did: &str,
+    ) -> Result<affinidi_did_common::Document> {
+        self.resolver_client
+            .remove(did)
+            .await;
+        let document = self
+            .resolve_from_network(did)
+            .await?;
+        self.store(did.to_string(), document.clone(), true)
+            .await?;
+        Ok(document)
+    }
+
     /// Remove expired entries from the cache
     pub async fn evict_expired(&self) -> usize {
         let mut cache = self.cache.write().await;
@@ -999,6 +1028,46 @@ mod tests {
     }
 
     // === DID Cache Tests ===
+    /// A refresh re-resolves past every cache tier and replaces the entry in memory and on disk.
+    #[tokio::test]
+    async fn refresh_replaces_the_cached_document_in_memory_and_on_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = make_cache(tmp.path()).await;
+        let did = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+        cache
+            .store(did.to_string(), minimal_document(did), true)
+            .await
+            .unwrap();
+
+        cache
+            .refresh(did)
+            .await
+            .unwrap();
+
+        let (in_memory, _) = cache.get(did).await.unwrap();
+        assert!(
+            !in_memory
+                .verification_method
+                .is_empty(),
+            "the placeholder must be replaced in memory"
+        );
+        let reloaded = make_cache(tmp.path()).await;
+        reloaded
+            .load_from_disk()
+            .await
+            .unwrap();
+        let on_disk = reloaded
+            .peek(did)
+            .await
+            .unwrap();
+        assert!(
+            !on_disk
+                .verification_method
+                .is_empty(),
+            "the placeholder must be replaced on disk"
+        );
+    }
+
     /// A just-stored entry must be returned by get() within the TTL.
     #[tokio::test]
     async fn cache_hit_within_ttl() {

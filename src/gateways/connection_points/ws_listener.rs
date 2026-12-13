@@ -1542,6 +1542,16 @@ impl ConnectionPointListenerManager {
         Arc::clone(&self.did_cache)
     }
 
+    /// The DID resolvers the listeners' clients pack messages with.
+    pub async fn tdk_states(&self) -> Vec<Arc<affinidi_tdk_common::TDKSharedState>> {
+        self.listeners
+            .read()
+            .await
+            .values()
+            .map(|listener| Arc::clone(listener.client.tdk_state()))
+            .collect()
+    }
+
     /// The Gateway record whose `did` is the given Connection Point DID.
     pub async fn find_gateway_by_did(
         &self,

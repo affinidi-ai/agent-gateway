@@ -50,6 +50,15 @@ has been heard from since the process started.
 A forwarded G2G request also emits a dashboard `PayloadCaptured` event through the payload-capture
 helper.
 
+A peer packs the hybrid post-quantum envelope only when its own DID document opts in to it (an
+ML-KEM `keyAgreement` key and the `didcomm/v2;env=pq-hybrid` accept profile). So when an admitted,
+authenticated post-quantum message, request or reply, comes from a peer whose document the gateway
+holds in its DID cache or shared resolver without that opt-in, the peer has just added ML-KEM keys:
+the gateway re-resolves the document, replaces it in the DID cache (memory and disk), the shared
+resolver and every connection point and trust registry client that holds it, and from then on
+encrypts to the peer post-quantum. It re-resolves one peer at most once a minute; if resolution
+fails, the old document stays.
+
 Forward responses are correlated to pending requests by message ID. Resolving the pending
 `oneshot` completes the HTTP request that initiated the G2G call.
 
