@@ -619,6 +619,9 @@ pub struct PendingVpInjection {
     pub agent_did: String,
     pub vp_jwt: String,
     pub protocol: String,
+    /// What opens the provenance commitment the presentation carries, when its Workload
+    /// Binding disclosed one.
+    pub provenance_opening: Option<serde_json::Value>,
 }
 
 pub struct OutboundPipelineContext {
@@ -5348,14 +5351,25 @@ async fn step_inject_trusted_identity(
     // configured caller context — captured from the transit token or the
     // Transit Point call's bearer JWT — in the signed VP. When absent, the VP
     // keeps the flat `identityFields` credential-subject shape.
+    let wb_config = ctx
+        .virtual_channel
+        .workload_binding
+        .as_ref()
+        .filter(|c| c.enabled);
+    let workload_grant_provenance = wb_config
+        .and_then(|cfg| cfg.provenance)
+        .and_then(|level| {
+            ctx.transit_token_claims
+                .as_ref()
+                .and_then(crate::proxy::workload_binding::transit_token_workload_grant)
+                .map(|facts| crate::proxy::workload_binding::disclose(level, &facts))
+        });
     let workload_binding = {
-        let wb_config = ctx
-            .virtual_channel
-            .workload_binding
-            .as_ref();
-        let captured = wb_config
-            .filter(|c| c.enabled)
-            .and_then(|cfg| capture_workload_binding_caller(ctx, cfg));
+        let captured = crate::proxy::workload_binding::with_provenance(
+            wb_config.and_then(|cfg| capture_workload_binding_caller(ctx, cfg)),
+            workload_grant_provenance.as_ref(),
+            crate::config::types::CallerContextSource::TransitToken,
+        );
         let mut wb = crate::proxy::workload_binding::maybe_build_workload_binding_subject(
             wb_config,
             crate::proxy::workload_binding::WorkloadBindingInputs {
@@ -5514,6 +5528,7 @@ async fn step_inject_trusted_identity(
             agent_did: did.clone(),
             vp_jwt,
             protocol: format!("{:?}", protocol).to_lowercase(),
+            provenance_opening: workload_grant_provenance.and_then(|provenance| provenance.opening),
         });
     }
 
@@ -5544,26 +5559,31 @@ fn step_record_vp_injected(ctx: &OutboundPipelineContext) {
         return;
     };
     crate::delegation_vault::audit::emit("vp_injected", || {
-        crate::delegation_vault::audit::vp_injected_event(crate::delegation_vault::audit::VpInjection {
-            agent_did: Some(pending.agent_did.as_str()),
-            user_hash: None,
-            surface_id: Some(
-                ctx.surface
-                    .surface_id
-                    .as_str(),
-            ),
-            channel_name: ctx.surface.name.as_str(),
-            target_endpoint: &ctx
-                .virtual_channel
-                .target_endpoint,
-            protocol: &pending.protocol,
-            mcp_tool_name: None,
-            vp_jwt: &pending.vp_jwt,
-            trace_id: Some(&ctx.trace_id),
-            detail: "transit_point".to_string(),
-            caller: outbound_caller(ctx),
-            via_fabric: true,
-        })
+        let mut event =
+            crate::delegation_vault::audit::vp_injected_event(crate::delegation_vault::audit::VpInjection {
+                agent_did: Some(pending.agent_did.as_str()),
+                user_hash: None,
+                surface_id: Some(
+                    ctx.surface
+                        .surface_id
+                        .as_str(),
+                ),
+                channel_name: ctx.surface.name.as_str(),
+                target_endpoint: &ctx
+                    .virtual_channel
+                    .target_endpoint,
+                protocol: &pending.protocol,
+                mcp_tool_name: None,
+                vp_jwt: &pending.vp_jwt,
+                trace_id: Some(&ctx.trace_id),
+                detail: "transit_point".to_string(),
+                caller: outbound_caller(ctx),
+                via_fabric: true,
+            });
+        event.provenance_opening = pending
+            .provenance_opening
+            .clone();
+        event
     });
 }
 

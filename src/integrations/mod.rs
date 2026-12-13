@@ -24,6 +24,7 @@ pub mod trust_registry_integration_triggers;
 pub mod types;
 pub mod user_integration_triggers;
 pub mod webhook_signing;
+pub mod workload_integration_triggers;
 pub mod x402_integration_triggers;
 
 pub use connection_point_integration_triggers::*;

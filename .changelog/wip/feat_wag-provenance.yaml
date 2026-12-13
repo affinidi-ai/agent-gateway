@@ -31,8 +31,8 @@ changes:
     - timestamp: '2026-12-13T12:00:00Z'
       title: Tell a Target how a WAG agent was identified, at a chosen privacy level
       description: >-
-        The Target's Workload Binding can set provenance to method, platform,
-        commitment or full. For a caller holding the MCP issuer's token for a
+        A Workload Binding, the Target's or a Transit Point's, can set provenance
+        to method, platform, commitment or full. For a caller holding the MCP issuer's token for a
         Workload Authorization Grant, the signed presentation then says a
         platform-signed grant identified it and when, and as chosen the
         platform, a salted commitment to the grant's issuer, subject and jti
@@ -40,9 +40,28 @@ changes:
         grant's subject and jti. A receiving gateway's policy reads it as
         input.identity_binding.caller.workload_grant. Only a token this gateway's
         own resource server verified produces it, a caller cannot supply it, and
-        the grant and token themselves never leave the gateway. It needs no new
+        the grant and token themselves never leave the gateway. A Transit Point
+        discloses from the grant the Access Point puts in the transit token while
+        one of the surface's Transit Points sets provenance. It needs no new
         credential context. The Surface Builder's Workload Binding offers it on
-        the Managed Agent only.
+        the Managed Agent and on each Transit Point.
+    - timestamp: '2026-12-13T15:00:00Z'
+      title: Raise integration events for workload grants, agents and issuers
+      description: >-
+        A Workload Authorization Grants family of integration events, with
+        WORKLOAD_* variables and never a grant, token or key:
+        workload.grant_redeemed; workload.grant_refused, only for a grant whose
+        platform signature verified, so forged grants sent to the token endpoint
+        cannot fill integrations; workload.agent_recorded, with the trust
+        registry outcome of a new agent; and workload.issuer_created,
+        issuer_updated and issuer_deleted when a platform's registration changes.
+    - timestamp: '2026-12-13T15:00:00Z'
+      title: Show a WAG agent's trust registry status on the Identities page
+      description: >-
+        A caller identity on a surface whose workload agent recorder wrote it now
+        carries the recorder status stored for it, so the Identities page shows
+        its Trust Recorder chip. A caller identity nothing was recorded for, such
+        as an STS client's user, shows none.
   changed: []
   fixed: []
   removed: []

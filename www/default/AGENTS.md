@@ -230,9 +230,9 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
   characters (its message quotes the first 128), whitespace around a path segment
   (`realm_access. roles`), a path with an empty segment (`a..b`, `.a`, `a.`), and
   `@workload_grant`, the field the gateway keeps for a grant's provenance. The suggested
-  claims stay `sub`, `email`, `name` and `org`. On the Target's (Managed Agent's) binding only,
-  a **Provenance** select (`workload-binding-provenance-select`, explained behind
-  `field-help-workload-binding-provenance`) writes `target.workload_binding.provenance`: Off
+  claims stay `sub`, `email`, `name` and `org`. On every binding, the Target's (Managed Agent's)
+  and each Transit Point's, a **Provenance** select (`workload-binding-provenance-select`,
+  explained behind `field-help-workload-binding-provenance`) writes its `provenance`: Off
   (left out), Method, Platform, Commitment or Full, with one line under it
   (`workload-binding-provenance-description`) saying what the receiving side learns about how a
   caller holding the MCP issuer's token for a Workload Authorization Grant was identified: the
@@ -240,8 +240,9 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
   disclosure, opened only from this gateway's audit log), or the grant's identifiers themselves.
   Nothing is added for any other caller. `workloadBindingApiToForm` keeps a stored value, one it
   does not know included, which the select shows as not supported and `validateWorkloadBinding`
-  refuses; `workloadBindingFormToApi(config, leg)` writes it for the `'target'` leg only, so a
-  Transit Point's binding never shows or sends it.
+  refuses; `workloadBindingFormToApi(config)` writes it whenever it is one of the levels. On a
+  Transit Point it describes the Access Point's caller, from the grant the transit token
+  carries.
 - Payment setup dependency alerts stay hidden until the first Save attempt. Invalid
   payment configuration remains blocked on Save, while embedded safety warnings stay
   visible. The one exception is a local x402/MPP policy, which is always flagged.

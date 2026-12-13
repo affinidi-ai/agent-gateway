@@ -180,6 +180,28 @@ async fn save(
     })
 }
 
+/// Raises `event` for a change to `issuer` by `user_id`, through an access token when `pat` is set.
+fn raise_issuer_event(
+    event: crate::integrations::workload_integration_triggers::WorkloadEvent,
+    issuer: &WorkloadIssuer,
+    user_id: &str,
+    pat: &Option<Extension<PatContext>>,
+) {
+    crate::integrations::workload_integration_triggers::raise_workload_event(
+        event,
+        crate::integrations::workload_integration_triggers::WorkloadEventFacts {
+            issuer_id: Some(issuer.id.clone()),
+            issuer_url: Some(issuer.issuer.clone()),
+            tenant_id: issuer.tenant_id.clone(),
+            actor: Some(match pat {
+                Some(_) => format!("access token of user {user_id}"),
+                None => format!("user {user_id}"),
+            }),
+            ..Default::default()
+        },
+    );
+}
+
 /// `POST /v1/sts/workload-issuers`
 #[allow(clippy::too_many_arguments)]
 pub async fn create_workload_issuer(
@@ -210,6 +232,12 @@ pub async fn create_workload_issuer(
     match save(store.as_ref(), owners.as_ref(), issuer, None).await {
         Ok(created) => {
             info!(id = %created.id, issuer = %created.issuer, "Workload issuer created");
+            raise_issuer_event(
+                crate::integrations::workload_integration_triggers::WorkloadEvent::IssuerCreated,
+                &created,
+                &user_id,
+                &pat,
+            );
             (StatusCode::CREATED, Json(created)).into_response()
         }
         Err(refused) => refused.into_response(),
@@ -312,6 +340,12 @@ pub async fn update_workload_issuer(
     match save(store.as_ref(), owners.as_ref(), to_issuer(id.clone(), body), Some(&existing)).await {
         Ok(updated) => {
             info!(%id, "Workload issuer updated");
+            raise_issuer_event(
+                crate::integrations::workload_integration_triggers::WorkloadEvent::IssuerUpdated,
+                &updated,
+                &user_id,
+                &pat,
+            );
             (StatusCode::OK, Json(updated)).into_response()
         }
         Err(refused) => refused.into_response(),
@@ -346,6 +380,12 @@ pub async fn delete_workload_issuer(
     match store.delete(&id).await {
         Ok(()) => {
             info!(%id, "Workload issuer deleted");
+            raise_issuer_event(
+                crate::integrations::workload_integration_triggers::WorkloadEvent::IssuerDeleted,
+                &existing,
+                &user_id,
+                &pat,
+            );
             StatusCode::NO_CONTENT.into_response()
         }
         Err(e) => {

@@ -242,14 +242,23 @@ pub struct WorkloadGrantProvenance {
 /// The `method` a disclosed provenance names.
 pub const WORKLOAD_GRANT_METHOD: &str = "workload_authorization_grant";
 
-/// What `level` discloses about `caller`, when it holds a token the gateway's MCP issuer issued
-/// for a Workload Authorization Grant: verified by this gateway's own resource server (no JWT
+/// The grant behind a caller that holds the MCP issuer's token for a Workload Authorization
+/// Grant: what a provenance discloses from. A Transit Point receives it in the transit token.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WorkloadGrantFacts {
+    pub issuer: String,
+    pub subject: String,
+    pub jti: String,
+    /// When the gateway redeemed the grant: the token's `iat`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_at: Option<u64>,
+}
+
+/// The grant behind `caller`, when it holds a token the gateway's MCP issuer issued for a
+/// Workload Authorization Grant: verified by this gateway's own resource server (no JWT
 /// verification strategy), naming its workload issuer and the grant's `iss`, `sub` and `jti`.
 /// `None` for any other caller, so a token another issuer signed can never pass for one.
-pub fn workload_grant_provenance(
-    level: ProvenanceDisclosure,
-    caller: Option<&crate::source_auth::AuthenticatedIdentity>,
-) -> Option<WorkloadGrantProvenance> {
+pub fn workload_grant_facts(caller: Option<&crate::source_auth::AuthenticatedIdentity>) -> Option<WorkloadGrantFacts> {
     let Some(crate::source_auth::AuthenticatedIdentity::JwtBearer { claims, strategy_id: None, .. }) = caller else {
         return None;
     };
@@ -262,36 +271,77 @@ pub fn workload_grant_provenance(
             .get(key)
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
+            .map(str::to_string)
     };
-    let (issuer, subject, jti) = (text("iss")?, text("sub")?, text("jti")?);
+    Some(WorkloadGrantFacts {
+        issuer: text("iss")?,
+        subject: text("sub")?,
+        jti: text("jti")?,
+        verified_at: claims
+            .get("iat")
+            .and_then(Value::as_u64),
+    })
+}
+
+/// The grant a transit token carries for a Transit Point, under
+/// [`WORKLOAD_GRANT_PROVENANCE_FIELD`] in its caller context: put there by this gateway's Access
+/// Point, never on a token issued for a peer gateway's request.
+pub fn transit_token_workload_grant(claims: &TransitTokenClaims) -> Option<WorkloadGrantFacts> {
+    if claims.fabric.is_some() {
+        return None;
+    }
+    serde_json::from_value(
+        claims
+            .caller_context_fields
+            .get(WORKLOAD_GRANT_PROVENANCE_FIELD)?
+            .clone(),
+    )
+    .ok()
+}
+
+/// What `level` discloses about the grant `facts` describe. A commitment gets a fresh salt.
+pub fn disclose(
+    level: ProvenanceDisclosure,
+    facts: &WorkloadGrantFacts,
+) -> WorkloadGrantProvenance {
     let mut disclosed = Map::new();
     disclosed.insert("method".into(), Value::from(WORKLOAD_GRANT_METHOD));
-    if let Some(verified_at) = claims
-        .get("iat")
-        .and_then(Value::as_u64)
-    {
+    if let Some(verified_at) = facts.verified_at {
         disclosed.insert("verified_at".into(), Value::from(verified_at));
     }
     if level != ProvenanceDisclosure::Method {
-        disclosed.insert("platform".into(), Value::from(issuer));
+        disclosed.insert("platform".into(), Value::from(facts.issuer.as_str()));
     }
     let mut opening = None;
     match level {
         ProvenanceDisclosure::Method | ProvenanceDisclosure::Platform => {}
         ProvenanceDisclosure::Commitment => {
             let salt = hex::encode(rand::random::<[u8; 32]>());
-            disclosed.insert("commitment".into(), Value::from(workload_grant_commitment(&salt, issuer, subject, jti)));
-            opening = Some(serde_json::json!({"salt": salt, "issuer": issuer, "subject": subject, "jti": jti}));
+            disclosed.insert(
+                "commitment".into(),
+                Value::from(workload_grant_commitment(&salt, &facts.issuer, &facts.subject, &facts.jti)),
+            );
+            opening = Some(serde_json::json!({
+                "salt": salt, "issuer": facts.issuer, "subject": facts.subject, "jti": facts.jti
+            }));
         }
         ProvenanceDisclosure::Full => {
-            disclosed.insert("subject".into(), Value::from(subject));
-            disclosed.insert("jti".into(), Value::from(jti));
+            disclosed.insert("subject".into(), Value::from(facts.subject.as_str()));
+            disclosed.insert("jti".into(), Value::from(facts.jti.as_str()));
         }
     }
-    Some(WorkloadGrantProvenance {
+    WorkloadGrantProvenance {
         disclosed: Value::Object(disclosed),
         opening,
-    })
+    }
+}
+
+/// What `level` discloses about `caller`'s grant; see [`workload_grant_facts`].
+pub fn workload_grant_provenance(
+    level: ProvenanceDisclosure,
+    caller: Option<&crate::source_auth::AuthenticatedIdentity>,
+) -> Option<WorkloadGrantProvenance> {
+    workload_grant_facts(caller).map(|facts| disclose(level, &facts))
 }
 
 /// The commitment to a grant: `sha256:` and the hex SHA-256 of the JCS array
@@ -308,17 +358,19 @@ pub fn workload_grant_commitment(
 }
 
 /// `captured` with any value under [`WORKLOAD_GRANT_PROVENANCE_FIELD`] removed and, when there
-/// is one, `provenance` disclosed there in its place, capturing a context for it when none was.
+/// is one, `provenance` disclosed there in its place, capturing a context from `source` for it
+/// when none was.
 pub fn with_provenance(
     captured: Option<CapturedCallerContext>,
     provenance: Option<&WorkloadGrantProvenance>,
+    source: CallerContextSource,
 ) -> Option<CapturedCallerContext> {
     let mut captured = match (captured, provenance) {
         (Some(captured), _) => captured,
         (None, Some(_)) => CapturedCallerContext {
             fields: Map::new(),
             user_hash: None,
-            source: CallerContextSource::AuthorizationBearerJwt,
+            source,
         },
         (None, None) => return None,
     };
@@ -883,6 +935,33 @@ mod tests {
     }
 
     #[test]
+    fn a_transit_token_gives_the_grant_its_access_point_put_there_but_never_a_peers() {
+        let facts = WorkloadGrantFacts {
+            issuer: "https://identity.platform.example/agents".into(),
+            subject: "agent-7".into(),
+            jti: "grant-1".into(),
+            verified_at: Some(1_800_000_000),
+        };
+        let mut fields = Map::new();
+        fields.insert(WORKLOAD_GRANT_PROVENANCE_FIELD.into(), serde_json::to_value(&facts).unwrap());
+        let mut claims = token_with_context(fields, None);
+        assert_eq!(transit_token_workload_grant(&claims), Some(facts.clone()));
+        assert_eq!(
+            disclose(ProvenanceDisclosure::Platform, &facts).disclosed["platform"],
+            "https://identity.platform.example/agents"
+        );
+
+        claims.fabric = Some(
+            serde_json::from_value(serde_json::json!({
+                "peer_gateway_id": "peer", "hops": 1
+            }))
+            .unwrap(),
+        );
+        assert_eq!(transit_token_workload_grant(&claims), None, "a peer gateway's request");
+        assert_eq!(transit_token_workload_grant(&token_with_context(Map::new(), None)), None);
+    }
+
+    #[test]
     fn the_commitment_is_the_sha256_of_the_jcs_array() {
         use sha2::Digest as _;
         let expected = format!(
@@ -907,11 +986,13 @@ mod tests {
             source: CallerContextSource::AuthorizationBearerJwt,
         };
 
-        let kept = with_provenance(Some(captured.clone()), Some(&disclosed)).unwrap();
+        let kept =
+            with_provenance(Some(captured.clone()), Some(&disclosed), CallerContextSource::AuthorizationBearerJwt)
+                .unwrap();
         assert_eq!(kept.fields[WORKLOAD_GRANT_PROVENANCE_FIELD], disclosed.disclosed);
         assert_eq!(kept.fields["team"], "ops");
 
-        let dropped = with_provenance(Some(captured), None).unwrap();
+        let dropped = with_provenance(Some(captured), None, CallerContextSource::AuthorizationBearerJwt).unwrap();
         assert!(
             dropped
                 .fields
@@ -920,10 +1001,10 @@ mod tests {
             "never a caller's own value"
         );
 
-        let alone = with_provenance(None, Some(&disclosed)).unwrap();
+        let alone = with_provenance(None, Some(&disclosed), CallerContextSource::TransitToken).unwrap();
         assert_eq!(alone.fields.len(), 1);
-        assert_eq!(alone.source, CallerContextSource::AuthorizationBearerJwt);
-        assert!(with_provenance(None, None).is_none());
+        assert_eq!(alone.source, CallerContextSource::TransitToken, "the source it was asked for");
+        assert!(with_provenance(None, None, CallerContextSource::TransitToken).is_none());
     }
 
     // ── Builder ──────────────────────────────────────────────────────────────

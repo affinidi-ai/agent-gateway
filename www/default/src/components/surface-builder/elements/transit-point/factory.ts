@@ -401,10 +401,7 @@ export function makeTransitPointDefinition(opts: TransitPointVariantOpts): NodeD
                 const workloadBindingNode = ctx.allNodes.find(
                   n => n.type === 'workload-binding' && n.parentId === tp.id
                 );
-                const workloadBinding = workloadBindingFormToApi(
-                  workloadBindingNode?.config,
-                  'transit_point'
-                );
+                const workloadBinding = workloadBindingFormToApi(workloadBindingNode?.config);
                 // Per-TP MCP tool gating (MA→TP response slot): the gating
                 // element parents to this TP and the TP factory owns the
                 // `mcp_tool_gating` slice. The element's own buildPayload

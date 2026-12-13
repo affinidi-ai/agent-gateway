@@ -34,9 +34,6 @@ export const WORKLOAD_BINDING_PROVENANCE_LEVELS: readonly WorkloadBindingProvena
   'full',
 ];
 
-/** Which leg a binding is on: only the Target's carries `provenance`. */
-export type WorkloadBindingLeg = 'target' | 'transit_point';
-
 /** The caller field the gateway writes a grant's provenance under; no caller claim may use it. */
 const WORKLOAD_GRANT_PROVENANCE_FIELD = '@workload_grant';
 
@@ -113,11 +110,11 @@ export function workloadBindingApiToForm(api: unknown): WorkloadBindingFormConfi
  * is disabled so the owning Transit Point omits `workload_binding` entirely.
  * `caller_context_fields` is omitted when empty and `chain_caller_credentials`
  * when false, matching the backend's `skip_serializing_if` wire shape.
- * `provenance` is written for the Target leg only, which the gateway requires.
+ * `provenance` is written when it is one of the levels; on a Transit Point it describes the
+ * Access Point's caller, from the grant the transit token carries.
  */
 export function workloadBindingFormToApi(
-  config: WorkloadBindingFormConfig | null | undefined,
-  leg: WorkloadBindingLeg = 'transit_point'
+  config: WorkloadBindingFormConfig | null | undefined
 ): WorkloadBindingApi | undefined {
   if (!config || !config.enabled) {
     return undefined;
@@ -133,7 +130,7 @@ export function workloadBindingFormToApi(
   if (config.chain_caller_credentials) {
     api.chain_caller_credentials = true;
   }
-  if (leg === 'target' && isProvenanceLevel(config.provenance)) {
+  if (isProvenanceLevel(config.provenance)) {
     api.provenance = config.provenance;
   }
   return api;

@@ -18814,7 +18814,11 @@ fn build_target_request_workload_binding(
             .ok()
         }),
     };
-    let captured = crate::proxy::workload_binding::with_provenance(captured, provenance);
+    let captured = crate::proxy::workload_binding::with_provenance(
+        captured,
+        provenance,
+        crate::config::types::CallerContextSource::AuthorizationBearerJwt,
+    );
     crate::proxy::workload_binding::maybe_build_workload_binding_subject(
         Some(cfg),
         crate::proxy::workload_binding::WorkloadBindingInputs {
@@ -18887,11 +18891,15 @@ pub(crate) fn compute_transit_token_caller_context(
 ) -> serde_json::Map<String, serde_json::Value> {
     use std::collections::HashSet;
 
-    let union_allowlist: HashSet<&str> = surface
-        .transit_points()
-        .iter()
-        .filter_map(|tp| tp.workload_binding.as_ref())
-        .filter(|wb| wb.enabled && wb.caller_source == crate::config::types::CallerContextSource::TransitToken)
+    let bindings = || {
+        surface
+            .transit_points()
+            .iter()
+            .filter_map(|tp| tp.workload_binding.as_ref())
+            .filter(|wb| wb.enabled)
+    };
+    let union_allowlist: HashSet<&str> = bindings()
+        .filter(|wb| wb.caller_source == crate::config::types::CallerContextSource::TransitToken)
         .flat_map(|wb| {
             wb.caller_context_fields
                 .iter()
@@ -18899,11 +18907,7 @@ pub(crate) fn compute_transit_token_caller_context(
         })
         .collect();
 
-    if union_allowlist.is_empty() {
-        return serde_json::Map::new();
-    }
-
-    authenticated_identity
+    let mut fields = authenticated_identity
         .and_then(|id| id.jwt_claims())
         .and_then(|v| v.as_object())
         .map(|claims| {
@@ -18915,7 +18919,15 @@ pub(crate) fn compute_transit_token_caller_context(
             }
             map
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    fields.remove(crate::config::types::WORKLOAD_GRANT_PROVENANCE_FIELD);
+    if bindings().any(|wb| wb.provenance.is_some())
+        && let Some(facts) = crate::proxy::workload_binding::workload_grant_facts(authenticated_identity)
+        && let Ok(facts) = serde_json::to_value(facts)
+    {
+        fields.insert(crate::config::types::WORKLOAD_GRANT_PROVENANCE_FIELD.to_string(), facts);
+    }
+    fields
 }
 
 #[cfg(test)]
@@ -25768,6 +25780,52 @@ allow if {
         assert_eq!(
             serde_json::Value::Object(fields),
             serde_json::json!({"realm_access.roles": ["editor"], "sub": "alice"})
+        );
+    }
+
+    #[test]
+    fn the_transit_token_carries_a_wag_callers_grant_only_for_a_transit_point_that_discloses_provenance() {
+        let surface = |provenance: Option<&str>| -> crate::config::agent_surface::AgentSurface {
+            let mut binding = serde_json::json!({"enabled": true, "caller_source": "transit_token"});
+            if let Some(level) = provenance {
+                binding["provenance"] = serde_json::json!(level);
+            }
+            serde_json::from_value(serde_json::json!({
+                "surface_id": "bound", "name": "Bound",
+                "access_point": {"listen_address": "https://gateway.example", "route": "/mcp", "protocol": "mcp"},
+                "target": {"endpoint": "https://agent.example/mcp"},
+                "transit": {"points": [{
+                    "alias": "alpha", "target_endpoint": "https://partner.example/mcp", "protocol": "mcp",
+                    "workload_binding": binding
+                }]}
+            }))
+            .unwrap()
+        };
+        let caller = |strategy_id: Option<&str>| crate::source_auth::AuthenticatedIdentity::JwtBearer {
+            strategy_id: strategy_id.map(String::from),
+            principal_claim: "sub".to_string(),
+            subject: "urn:affinidi:mcp:subject:ab".to_string(),
+            claims: serde_json::json!({
+                "sub": "urn:affinidi:mcp:subject:ab", "iat": 1_800_000_000u64,
+                "workload_issuer_id": "wi-1",
+                "workload": {"iss": "https://identity.platform.example/agents", "sub": "agent-7", "jti": "grant-1"},
+                crate::config::types::WORKLOAD_GRANT_PROVENANCE_FIELD: "forged"
+            }),
+            verification: Default::default(),
+        };
+
+        let fields = super::compute_transit_token_caller_context(&surface(Some("commitment")), Some(&caller(None)));
+        assert_eq!(
+            serde_json::Value::Object(fields),
+            serde_json::json!({crate::config::types::WORKLOAD_GRANT_PROVENANCE_FIELD: {
+                "issuer": "https://identity.platform.example/agents", "subject": "agent-7",
+                "jti": "grant-1", "verified_at": 1_800_000_000u64
+            }})
+        );
+        assert!(super::compute_transit_token_caller_context(&surface(None), Some(&caller(None))).is_empty());
+        assert!(
+            super::compute_transit_token_caller_context(&surface(Some("full")), Some(&caller(Some("idp")))).is_empty(),
+            "a token another issuer signed"
         );
     }
 

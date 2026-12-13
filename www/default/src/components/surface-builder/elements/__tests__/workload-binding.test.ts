@@ -229,7 +229,7 @@ describe('workload-binding config converters', () => {
     it.each(['method', 'platform', 'commitment', 'full'])(
       'writes provenance %s on the target leg',
       level => {
-        expect(workloadBindingFormToApi(target(level), 'target')).toEqual({
+        expect(workloadBindingFormToApi(target(level))).toEqual({
           enabled: true,
           caller_source: 'authorization_bearer_jwt',
           provenance: level,
@@ -238,22 +238,17 @@ describe('workload-binding config converters', () => {
     );
 
     it('leaves provenance out while it is off', () => {
-      expect(workloadBindingFormToApi(target(undefined), 'target')).not.toHaveProperty(
-        'provenance'
-      );
-      expect(workloadBindingFormToApi(target(''), 'target')).not.toHaveProperty('provenance');
+      expect(workloadBindingFormToApi(target(undefined))).not.toHaveProperty('provenance');
+      expect(workloadBindingFormToApi(target(''))).not.toHaveProperty('provenance');
     });
 
-    it("never writes provenance for a Transit Point's binding", () => {
-      expect(workloadBindingFormToApi(target('full'), 'transit_point')).not.toHaveProperty(
-        'provenance'
-      );
-      expect(workloadBindingFormToApi(target('full'))).not.toHaveProperty('provenance');
+    it("writes provenance for a Transit Point's binding as for the Target's", () => {
+      expect(workloadBindingFormToApi(target('full'))).toHaveProperty('provenance', 'full');
     });
 
     it('round-trips a target provenance through api → form → api', () => {
-      const api = workloadBindingFormToApi(target('platform'), 'target');
-      expect(workloadBindingFormToApi(workloadBindingApiToForm(api), 'target')).toEqual(api);
+      const api = workloadBindingFormToApi(target('platform'));
+      expect(workloadBindingFormToApi(workloadBindingApiToForm(api))).toEqual(api);
     });
 
     it('accepts the four levels and off, and refuses any other value', () => {

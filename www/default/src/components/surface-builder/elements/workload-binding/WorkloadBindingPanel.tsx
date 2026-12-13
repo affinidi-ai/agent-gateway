@@ -57,8 +57,8 @@ const PROVENANCE_OPTIONS: Array<{
  * Config panel for the Workload Binding element.
  *
  * Edits the new Transit-Point-scoped shape only (`enabled`,
- * `caller_source`, `caller_context_fields`, `chain_caller_credentials`), and
- * on the Target leg `provenance`.
+ * `caller_source`, `caller_context_fields`, `chain_caller_credentials`) and
+ * `provenance`.
  * The legacy `agent_fields` / `user_fields` editor has been removed with
  * Credential Delegation's Workload Binding split. Serialization +
  * validation live in `./config`.
@@ -306,66 +306,64 @@ const WorkloadBindingPanel: React.FC<ConfigPanelProps> = ({
             />
           </div>
 
-          {isTargetLeg && (
-            <div className="config-section">
-              <label
-                htmlFor="workload-binding-provenance-select"
-                className="d-flex align-items-center gap-1"
+          <div className="config-section">
+            <label
+              htmlFor="workload-binding-provenance-select"
+              className="d-flex align-items-center gap-1"
+            >
+              Provenance
+              <FieldHelp
+                testId="field-help-workload-binding-provenance"
+                ariaLabel="About Provenance"
               >
-                Provenance
-                <FieldHelp
-                  testId="field-help-workload-binding-provenance"
-                  ariaLabel="About Provenance"
-                >
-                  <p>
-                    For a caller holding a token this gateway&apos;s MCP issuer issued for a
-                    Workload Authorization Grant, the presentation sent to the Target, a peer
-                    gateway over Fabric included, says how that caller&apos;s identity was
-                    established. Nothing is added for any other caller.
-                  </p>
-                  <ul className="mb-0 ps-3">
-                    {PROVENANCE_OPTIONS.map(option => (
-                      <li key={option.label}>
-                        <strong>{option.label}</strong>: {option.learns}
-                      </li>
-                    ))}
-                  </ul>
-                </FieldHelp>
-              </label>
-              <Form.Select
-                id="workload-binding-provenance-select"
-                size="sm"
-                data-testid="workload-binding-provenance-select"
-                value={provenance}
-                isInvalid={!!errorByField?.provenance}
-                onChange={e => updateField('provenance', e.target.value || undefined)}
-              >
-                {PROVENANCE_OPTIONS.map(option => (
-                  <option key={option.label} value={option.value}>
-                    {option.label}
-                  </option>
-                ))}
-                {provenance && !isProvenanceLevel(provenance) && (
-                  <option value={provenance} disabled>
-                    {provenance} (not supported)
-                  </option>
-                )}
-              </Form.Select>
-              <Form.Text
-                className="text-muted"
-                style={{ fontSize: '10px' }}
-                data-testid="workload-binding-provenance-description"
-              >
-                {PROVENANCE_OPTIONS.find(option => option.value === provenance)?.learns ??
-                  'This gateway does not know this value: pick another.'}
-              </Form.Text>
-              {errorByField?.provenance && (
-                <div className="text-danger mt-1" style={{ fontSize: '10px' }}>
-                  {errorByField.provenance}
-                </div>
+                <p>
+                  For a caller holding a token this gateway&apos;s MCP issuer issued for a Workload
+                  Authorization Grant, the presentation sent to the Target, a peer gateway over
+                  Fabric included, says how that caller&apos;s identity was established. Nothing is
+                  added for any other caller.
+                </p>
+                <ul className="mb-0 ps-3">
+                  {PROVENANCE_OPTIONS.map(option => (
+                    <li key={option.label}>
+                      <strong>{option.label}</strong>: {option.learns}
+                    </li>
+                  ))}
+                </ul>
+              </FieldHelp>
+            </label>
+            <Form.Select
+              id="workload-binding-provenance-select"
+              size="sm"
+              data-testid="workload-binding-provenance-select"
+              value={provenance}
+              isInvalid={!!errorByField?.provenance}
+              onChange={e => updateField('provenance', e.target.value || undefined)}
+            >
+              {PROVENANCE_OPTIONS.map(option => (
+                <option key={option.label} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+              {provenance && !isProvenanceLevel(provenance) && (
+                <option value={provenance} disabled>
+                  {provenance} (not supported)
+                </option>
               )}
-            </div>
-          )}
+            </Form.Select>
+            <Form.Text
+              className="text-muted"
+              style={{ fontSize: '10px' }}
+              data-testid="workload-binding-provenance-description"
+            >
+              {PROVENANCE_OPTIONS.find(option => option.value === provenance)?.learns ??
+                'This gateway does not know this value: pick another.'}
+            </Form.Text>
+            {errorByField?.provenance && (
+              <div className="text-danger mt-1" style={{ fontSize: '10px' }}>
+                {errorByField.provenance}
+              </div>
+            )}
+          </div>
         </>
       )}
     </>

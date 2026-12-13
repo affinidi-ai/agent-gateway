@@ -159,7 +159,7 @@ describe('primary-target (MA→EXT) workload binding', () => {
     );
   });
 
-  it("never sends provenance for a Transit Point's binding", () => {
+  it("sends the provenance of a Transit Point's binding", () => {
     const tp = {
       id: 'tp-1',
       type: 'transit-point-a2a',
@@ -186,6 +186,7 @@ describe('primary-target (MA→EXT) workload binding', () => {
     expect(readPath(payload, 'transit.points')?.[0]?.workload_binding).toEqual({
       enabled: true,
       caller_source: 'transit_token',
+      provenance: 'full',
     });
   });
 

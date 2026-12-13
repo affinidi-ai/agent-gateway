@@ -413,6 +413,10 @@ redemption and never delays one; a credential that cannot be signed leaves the r
 it, logged as a warning. The record carries the workload issuer's `tenant_id` but no
 `provider_id`, so it is read through sessions and appliance-wide access tokens, not a tenant's
 token. A request record made under the token can be traced to its grant through `workload.jti`.
+A redemption also raises the `workload.grant_redeemed` integration event, a grant refused after its
+signature verified `workload.grant_refused`, and a change to a workload issuer registration
+`workload.issuer_created`, `issuer_updated` or `issuer_deleted` (see
+[`INTEGRATIONS.md`](INTEGRATIONS.md#events)).
 
 A grant names no client, so the token endpoint throttle counts it by source alone, and only
 while `failed_attempts_only` is `false`. A refused grant is not a failed client authentication: a

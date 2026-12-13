@@ -1086,9 +1086,9 @@ the entry is removed.
 
 #### Workload grant provenance
 
-The Target's Workload Binding (`target.workload_binding`, not a Transit Point's) can say how
-the caller was identified when it holds a token the gateway's MCP issuer issued for a Workload
-Authorization Grant. `provenance` (absent by default) is how much it says, each level adding to
+A Workload Binding, the Target's (`target.workload_binding`) or a Transit Point's, can say how
+the Access Point's caller was identified when it holds a token the gateway's MCP issuer issued for
+a Workload Authorization Grant. `provenance` (absent by default) is how much it says, each level adding to
 the one before:
 
 | `provenance` | `caller.fields["@workload_grant"]` carries | The receiver cannot learn |
@@ -1115,9 +1115,17 @@ opening stays with the record, and goes to every audit sink that selects `vp_inj
 The receiving gateway moves the value out of `caller.fields` to
 `input.identity_binding.caller.workload_grant` (see
 [`FABRIC.md`](FABRIC.md#peer-issuer-dids)), so its policy can, for
-example, admit only callers a platform vouched for, or only those of named platforms. A save
-refuses `provenance` on a Transit Point's Workload Binding with `400`. In the Surface Builder it
-is **Provenance** on the Managed Agent's Workload Binding.
+example, admit only callers a platform vouched for, or only those of named platforms. In the
+Surface Builder it is **Provenance** on a Workload Binding.
+
+On a Transit Point the caller is the managed agent, so the grant reaches it in the transit token:
+while any enabled Workload Binding of the surface's Transit Points sets `provenance`, the Access
+Point puts the grant's `issuer`, `subject`, `jti` and `verified_at` under `@workload_grant` in the
+token's `caller_context_fields`, and each such Transit Point discloses from them at its own level,
+with a fresh salt for a commitment, whose opening goes on that Transit Point's `vp_injected`
+record. The managed agent holds the transit token and can read those values in it. A token issued
+for a request that arrived over Fabric never carries them, and the Access Point drops any value a
+caller's claims put under the key.
 
 ### Reachable from other hosts
 
@@ -2926,7 +2934,11 @@ Its registries must be the surface's tenant's or appliance-wide, its entries cou
 same cap of 10, an entry that names an Authority is listed when that Authority's delete is
 refused, and changing its entries clears the surface's recorder statuses, as for the surface's
 own recorder. In the Surface Builder it is **Record new agents in a trust registry** on the
-Gateway Tokens (STS/WAG) element.
+Gateway Tokens (STS/WAG) element. Each write raises the `workload.agent_recorded` integration
+event with its outcome (see [`INTEGRATIONS.md`](INTEGRATIONS.md#events)), and the Identities page
+shows the agent's caller identity with the [recorder status](#recorder-status) stored for it on
+that surface; a caller identity nothing was recorded for, such as an STS client's user on the same
+surface, shows none.
 
 ### Transit Point Trust Recorder
 

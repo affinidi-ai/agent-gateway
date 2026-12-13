@@ -71,9 +71,9 @@ describe('the Workload Binding Provenance select', () => {
     expect(screen.getByTestId('workload-binding-provenance-select')).toHaveValue('everything');
   });
 
-  it("is not offered on a Transit Point's binding", () => {
+  it("is offered on a Transit Point's binding too", () => {
     show({ ...binding('full'), caller_source: 'transit_token' }, 'tp-1');
-    expect(screen.queryByTestId('workload-binding-provenance-select')).not.toBeInTheDocument();
+    expect(screen.getByTestId('workload-binding-provenance-select')).toHaveValue('full');
   });
 
   it('is hidden while the binding is off', () => {

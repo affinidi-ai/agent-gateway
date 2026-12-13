@@ -1164,7 +1164,8 @@ pub struct WorkloadBindingConfig {
     /// What the presentation says about how a caller was identified when it holds a token the
     /// gateway's MCP issuer issued for a Workload Authorization Grant, under
     /// [`WORKLOAD_GRANT_PROVENANCE_FIELD`] in `caller.fields`. Nothing is said when absent, or
-    /// for any other caller. Offered on the primary target's Workload Binding only.
+    /// for any other caller. On a Transit Point it describes the Access Point's caller, from the
+    /// grant the transit token carries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<ProvenanceDisclosure>,
 }

@@ -83,6 +83,19 @@ pub(crate) fn already_recorded(
         })
 }
 
+/// How recording went across the entries: `recorded`, `partial`, `failed` or `skipped`, as the
+/// recorder status store would show it.
+pub(crate) fn recording_outcome(
+    entries: &[crate::trust_registry_verification::recorder_status::EntryStatus]
+) -> &'static str {
+    match RecorderStatus::from_entries(entries.to_vec(), None).state {
+        RecorderState::Recorded => "recorded",
+        RecorderState::Partial => "partial",
+        RecorderState::Skipped => "skipped",
+        RecorderState::Failed | RecorderState::NotAttempted => "failed",
+    }
+}
+
 /// Records the agent of `token_claims` for `resource`, in the background, when the surface that
 /// serves the resource records its workload agents and the agent is not recorded yet.
 pub fn record_new_agent(
@@ -162,11 +175,39 @@ pub fn record_new_agent(
                 }
             },
         };
-        crate::trust_registry_verification::spawn_recorder(
+        let facts = crate::integrations::workload_integration_triggers::WorkloadEventFacts {
+            surface_id: Some(surface_id.clone()),
+            agent_did: Some(did.clone()),
+            trust_registries: target
+                .recorder
+                .entries
+                .iter()
+                .map(|entry| {
+                    entry
+                        .trust_registry_id
+                        .clone()
+                })
+                .collect(),
+            tenant_id: target
+                .surface
+                .tenant_id
+                .clone(),
+            ..Default::default()
+        };
+        crate::trust_registry_verification::spawn_recorder_then(
             &target.surface,
             &target.recorder,
             &did,
             crate::gateways::connection_points::message_processor::get_trust_registry_listener_manager(),
+            move |entries| {
+                crate::integrations::workload_integration_triggers::raise_workload_event(
+                    crate::integrations::workload_integration_triggers::WorkloadEvent::AgentRecorded,
+                    crate::integrations::workload_integration_triggers::WorkloadEventFacts {
+                        outcome: Some(recording_outcome(entries).to_string()),
+                        ..facts
+                    },
+                );
+            },
         );
     });
 }
@@ -258,6 +299,25 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn the_recording_outcome_follows_the_recorder_status_state() {
+        let outcome = |states: &[RecorderState]| {
+            let entries: Vec<EntryStatus> = status(
+                &states
+                    .iter()
+                    .enumerate()
+                    .map(|(i, state)| (["tr-1", "tr-2"][i], *state))
+                    .collect::<Vec<_>>(),
+            )
+            .entries;
+            recording_outcome(&entries)
+        };
+        assert_eq!(outcome(&[RecorderState::Recorded, RecorderState::Recorded]), "recorded");
+        assert_eq!(outcome(&[RecorderState::Recorded, RecorderState::Failed]), "partial");
+        assert_eq!(outcome(&[RecorderState::Failed, RecorderState::Skipped]), "failed");
+        assert_eq!(outcome(&[RecorderState::Skipped]), "skipped");
     }
 
     #[test]

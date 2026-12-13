@@ -284,7 +284,8 @@ the flag is turned on once every peer runs a release that verifies it; see
 ![Workload binding across the fabric: the caller reaches gateway 1, which builds and signs a presentation, sends it over fabric to gateway 2, which verifies it and exposes it to policy as input.identity_binding](assets/diagrams/workload-binding-fabric.png)
 
 When gateway 1's caller holds its MCP issuer's token for a Workload Authorization Grant and the
-Target's Workload Binding sets `provenance`, gateway 2 also sees how that caller was identified,
+Workload Binding of the Target or of the Transit Point the request leaves by sets `provenance`,
+gateway 2 also sees how that caller was identified,
 at `input.identity_binding.caller.workload_grant`: that a platform-signed grant identified it
 and when, and as gateway 1 chose, the platform, a commitment to the grant only gateway 1 can open,
 or the grant's subject and `jti`. Gateway 2 never receives the grant or the token, which were

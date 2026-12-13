@@ -138,10 +138,7 @@ export const workloadBindingDefinition: NodeDefinition = {
       return false;
     };
     const node = ctx.nodesOfType('workload-binding').find(reachesTarget);
-    const wb = workloadBindingFormToApi(
-      node?.config as WorkloadBindingFormConfig | undefined,
-      'target'
-    );
+    const wb = workloadBindingFormToApi(node?.config as WorkloadBindingFormConfig | undefined);
     if (!wb) return undefined;
     const slices: PayloadSlice[] = [{ path: 'target.workload_binding', value: wb }];
     return slices;

@@ -403,8 +403,6 @@ pub(crate) async fn handle_workload_grant(
     grant: &str,
     profile: &McpIssuerProfile,
 ) -> Result<TokenExchangeResponse, StsError> {
-    use crate::sts::types::{BEARER, TOKEN_TYPE_ACCESS_TOKEN};
-
     if form.client_secret.is_some() || headers.contains_key(header::AUTHORIZATION) {
         return Err(StsError::InvalidRequest(
             "a workload authorization grant is presented without client authentication".into(),
@@ -447,11 +445,31 @@ pub(crate) async fn handle_workload_grant(
         .verifier
         .verify(grant, registration, &profile.issuer)
         .await?;
+    let redeemed = redeem_verified_grant(state, form, grant, profile, registration, &claims).await;
+    if let Err(error) = &redeemed {
+        raise_refused(registration, &claims, form, error);
+    }
+    redeemed
+}
+
+/// Redeems a grant whose signature the registration's keys verified: checks its claims, the
+/// resource, the tenant, the scope and policy, refuses a replay, signs the token and records
+/// the grant.
+async fn redeem_verified_grant(
+    state: &StsState,
+    form: &TokenEndpointForm,
+    grant: &str,
+    profile: &McpIssuerProfile,
+    registration: &WorkloadIssuer,
+    claims: &Value,
+) -> Result<TokenExchangeResponse, StsError> {
+    use crate::sts::types::{BEARER, TOKEN_TYPE_ACCESS_TOKEN};
+
     let now = crate::sts::handlers::now_secs();
     let max_lifetime_secs = state
         .config
         .id_jag_max_lifetime_secs;
-    let agent = check_grant_claims(&claims, registration, &profile.issuer, now, max_lifetime_secs)?;
+    let agent = check_grant_claims(claims, registration, &profile.issuer, now, max_lifetime_secs)?;
 
     let resource = profile.requested_resource(form.resource.as_deref(), form.audience.as_deref(), false)?;
     if !registration
@@ -491,7 +509,7 @@ pub(crate) async fn handle_workload_grant(
         "issuer_id": registration.id,
         "iss": agent.issuer,
         "sub": agent.subject,
-        "claims": policy_claims(&claims),
+        "claims": policy_claims(claims),
     });
     state
         .policy
@@ -573,6 +591,21 @@ pub(crate) async fn handle_workload_grant(
         registration.tenant_id.clone(),
         state.signer.clone(),
     );
+    crate::integrations::workload_integration_triggers::raise_workload_event(
+        crate::integrations::workload_integration_triggers::WorkloadEvent::GrantRedeemed,
+        crate::integrations::workload_integration_triggers::WorkloadEventFacts {
+            issuer_id: Some(registration.id.clone()),
+            issuer_url: Some(registration.issuer.clone()),
+            platform: Some(agent.issuer.clone()),
+            agent: Some(agent.subject.clone()),
+            grant_id: Some(agent.jti.clone()),
+            resource: Some(resource.clone()),
+            token_id: Some(jti.clone()),
+            scopes: scopes.clone(),
+            tenant_id: registration.tenant_id.clone(),
+            ..Default::default()
+        },
+    );
     crate::sts::workload_agent_recorder::record_new_agent(&resource, &token_claims);
     tracing::info!(
         target: "sts_audit",
@@ -592,6 +625,44 @@ pub(crate) async fn handle_workload_grant(
         expires_in: Some(ttl),
         scope: (!scopes.is_empty()).then(|| scopes.join(" ")),
     })
+}
+
+/// Raises `workload.grant_refused` for a grant refused after its signature verified: a client
+/// error, such as a replay or a resource the platform may not reach. A failure of the gateway
+/// itself is not a refusal, and a grant that did not verify raises nothing, so nobody can fill
+/// integrations by sending forged grants.
+fn raise_refused(
+    registration: &WorkloadIssuer,
+    claims: &Value,
+    form: &TokenEndpointForm,
+    error: &StsError,
+) {
+    if !matches!(error.error_code(), "invalid_grant" | "invalid_target" | "invalid_scope" | "access_denied") {
+        return;
+    }
+    let text = |key: &str| {
+        claims
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    crate::integrations::workload_integration_triggers::raise_workload_event(
+        crate::integrations::workload_integration_triggers::WorkloadEvent::GrantRefused,
+        crate::integrations::workload_integration_triggers::WorkloadEventFacts {
+            issuer_id: Some(registration.id.clone()),
+            issuer_url: Some(registration.issuer.clone()),
+            platform: text("iss"),
+            agent: text("sub"),
+            grant_id: text("jti"),
+            resource: form
+                .resource
+                .clone()
+                .or_else(|| form.audience.clone()),
+            reason: Some(format!("{}: {}", error.error_code(), error.client_description())),
+            tenant_id: registration.tenant_id.clone(),
+            ..Default::default()
+        },
+    );
 }
 
 #[cfg(test)]

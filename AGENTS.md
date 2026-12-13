@@ -175,9 +175,9 @@ in [`docs/CONFIGURATION_REFERENCE.md`](docs/CONFIGURATION_REFERENCE.md#transit-p
 The Surface Builder's Workload Binding caller field allowlist takes claim names or dot paths into
 nested claims (`realm_access.roles`) and refuses blank, duplicate and over-long fields, whitespace
 around a path segment, paths with an empty segment and the reserved `@workload_grant`, as the
-gateway's save does. The Target's Workload Binding, never a Transit Point's, has a **Provenance**
-select (Off, Method, Platform, Commitment, Full) writing `target.workload_binding.provenance`, with
-one line saying what the receiving side learns about a WAG caller's grant at each level; see
+gateway's save does. Every Workload Binding, the Target's and a Transit Point's, has a
+**Provenance** select (Off, Method, Platform, Commitment, Full) writing its `provenance`, with one
+line saying what the receiving side learns about a WAG caller's grant at each level; see
 _Surface Builder_ in
 [`www/default/AGENTS.md`](www/default/AGENTS.md#surface-builder) and
 [`docs/SOURCE_AUTH.md`](docs/SOURCE_AUTH.md#workload-binding-caller-claims).

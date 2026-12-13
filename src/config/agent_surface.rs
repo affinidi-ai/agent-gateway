@@ -4865,10 +4865,6 @@ pub enum WorkloadBindingSurfaceError {
         "primary target: Workload Binding is enabled but the surface has no managed identity source to sign the VP"
     )]
     TargetMissingManagedIdentity,
-    /// A Transit Point's Workload Binding sets `provenance`, which describes the Access Point's
-    /// caller and so is offered on the primary target only.
-    #[error("transit point '{alias}': provenance is offered on the primary target's Workload Binding only")]
-    ProvenanceOnTransitPoint { alias: String },
     /// A resolved variant produced an invalid Workload Binding configuration.
     #[error("variant '{alias}': {source}")]
     VariantInvalid {
@@ -4945,9 +4941,6 @@ impl AgentSurface {
             }
             if wb.enabled && !surface.has_managed_identity_source(tp) {
                 return Err(WorkloadBindingSurfaceError::MissingManagedIdentity { alias: tp.alias.clone() });
-            }
-            if wb.provenance.is_some() {
-                return Err(WorkloadBindingSurfaceError::ProvenanceOnTransitPoint { alias: tp.alias.clone() });
             }
         }
         Ok(())
