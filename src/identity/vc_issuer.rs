@@ -1227,6 +1227,19 @@ impl VCIssuer {
         }
     }
 
+    /// The algorithm this gateway's identity signs with, whether or not the setting names it.
+    pub async fn signing_algorithm(&self) -> crate::config::vta::ControlKeyAlgorithm {
+        match self
+            .config
+            .read()
+            .await
+            .ml_dsa_87_key
+        {
+            Some(_) => crate::config::vta::ControlKeyAlgorithm::MlDsa87,
+            None => crate::config::vta::ControlKeyAlgorithm::Ed25519,
+        }
+    }
+
     /// Get the issuer DID
     pub async fn get_issuer_did(&self) -> Result<String> {
         let config = self.config.read().await;
@@ -6556,6 +6569,12 @@ mod tests {
             Some(minted.public_key_multibase()),
             "the stored seed survives the did:webvh upgrade and a restart"
         );
+        assert_eq!(
+            again
+                .signing_algorithm()
+                .await,
+            crate::config::vta::ControlKeyAlgorithm::MlDsa87
+        );
         drop(again);
 
         let files_before = std::fs::read_dir(temp_dir.path())
@@ -6699,6 +6718,12 @@ mod tests {
             .await
             .clone();
         assert!(config.ml_dsa_87_key.is_none());
+        assert_eq!(
+            issuer
+                .signing_algorithm()
+                .await,
+            crate::config::vta::ControlKeyAlgorithm::Ed25519
+        );
 
         let log = crate::storage::did_artifacts::read_did_log_raw(temp_dir.path())
             .await

@@ -54,6 +54,8 @@ a post-quantum message.
 A forwarded G2G request also emits a dashboard `PayloadCaptured` event through the payload-capture
 helper.
 
+A gateway whose identity signs with ML-DSA-87 signs the DIDComm messages its new `did:web` and `did:webvh` connection points send, and their mediator login, with ML-DSA-87; see [Local signing](TRUST_AGENT_SIGNING.md#local-signing).
+
 A peer packs the hybrid post-quantum envelope only when its own DID document opts in to it (an
 ML-KEM `keyAgreement` key and the `didcomm/v2;env=pq-hybrid` accept profile). So when an authenticated
 post-quantum message, request or reply, comes from a known peer (see [Downgrade detection](#downgrade-detection)) whose document the gateway
