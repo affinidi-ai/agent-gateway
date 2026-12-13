@@ -170,6 +170,10 @@ pub struct ConnectionPointUpgrade {
     pub outcome: Option<Upgrade>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Why the listener did not restart after an upgrade: the document advertises the ML-KEM
+    /// keys, but the running listener holds only the earlier secrets until the gateway restarts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restart_error: Option<String>,
 }
 
 /// Moves every connection point in `connection_points` that can carry ML-KEM keys to them, then
@@ -195,6 +199,7 @@ pub async fn upgrade_connection_points(
             .connection_point_did
             .clone();
         let result = add_ml_kem_keys(point, storage_path, log_storage).await;
+        let mut restart_error = None;
         if matches!(result, Ok(Upgrade::Upgraded)) {
             if let Some(resolver) = crate::gateways::did_cache::try_shared_resolver() {
                 resolver.remove(&did).await;
@@ -209,6 +214,7 @@ pub async fn upgrade_connection_points(
                     .await
             {
                 tracing::warn!("Connection point {} uses its ML-KEM keys after its next restart: {e}", point.id);
+                restart_error = Some(e.to_string());
             }
         }
         let (outcome, error) = match result {
@@ -223,6 +229,7 @@ pub async fn upgrade_connection_points(
             did,
             outcome,
             error,
+            restart_error,
         });
     }
     Some(results)
@@ -589,6 +596,40 @@ mod tests {
         assert_eq!(results[0].outcome, Some(Upgrade::Upgraded));
         assert_eq!(results[1].connection_point_id, "broken-1");
         assert!(results[1].outcome.is_none() && results[1].error.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_listener_that_does_not_restart_is_reported_with_the_upgrade() {
+        use crate::gateways::test_helpers::{test_listener, test_listener_manager};
+
+        let storage = tempfile::tempdir().unwrap();
+        let (did, _, _) = generate_connection_point_identity_web(
+            "cp-1",
+            "example.com",
+            storage.path(),
+            "https://mediator.example.com",
+        )
+        .await
+        .unwrap();
+        let point = connection_point("cp-1", &did, ConnectionPointDidMethod::Web);
+        let root = tempfile::tempdir().unwrap();
+        let (manager, _issuer_dir) = test_listener_manager(root.path()).await;
+        manager
+            .register_test_listener(test_listener("running").await)
+            .await;
+
+        let results = upgrade_connection_points(std::slice::from_ref(&point), storage.path(), None, Some(&manager))
+            .await
+            .unwrap();
+
+        assert_eq!(results[0].outcome, Some(Upgrade::Upgraded));
+        assert!(results[0].error.is_none());
+        assert_eq!(
+            results[0]
+                .restart_error
+                .as_deref(),
+            Some("Connection point 'cp-1' not found")
+        );
     }
 
     #[test]

@@ -115,6 +115,34 @@ describe('DidcommPqcPrompt', () => {
     await waitFor(() => expect(toast).toHaveBeenCalledWith('error', 'cp-2: did.json is invalid'));
   });
 
+  it('says when a connection point was updated but its listener did not restart', async () => {
+    mockFetch.mockReturnValue(
+      answer(200, {
+        connection_points: [
+          { connection_point_id: 'cp-1', outcome: 'upgraded', restart_error: 'restart timed out' },
+        ],
+      })
+    );
+    render(
+      <DidcommPqcPrompt
+        gateway={{ id: 'gw-1', didcomm_key_agreement: 'classical' }}
+        canEdit
+        onUpgraded={jest.fn()}
+      />
+    );
+
+    await userEvent.click(screen.getByTestId('gateway-didcomm-pqc-gw-1'));
+    await userEvent.click(screen.getByTestId('gateway-didcomm-pqc-confirm-gw-1'));
+
+    await waitFor(() =>
+      expect(toast).toHaveBeenCalledWith(
+        'error',
+        expect.stringMatching(/cp-1: .*did not restart \(restart timed out\).*Restart the gateway/)
+      )
+    );
+    expect(toast).not.toHaveBeenCalledWith('success', expect.anything());
+  });
+
   it('shows the refusal and keeps the confirmation open', async () => {
     mockFetch.mockReturnValue(answer(503, 'A Standby node does not change DID documents'));
     render(

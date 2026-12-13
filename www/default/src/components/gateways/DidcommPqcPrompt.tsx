@@ -17,6 +17,7 @@ interface ConnectionPointUpgrade {
   connection_point_id: string;
   outcome?: 'unchanged' | 'upgraded' | null;
   error?: string | null;
+  restart_error?: string | null;
 }
 
 export const NEEDS_WEBVH_DOMAIN_MESSAGE =
@@ -47,8 +48,18 @@ export const DidcommPqcPrompt: React.FC<DidcommPqcPromptProps> = ({
       }
       const body: { connection_points: ConnectionPointUpgrade[] } = await response.json();
       const failed = body.connection_points.filter(cp => cp.error);
-      if (failed.length) {
-        showToast('error', failed.map(cp => `${cp.connection_point_id}: ${cp.error}`).join('; '));
+      const notRestarted = body.connection_points.filter(cp => cp.restart_error);
+      if (failed.length || notRestarted.length) {
+        showToast(
+          'error',
+          [
+            ...failed.map(cp => `${cp.connection_point_id}: ${cp.error}`),
+            ...notRestarted.map(
+              cp =>
+                `${cp.connection_point_id}: the ML-KEM keys are published, but its listener did not restart (${cp.restart_error}). Restart the gateway so it can open messages sent to the new keys.`
+            ),
+          ].join('; ')
+        );
       } else {
         showToast('success', 'DIDComm keys updated. Peers see them once their caches refresh.');
       }
