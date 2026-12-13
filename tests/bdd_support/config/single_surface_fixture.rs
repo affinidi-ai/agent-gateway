@@ -34,6 +34,11 @@ pub struct SurfaceConfigBuilder {
     pub mcp_inbound_identity_strip_raw: bool,
     /// The inbound identity is the `sub` claim of the caller's JWT (`from_jwt_claim`).
     pub jwt_claim_inbound_identity: bool,
+    /// The Target's Workload Binding (`target.workload_binding`), when set.
+    pub target_workload_binding: Option<serde_json::Value>,
+    /// The gateway runs with a persistent identity hash pepper (`AG_IDENTITY_HASH_PEPPER`)
+    /// even without an identity provider.
+    pub identity_hash_pepper: bool,
     /// The inbound identity is the DID of the API key the caller presents
     /// (`from_api_key`), presented to the Target in an identity presentation.
     pub api_key_inbound_identity: bool,
@@ -340,6 +345,8 @@ impl Default for SurfaceConfigBuilder {
             mcp_inbound_identity: false,
             mcp_inbound_identity_strip_raw: false,
             jwt_claim_inbound_identity: false,
+            target_workload_binding: None,
+            identity_hash_pepper: false,
             api_key_inbound_identity: false,
             identity_binding_header: None,
             target_auth: None,

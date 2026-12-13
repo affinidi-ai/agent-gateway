@@ -288,6 +288,12 @@ pub const AUDIT_EVENTS: &[AuditEventSpec] = &[
         KeyManagement,
     ),
     event(
+        "workload_grant_redeemed",
+        "Workload Grant Redeemed",
+        "The MCP issuer redeemed a Workload Authorization Grant for an access token, naming the grant's issuer, subject and jti and the token issued for it",
+        Auth,
+    ),
+    event(
         "policy_input_capture_started",
         "Policy Input Capture Started",
         "A dashboard user started watching the live, masked policy input of a surface; also recorded wherever Policy Input Capture Stopped is selected",
@@ -482,6 +488,7 @@ mod tests {
         assert_eq!(group_of("target_auth_changed"), Some(AuditEventGroup::Auth));
         assert_eq!(group_of("secret_force_deleted"), Some(AuditEventGroup::Auth));
         assert_eq!(group_of("browser_origins_changed"), Some(AuditEventGroup::Auth));
+        assert_eq!(group_of("workload_grant_redeemed"), Some(AuditEventGroup::Auth));
         assert_eq!(group_of("identity_binding_failed"), Some(AuditEventGroup::Identity));
         assert_eq!(group_of("identity_binding_verified"), Some(AuditEventGroup::Identity));
         for security in [

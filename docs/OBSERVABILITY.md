@@ -1332,6 +1332,13 @@ chain. A record that cannot be appended is logged at error level on `security_au
 sent to the sinks without a link; the request is not failed, since a refusal stays a refusal and
 a change that was stored is not undone.
 
+**Workload grant redemptions.** `workload_grant_redeemed` (group Auth) is recorded each time the
+MCP issuer redeems a Workload Authorization Grant: the workload issuer, the grant's `iss`, `sub`,
+`jti`, `exp` and fingerprint, the resource, and the issued token's `sub`, `jti`, expiry and
+scopes, attested by a `WorkloadGrantRedemptionCredential` the gateway signs (`vp_jwt`). It is
+written after the token is returned, and only while a sink selects it; see
+[`STS.md`](STS.md#workload-authorization-grants).
+
 **Policy input capture events.** Raised by the dashboard WebSocket when a user starts or stops
 listening to a surface's policy input (group Policies); see
 [`POLICY.md`](POLICY.md#policy-input-capture).

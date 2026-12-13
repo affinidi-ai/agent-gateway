@@ -1084,6 +1084,41 @@ context at all into the workload-binding VP of a binding whose list holds a dott
 refuses any save of a surface whose list holds a dotted entry, in the API and the dashboard, until
 the entry is removed.
 
+#### Workload grant provenance
+
+The Target's Workload Binding (`target.workload_binding`, not a Transit Point's) can say how
+the caller was identified when it holds a token the gateway's MCP issuer issued for a Workload
+Authorization Grant. `provenance` (absent by default) is how much it says, each level adding to
+the one before:
+
+| `provenance` | `caller.fields["@workload_grant"]` carries | The receiver cannot learn |
+| --- | --- | --- |
+| `method` | `method: "workload_authorization_grant"` and `verified_at`, the token's `iat` (when the gateway redeemed the grant) | Which platform or agent |
+| `platform` | Also `platform`, the grant's issuer | Which agent of that platform |
+| `commitment` | Also `commitment`: `sha256:` and the hex SHA-256 of the JCS array `[salt, issuer, subject, jti]`, with 32 random bytes of salt per request | The agent or grant, until this gateway reveals the opening |
+| `full` | Also the grant's `subject` and `jti` | Nothing withheld |
+
+Only a token this gateway's own resource server verified, naming a workload issuer and the
+grant's `iss`, `sub` and `jti` (`workload_issuer_id` and `workload`), produces provenance; a JWT
+another issuer signed never does, whatever claims it carries, and an STS client's token carries
+no `workload`. Any value already under `@workload_grant` is dropped before the gateway writes
+its own, and a save refuses a `caller_context_fields` entry of that name, so a caller cannot
+supply it. The key sits inside `caller.fields` because both credential contexts the gateway
+issues under type `fields` as a JSON literal, so it needs no new context.
+
+For `commitment`, the salt and the values it commits to (`salt`, `issuer`, `subject`, `jti`) are
+kept as `provenance_opening` on this gateway's `vp_injected` record of the same request, so the
+operator can later prove which grant backed a call by revealing them; the receiver can check
+the hash, and with a fresh salt per request it cannot link calls by the commitment alone. The
+opening stays with the record, and goes to every audit sink that selects `vp_injected`.
+
+The receiving gateway moves the value out of `caller.fields` to
+`input.identity_binding.caller.workload_grant` (see
+[`FABRIC.md`](FABRIC.md#peer-issuer-dids)), so its policy can, for
+example, admit only callers a platform vouched for, or only those of named platforms. A save
+refuses `provenance` on a Transit Point's Workload Binding with `400`. In the Surface Builder it
+is **Provenance** on the Managed Agent's Workload Binding.
+
 ### Reachable from other hosts
 
 A Transit Point is reachable from other hosts when its outbound listener binds an address
@@ -2862,6 +2897,36 @@ The only writer of agent-in-trust-registry records
 ([`trust_recorder.rs`](../src/trust_registry_verification/trust_recorder.rs)). It fires
 on the response leg and on discovery, and is idempotent. The surface's Trust Recorder
 (`access_point.trust_recorder`) records only the Managed Agent's response DID.
+
+### Workload agent recorder
+
+An MCP Access Point protected by the gateway's MCP issuer (`mcp_http.authorization`) can record
+each agent a Workload Authorization Grant brings to it: `access_point.workload_agent_recorder`
+(absent by default) has the shape of `access_point.trust_recorder`, and its entries name the
+trust registries, issuer and authority the records are written with. A token an STS client got
+for a person is never recorded; only a grant's agent is.
+
+It runs when the MCP issuer issues the agent's token, not on its calls, and after the token is
+returned, so it never delays or refuses one. It finds the surface whose Access Point, or an
+enabled variant's, accepts tokens for the token's resource, and derives the DID that surface's
+`from_jwt_claim` inbound identity gives the agent from the token's own claims, exactly as the
+agent's first request will, minting it if the agent is new. An agent the
+[recorder status](#recorder-status) already shows recorded in the registry of every entry costs
+one read of that store, which is held in memory; any other is written by the Trust Recorder, in
+the background, once per entry. Recording at issuance usually lands the record before the
+agent's first call reaches a peer, but the write is not awaited, so a peer whose policy requires
+recognition can still refuse a brand-new agent's very first call.
+
+A save is refused with `400` unless the surface has `mcp_http.authorization`, its inbound
+identity is `from_jwt_claim`, and `AG_IDENTITY_HASH_PEPPER` holds a persistent pepper (see
+[Identity hash pepper](#identity-hash-pepper)): without one, every agent's DID would change on
+restart and leave records for DIDs no longer in use. `GET /v1/config/surface-routing` reports
+`stable_caller_dids`, whether the pepper is set. Variants use the base surface's recorder.
+Its registries must be the surface's tenant's or appliance-wide, its entries count against the
+same cap of 10, an entry that names an Authority is listed when that Authority's delete is
+refused, and changing its entries clears the surface's recorder statuses, as for the surface's
+own recorder. In the Surface Builder it is **Record new agents in a trust registry** on the
+Gateway Tokens (STS/WAG) element.
 
 ### Transit Point Trust Recorder
 

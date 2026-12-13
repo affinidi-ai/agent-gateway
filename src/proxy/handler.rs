@@ -7949,41 +7949,47 @@ async fn proxy_charged_request(
     // Target; the legacy SSE fallback records it once its message was answered.
     // A presentation signed only for the audit trail is never in it.
     let mut injected_vp: Option<String> = None;
+    let workload_grant_provenance = target_workload_grant_provenance(&state.surface, authenticated_identity.as_ref());
     let record_vp_injected = |vp_jwt: &str| {
         crate::delegation_vault::audit::emit("vp_injected", || {
-            crate::delegation_vault::audit::vp_injected_event(crate::delegation_vault::audit::VpInjection {
-                agent_did: request_agent_did.as_deref(),
-                user_hash: request_user_hash.as_deref(),
-                surface_id: Some(
-                    state
-                        .surface
-                        .surface_id
-                        .as_str(),
-                ),
-                channel_name: &channel_name,
-                target_endpoint: &state.surface.target.endpoint,
-                protocol: &format!(
-                    "{:?}",
-                    state
-                        .surface
-                        .channel_protocol()
-                )
-                .to_lowercase(),
-                mcp_tool_name: mcp_context
-                    .as_ref()
-                    .and_then(crate::surface_context::McpContext::called_tool_name),
-                vp_jwt,
-                trace_id: Some(&trace_id),
-                detail: if egress_trace_id != trace_id {
-                    format!("request_path; downstream_trace_id={egress_trace_id}")
-                } else {
-                    "request_path".to_string()
-                },
-                caller: authenticated_identity
-                    .as_ref()
-                    .map(crate::delegation_vault::audit::build_caller_context),
-                via_fabric: false,
-            })
+            let mut event =
+                crate::delegation_vault::audit::vp_injected_event(crate::delegation_vault::audit::VpInjection {
+                    agent_did: request_agent_did.as_deref(),
+                    user_hash: request_user_hash.as_deref(),
+                    surface_id: Some(
+                        state
+                            .surface
+                            .surface_id
+                            .as_str(),
+                    ),
+                    channel_name: &channel_name,
+                    target_endpoint: &state.surface.target.endpoint,
+                    protocol: &format!(
+                        "{:?}",
+                        state
+                            .surface
+                            .channel_protocol()
+                    )
+                    .to_lowercase(),
+                    mcp_tool_name: mcp_context
+                        .as_ref()
+                        .and_then(crate::surface_context::McpContext::called_tool_name),
+                    vp_jwt,
+                    trace_id: Some(&trace_id),
+                    detail: if egress_trace_id != trace_id {
+                        format!("request_path; downstream_trace_id={egress_trace_id}")
+                    } else {
+                        "request_path".to_string()
+                    },
+                    caller: authenticated_identity
+                        .as_ref()
+                        .map(crate::delegation_vault::audit::build_caller_context),
+                    via_fabric: false,
+                });
+            event.provenance_opening = workload_grant_provenance
+                .as_ref()
+                .and_then(|provenance| provenance.opening.clone());
+            event
         });
     };
     // The caller's presentations are claimed before anything is signed for the
@@ -8009,6 +8015,7 @@ async fn proxy_charged_request(
             &trace_id,
             delegation_actions_for_vp.clone(),
             authenticated_identity.as_ref(),
+            workload_grant_provenance.as_ref(),
         );
         // Decided before minting: a presentation that is not injected is only
         // the audit copy, so it is bound to `AUDIT_ONLY_VP_DOMAIN`, which no
@@ -13765,6 +13772,7 @@ async fn handle_fabric_request_inner(
     // configurable subject for the MA→EXT (fabric) request leg, capturing caller
     // context from the inbound Authorization bearer JWT (no transit token on this
     // leg). Otherwise leave it unset (the flat identityFields shape is used).
+    let workload_grant_provenance = target_workload_grant_provenance(&state.surface, authenticated_identity.as_ref());
     let fabric_workload_binding: Option<serde_json::Value> = identity_result
         .as_ref()
         .and_then(|result| {
@@ -13775,6 +13783,7 @@ async fn handle_fabric_request_inner(
                 &trace_id,
                 None,
                 authenticated_identity.as_ref(),
+                workload_grant_provenance.as_ref(),
             )
         });
 
@@ -14123,37 +14132,42 @@ async fn handle_fabric_request_inner(
     let record_vp_sent = || {
         let Some((vp_jwt, agent_did)) = injected_vp else { return };
         crate::delegation_vault::audit::emit("vp_injected", || {
-            crate::delegation_vault::audit::vp_injected_event(crate::delegation_vault::audit::VpInjection {
-                agent_did: Some(agent_did),
-                user_hash: request_user_hash.as_deref(),
-                surface_id: Some(
-                    state
-                        .surface
-                        .surface_id
-                        .as_str(),
-                ),
-                channel_name,
-                target_endpoint: &state.surface.target.endpoint,
-                protocol: &format!(
-                    "{:?}",
-                    state
-                        .surface
-                        .channel_protocol()
-                )
-                .to_lowercase(),
-                mcp_tool_name: None,
-                vp_jwt,
-                trace_id: Some(&trace_id),
-                detail: if egress_trace_id != trace_id {
-                    format!("request_path_fabric; downstream_trace_id={egress_trace_id}")
-                } else {
-                    "request_path_fabric".to_string()
-                },
-                caller: authenticated_identity
-                    .as_ref()
-                    .map(crate::delegation_vault::audit::build_caller_context),
-                via_fabric: true,
-            })
+            let mut event =
+                crate::delegation_vault::audit::vp_injected_event(crate::delegation_vault::audit::VpInjection {
+                    agent_did: Some(agent_did),
+                    user_hash: request_user_hash.as_deref(),
+                    surface_id: Some(
+                        state
+                            .surface
+                            .surface_id
+                            .as_str(),
+                    ),
+                    channel_name,
+                    target_endpoint: &state.surface.target.endpoint,
+                    protocol: &format!(
+                        "{:?}",
+                        state
+                            .surface
+                            .channel_protocol()
+                    )
+                    .to_lowercase(),
+                    mcp_tool_name: None,
+                    vp_jwt,
+                    trace_id: Some(&trace_id),
+                    detail: if egress_trace_id != trace_id {
+                        format!("request_path_fabric; downstream_trace_id={egress_trace_id}")
+                    } else {
+                        "request_path_fabric".to_string()
+                    },
+                    caller: authenticated_identity
+                        .as_ref()
+                        .map(crate::delegation_vault::audit::build_caller_context),
+                    via_fabric: true,
+                });
+            event.provenance_opening = workload_grant_provenance
+                .as_ref()
+                .and_then(|provenance| provenance.opening.clone());
+            event
         });
     };
 
@@ -18746,6 +18760,18 @@ fn inject_identity_binding_vp_into_request(
 /// `identityFields` credential-subject shape. Shared by the direct
 /// (`proxy_handler_with_mcp_runtime`) and `fabric://` (`handle_fabric_request`) request
 /// legs; the fabric leg passes `delegation_actions = None`.
+/// What the Target's Workload Binding discloses about how `caller` was identified, when it sets
+/// `provenance` and the caller holds the MCP issuer's token for a Workload Authorization Grant.
+fn target_workload_grant_provenance(
+    surface: &crate::config::agent_surface::AgentSurface,
+    caller: Option<&crate::source_auth::AuthenticatedIdentity>,
+) -> Option<crate::proxy::workload_binding::WorkloadGrantProvenance> {
+    let level = surface
+        .target_workload_binding()?
+        .provenance?;
+    crate::proxy::workload_binding::workload_grant_provenance(level, caller)
+}
+
 fn build_target_request_workload_binding(
     surface: &crate::config::agent_surface::AgentSurface,
     headers: &HeaderMap,
@@ -18753,6 +18779,7 @@ fn build_target_request_workload_binding(
     trace_id: &str,
     delegation_actions: Option<serde_json::Value>,
     authenticated_identity: Option<&crate::source_auth::AuthenticatedIdentity>,
+    provenance: Option<&crate::proxy::workload_binding::WorkloadGrantProvenance>,
 ) -> Option<serde_json::Value> {
     let cfg = surface.target_workload_binding()?;
     let unverified_bearer = || {
@@ -18787,6 +18814,7 @@ fn build_target_request_workload_binding(
             .ok()
         }),
     };
+    let captured = crate::proxy::workload_binding::with_provenance(captured, provenance);
     crate::proxy::workload_binding::maybe_build_workload_binding_subject(
         Some(cfg),
         crate::proxy::workload_binding::WorkloadBindingInputs {
@@ -25798,6 +25826,7 @@ allow if {
                 "trace-1",
                 None,
                 caller,
+                None,
             )
             .expect("an enabled Workload Binding builds a subject")
             .to_string()

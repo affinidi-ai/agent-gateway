@@ -1160,6 +1160,33 @@ pub struct WorkloadBindingConfig {
     /// available. Defaults to `true`.
     #[serde(default = "default_true")]
     pub bind_request: bool,
+
+    /// What the presentation says about how a caller was identified when it holds a token the
+    /// gateway's MCP issuer issued for a Workload Authorization Grant, under
+    /// [`WORKLOAD_GRANT_PROVENANCE_FIELD`] in `caller.fields`. Nothing is said when absent, or
+    /// for any other caller. Offered on the primary target's Workload Binding only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<ProvenanceDisclosure>,
+}
+
+/// The `caller.fields` key under which a Workload Binding carries how a Workload Authorization
+/// Grant established the caller's identity. No caller claim is ever bound under it.
+pub const WORKLOAD_GRANT_PROVENANCE_FIELD: &str = "@workload_grant";
+
+/// How much a Workload Binding discloses about the Workload Authorization Grant that identified
+/// its caller. Each level adds to the one before it.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProvenanceDisclosure {
+    /// That a platform-signed grant identified the caller, and when the gateway verified it.
+    Method,
+    /// Also the agent platform: the grant's issuer.
+    Platform,
+    /// Also a salted SHA-256 commitment to the grant's issuer, subject and `jti`, whose opening
+    /// stays in this gateway's audit log.
+    Commitment,
+    /// Also the grant's subject and `jti` themselves.
+    Full,
 }
 
 /// Where GW1 sources caller context when building a workload-binding VP.
@@ -1206,6 +1233,10 @@ pub enum WorkloadBindingValidationError {
     /// the entry or of one of its path segments, which no claim name matches.
     #[error("caller_context_fields entry '{name}' has whitespace around a path segment")]
     Whitespace { name: String },
+    /// A `caller_context_fields` entry names [`WORKLOAD_GRANT_PROVENANCE_FIELD`], which only the
+    /// gateway writes.
+    #[error("caller_context_fields entry '{name}' is reserved for the gateway's provenance")]
+    Reserved { name: String },
 }
 
 /// The longest `caller_context_fields` entry a save accepts, in characters.
@@ -1246,6 +1277,9 @@ impl WorkloadBindingConfig {
                 .any(str::is_empty)
             {
                 return Err(WorkloadBindingValidationError::EmptySegment { name: name.clone() });
+            }
+            if name == WORKLOAD_GRANT_PROVENANCE_FIELD {
+                return Err(WorkloadBindingValidationError::Reserved { name: name.clone() });
             }
             if !seen.insert(name.as_str()) {
                 return Err(WorkloadBindingValidationError::Duplicate { name: name.clone() });

@@ -75,11 +75,11 @@ const SHARED_TRANSIT_FIELDS = [
 /**
  * Surface-level access point fields. The URL identifiers identify the
  * listener and route, and `a2a` (accepted A2A versions and message
- * validation) and `public` are surface-level on the backend, so all of them MUST be
- * identical across the base surface and every variant — a variant can never
- * carry a different URL or A2A settings. They are never emitted as
- * per-variant overrides: `computeOverridesFromPayload` omits them and
- * `resolveVariant` always sources them from base.
+ * validation), `public` and `workload_agent_recorder` are surface-level on the
+ * backend, so all of them MUST be identical across the base surface and every
+ * variant — a variant can never carry a different URL or A2A settings. They are
+ * never emitted as per-variant overrides: `computeOverridesFromPayload` omits
+ * them and `resolveVariant` always sources them from base.
  */
 export const ACCESS_POINT_IDENTIFIER_FIELDS = [
   'listen_address',
@@ -88,6 +88,7 @@ export const ACCESS_POINT_IDENTIFIER_FIELDS = [
   'name',
   'a2a',
   'public',
+  'workload_agent_recorder',
 ] as const;
 
 /**

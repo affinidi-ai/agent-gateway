@@ -1,0 +1,50 @@
+branch: feat/wag-provenance
+changes:
+  added:
+    - timestamp: '2026-12-13T12:00:00Z'
+      title: Record each workload grant redemption in the VP Audit Log, gateway-attested
+      description: >-
+        The MCP issuer records workload_grant_redeemed (group Auth) each time it
+        redeems a Workload Authorization Grant: the workload issuer, the grant's
+        iss, sub, jti, exp and a fingerprint, the resource, and the issued
+        token's sub, jti, expiry and scopes, attested by a
+        WorkloadGrantRedemptionCredential the gateway signs. It is written after
+        the token is returned and only while a sink selects the event. The
+        issued token now carries the grant's jti under workload, so a request
+        record can be traced to its grant and on to the platform's own logs.
+        The Audit Log names and filters the new record.
+    - timestamp: '2026-12-13T12:00:00Z'
+      title: Record each new WAG agent in a trust registry when its token is issued
+      description: >-
+        An MCP Access Point protected by the gateway's MCP issuer can set
+        access_point.workload_agent_recorder, shaped like its Trust Recorder.
+        When the MCP issuer issues an agent's token, the gateway derives the DID
+        the Access Point's from_jwt_claim identity gives that agent, exactly as
+        its first request will, and records it in each named trust registry once,
+        in the background, so a peer gateway's Trust Check can recognise the
+        agent independently of the live channel. An agent already recorded costs
+        one in-memory read; STS clients' users are never recorded. A save needs
+        mcp_http.authorization, a from_jwt_claim identity and a persistent
+        AG_IDENTITY_HASH_PEPPER, which GET /v1/config/surface-routing reports as
+        stable_caller_dids. The Surface Builder's Gateway Tokens (STS/WAG)
+        element edits it.
+    - timestamp: '2026-12-13T12:00:00Z'
+      title: Tell a Target how a WAG agent was identified, at a chosen privacy level
+      description: >-
+        The Target's Workload Binding can set provenance to method, platform,
+        commitment or full. For a caller holding the MCP issuer's token for a
+        Workload Authorization Grant, the signed presentation then says a
+        platform-signed grant identified it and when, and as chosen the
+        platform, a salted commitment to the grant's issuer, subject and jti
+        whose opening stays in this gateway's vp_injected audit record, or the
+        grant's subject and jti. A receiving gateway's policy reads it as
+        input.identity_binding.caller.workload_grant. Only a token this gateway's
+        own resource server verified produces it, a caller cannot supply it, and
+        the grant and token themselves never leave the gateway. It needs no new
+        credential context. The Surface Builder's Workload Binding offers it on
+        the Managed Agent only.
+  changed: []
+  fixed: []
+  removed: []
+  security: []
+  breaking: []

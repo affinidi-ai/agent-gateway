@@ -11,7 +11,8 @@
  *     "enabled": true,
  *     "caller_source": "transit_token" | "authorization_bearer_jwt" | "did",
  *     "caller_context_fields": ["sub", "email"],   // omitted when empty
- *     "chain_caller_credentials": false             // omitted when false
+ *     "chain_caller_credentials": false,            // omitted when false
+ *     "provenance": "commitment"                    // Target leg only, omitted when off
  *   }
  *
  * The legacy `agent_fields` / `user_fields` shape is intentionally NOT produced
@@ -19,6 +20,29 @@
  */
 
 export type WorkloadBindingCallerSource = 'transit_token' | 'authorization_bearer_jwt' | 'did';
+
+/**
+ * How much the Target's presentation says about the Workload Authorization Grant behind a
+ * caller holding a token the MCP issuer issued for one; each level adds to the one before.
+ */
+export type WorkloadBindingProvenance = 'method' | 'platform' | 'commitment' | 'full';
+
+export const WORKLOAD_BINDING_PROVENANCE_LEVELS: readonly WorkloadBindingProvenance[] = [
+  'method',
+  'platform',
+  'commitment',
+  'full',
+];
+
+/** Which leg a binding is on: only the Target's carries `provenance`. */
+export type WorkloadBindingLeg = 'target' | 'transit_point';
+
+/** The caller field the gateway writes a grant's provenance under; no caller claim may use it. */
+const WORKLOAD_GRANT_PROVENANCE_FIELD = '@workload_grant';
+
+export function isProvenanceLevel(value: unknown): value is WorkloadBindingProvenance {
+  return WORKLOAD_BINDING_PROVENANCE_LEVELS.includes(value as WorkloadBindingProvenance);
+}
 
 /** Panel/form state for a Transit Point's Workload Binding. */
 export interface WorkloadBindingFormConfig {
@@ -28,6 +52,11 @@ export interface WorkloadBindingFormConfig {
   caller_context_fields: string[];
   /** Chain a caller-supplied VC/VP into the binding VP. */
   chain_caller_credentials: boolean;
+  /**
+   * The Target leg's provenance level, absent or empty when off. Kept as stored, so a value
+   * the dashboard does not know is shown and refused rather than dropped.
+   */
+  provenance?: string;
 }
 
 /** Wire shape written to `transit.points[*].workload_binding`. */
@@ -36,6 +65,7 @@ export interface WorkloadBindingApi {
   caller_source: WorkloadBindingCallerSource;
   caller_context_fields?: string[];
   chain_caller_credentials?: boolean;
+  provenance?: WorkloadBindingProvenance;
 }
 
 const CALLER_SOURCES: WorkloadBindingCallerSource[] = [
@@ -73,6 +103,8 @@ export function workloadBindingApiToForm(api: unknown): WorkloadBindingFormConfi
     caller_source: normalizeCallerSource(raw.caller_source),
     caller_context_fields: fields,
     chain_caller_credentials: raw.chain_caller_credentials === true,
+    // Always set, so a canvas copy of an earlier value never fills it in.
+    provenance: typeof raw.provenance === 'string' ? raw.provenance : undefined,
   };
 }
 
@@ -81,9 +113,11 @@ export function workloadBindingApiToForm(api: unknown): WorkloadBindingFormConfi
  * is disabled so the owning Transit Point omits `workload_binding` entirely.
  * `caller_context_fields` is omitted when empty and `chain_caller_credentials`
  * when false, matching the backend's `skip_serializing_if` wire shape.
+ * `provenance` is written for the Target leg only, which the gateway requires.
  */
 export function workloadBindingFormToApi(
-  config: WorkloadBindingFormConfig | null | undefined
+  config: WorkloadBindingFormConfig | null | undefined,
+  leg: WorkloadBindingLeg = 'transit_point'
 ): WorkloadBindingApi | undefined {
   if (!config || !config.enabled) {
     return undefined;
@@ -99,6 +133,9 @@ export function workloadBindingFormToApi(
   if (config.chain_caller_credentials) {
     api.chain_caller_credentials = true;
   }
+  if (leg === 'target' && isProvenanceLevel(config.provenance)) {
+    api.provenance = config.provenance;
+  }
   return api;
 }
 
@@ -113,14 +150,22 @@ const MAX_CALLER_FIELD_LENGTH = 128;
 /**
  * Validate the caller allowlist, mirroring the backend
  * `WorkloadBindingConfig::validate`: reject blank, duplicate and over-long
- * entries, whitespace around a path segment, and claim paths with an empty
- * segment (`a..b`, `.a`, `a.`). Entries are checked trimmed, as Save sends them.
+ * entries, whitespace around a path segment, claim paths with an empty
+ * segment (`a..b`, `.a`, `a.`) and the field reserved for a grant's
+ * provenance. Entries are checked trimmed, as Save sends them. A provenance
+ * other than off must be one of the four levels the gateway reads.
  */
 export function validateWorkloadBinding(
   config: WorkloadBindingFormConfig | null | undefined
 ): WorkloadBindingValidationError[] {
   if (!config) return [];
   const errors: WorkloadBindingValidationError[] = [];
+  if (config.provenance && !isProvenanceLevel(config.provenance)) {
+    errors.push({
+      field: 'provenance',
+      message: 'Provenance must be Method, Platform, Commitment or Full',
+    });
+  }
   const seen = new Set<string>();
   for (const raw of config.caller_context_fields) {
     const name = raw.trim();
@@ -151,6 +196,13 @@ export function validateWorkloadBinding(
       errors.push({
         field: 'caller_context_fields',
         message: `Caller field '${name}' has an empty path segment`,
+      });
+      continue;
+    }
+    if (name === WORKLOAD_GRANT_PROVENANCE_FIELD) {
+      errors.push({
+        field: 'caller_context_fields',
+        message: `Caller field '${name}' is reserved for the gateway's provenance`,
       });
       continue;
     }

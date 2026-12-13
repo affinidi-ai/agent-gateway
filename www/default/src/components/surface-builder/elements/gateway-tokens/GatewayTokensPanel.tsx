@@ -16,6 +16,7 @@ import {
 import { readGatewayTokens } from './config';
 import { matchTokenSources } from './tokenSources';
 import { noTokenSource, useTokenSources, type SourceLoad } from './useTokenSources';
+import WorkloadAgentRecorderSection from './WorkloadAgentRecorderSection';
 
 const TEST_ID = 'gateway-tokens';
 const STS_CLIENTS_PATH = '/credentials?tab=sts-clients';
@@ -128,9 +129,10 @@ function sourceRow(
  * The Gateway Tokens panel: what the element means for STS clients and WAG
  * agents, whether the gateway has an MCP issuer and who can get a token for
  * this resource, each with a way to fix it, then the resource URL, which
- * starts as the Entry point URL, and the scopes every token must carry. A
- * variant view shows the surface's setting read-only, since a variant takes
- * tokens for its own resource, the surface resource with `$<alias>`.
+ * starts as the Entry point URL, the scopes every token must carry, and
+ * whether each new WAG agent is recorded in a trust registry. A variant view
+ * shows the surface's setting read-only, since a variant takes tokens for its
+ * own resource, the surface resource with `$<alias>`.
  */
 const GatewayTokensPanel: React.FC<ConfigPanelProps> = ({
   config,
@@ -138,6 +140,7 @@ const GatewayTokensPanel: React.FC<ConfigPanelProps> = ({
   allNodes,
   hasAttemptedSave,
   replaceCommit,
+  openFullscreenEditor,
 }) => {
   const meta = useOptionalSurfaceMeta();
   const { resource, scopes } = readGatewayTokens(config);
@@ -336,6 +339,14 @@ const GatewayTokensPanel: React.FC<ConfigPanelProps> = ({
         problemOf={scopeProblem}
         errors={scopeError ? [scopeError] : []}
         onChange={next => updateFields({ scopes: next })}
+      />
+      <WorkloadAgentRecorderSection
+        config={config}
+        allNodes={allNodes}
+        locked={locked}
+        inVariant={!!alias}
+        updateFields={updateFields}
+        openFullscreenEditor={openFullscreenEditor}
       />
     </div>
   );

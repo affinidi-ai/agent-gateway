@@ -602,6 +602,10 @@ pub struct ChannelRoutingConfigResponse {
     /// started with it, or `null` while it has none, when an MCP Access Point
     /// that takes its tokens (`mcp_http.authorization`) answers `503`.
     pub mcp_issuer: Option<String>,
+    /// Whether `AG_IDENTITY_HASH_PEPPER` holds a persistent pepper, so a DID derived from a
+    /// caller's credential (`from_jwt_claim`, `from_api_key`, `from_mtls`) stays the same across
+    /// restarts. A workload agent recorder needs it.
+    pub stable_caller_dids: bool,
 }
 
 /// The prefixes the gateway serves, for the Surface Prefix dropdown: one that
@@ -676,6 +680,7 @@ pub async fn get_surface_routing_config(
             .mcp_issuer
             .as_ref()
             .map(|profile| profile.issuer.clone()),
+        stable_caller_dids: crate::identity::credential_identity::pepper_is_configured(),
     };
 
     Ok(Json(config))

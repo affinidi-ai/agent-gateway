@@ -953,6 +953,23 @@ describe('syncAccessPointIdentifiers', () => {
     }
   });
 
+  it('mirrors the workload agent recorder into every snapshot, and clears it once removed', () => {
+    const recorder = { entries: [{ trust_registry_id: 'tr-1' }] };
+    const snapshots = {
+      __base__: { access_point: { route: '/r' } },
+      v2: { access_point: { route: '/r', rate_limit: { rpm: 9 } } },
+    };
+    const on = syncAccessPointIdentifiers(snapshots, {
+      access_point: { route: '/r', workload_agent_recorder: recorder },
+    });
+    expect(on.v2.access_point.workload_agent_recorder).toEqual(recorder);
+    expect(on.v2.access_point.rate_limit).toEqual({ rpm: 9 });
+    const off = syncAccessPointIdentifiers(on, { access_point: { route: '/r' } });
+    for (const id of ['__base__', 'v2'] as const) {
+      expect('workload_agent_recorder' in off[id].access_point).toBe(false);
+    }
+  });
+
   it('mirrors a closed public from the source into every snapshot', () => {
     const source = { access_point: { route: '/r', public: false } };
     const snapshots = { __base__: { access_point: { route: '/r', public: true } } };

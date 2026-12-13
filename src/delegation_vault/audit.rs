@@ -238,6 +238,11 @@ pub struct DelegationAuditEvent {
     /// this record to the exact signed VP that was injected for the request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vp_fingerprint: Option<String>,
+    /// What opens the provenance commitment the injected VP carries: the salt and the Workload
+    /// Authorization Grant's `issuer`, `subject` and `jti` it commits to. Only on a `vp_injected`
+    /// record whose Workload Binding disclosed a `commitment`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance_opening: Option<serde_json::Value>,
     /// Request trace ID — correlates all audit events for the same request
     /// (policy decisions, VP injection, credential delegation)
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -684,6 +689,26 @@ pub struct SigningChangeRefusalDetails {
     pub chain: Option<crate::audit::security_chain::ChainLink>,
 }
 
+/// A Workload Authorization Grant the MCP issuer redeemed: the grant, named by its issuer,
+/// subject, `jti`, expiry and fingerprint, and the access token issued for it. Never the grant
+/// or the token itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct WorkloadGrantRedemptionDetails {
+    pub workload_issuer_id: String,
+    pub grant_issuer: String,
+    pub grant_subject: String,
+    pub grant_jti: String,
+    pub grant_expires_at: u64,
+    /// `sha256:` and the hex SHA-256 of the compact grant.
+    pub grant_fingerprint: String,
+    pub resource: String,
+    pub token_subject: String,
+    pub token_jti: String,
+    pub token_expires_at: u64,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+}
+
 /// A dashboard user starting or stopping a policy input capture on a surface, named by the
 /// record's `surface_id`. A stop says why it ended.
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
@@ -1008,6 +1033,8 @@ pub enum DelegationAuditAction {
     PolicyInputCaptureStarted(Box<PolicyInputCaptureDetails>),
     /// A dashboard user's policy input capture on a surface ended.
     PolicyInputCaptureStopped(Box<PolicyInputCaptureDetails>),
+    /// The MCP issuer redeemed a Workload Authorization Grant for an access token.
+    WorkloadGrantRedeemed(Box<WorkloadGrantRedemptionDetails>),
 }
 
 #[derive(Debug, Deserialize)]
@@ -1081,6 +1108,7 @@ impl DelegationAuditAction {
                 | Self::SigningChangeRefused(_)
                 | Self::PolicyInputCaptureStarted(_)
                 | Self::PolicyInputCaptureStopped(_)
+                | Self::WorkloadGrantRedeemed(_)
         )
     }
 }
@@ -1508,6 +1536,7 @@ pub fn audit_event(
         mcp_tool_name: None,
         vp_jwt: None,
         vp_fingerprint: None,
+        provenance_opening: None,
         trace_id: None,
         request_id: None,
         span_id: None,
@@ -2036,6 +2065,7 @@ pub fn action_category(action: &DelegationAuditAction) -> &'static str {
         DelegationAuditAction::SigningChangeRefused(_) => "signing_change_refused",
         DelegationAuditAction::PolicyInputCaptureStarted(_) => "policy_input_capture_started",
         DelegationAuditAction::PolicyInputCaptureStopped(_) => "policy_input_capture_stopped",
+        DelegationAuditAction::WorkloadGrantRedeemed(_) => "workload_grant_redeemed",
     }
 }
 
@@ -2768,6 +2798,7 @@ pub fn audit_policy_decision(
         mcp_tool_name: None,
         vp_jwt: None,
         vp_fingerprint: None,
+        provenance_opening: None,
         trace_id: trace_id.map(str::to_string),
         request_id: None,
         span_id: None,
@@ -2825,6 +2856,7 @@ pub fn audit_trust_check(
         mcp_tool_name: None,
         vp_jwt: None,
         vp_fingerprint: None,
+        provenance_opening: None,
         trace_id: trace_id.map(str::to_string),
         request_id: None,
         span_id: None,
@@ -2875,6 +2907,7 @@ pub fn audit_trace_terminated(
         mcp_tool_name: None,
         vp_jwt: None,
         vp_fingerprint: None,
+        provenance_opening: None,
         trace_id: Some(own_trace_id.to_string()),
         request_id: None,
         span_id: None,
@@ -3906,6 +3939,7 @@ mod tests {
             mcp_tool_name: None,
             vp_jwt: None,
             vp_fingerprint: None,
+            provenance_opening: None,
             trace_id: Some("own-123".to_string()),
             request_id: None,
             span_id: None,
@@ -4537,6 +4571,7 @@ mod tests {
                 mcp_tool_name: None,
                 vp_jwt: Some(vp),
                 vp_fingerprint: None,
+                provenance_opening: None,
                 trace_id: Some("trace-1".to_string()),
                 request_id: None,
                 span_id: None,
@@ -4585,6 +4620,7 @@ mod tests {
                 mcp_tool_name: None,
                 vp_jwt: None,
                 vp_fingerprint: None,
+                provenance_opening: None,
                 trace_id: Some("trace-1".to_string()),
                 request_id: None,
                 span_id: None,
@@ -4859,6 +4895,7 @@ mod tests {
                 user_hash: Some("hash-1".to_string()),
                 assurance: "gateway_attested".to_string(),
                 identity_source: Some("jwt_bearer".to_string()),
+                workload_grant: None,
             }),
             delegated: true,
             target: None,

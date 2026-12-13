@@ -895,6 +895,33 @@ describe('eventNarrative', () => {
     });
   });
 
+  describe('workload grant redemptions', () => {
+    it('names the agent, its platform, the resource, the grant and the token', () => {
+      const entry = at({
+        workload_grant_redeemed: {
+          workload_issuer_id: 'wi-1',
+          grant_issuer: 'https://identity.platform.example/agents',
+          grant_subject: 'agent-7',
+          grant_jti: 'grant-1',
+          grant_expires_at: 1800000045,
+          grant_fingerprint: 'sha256:ab',
+          resource: 'https://gateway.example/mcp/news',
+          token_subject: 'urn:affinidi:mcp:subject:cd',
+          token_jti: 'token-1',
+          token_expires_at: 1800000300,
+          scopes: ['tools:read'],
+        },
+      } as AuditEntry['event']);
+      const n = describeEntry(entry);
+      expect(eventTone(entry)).toBe('allow');
+      expect(n.title).toBe('Workload grant redeemed');
+      expect(n.summary).toBe(
+        'Agent agent-7 of https://identity.platform.example/agents got an access token for https://gateway.example/mcp/news.'
+      );
+      expect(n.detail).toBe('Grant grant-1 was used up; token token-1 was issued for it.');
+    });
+  });
+
   describe('secret force deletes', () => {
     const forced = (body: Record<string, unknown>) =>
       at({

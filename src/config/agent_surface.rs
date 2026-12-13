@@ -497,6 +497,14 @@ pub struct AccessPoint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_recorder: Option<crate::config::types::TrustRecorderConfig>,
 
+    /// Records each new agent a Workload Authorization Grant brings to this Access Point in
+    /// these trust registries, when the MCP issuer issues the agent's token: the DID the
+    /// Access Point's `from_jwt_claim` inbound identity gives the agent. Needs
+    /// `mcp_http.authorization`, a `from_jwt_claim` inbound identity and a configured identity
+    /// hash pepper. Variants use the base surface's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_agent_recorder: Option<crate::config::types::TrustRecorderConfig>,
+
     /// Whether to publish this surface to the Gateway's DID document.
     #[serde(default)]
     pub publish_to_did_document: bool,
@@ -3821,6 +3829,42 @@ fn trust_recorder_entries_over_cap(recorder: Option<&crate::config::types::Trust
         .filter(|got| *got > crate::config::types::TRUST_RECORDER_ENTRIES_MAX)
 }
 
+impl AgentSurface {
+    /// Why the Access Point's workload agent recorder cannot record anything, or `None` when it
+    /// can or has no entries. `pepper_configured` is whether `AG_IDENTITY_HASH_PEPPER` holds a
+    /// persistent pepper.
+    pub fn workload_agent_recorder_problem(
+        &self,
+        pepper_configured: bool,
+    ) -> Option<&'static str> {
+        self.access_point
+            .workload_agent_recorder
+            .as_ref()
+            .filter(|recorder| !recorder.entries.is_empty())?;
+        if self
+            .mcp_http
+            .as_ref()
+            .and_then(|http| http.authorization.as_ref())
+            .is_none()
+        {
+            return Some(
+                "access_point.workload_agent_recorder records the agents a Workload Authorization Grant brings; it needs mcp_http.authorization",
+            );
+        }
+        if !matches!(self.inbound_identity(), Some(crate::source_auth::ManagedIdentityConfig::FromJwtClaim { .. })) {
+            return Some(
+                "access_point.workload_agent_recorder records the DID a from_jwt_claim inbound identity gives each agent; set identity_slots.inbound to from_jwt_claim",
+            );
+        }
+        if !pepper_configured {
+            return Some(
+                "access_point.workload_agent_recorder needs AG_IDENTITY_HASH_PEPPER: without it each agent's DID changes when the gateway restarts, leaving records for DIDs no longer in use",
+            );
+        }
+        None
+    }
+}
+
 impl AccessPoint {
     /// Validate caller-leg trust_check_list and header metadata mapping invariants.
     pub fn validate(&self) -> Result<(), TrustCheckValidationError> {
@@ -3830,11 +3874,13 @@ impl AccessPoint {
                 .validate(&self.protocol)
                 .map_err(|source| TrustCheckValidationError::HeaderMetadataMappingInvalid { source })?;
         }
-        if let Some(got) = trust_recorder_entries_over_cap(self.trust_recorder.as_ref()) {
-            return Err(TrustCheckValidationError::TrustRecorderTooManyEntries {
-                got,
-                max: crate::config::types::TRUST_RECORDER_ENTRIES_MAX,
-            });
+        for recorder in [&self.trust_recorder, &self.workload_agent_recorder] {
+            if let Some(got) = trust_recorder_entries_over_cap(recorder.as_ref()) {
+                return Err(TrustCheckValidationError::TrustRecorderTooManyEntries {
+                    got,
+                    max: crate::config::types::TRUST_RECORDER_ENTRIES_MAX,
+                });
+            }
         }
         Ok(())
     }
@@ -4819,6 +4865,10 @@ pub enum WorkloadBindingSurfaceError {
         "primary target: Workload Binding is enabled but the surface has no managed identity source to sign the VP"
     )]
     TargetMissingManagedIdentity,
+    /// A Transit Point's Workload Binding sets `provenance`, which describes the Access Point's
+    /// caller and so is offered on the primary target only.
+    #[error("transit point '{alias}': provenance is offered on the primary target's Workload Binding only")]
+    ProvenanceOnTransitPoint { alias: String },
     /// A resolved variant produced an invalid Workload Binding configuration.
     #[error("variant '{alias}': {source}")]
     VariantInvalid {
@@ -4895,6 +4945,9 @@ impl AgentSurface {
             }
             if wb.enabled && !surface.has_managed_identity_source(tp) {
                 return Err(WorkloadBindingSurfaceError::MissingManagedIdentity { alias: tp.alias.clone() });
+            }
+            if wb.provenance.is_some() {
+                return Err(WorkloadBindingSurfaceError::ProvenanceOnTransitPoint { alias: tp.alias.clone() });
             }
         }
         Ok(())
@@ -5227,6 +5280,39 @@ mod tests {
         .unwrap();
 
         assert!(surface.rejects_failed_caller_authentication());
+    }
+
+    #[test]
+    fn a_workload_agent_recorder_needs_gateway_tokens_a_from_jwt_claim_identity_and_a_pepper() {
+        let recorder = serde_json::json!({"workload_agent_recorder": {"entries": [
+            {"trust_registry_id": "tr-1", "issuer_did": "did:web:i.example", "authority_did": "did:web:a.example"}
+        ]}});
+        let mut stored = surface_with_access_point(recorder);
+        stored["access_point"]["protocol"] = serde_json::json!("mcp");
+        let parse =
+            |stored: &serde_json::Value| -> super::AgentSurface { serde_json::from_value(stored.clone()).unwrap() };
+
+        let problem = parse(&stored).workload_agent_recorder_problem(true);
+        assert!(problem.is_some_and(|p| p.contains("mcp_http.authorization")), "{problem:?}");
+
+        stored["mcp_http"] =
+            serde_json::json!({"authorization": {"resource": "http://localhost:8080/agent", "scopes": []}});
+        let problem = parse(&stored).workload_agent_recorder_problem(true);
+        assert!(problem.is_some_and(|p| p.contains("from_jwt_claim")), "{problem:?}");
+
+        stored["identity_slots"] = serde_json::json!({"inbound": {
+            "type": "from_jwt_claim", "claim": "sub", "namespace_claims": []
+        }});
+        let problem = parse(&stored).workload_agent_recorder_problem(false);
+        assert!(problem.is_some_and(|p| p.contains("AG_IDENTITY_HASH_PEPPER")), "{problem:?}");
+        assert_eq!(parse(&stored).workload_agent_recorder_problem(true), None);
+
+        stored["access_point"]["workload_agent_recorder"] = serde_json::json!({"entries": []});
+        stored
+            .as_object_mut()
+            .unwrap()
+            .remove("mcp_http");
+        assert_eq!(parse(&stored).workload_agent_recorder_problem(false), None, "no entries, nothing to check");
     }
 
     #[test]
@@ -7287,6 +7373,7 @@ mod tests {
                 trust_check_list: Vec::new(),
                 header_metadata_mapping: None,
                 trust_recorder: None,
+                workload_agent_recorder: None,
                 publish_to_did_document: false,
                 supported_extensions: vec![],
                 primary_extension: None,
@@ -7370,6 +7457,7 @@ mod tests {
                 trust_check_list: Vec::new(),
                 header_metadata_mapping: None,
                 trust_recorder: None,
+                workload_agent_recorder: None,
                 publish_to_did_document: false,
                 supported_extensions: vec![],
                 primary_extension: None,

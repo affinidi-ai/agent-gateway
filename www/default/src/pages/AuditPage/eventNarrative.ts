@@ -22,6 +22,7 @@ import {
   traceTerminated,
   transitRequestForwarded,
   trustCheck,
+  workloadGrantRedemption,
 } from './auditHelpers';
 import type {
   AuditEntry,
@@ -68,6 +69,7 @@ const ALLOW_EVENTS = new Set([
   'token_injected',
   'token_refreshed',
   'consent_granted',
+  'workload_grant_redeemed',
 ]);
 
 /** Human-readable clause explaining why a trust check failed, keyed by TRQP error code. */
@@ -422,6 +424,16 @@ export function describeEntry(entry: AuditEntry, userName?: UserNameResolver): E
 
   const authChange = targetAuthChange(entry);
   if (authChange) return describeTargetAuthChange(authChange, surface, userName);
+
+  const redemption = workloadGrantRedemption(entry);
+  if (redemption) {
+    return {
+      title: 'Workload grant redeemed',
+      tone,
+      summary: `Agent ${redemption.grant_subject} of ${redemption.grant_issuer} got an access token for ${redemption.resource}.`,
+      detail: `Grant ${redemption.grant_jti} was used up; token ${redemption.token_jti} was issued for it.`,
+    };
+  }
 
   const forced = secretForceDelete(entry);
   if (forced) {

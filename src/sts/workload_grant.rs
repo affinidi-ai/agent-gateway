@@ -536,7 +536,7 @@ pub(crate) async fn handle_workload_grant(
             jti: &jti,
         });
     token_claims[WORKLOAD_ISSUER_ID_CLAIM] = json!(registration.id);
-    token_claims[WORKLOAD_CLAIM] = json!({ "iss": agent.issuer, "sub": agent.subject });
+    token_claims[WORKLOAD_CLAIM] = json!({ "iss": agent.issuer, "sub": agent.subject, "jti": agent.jti });
     let token = state
         .signer
         .sign_mcp_access_token(&token_claims)
@@ -556,6 +556,24 @@ pub(crate) async fn handle_workload_grant(
     if !unique {
         return Err(StsError::InvalidGrant("the grant has already been redeemed".into()));
     }
+    crate::audit::workload_grant_redemptions::record(
+        crate::delegation_vault::audit::WorkloadGrantRedemptionDetails {
+            workload_issuer_id: registration.id.clone(),
+            grant_issuer: agent.issuer.clone(),
+            grant_subject: agent.subject.clone(),
+            grant_jti: agent.jti.clone(),
+            grant_expires_at: agent.expires_at,
+            grant_fingerprint: crate::delegation_vault::audit::vp_fingerprint(grant),
+            resource: resource.clone(),
+            token_subject: subject.clone(),
+            token_jti: jti.clone(),
+            token_expires_at: now.saturating_add(ttl),
+            scopes: scopes.clone(),
+        },
+        registration.tenant_id.clone(),
+        state.signer.clone(),
+    );
+    crate::sts::workload_agent_recorder::record_new_agent(&resource, &token_claims);
     tracing::info!(
         target: "sts_audit",
         grant = WORKLOAD_GRANT_POLICY_LABEL,
@@ -1007,7 +1025,7 @@ mod tests {
         assert_eq!(token["aud"], RESOURCE);
         assert_eq!(token["scope"], "tools:read");
         assert_eq!(token[WORKLOAD_ISSUER_ID_CLAIM], "wi-1");
-        assert_eq!(token[WORKLOAD_CLAIM], json!({ "iss": GRANT_ISSUER, "sub": grant["sub"] }));
+        assert_eq!(token[WORKLOAD_CLAIM], json!({ "iss": GRANT_ISSUER, "sub": grant["sub"], "jti": grant["jti"] }));
         assert!(
             token["sub"]
                 .as_str()

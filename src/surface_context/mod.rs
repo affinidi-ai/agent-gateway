@@ -847,6 +847,11 @@ pub struct CallerBindingContext {
     /// `jwt_bearer`), when recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub identity_source: Option<String>,
+    /// How a Workload Authorization Grant established the caller's identity, when the producing
+    /// gateway disclosed it: the value it carried under
+    /// [`crate::config::types::WORKLOAD_GRANT_PROVENANCE_FIELD`] in `fields`, moved here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workload_grant: Option<serde_json::Value>,
 }
 
 impl IdentityBindingContext {
@@ -868,25 +873,30 @@ impl IdentityBindingContext {
             let caller = wb
                 .get("caller")
                 .and_then(|c| c.as_object())
-                .map(|c| CallerBindingContext {
-                    fields: c
+                .map(|c| {
+                    let mut fields = c
                         .get("fields")
                         .and_then(|f| f.as_object())
                         .cloned()
-                        .unwrap_or_default(),
-                    user_hash: c
-                        .get("user_hash")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string),
-                    assurance: c
-                        .get("assurance")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("gateway_attested")
-                        .to_string(),
-                    identity_source: c
-                        .get("identity_source")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string),
+                        .unwrap_or_default();
+                    let workload_grant = fields.remove(crate::config::types::WORKLOAD_GRANT_PROVENANCE_FIELD);
+                    CallerBindingContext {
+                        fields,
+                        user_hash: c
+                            .get("user_hash")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
+                        assurance: c
+                            .get("assurance")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("gateway_attested")
+                            .to_string(),
+                        identity_source: c
+                            .get("identity_source")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
+                        workload_grant,
+                    }
                 });
             let delegated = wb
                 .get("delegated")
@@ -973,6 +983,34 @@ impl Serialize for IdentityBindingContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_disclosed_workload_grant_is_moved_out_of_the_caller_fields() {
+        let mut identity_fields = HashMap::new();
+        identity_fields.insert(
+            "workloadBinding".to_string(),
+            serde_json::json!({"caller": {
+                "fields": {
+                    "team": "ops",
+                    crate::config::types::WORKLOAD_GRANT_PROVENANCE_FIELD: {"method": "workload_authorization_grant", "platform": "https://p.example"}
+                },
+                "assurance": "gateway_attested", "identity_source": "jwt_bearer"
+            }, "delegated": true}),
+        );
+        let binding = IdentityBindingContext::from_verified_parts(
+            "did:example:agent".into(),
+            "did:example:gw".into(),
+            identity_fields,
+            Vec::new(),
+            true,
+        );
+        let input = serde_json::to_value(&binding).unwrap();
+        assert_eq!(input["caller"]["fields"], serde_json::json!({"team": "ops"}));
+        assert_eq!(
+            input["caller"]["workload_grant"],
+            serde_json::json!({"method": "workload_authorization_grant", "platform": "https://p.example"})
+        );
+    }
     use axum::http::HeaderMap;
 
     #[test]

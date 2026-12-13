@@ -95,6 +95,8 @@ export const accessPointDefinition: NodeDefinition = {
     // node — strip it here so a legacy access-point slice carrying the
     // field never seeds it onto the access-point panel's state.
     delete c.trust_check_list;
+    // Owned by the Gateway Tokens element, which writes it beside `mcp_http.authorization`.
+    delete c.workload_agent_recorder;
     if (slice?.identity_resolution && typeof slice.identity_resolution === 'object') {
       const ir = slice.identity_resolution;
       c.identity_resolution = ir.strategy ?? 'from_payload';

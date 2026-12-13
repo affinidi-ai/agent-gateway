@@ -643,7 +643,8 @@ mod tests {
             | DelegationAuditAction::TrustAgentChangeRefused(_)
             | DelegationAuditAction::SigningChangeRefused(_)
             | DelegationAuditAction::PolicyInputCaptureStarted(_)
-            | DelegationAuditAction::PolicyInputCaptureStopped(_) => {}
+            | DelegationAuditAction::PolicyInputCaptureStopped(_)
+            | DelegationAuditAction::WorkloadGrantRedeemed(_) => {}
         }
     }
 
@@ -833,6 +834,21 @@ mod tests {
                 actor: Actor::user("u-1"),
                 reason: Some(PolicyInputCaptureStop::Stopped),
             })),
+            DelegationAuditAction::WorkloadGrantRedeemed(Box::new(
+                crate::delegation_vault::audit::WorkloadGrantRedemptionDetails {
+                    workload_issuer_id: "wi-1".to_string(),
+                    grant_issuer: "https://platform.example".to_string(),
+                    grant_subject: "agent-1".to_string(),
+                    grant_jti: "grant-1".to_string(),
+                    grant_expires_at: 1_800_000_045,
+                    grant_fingerprint: "sha256:00".to_string(),
+                    resource: "https://gateway.example/mcp/news".to_string(),
+                    token_subject: "urn:affinidi:mcp:subject:00".to_string(),
+                    token_jti: "token-1".to_string(),
+                    token_expires_at: 1_800_000_300,
+                    scopes: vec!["tools:read".to_string()],
+                },
+            )),
         ]
     }
 

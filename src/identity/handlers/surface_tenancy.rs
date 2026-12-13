@@ -2057,10 +2057,16 @@ fn collect_effective_surface_references(
     {
         push_reference(references, ResourceKind::TrustRegistries, &trust_check.trust_registry_id);
     }
-    if let Some(trust_recorder) = surface
-        .access_point
-        .trust_recorder
-        .as_ref()
+    for trust_recorder in [
+        &surface
+            .access_point
+            .trust_recorder,
+        &surface
+            .access_point
+            .workload_agent_recorder,
+    ]
+    .into_iter()
+    .flatten()
     {
         for entry in &trust_recorder.entries {
             push_reference(references, ResourceKind::TrustRegistries, &entry.trust_registry_id);

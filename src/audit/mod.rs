@@ -33,3 +33,4 @@ pub mod security_chain;
 pub mod sources;
 pub mod target_auth_changes;
 pub mod trust_agent_changes;
+pub mod workload_grant_redemptions;

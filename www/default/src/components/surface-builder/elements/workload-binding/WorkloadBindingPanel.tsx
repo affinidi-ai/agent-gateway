@@ -1,7 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import { Badge, Button, Form } from 'react-bootstrap';
 import type { ConfigPanelProps } from '../types';
-import type { WorkloadBindingCallerSource, WorkloadBindingFormConfig } from './config';
+import {
+  isProvenanceLevel,
+  type WorkloadBindingCallerSource,
+  type WorkloadBindingFormConfig,
+  type WorkloadBindingProvenance,
+} from './config';
 import FieldHelp from '../../../shared/FieldHelp';
 
 /** Common OIDC/JWT caller claims offered as one-click additions. */
@@ -13,11 +18,47 @@ const CALLER_SOURCE_OPTIONS: Array<{ value: WorkloadBindingCallerSource; label: 
   { value: 'did', label: 'DID authentication' },
 ];
 
+/** Each provenance level, `''` being off, with what the receiving side learns from it. */
+const PROVENANCE_OPTIONS: Array<{
+  value: WorkloadBindingProvenance | '';
+  label: string;
+  learns: string;
+}> = [
+  {
+    value: '',
+    label: 'Off',
+    learns: 'The Target learns nothing about how the caller was identified.',
+  },
+  {
+    value: 'method',
+    label: 'Method',
+    learns:
+      'That a platform-signed workload grant, verified by this gateway, identified the caller, and when. No identifiers.',
+  },
+  {
+    value: 'platform',
+    label: 'Platform',
+    learns: 'Also the agent platform that issued the grant.',
+  },
+  {
+    value: 'commitment',
+    label: 'Commitment',
+    learns:
+      "Also a salted commitment to the grant's issuer, subject and ID, so this gateway can later prove which grant it was without disclosing it now.",
+  },
+  {
+    value: 'full',
+    label: 'Full',
+    learns: "Also the grant's issuer, subject and ID themselves.",
+  },
+];
+
 /**
- * Config panel for the per-Transit-Point Workload Binding element.
+ * Config panel for the Workload Binding element.
  *
  * Edits the new Transit-Point-scoped shape only (`enabled`,
- * `caller_source`, `caller_context_fields`, `chain_caller_credentials`).
+ * `caller_source`, `caller_context_fields`, `chain_caller_credentials`), and
+ * on the Target leg `provenance`.
  * The legacy `agent_fields` / `user_fields` editor has been removed with
  * Credential Delegation's Workload Binding split. Serialization +
  * validation live in `./config`.
@@ -38,6 +79,7 @@ const WorkloadBindingPanel: React.FC<ConfigPanelProps> = ({
   const callerFields: string[] = Array.isArray(cfg?.caller_context_fields)
     ? cfg.caller_context_fields
     : [];
+  const provenance = typeof cfg?.provenance === 'string' ? cfg.provenance : '';
   const [draft, setDraft] = useState('');
 
   // Force the bearer-JWT source on the target leg (the backend ignores
@@ -263,6 +305,67 @@ const WorkloadBindingPanel: React.FC<ConfigPanelProps> = ({
               onChange={e => updateField('chain_caller_credentials', e.target.checked)}
             />
           </div>
+
+          {isTargetLeg && (
+            <div className="config-section">
+              <label
+                htmlFor="workload-binding-provenance-select"
+                className="d-flex align-items-center gap-1"
+              >
+                Provenance
+                <FieldHelp
+                  testId="field-help-workload-binding-provenance"
+                  ariaLabel="About Provenance"
+                >
+                  <p>
+                    For a caller holding a token this gateway&apos;s MCP issuer issued for a
+                    Workload Authorization Grant, the presentation sent to the Target, a peer
+                    gateway over Fabric included, says how that caller&apos;s identity was
+                    established. Nothing is added for any other caller.
+                  </p>
+                  <ul className="mb-0 ps-3">
+                    {PROVENANCE_OPTIONS.map(option => (
+                      <li key={option.label}>
+                        <strong>{option.label}</strong>: {option.learns}
+                      </li>
+                    ))}
+                  </ul>
+                </FieldHelp>
+              </label>
+              <Form.Select
+                id="workload-binding-provenance-select"
+                size="sm"
+                data-testid="workload-binding-provenance-select"
+                value={provenance}
+                isInvalid={!!errorByField?.provenance}
+                onChange={e => updateField('provenance', e.target.value || undefined)}
+              >
+                {PROVENANCE_OPTIONS.map(option => (
+                  <option key={option.label} value={option.value}>
+                    {option.label}
+                  </option>
+                ))}
+                {provenance && !isProvenanceLevel(provenance) && (
+                  <option value={provenance} disabled>
+                    {provenance} (not supported)
+                  </option>
+                )}
+              </Form.Select>
+              <Form.Text
+                className="text-muted"
+                style={{ fontSize: '10px' }}
+                data-testid="workload-binding-provenance-description"
+              >
+                {PROVENANCE_OPTIONS.find(option => option.value === provenance)?.learns ??
+                  'This gateway does not know this value: pick another.'}
+              </Form.Text>
+              {errorByField?.provenance && (
+                <div className="text-danger mt-1" style={{ fontSize: '10px' }}>
+                  {errorByField.provenance}
+                </div>
+              )}
+            </div>
+          )}
         </>
       )}
     </>

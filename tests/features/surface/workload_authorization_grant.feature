@@ -138,3 +138,49 @@ Feature: Workload Authorization Grants at the MCP issuer
     Given the surface derives the inbound identity from a JWT claim
     When the operator saves the surface with the description "WAG agents get a DID each"
     Then the admin API response status is 200
+
+  Scenario: A redeemed grant is recorded in the VP Audit Log, attested by the gateway
+    Given the VP Audit Log keeps every audit event
+    And the operator registers workload issuer "platform" for the MCP Access Point with scope "read"
+    And agent "triage" of workload issuer "platform" holds a workload authorization grant
+    When agent "triage" presents its workload authorization grant for the MCP Access Point
+    Then the response status is 200
+    And the VP Audit Log records the redemption of agent "triage"'s grant from workload issuer "platform"
+
+  Scenario: The Target is told which platform vouched for a WAG agent and nothing about the agent
+    Given the surface derives the inbound identity from a JWT claim
+    And the Managed Agent's Workload Binding discloses "platform" provenance
+    And the operator registers workload issuer "platform" for the MCP Access Point with scope "read"
+    And agent "triage" of workload issuer "platform" holds a workload authorization grant
+    And agent "triage" has presented its workload authorization grant for the MCP Access Point
+    When agent "triage" asks the MCP Access Point for available tools with the token it was issued
+    Then the response status is 200
+    And MCP server "bravo" received a presentation saying a grant from workload issuer "platform" identified the caller
+
+  Scenario: An operator can save a WAG Access Point that records each new agent in a trust registry
+    Given the surface derives the inbound identity from a JWT claim
+    And the gateway has a persistent identity hash pepper
+    When the operator saves the surface recording new workload agents in a trust registry
+    Then the admin API response status is 200
+
+  Scenario: A WAG Access Point cannot record new agents without deriving their DIDs from the token
+    Given the gateway has a persistent identity hash pepper
+    When the operator saves the surface recording new workload agents in a trust registry
+    Then the admin API response status is 400
+    And the admin API error response mentions "from_jwt_claim"
+
+  Scenario: A WAG Access Point cannot record new agents while their DIDs would change on restart
+    Given the surface derives the inbound identity from a JWT claim
+    When the operator saves the surface recording new workload agents in a trust registry
+    Then the admin API response status is 400
+    And the admin API error response mentions "AG_IDENTITY_HASH_PEPPER"
+
+  @wip
+  Scenario: Each new WAG agent is recorded in the trust registry when its first token is issued
+    Given the surface derives the inbound identity from a JWT claim
+    And the gateway has a persistent identity hash pepper
+    And the MCP Access Point records new workload agents in trust registry "alpha-registry"
+    And the operator registers workload issuer "platform" for the MCP Access Point with scope "read"
+    And agent "triage" of workload issuer "platform" holds a workload authorization grant
+    When agent "triage" presents its workload authorization grant for the MCP Access Point
+    Then trust registry "alpha-registry" received a recognition record for agent "triage"'s DID

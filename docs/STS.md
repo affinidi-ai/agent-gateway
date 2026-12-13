@@ -391,8 +391,8 @@ The checks run in this order:
 The issued `at+jwt` names the MCP issuer as `iss` and the resource as `aud`. Its `sub` is
 `urn:affinidi:mcp:subject:` and the SHA-256 of the JCS array `[iss, sub]`, or `[iss, sub, claim,
 value]` for a workload issuer with a required claim, so agents of two platforms sharing one
-issuer never share a subject. It carries the grant's own `iss` and `sub` in `workload`, and
-`workload_issuer_id` in place of `connection_id`: an MCP Access Point accepts the token only
+issuer never share a subject. It carries the grant's own `iss`, `sub` and `jti` in `workload`,
+and `workload_issuer_id` in place of `connection_id`: an MCP Access Point accepts the token only
 while that workload issuer exists and its tenant may reach the Access Point, as for an STS
 client's token (see [Tenant check of STS tokens](SOURCE_AUTH.md#tenant-check-of-sts-tokens)).
 It has no `client_id` and no `act`. An MCP Access Point whose inbound identity is `from_jwt_claim`
@@ -400,6 +400,19 @@ with `claim: "sub"` gives each agent a DID of its own from that subject (see
 [`from_jwt_claim`](SOURCE_AUTH.md#from_jwt_claim)). Its lifetime is the STS default (300 seconds), capped by the
 workload issuer's `max_ttl_secs` and the STS maximum, and is not cut to the grant's `exp`: a
 grant may live 45 seconds and its agent still needs a usable token. No refresh token is issued.
+
+Each redemption is recorded in the audit pipeline as `workload_grant_redeemed` (group Auth), once
+the grant is recorded as redeemed: the workload issuer, the grant's `iss`, `sub`, `jti`, `exp`
+and a `sha256:` fingerprint of the compact grant, the resource, and the issued token's `sub`,
+`jti`, expiry and scopes; never the grant or the token itself. The record carries a
+`WorkloadGrantRedemptionCredential` this gateway signs over those fields, in `vp_jwt` with its
+`vp_fingerprint`, so a record can be checked against the gateway's key and, through the grant's
+`jti` and fingerprint, against the platform's own records. It is written after the token is
+returned and only when a sink selects the event, so selecting it costs one signature per
+redemption and never delays one; a credential that cannot be signed leaves the record without
+it, logged as a warning. The record carries the workload issuer's `tenant_id` but no
+`provider_id`, so it is read through sessions and appliance-wide access tokens, not a tenant's
+token. A request record made under the token can be traced to its grant through `workload.jti`.
 
 A grant names no client, so the token endpoint throttle counts it by source alone, and only
 while `failed_attempts_only` is `false`. A refused grant is not a failed client authentication: a

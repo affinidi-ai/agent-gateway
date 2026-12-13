@@ -375,6 +375,42 @@ pub struct ResourceDeclaration {
     pub served: bool,
 }
 
+/// The alias of the Access Point of `surface` that accepts the MCP issuer's tokens for
+/// `resource`: `Some(None)` for the base Access Point, `Some(Some(alias))` for an enabled
+/// variant's, and `None` when neither does.
+pub fn access_point_alias_for_resource(
+    surface: &crate::config::agent_surface::AgentSurface,
+    resource: &str,
+) -> Option<Option<String>> {
+    let accepts = |alias: Option<&str>| {
+        surface
+            .resolve_variant(alias)
+            .ok()
+            .and_then(|resolved| {
+                resolved
+                    .mcp_http
+                    .as_ref()
+                    .and_then(|http| http.authorization.as_ref())
+                    .and_then(|authorization| {
+                        authorization
+                            .for_variant(alias)
+                            .ok()
+                    })
+            })
+            .is_some_and(|derived| derived.resource == resource)
+    };
+    std::iter::once(None)
+        .chain(
+            surface
+                .variants
+                .iter()
+                .filter(|variant| variant.enabled)
+                .map(|variant| Some(variant.alias.as_str())),
+        )
+        .find(|alias| accepts(*alias))
+        .map(|alias| alias.map(str::to_string))
+}
+
 /// Every resource a surface declares — the base Access Point, each enabled
 /// variant, and their Transit Points, including the protected resource an
 /// Access Point's caller authentication publishes — checked against the same origins and
@@ -763,6 +799,29 @@ mod tests {
     use crate::protocols::protected_resource::fixtures::{
         ISSUER, discovery_network, discovery_surface, jwt_bearer_method,
     };
+
+    #[test]
+    fn the_access_point_that_accepts_tokens_for_a_resource_is_found_by_its_alias() {
+        let surface: crate::config::agent_surface::AgentSurface = serde_json::from_value(json!({
+            "surface_id": "s", "name": "s",
+            "access_point": {"listen_address": "https://gateway.example", "route": "/mcp", "protocol": "mcp"},
+            "target": {"endpoint": "https://tools.example/mcp"},
+            "mcp_http": {"authorization": {"resource": "https://gateway.example/mcp", "scopes": []}},
+            "variants": [
+                {"id": "beta", "alias": "beta", "name": "Beta", "enabled": true, "overrides": {}},
+                {"id": "off", "alias": "off", "name": "Off", "enabled": false, "overrides": {}}
+            ]
+        }))
+        .unwrap();
+
+        assert_eq!(access_point_alias_for_resource(&surface, "https://gateway.example/mcp"), Some(None));
+        assert_eq!(
+            access_point_alias_for_resource(&surface, "https://gateway.example/mcp$beta"),
+            Some(Some("beta".to_string()))
+        );
+        assert_eq!(access_point_alias_for_resource(&surface, "https://gateway.example/mcp$off"), None, "disabled");
+        assert_eq!(access_point_alias_for_resource(&surface, "https://gateway.example/other"), None);
+    }
 
     #[test]
     fn a_declaration_counts_as_served_only_on_its_own_origin_and_path() {

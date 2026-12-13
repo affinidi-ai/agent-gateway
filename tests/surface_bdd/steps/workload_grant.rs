@@ -479,3 +479,83 @@ fn mcp_server_received_a_vp_for_the_agents_token_subject(
         &[("credential_type", "jwt_claim"), ("claim", "sub"), ("value", &subject)],
     );
 }
+
+#[given("the gateway has a persistent identity hash pepper")]
+fn gateway_has_a_persistent_identity_hash_pepper(world: &mut SurfaceWorld) {
+    world
+        .surface_config
+        .identity_hash_pepper = true;
+}
+
+#[given(expr = "the Managed Agent's Workload Binding discloses {string} provenance")]
+fn managed_agent_workload_binding_discloses_provenance(
+    world: &mut SurfaceWorld,
+    level: String,
+) {
+    world
+        .surface_config
+        .target_workload_binding = Some(json!({
+        "enabled": true,
+        "caller_source": "authorization_bearer_jwt",
+        "provenance": level,
+    }));
+}
+
+#[when("the operator saves the surface recording new workload agents in a trust registry")]
+async fn operator_saves_surface_recording_new_workload_agents(world: &mut SurfaceWorld) {
+    let registry = crate::steps::given::create_unconnected_trust_registry(world).await;
+    let mut surface = crate::steps::credential_save::stored_surface(world).await;
+    surface["access_point"]["workload_agent_recorder"] = json!({
+        "entries": [crate::steps::given::trust_recorder_entry(&registry, "did:web:example.com:issuer")]
+    });
+    crate::steps::credential_save::save_surface(world, &surface).await;
+}
+
+#[then(expr = "the VP Audit Log records the redemption of agent {string}'s grant from workload issuer {string}")]
+async fn audit_log_records_the_redemption(
+    world: &mut SurfaceWorld,
+    agent: String,
+    platform: String,
+) {
+    let subject = format!("{}/agent/{agent}", platform_issuer(&platform));
+    let (found, events) = crate::steps::policy_changes::client(world, None)
+        .await
+        .wait_for_audit_event(|record| {
+            let redeemed = &record["event"]["workload_grant_redeemed"];
+            redeemed["grant_subject"] == subject.as_str()
+                && redeemed["grant_issuer"] == platform_issuer(&platform).as_str()
+                && redeemed["grant_jti"]
+                    .as_str()
+                    .is_some_and(|jti| !jti.is_empty())
+                && record["vp_jwt"]
+                    .as_str()
+                    .is_some_and(|attestation| !attestation.is_empty())
+        })
+        .await
+        .expect("read the VP Audit Log");
+    assert!(found, "expected an attested workload_grant_redeemed record for {subject}, got {events:?}");
+}
+
+#[then(
+    expr = "MCP server {string} received a presentation saying a grant from workload issuer {string} identified the caller"
+)]
+fn mcp_server_received_workload_grant_provenance(
+    world: &mut SurfaceWorld,
+    server_name: String,
+    platform: String,
+) {
+    let context = format!("MCP server '{server_name}'");
+    let request = crate::steps::then::get_mcp_request_for_actor(world, &server_name);
+    let binding = crate::steps::then::get_mcp_binding_extension(request, &context);
+    let subject = crate::steps::then::first_credential_subject_from_vp(&binding["verifiablePresentation"]);
+    let disclosed = &subject["workloadBinding"]["caller"]["fields"]["@workload_grant"];
+    assert_eq!(disclosed["method"], "workload_authorization_grant", "{context}: {subject}");
+    assert_eq!(disclosed["platform"], platform_issuer(&platform).as_str(), "{context}: {subject}");
+    assert!(
+        disclosed
+            .get("subject")
+            .is_none()
+            && disclosed.get("jti").is_none(),
+        "{context}: the platform level names no agent or grant: {disclosed}"
+    );
+}

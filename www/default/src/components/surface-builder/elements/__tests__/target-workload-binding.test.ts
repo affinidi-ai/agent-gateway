@@ -133,6 +133,62 @@ describe('primary-target (MA→EXT) workload binding', () => {
     });
   });
 
+  it('writes and keeps the provenance of the target leg', () => {
+    const node = makeTargetWbNode({
+      enabled: true,
+      caller_source: 'authorization_bearer_jwt',
+      caller_context_fields: [],
+      chain_caller_credentials: false,
+      provenance: 'commitment',
+    });
+    const payload = registry.buildPayload(makeCtx([...baseNodes, node]));
+    expect(readPath(payload, 'target.workload_binding')).toEqual({
+      enabled: true,
+      caller_source: 'authorization_bearer_jwt',
+      provenance: 'commitment',
+    });
+    const hydrated = registry
+      .nodesFromPayload(payload)
+      .find(n => n.type === 'workload-binding' && n.parentId === 'target');
+    expect(hydrated?.config.provenance).toBe('commitment');
+    const again = registry.buildPayload(
+      makeCtx([...baseNodes, { ...node, config: hydrated!.config }])
+    );
+    expect(readPath(again, 'target.workload_binding')).toEqual(
+      readPath(payload, 'target.workload_binding')
+    );
+  });
+
+  it("never sends provenance for a Transit Point's binding", () => {
+    const tp = {
+      id: 'tp-1',
+      type: 'transit-point-a2a',
+      label: '',
+      configured: true,
+      config: { target_endpoint: 'https://upstream.example.com', alias: 'tp1' },
+    };
+    const tpWbNode = {
+      id: 'workload-binding-tp-1',
+      type: 'workload-binding',
+      label: '',
+      configured: true,
+      parentId: 'tp-1',
+      slotId: 'request:workload-binding',
+      config: {
+        enabled: true,
+        caller_source: 'transit_token',
+        caller_context_fields: [],
+        chain_caller_credentials: false,
+        provenance: 'full',
+      } as WorkloadBindingFormConfig,
+    };
+    const payload = registry.buildPayload(makeCtx([...baseNodes, tp, tpWbNode]));
+    expect(readPath(payload, 'transit.points')?.[0]?.workload_binding).toEqual({
+      enabled: true,
+      caller_source: 'transit_token',
+    });
+  });
+
   it('round-trips build → hydrate for the target leg', () => {
     const node = makeTargetWbNode({
       enabled: true,

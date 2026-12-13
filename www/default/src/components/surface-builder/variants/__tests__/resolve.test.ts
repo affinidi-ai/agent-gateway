@@ -333,6 +333,23 @@ describe('resolveVariant', () => {
   });
 });
 
+describe('the workload agent recorder on a variant', () => {
+  const recorder = { entries: [{ trust_registry_id: 'tr-1' }] };
+
+  it("shows the base surface's recorder in a complete variant view", () => {
+    const base = { access_point: { route: '/mcp/news', workload_agent_recorder: recorder } };
+    const out = resolveVariant(base, { complete: true, access_point: { rate_limit: { rpm: 1 } } });
+    expect(out.access_point.workload_agent_recorder).toEqual(recorder);
+  });
+
+  it('never stores one in a variant override, since variants use the base surface’s', () => {
+    const overrides = computeOverridesFromPayload({
+      access_point: { rate_limit: { rpm: 1 }, workload_agent_recorder: recorder },
+    });
+    expect(overrides.access_point).toEqual({ rate_limit: { rpm: 1 } });
+  });
+});
+
 describe('per-caller rate limits on a variant', () => {
   const limit = { requests: 5, window_secs: 60 };
   const base = {

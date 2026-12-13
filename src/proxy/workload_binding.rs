@@ -23,7 +23,9 @@
 use base64::Engine as _;
 use serde_json::{Map, Value};
 
-use crate::config::types::{CallerContextSource, WorkloadBindingConfig};
+use crate::config::types::{
+    CallerContextSource, ProvenanceDisclosure, WORKLOAD_GRANT_PROVENANCE_FIELD, WorkloadBindingConfig,
+};
 use crate::proxy::transit_token::TransitTokenClaims;
 
 /// Caller context captured for a single Transit Point call, ready to feed the
@@ -226,6 +228,110 @@ fn decode_bearer_jwt_claims(authorization: &str) -> Result<Map<String, Value>, C
 pub const ASSURANCE_GATEWAY_ATTESTED: &str = "gateway_attested";
 /// Assurance level when a caller-supplied credential is chained into the VP.
 pub const ASSURANCE_CALLER_CREDENTIAL_CHAINED: &str = "caller_credential_chained";
+
+/// What a Workload Binding discloses about the Workload Authorization Grant that identified its
+/// caller, and, for a commitment, the opening that stays in this gateway's audit log.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkloadGrantProvenance {
+    /// Carried under [`WORKLOAD_GRANT_PROVENANCE_FIELD`] in `caller.fields`.
+    pub disclosed: Value,
+    /// The salt and the values a `commitment` commits to.
+    pub opening: Option<Value>,
+}
+
+/// The `method` a disclosed provenance names.
+pub const WORKLOAD_GRANT_METHOD: &str = "workload_authorization_grant";
+
+/// What `level` discloses about `caller`, when it holds a token the gateway's MCP issuer issued
+/// for a Workload Authorization Grant: verified by this gateway's own resource server (no JWT
+/// verification strategy), naming its workload issuer and the grant's `iss`, `sub` and `jti`.
+/// `None` for any other caller, so a token another issuer signed can never pass for one.
+pub fn workload_grant_provenance(
+    level: ProvenanceDisclosure,
+    caller: Option<&crate::source_auth::AuthenticatedIdentity>,
+) -> Option<WorkloadGrantProvenance> {
+    let Some(crate::source_auth::AuthenticatedIdentity::JwtBearer { claims, strategy_id: None, .. }) = caller else {
+        return None;
+    };
+    claims
+        .get(crate::sts::workload_grant::WORKLOAD_ISSUER_ID_CLAIM)
+        .and_then(Value::as_str)?;
+    let workload = claims.get(crate::sts::workload_grant::WORKLOAD_CLAIM)?;
+    let text = |key: &str| {
+        workload
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+    };
+    let (issuer, subject, jti) = (text("iss")?, text("sub")?, text("jti")?);
+    let mut disclosed = Map::new();
+    disclosed.insert("method".into(), Value::from(WORKLOAD_GRANT_METHOD));
+    if let Some(verified_at) = claims
+        .get("iat")
+        .and_then(Value::as_u64)
+    {
+        disclosed.insert("verified_at".into(), Value::from(verified_at));
+    }
+    if level != ProvenanceDisclosure::Method {
+        disclosed.insert("platform".into(), Value::from(issuer));
+    }
+    let mut opening = None;
+    match level {
+        ProvenanceDisclosure::Method | ProvenanceDisclosure::Platform => {}
+        ProvenanceDisclosure::Commitment => {
+            let salt = hex::encode(rand::random::<[u8; 32]>());
+            disclosed.insert("commitment".into(), Value::from(workload_grant_commitment(&salt, issuer, subject, jti)));
+            opening = Some(serde_json::json!({"salt": salt, "issuer": issuer, "subject": subject, "jti": jti}));
+        }
+        ProvenanceDisclosure::Full => {
+            disclosed.insert("subject".into(), Value::from(subject));
+            disclosed.insert("jti".into(), Value::from(jti));
+        }
+    }
+    Some(WorkloadGrantProvenance {
+        disclosed: Value::Object(disclosed),
+        opening,
+    })
+}
+
+/// The commitment to a grant: `sha256:` and the hex SHA-256 of the JCS array
+/// `[salt, issuer, subject, jti]`.
+pub fn workload_grant_commitment(
+    salt: &str,
+    issuer: &str,
+    subject: &str,
+    jti: &str,
+) -> String {
+    use sha2::Digest as _;
+    let canonical = serde_json_canonicalizer::to_vec(&[salt, issuer, subject, jti]).unwrap_or_default();
+    format!("sha256:{}", hex::encode(sha2::Sha256::digest(canonical)))
+}
+
+/// `captured` with any value under [`WORKLOAD_GRANT_PROVENANCE_FIELD`] removed and, when there
+/// is one, `provenance` disclosed there in its place, capturing a context for it when none was.
+pub fn with_provenance(
+    captured: Option<CapturedCallerContext>,
+    provenance: Option<&WorkloadGrantProvenance>,
+) -> Option<CapturedCallerContext> {
+    let mut captured = match (captured, provenance) {
+        (Some(captured), _) => captured,
+        (None, Some(_)) => CapturedCallerContext {
+            fields: Map::new(),
+            user_hash: None,
+            source: CallerContextSource::AuthorizationBearerJwt,
+        },
+        (None, None) => return None,
+    };
+    captured
+        .fields
+        .remove(WORKLOAD_GRANT_PROVENANCE_FIELD);
+    if let Some(provenance) = provenance {
+        captured
+            .fields
+            .insert(WORKLOAD_GRANT_PROVENANCE_FIELD.to_string(), provenance.disclosed.clone());
+    }
+    Some(captured)
+}
 
 /// Optional inputs for [`build_workload_binding_subject`]. Everything is
 /// optional so the builder can run on both the inbound response-injection path
@@ -690,6 +796,134 @@ mod tests {
             capture_from_did(&api, &[], None).unwrap_err(),
             CallerContextCaptureError::NotDidAuthenticated { actual: "api_key" }
         );
+    }
+
+    // ── Provenance ───────────────────────────────────────────────────────────
+
+    fn wag_caller(strategy_id: Option<&str>) -> crate::source_auth::AuthenticatedIdentity {
+        crate::source_auth::AuthenticatedIdentity::JwtBearer {
+            subject: "urn:affinidi:mcp:subject:ab".into(),
+            principal_claim: "sub".into(),
+            claims: serde_json::json!({
+                "sub": "urn:affinidi:mcp:subject:ab", "iat": 1_800_000_000u64,
+                "workload_issuer_id": "wi-1",
+                "workload": {"iss": "https://identity.platform.example/agents", "sub": "agent-7", "jti": "grant-1"}
+            }),
+            verification: crate::source_auth::JwtVerification::default(),
+            strategy_id: strategy_id.map(String::from),
+        }
+    }
+
+    #[test]
+    fn each_provenance_level_discloses_more_and_only_a_commitment_has_an_opening() {
+        let caller = wag_caller(None);
+        let method = workload_grant_provenance(ProvenanceDisclosure::Method, Some(&caller)).unwrap();
+        assert_eq!(
+            method.disclosed,
+            serde_json::json!({"method": WORKLOAD_GRANT_METHOD, "verified_at": 1_800_000_000u64})
+        );
+        assert!(method.opening.is_none());
+
+        let platform = workload_grant_provenance(ProvenanceDisclosure::Platform, Some(&caller)).unwrap();
+        assert_eq!(platform.disclosed["platform"], "https://identity.platform.example/agents");
+        assert!(
+            platform
+                .disclosed
+                .get("subject")
+                .is_none()
+        );
+
+        let committed = workload_grant_provenance(ProvenanceDisclosure::Commitment, Some(&caller)).unwrap();
+        let opening = committed
+            .opening
+            .clone()
+            .expect("a commitment keeps its opening");
+        assert_eq!(opening["issuer"], "https://identity.platform.example/agents");
+        assert_eq!(opening["subject"], "agent-7");
+        assert_eq!(opening["jti"], "grant-1");
+        let salt = opening["salt"]
+            .as_str()
+            .unwrap();
+        assert_eq!(salt.len(), 64, "32 random bytes, hex");
+        assert_eq!(
+            committed.disclosed["commitment"],
+            workload_grant_commitment(salt, "https://identity.platform.example/agents", "agent-7", "grant-1")
+        );
+        assert!(
+            committed
+                .disclosed
+                .get("subject")
+                .is_none(),
+            "a commitment discloses no subject"
+        );
+        let again = workload_grant_provenance(ProvenanceDisclosure::Commitment, Some(&caller)).unwrap();
+        assert_ne!(again.disclosed["commitment"], committed.disclosed["commitment"], "a fresh salt per call");
+
+        let full = workload_grant_provenance(ProvenanceDisclosure::Full, Some(&caller)).unwrap();
+        assert_eq!(full.disclosed["subject"], "agent-7");
+        assert_eq!(full.disclosed["jti"], "grant-1");
+        assert!(full.opening.is_none());
+    }
+
+    #[test]
+    fn only_the_mcp_issuers_token_for_a_grant_has_provenance() {
+        assert!(
+            workload_grant_provenance(ProvenanceDisclosure::Full, Some(&wag_caller(Some("idp")))).is_none(),
+            "a token an external issuer signed, whatever claims it carries"
+        );
+        let mut sts = wag_caller(None);
+        if let crate::source_auth::AuthenticatedIdentity::JwtBearer { claims, .. } = &mut sts {
+            claims
+                .as_object_mut()
+                .unwrap()
+                .remove("workload_issuer_id");
+        }
+        assert!(workload_grant_provenance(ProvenanceDisclosure::Full, Some(&sts)).is_none(), "an STS client's token");
+        assert!(workload_grant_provenance(ProvenanceDisclosure::Full, None).is_none());
+    }
+
+    #[test]
+    fn the_commitment_is_the_sha256_of_the_jcs_array() {
+        use sha2::Digest as _;
+        let expected = format!(
+            "sha256:{}",
+            hex::encode(sha2::Sha256::digest(br#"["s","https://p.example","agent-7","grant-1"]"#))
+        );
+        assert_eq!(workload_grant_commitment("s", "https://p.example", "agent-7", "grant-1"), expected);
+    }
+
+    #[test]
+    fn provenance_replaces_anything_under_its_key_and_is_carried_without_other_fields() {
+        let disclosed = WorkloadGrantProvenance {
+            disclosed: serde_json::json!({"method": WORKLOAD_GRANT_METHOD}),
+            opening: None,
+        };
+        let mut fields = Map::new();
+        fields.insert(WORKLOAD_GRANT_PROVENANCE_FIELD.into(), serde_json::json!("forged"));
+        fields.insert("team".into(), serde_json::json!("ops"));
+        let captured = CapturedCallerContext {
+            fields,
+            user_hash: None,
+            source: CallerContextSource::AuthorizationBearerJwt,
+        };
+
+        let kept = with_provenance(Some(captured.clone()), Some(&disclosed)).unwrap();
+        assert_eq!(kept.fields[WORKLOAD_GRANT_PROVENANCE_FIELD], disclosed.disclosed);
+        assert_eq!(kept.fields["team"], "ops");
+
+        let dropped = with_provenance(Some(captured), None).unwrap();
+        assert!(
+            dropped
+                .fields
+                .get(WORKLOAD_GRANT_PROVENANCE_FIELD)
+                .is_none(),
+            "never a caller's own value"
+        );
+
+        let alone = with_provenance(None, Some(&disclosed)).unwrap();
+        assert_eq!(alone.fields.len(), 1);
+        assert_eq!(alone.source, CallerContextSource::AuthorizationBearerJwt);
+        assert!(with_provenance(None, None).is_none());
     }
 
     // ── Builder ──────────────────────────────────────────────────────────────
