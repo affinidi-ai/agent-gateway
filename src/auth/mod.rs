@@ -4,6 +4,7 @@
 // Connect, one mode at a time.
 
 pub mod auth_config;
+pub mod avatar;
 pub mod cli_login;
 pub mod decoy_credential;
 pub mod handlers;

@@ -1,0 +1,29 @@
+branch: fix/avatar-upload-content-check
+changes:
+  added: []
+  changed: []
+  fixed:
+    - timestamp: '2026-12-13T18:30:00Z'
+      title: Keep the avatar size limit the same in the dashboard and the gateway
+      description: >-
+        The profile page let an image of up to 5 MB through and the gateway then refused it.
+        Both now take a PNG, JPEG, GIF or WebP image of up to 2 MiB, and the file picker offers
+        only those types.
+  removed: []
+  security:
+    - timestamp: '2026-12-13T18:30:00Z'
+      title: Store an avatar only when its bytes are a PNG, JPEG, GIF or WebP image
+      description: >-
+        An avatar upload is judged by the bytes the file starts with, not by the type the upload
+        claims. A PNG, JPEG, GIF or WebP image of up to 2 MiB is stored, and served, with the
+        extension of what it is. Anything else, SVG and HTML included, is refused with 400, and a
+        larger file with 413. A Microsoft Graph profile photo fetched at a SAML sign-in is held to the
+        same image types and is skipped, with a warning, when it is not one of them.
+  breaking:
+    - timestamp: '2026-12-13T18:30:00Z'
+      title: Refuse avatar uploads that are not PNG, JPEG, GIF or WebP images
+      description: >-
+        POST /v1/profile/avatar now answers 400 for a file whose bytes are not a PNG, JPEG, GIF
+        or WebP image, whatever type it is sent as, and 413 for one over 2 MiB. Such files were
+        stored before. A Microsoft Graph profile photo in another format, such as BMP, is no
+        longer stored.
