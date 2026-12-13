@@ -301,7 +301,43 @@ pub async fn check_inbound(
     ml_kem_identity: Option<&str>,
     admitted: impl FnOnce(&str) -> bool,
 ) -> bool {
-    let (Some(store), Some(ml_kem_identity)) = (global(), ml_kem_identity) else {
+    check_inbound_in(global().as_deref(), receiver, metadata, ml_kem_identity, admitted).await
+}
+
+/// [`check_inbound`] for a reply to a message sent to `peer_did`: only a reply that peer
+/// authenticated, and `admitted` lets in, is recorded.
+pub async fn check_reply(
+    receiver: &str,
+    metadata: &UnpackMetadata,
+    ml_kem_identity: Option<&str>,
+    peer_did: &str,
+    admitted: impl FnOnce(&str) -> bool,
+) -> bool {
+    check_reply_in(global().as_deref(), receiver, metadata, ml_kem_identity, peer_did, admitted).await
+}
+
+async fn check_reply_in(
+    store: Option<&PeerEnvelopeStore>,
+    receiver: &str,
+    metadata: &UnpackMetadata,
+    ml_kem_identity: Option<&str>,
+    peer_did: &str,
+    admitted: impl FnOnce(&str) -> bool,
+) -> bool {
+    check_inbound_in(store, receiver, metadata, ml_kem_identity, |sender| {
+        sender == did_of(peer_did) && admitted(sender)
+    })
+    .await
+}
+
+async fn check_inbound_in(
+    store: Option<&PeerEnvelopeStore>,
+    receiver: &str,
+    metadata: &UnpackMetadata,
+    ml_kem_identity: Option<&str>,
+    admitted: impl FnOnce(&str) -> bool,
+) -> bool {
+    let (Some(store), Some(ml_kem_identity)) = (store, ml_kem_identity) else {
         return false;
     };
     let Some((peer_did, recipient_did)) = sender_and_recipient(metadata, ml_kem_identity) else {
@@ -575,5 +611,33 @@ mod tests {
             Observation::Unchanged
         );
         assert_eq!(store.get(PEER, US), None);
+    }
+
+    #[tokio::test]
+    async fn a_classical_reply_from_a_peer_that_replied_post_quantum_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = PeerEnvelopeStore::new(tmp.path().to_path_buf(), true)
+            .await
+            .unwrap();
+        let reply = |from: &str, post_quantum: bool| metadata(from, US, post_quantum);
+        let check = |metadata: UnpackMetadata, admitted: bool| {
+            let store = &store;
+            async move { check_reply_in(Some(store), "test", &metadata, Some(US), PEER, |_| admitted).await }
+        };
+
+        assert!(!check(reply(PEER, true), true).await);
+        assert!(check(reply(PEER, false), true).await, "a downgraded reply is refused");
+
+        let stranger = "did:web:stranger.example.com";
+        assert!(!check(reply(stranger, true), true).await);
+        assert!(!check(reply(stranger, false), true).await, "only the peer asked is recorded");
+        assert_eq!(store.get(stranger, US), None);
+
+        let unlisted = "did:web:unlisted.example.com";
+        assert!(
+            !check_reply_in(Some(&store), "test", &reply(unlisted, true), Some(US), unlisted, |_| false).await,
+            "a sender the inbound ACL refuses is not recorded"
+        );
+        assert_eq!(store.get(unlisted, US), None);
     }
 }

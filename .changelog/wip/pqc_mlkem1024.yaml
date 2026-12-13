@@ -15,8 +15,9 @@ changes:
         For each connection point or trust registry identity that publishes ML-KEM keys, the
         gateway records whether each admitted peer last sent it a post-quantum or classical
         DIDComm envelope, and shows it on the gateway API as peer_envelope. A peer that sent a
-        post-quantum envelope to that identity and then sends a classical one raises a warning
-        and a notification to every approved administrator; with did.refuse_didcomm_downgrade = true the message is also dropped,
+        post-quantum envelope to that identity and then sends a classical one, in a request
+        or in a reply to the gateway, raises a warning and a notification to every approved
+        administrator; with did.refuse_didcomm_downgrade = true the message is also dropped,
         as it is when the record cannot be read. Classical messages to classical
         identities are never recorded, and at most 10,000 peer and identity pairs are kept.
   changed:

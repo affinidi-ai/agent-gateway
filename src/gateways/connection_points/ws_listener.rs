@@ -106,6 +106,36 @@ pub struct ListenerInfo {
     pub inbound_acl: InboundAcl,
 }
 
+impl ListenerInfo {
+    /// `reply` to a message sent to `peer_did`, or no reply when it must be refused as a DIDComm
+    /// downgrade, checked like a request on this connection point.
+    pub async fn screen_reply<M, Md, E>(
+        &self,
+        peer_did: &str,
+        reply: Result<Option<(M, Md)>, E>,
+    ) -> Result<Option<(M, Md)>, E>
+    where
+        Md: std::borrow::Borrow<affinidi_messaging_sdk::messages::compat::UnpackMetadata>,
+    {
+        let Ok(Some((_, metadata))) = &reply else {
+            return reply;
+        };
+        let refused = crate::gateways::peer_envelope::check_reply(
+            &format!("Connection point '{}'", self.name),
+            metadata.borrow(),
+            self.client.ml_kem_identity(),
+            peer_did,
+            |sender| admits_sender(&self.inbound_acl, sender),
+        )
+        .await;
+        if refused {
+            Ok(None)
+        } else {
+            reply
+        }
+    }
+}
+
 fn listener_index_priority(cp_type: &super::types::ConnectionPointType) -> u8 {
     match cp_type {
         super::types::ConnectionPointType::OobInviter

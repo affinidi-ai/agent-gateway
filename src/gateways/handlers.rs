@@ -4501,6 +4501,9 @@ async fn recover_ping_after_timeout(
             true, // auto_delete
         )
         .await;
+    let retry_response = gateway_listener
+        .screen_reply(&gateway.did, retry_response)
+        .await;
 
     let retry_elapsed = retry_start.elapsed();
     match retry_response {
@@ -4668,6 +4671,9 @@ pub async fn ping_gateway<S: GatewayStore>(
             Some(PING_RESPONSE_TIMEOUT),
             true, // auto_delete
         )
+        .await;
+    let response = gateway_listener
+        .screen_reply(&gateway.did, response)
         .await;
 
     let elapsed = start.elapsed();
@@ -4950,7 +4956,7 @@ async fn query_gateway(
             DiscoveryFailure::hard(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to send {}", message_type))
         })?;
 
-    gateway_listener
+    let reply = gateway_listener
         .client
         .atm()
         .message_pickup()
@@ -4963,6 +4969,9 @@ async fn query_gateway(
             (!wait.is_zero()).then_some(wait),
             true, // auto_delete
         )
+        .await;
+    gateway_listener
+        .screen_reply(&gateway.did, reply)
         .await
         .map(|response| response.map(|(message, _metadata)| message))
         .map_err(|e| DiscoveryFailure::soft(StatusCode::BAD_GATEWAY, format!("Request failed: {e:?}")))
