@@ -618,13 +618,9 @@ pub async fn update_profile(
     Ok(Json(User::from(user_data)))
 }
 
-/// `POST` on the avatar upload route, with a request body limit that fits the largest avatar
-/// and its multipart framing.
-pub fn avatar_upload_route<S>() -> axum::routing::MethodRouter<S>
-where
-    S: Clone + Send + Sync + 'static,
-{
-    axum::routing::post(upload_avatar).layer(axum::extract::DefaultBodyLimit::max(avatar::MAX_AVATAR_UPLOAD_BYTES))
+/// The request body limit of the avatar upload route: the largest avatar and its multipart framing.
+pub fn avatar_body_limit() -> axum::extract::DefaultBodyLimit {
+    axum::extract::DefaultBodyLimit::max(avatar::MAX_AVATAR_UPLOAD_BYTES)
 }
 
 /// Upload the caller's avatar. It is stored only when its bytes are an image an avatar may be, under
@@ -736,7 +732,7 @@ pub(crate) fn user_routes_for_tests(
     axum::Router::new()
         .route("/v1/users/{user_id}", axum::routing::put(update_user).delete(delete_user))
         .route("/v1/profile", axum::routing::put(update_profile))
-        .route("/v1/profile/avatar", avatar_upload_route())
+        .route("/v1/profile/avatar", axum::routing::post(upload_avatar).layer(avatar_body_limit()))
         .layer(Extension(tokens))
         .layer(Extension(sessions))
         .layer(Extension(storage))
