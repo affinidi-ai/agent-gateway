@@ -85,6 +85,10 @@ export const workloadBindingDefinition: NodeDefinition = {
       claims are copied into the binding, by name or by a dot path into
       nested claims such as <code>realm_access.roles</code>; only listed
       claims cross the boundary.</p>
+      <p>On the Target leg, <strong>Provenance</strong> says how a WAG
+      agent's identity was established: from the method alone up to the
+      grant's own identifiers, or a commitment that proves the grant without
+      disclosing it.</p>
     `,
   },
   incompleteReason: (config: WorkloadBindingFormConfig) =>

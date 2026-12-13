@@ -86,10 +86,10 @@ export function patchAccessPointCanvasNode(
 /**
  * Identifier fields whose absence is a setting, mirrored like a value: an
  * Access Point stored without `public` (legacy) whose Public access switch is
- * off. Without this a `public: true` mirrored earlier would survive in the
- * other snapshots and be saved while the switch shows off.
+ * off, or one that records no new agents. Without this a value mirrored earlier
+ * would survive in the other snapshots and be saved while the switch shows off.
  */
-const CLEARABLE_IDENTIFIER_FIELDS = ['public'] as const;
+const CLEARABLE_IDENTIFIER_FIELDS = ['public', 'workload_agent_recorder'] as const;
 
 function withoutFields<T extends Record<string, unknown>>(record: T, fields: readonly string[]): T {
   if (fields.length === 0) return record;

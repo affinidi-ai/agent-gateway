@@ -1,16 +1,24 @@
 import * as Cap from '../capabilities';
-import type { NodeDefinition } from '../types';
+import type { NodeDefinition, PayloadSlice } from '../types';
 import { resourceMissesRoute } from '../caller-auth/protectedResource';
 import GatewayTokensPanel from './GatewayTokensPanel';
+import GatewayTokensRecorderFullscreenPanel from './GatewayTokensRecorderFullscreenPanel';
 import { readGatewayTokens, gatewayTokensProblems } from './config';
+import {
+  workloadAgentRecorderDependencies,
+  workloadAgentRecorderFromStored,
+  workloadAgentRecorderIncompleteReason,
+  workloadAgentRecorderPayload,
+} from './workloadAgentRecorder';
 
 /**
  * Gateway Tokens (STS/WAG): the MCP Access Point takes the access tokens this
  * gateway's MCP issuer issues for its resource, to STS clients (token
  * exchange, ID-JAG redemption) and to agents presenting a Workload
- * Authorization Grant. Writes `mcp_http.authorization`. It docks where Caller
- * Context does, and the arrow holds one or the other, as the gateway refuses
- * both settings together.
+ * Authorization Grant. Writes `mcp_http.authorization`, and
+ * `access_point.workload_agent_recorder` while it records new agents. It docks
+ * where Caller Context does, and the arrow holds one or the other, as the
+ * gateway refuses both settings together.
  */
 export const gatewayTokensDefinition: NodeDefinition = {
   type: 'gateway-tokens',
@@ -59,9 +67,15 @@ export const gatewayTokensDefinition: NodeDefinition = {
       <p>It needs <code>sts.mcp_issuer</code> in the gateway configuration;
       without it, callers get <code>503</code> and the element is drawn
       unconfigured.</p>
+      <p><strong>Record new agents</strong> writes each new WAG agent's DID to
+      trust registries once, when its first token is issued, so a peer
+      gateway's Trust Check can recognise it.</p>
     `,
   },
-  incompleteReason: c => (readGatewayTokens(c).resource ? null : 'Enter the resource URL'),
+  incompleteReason: c =>
+    readGatewayTokens(c).resource
+      ? workloadAgentRecorderIncompleteReason(c)
+      : 'Enter the resource URL',
   validate: c => gatewayTokensProblems(c),
   featureDependencies: [
     {
@@ -86,8 +100,10 @@ export const gatewayTokensDefinition: NodeDefinition = {
       severity: 'error',
       message: "Gateway Tokens and Caller Context can't both be on the Access Point: remove one",
     },
+    ...workloadAgentRecorderDependencies,
   ],
   ConfigPanel: GatewayTokensPanel,
+  FullscreenPanel: GatewayTokensRecorderFullscreenPanel,
   payloadPath: 'mcp_http.authorization',
   defaultConfig: () => ({ resource: '', scopes: [] }),
   summary: c => readGatewayTokens(c).resource || null,
@@ -96,7 +112,15 @@ export const gatewayTokensDefinition: NodeDefinition = {
     if (!node) return undefined;
     const { resource, scopes } = readGatewayTokens(node.config);
     if (!resource) return undefined;
-    return [{ path: 'mcp_http.authorization', value: { resource, scopes } }];
+    const slices: PayloadSlice[] = [
+      { path: 'mcp_http.authorization', value: { resource, scopes } },
+    ];
+    const recorder = workloadAgentRecorderPayload(node.config);
+    if (recorder) slices.push({ path: 'access_point.workload_agent_recorder', value: recorder });
+    return slices;
   },
-  configFromPayload: slice => readGatewayTokens(slice),
+  configFromPayload: (slice, payload) => ({
+    ...readGatewayTokens(slice),
+    ...workloadAgentRecorderFromStored(payload?.access_point?.workload_agent_recorder),
+  }),
 };

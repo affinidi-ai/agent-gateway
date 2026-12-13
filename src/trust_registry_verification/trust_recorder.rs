@@ -483,6 +483,18 @@ pub fn spawn_recorder(
     agent_did: &str,
     tr_manager: Option<Arc<TrustRegistryListenerManager>>,
 ) {
+    spawn_recorder_then(surface, recorder_cfg, agent_did, tr_manager, |_| {});
+}
+
+/// [`spawn_recorder`], calling `on_recorded` with each entry's outcome once the records are
+/// written, before the outcome is stored.
+pub fn spawn_recorder_then(
+    surface: &AgentSurface,
+    recorder_cfg: &TrustRecorderConfig,
+    agent_did: &str,
+    tr_manager: Option<Arc<TrustRegistryListenerManager>>,
+    on_recorded: impl FnOnce(&[EntryStatus]) + Send + 'static,
+) {
     if !agent_did.starts_with("did:") {
         return;
     }
@@ -517,6 +529,7 @@ pub fn spawn_recorder(
             store,
         )
         .await;
+        on_recorded(&entries);
         if let Some(status_store) = global_store()
             && let Err(e) = status_store
                 .record(&surface_id, &did, entries, started_at, chrono::Utc::now())

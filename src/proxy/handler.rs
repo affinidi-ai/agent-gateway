@@ -7949,41 +7949,47 @@ async fn proxy_charged_request(
     // Target; the legacy SSE fallback records it once its message was answered.
     // A presentation signed only for the audit trail is never in it.
     let mut injected_vp: Option<String> = None;
+    let workload_grant_provenance = target_workload_grant_provenance(&state.surface, authenticated_identity.as_ref());
     let record_vp_injected = |vp_jwt: &str| {
         crate::delegation_vault::audit::emit("vp_injected", || {
-            crate::delegation_vault::audit::vp_injected_event(crate::delegation_vault::audit::VpInjection {
-                agent_did: request_agent_did.as_deref(),
-                user_hash: request_user_hash.as_deref(),
-                surface_id: Some(
-                    state
-                        .surface
-                        .surface_id
-                        .as_str(),
-                ),
-                channel_name: &channel_name,
-                target_endpoint: &state.surface.target.endpoint,
-                protocol: &format!(
-                    "{:?}",
-                    state
-                        .surface
-                        .channel_protocol()
-                )
-                .to_lowercase(),
-                mcp_tool_name: mcp_context
-                    .as_ref()
-                    .and_then(crate::surface_context::McpContext::called_tool_name),
-                vp_jwt,
-                trace_id: Some(&trace_id),
-                detail: if egress_trace_id != trace_id {
-                    format!("request_path; downstream_trace_id={egress_trace_id}")
-                } else {
-                    "request_path".to_string()
-                },
-                caller: authenticated_identity
-                    .as_ref()
-                    .map(crate::delegation_vault::audit::build_caller_context),
-                via_fabric: false,
-            })
+            let mut event =
+                crate::delegation_vault::audit::vp_injected_event(crate::delegation_vault::audit::VpInjection {
+                    agent_did: request_agent_did.as_deref(),
+                    user_hash: request_user_hash.as_deref(),
+                    surface_id: Some(
+                        state
+                            .surface
+                            .surface_id
+                            .as_str(),
+                    ),
+                    channel_name: &channel_name,
+                    target_endpoint: &state.surface.target.endpoint,
+                    protocol: &format!(
+                        "{:?}",
+                        state
+                            .surface
+                            .channel_protocol()
+                    )
+                    .to_lowercase(),
+                    mcp_tool_name: mcp_context
+                        .as_ref()
+                        .and_then(crate::surface_context::McpContext::called_tool_name),
+                    vp_jwt,
+                    trace_id: Some(&trace_id),
+                    detail: if egress_trace_id != trace_id {
+                        format!("request_path; downstream_trace_id={egress_trace_id}")
+                    } else {
+                        "request_path".to_string()
+                    },
+                    caller: authenticated_identity
+                        .as_ref()
+                        .map(crate::delegation_vault::audit::build_caller_context),
+                    via_fabric: false,
+                });
+            event.provenance_opening = workload_grant_provenance
+                .as_ref()
+                .and_then(|provenance| provenance.opening.clone());
+            event
         });
     };
     // The caller's presentations are claimed before anything is signed for the
@@ -8009,6 +8015,7 @@ async fn proxy_charged_request(
             &trace_id,
             delegation_actions_for_vp.clone(),
             authenticated_identity.as_ref(),
+            workload_grant_provenance.as_ref(),
         );
         // Decided before minting: a presentation that is not injected is only
         // the audit copy, so it is bound to `AUDIT_ONLY_VP_DOMAIN`, which no
@@ -13765,6 +13772,7 @@ async fn handle_fabric_request_inner(
     // configurable subject for the MA→EXT (fabric) request leg, capturing caller
     // context from the inbound Authorization bearer JWT (no transit token on this
     // leg). Otherwise leave it unset (the flat identityFields shape is used).
+    let workload_grant_provenance = target_workload_grant_provenance(&state.surface, authenticated_identity.as_ref());
     let fabric_workload_binding: Option<serde_json::Value> = identity_result
         .as_ref()
         .and_then(|result| {
@@ -13775,6 +13783,7 @@ async fn handle_fabric_request_inner(
                 &trace_id,
                 None,
                 authenticated_identity.as_ref(),
+                workload_grant_provenance.as_ref(),
             )
         });
 
@@ -14123,37 +14132,42 @@ async fn handle_fabric_request_inner(
     let record_vp_sent = || {
         let Some((vp_jwt, agent_did)) = injected_vp else { return };
         crate::delegation_vault::audit::emit("vp_injected", || {
-            crate::delegation_vault::audit::vp_injected_event(crate::delegation_vault::audit::VpInjection {
-                agent_did: Some(agent_did),
-                user_hash: request_user_hash.as_deref(),
-                surface_id: Some(
-                    state
-                        .surface
-                        .surface_id
-                        .as_str(),
-                ),
-                channel_name,
-                target_endpoint: &state.surface.target.endpoint,
-                protocol: &format!(
-                    "{:?}",
-                    state
-                        .surface
-                        .channel_protocol()
-                )
-                .to_lowercase(),
-                mcp_tool_name: None,
-                vp_jwt,
-                trace_id: Some(&trace_id),
-                detail: if egress_trace_id != trace_id {
-                    format!("request_path_fabric; downstream_trace_id={egress_trace_id}")
-                } else {
-                    "request_path_fabric".to_string()
-                },
-                caller: authenticated_identity
-                    .as_ref()
-                    .map(crate::delegation_vault::audit::build_caller_context),
-                via_fabric: true,
-            })
+            let mut event =
+                crate::delegation_vault::audit::vp_injected_event(crate::delegation_vault::audit::VpInjection {
+                    agent_did: Some(agent_did),
+                    user_hash: request_user_hash.as_deref(),
+                    surface_id: Some(
+                        state
+                            .surface
+                            .surface_id
+                            .as_str(),
+                    ),
+                    channel_name,
+                    target_endpoint: &state.surface.target.endpoint,
+                    protocol: &format!(
+                        "{:?}",
+                        state
+                            .surface
+                            .channel_protocol()
+                    )
+                    .to_lowercase(),
+                    mcp_tool_name: None,
+                    vp_jwt,
+                    trace_id: Some(&trace_id),
+                    detail: if egress_trace_id != trace_id {
+                        format!("request_path_fabric; downstream_trace_id={egress_trace_id}")
+                    } else {
+                        "request_path_fabric".to_string()
+                    },
+                    caller: authenticated_identity
+                        .as_ref()
+                        .map(crate::delegation_vault::audit::build_caller_context),
+                    via_fabric: true,
+                });
+            event.provenance_opening = workload_grant_provenance
+                .as_ref()
+                .and_then(|provenance| provenance.opening.clone());
+            event
         });
     };
 
@@ -18746,6 +18760,18 @@ fn inject_identity_binding_vp_into_request(
 /// `identityFields` credential-subject shape. Shared by the direct
 /// (`proxy_handler_with_mcp_runtime`) and `fabric://` (`handle_fabric_request`) request
 /// legs; the fabric leg passes `delegation_actions = None`.
+/// What the Target's Workload Binding discloses about how `caller` was identified, when it sets
+/// `provenance` and the caller holds the MCP issuer's token for a Workload Authorization Grant.
+fn target_workload_grant_provenance(
+    surface: &crate::config::agent_surface::AgentSurface,
+    caller: Option<&crate::source_auth::AuthenticatedIdentity>,
+) -> Option<crate::proxy::workload_binding::WorkloadGrantProvenance> {
+    let level = surface
+        .target_workload_binding()?
+        .provenance?;
+    crate::proxy::workload_binding::workload_grant_provenance(level, caller)
+}
+
 fn build_target_request_workload_binding(
     surface: &crate::config::agent_surface::AgentSurface,
     headers: &HeaderMap,
@@ -18753,6 +18779,7 @@ fn build_target_request_workload_binding(
     trace_id: &str,
     delegation_actions: Option<serde_json::Value>,
     authenticated_identity: Option<&crate::source_auth::AuthenticatedIdentity>,
+    provenance: Option<&crate::proxy::workload_binding::WorkloadGrantProvenance>,
 ) -> Option<serde_json::Value> {
     let cfg = surface.target_workload_binding()?;
     let unverified_bearer = || {
@@ -18787,6 +18814,11 @@ fn build_target_request_workload_binding(
             .ok()
         }),
     };
+    let captured = crate::proxy::workload_binding::with_provenance(
+        captured,
+        provenance,
+        crate::config::types::CallerContextSource::AuthorizationBearerJwt,
+    );
     crate::proxy::workload_binding::maybe_build_workload_binding_subject(
         Some(cfg),
         crate::proxy::workload_binding::WorkloadBindingInputs {
@@ -18859,11 +18891,15 @@ pub(crate) fn compute_transit_token_caller_context(
 ) -> serde_json::Map<String, serde_json::Value> {
     use std::collections::HashSet;
 
-    let union_allowlist: HashSet<&str> = surface
-        .transit_points()
-        .iter()
-        .filter_map(|tp| tp.workload_binding.as_ref())
-        .filter(|wb| wb.enabled && wb.caller_source == crate::config::types::CallerContextSource::TransitToken)
+    let bindings = || {
+        surface
+            .transit_points()
+            .iter()
+            .filter_map(|tp| tp.workload_binding.as_ref())
+            .filter(|wb| wb.enabled)
+    };
+    let union_allowlist: HashSet<&str> = bindings()
+        .filter(|wb| wb.caller_source == crate::config::types::CallerContextSource::TransitToken)
         .flat_map(|wb| {
             wb.caller_context_fields
                 .iter()
@@ -18871,11 +18907,7 @@ pub(crate) fn compute_transit_token_caller_context(
         })
         .collect();
 
-    if union_allowlist.is_empty() {
-        return serde_json::Map::new();
-    }
-
-    authenticated_identity
+    let mut fields = authenticated_identity
         .and_then(|id| id.jwt_claims())
         .and_then(|v| v.as_object())
         .map(|claims| {
@@ -18887,7 +18919,15 @@ pub(crate) fn compute_transit_token_caller_context(
             }
             map
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    fields.remove(crate::config::types::WORKLOAD_GRANT_PROVENANCE_FIELD);
+    if bindings().any(|wb| wb.provenance.is_some())
+        && let Some(facts) = crate::proxy::workload_binding::workload_grant_facts(authenticated_identity)
+        && let Ok(facts) = serde_json::to_value(facts)
+    {
+        fields.insert(crate::config::types::WORKLOAD_GRANT_PROVENANCE_FIELD.to_string(), facts);
+    }
+    fields
 }
 
 #[cfg(test)]
@@ -25743,6 +25783,52 @@ allow if {
         );
     }
 
+    #[test]
+    fn the_transit_token_carries_a_wag_callers_grant_only_for_a_transit_point_that_discloses_provenance() {
+        let surface = |provenance: Option<&str>| -> crate::config::agent_surface::AgentSurface {
+            let mut binding = serde_json::json!({"enabled": true, "caller_source": "transit_token"});
+            if let Some(level) = provenance {
+                binding["provenance"] = serde_json::json!(level);
+            }
+            serde_json::from_value(serde_json::json!({
+                "surface_id": "bound", "name": "Bound",
+                "access_point": {"listen_address": "https://gateway.example", "route": "/mcp", "protocol": "mcp"},
+                "target": {"endpoint": "https://agent.example/mcp"},
+                "transit": {"points": [{
+                    "alias": "alpha", "target_endpoint": "https://partner.example/mcp", "protocol": "mcp",
+                    "workload_binding": binding
+                }]}
+            }))
+            .unwrap()
+        };
+        let caller = |strategy_id: Option<&str>| crate::source_auth::AuthenticatedIdentity::JwtBearer {
+            strategy_id: strategy_id.map(String::from),
+            principal_claim: "sub".to_string(),
+            subject: "urn:affinidi:mcp:subject:ab".to_string(),
+            claims: serde_json::json!({
+                "sub": "urn:affinidi:mcp:subject:ab", "iat": 1_800_000_000u64,
+                "workload_issuer_id": "wi-1",
+                "workload": {"iss": "https://identity.platform.example/agents", "sub": "agent-7", "jti": "grant-1"},
+                crate::config::types::WORKLOAD_GRANT_PROVENANCE_FIELD: "forged"
+            }),
+            verification: Default::default(),
+        };
+
+        let fields = super::compute_transit_token_caller_context(&surface(Some("commitment")), Some(&caller(None)));
+        assert_eq!(
+            serde_json::Value::Object(fields),
+            serde_json::json!({crate::config::types::WORKLOAD_GRANT_PROVENANCE_FIELD: {
+                "issuer": "https://identity.platform.example/agents", "subject": "agent-7",
+                "jti": "grant-1", "verified_at": 1_800_000_000u64
+            }})
+        );
+        assert!(super::compute_transit_token_caller_context(&surface(None), Some(&caller(None))).is_empty());
+        assert!(
+            super::compute_transit_token_caller_context(&surface(Some("full")), Some(&caller(Some("idp")))).is_empty(),
+            "a token another issuer signed"
+        );
+    }
+
     mod target_workload_binding {
         use serde_json::json;
 
@@ -25798,6 +25884,7 @@ allow if {
                 "trace-1",
                 None,
                 caller,
+                None,
             )
             .expect("an enabled Workload Binding builds a subject")
             .to_string()

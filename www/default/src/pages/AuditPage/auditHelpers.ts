@@ -49,6 +49,7 @@ export const CATEGORY_OPTIONS = [
     label: 'Policy Input Capture Stopped',
     lowFrequency: true,
   },
+  { value: 'workload_grant_redeemed', label: 'Workload Grant Redeemed', lowFrequency: true },
 ] as const;
 
 /**
@@ -104,6 +105,7 @@ const CATEGORY_BADGE: Record<string, string> = {
   refresh_failed: 'badge-danger',
   token_revoked: 'badge-danger',
   user_tokens_revoked: 'badge-danger',
+  workload_grant_redeemed: 'badge-success',
 };
 
 export function categoryBadgeClass(name: string): string {
@@ -234,6 +236,8 @@ export function categoryLabel(name: string): string {
       return 'Target Authentication Changed';
     case 'secret_force_deleted':
       return 'Secret Force-Deleted';
+    case 'workload_grant_redeemed':
+      return 'Workload Grant Redeemed';
     case 'policy_created':
     case 'policy_updated':
     case 'policy_deleted':
@@ -356,6 +360,19 @@ export function targetAuthChange(entry: AuditEntry): TargetAuthChangeData | null
     'target_auth_changed' in entry.event
   ) {
     return (entry.event as { target_auth_changed: TargetAuthChangeData }).target_auth_changed;
+  }
+  return null;
+}
+
+/** Extracts the WorkloadGrantRedemption payload if present, else null */
+export function workloadGrantRedemption(entry: AuditEntry): WorkloadGrantRedemptionData | null {
+  if (
+    typeof entry.event === 'object' &&
+    entry.event !== null &&
+    'workload_grant_redeemed' in entry.event
+  ) {
+    return (entry.event as { workload_grant_redeemed: WorkloadGrantRedemptionData })
+      .workload_grant_redeemed;
   }
   return null;
 }

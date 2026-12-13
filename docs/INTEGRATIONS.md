@@ -116,7 +116,25 @@ fields; and `variable_pattern`, the placeholder syntax in use (see _Templates_)
 | x402 | `x402.verification.failed`, `x402.settlement.failed`, `x402.transaction.completed`, `x402.cleanup.completed` |
 | MPP | `mpp.verification.failed`, `mpp.payment.verified`, `mpp.challenge.issued` |
 | Payment | `payment.challenge_issued`, `paid`, `held`, `rejected`, `unconfirmed`, `unavailable`, `authorized`, `voided`, `capture_failed`, `reconcile_failed`: the outcomes of payments delegated to a connected agent-pay gateway |
+| Workload Authorization Grants | `workload.grant_redeemed`, `grant_refused`, `agent_recorded`, `issuer_created`, `issuer_updated`, `issuer_deleted` |
 | Audit | `audit.<event>` for every event of the audit catalog ([`src/audit/catalog.rs`](../src/audit/catalog.rs)) |
+
+The Workload Authorization Grant events carry `WORKLOAD_*` variables and never a grant, a token
+or a key ([`workload_integration_triggers.rs`](../src/integrations/workload_integration_triggers.rs)).
+`workload.grant_redeemed` is raised when the MCP issuer exchanges a grant for a token, with the
+platform, the agent, the grant's `jti`, the resource, and the token's `jti` and scopes.
+`workload.grant_refused` (`SEVERITY` `warning`) is raised only for a grant whose platform
+signature verified and that was then refused with `invalid_grant`, `invalid_target`,
+`invalid_scope` or `access_denied`, such as a replay, a resource the platform may not reach or a
+policy deny, with the OAuth error in `WORKLOAD_REASON`; a grant that does not verify raises
+nothing, since the token endpoint takes grants without client authentication and anyone could
+otherwise fill integrations with forged ones, and a failure of the gateway itself is no refusal.
+`workload.agent_recorded` is raised once a workload agent recorder has written a new agent to its
+trust registries, with the agent's DID, the registries and `WORKLOAD_OUTCOME` (`recorded`,
+`partial`, `failed` or `skipped`, `SEVERITY` `info`, `warning` or `error`).
+`workload.issuer_created`, `issuer_updated` and `issuer_deleted` are raised when a workload issuer
+registration changes through the API, naming the platform's issuer URL and `WORKLOAD_ACTOR`, the
+user or the access token of the user who changed it. See [`STS.md`](STS.md#workload-authorization-grants).
 
 This gateway verifies and settles no x402 or MPP payment itself, so `x402.verification.failed`,
 `x402.settlement.failed`, `x402.transaction.completed` and the three `mpp.*` events stay in the

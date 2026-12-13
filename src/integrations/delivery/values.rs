@@ -220,6 +220,18 @@ fn summary(
         "payment.voided" => "Held funds for ${RESOURCE} on surface ${SURFACE_ID} were released: ${REASON}",
         "payment.capture_failed" => "Capturing held funds for ${RESOURCE} on surface ${SURFACE_ID} failed: ${REASON}",
         "payment.reconcile_failed" => "A payment for ${RESOURCE} on surface ${SURFACE_ID} was not settled: ${REASON}",
+        "workload.grant_redeemed" => {
+            "Agent ${WORKLOAD_AGENT} of ${WORKLOAD_PLATFORM} got a token for ${WORKLOAD_RESOURCE}"
+        }
+        "workload.grant_refused" => {
+            "A grant for agent ${WORKLOAD_AGENT} of ${WORKLOAD_PLATFORM} was refused: ${WORKLOAD_REASON}"
+        }
+        "workload.agent_recorded" => {
+            "Agent ${WORKLOAD_AGENT_DID} was recorded in ${WORKLOAD_TRUST_REGISTRIES}: ${WORKLOAD_OUTCOME}"
+        }
+        "workload.issuer_created" => "Agent platform ${WORKLOAD_ISSUER_URL} was registered by ${WORKLOAD_ACTOR}",
+        "workload.issuer_updated" => "Agent platform ${WORKLOAD_ISSUER_URL} was changed by ${WORKLOAD_ACTOR}",
+        "workload.issuer_deleted" => "Agent platform ${WORKLOAD_ISSUER_URL} was removed by ${WORKLOAD_ACTOR}",
         _ => return event.name.clone(),
     };
     render(&serde_json::Value::String(template.to_string()), values, Escaping::None, false)

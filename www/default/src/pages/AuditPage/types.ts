@@ -181,6 +181,21 @@ export interface SecretForceDeleteData {
   referrers?: { kind: string; id: string }[];
 }
 
+/** A `workload_grant_redeemed` record. Never carries the grant or the token itself. */
+export interface WorkloadGrantRedemptionData {
+  workload_issuer_id: string;
+  grant_issuer: string;
+  grant_subject: string;
+  grant_jti: string;
+  grant_expires_at: number;
+  grant_fingerprint: string;
+  resource: string;
+  token_subject: string;
+  token_jti: string;
+  token_expires_at: number;
+  scopes?: string[];
+}
+
 export type AuditEventField =
   | string
   | { policy_decision: PolicyDecisionData }
@@ -191,6 +206,7 @@ export type AuditEventField =
   | { transit_request_forwarded: TransitRequestForwardedData }
   | { target_auth_changed: TargetAuthChangeData }
   | { secret_force_deleted: SecretForceDeleteData }
+  | { workload_grant_redeemed: WorkloadGrantRedemptionData }
   | Partial<Record<PolicyChangeEvent, PolicyChangeData>>
   | Record<string, unknown>;
 

@@ -161,6 +161,33 @@ const VARIABLES: &[VariableSpec] = &[
         "Why the payment was refused, failed or released, clipped and without credentials; empty otherwise",
     ),
     var(
+        "WORKLOAD_ISSUER_ID",
+        "Workload Issuer ID",
+        "ID of the workload issuer registration the grant or change concerns; empty when no registration matched",
+    ),
+    var("WORKLOAD_ISSUER_URL", "Workload Issuer URL", "Issuer URL of the registered agent platform"),
+    var("WORKLOAD_PLATFORM", "Platform", "Issuer of the grant: the agent platform that signed it"),
+    var("WORKLOAD_AGENT", "Agent", "Subject of the grant: the agent its platform names"),
+    var("WORKLOAD_GRANT_ID", "Grant ID", "jti of the grant"),
+    var("WORKLOAD_RESOURCE", "Resource", "MCP Access Point resource the token was asked for"),
+    var("WORKLOAD_TOKEN_ID", "Token ID", "jti of the access token issued for the grant; empty when none was"),
+    var("WORKLOAD_SCOPES", "Scopes", "Space-separated scopes of the issued token; empty when none was issued"),
+    var("WORKLOAD_REASON", "Reason", "The OAuth error and description a refused grant got; empty otherwise"),
+    var("WORKLOAD_SURFACE_ID", "Surface ID", "ID of the surface whose Access Point recorded the agent"),
+    var("WORKLOAD_AGENT_DID", "Agent DID", "DID the Access Point gives the agent"),
+    var(
+        "WORKLOAD_TRUST_REGISTRIES",
+        "Trust Registries",
+        "Comma-separated IDs of the trust registries the agent was recorded in",
+    ),
+    var(
+        "WORKLOAD_OUTCOME",
+        "Outcome",
+        "recorded, partial, failed or skipped: how recording the agent in its trust registries went",
+    ),
+    var("WORKLOAD_TENANT_ID", "Tenant ID", "Tenant of the workload issuer or surface; empty when appliance-wide"),
+    var("WORKLOAD_ACTOR", "Actor", "Who changed the workload issuer: a user or an access token"),
+    var(
         "AUDIT_RECORD",
         "Audit Record",
         "The complete audit record as JSON, in the same shape as a VP Audit Log entry, including the signed VP. Used as an entire JSON string value (\"record\": \"${AUDIT_RECORD}\") it is embedded as a JSON object; inside other text it is inserted as JSON text.",
@@ -308,6 +335,24 @@ const PAYMENT_VARIABLES: &[&str] = &[
     "REASON",
     "SEVERITY",
 ];
+const WORKLOAD_VARIABLES: &[&str] = &[
+    "WORKLOAD_ISSUER_ID",
+    "WORKLOAD_ISSUER_URL",
+    "WORKLOAD_PLATFORM",
+    "WORKLOAD_AGENT",
+    "WORKLOAD_GRANT_ID",
+    "WORKLOAD_RESOURCE",
+    "WORKLOAD_TOKEN_ID",
+    "WORKLOAD_SCOPES",
+    "WORKLOAD_REASON",
+    "WORKLOAD_SURFACE_ID",
+    "WORKLOAD_AGENT_DID",
+    "WORKLOAD_TRUST_REGISTRIES",
+    "WORKLOAD_OUTCOME",
+    "WORKLOAD_TENANT_ID",
+    "WORKLOAD_ACTOR",
+    "SEVERITY",
+];
 const AUDIT_VARIABLES: &[&str] = &[
     "AUDIT_RECORD",
     "AUDIT_CATEGORY",
@@ -359,6 +404,10 @@ const MPP: Family = Family {
 const PAYMENT: Family = Family {
     id: "payment",
     label: "Delegated Payments",
+};
+const WORKLOAD: Family = Family {
+    id: "workload",
+    label: "Workload Authorization Grants",
 };
 const AUDIT: Family = Family {
     id: "audit",
@@ -567,6 +616,48 @@ const EVENTS: &[EventSpec] = &[
         "A held or unconfirmed payment could not be settled before its deadline",
         &[PAYMENT_VARIABLES],
     ),
+    spec(
+        WORKLOAD,
+        "workload.grant_redeemed",
+        "Workload Grant Redeemed",
+        "The MCP issuer exchanged an agent's Workload Authorization Grant for an access token",
+        &[WORKLOAD_VARIABLES],
+    ),
+    spec(
+        WORKLOAD,
+        "workload.grant_refused",
+        "Workload Grant Refused",
+        "The MCP issuer refused a grant whose platform signature verified, for example a replay or a resource the platform may not reach",
+        &[WORKLOAD_VARIABLES],
+    ),
+    spec(
+        WORKLOAD,
+        "workload.agent_recorded",
+        "Workload Agent Recorded",
+        "A new WAG agent's DID was written to the trust registries of the Access Point's workload agent recorder",
+        &[WORKLOAD_VARIABLES],
+    ),
+    spec(
+        WORKLOAD,
+        "workload.issuer_created",
+        "Workload Issuer Created",
+        "An agent platform was registered as a workload issuer",
+        &[WORKLOAD_VARIABLES],
+    ),
+    spec(
+        WORKLOAD,
+        "workload.issuer_updated",
+        "Workload Issuer Updated",
+        "A workload issuer registration was changed",
+        &[WORKLOAD_VARIABLES],
+    ),
+    spec(
+        WORKLOAD,
+        "workload.issuer_deleted",
+        "Workload Issuer Deleted",
+        "A workload issuer registration was deleted",
+        &[WORKLOAD_VARIABLES],
+    ),
 ];
 
 fn event_variables(groups: &[&[&'static str]]) -> Vec<&'static str> {
@@ -673,6 +764,12 @@ mod tests {
             "payment.voided",
             "payment.capture_failed",
             "payment.reconcile_failed",
+            "workload.grant_redeemed",
+            "workload.grant_refused",
+            "workload.agent_recorded",
+            "workload.issuer_created",
+            "workload.issuer_updated",
+            "workload.issuer_deleted",
         ]
         .map(String::from)
         .to_vec();

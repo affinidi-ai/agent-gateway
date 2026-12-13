@@ -60,6 +60,7 @@ export const AGENT_SURFACE_PATHS: ReadonlySet<string> = new Set([
   'access_point.extension_validation',
   'access_point.trust_check_list',
   'access_point.trust_recorder',
+  'access_point.workload_agent_recorder',
   'access_point.publish_to_did_document',
   'access_point.terminate_trace_id',
   'access_point.a2a',

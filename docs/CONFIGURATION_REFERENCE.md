@@ -120,6 +120,12 @@ trust registry about the managed agent calling out through it, not the destinati
 results reach policy at `input.trust_check_results.managed_agent`. Elements without `subject`
 check the destination. See [`POLICY.md`](POLICY.md#self-recognition-check).
 
+An MCP Access Point's `workload_agent_recorder` (absent by default) has the shape of
+`access_point.trust_recorder` and records, when the MCP issuer issues an agent's token for a
+Workload Authorization Grant, the DID the Access Point's `from_jwt_claim` identity gives that
+agent. It needs `mcp_http.authorization`, a `from_jwt_claim` inbound identity and
+`AG_IDENTITY_HASH_PEPPER`. See [`SOURCE_AUTH.md`](SOURCE_AUTH.md#workload-agent-recorder).
+
 A Transit Point's `trust_recorder` (absent by default) has the shape of
 `access_point.trust_recorder` and writes, in the background on every request except a discovery read, the records of
 the managed agent calling out through it. See

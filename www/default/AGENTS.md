@@ -228,8 +228,21 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
   `FieldHelp`. `validateWorkloadBinding` refuses what the gateway's save refuses, with the
   same rules on the trimmed field Save sends: a blank or duplicate field, one longer than 128
   characters (its message quotes the first 128), whitespace around a path segment
-  (`realm_access. roles`), and a path with an empty segment (`a..b`, `.a`, `a.`). The suggested
-  claims stay `sub`, `email`, `name` and `org`.
+  (`realm_access. roles`), a path with an empty segment (`a..b`, `.a`, `a.`), and
+  `@workload_grant`, the field the gateway keeps for a grant's provenance. The suggested
+  claims stay `sub`, `email`, `name` and `org`. On every binding, the Target's (Managed Agent's)
+  and each Transit Point's, a **Provenance** select (`workload-binding-provenance-select`,
+  explained behind `field-help-workload-binding-provenance`) writes its `provenance`: Off
+  (left out), Method, Platform, Commitment or Full, with one line under it
+  (`workload-binding-provenance-description`) saying what the receiving side learns about how a
+  caller holding the MCP issuer's token for a Workload Authorization Grant was identified: the
+  method alone, also the agent platform, also a salted commitment to the grant (proof without
+  disclosure, opened only from this gateway's audit log), or the grant's identifiers themselves.
+  Nothing is added for any other caller. `workloadBindingApiToForm` keeps a stored value, one it
+  does not know included, which the select shows as not supported and `validateWorkloadBinding`
+  refuses; `workloadBindingFormToApi(config)` writes it whenever it is one of the levels. On a
+  Transit Point it describes the Access Point's caller, from the grant the transit token
+  carries.
 - Payment setup dependency alerts stay hidden until the first Save attempt. Invalid
   payment configuration remains blocked on Save, while embedded safety warnings stay
   visible. The one exception is a local x402/MPP policy, which is always flagged.
@@ -865,6 +878,36 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
   `gateway-tokens-remove-scope-<index>-button`, `gateway-tokens-scopes-error`,
   `gateway-tokens-variant-note`.
 
+  **Record new agents in a trust registry** (`gateway-tokens/WorkloadAgentRecorderSection.tsx`,
+  rules in `workloadAgentRecorder.ts`) closes the panel: a switch
+  (`gateway-tokens-recorder-switch`, off by default, explained behind
+  `field-help-gateway-tokens-recorder`) for the workload agent recorder,
+  `access_point.workload_agent_recorder` (`{entries}`, the Trust Recorder's entry shape, at most
+  10). Each new WAG agent's DID, the one the inbound Identity's From JWT Claims gives it, is
+  recorded in those trust registries once, when its first token is issued, so a peer gateway's
+  Trust Check can recognise it; STS callers are never recorded. While on, the sidebar lists the
+  registries (`gateway-tokens-recorder-list`, the shared `TrustRecorderEntriesSummary`) or says
+  there is none (`gateway-tokens-recorder-empty`), and **Configure registries…**
+  (`gateway-tokens-recorder-configure-button`) opens the element's fullscreen editor
+  (`GatewayTokensRecorderFullscreenPanel`): the Trust Recorder's own `TrustRecorderEntriesEditor`
+  and `TrustRecorderEntryForm`, with their test ids prefixed `gateway-tokens-recorder`
+  (`-entry-<index>-…`, `-add-entry`, `-save`, `-discard`, `-fullscreen-context-toggle`). While on,
+  the panel warns when the inbound Identity is missing or not From JWT Claims
+  (`gateway-tokens-recorder-identity-warning`, which says to set From JWT Claims and press **Use
+  sub**), when it reads a claim other than `sub` (`gateway-tokens-recorder-claim-warning`, which
+  never blocks Save), and when `GET /v1/config/surface-routing` reports `stable_caller_dids:
+  false` (`gateway-tokens-recorder-pepper-warning`, which says to set `AG_IDENTITY_HASH_PEPPER`).
+  The Identity and pepper conditions block Save through the element's feature dependencies, as
+  the gateway refuses the save; the Identity one is checked in the base view only, and the pepper
+  one passes while the routing settings are not loaded or predate the field. On with no complete
+  entry leaves the element incomplete. While off nothing blocks and Save leaves the field out,
+  which a PUT reads as removed. The element's config always holds `record_new_agents` and
+  `agent_recorder_entries`, read from the stored surface, so a canvas copy never brings back a
+  removed setting and a save writes back a stored one the operator did not touch. Variants use
+  the base surface's: `workload_agent_recorder` is one of the surface-level Access Point fields in
+  `variants/resolve.ts` (`ACCESS_POINT_IDENTIFIER_FIELDS`), never a variant override, and a
+  variant view shows it read-only.
+
 - A Transit Point's Rate Limit panel (`rate-limit/RateLimitPanel.tsx`) adds a **Per caller
   (optional)** section (`per-caller-rate-limit`) below the shared limit, with its explanation
   behind `field-help-rate-limit-per-caller`. It writes `transit.points[].per_caller_rate_limit`
@@ -1429,6 +1472,11 @@ Caller Context method lists use `<area>` `caller-auth-panel` (sidebar) or `calle
   Never describe it as signing records or setting the Authority.
 - The fullscreen editor opens with a collapsed `InfoBanner` explaining Authority, Entity, the
   entry Issuer and the surface Issuer, linked to the Trust elements guide.
+- That explainer, the entry cards and Save are `TrustRecorderEntriesEditor`, and the sidebar's
+  registry count and list `TrustRecorderEntriesSummary`; Gateway Tokens' Record new agents reuses
+  both, with the editor's and `TrustRecorderEntryForm`'s test ids prefixed
+  `gateway-tokens-recorder` instead of `trust-recorder` (see _Gateway Tokens (STS/WAG)_ under
+  Surface Builder).
 - The entry's explicit Authority select writes `authority_source: 'authority'` for a DID of the
   Authorities register and `'issuer'` for an Issuer; **Use surface Issuer** and **Explicit DID**
   remove it (see _Authority source_ under Trust Check). An entry whose Authority was deleted gets

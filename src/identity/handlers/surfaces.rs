@@ -976,6 +976,16 @@ fn declares_split(body: &serde_json::Value) -> bool {
     body.get("trust_check_split") == Some(&serde_json::Value::Bool(true))
 }
 
+/// A workload agent recorder records the DID a `from_jwt_claim` inbound identity gives each
+/// agent a Workload Authorization Grant brings, so it needs the MCP issuer's tokens, that
+/// identity, and a pepper that keeps the DID the same across restarts.
+fn validate_workload_agent_recorder(surface: &AgentSurface) -> Result<(), SurfaceApiError> {
+    match surface.workload_agent_recorder_problem(crate::identity::credential_identity::pepper_is_configured()) {
+        Some(problem) => Err(SurfaceApiError::BadRequest(problem.to_string())),
+        None => Ok(()),
+    }
+}
+
 /// Validate Transit Point-scoped Workload Binding on the base surface and
 /// every resolved variant, mapping the structured
 /// [`crate::config::agent_surface::WorkloadBindingSurfaceError`] into a
@@ -5003,6 +5013,7 @@ async fn validate_and_save_surface(
     validate_resolved_variants(&surface)?;
     reject_target_trust_checks_unless_target_runs_them(&surface)?;
     validate_workload_binding_config(&surface)?;
+    validate_workload_agent_recorder(&surface)?;
     validate_source_auth(&surface, existing)?;
     super::surface_caller_key::validate_caller_key(&surface)?;
     surface
@@ -5058,9 +5069,9 @@ async fn validate_and_save_surface(
     Ok((surface, warnings, others))
 }
 
-/// Whether an edit added, removed or changed the entries of the surface's Trust Recorder or
-/// of a Transit Point's, on the surface or in a variant. No recorder and a recorder without
-/// entries are the same.
+/// Whether an edit added, removed or changed the entries of the surface's Trust Recorder, of a
+/// Transit Point's, on the surface or in a variant, or of its workload agent recorder. No
+/// recorder and a recorder without entries are the same.
 fn trust_recorder_changed(
     before: &AgentSurface,
     after: &AgentSurface,
@@ -5103,7 +5114,17 @@ fn trust_recorder_changed(
             })
             .collect()
     };
-    entries(before.trust_recorder()) != entries(after.trust_recorder()) || point_entries(before) != point_entries(after)
+    let agent_entries = |surface: &AgentSurface| {
+        entries(
+            surface
+                .access_point
+                .workload_agent_recorder
+                .as_ref(),
+        )
+    };
+    entries(before.trust_recorder()) != entries(after.trust_recorder())
+        || point_entries(before) != point_entries(after)
+        || agent_entries(before) != agent_entries(after)
 }
 
 /// Per RFC 7396 the media type for a JSON Merge Patch body MUST be
@@ -9371,6 +9392,7 @@ mod validation_tests {
                 trust_check_list: Vec::new(),
                 header_metadata_mapping: None,
                 trust_recorder: None,
+                workload_agent_recorder: None,
                 publish_to_did_document: false,
                 supported_extensions: Vec::new(),
                 primary_extension: None,

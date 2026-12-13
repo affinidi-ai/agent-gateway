@@ -102,6 +102,7 @@ pub struct TargetFixture {
     pub custom_metadata: Option<Value>,
     pub policy: Option<String>,
     pub response_policy: Option<String>,
+    pub workload_binding: Option<Value>,
 }
 
 impl Default for TargetFixture {
@@ -122,6 +123,7 @@ impl Default for TargetFixture {
             custom_metadata: None,
             policy: None,
             response_policy: None,
+            workload_binding: None,
         }
     }
 }
@@ -172,6 +174,7 @@ impl AgentSurfaceFixture {
                 custom_metadata: None,
                 policy: None,
                 response_policy: None,
+                workload_binding: None,
             },
             outbound_credentials: Vec::new(),
             transit: None,
@@ -271,6 +274,14 @@ impl AgentSurfaceFixture {
         self.access_point
             .trust_recorder_entries
             .push(entry);
+        self
+    }
+
+    pub fn with_target_workload_binding(
+        mut self,
+        workload_binding: Value,
+    ) -> Self {
+        self.target.workload_binding = Some(workload_binding);
         self
     }
 
@@ -530,6 +541,9 @@ impl AgentSurfaceFixture {
         if let Some(auth) = &self.target.auth {
             target["auth"] = auth.clone();
         }
+        if let Some(workload_binding) = &self.target.workload_binding {
+            target["workload_binding"] = workload_binding.clone();
+        }
         if let Some(mirror) = &self.target.mirror {
             target["networking"]["mirror"] = mirror.clone();
         }
@@ -713,6 +727,7 @@ impl Default for AgentSurfaceFixture {
                 custom_metadata: None,
                 policy: None,
                 response_policy: None,
+                workload_binding: None,
             },
             outbound_credentials: Vec::new(),
             transit: None,

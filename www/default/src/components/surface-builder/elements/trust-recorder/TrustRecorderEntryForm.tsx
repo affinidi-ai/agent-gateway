@@ -8,6 +8,7 @@ import FormSelect, { type FormSelectOption } from '../../../shared/FormSelect';
 import { missingAuthorityDid } from '../_shared/authorityReference';
 import MissingAuthorityWarning from '../_shared/MissingAuthorityWarning';
 import {
+  isCompleteCustomResource,
   SURFACE_ISSUER_DID_TEMPLATE,
   type CustomResource,
   type EntityTarget,
@@ -46,6 +47,8 @@ interface TrustRecorderEntryFormProps {
    * before they've tried to save.
    */
   saveAttempted?: boolean;
+  /** Prefix of the form's test ids, `<prefix>-entry-<index>-…`; `trust-recorder` by default. */
+  testIdPrefix?: string;
 }
 
 const TrustRecorderEntryForm: React.FC<TrustRecorderEntryFormProps> = ({
@@ -63,14 +66,12 @@ const TrustRecorderEntryForm: React.FC<TrustRecorderEntryFormProps> = ({
   addCustomResource,
   removeCustomResourceAt,
   saveAttempted = false,
+  testIdPrefix = 'trust-recorder',
 }) => {
-  const tid = (suffix: string) => `trust-recorder-entry-${index}-${suffix}`;
+  const tid = (suffix: string) => `${testIdPrefix}-entry-${index}-${suffix}`;
   const surfaceIssuerProblem = useSurfaceIssuerProblem();
-  const hasCompleteCustomResource = entry.custom_resources.some(
-    r =>
-      r.action.trim().length > 0 && r.resource.trim().length > 0 && r.record_type.trim().length > 0
-  );
-  const noRecordSource = !entry.include_owned_agent && !hasCompleteCustomResource;
+  const noRecordSource =
+    !entry.include_owned_agent && !entry.custom_resources.some(isCompleteCustomResource);
 
   // Build the Trust Registry option list — mirrors the Trust Check
   // fullscreen dropdown so the same connected / description / DID

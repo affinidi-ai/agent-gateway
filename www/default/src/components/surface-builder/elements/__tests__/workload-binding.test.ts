@@ -193,5 +193,74 @@ describe('workload-binding config converters', () => {
       expect(errs).toHaveLength(1);
       expect(errs[0].message).toMatch(/duplicate/i);
     });
+
+    it("rejects the caller field the gateway keeps for a grant's provenance", () => {
+      expect(validateWorkloadBinding(base(['@workload_grant']))).toEqual([
+        {
+          field: 'caller_context_fields',
+          message: "Caller field '@workload_grant' is reserved for the gateway's provenance",
+        },
+      ]);
+    });
+  });
+
+  describe('provenance', () => {
+    const target = (provenance?: string): WorkloadBindingFormConfig => ({
+      enabled: true,
+      caller_source: 'authorization_bearer_jwt',
+      caller_context_fields: [],
+      chain_caller_credentials: false,
+      provenance,
+    });
+
+    it('reads a stored provenance, and none when absent', () => {
+      expect(
+        workloadBindingApiToForm({
+          enabled: true,
+          caller_source: 'authorization_bearer_jwt',
+          provenance: 'commitment',
+        }).provenance
+      ).toBe('commitment');
+      const absent = workloadBindingApiToForm({ enabled: true, caller_source: 'did' });
+      expect(absent.provenance).toBeUndefined();
+      expect('provenance' in absent).toBe(true);
+    });
+
+    it.each(['method', 'platform', 'commitment', 'full'])(
+      'writes provenance %s on the target leg',
+      level => {
+        expect(workloadBindingFormToApi(target(level))).toEqual({
+          enabled: true,
+          caller_source: 'authorization_bearer_jwt',
+          provenance: level,
+        });
+      }
+    );
+
+    it('leaves provenance out while it is off', () => {
+      expect(workloadBindingFormToApi(target(undefined))).not.toHaveProperty('provenance');
+      expect(workloadBindingFormToApi(target(''))).not.toHaveProperty('provenance');
+    });
+
+    it("writes provenance for a Transit Point's binding as for the Target's", () => {
+      expect(workloadBindingFormToApi(target('full'))).toHaveProperty('provenance', 'full');
+    });
+
+    it('round-trips a target provenance through api → form → api', () => {
+      const api = workloadBindingFormToApi(target('platform'));
+      expect(workloadBindingFormToApi(workloadBindingApiToForm(api))).toEqual(api);
+    });
+
+    it('accepts the four levels and off, and refuses any other value', () => {
+      for (const level of [undefined, '', 'method', 'platform', 'commitment', 'full']) {
+        expect(validateWorkloadBinding(target(level))).toEqual([]);
+      }
+      expect(validateWorkloadBinding(target('everything'))).toEqual([
+        {
+          field: 'provenance',
+          message: 'Provenance must be Method, Platform, Commitment or Full',
+        },
+      ]);
+    });
   });
 });

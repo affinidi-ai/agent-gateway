@@ -29,6 +29,7 @@ pub mod token_exchange;
 pub mod token_origin;
 pub mod trust_check;
 pub mod types;
+pub mod workload_agent_recorder;
 pub mod workload_grant;
 pub mod workload_issuer_admin;
 pub mod workload_issuers;

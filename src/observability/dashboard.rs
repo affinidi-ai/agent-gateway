@@ -2528,13 +2528,18 @@ pub(crate) async fn build_identity_list_with(
 /// `not_attempted` before the first one. On a surface whose only recorders are its Transit
 /// Points', an identity carries an outcome only once one was stored for it, since those
 /// recorders write only the DIDs their Transit Points call out under. A DID managed on several
-/// such surfaces carries the worst of their outcomes, with the surface it came from. Every
-/// other identity carries none.
+/// such surfaces carries the worst of their outcomes, with the surface it came from. A caller
+/// identity carries the outcome its surface's workload agent recorder stored for it, and none
+/// before one is stored, since that recorder writes only the agents Workload Authorization
+/// Grants bring, never an STS client's user. Every other identity carries none.
 async fn recorder_status_for(
     identity: &IdentityInfo,
     surfaces_by_id: &std::collections::HashMap<&str, &crate::config::agent_surface::AgentSurface>,
     recorder_status: &TrustRecorderStatusStore,
 ) -> Option<(RecorderStatus, ManagedSurfaceInfo)> {
+    if identity.origin == Some(IdentityOrigin::ExternalCaller) {
+        return workload_agent_status(identity, surfaces_by_id, recorder_status).await;
+    }
     if identity.origin != Some(IdentityOrigin::Managed) {
         return None;
     }
@@ -2563,6 +2568,37 @@ async fn recorder_status_for(
         }
     }
     worst
+}
+
+/// The outcome the workload agent recorder of the surface `identity` was minted for stored for
+/// it, with that surface.
+async fn workload_agent_status(
+    identity: &IdentityInfo,
+    surfaces_by_id: &std::collections::HashMap<&str, &crate::config::agent_surface::AgentSurface>,
+    recorder_status: &TrustRecorderStatusStore,
+) -> Option<(RecorderStatus, ManagedSurfaceInfo)> {
+    let surface_id = identity
+        .surface_id
+        .as_deref()
+        .or(identity
+            .channel_config_id
+            .as_deref())?;
+    let surface = surfaces_by_id.get(surface_id)?;
+    surface
+        .access_point
+        .workload_agent_recorder
+        .as_ref()
+        .filter(|recorder| !recorder.entries.is_empty())?;
+    let status = recorder_status
+        .status_for(&surface.surface_id, &identity.did)
+        .await?;
+    Some((
+        status,
+        ManagedSurfaceInfo {
+            surface_id: surface.surface_id.clone(),
+            surface_name: surface.name.clone(),
+        },
+    ))
 }
 
 fn recorder_severity(state: RecorderState) -> u8 {
@@ -3596,6 +3632,59 @@ mod tests {
                     "{did} must not carry a recorder status: {json}"
                 );
             }
+        }
+
+        #[tokio::test]
+        async fn test_a_wag_agent_carries_the_outcome_its_surfaces_workload_agent_recorder_stored() {
+            use crate::trust_registry_verification::recorder_status::{
+                EntryStatus, RecorderState, TrustRecorderStatusStore,
+            };
+            let status_store = TrustRecorderStatusStore::in_memory();
+            status_store
+                .record(
+                    "oxygen",
+                    CALLER_DID,
+                    vec![EntryStatus::from_counts("tr-1", 1, 0, 0, None)],
+                    Utc::now(),
+                    Utc::now(),
+                )
+                .await
+                .unwrap();
+            let mut recording = surface("oxygen", "OXYGEN");
+            recording
+                .access_point
+                .workload_agent_recorder = surface_with_recorder("oxygen", "OXYGEN")
+                .access_point
+                .trust_recorder;
+            let rows = list_with_recorder(
+                vec![caller(CALLER_DID), caller("did:web:acme.com:other")],
+                std::slice::from_ref(&recording),
+                &status_store,
+            )
+            .await;
+
+            assert_eq!(
+                rows[CALLER_DID]
+                    .trust_recorder
+                    .as_ref()
+                    .map(|status| status.state),
+                Some(RecorderState::Recorded)
+            );
+            assert!(
+                rows["did:web:acme.com:other"]
+                    .trust_recorder
+                    .is_none(),
+                "a caller nothing was recorded for, such as an STS client's user, carries no status"
+            );
+
+            let rows =
+                list_with_recorder(vec![caller(CALLER_DID)], &[surface("oxygen", "OXYGEN")], &status_store).await;
+            assert!(
+                rows[CALLER_DID]
+                    .trust_recorder
+                    .is_none(),
+                "a surface that records no workload agents"
+            );
         }
 
         #[tokio::test]

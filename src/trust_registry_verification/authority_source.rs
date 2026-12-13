@@ -169,6 +169,19 @@ fn visit_surface(
             .trust_recorder
             .as_mut(),
     );
+    for entry in surface
+        .access_point
+        .workload_agent_recorder
+        .iter_mut()
+        .flat_map(|recorder| {
+            recorder
+                .entries
+                .as_mut_slice()
+        })
+    {
+        let used_by = AuthorityUse::trust_recorder(entry, None, None);
+        visit(&entry.authority_did, &mut entry.authority_source, used_by, "authority_source");
+    }
     for variant in &mut surface.variants {
         let overrides = &mut variant.overrides;
         let (access_point, trust_recorder) = match overrides

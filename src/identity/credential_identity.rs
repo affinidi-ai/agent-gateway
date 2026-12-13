@@ -770,7 +770,7 @@ pub fn scope_transit_token_identity(
 /// default), namespaced by `namespace_claims` so the same object id under
 /// different tenants / issuers yields distinct DIDs. The peppered HMAC keeps
 /// the derivation stable across gateways that share `AG_IDENTITY_HASH_PEPPER`.
-fn jwt_claim_fields_and_hash(
+pub(crate) fn jwt_claim_fields_and_hash(
     claim: &str,
     namespace_claims: &[String],
     claims: &JsonValue,

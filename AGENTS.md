@@ -174,8 +174,11 @@ in [`docs/CONFIGURATION_REFERENCE.md`](docs/CONFIGURATION_REFERENCE.md#transit-p
 
 The Surface Builder's Workload Binding caller field allowlist takes claim names or dot paths into
 nested claims (`realm_access.roles`) and refuses blank, duplicate and over-long fields, whitespace
-around a path segment and paths with an empty segment, as the gateway's save does; see _Surface
-Builder_ in
+around a path segment, paths with an empty segment and the reserved `@workload_grant`, as the
+gateway's save does. Every Workload Binding, the Target's and a Transit Point's, has a
+**Provenance** select (Off, Method, Platform, Commitment, Full) writing its `provenance`, with one
+line saying what the receiving side learns about a WAG caller's grant at each level; see
+_Surface Builder_ in
 [`www/default/AGENTS.md`](www/default/AGENTS.md#surface-builder) and
 [`docs/SOURCE_AUTH.md`](docs/SOURCE_AUTH.md#workload-binding-caller-claims).
 
@@ -375,7 +378,12 @@ Configure link each, the gateway's MCP issuer (from `mcp_issuer` on
 the canvas draws it unconfigured while the gateway has no MCP issuer or nothing can get a token for
 its resource. A save sends the surface's
 other `mcp_http` settings with it and `authorization: null` once it is removed, which a PUT
-honours. See _Gateway Tokens (STS/WAG)_ under _Surface Builder_ in
+honours. Its **Record new agents in a trust registry** switch (off by default) writes
+`access_point.workload_agent_recorder`, so each new WAG agent's DID is recorded once when its first
+token is issued, never an STS client's user; it edits the registries with the Trust Recorder's
+entry editor, warns and blocks Save while the inbound Identity is not From JWT Claims or the
+gateway reports `stable_caller_dids: false` (no `AG_IDENTITY_HASH_PEPPER`), and is read-only in a
+variant view, since variants use the base surface's. See _Gateway Tokens (STS/WAG)_ under _Surface Builder_ in
 [`www/default/AGENTS.md`](www/default/AGENTS.md#surface-builder).
 
 The Credentials page keeps its **Credential Tokens** tab, which shows when each consent ends and

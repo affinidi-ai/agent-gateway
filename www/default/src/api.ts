@@ -3,6 +3,7 @@ import {
   AccessTokenMeta,
   AuditEventCatalogEntry,
   Authority,
+  AuthoritySource,
   CliLoginRequest,
   CreateAccessTokenRequest,
   CredentialRotation,
@@ -1590,6 +1591,21 @@ export interface ProtectedResourceConfig {
   scopes?: string[];
 }
 
+/** One trust registry a recorder writes to (`TrustRecorderEntry` in `src/config/types.rs`). */
+export interface SurfaceTrustRecorderEntry {
+  trust_registry_id: string;
+  issuer_did: string;
+  authority_did: string;
+  authority_source?: AuthoritySource;
+  include_owned_agent?: boolean;
+  custom_resources?: Array<{
+    action: string;
+    resource: string;
+    entity_target: 'issuer' | 'agent';
+    record_type: string;
+  }>;
+}
+
 export interface CallerAuthentication {
   methods: unknown[];
   /** `null` on a PUT removes the stored setting; leaving it out keeps it. */
@@ -1638,6 +1654,12 @@ export interface AgentSurface {
     terminate_trace_id?: boolean;
     /** Per-surface A2A settings (A2A and AP2 Access Points). Absent means both versions, envelope validation. */
     a2a?: { accepted_versions: string[]; validation: 'off' | 'envelope' | 'full' };
+    /**
+     * The trust registries each new WAG agent's DID is recorded in, once, when the MCP issuer
+     * issues its first token. Needs `mcp_http.authorization`, a `from_jwt_claim` inbound
+     * identity and stable caller DIDs; variants use the base surface's. A PUT without it removes it.
+     */
+    workload_agent_recorder?: { entries: SurfaceTrustRecorderEntry[] };
   };
   target: {
     endpoint: string;

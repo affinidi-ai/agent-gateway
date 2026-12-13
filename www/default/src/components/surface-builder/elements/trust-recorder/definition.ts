@@ -135,6 +135,34 @@ export function isTransitPointTrustRecorder(node: { slotId?: string } | undefine
   return node?.slotId === TRUST_RECORDER_TRANSIT_POINT_SLOT_ID;
 }
 
+/**
+ * Why `entries` cannot be saved, naming the first incomplete entry ("Entry <n>: " when there are
+ * several), or null when every entry names a registry, an Issuer and an Authority and writes at
+ * least one record.
+ */
+export function trustRecorderEntriesIncompleteReason(
+  entries: readonly TrustRecorderEntry[]
+): string | null {
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    const prefix = entries.length > 1 ? `Entry ${i + 1}: ` : '';
+    if (!e.trust_registry_id) return `${prefix}Trust registry must be selected`;
+    if (!e.issuer_did) return `${prefix}Issuer DID must be set`;
+    if (!e.authority_did) return `${prefix}Authority DID must be set`;
+    if (!e.include_owned_agent && !e.custom_resources.some(isCompleteCustomResource)) {
+      return `${prefix}Enable ownedAgent or add at least one custom resource`;
+    }
+  }
+  return null;
+}
+
+/** True when a custom record has an action, a resource and a record type. */
+export function isCompleteCustomResource(r: CustomResource): boolean {
+  return (
+    r.action.trim().length > 0 && r.resource.trim().length > 0 && r.record_type.trim().length > 0
+  );
+}
+
 /** The entries of a Trust Recorder node whose Authority the loaded register no longer has. */
 export function missingTrustRecorderAuthorities(
   config: any,
@@ -207,23 +235,7 @@ export const trustRecorderDefinition: NodeDefinition = {
   incompleteReason: c => {
     const entries = readEntries(c);
     if (entries.length === 0) return 'At least one Trust Registry entry is required';
-    for (let i = 0; i < entries.length; i++) {
-      const e = entries[i];
-      const prefix = entries.length > 1 ? `Entry ${i + 1}: ` : '';
-      if (!e.trust_registry_id) return `${prefix}Trust registry must be selected`;
-      if (!e.issuer_did) return `${prefix}Issuer DID must be set`;
-      if (!e.authority_did) return `${prefix}Authority DID must be set`;
-      const hasCustom = e.custom_resources.some(
-        r =>
-          r.action.trim().length > 0 &&
-          r.resource.trim().length > 0 &&
-          r.record_type.trim().length > 0
-      );
-      if (!e.include_owned_agent && !hasCustom) {
-        return `${prefix}Enable ownedAgent or add at least one custom resource`;
-      }
-    }
-    return null;
+    return trustRecorderEntriesIncompleteReason(entries);
   },
   ConfigPanel: TrustRecorderPanel,
   FullscreenPanel: TrustRecorderFullscreenPanel,

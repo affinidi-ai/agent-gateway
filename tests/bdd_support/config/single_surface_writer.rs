@@ -597,6 +597,10 @@ fn write_single_surface_config_inner(
         );
     }
 
+    if let Some(workload_binding) = &surface_config.target_workload_binding {
+        surface_fixture = surface_fixture.with_target_workload_binding(workload_binding.clone());
+    }
+
     if surface_config.api_key_inbound_identity {
         surface_fixture = surface_fixture
             .with_identity_slot("inbound", serde_json::json!({ "type": "from_api_key" }))

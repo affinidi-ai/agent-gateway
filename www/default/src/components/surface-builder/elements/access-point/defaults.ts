@@ -32,6 +32,11 @@ export interface RoutingConfig {
    * than the field, which says nothing either way.
    */
   mcp_issuer?: string | null;
+  /**
+   * Whether the DIDs the gateway derives from caller credentials stay the same across restarts
+   * (`AG_IDENTITY_HASH_PEPPER` is set). Absent from a gateway older than the field.
+   */
+  stable_caller_dids?: boolean;
 }
 
 export interface ChannelPrefix {

@@ -1740,6 +1740,7 @@ mod tests {
                 trust_check_list: Vec::new(),
                 header_metadata_mapping: None,
                 trust_recorder: None,
+                workload_agent_recorder: None,
                 publish_to_did_document: false,
                 supported_extensions: vec![],
                 primary_extension: None,

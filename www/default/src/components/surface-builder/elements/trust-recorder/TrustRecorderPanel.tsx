@@ -12,13 +12,11 @@ import {
   isTransitPointTrustRecorder,
   missingTrustRecorderAuthorities,
   readEntries,
-  TRUST_RECORDER_ENTRIES_MAX,
   usesSurfaceIssuer,
 } from './definition';
 import NoSurfaceIssuerWarning, { useSurfaceIssuerProblem } from './NoSurfaceIssuerWarning';
+import TrustRecorderEntriesSummary from './TrustRecorderEntriesSummary';
 import TrustRecorderLeg from './TrustRecorderLeg';
-
-const PREVIEW_MAX = 5;
 
 interface TrustRecorderContext {
   title: string;
@@ -49,8 +47,6 @@ const TrustRecorderPanel: React.FC<ConfigPanelProps> = ({ node, config, openFull
   const surfaceIssuerProblem = useSurfaceIssuerProblem();
   const authorityDids = useOptionalSurfaceMeta()?.authorityDids;
   const missingAuthorities = missingTrustRecorderAuthorities(config, authorityDids);
-  const shown = entries.slice(0, PREVIEW_MAX);
-  const remaining = entries.length - shown.length;
   const context = describeContext(isTransitPointTrustRecorder(node));
   const renderEmptyState = () => (
     <div className="py-2 text-center" data-testid="trust-recorder-panel-empty-state">
@@ -76,41 +72,7 @@ const TrustRecorderPanel: React.FC<ConfigPanelProps> = ({ node, config, openFull
 
   const renderEntriesList = () => (
     <div data-testid="trust-recorder-panel-list">
-      <div className="d-flex flex-wrap align-items-center gap-1 mb-2">
-        <span
-          className={`badge ${entries.length > 0 ? 'text-bg-primary' : 'text-bg-secondary'}`}
-          style={{ fontSize: '10px' }}
-        >
-          {entries.length}/{TRUST_RECORDER_ENTRIES_MAX} registries
-        </span>
-      </div>
-      <ul className="list-unstyled mb-2" style={{ fontSize: '11px' }}>
-        {shown.map((e, idx) => {
-          const triples = e.include_owned_agent ? 'ownedAgent' : '';
-          const custom =
-            e.custom_resources.length > 0 ? ` · +${e.custom_resources.length} custom` : '';
-          return (
-            <li
-              key={`${e.trust_registry_id || 'na'}-${idx}`}
-              className="text-muted"
-              style={{
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
-              }}
-            >
-              Entry {idx + 1} · {e.trust_registry_id || 'no registry'}
-              {triples ? ` · ${triples}` : ''}
-              {custom}
-            </li>
-          );
-        })}
-        {remaining > 0 && (
-          <li className="text-muted fst-italic pt-1" style={{ fontSize: '11px' }}>
-            +{remaining} more
-          </li>
-        )}
-      </ul>
+      <TrustRecorderEntriesSummary entries={entries} />
       {surfaceIssuerProblem && entries.some(usesSurfaceIssuer) && (
         <NoSurfaceIssuerWarning
           testid="trust-recorder-panel-no-surface-issuer-warning"
