@@ -15,8 +15,14 @@ use tracing::{debug, info, warn};
 
 /// Paths that are exempt from session authentication.
 /// These include auth flows, health checks, protocol endpoints, and public resources.
-const PUBLIC_EXACT_PATHS: &[&str] =
-    &["/v1/terms/applicable", "/api/v1/terms/applicable", "/v1/terms/provider-health", "/api/v1/terms/provider-health"];
+const PUBLIC_EXACT_PATHS: &[&str] = &[
+    "/v1/terms/applicable",
+    "/api/v1/terms/applicable",
+    "/v1/terms/provider-health",
+    "/api/v1/terms/provider-health",
+    "/v1/csp-reports",
+    "/api/v1/csp-reports",
+];
 const CONSENT_PENDING_PATHS: &[&str] = &[
     "/v1/terms/applicable",
     "/api/v1/terms/applicable",
@@ -68,7 +74,7 @@ const PUBLIC_PATH_PREFIXES: &[&str] = &[
 ];
 
 /// Returns true if the given path is considered public and should bypass session auth.
-fn is_public_path(path: &str) -> bool {
+pub(crate) fn is_public_path(path: &str) -> bool {
     PUBLIC_EXACT_PATHS.contains(&path)
         || PUBLIC_PATH_PREFIXES
             .iter()

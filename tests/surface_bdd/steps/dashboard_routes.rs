@@ -143,6 +143,98 @@ fn dashboard_page_is_served(world: &mut SurfaceWorld) {
     );
 }
 
+fn page_header<'a>(
+    world: &'a SurfaceWorld,
+    name: &str,
+) -> &'a str {
+    page_response(world)
+        .headers
+        .get(name)
+        .map(String::as_str)
+        .unwrap_or_default()
+}
+
+fn page_policy_directives(world: &SurfaceWorld) -> Vec<&str> {
+    page_header(world, "content-security-policy")
+        .split(';')
+        .map(str::trim)
+        .collect()
+}
+
+#[then("the page allows scripts, styles, fonts and connections only from the gateway")]
+fn page_allows_only_the_gateway(world: &mut SurfaceWorld) {
+    let directives = page_policy_directives(world);
+    for directive in [
+        "default-src 'self'",
+        "script-src 'self'",
+        "style-src 'self' 'unsafe-inline'",
+        "font-src 'self' data:",
+        "connect-src 'self'",
+        "object-src 'none'",
+        "frame-ancestors 'none'",
+    ] {
+        assert!(directives.contains(&directive), "{directive} in {directives:?}");
+    }
+}
+
+#[then(expr = "the page reports what its Content-Security-Policy blocks to {string}")]
+fn page_reports_violations_to(
+    world: &mut SurfaceWorld,
+    path: String,
+) {
+    let directives = page_policy_directives(world);
+    let expected = format!("report-uri {path}");
+    assert!(directives.contains(&expected.as_str()), "{expected} in {directives:?}");
+}
+
+#[then(expr = "the page's Cross-Origin-Opener-Policy is {string}")]
+fn page_opener_policy_is(
+    world: &mut SurfaceWorld,
+    expected: String,
+) {
+    assert_eq!(page_header(world, "cross-origin-opener-policy"), expected);
+}
+
+#[when(expr = "a browser reports that the Content-Security-Policy blocked {string} under {string}")]
+async fn browser_reports_a_violation(
+    world: &mut SurfaceWorld,
+    blocked: String,
+    directive: String,
+) {
+    ensure_gateway_running(world).await;
+    let port = world
+        .infra
+        .as_ref()
+        .expect("the gateway must be running")
+        .gateway_port;
+    let report = serde_json::json!({"csp-report": {
+        "document-uri": format!("http://127.0.0.1:{port}/settings/general"),
+        "effective-directive": directive,
+        "violated-directive": directive,
+        "blocked-uri": blocked,
+    }});
+    let response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/api/v1/csp-reports"))
+        .header("content-type", "application/csp-report")
+        .body(report.to_string())
+        .send()
+        .await
+        .unwrap_or_else(|error| panic!("POST /api/v1/csp-reports: {error}"));
+    world.caller_response = Some(RecordedResponse {
+        status: response.status().as_u16(),
+        headers: collect_headers(response.headers()),
+        body: serde_json::Value::Null,
+    });
+}
+
+#[then(expr = "the report is answered with {int}")]
+fn report_is_answered_with(
+    world: &mut SurfaceWorld,
+    status: u16,
+) {
+    assert_eq!(page_response(world).status, status);
+}
+
 #[then("the page says the Admin API path was not found")]
 fn page_says_api_path_not_found(world: &mut SurfaceWorld) {
     let response = page_response(world);

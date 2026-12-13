@@ -634,6 +634,15 @@ scalable, reproducible, and automatable deployments.
 
 ![The Surface Builder canvas for an A2A surface named Booking Agent: a human and a calling agent reach the Access Point at gateway.example.com, pass through Rate Limit, Identity, and Policy elements to the managed agent, which reaches its external target, with the element palette on the left](assets/diagrams/screenshot-surface-builder.jpg)
 
+The dashboard's pages load scripts, styles, fonts and images only from the gateway itself: its
+static files are served with `Content-Security-Policy: default-src 'self'; script-src 'self';
+style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src
+'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none';
+report-uri /api/v1/csp-reports` and `Cross-Origin-Opener-Policy: same-origin`, besides
+`X-Frame-Options: DENY` and `X-Content-Type-Options: nosniff`. A browser reports what the policy
+blocks to `POST /api/v1/csp-reports`, which the gateway logs
+([`OBSERVABILITY.md`](OBSERVABILITY.md#dashboard-content-security-policy-reports)).
+
 The gateway integrates with the rest of an enterprise estate: OpenTelemetry for metrics,
 logs, and traces; email and Slack for operator notifications; and webhooks for system
 integration. See [`INTEGRATIONS.md`](INTEGRATIONS.md) for the events and publishers.

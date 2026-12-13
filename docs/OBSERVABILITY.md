@@ -510,6 +510,22 @@ The values are the preview's wire spellings, empty when absent. The event never 
 a credential, a secret or provider id, or card content. A preview records no connection, gateway
 fault, rejected request or Trust Recorder write, so it leaves the dashboard metrics as they were.
 
+## Dashboard Content-Security-Policy reports
+
+The dashboard's static files are served with a Content-Security-Policy whose `report-uri` is
+`/api/v1/csp-reports`, so a browser that blocks something on a dashboard page reports it there
+(see [Managing the gateway](CAPABILITIES.md#managing-the-gateway)). The endpoint needs no session,
+reads at most 16 KiB and answers `204` whatever the body holds. It logs each report it can read,
+in the `report-uri` or the Reporting API format, as one `WARN` event on the `csp_report` target,
+at most 30 a minute across all callers; the rest are dropped.
+
+| Event | Fields |
+| --- | --- |
+| `Dashboard Content-Security-Policy violation` | `directive` (the effective directive), `blocked` (the blocked URL, or `inline` or `eval`), `document` (the page) |
+
+Each field is cut at 256 characters, without control characters, and a URL loses its query and
+fragment, so a token in it is not logged.
+
 ## Proof purpose metric
 
 `agent_gateway_proof_purpose_mismatch_total{role,reason}` is a Prometheus counter incremented
