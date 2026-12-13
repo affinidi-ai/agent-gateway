@@ -63,9 +63,10 @@ module.exports = {
             minSize: 20000,
             cacheGroups: {
               // The bundled third-party styles (src/styles/vendor.css) in one stylesheet, in the
-              // order that file imports them, so SB Admin 2 still applies before Bootstrap 5.
+              // order that file imports them, so Bootstrap 5 still applies after SB Admin 2, which
+              // public/index.html links first.
               vendorStyles: {
-                test: /[\\/](node_modules[\\/](@fortawesome[\\/]fontawesome-free|@fontsource[\\/]nunito|bootstrap)[\\/].*|src[\\/](vendor[\\/].*|styles[\\/]vendor))\.css$/,
+                test: /[\\/](node_modules[\\/](@fortawesome[\\/]fontawesome-free|@fontsource[\\/]nunito|bootstrap)[\\/].*|src[\\/]styles[\\/]vendor)\.css$/,
                 type: "css/mini-extract",
                 name: "vendor-styles",
                 priority: 50,

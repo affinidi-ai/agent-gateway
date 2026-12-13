@@ -66,13 +66,15 @@ Applies to:
     and new tabs reach the proxy and return 404. Agent endpoints default to `/agents/<surface-name>`,
     so `/agents` in particular is never a dashboard route. Add every new top-level route to
     `SPA_RESERVED_TOP_LEVEL` in `src/proxy/paths.rs`.
-12. Third-party styles, fonts and scripts ship in the bundle, never from a CDN.
-    `src/styles/vendor.css` imports Font Awesome, the Nunito font, the SB Admin 2 theme
-    (`src/vendor/sb-admin-2`, byte for byte its npm 4.1.4 release, with its licence) and
-    Bootstrap 5, in that order, and `src/index.tsx` imports it and the Bootstrap 5 script first.
-    The production build keeps those styles in one `vendor-styles` stylesheet
-    (`craco.config.js`), so SB Admin 2 still applies before Bootstrap 5. `src/indexHtml.test.ts`
-    fails on any `href` or `src` in `public/index.html` that names another origin.
+12. Third-party styles, fonts and scripts ship with the dashboard, never from a CDN.
+    `public/index.html` links the SB Admin 2 theme first
+    (`public/dashboard/vendor/sb-admin-2`, byte for byte its npm 4.1.4 release, with its licence,
+    copied as is so the build does not rewrite it). `src/styles/vendor.css` imports Font Awesome,
+    the Nunito font and Bootstrap 5, in that order, and `src/index.tsx` imports it and the
+    Bootstrap 5 script first. The production build keeps those styles in one `vendor-styles`
+    stylesheet (`craco.config.js`), so Bootstrap 5 still applies after SB Admin 2.
+    `src/indexHtml.test.ts` fails on any `href` or `src` in `public/index.html` that names another
+    origin.
 
 ## Toasts
 

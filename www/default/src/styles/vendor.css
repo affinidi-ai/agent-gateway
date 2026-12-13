@@ -1,5 +1,5 @@
-/* The third-party styles the dashboard ships with, in the order they apply: Font Awesome icons,
-   the Nunito font, the SB Admin 2 theme and Bootstrap 5 over it. */
+/* The third-party styles bundled with the dashboard, in the order they apply: Font Awesome icons,
+   the Nunito font and Bootstrap 5. public/index.html links the SB Admin 2 theme before them. */
 @import '~@fortawesome/fontawesome-free/css/all.min.css';
 @import '~@fontsource/nunito/200.css';
 @import '~@fontsource/nunito/200-italic.css';
@@ -15,5 +15,4 @@
 @import '~@fontsource/nunito/800-italic.css';
 @import '~@fontsource/nunito/900.css';
 @import '~@fontsource/nunito/900-italic.css';
-@import '../vendor/sb-admin-2/sb-admin-2.min.css';
 @import '~bootstrap/dist/css/bootstrap.min.css';
