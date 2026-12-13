@@ -101,6 +101,37 @@ async fn id_jag_header_names_another_algorithm(
     });
 }
 
+#[given(expr = "agent {string}'s ID-JAG claims issuer {string} and is re-signed by the trust agent's key")]
+async fn id_jag_claims_another_issuer(
+    world: &mut SurfaceWorld,
+    owner: String,
+    issuer: String,
+) {
+    let id_jag = world
+        .sts_id_jags
+        .get(&owner)
+        .cloned()
+        .expect("an ID-JAG was obtained");
+    let (header, rest) = id_jag
+        .split_once('.')
+        .expect("a compact JWT");
+    let (payload, _) = rest
+        .split_once('.')
+        .expect("a compact JWT");
+    let mut claims: Value = serde_json::from_slice(
+        &b64()
+            .decode(payload)
+            .expect("base64url"),
+    )
+    .expect("JSON");
+    claims["iss"] = json!(issuer);
+    let input = format!("{header}.{}", b64().encode(serde_json::to_vec(&claims).expect("claims")));
+    let signature = agent(world).ml_dsa_87_signature(&input);
+    world
+        .sts_id_jags
+        .insert(owner, format!("{input}.{signature}"));
+}
+
 #[then("the issued token is signed with ML-DSA-87 by the trust agent's key")]
 async fn issued_token_is_signed_with_ml_dsa_87(world: &mut SurfaceWorld) {
     let token = issued_token(world);

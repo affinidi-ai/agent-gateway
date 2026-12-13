@@ -674,6 +674,19 @@ impl SigningTrustAgent {
             .public
     }
 
+    /// The base64url ML-DSA-87 signature of the token key over a JWS signing input.
+    pub fn ml_dsa_87_signature(
+        &self,
+        input: &str,
+    ) -> String {
+        let key = self
+            .agent
+            .ml_dsa_token_key
+            .as_ref()
+            .expect("the agent holds an ML-DSA-87 token key");
+        b64(&affinidi_crypto::ml_dsa::sign_ml_dsa_87(&key.seed, input.as_bytes()).expect("ML-DSA-87 sign"))
+    }
+
     /// Whether a compact JWS was signed by the ML-DSA-87 token key.
     pub fn signed_ml_dsa_87_jws(
         &self,

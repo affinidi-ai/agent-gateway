@@ -5,7 +5,8 @@ Feature: Tokens a trust agent signs with an ML-DSA-87 key
   `alg: ML-DSA-87` and name the key by its short did:webvh verification method, never by an
   embedded key, and claim that did:webvh as their issuer. The gateway publishes the key as an
   ML-DSA-87 JWK and accepts its own ML-DSA-87 tokens back, but refuses one whose signature the
-  key does not verify or whose header names another algorithm than the key's. A key named as a
+  key does not verify, whose header names another algorithm than the key's, or that claims an
+  issuer the key does not belong to. A key named as a
   did:webvh verification method signs only when that DID publishes it under that name; a key named
   by its record signs as its context's did:webvh, under the method that publishes it. The gateway
   asks for its tokens through keys/sign-jws 0.3, the first version that lists ML-DSA-87, while an
@@ -109,4 +110,16 @@ Feature: Tokens a trust agent signs with an ML-DSA-87 key
     And agent "alpha" holds an identity assertion for subject "did:example:user"
     When agent "alpha" exchanges the identity assertion for a token scoped to audience "/reports"
     Then the response status is 500
+    And no token is issued
+
+  Scenario: A token signed by the gateway's key but claiming another issuer is refused
+    Given the operator has connected, with control_key_algorithm "mldsa87", a trust agent whose context "orders" signs tokens with an ML-DSA-87 key
+    And the gateway signs through that trust agent by default
+    And the operator has a managed connection for agent "alpha" that can issue ID-JAG
+    And agent "alpha" holds an identity assertion for subject "did:example:user"
+    And agent "alpha" has obtained an ID-JAG redeemable at the gateway
+    And agent "alpha"'s ID-JAG claims issuer "did:webvh:QmOther:other.example" and is re-signed by the trust agent's key
+    When agent "alpha" redeems the ID-JAG for a token scoped to audience "/reports"
+    Then the response status is 400
+    And the response is an "invalid_grant" error
     And no token is issued

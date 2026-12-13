@@ -249,6 +249,22 @@ async fn issued_token_is_signed_with_eddsa(world: &mut SurfaceWorld) {
         .expect("the token verifies under the published key");
 }
 
+#[then("the published token keys are ML-DSA-87 keys only")]
+async fn published_token_keys_are_ml_dsa_87_only(world: &mut SurfaceWorld) {
+    let response = world
+        .caller_response
+        .as_ref()
+        .expect("the verifier read the keys");
+    assert_eq!(response.status, 200, "{}", response.body);
+    let keys = response.body["keys"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a key set: {}", response.body));
+    assert!(!keys.is_empty(), "{}", response.body);
+    for key in keys {
+        assert_eq!((&key["kty"], &key["alg"]), (&json!("AKP"), &json!("ML-DSA-87")), "{key}");
+    }
+}
+
 /// The algorithm of the key `document` publishes as `method_id`.
 fn key_algorithm(
     document: &Value,

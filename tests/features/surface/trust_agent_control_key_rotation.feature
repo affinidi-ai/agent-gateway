@@ -90,3 +90,16 @@ Feature: The gateway rotates the control key it uses with its trust agent
     When the operator rotates the control key
     Then the admin API response status is 502
     And the gateway's did:webvh still declares only its first key, and the trust agent took no other
+
+  Scenario: A rotation that names an unknown algorithm is refused
+    Given a trust agent that knows the gateway by its published did:webvh
+    When the operator rotates the control key to algorithm "rsa"
+    Then the admin API response status is 400
+    And the trust agent was asked to move nothing
+
+  Scenario: The audit record of a rotation names the algorithm of the old and the new key
+    Given a trust agent that knows the gateway by its published did:webvh
+    And the VP Audit Log keeps every audit event
+    When the operator rotates the control key to ML-DSA-87
+    Then the admin API response status is 200
+    And the VP Audit Log records the control key rotated from "ed25519" to "mldsa87"

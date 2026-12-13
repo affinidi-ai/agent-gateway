@@ -223,6 +223,7 @@ async fn trust_agent_can_no_longer_be_reached(world: &mut SurfaceWorld) {
 
 #[when("a verifier reads the gateway's published token keys")]
 async fn verifier_reads_published_token_keys(world: &mut SurfaceWorld) {
+    crate::steps::when::ensure_gateway_running(world).await;
     let port = world
         .infra
         .as_ref()

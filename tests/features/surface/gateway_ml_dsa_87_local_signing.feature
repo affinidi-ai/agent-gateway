@@ -2,7 +2,7 @@ Feature: The gateway signs with its own ML-DSA-87 key
   With no trust agent signing for it, a gateway whose did.signing_key_algorithm is mldsa87 signs
   with an ML-DSA-87 key that its did:webvh publishes as {did}#key-3. Its credentials carry an
   mldsa87-jcs-2024 proof and its tokens name ML-DSA-87 with that key as their kid, as a trust
-  agent's ML-DSA-87 key signs them. A gateway set to ed25519 keeps signing as it always did:
+  agent's ML-DSA-87 key signs them, and it publishes only that key for verifiers of its tokens. A gateway set to ed25519 keeps signing as it always did:
   eddsa-rdfc-2022 proofs and EdDSA tokens. Its DID document lists only the key that signs its
   credentials under assertionMethod, so a verifier that wants a proof per algorithm listed there
   accepts their single proof. Every version of its DID log commits to the next
@@ -76,3 +76,8 @@ Feature: The gateway signs with its own ML-DSA-87 key
     When agent "alpha" exchanges the identity assertion for a token scoped to audience "/reports"
     Then the response status is 200
     And the issued token is signed with EdDSA by the gateway's own key
+
+  Scenario: An ML-DSA-87 gateway publishes only ML-DSA-87 keys for its tokens
+    Given the gateway signs with its own "mldsa87" key
+    When a verifier reads the gateway's published token keys
+    Then the published token keys are ML-DSA-87 keys only

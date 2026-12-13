@@ -99,6 +99,16 @@ async fn operator_rotates_the_control_key_to_ml_dsa_87(world: &mut SurfaceWorld)
     world.admin_response = Some(response);
 }
 
+#[when(expr = "the operator rotates the control key to algorithm {string}")]
+async fn operator_rotates_the_control_key_to_algorithm(
+    world: &mut SurfaceWorld,
+    algorithm: String,
+) {
+    let body = serde_json::json!({ "algorithm": algorithm });
+    let response = send(world, Method::POST, "/v1/vta/control-key/rotate", Some(&body)).await;
+    world.admin_response = Some(response);
+}
+
 #[given("the operator has rotated the control key")]
 async fn operator_has_rotated_the_control_key(world: &mut SurfaceWorld) {
     let response = send(world, Method::POST, "/v1/vta/control-key/rotate", None).await;
@@ -389,4 +399,17 @@ async fn still_declares_only_its_first_key(world: &mut SurfaceWorld) {
             .signed_in_as()
             .contains(&"key-2".to_string())
     );
+}
+
+#[then(expr = "the VP Audit Log records the control key rotated from {string} to {string}")]
+async fn audit_log_records_the_rotation_algorithms(
+    world: &mut SurfaceWorld,
+    previous: String,
+    current: String,
+) {
+    crate::steps::trust_agent_security_records::security_record(world, "trust_agent_control_key_rotated", |rotated| {
+        rotated["previous_control_key_algorithm"] == previous.as_str()
+            && rotated["control_key_algorithm"] == current.as_str()
+    })
+    .await;
 }
