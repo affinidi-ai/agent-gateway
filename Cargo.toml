@@ -124,10 +124,10 @@ vta-signing = "0.1"
 affinidi-did-resolver-cache-sdk = { version = "0.11.1", features = [
     "agent-names",
 ] }
-affinidi-messaging-sdk = "0.55.2"
+affinidi-messaging-sdk = "0.56.0"
 
 affinidi-messaging-didcomm = "0.17.3"
-affinidi-tdk-common = "0.10.1"
+affinidi-tdk-common = "0.11.0"
 affinidi-did-common = "0.6.4"
 # Verifies `eddsa-jcs-2022` Data-Integrity proofs, which `ssi` does not implement
 # at any released version (and does not implement upstream either). `ssi` keeps
@@ -171,7 +171,7 @@ jsonschema = "0.41.0"
 # `serde_json_canonicalizer` rather than `serde_jcs`: this binary builds
 # `serde_json` with `arbitrary_precision` (the alloy stack enables it), under
 # which `serde_jcs` panics on any number it is asked to serialise.
-didwebvh-rs = { version = "0.10.1", optional = true }
+didwebvh-rs = { version = "0.11.0", optional = true }
 
 # WebAuthn for passkey authentication
 webauthn-rs = "0.5"
@@ -281,7 +281,7 @@ rustls-pki-types = "1"
 
 [dev-dependencies]
 # Builds the exact authentication error a mediator returns for a DID it does not admit.
-affinidi-did-authentication = "0.6.1"
+affinidi-did-authentication = "0.7.0"
 tempfile = "3.24.0"
 ts-rs = "11.0"
 cucumber = { version = "0.23", features = ["macros"] }
