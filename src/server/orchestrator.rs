@@ -2856,7 +2856,7 @@ pub async fn run_axum_proxy(
         let notification_store: Option<Arc<crate::integrations::FileSystemNotificationStore>> = {
             let auth_storage_ref = auth_state
                 .as_ref()
-                .map(|state| state.storage.as_ref());
+                .map(|state| state.storage.clone());
             match crate::integrations::FileSystemNotificationStore::new(
                 PathBuf::from(
                     &bootstrap_config

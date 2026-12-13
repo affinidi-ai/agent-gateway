@@ -4919,15 +4919,12 @@ async fn handle_oob_connection_setup_as_inviter<CS: super::ConnectionPointStore 
         info!("📬 Creating notification for administrators...");
 
         if let Some(notif_store) = notification_store {
-            use crate::integrations::filesystem::NotificationStore;
             use crate::integrations::types::{Notification, NotificationStatus, NotificationType};
 
-            // For now, create a notification for "system" user (all admins)
-            // In a real system, you'd want to query all administrator users
             let notification_id = uuid::Uuid::new_v4().to_string();
             let notification = Notification {
                 id: notification_id,
-                user_id: "system".to_string(), // System-wide notification for admins
+                user_id: "system".to_string(),
                 notification_type: NotificationType::System,
                 title: "New Gateway Connection Request".to_string(),
                 message: format!(
@@ -4955,7 +4952,7 @@ async fn handle_oob_connection_setup_as_inviter<CS: super::ConnectionPointStore 
             };
 
             match notif_store
-                .create(&notification)
+                .notify_administrators(&notification)
                 .await
             {
                 Ok(_) => {

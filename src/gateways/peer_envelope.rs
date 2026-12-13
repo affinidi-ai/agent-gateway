@@ -343,8 +343,6 @@ async fn alert(
     peer_did: &str,
     refused: bool,
 ) {
-    use crate::integrations::NotificationStore as _;
-
     let Some(notifications) = crate::gateways::connection_points::message_processor::notification_store() else {
         return;
     };
@@ -363,7 +361,7 @@ async fn alert(
         serde_json::json!({ "peer_did": peer_did, "receiver": receiver, "refused": refused }),
     );
     if let Err(e) = notifications
-        .create(&notification)
+        .notify_administrators(&notification)
         .await
     {
         error!(error = %e, "Recording the DIDComm downgrade notification failed");
