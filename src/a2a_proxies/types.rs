@@ -212,8 +212,11 @@ impl CopilotDirectLineBackend {
         // no-auth deploy) must never point it at loopback / RFC 1918 / link-local
         // / cloud-metadata. Validate strictly at config-set time; the dial re-vets
         // with the same policy (defense in depth against values predating this).
-        crate::url_validation::validate_webhook_url(&self.base_url)
+        let base_url = crate::url_validation::validate_webhook_url(&self.base_url)
             .map_err(|e| format!("backend.base_url is not a permitted egress target: {e}"))?;
+        if !is_direct_line_endpoint(&base_url) {
+            return Err(DIRECT_LINE_ENDPOINT_REQUIRED.to_string());
+        }
         validate_range(
             "backend.timeout_secs",
             self.timeout_secs,
@@ -233,6 +236,31 @@ impl CopilotDirectLineBackend {
             MAX_DIRECT_LINE_MAX_POLL_ATTEMPTS,
         )
     }
+}
+
+/// The Direct Line services a proxy may send its secret to: the global service, whose regional
+/// endpoints are its subdomains, and the Azure Government service.
+const DIRECT_LINE_HOSTS: [&str; 2] = ["directline.botframework.com", "directline.botframework.azure.us"];
+
+pub(crate) const DIRECT_LINE_ENDPOINT_REQUIRED: &str = "backend.base_url must be an https URL on a Direct Line \
+     service host: directline.botframework.com, one of its regional hosts, or directline.botframework.azure.us";
+
+/// Whether `url` is an `https` URL on the default port of a Direct Line service host.
+fn is_direct_line_endpoint(url: &url::Url) -> bool {
+    url.scheme() == "https"
+        && url.port().is_none()
+        && url
+            .host_str()
+            .is_some_and(|host| {
+                DIRECT_LINE_HOSTS
+                    .iter()
+                    .any(|service| {
+                        host == *service
+                            || host
+                                .strip_suffix(service)
+                                .is_some_and(|region| region.ends_with('.'))
+                    })
+            })
 }
 
 impl StorableEntity for A2aProxy {
@@ -422,6 +450,34 @@ mod tests {
             None,
         );
         assert!(proxy.validate().is_ok());
+    }
+
+    #[test]
+    fn the_base_url_must_be_a_direct_line_service_host() {
+        let validated = |base_url: &str| {
+            A2aProxy::new("worker".to_string(), String::new(), backend_with_base_url(base_url), None).validate()
+        };
+        for base_url in [
+            "https://directline.botframework.com/v3/directline",
+            "https://europe.directline.botframework.com/v3/directline",
+            "https://india.directline.botframework.com/v3/directline",
+            "https://directline.botframework.azure.us/v3/directline",
+            "https://DirectLine.BotFramework.com:443/v3/directline",
+        ] {
+            assert_eq!(validated(base_url), Ok(()), "{base_url}");
+        }
+        for base_url in [
+            "https://203.0.113.7/v3/directline",
+            "https://example.com/v3/directline",
+            "https://example.com/directline.botframework.com",
+            "https://xdirectline.botframework.com/v3/directline",
+            "https://directline.botframework.com.example.com/v3/directline",
+            "https://botframework.com/v3/directline",
+            "http://directline.botframework.com/v3/directline",
+            "https://directline.botframework.com:8443/v3/directline",
+        ] {
+            assert_eq!(validated(base_url), Err(DIRECT_LINE_ENDPOINT_REQUIRED.to_string()), "{base_url}");
+        }
     }
 
     #[test]

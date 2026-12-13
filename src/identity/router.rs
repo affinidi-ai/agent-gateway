@@ -2344,10 +2344,11 @@ pub async fn create_identity_api_router(
                     delete(
                         crate::a2a_proxies::handlers::delete_a2a_proxy::<crate::a2a_proxies::FileSystemA2aProxyStore>,
                     )
-                    .layer(require_feature(s, r, Feature::A2aProxiesDelete)),
+                    .layer(require_feature(s.clone(), r.clone(), Feature::A2aProxiesDelete)),
                 )
                 .layer(Extension(store))
                 .layer(Extension(secrets_store.clone()))
+                .layer(Extension(crate::auth_manager::middleware::RbacGuard::new(s, r)))
         } else {
             build_a2a_proxy_router_unauthenticated(store, secrets_store.clone())
         }

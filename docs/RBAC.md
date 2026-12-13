@@ -325,6 +325,18 @@ Tenant-owned secrets never resolve for endpoints. A per-secret permission to use
 reading it is not available yet. See
 [`INTEGRATIONS.md`](INTEGRATIONS.md#endpoints-event-sets-and-integrations).
 
+### Secrets in A2A proxies
+
+An A2A proxy sends its Direct Line secret to its `base_url` with every request. Creating an A2A
+proxy, or changing the secret it names or its `base_url`, therefore needs `secrets.view` as well
+as `a2a_proxies.edit`, and is otherwise refused with `403`. An access token needs both scopes
+when its scopes are explicit. Any other change, such as its name, description, status or
+timeouts, needs only `a2a_proxies.edit`, so with the built-in defaults a `poweruser` can still
+edit and disable a proxy but not choose the secret it sends or where it goes. The `base_url` must
+be an `https` URL on a Direct Line service host: `directline.botframework.com`, one of its
+regional hosts such as `europe.directline.botframework.com`, or
+`directline.botframework.azure.us`.
+
 ## Frontend use
 
 The dashboard stores the map in its permissions context and checks the exact feature key before
