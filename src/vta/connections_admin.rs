@@ -814,7 +814,30 @@ async fn present_one(
     connection: VtaConnection,
 ) -> VtaConnection {
     let algorithm = control_key_algorithm(state, &connection).await;
-    present(connection, state.key_rotator.is_some(), algorithm)
+    let room = published_log(state, &connection)
+        .await
+        .is_none_or(|raw| crate::vta::auth_did::room_for_ml_dsa_87_rotation(&raw));
+    present(connection, state.key_rotator.is_some() && room, algorithm)
+}
+
+/// The log of the `did:webvh` the gateway publishes for `connection`, if any.
+async fn published_log(
+    state: &VtaConnectionAdminState,
+    connection: &VtaConnection,
+) -> Option<String> {
+    connection
+        .control_did
+        .as_deref()?
+        .starts_with("did:webvh:")
+        .then_some(())?;
+    let dir = state
+        .auth_did_publisher
+        .as_ref()?
+        .dir(&connection.id)
+        .ok()?;
+    crate::storage::did_artifacts::read_did_log_raw(&dir)
+        .await
+        .ok()?
 }
 
 /// The algorithm of the connection's control key, read from its public key,
@@ -1726,8 +1749,8 @@ pub async fn connection_status(
 /// operator is about to grant would otherwise silently differ from the one
 /// they asked for.
 ///
-/// The key is ML-DSA-87 when the connection gets a `did:webvh` and Ed25519
-/// otherwise, unless `algorithm` names one. ML-DSA-87 without a `did:webvh` is
+/// The key is of `algorithm`, else the trust agent default
+/// (`TRUST_AGENT_DEFAULT`, Ed25519). ML-DSA-87 without a `did:webvh` is
 /// refused: its `did:key` is too large to authenticate as.
 async fn give_connection_a_control_identity(
     state: &VtaConnectionAdminState,
@@ -2067,7 +2090,8 @@ fn rotation_refusal(error: &crate::vta::control_key_live::RotateNowError) -> (St
 
 /// `POST /v1/vta/control-key/rotate` — rotate the control key of the `[vta]`
 /// block now: a `did:key` moves the gateway's access entry to a new `did:key`,
-/// and a `did:webvh` the gateway publishes gets a new ML-DSA-87 key inside it.
+/// and a `did:webvh` the gateway publishes gets a new key inside it, of the
+/// requested algorithm, else `control_key_algorithm`, else the current key's.
 ///
 /// Signing keys and issuer identities are untouched; only the key the gateway
 /// authenticates with changes. Needs key management edit rights.
@@ -2583,6 +2607,44 @@ pub async fn rotate_connection_key(
         .rotate_to(next.clone(), chrono::Utc::now())
     {
         return (StatusCode::BAD_REQUEST, ErrorBody::json(message)).into_response();
+    }
+    // A did:webvh method id names the DID's key, so it must be the key the DID
+    // publishes under it: tokens are attributed to the DID by that id.
+    if next
+        .key_id
+        .starts_with("did:webvh:")
+    {
+        let Some(registry) = state.registry.as_ref() else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorBody::json("Trust agent connections are not available on this gateway"),
+            )
+                .into_response();
+        };
+        let checked = match registry.client(&id).await {
+            Ok(client) => {
+                crate::vta::authority::check_recorded_method(&client, &next.key_id, next.public_key.as_deref()).await
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(e) = checked {
+            error!(target: "vta_audit", connection_id = %id, error = %e.log_detail(), "the key is not the one its did:webvh publishes under its id");
+            let (status, message) = if e.is_unavailable() {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("the trust agent cannot be reached to check key `{}`", next.key_id),
+                )
+            } else {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "key `{}` is not the key its did:webvh publishes under that id, so it was not recorded",
+                        next.key_id
+                    ),
+                )
+            };
+            return (status, ErrorBody::json(message)).into_response();
+        }
     }
     // A public key the request supplies is published as the key's and becomes
     // its issuer `did:key`, so the agent first proves it signs with that key.

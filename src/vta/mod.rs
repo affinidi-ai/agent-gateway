@@ -336,6 +336,7 @@ pub fn rotatable_key(
             Err("the control key comes from an environment variable or is generated at each start, so the gateway has \
              nowhere to keep a new one")
         }
+        (None, _, Some(_)) => Err("the gateway could not publish its auth DID at start and signs in as its did:key"),
         _ => Err("the operator hosts this gateway's auth DID, so its key is rotated where that DID is published"),
     }
 }
@@ -673,6 +674,11 @@ mod tests {
         assert!(rotatable_key(&from_env, Some(auth_dir)).is_err_and(|why| why.contains("nowhere to keep a new one")));
         let did_key = did_key_block("control_did_method = \"did_key\"\nauth_key_source = \"file:///keys/control\"");
         assert_eq!(rotatable_key(&did_key, None), Ok(RotatableKey::DidKey(std::path::PathBuf::from("/keys/control"))));
+        let fell_back = did_key_block("control_did_method = \"did_webvh\"\nauth_key_source = \"file:///keys/control\"");
+        assert!(
+            rotatable_key(&fell_back, None).is_err_and(|why| why.contains("could not publish its auth DID")),
+            "a publication that failed at start leaves the did:key"
+        );
     }
 
     #[test]

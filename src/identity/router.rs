@@ -242,20 +242,24 @@ async fn ensure_vta_auth_did(
 
     match crate::vta::auth_did::ensure_auth_did(&storage, &domain, &control_key).await {
         Ok(did) => {
-            match crate::vta::auth_did::settle_to_key(&crate::vta::auth_did::auth_did_dir(&storage), &did, &control_key)
-                .await
+            let key_path = config
+                .auth_key_source
+                .as_deref()
+                .and_then(|source| source.strip_prefix("file://"))
+                .map(std::path::Path::new);
+            match crate::vta::control_rotation::settle_at_start(
+                &crate::vta::auth_did::auth_did_dir(&storage),
+                &did,
+                &control_key,
+                key_path,
+                crate::server::mode::is_standby(),
+            )
+            .await
             {
                 Ok(fragment) => config.auth_verification_method = Some(format!("#{fragment}")),
                 Err(e) => {
                     tracing::warn!(error = %e.log_detail(), "the gateway's auth DID does not declare its control key")
                 }
-            }
-            if let Some(path) = config
-                .auth_key_source
-                .as_deref()
-                .and_then(|source| source.strip_prefix("file://"))
-            {
-                crate::vta::control_rotation::discard_pending(std::path::Path::new(path)).await;
             }
             tracing::info!(auth_did = %did, "gateway will authenticate to its trust agent as this DID");
             config.auth_did = Some(did);

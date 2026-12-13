@@ -38,8 +38,8 @@
 //! [`rotate_published_webvh`] keeps the DID and replaces the key inside it with
 //! a new ML-DSA-87 key: introduce it beside the old one, sign in with it, then
 //! retire the old one. A refused sign-in puts the old key back. The key file
-//! and the log are the whole state: at start, [`super::auth_did::settle_to_key`]
-//! leaves the log declaring only the key in the file.
+//! and the log are the whole state: at start, [`settle_at_start`] leaves the
+//! log declaring only the key in the file, on an Active node.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -346,6 +346,23 @@ async fn read_key(path: &Path) -> Result<Option<ControlKey>, VtaError> {
 /// will use: those rotations settle from the key file and the log alone.
 pub async fn discard_pending(control_key_path: &Path) {
     remove_secret(&pending_key_path(control_key_path)).await;
+}
+
+/// The fragment the published auth DID declares `key` under, at start. An
+/// Active node also settles the log and drops a pending key; a Standby shares
+/// both with the Active node, so it only reads.
+pub async fn settle_at_start(
+    auth_dir: &Path,
+    did: &str,
+    key: &ControlKey,
+    control_key_path: Option<&Path>,
+    standby: bool,
+) -> Result<String, VtaError> {
+    let fragment = super::auth_did::adopt_at_start(auth_dir, did, key, standby).await;
+    if !standby && let Some(path) = control_key_path {
+        discard_pending(path).await;
+    }
+    fragment
 }
 
 /// Replace the key inside the `did:webvh` the gateway publishes for its `[vta]`
@@ -1802,5 +1819,45 @@ mod tests {
         assert!(check_link_proof(&expired, new_key.did()).is_err(), "expired");
         let other = ControlKey::from_seed([6u8; 32]);
         assert!(check_link_proof(&good, other.did()).is_err(), "claims a different subject");
+    }
+
+    #[tokio::test]
+    async fn a_standby_start_reads_the_auth_did_and_writes_nothing() {
+        use super::super::auth_did::{auth_did_dir, ensure_auth_did, introduce_key};
+        for standby in [true, false] {
+            let storage = tempfile::tempdir().expect("tempdir");
+            let dir = auth_did_dir(storage.path());
+            let old = ControlKey::from_seed([31u8; 32]);
+            let did = ensure_auth_did(storage.path(), "example.com", &old)
+                .await
+                .unwrap();
+            let new = ControlKey::ml_dsa_87_from_seeds([32u8; 32], [33u8; 32]);
+            introduce_key(&dir, &did, &old, "key-2", &new)
+                .await
+                .unwrap();
+            let key_path = storage
+                .path()
+                .join("control_key");
+            write_seed(&pending_key_path(&key_path), &new)
+                .await
+                .unwrap();
+            let before = crate::storage::did_artifacts::read_did_log_raw(&dir)
+                .await
+                .unwrap();
+
+            let fragment = settle_at_start(&dir, &did, &new, Some(&key_path), standby)
+                .await
+                .expect("declared");
+
+            let after = crate::storage::did_artifacts::read_did_log_raw(&dir)
+                .await
+                .unwrap();
+            let pending = read_key(&pending_key_path(&key_path))
+                .await
+                .unwrap();
+            assert_eq!(fragment, "key-2");
+            assert_eq!(before == after, standby, "only an Active node settles the log");
+            assert_eq!(pending.is_some(), standby, "only an Active node drops the pending key");
+        }
     }
 }

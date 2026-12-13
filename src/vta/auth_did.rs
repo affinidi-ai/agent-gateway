@@ -431,6 +431,7 @@ async fn append_key_entry(
     keys: &[DeclaredKey],
 ) -> Result<bool, VtaError> {
     let config = |what: &str, e: String| VtaError::Config(format!("[vta] auth DID {what}: {e}"));
+    let _held = lock_log(dir).await?;
     let raw = crate::storage::did_artifacts::read_did_log_raw(dir)
         .await
         .map_err(|e| config("read the log", e.to_string()))?
@@ -503,7 +504,26 @@ async fn append_key_entry(
 }
 
 /// Why a rotation of a log near its size budget is refused.
-pub const LOG_NEARLY_FULL: &str = "log nearly full; rotate to a fresh DID — not yet automated";
+pub const LOG_NEARLY_FULL: &str = "log nearly full; move the connection to a fresh DID";
+
+/// Lock file beside a log that serializes appends between gateways sharing it.
+const LOG_LOCK_FILE: &str = ".did_log.lock";
+
+const LOG_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Hold the log's append lock. A volume without file locks appends unlocked,
+/// as before; a holder that keeps it past the timeout refuses the append.
+async fn lock_log(dir: &Path) -> Result<Option<std::fs::File>, VtaError> {
+    use crate::storage::file_lock::LockOutcome;
+    match crate::storage::file_lock::lock_exclusive(&dir.join(LOG_LOCK_FILE), LOG_LOCK_TIMEOUT).await {
+        LockOutcome::Acquired(held) => Ok(Some(held)),
+        LockOutcome::Unavailable(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "auth DID log lock unavailable; appending unlocked");
+            Ok(None)
+        }
+        LockOutcome::TimedOut => Err(VtaError::Config("[vta] auth DID log is locked by another gateway".to_string())),
+    }
+}
 
 /// Room an entry needs beyond its keys: ids, version, time and proof drift.
 const ENTRY_SLACK_BYTES: usize = 512;
@@ -517,16 +537,34 @@ pub fn room_for_rotation(
     raw: &str,
     next: &ControlKey,
 ) -> bool {
+    room_for_key_of(
+        raw,
+        next.public_key_multibase()
+            .len(),
+    )
+}
+
+/// Whether `raw` has room for a rotation to an ML-DSA-87 key, the largest
+/// control key, as [`room_for_rotation`] counts it.
+pub fn room_for_ml_dsa_87_rotation(raw: &str) -> bool {
+    static MULTIBASE_LEN: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        ControlKey::generate_for(crate::config::vta::ControlKeyAlgorithm::MlDsa87)
+            .public_key_multibase()
+            .len()
+    });
+    room_for_key_of(raw, *MULTIBASE_LEN)
+}
+
+fn room_for_key_of(
+    raw: &str,
+    multibase_len: usize,
+) -> bool {
     let last = raw
         .lines()
         .rev()
         .find(|line| !line.trim().is_empty())
         .map_or(0, str::len);
-    let entry = last
-        + next
-            .public_key_multibase()
-            .len()
-        + ENTRY_SLACK_BYTES;
+    let entry = last + multibase_len + ENTRY_SLACK_BYTES;
     raw.len() + 2 * entry <= crate::storage::did_artifacts::DID_LOG_BUDGET_BYTES
 }
 
@@ -591,6 +629,20 @@ pub async fn settle_to_key(
     did: &str,
     key: &ControlKey,
 ) -> Result<String, VtaError> {
+    let (fragment, declared) = declared_fragment(dir, did, key).await?;
+    if declared > 1 {
+        keep_only_key(dir, did, key, &fragment).await?;
+    }
+    Ok(fragment)
+}
+
+/// The fragment under which the log declares `key`, and how many keys it
+/// declares, without writing. Refused when the log does not declare `key`.
+pub async fn declared_fragment(
+    dir: &Path,
+    did: &str,
+    key: &ControlKey,
+) -> Result<(String, usize), VtaError> {
     let raw = crate::storage::did_artifacts::read_did_log_raw(dir)
         .await
         .map_err(|e| VtaError::Config(format!("[vta] auth DID read the log: {e}")))?
@@ -602,8 +654,24 @@ pub async fn settle_to_key(
         .find(|k| k.multibase == multibase)
         .map(|k| k.fragment.clone())
         .ok_or_else(|| VtaError::Config(format!("[vta] auth DID `{did}` does not declare the stored control key")))?;
-    if keys.len() > 1 {
-        keep_only_key(dir, did, key, &fragment).await?;
+    Ok((fragment, keys.len()))
+}
+
+/// The fragment declaring `key`, at start. Only an Active node writes: it
+/// retires any other declared key, and a failed retire keeps the fragment.
+/// A Standby shares the log with the Active node, so it only reads.
+pub async fn adopt_at_start(
+    dir: &Path,
+    did: &str,
+    key: &ControlKey,
+    standby: bool,
+) -> Result<String, VtaError> {
+    let (fragment, declared) = declared_fragment(dir, did, key).await?;
+    if !standby
+        && declared > 1
+        && let Err(e) = keep_only_key(dir, did, key, &fragment).await
+    {
+        tracing::warn!(error = %e.log_detail(), "could not retire the other key the auth DID declares");
     }
     Ok(fragment)
 }

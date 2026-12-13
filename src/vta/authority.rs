@@ -361,7 +361,7 @@ impl VtaCredentialAuthority {
                         .await?
                 }
             };
-            self.context_signer(shown.context_id.as_deref(), public_key)
+            self.context_signer(&self.signing_key_id, shown.context_id.as_deref(), public_key)
                 .await?
         } else {
             TokenSigner {
@@ -404,13 +404,13 @@ impl VtaCredentialAuthority {
     /// the context signs credentials. Fails closed when there is none.
     async fn context_signer(
         &self,
+        key_id: &str,
         context_id: Option<&str>,
         public_key: String,
     ) -> Result<TokenSigner, VtaError> {
         let refused = |why: &str| {
             VtaError::Config(format!(
-                "ML-DSA-87 signing key `{}` {why}, so tokens it signs would have no did:webvh issuer and kid",
-                self.signing_key_id
+                "ML-DSA-87 signing key `{key_id}` {why}, so tokens it signs would have no did:webvh issuer and kid"
             ))
         };
         let context_id = context_id.ok_or_else(|| refused("is in no context"))?;
@@ -423,29 +423,12 @@ impl VtaCredentialAuthority {
         Ok(TokenSigner { public_key, kid, issuer: did })
     }
 
-    /// A signing key named as a `did:webvh` verification method must be the
-    /// key that DID publishes under that id. The trust agent also records keys
-    /// the document does not list under `#key-N` ids, such as the DID's update
-    /// key, so the name alone does not say which key signs.
+    /// [`check_published_method`] for the signing key.
     async fn check_published_method(
         &self,
         public_key: &str,
     ) -> Result<(), VtaError> {
-        if !self
-            .signing_key_id
-            .starts_with("did:webvh:")
-        {
-            return Ok(());
-        }
-        let published = crate::vta::context_did::published_method_key(&self.client, &self.signing_key_id).await?;
-        if published.as_deref() == Some(public_key) {
-            return Ok(());
-        }
-        Err(VtaError::Config(format!(
-            "signing key `{}` is not the key its did:webvh publishes under that id, so tokens it signed would not \
-             verify against the DID; name the key the DID lists under it",
-            self.signing_key_id
-        )))
+        check_published_method(&self.client, &self.signing_key_id, public_key).await
     }
 
     /// Resolve one VTA key's public JWK.
@@ -454,20 +437,34 @@ impl VtaCredentialAuthority {
     /// only option for an **internal** key, whose record the VTA will not
     /// return to anyone. Otherwise reads it from the VTA via `keys/show`
     /// (public material only).
+    ///
+    /// An ML-DSA-87 key named by its record is published under the method of
+    /// its context's `did:webvh` that carries it, the `kid` it signed under.
     async fn resolve_jwk(
         &self,
         key_id: &str,
         public_key: Option<&str>,
     ) -> Result<Value, VtaError> {
-        if let Some(public_key) = public_key {
-            return Ok(self
-                .token_key(public_key)?
-                .jwk(key_id));
+        let mut shown = None;
+        let public_key = match public_key {
+            Some(public_key) => public_key.to_string(),
+            None => shown
+                .insert(show_key(&self.client, key_id).await?)
+                .public_key
+                .clone(),
+        };
+        let key = self.token_key(&public_key)?;
+        if !matches!(key, TokenKey::MlDsa87(_)) || key_id.starts_with("did:webvh:") {
+            return Ok(key.jwk(key_id));
         }
-        let key = show_key(&self.client, key_id).await?;
-        Ok(self
-            .token_key(&key.public_key)?
-            .jwk(key_id))
+        let shown = match shown {
+            Some(shown) => shown,
+            None => show_key(&self.client, key_id).await?,
+        };
+        let signer = self
+            .context_signer(key_id, shown.context_id.as_deref(), public_key)
+            .await?;
+        Ok(key.jwk(&signer.kid))
     }
 
     /// Sign `claims` as a compact JWS via the VTA's `keys/sign-jws` task,
@@ -529,6 +526,50 @@ impl VtaCredentialAuthority {
 /// `public_key`: `0.3` for ML-DSA-87, the first that lists it, else `0.1`.
 pub(crate) fn sign_jws_task(public_key: &str) -> Result<&'static str, VtaError> {
     Ok(TokenKey::from_multibase(public_key)?.sign_jws_task())
+}
+
+/// A key named as a `did:webvh` verification method must be the key that DID
+/// publishes under that id. The trust agent also records keys the document
+/// does not list under `#key-N` ids, such as the DID's update key, so the name
+/// alone does not say which key signs. Any other name passes.
+pub(crate) async fn check_published_method(
+    client: &VtaRestClient,
+    key_id: &str,
+    public_key: &str,
+) -> Result<(), VtaError> {
+    if !key_id.starts_with("did:webvh:") {
+        return Ok(());
+    }
+    let published = crate::vta::context_did::published_method_key(client, key_id).await?;
+    if published.as_deref() == Some(public_key) {
+        return Ok(());
+    }
+    Err(VtaError::Config(format!(
+        "signing key `{key_id}` is not the key its did:webvh publishes under that id, so tokens it signed would not \
+         verify against the DID; name the key the DID lists under it"
+    )))
+}
+
+/// [`check_published_method`] for a key about to be recorded as a
+/// connection's signing key, reading its public key from the trust agent when
+/// the request supplies none.
+pub(crate) async fn check_recorded_method(
+    client: &VtaRestClient,
+    key_id: &str,
+    public_key: Option<&str>,
+) -> Result<(), VtaError> {
+    if !key_id.starts_with("did:webvh:") {
+        return Ok(());
+    }
+    let public_key = match public_key {
+        Some(public_key) => public_key.to_string(),
+        None => {
+            show_key(client, key_id)
+                .await?
+                .public_key
+        }
+    };
+    check_published_method(client, key_id, &public_key).await
 }
 
 /// Has the trust agent sign a fresh nonce with `key_id` and checks the token
@@ -2118,6 +2159,65 @@ mod ml_dsa_87_tests {
                 .jws_key_ids,
             ["orders-issuer-mldsa87"]
         );
+    }
+
+    /// A retiring ML-DSA-87 key named by its record is published under the
+    /// method of its context's `did:webvh`, the `kid` it signed under.
+    #[tokio::test]
+    async fn test_a_retiring_ml_dsa_87_key_named_by_its_record_keeps_its_did_webvh_kid() {
+        use crate::vta::control_key::ControlKey;
+
+        let vta = MockMlDsa87ContextVta::with_did("gw/orders", "orders-issuer-mldsa87").await;
+        let url = vta.spawn().await;
+        let authority = VtaCredentialAuthority::new(
+            vta.client(&url, ControlKey::from_seed([1u8; 32])),
+            "orders-issuer-mldsa87".to_string(),
+            None,
+        );
+        for public_key in [None, Some(vta.public_key())] {
+            let jwk = authority
+                .resolve_jwk("orders-issuer-mldsa87", public_key.as_deref())
+                .await
+                .expect("a key");
+            assert_eq!(jwk["kid"], json!(vta.verification_method()));
+            assert!(crate::identity::authority::is_key_of(&jwk, &vta.did()));
+        }
+    }
+
+    /// A `did:webvh` method id is recorded as a connection's signing key only
+    /// for the key the DID publishes under it.
+    #[tokio::test]
+    async fn test_a_did_webvh_key_id_is_recorded_only_for_the_key_its_did_publishes() {
+        use crate::vta::control_key::ControlKey;
+
+        let vta = MockMlDsa87ContextVta::with_did("gw/orders", "orders-issuer-mldsa87").await;
+        let method = vta.verification_method();
+        let vta = vta.holding_key_as(&method);
+        let url = vta.spawn().await;
+        let client = vta.client(&url, ControlKey::from_seed([1u8; 32]));
+        check_recorded_method(&client, &method, None)
+            .await
+            .expect("the published key");
+        check_recorded_method(&client, &method, Some(&vta.public_key()))
+            .await
+            .expect("the published key, supplied");
+        let other = multibase_of(&key(23).1);
+        assert!(
+            check_recorded_method(&client, &method, Some(&other))
+                .await
+                .is_err(),
+            "another public key"
+        );
+        let update_key = format!("{}#key-0", vta.did());
+        assert!(
+            check_recorded_method(&client, &update_key, Some(&vta.public_key()))
+                .await
+                .is_err(),
+            "an id the DID does not publish"
+        );
+        check_recorded_method(&client, "orders-issuer-mldsa87", Some(&other))
+            .await
+            .expect("a record id names no DID key");
     }
 
     /// An ML-DSA-87 key named by its record signs nothing when its context has

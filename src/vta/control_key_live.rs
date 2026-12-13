@@ -124,17 +124,21 @@ pub fn status() -> Option<ControlKeyStatus> {
 
 /// Whether the `[vta]` block's key can be rotated to ML-DSA-87 now: a file key
 /// behind the `did:webvh` the gateway publishes, on the active node, with no
-/// rotation running and the last one at least [`MIN_MANUAL_INTERVAL`] ago. A
-/// `did:key`, an `env://` or ephemeral key and an operator-hosted `auth_did`
-/// have no such rotation.
+/// rotation running, the last one at least [`MIN_MANUAL_INTERVAL`] ago, and
+/// room in its log for another key. A `did:key`, an `env://` or ephemeral key
+/// and an operator-hosted `auth_did` have no such rotation.
 fn pqc_rotation_available(
     key: Option<&super::RotatableKey>,
     standby: bool,
     too_soon: bool,
 ) -> bool {
     match key {
-        Some(super::RotatableKey::PublishedWebvh { path, .. }) => {
-            !standby && !too_soon && !control_rotation::is_rotating(path)
+        Some(super::RotatableKey::PublishedWebvh { path, auth_dir, .. }) => {
+            !standby
+                && !too_soon
+                && !control_rotation::is_rotating(path)
+                && crate::storage::did_artifacts::did_log_raw_blocking(auth_dir)
+                    .is_none_or(|raw| super::auth_did::room_for_ml_dsa_87_rotation(&raw))
         }
         Some(super::RotatableKey::DidKey(_)) | None => false,
     }
@@ -309,15 +313,19 @@ async fn record_rotation(
     save_record(storage, &record).await
 }
 
-/// The algorithm a rotation of the published `did:webvh` key mints: the one
-/// asked for, else an explicit `control_key_algorithm`, else `None`, which keeps
-/// the current key's, so a published ML-DSA-87 key with the setting unset keeps
-/// rotating ML-DSA-87.
+/// The algorithm a rotation of the published `did:webvh` key mints. A manual
+/// one takes the one asked for, else an explicit `control_key_algorithm`; a
+/// scheduled one, and a manual one with neither, gets `None`, which keeps the
+/// current key's, so a schedule never moves a key the operator chose.
 fn published_rotation_algorithm(
+    trigger: Trigger,
     requested: Option<ControlKeyAlgorithm>,
     config: &VtaConfig,
 ) -> Option<ControlKeyAlgorithm> {
-    requested.or(config.control_key_algorithm)
+    match trigger {
+        Trigger::Schedule => None,
+        Trigger::Api => requested.or(config.control_key_algorithm),
+    }
 }
 
 /// The `did:key` `[vta]` rotates with `acl/swap-key` stays Ed25519.
@@ -346,7 +354,7 @@ async fn perform(
             control_rotation::rotate_live(&live.client, &live.config, vta_did, key_path).await
         }
         super::RotatableKey::PublishedWebvh { path, did, auth_dir } => {
-            let algorithm = published_rotation_algorithm(algorithm, &live.config);
+            let algorithm = published_rotation_algorithm(trigger, algorithm, &live.config);
             control_rotation::rotate_published_webvh(&live.client, auth_dir, did, path, algorithm).await
         }
     }
@@ -396,7 +404,8 @@ async fn perform(
 }
 
 /// Rotate the control key now, to a key of `algorithm`, or else of the
-/// configured `control_key_algorithm`.
+/// configured `control_key_algorithm`; a scheduled rotation keeps the current
+/// key's algorithm.
 pub async fn rotate_now(
     trigger: Trigger,
     user: Option<&str>,
@@ -630,13 +639,24 @@ mod tests {
     fn a_published_key_rotates_to_the_requested_then_the_set_then_its_own_algorithm() {
         let unset = config_with_days(30);
         assert_eq!(unset.control_key_algorithm, None);
-        assert_eq!(published_rotation_algorithm(None, &unset), None, "keeps the current key's algorithm");
+        assert_eq!(published_rotation_algorithm(Trigger::Api, None, &unset), None, "keeps the current key's algorithm");
         let mut set = config_with_days(30);
         set.control_key_algorithm = Some(ControlKeyAlgorithm::MlDsa87);
-        assert_eq!(published_rotation_algorithm(None, &set), Some(ControlKeyAlgorithm::MlDsa87));
+        assert_eq!(published_rotation_algorithm(Trigger::Api, None, &set), Some(ControlKeyAlgorithm::MlDsa87));
         assert_eq!(
-            published_rotation_algorithm(Some(ControlKeyAlgorithm::Ed25519), &set),
+            published_rotation_algorithm(Trigger::Api, Some(ControlKeyAlgorithm::Ed25519), &set),
             Some(ControlKeyAlgorithm::Ed25519)
+        );
+    }
+
+    #[test]
+    fn a_scheduled_rotation_keeps_the_current_keys_algorithm_whatever_is_set() {
+        let mut set = config_with_days(30);
+        set.control_key_algorithm = Some(ControlKeyAlgorithm::Ed25519);
+        assert_eq!(
+            published_rotation_algorithm(Trigger::Schedule, None, &set),
+            None,
+            "an ML-DSA-87 key chosen in the dashboard is not turned back into Ed25519"
         );
     }
 
@@ -656,6 +676,19 @@ mod tests {
         let did_key = crate::vta::RotatableKey::DidKey(PathBuf::from("/keys/control"));
         assert!(!pqc_rotation_available(Some(&did_key), false, false));
         assert!(!pqc_rotation_available(None, false, false), "env, ephemeral and operator-hosted keys");
+    }
+
+    #[test]
+    fn a_published_key_whose_log_has_no_room_offers_no_rotation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let line = format!("{{\"x\":\"{}\"}}\n", "a".repeat(10_000));
+        std::fs::write(dir.path().join("did.jsonl"), line.repeat(19)).unwrap();
+        let published = crate::vta::RotatableKey::PublishedWebvh {
+            path: PathBuf::from("/keys/pqc-offer-full-test"),
+            did: "did:webvh:Qm:gw.example:vta-auth".to_string(),
+            auth_dir: dir.path().to_path_buf(),
+        };
+        assert!(!pqc_rotation_available(Some(&published), false, false));
     }
 
     #[test]

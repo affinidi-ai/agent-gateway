@@ -57,6 +57,11 @@ pub fn log_nearly_full(len: usize) -> bool {
     len >= DID_LOG_BUDGET_BYTES / 4 * 3
 }
 
+/// `{dir}/did.jsonl`, if it can be read; blocking, for status reads.
+pub fn did_log_raw_blocking(dir: &Path) -> Option<String> {
+    std::fs::read_to_string(dir.join(DID_LOG_FILE)).ok()
+}
+
 /// The size of `{dir}/did.jsonl`, if it can be read.
 pub fn did_log_len(dir: &Path) -> Option<usize> {
     std::fs::metadata(dir.join(DID_LOG_FILE))
