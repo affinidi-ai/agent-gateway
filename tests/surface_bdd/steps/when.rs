@@ -442,6 +442,13 @@ async fn start_gateway_if_needed(world: &mut SurfaceWorld) {
         );
     }
 
+    crate::steps::gateway_didcomm_ml_kem::seed_remote_gateways(
+        &temp_dir
+            .path()
+            .join("_storage"),
+        &world.seeded_remote_gateways,
+    );
+
     if world.affinidi_cache_seeded {
         let cache_dir = temp_dir
             .path()

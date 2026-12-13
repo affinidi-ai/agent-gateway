@@ -156,6 +156,7 @@ fn is_handler_enforced_nested_action(
                     | "mediator-access"],
             )
             | (ResourceKind::Gateways, ["trusted-issuers", _])
+            | (ResourceKind::Gateways, ["didcomm", "ml-kem"])
             | (
                 ResourceKind::ConnectionPoints,
                 ["use" | "exposed-surfaces" | "metrics" | "reconnect" | "continue" | "mediator-access"],
@@ -306,6 +307,14 @@ mod tests {
         assert_eq!(classify_resource_path("/v1/surfaces/id/agent-card/refresh/future"), PathScope::DenyScoped);
         assert_eq!(classify_resource_path("/v1/sts/clients/id/future-action"), PathScope::DenyScoped);
         assert_eq!(classify_resource_path("/v1/gateways/id/connection-points/future-action"), PathScope::DenyScoped);
+        assert_eq!(
+            classify_resource_path("/v1/gateways/id/didcomm/ml-kem"),
+            PathScope::EnforceId {
+                kind: ResourceKind::Gateways,
+                id: "id".into(),
+            }
+        );
+        assert_eq!(classify_resource_path("/v1/gateways/id/didcomm/future-action"), PathScope::DenyScoped);
     }
 
     /// The DID methods a new connection point can use describe the gateway, not a

@@ -132,6 +132,9 @@ pub struct SurfaceWorld {
     pub mediators: HashMap<String, String>,
     /// Remote gateways stored by name, with the id the gateway assigned each.
     pub remote_gateways: HashMap<String, String>,
+    /// Remote gateways, each with one Connection Point, written to storage before the gateway
+    /// starts.
+    pub seeded_remote_gateways: Vec<crate::steps::gateway_didcomm_ml_kem::SeededRemoteGateway>,
     /// The self gateway's id, once the operator has found it in the gateway list.
     pub self_gateway_id: Option<String>,
     /// Another gateway's OOB invitation, served from this machine; its origin joins
@@ -292,6 +295,7 @@ impl SurfaceWorld {
             trust_registry_id: None,
             mediators: HashMap::new(),
             remote_gateways: HashMap::new(),
+            seeded_remote_gateways: Vec::new(),
             self_gateway_id: None,
             served_invitation: None,
             trust_agent: None,
