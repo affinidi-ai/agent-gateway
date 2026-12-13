@@ -2135,6 +2135,7 @@ async fn run_websocket_listener<CS: super::ConnectionPointStore + 'static>(
         match process_messages(
             connection_point,
             connection_point_did,
+            &inbound_acl,
             &client,
             &message_store,
             &webhook_client,
@@ -2463,6 +2464,19 @@ pub(crate) async fn inbound_acl_for(
             );
             InboundAcl::Open
         }
+    }
+}
+
+/// Whether `inbound_acl` lets `sender` send to the connection point.
+fn admits_sender(
+    inbound_acl: &InboundAcl,
+    sender: &str,
+) -> bool {
+    match inbound_acl {
+        InboundAcl::Open => true,
+        InboundAcl::Peers(peers) => peers
+            .iter()
+            .any(|peer| peer == sender),
     }
 }
 
@@ -3048,6 +3062,7 @@ async fn delete_message_after_processing(
 async fn process_messages<CS: super::ConnectionPointStore + 'static>(
     connection_point: &GatewayConnectionPoint,
     connection_point_did: &str,
+    inbound_acl: &InboundAcl,
     client: &DIDCommClient,
     message_store: &Arc<MessageStore>,
     webhook_client: &WebhookClient,
@@ -3150,6 +3165,8 @@ async fn process_messages<CS: super::ConnectionPointStore + 'static>(
     let connection_point_did_arc: Arc<str> = Arc::from(connection_point_did);
     let connection_point_arc: Arc<GatewayConnectionPoint> = Arc::new(connection_point.clone());
 
+    let downgrade_receiver = format!("Connection point '{}'", connection_point.name);
+
     // Main message receiving loop
     let auto_deleted_received_messages = false;
     let mut next_message =
@@ -3173,13 +3190,10 @@ async fn process_messages<CS: super::ConnectionPointStore + 'static>(
                 debug!("Message.from: {:?}, Message.to: {:?}", message.from, message.to);
                 let message_sha256_hash = metadata.sha256_hash.clone();
                 if crate::gateways::peer_envelope::check_inbound(
-                    &connection_point.name,
-                    metadata
-                        .encrypted_from_kid
-                        .as_deref(),
-                    metadata.encrypted,
-                    metadata.authenticated,
-                    metadata.post_quantum,
+                    &downgrade_receiver,
+                    &metadata,
+                    client.ml_kem_identity(),
+                    |sender| admits_sender(inbound_acl, sender),
                 )
                 .await
                 {

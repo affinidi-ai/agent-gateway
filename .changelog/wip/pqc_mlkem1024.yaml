@@ -12,10 +12,13 @@ changes:
     - timestamp: '2026-12-12T21:00:00Z'
       title: ⭐ Detect DIDComm downgrades from post-quantum peers
       description: >-
-        The gateway records whether each peer last sent a post-quantum or classical DIDComm
-        envelope, and shows it on the gateway API as peer_envelope. A peer that sent a
-        post-quantum envelope and then sends a classical one raises a warning and a
-        notification; with did.refuse_didcomm_downgrade = true the message is also dropped.
+        For each connection point or trust registry identity that publishes ML-KEM keys, the
+        gateway records whether each admitted peer last sent it a post-quantum or classical
+        DIDComm envelope, and shows it on the gateway API as peer_envelope. A peer that sent a
+        post-quantum envelope to that identity and then sends a classical one raises a warning
+        and a notification; with did.refuse_didcomm_downgrade = true the message is also
+        dropped, as it is when the record cannot be read. Classical messages to classical
+        identities are never recorded, and at most 10,000 peer and identity pairs are kept.
   changed:
     - timestamp: '2026-12-14T09:00:00Z'
       title: Move to the tdk-rs 0.10 release line

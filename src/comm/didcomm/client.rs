@@ -53,6 +53,7 @@ pub struct DIDCommClient {
     atm: Arc<ATM>,
     profile: Arc<ATMProfile>,
     tdk_state: Arc<TDKSharedState>,
+    publishes_ml_kem: bool,
 }
 
 #[async_trait]
@@ -124,6 +125,9 @@ impl DIDCommClient {
             cache_did_document_in_tdk_state(&tdk_state, med_did, doc).await?;
         }
 
+        let publishes_ml_kem = secrets
+            .iter()
+            .any(crate::identity::key_agreement::is_ml_kem);
         let tdk_profile = TDKProfile::new(
             alias
                 .as_deref()
@@ -155,6 +159,7 @@ impl DIDCommClient {
             atm,
             profile: Arc::new(profile),
             tdk_state,
+            publishes_ml_kem,
         })
     }
 
@@ -364,6 +369,18 @@ impl DIDCommClient {
 
     pub fn tdk_state(&self) -> &Arc<TDKSharedState> {
         &self.tdk_state
+    }
+
+    /// This client's DID when it holds ML-KEM key-agreement keys, so peers may send it the
+    /// hybrid post-quantum envelope.
+    pub fn ml_kem_identity(&self) -> Option<&str> {
+        self.publishes_ml_kem
+            .then_some(
+                self.profile
+                    .inner
+                    .did
+                    .as_str(),
+            )
     }
 
     /// Retrieve an OOB invitation from a URL.

@@ -258,7 +258,7 @@ pub struct GatewayListItem {
 }
 
 /// The envelope record of a remote gateway's peer: the most recently updated one of the peer
-/// DIDs recorded on its connection points and on the gateway.
+/// DIDs recorded on its connection points and on the gateway, toward each connection point's DID.
 async fn peer_envelope_of(
     gateway: &Gateway,
     connection_points: &[crate::gateways::connection_points::types::GatewayConnectionPoint],
@@ -267,18 +267,22 @@ async fn peer_envelope_of(
         return None;
     }
     let store = crate::gateways::peer_envelope::global()?;
-    let peer_dids = connection_points
-        .iter()
-        .filter_map(crate::gateways::connection_points::ws_listener::recorded_peer_did)
-        .chain(Some(gateway.did.as_str()).filter(|did| !did.is_empty()));
+    let gateway_did = Some(gateway.did.as_str()).filter(|did| !did.is_empty());
     let mut latest: Option<crate::gateways::peer_envelope::PeerEnvelope> = None;
-    for did in peer_dids {
-        if let Ok(Some(record)) = store.get(did).await
-            && latest
-                .as_ref()
-                .is_none_or(|seen| record.updated_at > seen.updated_at)
-        {
-            latest = Some(record);
+    for connection_point in connection_points {
+        let peer_dids = crate::gateways::connection_points::ws_listener::recorded_peer_did(connection_point)
+            .into_iter()
+            .chain(gateway_did);
+        for did in peer_dids {
+            if let Ok(Some(record)) = store
+                .get(did, &connection_point.connection_point_did)
+                .await
+                && latest
+                    .as_ref()
+                    .is_none_or(|seen| record.updated_at > seen.updated_at)
+            {
+                latest = Some(record);
+            }
         }
     }
     latest

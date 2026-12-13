@@ -1,12 +1,17 @@
-//! The DIDComm envelope each peer last used: hybrid post-quantum or classical.
+//! The DIDComm envelope each peer last used toward each of the gateway's ML-KEM identities:
+//! hybrid post-quantum or classical.
 //!
-//! A peer that has sent the hybrid envelope once is expected to keep sending it. A classical
-//! message from such a peer is a downgrade: a stripped `accept`, a misconfigured peer, or an
-//! attacker relaying classical traffic. It is alerted on and, with
-//! `did.refuse_didcomm_downgrade`, refused. The record is sticky: only a new peer DID resets it.
+//! A peer that has sent the hybrid envelope to an identity that publishes ML-KEM keys is
+//! expected to keep sending it there. A classical message on that pair is a downgrade: a
+//! stripped `accept`, a misconfigured peer, or an attacker relaying classical traffic. It is
+//! alerted on and, with `did.refuse_didcomm_downgrade`, refused. The record is sticky: only a new
+//! peer or receiving DID starts a new one. A classical message to an identity without ML-KEM
+//! keys is never a downgrade and is not recorded.
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use affinidi_messaging_sdk::messages::compat::UnpackMetadata;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -14,6 +19,9 @@ use sha2::{Digest, Sha256};
 use tracing::{error, warn};
 
 use crate::storage::filesystem::{StorableEntity, StorageBackend, cached_storage};
+
+/// The most peer and identity pairs recorded; a new pair beyond it is not tracked.
+pub const MAX_PEER_ENVELOPE_RECORDS: usize = 10_000;
 
 /// The envelope a message arrived in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,12 +31,15 @@ pub enum Envelope {
     Classical,
 }
 
-/// What the gateway knows of one peer's envelopes.
+/// What the gateway knows of one peer's envelopes toward one of its identities.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PeerEnvelope {
-    /// SHA-256 of [`Self::peer_did`], so a DID never becomes a file name.
+    /// SHA-256 of [`Self::peer_did`] and [`Self::recipient_did`], so a DID never becomes a file
+    /// name.
     pub id: String,
     pub peer_did: String,
+    /// The gateway identity the peer wrote to.
+    pub recipient_did: String,
     pub last_envelope: Envelope,
     /// When the peer first sent the hybrid envelope; never cleared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -47,12 +58,13 @@ impl StorableEntity for PeerEnvelope {
     }
 }
 
-/// How one message changed a peer's record.
+/// How one message changed a pair's record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Observation {
-    /// Same envelope as last time: nothing to store.
+    /// Nothing to store: the same envelope as last time, or a classical message from a peer
+    /// never seen post-quantum.
     Unchanged,
-    /// First message, or an upgrade to the hybrid envelope.
+    /// The first post-quantum message, or a return to the hybrid envelope.
     Recorded,
     /// Classical from a peer that has sent the hybrid envelope; `first` when the previous
     /// message was still post-quantum.
@@ -60,28 +72,34 @@ pub enum Observation {
 }
 
 impl PeerEnvelope {
-    /// The record after `peer_did` sent a message in `envelope` at `now`, and what changed.
+    /// The record after `peer_did` sent `recipient_did` a message in `envelope` at `now`, and
+    /// what changed. `None` while there is nothing worth recording.
     pub fn apply(
         previous: Option<&PeerEnvelope>,
         peer_did: &str,
+        recipient_did: &str,
         envelope: Envelope,
         now: DateTime<Utc>,
-    ) -> (PeerEnvelope, Observation) {
+    ) -> (Option<PeerEnvelope>, Observation) {
         let Some(previous) = previous else {
+            if envelope == Envelope::Classical {
+                return (None, Observation::Unchanged);
+            }
             let record = PeerEnvelope {
-                id: record_id(peer_did),
+                id: record_id(peer_did, recipient_did),
                 peer_did: peer_did.to_string(),
+                recipient_did: recipient_did.to_string(),
                 last_envelope: envelope,
-                post_quantum_since: (envelope == Envelope::PostQuantum).then_some(now),
+                post_quantum_since: Some(now),
                 downgrades: 0,
                 last_downgrade_at: None,
                 updated_at: now,
             };
-            return (record, Observation::Recorded);
+            return (Some(record), Observation::Recorded);
         };
         let mut record = previous.clone();
-        let observation = match (envelope, previous.post_quantum_since) {
-            (Envelope::Classical, Some(_)) => {
+        let observation = match envelope {
+            Envelope::Classical => {
                 record.downgrades = record
                     .downgrades
                     .saturating_add(1);
@@ -90,34 +108,47 @@ impl PeerEnvelope {
                     first: previous.last_envelope == Envelope::PostQuantum,
                 }
             }
-            _ if previous.last_envelope == envelope => return (record, Observation::Unchanged),
-            (Envelope::PostQuantum, since) => {
-                record.post_quantum_since = since.or(Some(now));
+            Envelope::PostQuantum if previous.last_envelope == envelope => {
+                return (Some(record), Observation::Unchanged);
+            }
+            Envelope::PostQuantum => {
+                record.post_quantum_since = previous
+                    .post_quantum_since
+                    .or(Some(now));
                 Observation::Recorded
             }
-            (Envelope::Classical, None) => Observation::Recorded,
         };
         record.last_envelope = envelope;
         record.updated_at = now;
-        (record, observation)
+        (Some(record), observation)
     }
 }
 
-/// The file name a peer's record is stored under.
-fn record_id(peer_did: &str) -> String {
-    hex::encode(Sha256::digest(peer_did.as_bytes()))
+/// The file name a pair's record is stored under.
+fn record_id(
+    peer_did: &str,
+    recipient_did: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(peer_did.as_bytes());
+    hasher.update([0]);
+    hasher.update(recipient_did.as_bytes());
+    hex::encode(hasher.finalize())
 }
 
-/// The peer DID a message is from: its `from` without a fragment.
-fn peer_did_of(from: &str) -> &str {
-    from.split_once('#')
-        .map_or(from, |(did, _)| did)
+/// The DID of a key id: the part before any fragment.
+fn did_of(kid: &str) -> &str {
+    kid.split_once('#')
+        .map_or(kid, |(did, _)| did)
 }
 
 /// The stored envelope records and the downgrade policy.
 pub struct PeerEnvelopeStore {
     storage: Box<dyn StorageBackend<PeerEnvelope>>,
     refuse_downgrade: bool,
+    max_records: usize,
+    records: AtomicUsize,
+    warned_full: AtomicBool,
     // Serialises read-modify-write so concurrent listeners don't lose a downgrade count.
     write: tokio::sync::Mutex<()>,
 }
@@ -127,47 +158,95 @@ impl PeerEnvelopeStore {
         storage_dir: std::path::PathBuf,
         refuse_downgrade: bool,
     ) -> Result<Self> {
+        Self::with_capacity(storage_dir, refuse_downgrade, MAX_PEER_ENVELOPE_RECORDS).await
+    }
+
+    async fn with_capacity(
+        storage_dir: std::path::PathBuf,
+        refuse_downgrade: bool,
+        max_records: usize,
+    ) -> Result<Self> {
+        let storage = cached_storage(storage_dir, "peer_envelope").await?;
+        let records = storage
+            .list_all()
+            .await?
+            .len();
         Ok(Self {
-            storage: cached_storage(storage_dir, "peer_envelope").await?,
+            storage,
             refuse_downgrade,
+            max_records,
+            records: AtomicUsize::new(records),
+            warned_full: AtomicBool::new(false),
             write: tokio::sync::Mutex::new(()),
         })
     }
 
-    /// Records the envelope of an authenticated, encrypted message from `from` and returns what
-    /// changed.
+    /// Records the envelope of an authenticated, encrypted message from `peer_did` to
+    /// `recipient_did`, one of the gateway's ML-KEM identities, and returns what changed.
     pub async fn observe(
         &self,
-        from: &str,
+        peer_did: &str,
+        recipient_did: &str,
         post_quantum: bool,
     ) -> Result<Observation> {
-        let peer_did = peer_did_of(from);
         let envelope = if post_quantum {
             Envelope::PostQuantum
         } else {
             Envelope::Classical
         };
-        let _guard = self.write.lock().await;
-        let previous = self
-            .storage
-            .get(&record_id(peer_did))
-            .await?;
-        let (record, observation) = PeerEnvelope::apply(previous.as_ref(), peer_did, envelope, Utc::now());
-        if observation != Observation::Unchanged {
+        let id = record_id(peer_did, recipient_did);
+        let unchanged = |previous: Option<&PeerEnvelope>| {
+            PeerEnvelope::apply(previous, peer_did, recipient_did, envelope, Utc::now()).1 == Observation::Unchanged
+        };
+        if unchanged(
             self.storage
-                .save(&record)
-                .await?;
+                .get(&id)
+                .await?
+                .as_ref(),
+        ) {
+            return Ok(Observation::Unchanged);
         }
+        let _guard = self.write.lock().await;
+        let previous = self.storage.get(&id).await?;
+        let (record, observation) =
+            PeerEnvelope::apply(previous.as_ref(), peer_did, recipient_did, envelope, Utc::now());
+        let Some(record) = record.filter(|_| observation != Observation::Unchanged) else {
+            return Ok(observation);
+        };
+        if previous.is_none() {
+            if self
+                .records
+                .load(Ordering::Relaxed)
+                >= self.max_records
+            {
+                if !self
+                    .warned_full
+                    .swap(true, Ordering::Relaxed)
+                {
+                    warn!(
+                        max = self.max_records,
+                        "The DIDComm peer envelope store is full; new peers are not checked for downgrades"
+                    );
+                }
+                return Ok(Observation::Unchanged);
+            }
+            self.records
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        self.storage
+            .save(&record)
+            .await?;
         Ok(observation)
     }
 
-    /// The record for `peer_did`, if a message from it has been seen.
+    /// The record of what `peer_did` sent `recipient_did`, if it has sent the hybrid envelope.
     pub async fn get(
         &self,
         peer_did: &str,
+        recipient_did: &str,
     ) -> Result<Option<PeerEnvelope>> {
         self.storage
-            .get(&record_id(peer_did_of(peer_did)))
+            .get(&record_id(did_of(peer_did), did_of(recipient_did)))
             .await
     }
 
@@ -188,27 +267,60 @@ pub fn global() -> Option<Arc<PeerEnvelopeStore>> {
     STORE.get().cloned()
 }
 
-/// Records an inbound message's envelope, alerting on a downgrade. Returns whether the message
-/// must be refused. Only an encrypted message whose sender the envelope authenticates counts:
-/// anyone can send an anonymous classical message in a peer's name.
+/// The authenticated sender and the receiving identity of an inbound message, when it was
+/// encrypted to `ml_kem_identity`. Only an encrypted message whose sender the envelope
+/// authenticates counts: anyone can send an anonymous classical message in a peer's name.
+fn sender_and_recipient<'a>(
+    metadata: &'a UnpackMetadata,
+    ml_kem_identity: &str,
+) -> Option<(&'a str, &'a str)> {
+    if !(metadata.encrypted && metadata.authenticated) {
+        return None;
+    }
+    let sender = did_of(
+        metadata
+            .encrypted_from_kid
+            .as_deref()?,
+    );
+    let recipient = did_of(
+        metadata
+            .encrypted_to_kids
+            .last()?,
+    );
+    (recipient == did_of(ml_kem_identity)).then_some((sender, recipient))
+}
+
+/// Records an inbound message's envelope, alerting on a downgrade, and returns whether the
+/// message must be refused. `ml_kem_identity` is the receiving DID when it publishes ML-KEM
+/// keys; without it nothing is expected to be post-quantum. `receiver` names the receiving
+/// connection in logs and the alert, e.g. `Connection point 'acme'`. `admitted` says whether the
+/// receiver's inbound ACL lets the authenticated sender DID in; only admitted senders are
+/// recorded.
 pub async fn check_inbound(
-    connection_point: &str,
-    from: Option<&str>,
-    encrypted: bool,
-    authenticated: bool,
-    post_quantum: bool,
+    receiver: &str,
+    metadata: &UnpackMetadata,
+    ml_kem_identity: Option<&str>,
+    admitted: impl FnOnce(&str) -> bool,
 ) -> bool {
-    let (Some(store), Some(from), true, true) = (global(), from, encrypted, authenticated) else {
+    let (Some(store), Some(ml_kem_identity)) = (global(), ml_kem_identity) else {
         return false;
     };
+    let Some((peer_did, recipient_did)) = sender_and_recipient(metadata, ml_kem_identity) else {
+        return false;
+    };
+    if !admitted(peer_did) {
+        return false;
+    }
+    let post_quantum = metadata.post_quantum;
     let observation = match store
-        .observe(from, post_quantum)
+        .observe(peer_did, recipient_did, post_quantum)
         .await
     {
         Ok(observation) => observation,
         Err(e) => {
-            error!(connection_point, peer = from, error = %e, "Recording the DIDComm envelope of a peer failed");
-            return false;
+            let refused = store.refuses_downgrade() && !post_quantum;
+            error!(receiver, peer = peer_did, refused, error = %e, "Recording the DIDComm envelope of a peer failed");
+            return refused;
         }
     };
     let Observation::Downgrade { first } = observation else {
@@ -216,19 +328,19 @@ pub async fn check_inbound(
     };
     let refused = store.refuses_downgrade();
     warn!(
-        connection_point,
-        peer = from,
+        receiver,
+        peer = peer_did,
         refused,
         "DIDComm downgrade: a classical message from a peer that has used the post-quantum envelope"
     );
     if first {
-        alert(connection_point, peer_did_of(from), refused).await;
+        alert(receiver, peer_did, refused).await;
     }
     refused
 }
 
 async fn alert(
-    connection_point: &str,
+    receiver: &str,
     peer_did: &str,
     refused: bool,
 ) {
@@ -246,10 +358,10 @@ async fn alert(
         crate::integrations::types::NotificationType::System,
         "DIDComm downgrade from a peer".to_string(),
         format!(
-            "Connection point '{connection_point}' received a classical DIDComm message from {peer_did}, which has \
-             sent post-quantum messages before. {action}"
+            "{receiver} received a classical DIDComm message from {peer_did}, which has sent post-quantum messages \
+             to it before. {action}"
         ),
-        serde_json::json!({ "peer_did": peer_did, "connection_point": connection_point, "refused": refused }),
+        serde_json::json!({ "peer_did": peer_did, "receiver": receiver, "refused": refused }),
     );
     if let Err(e) = notifications
         .create(&notification)
@@ -264,37 +376,53 @@ mod tests {
     use super::*;
 
     const PEER: &str = "did:web:peer.example.com";
+    const US: &str = "did:web:us.example.com";
 
     fn at(seconds: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(seconds, 0).unwrap()
     }
 
-    fn after(envelopes: &[Envelope]) -> (PeerEnvelope, Observation) {
+    fn after(envelopes: &[Envelope]) -> (Option<PeerEnvelope>, Observation) {
         let mut state = None;
         let mut last = Observation::Unchanged;
         for (i, envelope) in envelopes.iter().enumerate() {
-            let (record, observation) = PeerEnvelope::apply(state.as_ref(), PEER, *envelope, at(i as i64));
-            state = Some(record);
+            let (record, observation) = PeerEnvelope::apply(state.as_ref(), PEER, US, *envelope, at(i as i64));
+            state = record;
             last = observation;
         }
-        (state.unwrap(), last)
+        (state, last)
+    }
+
+    fn metadata(
+        from: &str,
+        to: &str,
+        post_quantum: bool,
+    ) -> UnpackMetadata {
+        let mut metadata = UnpackMetadata::default();
+        metadata.encrypted = true;
+        metadata.authenticated = true;
+        metadata.encrypted_from_kid = Some(format!("{from}#key-2"));
+        metadata.encrypted_to_kids = vec![format!("{to}#key-2")];
+        metadata.post_quantum = post_quantum;
+        metadata
     }
 
     #[test]
-    fn a_classical_peer_is_never_a_downgrade() {
+    fn a_classical_peer_is_never_recorded() {
         let (record, observation) = after(&[Envelope::Classical, Envelope::Classical]);
 
         assert_eq!(observation, Observation::Unchanged);
-        assert_eq!(record.post_quantum_since, None);
-        assert_eq!(record.downgrades, 0);
+        assert_eq!(record, None);
     }
 
     #[test]
-    fn an_upgrade_is_recorded_and_not_a_downgrade() {
+    fn the_first_post_quantum_message_is_recorded() {
         let (record, observation) = after(&[Envelope::Classical, Envelope::PostQuantum]);
 
         assert_eq!(observation, Observation::Recorded);
+        let record = record.unwrap();
         assert_eq!(record.post_quantum_since, Some(at(1)));
+        assert_eq!(record.recipient_did, US);
     }
 
     #[test]
@@ -302,6 +430,7 @@ mod tests {
         let (record, observation) = after(&[Envelope::PostQuantum, Envelope::PostQuantum, Envelope::Classical]);
 
         assert_eq!(observation, Observation::Downgrade { first: true });
+        let record = record.unwrap();
         assert_eq!(record.last_envelope, Envelope::Classical);
         assert_eq!(record.downgrades, 1);
         assert_eq!(record.last_downgrade_at, Some(at(2)));
@@ -313,7 +442,7 @@ mod tests {
         let (record, observation) = after(&[Envelope::PostQuantum, Envelope::Classical, Envelope::Classical]);
 
         assert_eq!(observation, Observation::Downgrade { first: false });
-        assert_eq!(record.downgrades, 2);
+        assert_eq!(record.unwrap().downgrades, 2);
     }
 
     #[test]
@@ -321,42 +450,62 @@ mod tests {
         let (record, observation) = after(&[Envelope::PostQuantum, Envelope::Classical, Envelope::PostQuantum]);
 
         assert_eq!(observation, Observation::Recorded);
+        let record = record.unwrap();
         assert_eq!(record.downgrades, 1);
         assert_eq!(record.post_quantum_since, Some(at(0)));
     }
 
     #[test]
-    fn a_record_is_named_by_the_hash_of_the_peer_did_without_its_fragment() {
-        assert_eq!(peer_did_of("did:web:peer.example.com#key-2"), PEER);
-        let id = record_id(PEER);
+    fn a_record_is_named_by_the_hash_of_the_peer_and_receiving_dids() {
+        let id = record_id(PEER, US);
         assert_eq!(id.len(), 64);
         assert!(!id.contains(':'));
+        assert_ne!(id, record_id(PEER, "did:web:other.example.com"));
+    }
+
+    #[test]
+    fn only_a_message_authenticated_and_encrypted_to_the_ml_kem_identity_counts() {
+        let message = metadata(PEER, US, false);
+        assert_eq!(sender_and_recipient(&message, US), Some((PEER, US)));
+        assert_eq!(sender_and_recipient(&message, "did:web:other.example.com"), None);
+
+        let mut anonymous = metadata(PEER, US, false);
+        anonymous.authenticated = false;
+        assert_eq!(sender_and_recipient(&anonymous, US), None);
     }
 
     #[tokio::test]
-    async fn the_store_persists_a_downgrade_and_reloads_it() {
+    async fn the_store_keys_records_by_peer_and_receiving_identity_and_reloads_them() {
         let tmp = tempfile::tempdir().unwrap();
         let store = PeerEnvelopeStore::new(tmp.path().to_path_buf(), true)
             .await
             .unwrap();
+        let other = "did:web:other.example.com";
 
         assert_eq!(
             store
-                .observe(&format!("{PEER}#key-2"), true)
+                .observe(PEER, US, true)
                 .await
                 .unwrap(),
             Observation::Recorded
         );
         assert_eq!(
             store
-                .observe(PEER, true)
+                .observe(PEER, US, true)
                 .await
                 .unwrap(),
             Observation::Unchanged
         );
         assert_eq!(
             store
-                .observe(PEER, false)
+                .observe(PEER, other, false)
+                .await
+                .unwrap(),
+            Observation::Unchanged
+        );
+        assert_eq!(
+            store
+                .observe(PEER, US, false)
                 .await
                 .unwrap(),
             Observation::Downgrade { first: true }
@@ -366,12 +515,57 @@ mod tests {
             .await
             .unwrap();
         let record = reopened
-            .get(PEER)
+            .get(&format!("{PEER}#key-2"), US)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(record.downgrades, 1);
         assert_eq!(record.last_envelope, Envelope::Classical);
+        assert_eq!(
+            reopened
+                .get(PEER, other)
+                .await
+                .unwrap(),
+            None
+        );
         assert!(reopened.refuses_downgrade());
+    }
+
+    #[tokio::test]
+    async fn a_full_store_tracks_no_new_pairs_but_keeps_checking_known_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = PeerEnvelopeStore::with_capacity(tmp.path().to_path_buf(), false, 1)
+            .await
+            .unwrap();
+        let newcomer = "did:web:newcomer.example.com";
+
+        assert_eq!(
+            store
+                .observe(PEER, US, true)
+                .await
+                .unwrap(),
+            Observation::Recorded
+        );
+        assert_eq!(
+            store
+                .observe(newcomer, US, true)
+                .await
+                .unwrap(),
+            Observation::Unchanged
+        );
+        assert_eq!(
+            store
+                .get(newcomer, US)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .observe(PEER, US, false)
+                .await
+                .unwrap(),
+            Observation::Downgrade { first: true }
+        );
     }
 }
