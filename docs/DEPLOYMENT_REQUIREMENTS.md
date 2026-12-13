@@ -249,10 +249,14 @@ You also need:
 - **A trusted TLS certificate** for that name, on the load balancer if it terminates
   TLS, otherwise in `[tls]` in `config.toml`. A self-signed certificate works only for
   local testing; remote gateways and DID resolvers reject it.
-  The gateway's own TLS, inbound and outbound (reqwest included), prefers the post-quantum
-  key exchange ML-KEM-1024, then the hybrid X25519MLKEM768, then X25519, P-256 and P-384, so
-  a peer without ML-KEM still connects. A load balancer that terminates TLS picks its own
-  groups. Kafka, Pulsar and SMTP use their own TLS stacks and stay classical.
+  The gateway's own TLS offers the post-quantum key exchanges ML-KEM-1024 and the hybrid
+  X25519MLKEM768 ahead of X25519, P-256 and P-384, so a peer without ML-KEM still connects.
+  Its listeners list ML-KEM-1024 first and take the first group in the client's order that
+  they support. Its outbound calls (reqwest included) list X25519MLKEM768 first, so most
+  servers answer without a HelloRetryRequest, and a server that prefers ML-KEM-1024 still
+  selects it. A load balancer that terminates TLS picks its own groups. Kafka, Pulsar, SMTP
+  and the AWS SDK (`aws-smithy-http-client`, rustls's default groups, no ML-KEM-1024) use
+  their own TLS providers.
 - **Public DID documents.** The gateway publishes DIDs under `/.well-known/` and `/dids/`,
   which anyone verifying your agents must be able to fetch over HTTPS. See
   [Resolvable identities](CAPABILITIES.md#resolvable-identities).

@@ -264,7 +264,7 @@ impl Material {
         &self,
         config: &MtlsResponseAuth,
     ) -> Result<ClientConfig, ResponseAuthFailure> {
-        let provider = Arc::new(crate::server::tls::crypto_provider());
+        let provider = Arc::new(crate::server::tls::client_crypto_provider());
         let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
             .with_safe_default_protocol_versions()
             .map_err(|_| ResponseAuthFailure::Unverifiable)?;
@@ -653,7 +653,7 @@ pub(super) mod tests {
         certificate: &Issued,
         body: &'static str,
     ) -> TlsServer {
-        let provider = Arc::new(crate::server::tls::crypto_provider());
+        let provider = Arc::new(crate::server::tls::server_crypto_provider());
         let config = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
             .with_safe_default_protocol_versions()
             .expect("versions")
