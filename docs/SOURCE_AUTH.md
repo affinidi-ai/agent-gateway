@@ -684,13 +684,19 @@ sequenceDiagram
 | `allowed_algorithms` | `["EdDSA"]` | The verifier recognises `EdDSA` and `ES256`; a value outside that set is rejected at validation time |
 
 Each answer to `/authenticate` resolves the caller's DID. Surfaces whose DID Auth accepts any DID
-share 8 resolution slots, and surfaces with `allowed_dids` share another 8. A surface with
-`allowed_dids` refuses an unlisted DID's answer with `401` `did_not_allowed` before it resolves
-anything, as its challenge endpoint does, so answers for DIDs anyone chooses cannot hold up
-sign-ins on surfaces that only listed DIDs reach. An answer with no pending challenge gets `401`
-`challenge_mismatch` before it waits for a slot. An answer that waits more than 2 seconds for a slot
-gets `503` and keeps its challenge, so the same signed answer can be sent again. A resolution that
-gives no DID Document within 10 seconds fails the answer. A DID whose document failed to resolve is
+share 8 resolution slots, and surfaces with `allowed_dids` share another 8. Within each pool, the
+answers of one tenant's surfaces, or of one surface without a tenant, hold at most 2 slots at once,
+so no single tenant or surface can hold every slot of its pool. A surface with `allowed_dids`
+refuses an unlisted DID's answer with `401` `did_not_allowed` before it resolves anything, as its
+challenge endpoint does, so answers for DIDs anyone chooses cannot hold up sign-ins on surfaces
+that only listed DIDs reach. An answer takes its DID's pending challenge before it waits for a
+slot, so while it waits, another answer for that DID gets `401` `challenge_mismatch` at once, as
+does an answer with no pending challenge. Each pool admits at most 32 answers at once, resolving or
+waiting, and at most 8 of one tenant or surface without a tenant; past that an answer gets `503`
+`resolver_busy` at once. An answer that waits more than 2 seconds for a slot gets `503` too. A `503`
+gives the challenge back, so the same signed answer can be sent again; an answer that was checked
+uses its challenge up, whatever the outcome. A resolution that gives no DID Document within 10
+seconds fails the answer. A DID whose document failed to resolve is
 refused for 60 seconds without another fetch, and the refusal leaves the challenge in place too.
 Each pool keeps its own memory of failures, so a failure caused through a surface that accepts any
 DID does not refuse that DID on a surface with `allowed_dids`. Each memory holds up to 100,000
@@ -702,9 +708,11 @@ the DID proof checked when a connection is set up resolves without them.
 
 **Accepted risk:** the 8 slots for surfaces that accept any DID are shared by every such surface,
 variant and tenant on the gateway. A challenge costs nothing, and a fresh DID is never in the
-failure memory, so a client that keeps answers for DIDs on slow hosts in flight can keep sign-ins
-on every such surface at `503` for as long as it does. Set `allowed_dids` on a surface whose
-sign-ins must stay available.
+failure memory, so a client that keeps answers for DIDs on slow hosts in flight, through such
+surfaces of at least 4 tenants or surfaces without a tenant, can keep sign-ins on every such
+surface at `503` for as long as it does. Set `allowed_dids` on a surface whose sign-ins must stay
+available. The slots for surfaces with `allowed_dids` can be held the same way only through
+answers for slow listed DIDs of at least 4 tenants or surfaces without a tenant.
 
 `IAT_SKEW_SECONDS` is 120 ([`verify.rs`](../src/didauth/verify.rs)). A JWS is rejected
 when its `iat` is more than 120 seconds in the future. The backdating allowance is

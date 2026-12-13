@@ -312,10 +312,22 @@ fn parse_compact_jws(jws: &str) -> Result<(JwsHeader, Vec<u8>, String, Vec<u8>),
     Ok((header, payload_bytes, signing_input, signature_bytes))
 }
 
-/// How many DID Auth answers resolve a DID at once in each slot pool ([`answer_slots`]). Without
+/// How many DID Auth answers resolve a DID at once in each slot pool ([`answer_pool`]). Without
 /// `allowed_dids` anyone can start a sign-in for a DID they choose, and each answer makes the
 /// gateway fetch that DID's document.
 const MAX_CONCURRENT_RESOLUTIONS: usize = 8;
+
+/// How many slots of a pool the answers of one [`SlotOwner`] hold at once, so no one tenant, and
+/// no one surface without a tenant, can hold every slot of its pool.
+const MAX_RESOLUTIONS_PER_OWNER: usize = 2;
+
+/// How many answers a pool admits at once, resolving or waiting for a slot. Past this an answer is
+/// refused as busy without waiting, so the answers kept in memory while they wait stay few.
+const MAX_ADMITTED_ANSWERS: usize = 4 * MAX_CONCURRENT_RESOLUTIONS;
+
+/// How many answers of one [`SlotOwner`] a pool admits at once, resolving or waiting for a slot,
+/// so one owner cannot fill the places of a pool either.
+const MAX_ADMITTED_ANSWERS_PER_OWNER: usize = 4 * MAX_RESOLUTIONS_PER_OWNER;
 
 /// How long an answer waits for a free resolution slot before it is refused as busy.
 const RESOLUTION_SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -332,54 +344,204 @@ const FAILED_RESOLUTION_MEMORY: std::time::Duration = std::time::Duration::from_
 /// until older ones expire.
 const MAX_REMEMBERED_FAILURES: usize = 100_000;
 
-/// Resolution slots for answers on surfaces whose DID Auth accepts any DID.
-static OPEN_SURFACE_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_CONCURRENT_RESOLUTIONS);
+/// The limits of both answer pools.
+const ANSWER_POOL_LIMITS: PoolLimits = PoolLimits {
+    slots: MAX_CONCURRENT_RESOLUTIONS,
+    slots_per_owner: MAX_RESOLUTIONS_PER_OWNER,
+    admitted: MAX_ADMITTED_ANSWERS,
+    admitted_per_owner: MAX_ADMITTED_ANSWERS_PER_OWNER,
+};
 
-/// Resolution slots for answers on surfaces with `allowed_dids`. Only a listed DID gets a
-/// challenge there, so answers for DIDs anyone chooses never take these slots.
-static LISTED_SURFACE_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_CONCURRENT_RESOLUTIONS);
+/// The pool for answers on surfaces whose DID Auth accepts any DID.
+static OPEN_SURFACE_POOL: std::sync::LazyLock<ResolutionPool> = std::sync::LazyLock::new(ResolutionPool::for_answers);
 
-/// DIDs that failed to resolve for answers on surfaces that accept any DID.
-static OPEN_SURFACE_FAILURES: std::sync::LazyLock<FailedResolutions> =
-    std::sync::LazyLock::new(|| FailedResolutions::new(FAILED_RESOLUTION_MEMORY, MAX_REMEMBERED_FAILURES));
+/// The pool for answers on surfaces with `allowed_dids`. Only a listed DID gets a challenge there,
+/// so answers for DIDs anyone chooses never take these slots, and a failure anyone can cause
+/// through a surface that accepts any DID does not refuse that DID here.
+static LISTED_SURFACE_POOL: std::sync::LazyLock<ResolutionPool> = std::sync::LazyLock::new(ResolutionPool::for_answers);
 
-/// DIDs that failed to resolve for answers on surfaces with `allowed_dids`. Kept apart, so a
-/// failure anyone can cause through a surface that accepts any DID does not refuse that DID here.
-static LISTED_SURFACE_FAILURES: std::sync::LazyLock<FailedResolutions> =
-    std::sync::LazyLock::new(|| FailedResolutions::new(FAILED_RESOLUTION_MEMORY, MAX_REMEMBERED_FAILURES));
-
-/// The slot pool and failure memory for DID Auth answers on a surface with `config`: surfaces
-/// that accept any DID share one of each, and surfaces with `allowed_dids` share another, so
-/// answers for DIDs anyone chooses can neither take every slot nor refuse a DID on surfaces that
-/// only listed DIDs reach.
-fn answer_pool(config: &DidAuthAuthConfig) -> (&'static tokio::sync::Semaphore, &'static FailedResolutions) {
+/// The pool for DID Auth answers on a surface with `config`: surfaces that accept any DID share
+/// one, and surfaces with `allowed_dids` share another, so answers for DIDs anyone chooses can
+/// neither take every slot nor refuse a DID on surfaces that only listed DIDs reach.
+fn answer_pool(config: &DidAuthAuthConfig) -> &'static ResolutionPool {
     if config.allowed_dids.is_empty() {
-        (&OPEN_SURFACE_SLOTS, &OPEN_SURFACE_FAILURES)
+        &OPEN_SURFACE_POOL
     } else {
-        (&LISTED_SURFACE_SLOTS, &LISTED_SURFACE_FAILURES)
+        &LISTED_SURFACE_POOL
     }
 }
 
-/// One DID Auth answer admitted to DID resolution. Admission comes before the answer's challenge
-/// is used, so an answer refused here keeps its challenge for a retry. It holds a resolution slot
-/// until the answer is verified.
+/// Whose answers share one quota of a pool's slots: the tenant of the answering surface, so all
+/// surfaces of a tenant share one, or the surface itself when it has no tenant.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum SlotOwner {
+    /// The answers on every surface of this tenant.
+    Tenant(String),
+    /// The answers on this surface, which has no tenant.
+    Surface(String),
+}
+
+impl SlotOwner {
+    /// The owner of answers on the surface `surface_id`, whose tenant is `tenant_id`.
+    pub fn of(
+        surface_id: &str,
+        tenant_id: Option<&str>,
+    ) -> Self {
+        match tenant_id {
+            Some(tenant_id) => Self::Tenant(tenant_id.to_string()),
+            None => Self::Surface(surface_id.to_string()),
+        }
+    }
+}
+
+/// The limits of one pool.
+#[derive(Debug, Clone, Copy)]
+struct PoolLimits {
+    /// Answers resolving at once.
+    slots: usize,
+    /// Answers of one owner resolving at once.
+    slots_per_owner: usize,
+    /// Answers admitted at once, resolving or waiting for a slot.
+    admitted: usize,
+    /// Answers of one owner admitted at once.
+    admitted_per_owner: usize,
+}
+
+/// Resolution slots for DID Auth answers, shared between owners ([`SlotOwner`]) so that each holds
+/// at most its share, and the memory of the DIDs that failed to resolve through them.
+struct ResolutionPool {
+    limits: PoolLimits,
+    slots: tokio::sync::Semaphore,
+    admitted: std::sync::Mutex<AdmittedAnswers>,
+    failed: FailedResolutions,
+}
+
+/// The answers a pool admits now: how many in all, and the share of each owner that has any.
+#[derive(Default)]
+struct AdmittedAnswers {
+    total: usize,
+    shares: std::collections::HashMap<SlotOwner, OwnerShare>,
+}
+
+/// One owner's admitted answers, and the slots of the pool they may hold at once.
+struct OwnerShare {
+    admitted: usize,
+    slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl ResolutionPool {
+    fn new(
+        limits: PoolLimits,
+        failed: FailedResolutions,
+    ) -> Self {
+        Self {
+            limits,
+            slots: tokio::sync::Semaphore::new(limits.slots),
+            admitted: std::sync::Mutex::default(),
+            failed,
+        }
+    }
+
+    /// A pool for DID Auth answers, with [`ANSWER_POOL_LIMITS`].
+    fn for_answers() -> Self {
+        Self::new(ANSWER_POOL_LIMITS, FailedResolutions::new(FAILED_RESOLUTION_MEMORY, MAX_REMEMBERED_FAILURES))
+    }
+
+    /// A place for one more answer of `owner`, with the slots of `owner`'s share, or
+    /// [`DidAuthVerifyError::ResolverBusy`] at once when the pool, or `owner`'s share of it, admits
+    /// no more answers now.
+    fn place(
+        &self,
+        owner: &SlotOwner,
+    ) -> Result<(AdmittedPlace<'_>, Arc<tokio::sync::Semaphore>), DidAuthVerifyError> {
+        let mut guard = self.lock_admitted();
+        let admitted = &mut *guard;
+        if admitted.total >= self.limits.admitted {
+            return Err(DidAuthVerifyError::ResolverBusy);
+        }
+        let share = admitted
+            .shares
+            .entry(owner.clone())
+            .or_insert_with(|| OwnerShare {
+                admitted: 0,
+                slots: Arc::new(tokio::sync::Semaphore::new(self.limits.slots_per_owner)),
+            });
+        if share.admitted >= self.limits.admitted_per_owner {
+            return Err(DidAuthVerifyError::ResolverBusy);
+        }
+        share.admitted += 1;
+        admitted.total += 1;
+        let owner_slots = Arc::clone(&share.slots);
+        Ok((
+            AdmittedPlace {
+                pool: self,
+                owner: owner.clone(),
+            },
+            owner_slots,
+        ))
+    }
+
+    fn lock_admitted(&self) -> std::sync::MutexGuard<'_, AdmittedAnswers> {
+        self.admitted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// One answer's place in a pool, given back when it is dropped. An owner's share is forgotten
+/// with the last of its answers.
+struct AdmittedPlace<'a> {
+    pool: &'a ResolutionPool,
+    owner: SlotOwner,
+}
+
+impl Drop for AdmittedPlace<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.pool.lock_admitted();
+        let admitted = &mut *guard;
+        admitted.total = admitted
+            .total
+            .saturating_sub(1);
+        if let Some(share) = admitted
+            .shares
+            .get_mut(&self.owner)
+        {
+            share.admitted = share
+                .admitted
+                .saturating_sub(1);
+            if share.admitted == 0 {
+                admitted
+                    .shares
+                    .remove(&self.owner);
+            }
+        }
+    }
+}
+
+/// One DID Auth answer admitted to DID resolution. It holds a slot of its owner's share and one
+/// of the pool until the answer is verified.
 pub struct ResolutionAdmission<'a> {
+    // Fields drop in order, so both slots are free again before the place is given back and the
+    // owner's share can be forgotten.
     _slot: tokio::sync::SemaphorePermit<'a>,
+    _owner_slot: tokio::sync::OwnedSemaphorePermit,
+    _place: AdmittedPlace<'a>,
     /// The failure memory of the slot's pool, where a failed resolution is remembered.
     failed: &'a FailedResolutions,
 }
 
 impl ResolutionAdmission<'static> {
-    /// Admit an answer for `did` on a surface with `config`. It is refused at once when `did`
-    /// failed to resolve moments ago in the surface's pool, else it waits for a slot of that pool
-    /// ([`answer_pool`]) and is refused as [`DidAuthVerifyError::ResolverBusy`] when none frees
-    /// up within [`RESOLUTION_SLOT_WAIT`].
+    /// Admit an answer of `owner` for `did` on a surface with `config`. It is refused at once when
+    /// `did` failed to resolve moments ago in the surface's pool ([`answer_pool`]), and as
+    /// [`DidAuthVerifyError::ResolverBusy`] at once when the pool, or `owner`'s share of it, admits
+    /// no more answers now. Else it waits for a slot of `owner`'s share and one of the pool, and is
+    /// refused as busy when they are not both free within [`RESOLUTION_SLOT_WAIT`].
     pub async fn admit(
         did: &str,
         config: &DidAuthAuthConfig,
+        owner: &SlotOwner,
     ) -> Result<Self, DidAuthVerifyError> {
-        let (slots, failed) = answer_pool(config);
-        admit(did, slots, failed).await
+        admit(did, answer_pool(config), owner).await
     }
 }
 
@@ -406,17 +568,23 @@ impl ResolutionAdmission<'_> {
     }
 }
 
-/// [`ResolutionAdmission::admit`] with the slot pool and failure memory given.
+/// [`ResolutionAdmission::admit`] in `pool`.
 async fn admit<'a>(
     did: &str,
-    slots: &'a tokio::sync::Semaphore,
-    failed: &'a FailedResolutions,
+    pool: &'a ResolutionPool,
+    owner: &SlotOwner,
 ) -> Result<ResolutionAdmission<'a>, DidAuthVerifyError> {
-    refuse_recent_failure(did, failed)?;
-    let slot = resolution_slot(slots).await?;
+    refuse_recent_failure(did, &pool.failed)?;
+    let (place, owner_slots) = pool.place(owner)?;
+    let (owner_slot, slot) = resolution_slots(owner_slots, &pool.slots).await?;
     // Another answer for this DID may have failed to resolve while this one waited for a slot.
-    refuse_recent_failure(did, failed)?;
-    Ok(ResolutionAdmission { _slot: slot, failed })
+    refuse_recent_failure(did, &pool.failed)?;
+    Ok(ResolutionAdmission {
+        _slot: slot,
+        _owner_slot: owner_slot,
+        _place: place,
+        failed: &pool.failed,
+    })
 }
 
 fn refuse_recent_failure(
@@ -454,8 +622,26 @@ pub(crate) fn remember_failed_resolution(
     config: &DidAuthAuthConfig,
 ) {
     answer_pool(config)
-        .1
+        .failed
         .remember(did, std::time::Instant::now());
+}
+
+/// Admissions of `owner` holding every slot of its share in the pool of a surface with `config`,
+/// as answers for DIDs on slow hosts would until their resolutions end.
+#[cfg(test)]
+pub(crate) async fn hold_every_slot_of_share(
+    owner: &SlotOwner,
+    config: &DidAuthAuthConfig,
+) -> Vec<ResolutionAdmission<'static>> {
+    let mut held = Vec::new();
+    for n in 0..MAX_RESOLUTIONS_PER_OWNER {
+        held.push(
+            ResolutionAdmission::admit(&format!("did:web:slow-{n}.example"), config, owner)
+                .await
+                .expect("a free slot"),
+        );
+    }
+    held
 }
 
 /// The SHA-256 digest a failed DID is remembered by.
@@ -517,17 +703,25 @@ impl FailedResolutions {
     }
 }
 
-/// A free resolution slot, or [`DidAuthVerifyError::ResolverBusy`] when none frees up within
-/// [`RESOLUTION_SLOT_WAIT`].
-async fn resolution_slot(
-    slots: &tokio::sync::Semaphore
-) -> Result<tokio::sync::SemaphorePermit<'_>, DidAuthVerifyError> {
-    tokio::time::timeout(RESOLUTION_SLOT_WAIT, slots.acquire())
+/// A free slot of `owner_slots`, then one of `slots`, or [`DidAuthVerifyError::ResolverBusy`] when
+/// they are not both free within [`RESOLUTION_SLOT_WAIT`]. The owner's slot comes first, so an
+/// answer waiting for its owner's share holds no slot of the pool.
+async fn resolution_slots(
+    owner_slots: Arc<tokio::sync::Semaphore>,
+    slots: &tokio::sync::Semaphore,
+) -> Result<(tokio::sync::OwnedSemaphorePermit, tokio::sync::SemaphorePermit<'_>), DidAuthVerifyError> {
+    let both = async {
+        let owner_slot = owner_slots
+            .acquire_owned()
+            .await?;
+        let slot = slots.acquire().await?;
+        Ok::<_, tokio::sync::AcquireError>((owner_slot, slot))
+    };
+    tokio::time::timeout(RESOLUTION_SLOT_WAIT, both)
         .await
         .map_err(|_| DidAuthVerifyError::ResolverBusy)?
         .map_err(|_| DidAuthVerifyError::ResolverBusy)
 }
-
 async fn resolve_did_doc_as_json(
     resolver: &Arc<DIDCacheClient>,
     did: &str,
@@ -727,13 +921,36 @@ mod tests {
         assert!(failed.failed_recently("did:web:d.example", later));
     }
 
+    fn test_pool(
+        slots: usize,
+        slots_per_owner: usize,
+        admitted: usize,
+        admitted_per_owner: usize,
+    ) -> ResolutionPool {
+        ResolutionPool::new(
+            PoolLimits {
+                slots,
+                slots_per_owner,
+                admitted,
+                admitted_per_owner,
+            },
+            FailedResolutions::new(std::time::Duration::from_secs(60), 10),
+        )
+    }
+
+    fn tenant(name: &str) -> SlotOwner {
+        SlotOwner::of("any-surface", Some(name))
+    }
+
     #[tokio::test(start_paused = true)]
     async fn an_answer_is_refused_as_busy_while_every_resolution_slot_is_taken() {
-        let slots = tokio::sync::Semaphore::new(1);
-        let _taken = slots.acquire().await.unwrap();
+        let pool = test_pool(1, 1, 4, 4);
+        let _taken = admit("did:web:a.example", &pool, &tenant("a"))
+            .await
+            .unwrap();
         let started = tokio::time::Instant::now();
 
-        let refused = resolution_slot(&slots).await;
+        let refused = admit("did:web:b.example", &pool, &tenant("b")).await;
 
         assert!(matches!(refused, Err(DidAuthVerifyError::ResolverBusy)));
         assert_eq!(started.elapsed(), RESOLUTION_SLOT_WAIT);
@@ -742,28 +959,145 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_free_resolution_slot_is_taken_at_once() {
-        let slots = tokio::sync::Semaphore::new(1);
+        let pool = test_pool(1, 1, 4, 4);
+        let started = tokio::time::Instant::now();
 
-        let slot = resolution_slot(&slots).await;
+        let admitted = admit("did:web:a.example", &pool, &tenant("a")).await;
 
-        assert!(slot.is_ok());
-        assert_eq!(slots.available_permits(), 0);
+        assert!(admitted.is_ok());
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+        assert_eq!(pool.slots.available_permits(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_owners_answers_hold_at_most_their_share_of_a_pools_slots() {
+        use futures::FutureExt as _;
+        let pool = test_pool(4, 2, 16, 8);
+        let owner = tenant("a");
+        let first = admit("did:web:slow-1.example", &pool, &owner)
+            .await
+            .unwrap();
+        let _second = admit("did:web:slow-2.example", &pool, &owner)
+            .await
+            .unwrap();
+        let third = admit("did:web:slow-3.example", &pool, &owner);
+        tokio::pin!(third);
+
+        assert!(
+            (&mut third)
+                .now_or_never()
+                .is_none(),
+            "a third answer of one owner took a slot"
+        );
+        assert!(
+            matches!(admit("did:web:other.example", &pool, &tenant("b")).now_or_never(), Some(Ok(_))),
+            "another owner's answer did not get a free slot at once"
+        );
+        drop(first);
+        assert!(third.await.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_surfaces_of_one_tenant_share_one_share_and_a_surface_without_one_has_its_own() {
+        use futures::FutureExt as _;
+        let pool = test_pool(4, 1, 16, 8);
+        let _held = admit("did:web:a.example", &pool, &SlotOwner::of("surface-1", Some("tenant-a")))
+            .await
+            .unwrap();
+
+        let other_surface_of_the_tenant = SlotOwner::of("surface-2", Some("tenant-a"));
+        let same_tenant = admit("did:web:b.example", &pool, &other_surface_of_the_tenant);
+        tokio::pin!(same_tenant);
+        assert!(
+            (&mut same_tenant)
+                .now_or_never()
+                .is_none()
+        );
+        assert!(matches!(
+            admit("did:web:c.example", &pool, &SlotOwner::of("surface-1", None)).now_or_never(),
+            Some(Ok(_))
+        ));
+        assert!(matches!(
+            admit("did:web:d.example", &pool, &SlotOwner::of("surface-2", None)).now_or_never(),
+            Some(Ok(_))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_past_its_owners_admitted_most_is_refused_as_busy_without_waiting() {
+        use futures::FutureExt as _;
+        let pool = test_pool(1, 1, 16, 2);
+        let owner = tenant("a");
+        let _resolving = admit("did:web:a.example", &pool, &owner)
+            .await
+            .unwrap();
+        let waiting = admit("did:web:b.example", &pool, &owner);
+        tokio::pin!(waiting);
+        assert!(
+            (&mut waiting)
+                .now_or_never()
+                .is_none()
+        );
+        let started = tokio::time::Instant::now();
+
+        let refused = admit("did:web:c.example", &pool, &owner).await;
+
+        assert!(matches!(refused, Err(DidAuthVerifyError::ResolverBusy)));
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_past_a_pools_admitted_most_is_refused_as_busy_without_waiting() {
+        use futures::FutureExt as _;
+        let pool = test_pool(1, 1, 2, 8);
+        let _resolving = admit("did:web:a.example", &pool, &tenant("a"))
+            .await
+            .unwrap();
+        let other_owner = tenant("b");
+        let waiting = admit("did:web:b.example", &pool, &other_owner);
+        tokio::pin!(waiting);
+        assert!(
+            (&mut waiting)
+                .now_or_never()
+                .is_none()
+        );
+        let started = tokio::time::Instant::now();
+
+        let refused = admit("did:web:c.example", &pool, &tenant("c")).await;
+
+        assert!(matches!(refused, Err(DidAuthVerifyError::ResolverBusy)));
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answers_place_and_its_owners_share_are_given_back_when_it_ends() {
+        let pool = test_pool(2, 1, 4, 4);
+        let admitted = admit("did:web:a.example", &pool, &tenant("a"))
+            .await
+            .unwrap();
+        let busy = admit("did:web:b.example", &pool, &tenant("a")).await;
+        assert!(matches!(busy, Err(DidAuthVerifyError::ResolverBusy)));
+        assert_eq!(pool.lock_admitted().total, 1);
+
+        drop(admitted);
+
+        let admitted = pool.lock_admitted();
+        assert_eq!(admitted.total, 0);
+        assert!(admitted.shares.is_empty());
+        assert_eq!(pool.slots.available_permits(), 2);
     }
 
     #[test]
-    fn surfaces_that_accept_any_did_and_surfaces_with_allowed_dids_use_separate_slots_and_memories() {
+    fn surfaces_that_accept_any_did_and_surfaces_with_allowed_dids_use_separate_pools() {
         let open = happy_path_config();
         let listed = DidAuthAuthConfig {
             allowed_dids: vec!["did:example:alice".to_string()],
             ..happy_path_config()
         };
-        let (open_slots, open_failed) = answer_pool(&open);
-        let (listed_slots, listed_failed) = answer_pool(&listed);
 
-        assert!(std::ptr::eq(open_slots, &OPEN_SURFACE_SLOTS));
-        assert!(std::ptr::eq(listed_slots, &LISTED_SURFACE_SLOTS));
-        assert!(std::ptr::eq(open_failed, &*OPEN_SURFACE_FAILURES));
-        assert!(std::ptr::eq(listed_failed, &*LISTED_SURFACE_FAILURES));
+        assert!(std::ptr::eq(answer_pool(&open), &*OPEN_SURFACE_POOL));
+        assert!(std::ptr::eq(answer_pool(&listed), &*LISTED_SURFACE_POOL));
+        assert!(!std::ptr::eq(&*OPEN_SURFACE_POOL, &*LISTED_SURFACE_POOL));
     }
 
     #[tokio::test]
@@ -774,14 +1108,15 @@ mod tests {
             allowed_dids: vec![did.to_string()],
             ..happy_path_config()
         };
+        let owner = SlotOwner::of("separate-failure-memories", None);
         remember_failed_resolution(did, &open);
 
         assert!(matches!(
-            ResolutionAdmission::admit(did, &open).await,
+            ResolutionAdmission::admit(did, &open, &owner).await,
             Err(DidAuthVerifyError::ResolverRecentlyFailed { .. })
         ));
         assert!(
-            ResolutionAdmission::admit(did, &listed)
+            ResolutionAdmission::admit(did, &listed, &owner)
                 .await
                 .is_ok()
         );
@@ -790,10 +1125,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_answer_that_waited_for_a_slot_is_refused_when_its_did_failed_meanwhile() {
         use futures::FutureExt as _;
-        let slots = tokio::sync::Semaphore::new(1);
-        let failed = FailedResolutions::new(std::time::Duration::from_secs(60), 10);
-        let taken = slots.acquire().await.unwrap();
-        let waiting = admit("did:web:gone.example", &slots, &failed);
+        let pool = test_pool(1, 1, 4, 4);
+        let taken = admit("did:web:holder.example", &pool, &tenant("a"))
+            .await
+            .unwrap();
+        let waiter = tenant("b");
+        let waiting = admit("did:web:gone.example", &pool, &waiter);
         tokio::pin!(waiting);
         assert!(
             (&mut waiting)
@@ -801,11 +1138,13 @@ mod tests {
                 .is_none()
         );
 
-        failed.remember("did:web:gone.example", std::time::Instant::now());
+        pool.failed
+            .remember("did:web:gone.example", std::time::Instant::now());
         drop(taken);
 
         assert!(matches!(waiting.await, Err(DidAuthVerifyError::ResolverRecentlyFailed { .. })));
-        assert_eq!(slots.available_permits(), 1);
+        assert_eq!(pool.slots.available_permits(), 1);
+        assert_eq!(pool.lock_admitted().total, 0);
     }
 
     #[tokio::test(start_paused = true)]

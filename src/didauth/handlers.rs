@@ -15,7 +15,7 @@ use std::sync::Arc;
 use tracing::{debug, info, warn};
 
 use super::sessions::DidAuthSessionStore;
-use super::verify::{DidAuthVerifyError, ResolutionAdmission, did_allowed};
+use super::verify::{DidAuthVerifyError, ResolutionAdmission, SlotOwner, did_allowed};
 use crate::observability::loggable;
 use crate::source_auth::models::DidAuthAuthConfig;
 
@@ -30,6 +30,9 @@ pub struct DidAuthHandlerState {
     /// The variant serving the request, `None` for the base surface: a
     /// session minted here authenticates only at this view.
     pub variant_id: Option<String>,
+    /// The surface's tenant, `None` for a surface without one. The answers of a tenant's
+    /// surfaces share one quota of resolution slots ([`SlotOwner`]).
+    pub tenant_id: Option<String>,
 }
 
 /// Request body for challenge endpoint
@@ -182,29 +185,14 @@ pub async fn authenticate_handler(
         return verification_refused(&state, &req.did, &err, None);
     }
 
-    // An answer with no pending challenge cannot succeed, so it does not wait for a slot.
-    if !state
-        .session_store
-        .has_pending_challenge(&req.did)
-        .await
-    {
-        return no_pending_challenge(&state, &req.did);
-    }
-
-    // Admitted before the challenge is taken, so an answer refused as busy, or for a DID that
-    // failed to resolve moments ago, keeps its challenge for a retry.
-    let admission = match ResolutionAdmission::admit(&req.did, &state.config).await {
-        Ok(admission) => admission,
-        Err(err) => return verification_refused(&state, &req.did, &err, None),
-    };
-
+    // The answer takes its DID's pending challenge before it waits for a resolution slot, so one
+    // challenge lets at most one answer wait, and an answer with none does not wait at all.
     let challenge = match state
         .session_store
         .take_pending_challenge(&req.did)
         .await
     {
         Some(c) => c,
-        // Another answer for this DID took the challenge while this one waited for a slot.
         None => return no_pending_challenge(&state, &req.did),
     };
 
@@ -224,6 +212,20 @@ pub async fn authenticate_handler(
         )
             .into_response();
     }
+
+    // An answer refused here was not checked, so it gives its challenge back and the same signed
+    // answer can be sent again. An admitted answer uses the challenge up, whatever its outcome.
+    let owner = SlotOwner::of(&state.surface_id, state.tenant_id.as_deref());
+    let admission = match ResolutionAdmission::admit(&req.did, &state.config, &owner).await {
+        Ok(admission) => admission,
+        Err(err) => {
+            state
+                .session_store
+                .restore_pending_challenge(challenge)
+                .await;
+            return verification_refused(&state, &req.did, &err, None);
+        }
+    };
 
     let resolver = crate::gateways::did_cache::shared_resolver();
     let verify_result = admission
@@ -419,6 +421,7 @@ mod tests {
             config: Arc::new(any_did_config()),
             surface_id: "surface-1".to_string(),
             variant_id: None,
+            tenant_id: None,
         };
         let challenge = state
             .session_store
@@ -472,6 +475,7 @@ mod tests {
             config: Arc::new(any_did_config()),
             surface_id: "surface-1".to_string(),
             variant_id: None,
+            tenant_id: None,
         };
         let challenge = state
             .session_store
@@ -519,6 +523,7 @@ mod tests {
             }),
             surface_id: "listed-surface".to_string(),
             variant_id: None,
+            tenant_id: None,
         };
         state
             .session_store
@@ -535,11 +540,12 @@ mod tests {
         // A resolution of this DID would have failed with 502 `resolver_error`.
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(response_json(response).await["code"], "did_not_allowed");
-        assert!(
+        assert_eq!(
             state
                 .session_store
-                .has_pending_challenge(&did)
+                .pending_challenge_count()
                 .await,
+            1,
             "refused before the challenge was taken"
         );
     }
@@ -553,6 +559,7 @@ mod tests {
             config: Arc::new(any_did_config()),
             surface_id: "surface-1".to_string(),
             variant_id: None,
+            tenant_id: None,
         };
         let request = AuthenticateRequest {
             challenge_response: "a.b.c".to_string(),
@@ -565,6 +572,62 @@ mod tests {
         // Not 502 for the remembered failure, nor 503 after waiting for a slot.
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(response_json(response).await["code"], "challenge_mismatch");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_challenge_lets_one_answer_wait_and_a_busy_refusal_gives_it_back_for_the_same_answer() {
+        crate::gateways::did_cache::init_shared_resolver()
+            .await
+            .unwrap();
+        let signing_key = SigningKey::from_bytes(&[83u8; 32]);
+        let did = did_key(&signing_key);
+        let state = DidAuthHandlerState {
+            session_store: Arc::new(DidAuthSessionStore::new()),
+            config: Arc::new(any_did_config()),
+            surface_id: "surface-with-every-slot-held".to_string(),
+            variant_id: None,
+            tenant_id: None,
+        };
+        let held =
+            crate::didauth::verify::hold_every_slot_of_share(&SlotOwner::of(&state.surface_id, None), &state.config)
+                .await;
+        let challenge = state
+            .session_store
+            .create_challenge(did.clone(), 60)
+            .await;
+        let answer = || AuthenticateRequest {
+            challenge_response: signed_challenge(&signing_key, &did, &challenge),
+            did: did.clone(),
+            channel: None,
+        };
+
+        let waiting = tokio::spawn(authenticate_handler(State(state.clone()), Json(answer())));
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        let second = authenticate_handler(State(state.clone()), Json(answer())).await;
+
+        // Refused at once: the waiting answer holds the challenge.
+        assert_eq!(second.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response_json(second).await["code"], "challenge_mismatch");
+        let first = waiting.await.unwrap();
+        assert_eq!(first.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response_json(first).await["code"], "resolver_busy");
+        assert_eq!(
+            state
+                .session_store
+                .pending_challenge_count()
+                .await,
+            1,
+            "the busy refusal did not give the challenge back"
+        );
+
+        drop(held);
+        let retried = authenticate_handler(State(state.clone()), Json(answer())).await;
+        assert_eq!(retried.status(), StatusCode::OK);
+        let replayed = authenticate_handler(State(state.clone()), Json(answer())).await;
+        assert_eq!(replayed.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response_json(replayed).await["code"], "challenge_mismatch");
     }
 
     #[test]

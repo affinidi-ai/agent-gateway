@@ -296,17 +296,21 @@ impl DidAuthSessionStore {
         }
     }
 
-    /// Whether a challenge is pending for `did`, without consuming it. An answer checks this
-    /// before it waits for a resolution slot; [`Self::take_pending_challenge`] still decides.
-    pub async fn has_pending_challenge(
+    /// Put back a challenge [`Self::take_pending_challenge`] gave for an answer that was refused
+    /// before it was checked, so the same signed answer can be sent again. An expired challenge
+    /// is not put back. Never call this for an answer that was checked: that would let it be used
+    /// twice.
+    pub async fn restore_pending_challenge(
         &self,
-        did: &str,
-    ) -> bool {
+        pending: PendingChallenge,
+    ) {
+        if chrono::Utc::now() > pending.expires_at {
+            return;
+        }
         self.pending_challenges
-            .read()
+            .write()
             .await
-            .values()
-            .any(|p| p.did == did)
+            .insert(pending.challenge.clone(), pending);
     }
 
     /// Consume the most recently issued pending challenge for `did`. Returns
@@ -768,6 +772,49 @@ mod tests {
                 .await
                 .is_none(),
             "second take must find nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restored_challenge_can_be_taken_once_more_and_an_expired_one_is_not_restored() {
+        let store = DidAuthSessionStore::new();
+        let did = "did:example:carol".to_string();
+        let challenge = store
+            .create_challenge(did.clone(), 60)
+            .await;
+        let taken = store
+            .take_pending_challenge(&did)
+            .await
+            .unwrap();
+
+        store
+            .restore_pending_challenge(taken)
+            .await;
+
+        let retaken = store
+            .take_pending_challenge(&did)
+            .await
+            .unwrap();
+        assert_eq!(retaken.challenge, challenge);
+        assert!(
+            store
+                .take_pending_challenge(&did)
+                .await
+                .is_none()
+        );
+
+        let expired = PendingChallenge {
+            expires_at: chrono::Utc::now() - chrono::Duration::seconds(1),
+            ..retaken
+        };
+        store
+            .restore_pending_challenge(expired)
+            .await;
+        assert_eq!(
+            store
+                .pending_challenge_count()
+                .await,
+            0
         );
     }
 
