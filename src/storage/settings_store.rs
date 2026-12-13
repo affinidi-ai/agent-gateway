@@ -376,12 +376,13 @@ impl SettingsStore {
             .clone()
     }
 
-    /// Update settings. An audit event the gateway only logs is dropped from
-    /// `audit_events`; any other name outside the audit event catalog is refused.
+    /// Update settings, and return them as stored. An audit event the gateway only
+    /// logs is dropped from `audit_events`; any other name outside the audit event
+    /// catalog is refused.
     pub fn update(
         &self,
         mut new_settings: DashboardSettings,
-    ) -> Result<()> {
+    ) -> Result<DashboardSettings> {
         drop_logged_only(&mut new_settings.audit_events);
 
         // Validate settings
@@ -409,9 +410,9 @@ impl SettingsStore {
 
         // Update in-memory settings
         let mut current = self.settings.write().unwrap();
-        *current = new_settings;
+        *current = new_settings.clone();
 
-        Ok(())
+        Ok(new_settings)
     }
 
     /// Whether `flag` is explicitly on.

@@ -743,3 +743,78 @@ async fn operator_has_no_notification_titled(
         "operator '{operator}' should have no notification titled {title:?}, has {titles:?}"
     );
 }
+
+// ── Prometheus metrics password ───────────────────────────────────────
+
+#[given(expr = "operator {string} has turned on metrics authentication as {string} with password {string}")]
+async fn operator_has_turned_on_metrics_authentication(
+    world: &mut SurfaceWorld,
+    operator: String,
+    username: String,
+    password: String,
+) {
+    let settings = json!({
+        "prometheus_auth_enabled": true,
+        "prometheus_auth_username": username,
+        "prometheus_auth_password": password,
+    });
+    let response = send(world, Caller::Operator(&operator), Method::POST, "/v1/settings", Some(&settings)).await;
+    assert_eq!(response.status, 200, "turning on metrics authentication: {}", response.body);
+}
+
+#[when(expr = "operator {string} sets the metrics password to {string}")]
+async fn operator_sets_the_metrics_password(
+    world: &mut SurfaceWorld,
+    operator: String,
+    password: String,
+) {
+    let settings = json!({ "prometheus_auth_password": password });
+    record(world, Caller::Operator(&operator), Method::POST, "/v1/settings", Some(&settings)).await;
+}
+
+#[when(expr = "operator {string} reads their own settings")]
+async fn operator_reads_their_own_settings(
+    world: &mut SurfaceWorld,
+    operator: String,
+) {
+    record(world, Caller::Operator(&operator), Method::GET, "/v1/user-settings", None).await;
+}
+
+#[then("the answer carries no metrics password hash")]
+fn the_answer_carries_no_metrics_password_hash(world: &mut SurfaceWorld) {
+    let body = &management_response(world).body;
+    assert_eq!(body["prometheus_auth_enabled"], true, "the answer carries the system settings: {body}");
+    assert!(
+        body.get("prometheus_auth_password_hash")
+            .is_none_or(|hash| hash == ""),
+        "the answer carries the metrics password hash: {body}"
+    );
+    assert!(
+        !body
+            .to_string()
+            .contains("$2b$"),
+        "the answer carries a bcrypt hash: {body}"
+    );
+}
+
+#[then(expr = "a metrics scrape as {string} with password {string} is answered with status {int}")]
+async fn a_metrics_scrape_is_answered_with_status(
+    world: &mut SurfaceWorld,
+    username: String,
+    password: String,
+    expected: u16,
+) {
+    let port = world
+        .infra
+        .as_ref()
+        .expect("the gateway must be running")
+        .gateway_port;
+    let url = format!("http://127.0.0.1:{port}/api/v1/metrics/prometheus");
+    let response = reqwest::Client::new()
+        .get(&url)
+        .basic_auth(&username, Some(&password))
+        .send()
+        .await
+        .unwrap_or_else(|error| panic!("scrape prometheus at {url}: {error}"));
+    assert_eq!(response.status().as_u16(), expected, "metrics scrape as '{username}'");
+}

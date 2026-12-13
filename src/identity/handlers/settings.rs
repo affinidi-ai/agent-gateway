@@ -12,7 +12,7 @@ use tracing::{error, info, warn};
 use crate::auth::storage::PasskeyStorage;
 use crate::identity::state::IdentityApiState;
 use crate::rbac::{Feature, RbacConfig};
-use crate::storage::settings_store::{DashboardSettings, SettingsResponse};
+use crate::storage::settings_store::{DashboardSettings, SettingsResponse, SettingsStore};
 
 /// Application error type for settings handlers
 #[derive(Debug)]
@@ -198,8 +198,12 @@ pub struct UpdateSettingsRequest {
 /// The fewest characters a Prometheus scrape password may have.
 const MIN_PROMETHEUS_PASSWORD_CHARS: usize = 12;
 
-/// Refuses an empty Prometheus scrape password, or one shorter than
-/// [`MIN_PROMETHEUS_PASSWORD_CHARS`].
+/// The most bytes a Prometheus scrape password may have. bcrypt reads 72 bytes, the password and a
+/// closing zero byte, and would cut a longer password short without a word.
+const MAX_PROMETHEUS_PASSWORD_BYTES: usize = 71;
+
+/// Refuses an empty Prometheus scrape password, one shorter than
+/// [`MIN_PROMETHEUS_PASSWORD_CHARS`], or one longer than [`MAX_PROMETHEUS_PASSWORD_BYTES`].
 fn check_prometheus_password(password: &str) -> Result<(), AppError> {
     if password.is_empty() {
         return Err(AppError::BadRequest("Prometheus auth password cannot be empty".to_string()));
@@ -209,15 +213,30 @@ fn check_prometheus_password(password: &str) -> Result<(), AppError> {
             "Prometheus auth password must be at least {MIN_PROMETHEUS_PASSWORD_CHARS} characters"
         )));
     }
+    if password.len() > MAX_PROMETHEUS_PASSWORD_BYTES {
+        return Err(AppError::BadRequest(format!(
+            "Prometheus auth password must be at most {MAX_PROMETHEUS_PASSWORD_BYTES} bytes; a character outside ASCII takes 2 to 4"
+        )));
+    }
     Ok(())
 }
 
-/// The settings that decide who can read metrics, what the audit records, or how surfaces sign,
-/// that differ between `before` and `after`. A settings save logs their names with its actor.
+/// The settings that decide who can read metrics, what the audit records, how surfaces sign, or
+/// which gateway-enforced feature flags are on, that differ between `before` and `after`. A
+/// settings save logs their names with its actor.
 fn security_setting_changes(
     before: &DashboardSettings,
     after: &DashboardSettings,
 ) -> Vec<&'static str> {
+    let flags = crate::storage::settings_store::SYSTEM_ONLY_FLAGS
+        .iter()
+        .copied()
+        .filter(|flag| {
+            before
+                .feature_flags
+                .get(*flag)
+                != after.feature_flags.get(*flag)
+        });
     [
         ("prometheus_auth_enabled", before.prometheus_auth_enabled != after.prometheus_auth_enabled),
         ("prometheus_auth_username", before.prometheus_auth_username != after.prometheus_auth_username),
@@ -237,7 +256,28 @@ fn security_setting_changes(
     ]
     .into_iter()
     .filter_map(|(name, changed)| changed.then_some(name))
+    .chain(flags)
     .collect()
+}
+
+/// Saves the settings a save or reset has just made live. A failed write leaves the change live
+/// until a restart, so the actor and the security settings it changed are logged with the error.
+async fn save_settings_change(
+    store: &SettingsStore,
+    user_id: &str,
+    security_changes: &[&'static str],
+) -> Result<(), AppError> {
+    store
+        .save()
+        .await
+        .map_err(|e| {
+            warn!(
+                user_id = %user_id,
+                security_changes = ?security_changes,
+                "Settings changed but not saved to disk; the change is live until restart: {e}"
+            );
+            AppError::InternalError(format!("Failed to save settings: {}", e))
+        })
 }
 
 /// Update settings
@@ -347,7 +387,7 @@ pub async fn update_settings(
     }
     if let Some(password) = req.prometheus_auth_password {
         check_prometheus_password(&password)?;
-        settings.prometheus_auth_password_hash = bcrypt::hash(&password, bcrypt::DEFAULT_COST)
+        settings.prometheus_auth_password_hash = bcrypt::non_truncating_hash(&password, bcrypt::DEFAULT_COST)
             .map_err(|e| AppError::InternalError(format!("Failed to hash password: {e}")))?;
     }
     if let Some(v) = req.audit_enabled {
@@ -362,30 +402,26 @@ pub async fn update_settings(
             .to_string();
     }
 
-    // Validate and update settings
-    state
+    // Validate and update settings; compare and answer with what the store kept.
+    let stored = state
         .settings_store
-        .update(settings.clone())
+        .update(settings)
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    let security_changes = security_setting_changes(&before, &stored);
 
-    // Save to disk
-    state
-        .settings_store
-        .save()
-        .await
-        .map_err(|e| AppError::InternalError(format!("Failed to save settings: {}", e)))?;
+    save_settings_change(&state.settings_store, &user_id, &security_changes).await?;
     crate::audit::sources::rebuild_sinks().await;
 
     info!(
         user_id = %user_id,
-        security_changes = ?security_setting_changes(&before, &settings),
+        security_changes = ?security_changes,
         "Settings updated: badge_threshold={} minutes, metrics_retention={} minutes, task_activity_window={} seconds, connections_window={} minutes, latency_window={} minutes, temp_channel_ttl={} seconds",
-        settings.badge_threshold_minutes,
-        settings.metrics_retention_minutes,
-        settings.task_activity_window_seconds,
-        settings.connections_window_minutes,
-        settings.latency_window_minutes,
-        settings.onboarding_channel_ttl_seconds
+        stored.badge_threshold_minutes,
+        stored.metrics_retention_minutes,
+        stored.task_activity_window_seconds,
+        stored.connections_window_minutes,
+        stored.latency_window_minutes,
+        stored.onboarding_channel_ttl_seconds
     );
 
     // Broadcast dashboard refresh to update UI with new window settings
@@ -393,7 +429,7 @@ pub async fn update_settings(
         .ws_state
         .broadcast(crate::server::WsUpdate::RefreshDashboard);
 
-    Ok(Json(settings.into()))
+    Ok(Json(stored.into()))
 }
 
 /// Reset settings to defaults
@@ -411,9 +447,7 @@ pub async fn reset_settings(
     let before = state.settings_store.get();
     let default_settings = DashboardSettings::default();
     if super::signing_choice::signing_changed(
-        state
-            .settings_store
-            .get()
+        before
             .default_signing
             .as_ref(),
         default_settings
@@ -433,25 +467,22 @@ pub async fn reset_settings(
     }
 
     // Update and save
-    state
+    let stored = state
         .settings_store
-        .update(default_settings.clone())
+        .update(default_settings)
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    let security_changes = security_setting_changes(&before, &stored);
 
-    state
-        .settings_store
-        .save()
-        .await
-        .map_err(|e| AppError::InternalError(format!("Failed to save settings: {}", e)))?;
+    save_settings_change(&state.settings_store, &user_id, &security_changes).await?;
     crate::audit::sources::rebuild_sinks().await;
 
     info!(
         user_id = %user_id,
-        security_changes = ?security_setting_changes(&before, &default_settings),
+        security_changes = ?security_changes,
         "Settings reset to defaults"
     );
 
-    Ok(Json(default_settings.into()))
+    Ok(Json(stored.into()))
 }
 
 #[cfg(test)]
@@ -472,20 +503,131 @@ mod tests {
     }
 
     #[test]
+    fn a_prometheus_password_fits_in_what_bcrypt_reads() {
+        assert!(check_prometheus_password(&"a".repeat(71)).is_ok());
+        assert!(matches!(
+            check_prometheus_password(&"a".repeat(72)),
+            Err(AppError::BadRequest(message)) if message.contains("at most 71 bytes")
+        ));
+        // Counted in bytes: 36 two-byte characters are 72 bytes.
+        assert!(check_prometheus_password(&"\u{fc}".repeat(35)).is_ok());
+        assert!(check_prometheus_password(&"\u{fc}".repeat(36)).is_err());
+        // The longest accepted password is hashed whole; one byte more would be cut short.
+        assert!(bcrypt::non_truncating_hash("a".repeat(MAX_PROMETHEUS_PASSWORD_BYTES), 4).is_ok());
+        assert!(matches!(
+            bcrypt::non_truncating_hash("a".repeat(MAX_PROMETHEUS_PASSWORD_BYTES + 1), 4),
+            Err(bcrypt::BcryptError::Truncation(_))
+        ));
+    }
+
+    #[test]
     fn a_settings_save_names_the_security_settings_it_changes() {
+        use crate::policies::input_capture::FLAG_POLICY_INPUT_CAPTURE;
+
         let before = DashboardSettings::default();
         let mut after = before.clone();
         after.badge_threshold_minutes += 1;
+        after
+            .feature_flags
+            .insert("a_dashboard_only_flag".to_string(), true);
         assert!(security_setting_changes(&before, &after).is_empty());
 
         after.prometheus_auth_enabled = !before.prometheus_auth_enabled;
+        after.prometheus_auth_username = "scraper".to_string();
         after.prometheus_auth_password_hash = "changed".to_string();
         after.audit_enabled = !before.audit_enabled;
         after.audit_events = vec!["policy_decision".to_string()];
-        assert_eq!(
-            security_setting_changes(&before, &after),
-            ["prometheus_auth_enabled", "prometheus_auth_password", "audit_enabled", "audit_events"]
-        );
+        after.appliance_id = "appliance-7".to_string();
+        after.default_signing = Some(crate::config::agent_surface::SurfaceSigningConfig {
+            connection_id: Some("vta-1".to_string()),
+            ..Default::default()
+        });
+        after
+            .feature_flags
+            .insert(FLAG_POLICY_INPUT_CAPTURE.to_string(), true);
+        let every_change = [
+            "prometheus_auth_enabled",
+            "prometheus_auth_username",
+            "prometheus_auth_password",
+            "audit_enabled",
+            "audit_events",
+            "appliance_id",
+            "default_signing",
+            FLAG_POLICY_INPUT_CAPTURE,
+        ];
+        assert_eq!(security_setting_changes(&before, &after), every_change);
+        // A reset compares the same way, from the stored settings to the defaults.
+        assert_eq!(security_setting_changes(&after, &DashboardSettings::default()), every_change);
+    }
+
+    #[test]
+    fn a_save_that_adds_only_a_logged_event_names_no_audit_change() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let store = SettingsStore::new(directory.path());
+        let before = store.get();
+        let mut request = before.clone();
+        request
+            .audit_events
+            .push(crate::audit::catalog::LOGGED_EVENTS[0].to_string());
+
+        let stored = store.update(request).unwrap();
+
+        assert_eq!(stored.audit_events, before.audit_events, "the store drops a logged-only event");
+        assert!(security_setting_changes(&before, &stored).is_empty());
+    }
+
+    #[derive(Clone, Default)]
+    struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logs {
+        fn write(
+            &mut self,
+            buf: &[u8],
+        ) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap()
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logs {
+        type Writer = Logs;
+
+        fn make_writer(&'a self) -> Logs {
+            self.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_settings_change_that_fails_to_save_names_its_actor() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let not_a_directory = directory.path().join("file");
+        std::fs::write(&not_a_directory, b"").unwrap();
+        let store = SettingsStore::new(not_a_directory.join("settings"));
+        let logs = Logs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish();
+        let _logging = crate::component_tests::helpers::thread_subscriber::set_thread_default(subscriber);
+
+        let saved = save_settings_change(&store, "user-7", &["prometheus_auth_password"]).await;
+
+        assert!(matches!(saved, Err(AppError::InternalError(_))));
+        let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let line = logged
+            .lines()
+            .find(|line| line.contains("not saved to disk"))
+            .unwrap_or_else(|| panic!("the failed save is logged: {logged}"));
+        assert!(line.contains("WARN"), "{line}");
+        assert!(line.contains("user_id=user-7"), "{line}");
+        assert!(line.contains("prometheus_auth_password"), "{line}");
     }
 
     #[tokio::test]

@@ -6,15 +6,18 @@ changes:
       title: Log who changed settings and which access settings changed
       description: >-
         Settings saves and resets now log the acting user and the names of the metrics access,
-        audit, appliance id and default signing settings they changed, so a change to who can
-        read metrics or what the audit records can be attributed.
+        audit, appliance id and default signing settings they changed, and of the feature flags
+        the gateway enforces, such as policy input capture, so a change to who can read metrics
+        or what the audit records can be attributed. The names come from the settings as stored.
+        A save that fails to reach disk logs them too, as a warning, because the change stays
+        live until a restart.
   fixed: []
   removed: []
   security:
     - timestamp: '2026-12-12T00:30:00Z'
       title: Keep the Prometheus password hash out of user settings responses
       description: >-
-        GET, PUT and reset on /v1/user-settings returned the bcrypt hash of the Prometheus
+        GET, POST and DELETE on /v1/user-settings returned the bcrypt hash of the Prometheus
         metrics password to every signed-in user, because a user's effective settings carry the
         system settings. Every settings response is now built from a type that clears the hash,
         and exports redact it.
@@ -22,5 +25,12 @@ changes:
       title: Require at least 12 characters for the Prometheus metrics password
       description: >-
         A settings save refuses a new Prometheus metrics password shorter than 12 characters
-        with 400. A password already stored keeps working until it is changed.
-  breaking: []
+        with 400, and one longer than 71 bytes, which bcrypt would cut short without a word. A
+        password already stored keeps working until it is changed.
+  breaking:
+    - timestamp: '2026-12-13T01:30:00Z'
+      title: Refuse a Prometheus metrics password shorter than 12 characters
+      description: >-
+        A script or client that sets a Prometheus metrics password shorter than 12 characters,
+        or longer than 71 bytes, through POST /v1/settings now gets a 400, and so does such a
+        save from the dashboard. A password already stored keeps working until it is changed.
