@@ -255,6 +255,34 @@ pub struct GatewayListItem {
     /// The DIDComm envelope the peer gateway last used, and any downgrade from post-quantum.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peer_envelope: Option<crate::gateways::peer_envelope::PeerEnvelope>,
+    /// Whether this gateway's DIDComm identities on the connection publish ML-KEM-1024.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub didcomm_key_agreement: Option<crate::gateways::connection_points::key_agreement_upgrade::KeyAgreementPosture>,
+}
+
+/// The key agreement posture of a remote gateway's connection points, when their keys folder is
+/// known.
+async fn didcomm_key_agreement_of(
+    gateway: &Gateway,
+    connection_points: &[crate::gateways::connection_points::types::GatewayConnectionPoint],
+    bootstrap_config: &Option<Extension<Arc<crate::config::BootstrapConfig>>>,
+) -> Option<crate::gateways::connection_points::key_agreement_upgrade::KeyAgreementPosture> {
+    use crate::gateways::connection_points::key_agreement_upgrade::{gateway_posture, posture};
+
+    if gateway.gateway_type == GatewayType::SelfGateway {
+        return None;
+    }
+    let Extension(config) = bootstrap_config.as_ref()?;
+    let storage_path = std::path::PathBuf::from(
+        &config
+            .storage_paths
+            .connection_points,
+    );
+    let mut postures = Vec::with_capacity(connection_points.len());
+    for point in connection_points {
+        postures.push(posture(point, &storage_path).await);
+    }
+    gateway_posture(postures)
 }
 
 /// The envelope record of a remote gateway's peer: the most recently updated one of the peer
@@ -291,6 +319,7 @@ pub async fn list_gateways<S: GatewayStore>(
     Extension(store): Extension<std::sync::Arc<S>>,
     Extension(listener_manager): Extension<Option<Arc<crate::gateways::ConnectionPointListenerManager>>>,
     Extension(cp_store): Extension<Option<Arc<crate::gateways::FileSystemConnectionPointStore>>>,
+    bootstrap_config: Option<Extension<Arc<crate::config::BootstrapConfig>>>,
     role_scope: Option<Extension<GatewayRoleScope>>,
     context: Option<Extension<PatTenantContext>>,
     scope: Option<Extension<PatResourceScope>>,
@@ -345,6 +374,7 @@ pub async fn list_gateways<S: GatewayStore>(
                     runtime_status: None,
                     peer_last_seen_at: None,
                     peer_envelope: None,
+                    didcomm_key_agreement: None,
                 };
             }
 
@@ -366,6 +396,7 @@ pub async fn list_gateways<S: GatewayStore>(
                 runtime_status,
                 peer_last_seen_at: latest_peer_seen(cps, &peer_last_seen),
                 peer_envelope: None,
+                didcomm_key_agreement: None,
             }
         })
         .collect();
@@ -375,6 +406,7 @@ pub async fn list_gateways<S: GatewayStore>(
             .map(|v| v.as_slice())
             .unwrap_or(&[]);
         item.peer_envelope = peer_envelope_of(&item.gateway, cps).await;
+        item.didcomm_key_agreement = didcomm_key_agreement_of(&item.gateway, cps, &bootstrap_config).await;
     }
 
     Ok(Json(items))
@@ -385,6 +417,7 @@ pub async fn get_gateway<S: GatewayStore>(
     Extension(store): Extension<std::sync::Arc<S>>,
     Extension(listener_manager): Extension<Option<Arc<crate::gateways::ConnectionPointListenerManager>>>,
     Extension(cp_store): Extension<Option<Arc<crate::gateways::FileSystemConnectionPointStore>>>,
+    bootstrap_config: Option<Extension<Arc<crate::config::BootstrapConfig>>>,
     Path(id): Path<String>,
     context: Option<Extension<PatTenantContext>>,
     scope: Option<Extension<PatResourceScope>>,
@@ -404,6 +437,7 @@ pub async fn get_gateway<S: GatewayStore>(
     // hidden OOB/system ones), mirroring the list endpoint.
     let mut runtime_status = None;
     let mut peer_envelope = None;
+    let mut didcomm_key_agreement = None;
     if gateway.gateway_type != GatewayType::SelfGateway {
         let cps = match cp_store.as_ref() {
             Some(store) => store
@@ -422,6 +456,7 @@ pub async fn get_gateway<S: GatewayStore>(
             gateway.status = effective_remote_gateway_status(gateway.status.clone(), has_listener, &cps);
         }
         peer_envelope = peer_envelope_of(&gateway, &cps).await;
+        didcomm_key_agreement = didcomm_key_agreement_of(&gateway, &cps, &bootstrap_config).await;
     }
 
     Ok(Json(GatewayListItem {
@@ -429,6 +464,7 @@ pub async fn get_gateway<S: GatewayStore>(
         runtime_status,
         peer_last_seen_at: None,
         peer_envelope,
+        didcomm_key_agreement,
     }))
 }
 
@@ -1514,6 +1550,7 @@ mod tests {
                     Extension(store),
                     Extension(None),
                     Extension(None),
+                    None,
                     role.map(|role| Extension(GatewayRoleScope(role))),
                     None,
                     None,
@@ -4231,6 +4268,91 @@ pub async fn request_gateway_issuer<S: GatewayStore>(
         })?;
 
     Ok(Json(GatewayIssuerResponse { gateway_id: id, issuer_did }))
+}
+
+/// Response body for moving a gateway's DIDComm identities to ML-KEM key agreement
+#[derive(Debug, Serialize)]
+pub struct GatewayMlKemResponse {
+    pub gateway_id: String,
+    pub connection_points: Vec<crate::gateways::connection_points::key_agreement_upgrade::ConnectionPointUpgrade>,
+    /// How long, in seconds, peers may keep encrypting to the earlier document from their DID
+    /// resolver cache.
+    pub peer_cache_seconds: u32,
+}
+
+/// Publishes ML-KEM-1024 and ML-KEM-768 key agreement keys in the `did:web` and `did:webvh`
+/// documents of a gateway's connection points. `422` when none of them can carry them.
+pub async fn add_gateway_ml_kem_keys<S: GatewayStore>(
+    Extension(store): Extension<Arc<S>>,
+    Extension(cp_store): Extension<Option<Arc<crate::gateways::FileSystemConnectionPointStore>>>,
+    Extension(listener_manager): Extension<Option<Arc<ConnectionPointListenerManager>>>,
+    Extension(bootstrap_config): Extension<Arc<crate::config::BootstrapConfig>>,
+    #[cfg(feature = "didwebvh")] Extension(log_storage): Extension<
+        Option<std::sync::Arc<dyn crate::storage::DidLogStorage>>,
+    >,
+    Path(id): Path<String>,
+    role_scope: Option<Extension<GatewayRoleScope>>,
+    context: Option<Extension<PatTenantContext>>,
+    scope: Option<Extension<PatResourceScope>>,
+) -> Result<Json<GatewayMlKemResponse>, (StatusCode, String)> {
+    #[cfg(not(feature = "didwebvh"))]
+    let log_storage: Option<std::sync::Arc<dyn crate::storage::DidLogStorage>> = None;
+
+    let gateway = store
+        .get(&id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to get gateway: {}", e)))?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Gateway not found".to_string()))?;
+    if gateway.role != scoped_role(&role_scope) || !gateway_allowed(&gateway, &context, &scope) {
+        return Err((StatusCode::NOT_FOUND, "Gateway not found".to_string()));
+    }
+    if !gateway_writable(&gateway, &context, &scope) {
+        return Err((StatusCode::FORBIDDEN, "Gateway is outside this token's permitted scope".to_string()));
+    }
+    if gateway.gateway_type == GatewayType::SelfGateway {
+        return Err((StatusCode::BAD_REQUEST, "ML-KEM keys apply to remote gateway connections only".to_string()));
+    }
+    if crate::server::mode::is_standby() {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "A Standby node does not change DID documents".to_string()));
+    }
+    let cp_store = cp_store
+        .as_ref()
+        .ok_or_else(|| (StatusCode::SERVICE_UNAVAILABLE, "Connection point store not available".to_string()))?;
+    let connection_points = cp_store
+        .list_by_gateway(&id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to list connection points: {}", e)))?;
+    if connection_points.is_empty() {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "This gateway has no connection points, so no DIDComm identity to update".to_string(),
+        ));
+    }
+    let storage_path = std::path::PathBuf::from(
+        &bootstrap_config
+            .storage_paths
+            .connection_points,
+    );
+
+    let results = crate::gateways::connection_points::key_agreement_upgrade::upgrade_connection_points(
+        &connection_points,
+        &storage_path,
+        log_storage.as_ref(),
+        listener_manager.as_deref(),
+    )
+    .await
+    .ok_or_else(|| {
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "This connection uses did:peer or did:key identities, which cannot carry ML-KEM keys; it needs a did:webvh domain. Connect the gateway again with did:webvh.".to_string(),
+        )
+    })?;
+
+    Ok(Json(GatewayMlKemResponse {
+        gateway_id: id,
+        connection_points: results,
+        peer_cache_seconds: crate::gateways::did_cache::SHARED_RESOLVER_TTL_SECS,
+    }))
 }
 
 /// Load a remote gateway the caller may manage, for the issuer endpoints.

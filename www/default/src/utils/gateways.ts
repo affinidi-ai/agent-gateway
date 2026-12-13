@@ -34,7 +34,12 @@ export interface GatewayListItem extends GatewayRecord {
   peer_last_seen_at?: string | null;
   exposure_mode?: ExposureMode | null;
   exposed_channels?: string[];
+  /** Remote gateways: whether this gateway's DIDComm keys for the peer are post-quantum. */
+  didcomm_key_agreement?: DidcommKeyAgreement;
 }
+
+/** `post_quantum`: ML-KEM-1024 published; `needs_webvh_domain`: a did:key/did:peer identity that cannot carry it. */
+export type DidcommKeyAgreement = 'post_quantum' | 'classical' | 'needs_webvh_domain';
 
 /** Whether a gateway is still waiting to be connected or approved. */
 export function isGatewayPending(gw: { status?: string }): boolean {

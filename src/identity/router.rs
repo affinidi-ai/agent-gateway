@@ -1389,6 +1389,13 @@ pub async fn create_identity_api_router(
                 ),
             )
             .route(
+                "/v1/gateways/{id}/didcomm/ml-kem",
+                peer_gate(
+                    post(crate::gateways::handlers::add_gateway_ml_kem_keys::<crate::gateways::FileSystemGatewayStore>),
+                    Feature::GatewaysEdit,
+                ),
+            )
+            .route(
                 "/v1/gateways/{id}/payment-role",
                 gate(
                     peer_gate(

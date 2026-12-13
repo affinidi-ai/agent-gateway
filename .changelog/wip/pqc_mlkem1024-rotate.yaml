@@ -1,0 +1,11 @@
+branch: pqc/mlkem1024-rotate
+changes:
+  added:
+    - timestamp: '2026-12-13T08:00:00Z'
+      title: ⭐ Move an existing gateway connection to ML-KEM key agreement
+      description: >-
+        POST /v1/gateways/{id}/didcomm/ml-kem publishes an ML-KEM-1024 and an ML-KEM-768 key in
+        the did:web and did:webvh documents of a remote gateway's connection points, with the
+        pq-hybrid profile, through a new did:webvh log version or did:web document. The gateway
+        list shows didcomm_key_agreement, and the dashboard offers Make DIDComm PQC safe, or
+        says a did:peer connection needs a did:webvh domain.

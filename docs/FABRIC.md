@@ -607,6 +607,32 @@ can't resolve them:
 - **A hosted issuer DID** (`vta-issuer/`): leave it in place. The context keeps it, so its
   credentials still name it. Re-create the context to issue from a DID on `did.domain`.
 
+## Moving a connection to ML-KEM key agreement
+
+`did.key_agreement_algorithm` only shapes new identities. An existing remote gateway's
+connection points move with `POST /v1/gateways/{id}/didcomm/ml-kem` (`gateways.edit`; active
+node only), in
+[`key_agreement_upgrade.rs`](../src/gateways/connection_points/key_agreement_upgrade.rs). For
+each connection point on did:web or did:webvh it publishes an ML-KEM-1024 and an ML-KEM-768 key
+under `keyAgreement`, after the classical keys, and puts the `pq-hybrid` profile first in its
+DIDComm service: a did:webvh gets a new log version signed by its update key (`#key-1`) and a
+refreshed did:web form, a did:web a new `did.json`. The secrets are stored encrypted beside the
+others, then the listener restarts to load them. A connection point already publishing
+ML-KEM-1024 is left `unchanged`. A failure leaves that document and its keys as they were and
+is reported in its `error`; the others still move. Classical keys stay, so peers keep working
+meanwhile.
+
+did:peer and did:key cannot carry ML-KEM keys. A gateway with only those answers `422`; it needs
+a new pairing on a did:webvh domain.
+
+`GET /v1/gateways` and `GET /v1/gateways/{id}` carry `didcomm_key_agreement` on a remote
+gateway with connection points: `classical` while any of them can still move,
+`post_quantum` once all that can have, `needs_webvh_domain` when none can.
+
+Peers read the new keys from their DID resolver cache: another gateway within an hour
+(`peer_cache_seconds` in the answer), a mediator within 5 minutes. Until then they encrypt to
+the classical keys.
+
 ## Pausing for mediator access
 
 A mediator in `explicit_allow` mode refuses every DID its administrator has not added, and the

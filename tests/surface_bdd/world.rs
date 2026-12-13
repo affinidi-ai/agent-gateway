@@ -130,6 +130,8 @@ pub struct SurfaceWorld {
     pub trust_registry_id: Option<String>,
     /// Mediator ids the gateway assigned, by the name a scenario gave them.
     pub mediators: HashMap<String, String>,
+    /// Remote gateways stored by name, with the id the gateway assigned each.
+    pub remote_gateways: HashMap<String, String>,
     /// The self gateway's id, once the operator has found it in the gateway list.
     pub self_gateway_id: Option<String>,
     /// Another gateway's OOB invitation, served from this machine; its origin joins
@@ -289,6 +291,7 @@ impl SurfaceWorld {
             issuers: HashMap::new(),
             trust_registry_id: None,
             mediators: HashMap::new(),
+            remote_gateways: HashMap::new(),
             self_gateway_id: None,
             served_invitation: None,
             trust_agent: None,
