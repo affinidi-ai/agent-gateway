@@ -8,6 +8,8 @@ changes:
         the did:web and did:webvh documents of a remote gateway's connection points, with the
         pq-hybrid profile, through a new did:webvh log version or did:web document. The gateway
         list shows didcomm_key_agreement, and the dashboard offers Make DIDComm PQC safe, or
-        says a did:peer connection needs a did:webvh domain. For a day after the update
-        (peer_cache_seconds), while peers may still use their cached classical documents, a
-        classical message to an updated connection point is not taken for a DIDComm downgrade.
+        says a did:peer connection needs a did:webvh domain. Peers that refresh a document on a
+        post-quantum message switch at once; for peer_cache_seconds after the update (a day, or
+        did_cache.ttl_seconds if longer), while older peers may still use their cached classical
+        documents, a classical message to an updated connection point is not taken for a
+        DIDComm downgrade.

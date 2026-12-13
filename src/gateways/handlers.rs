@@ -4277,7 +4277,7 @@ pub struct GatewayMlKemResponse {
     pub connection_points: Vec<crate::gateways::connection_points::key_agreement_upgrade::ConnectionPointUpgrade>,
     /// How long, in seconds, peers may keep encrypting to the earlier document from their DID
     /// resolver cache.
-    pub peer_cache_seconds: u32,
+    pub peer_cache_seconds: i64,
 }
 
 /// Publishes ML-KEM-1024 and ML-KEM-768 key agreement keys in the `did:web` and `did:webvh`
@@ -4351,7 +4351,11 @@ pub async fn add_gateway_ml_kem_keys<S: GatewayStore>(
     Ok(Json(GatewayMlKemResponse {
         gateway_id: id,
         connection_points: results,
-        peer_cache_seconds: crate::gateways::did_cache::PEER_DID_CACHE_SECS,
+        peer_cache_seconds: crate::gateways::did_cache::peer_did_cache_secs(
+            bootstrap_config
+                .did_cache
+                .ttl_seconds,
+        ),
     }))
 }
 

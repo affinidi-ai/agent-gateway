@@ -1216,7 +1216,13 @@ pub async fn run_axum_proxy(
     )
     .await
     {
-        Ok(store) => crate::gateways::peer_envelope::init(Arc::new(store)),
+        Ok(store) => crate::gateways::peer_envelope::init(Arc::new(
+            store.with_peer_cache_seconds(crate::gateways::did_cache::peer_did_cache_secs(
+                bootstrap_config
+                    .did_cache
+                    .ttl_seconds,
+            )),
+        )),
         Err(e)
             if network_config
                 .did

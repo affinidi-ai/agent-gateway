@@ -631,15 +631,19 @@ a new pairing on a did:webvh domain.
 gateway with connection points: `classical` while any of them can still move,
 `post_quantum` once all that can have, `needs_webvh_domain` when none can.
 
-Peers read the new keys from their DID resolver caches: another gateway within a day
-(`peer_cache_seconds` in the answer: its connection point listeners keep a document for
-`did_cache.ttl_seconds`, 86400 by default, its shared resolver for an hour), a mediator within 5
-minutes. Until then they encrypt to the classical keys, and a peer whose caches disagree mixes
-post-quantum and classical messages. So for `peer_cache_seconds` after the update, a classical
-message to that connection point is not a DIDComm downgrade: it is neither alerted nor refused
-under `did.refuse_didcomm_downgrade`, and not counted. The update time is stored with the peer
-envelope records, so the grace outlasts a restart. A peer that sets a longer `did_cache.ttl_seconds`
-can still be taken for a downgrade after it.
+Peers read the new keys from their DID resolver caches. A gateway with peer document refresh (see
+[DIDComm listener](#didcomm-listener)) re-resolves the document on the first post-quantum message
+this gateway sends it after the update, so it switches within a round trip. An older gateway waits
+for its caches to expire: its connection point listeners keep a document for
+`did_cache.ttl_seconds`, 86400 by default, its shared resolver for an hour. A mediator takes up to 5
+minutes. Until then a peer encrypts to the classical keys, and one whose caches disagree mixes
+post-quantum and classical messages.
+
+So for `peer_cache_seconds` after the update (in the answer: the longer of a day and this gateway's
+`did_cache.ttl_seconds`), a classical message to that connection point is not a DIDComm downgrade:
+it is neither alerted nor refused under `did.refuse_didcomm_downgrade`, and not counted. The update
+time is stored with the peer envelope records, so the grace outlasts a restart. An older peer that
+sets a longer `did_cache.ttl_seconds` than this gateway can still be taken for a downgrade after it.
 
 ## Pausing for mediator access
 

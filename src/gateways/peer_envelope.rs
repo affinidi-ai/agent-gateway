@@ -235,7 +235,7 @@ impl PeerEnvelopeStore {
         Ok(Self {
             storage,
             keys_added,
-            grace: chrono::Duration::seconds(crate::gateways::did_cache::PEER_DID_CACHE_SECS.into()),
+            grace: chrono::Duration::seconds(crate::gateways::did_cache::peer_did_cache_secs(0)),
             refuse_downgrade,
             max_records,
             records: AtomicUsize::new(records),
@@ -335,6 +335,16 @@ impl PeerEnvelopeStore {
                 added_at,
             })
             .await
+    }
+
+    /// Lets a peer's classical messages through for `seconds` after an ML-KEM update; see
+    /// [`crate::gateways::did_cache::peer_did_cache_secs`].
+    pub fn with_peer_cache_seconds(
+        mut self,
+        seconds: i64,
+    ) -> Self {
+        self.grace = chrono::Duration::seconds(seconds);
+        self
     }
 
     fn in_grace(
@@ -841,12 +851,19 @@ mod tests {
             Observation::Unchanged
         );
 
+        let day = crate::gateways::did_cache::peer_did_cache_secs(0);
+        assert!(!store.in_grace(US, Utc::now() + chrono::Duration::seconds(day)));
+        let two_days = crate::gateways::did_cache::peer_did_cache_secs(2 * day);
         let reopened = PeerEnvelopeStore::new(tmp.path().to_path_buf(), true)
             .await
-            .unwrap();
+            .unwrap()
+            .with_peer_cache_seconds(two_days);
         assert!(reopened.in_grace(US, Utc::now()), "the grace survives a restart");
-        let ended = Utc::now() + chrono::Duration::seconds(crate::gateways::did_cache::PEER_DID_CACHE_SECS.into());
-        assert!(!reopened.in_grace(US, ended));
+        assert!(
+            reopened.in_grace(US, Utc::now() + chrono::Duration::seconds(day)),
+            "a longer configured DID cache lengthens the grace"
+        );
+        assert!(!reopened.in_grace(US, Utc::now() + chrono::Duration::seconds(two_days)));
         assert!(!reopened.in_grace("did:web:other.example.com", Utc::now()));
     }
 

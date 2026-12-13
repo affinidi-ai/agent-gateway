@@ -119,13 +119,14 @@ pub const SHARED_RESOLVER_TTL_SECS: u32 = 3600;
 /// cache keeps a document it packs messages with.
 pub const DEFAULT_DID_CACHE_TTL_SECS: u32 = 86_400;
 
-/// How long a peer gateway on default settings may keep encrypting to an earlier DID document:
-/// the longest of its DID cache tiers.
-pub const PEER_DID_CACHE_SECS: u32 = if DEFAULT_DID_CACHE_TTL_SECS > SHARED_RESOLVER_TTL_SECS {
-    DEFAULT_DID_CACHE_TTL_SECS
-} else {
-    SHARED_RESOLVER_TTL_SECS
-};
+/// How long a peer gateway may keep encrypting to an earlier DID document: the longest of its DID
+/// cache tiers, taking its `did_cache.ttl_seconds` as the default or this gateway's
+/// `configured_ttl_seconds`, whichever is longer.
+pub fn peer_did_cache_secs(configured_ttl_seconds: i64) -> i64 {
+    configured_ttl_seconds
+        .max(DEFAULT_DID_CACHE_TTL_SECS.into())
+        .max(SHARED_RESOLVER_TTL_SECS.into())
+}
 
 pub fn try_shared_resolver() -> Option<&'static Arc<affinidi_did_resolver_cache_sdk::DIDCacheClient>> {
     SHARED_DID_RESOLVER.get()
