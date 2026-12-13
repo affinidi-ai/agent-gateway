@@ -204,6 +204,12 @@ impl A2aProxyAgentIdentity {
 }
 
 impl CopilotDirectLineBackend {
+    /// Whether `base_url` is an `https` URL, on the default port, of a Direct Line service host.
+    /// A proxy whose base URL is not is never sent its secret.
+    pub fn sends_to_direct_line(&self) -> bool {
+        url::Url::parse(self.base_url.trim()).is_ok_and(|url| is_direct_line_endpoint(&url))
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         validate_non_empty("backend.secret_id", &self.secret_id)?;
         validate_non_empty("backend.base_url", &self.base_url)?;
@@ -457,6 +463,10 @@ mod tests {
         let validated = |base_url: &str| {
             A2aProxy::new("worker".to_string(), String::new(), backend_with_base_url(base_url), None).validate()
         };
+        let sends_to_direct_line = |base_url: &str| {
+            let A2aProxyBackend::CopilotDirectLine(backend) = backend_with_base_url(base_url);
+            backend.sends_to_direct_line()
+        };
         for base_url in [
             "https://directline.botframework.com/v3/directline",
             "https://europe.directline.botframework.com/v3/directline",
@@ -465,6 +475,7 @@ mod tests {
             "https://DirectLine.BotFramework.com:443/v3/directline",
         ] {
             assert_eq!(validated(base_url), Ok(()), "{base_url}");
+            assert!(sends_to_direct_line(base_url), "{base_url}");
         }
         for base_url in [
             "https://203.0.113.7/v3/directline",
@@ -477,6 +488,7 @@ mod tests {
             "https://directline.botframework.com:8443/v3/directline",
         ] {
             assert_eq!(validated(base_url), Err(DIRECT_LINE_ENDPOINT_REQUIRED.to_string()), "{base_url}");
+            assert!(!sends_to_direct_line(base_url), "{base_url}");
         }
     }
 

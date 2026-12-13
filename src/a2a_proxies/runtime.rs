@@ -195,6 +195,8 @@ pub async fn send_prepared(
     }
 }
 
+const NOT_A_DIRECT_LINE_HOST: &str = "A2A proxy target is not a Direct Line service host";
+
 #[derive(Debug)]
 enum A2aProxyRuntimeError {
     TargetUnavailable(String),
@@ -340,6 +342,15 @@ async fn send_via_direct_line(
     tenancy: SurfaceTenancy<'_>,
     allow_local: bool,
 ) -> Result<Vec<String>, A2aProxyRuntimeError> {
+    if !allow_local && !backend.sends_to_direct_line() {
+        warn!(
+            channel = channel_name,
+            proxy_id = %proxy.id,
+            proxy_name = %proxy.name,
+            "A2A proxy base URL is not on a Direct Line service host; its secret is not sent"
+        );
+        return Err(A2aProxyRuntimeError::TargetUnavailable(NOT_A_DIRECT_LINE_HOST.to_string()));
+    }
     let credential =
         resolve_direct_line_credential(proxy, backend, secrets_store, channel_name, caller, tenancy, allow_local)
             .await?;
@@ -956,6 +967,37 @@ mod tests {
         assert!(line[0].contains("DEBUG"), "{}", line[0]);
         assert!(!text.contains("WARN"), "{text}");
         assert!(!text.contains("was not authenticated"), "{text}");
+    }
+
+    /// A proxy stored with a base URL off the Direct Line service hosts, as one saved before the
+    /// host rule could be, is refused before its secret is read or any host is dialled.
+    #[tokio::test]
+    async fn a_proxy_off_the_direct_line_hosts_is_never_sent_its_secret() {
+        let (proxy, mut backend) = direct_line_proxy();
+        backend.base_url = "https://directline.invalid/v3/directline".to_string();
+        let secrets: Arc<dyn crate::secrets::SecretsStore> =
+            Arc::new(crate::integrations::definitions::test_secrets::Secrets(vec![(
+                "direct-line-secret",
+                None,
+                "direct-line-value",
+            )]));
+
+        let refused = send_via_direct_line(
+            &proxy,
+            &backend,
+            "hello",
+            Some(&secrets),
+            "alpha",
+            CallerAssertion::Authenticated,
+            NO_TENANT,
+            false,
+        )
+        .await;
+
+        assert!(
+            matches!(&refused, Err(A2aProxyRuntimeError::TargetUnavailable(message)) if message == NOT_A_DIRECT_LINE_HOST),
+            "{refused:?}"
+        );
     }
 
     async fn credential_for(
