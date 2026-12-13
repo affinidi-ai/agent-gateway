@@ -41,6 +41,9 @@ pub enum DidAuthVerifyError {
     #[error("DID Document resolution failed for {did}: {reason}")]
     ResolverError { did: String, reason: String },
 
+    #[error("DID Document resolution failed for {did}: it failed to resolve moments ago")]
+    ResolverRecentlyFailed { did: String },
+
     #[error("too many DID Documents are being resolved")]
     ResolverBusy,
 
@@ -79,7 +82,7 @@ impl DidAuthVerifyError {
             Self::MalformedJws { .. } => "malformed_jws",
             Self::AlgorithmRejected { .. } => "algorithm_rejected",
             Self::KidMismatch { .. } => "kid_mismatch",
-            Self::ResolverError { .. } => "resolver_error",
+            Self::ResolverError { .. } | Self::ResolverRecentlyFailed { .. } => "resolver_error",
             Self::ResolverBusy => "resolver_busy",
             Self::VerificationMethodNotFound { .. } => "verification_method_not_found",
             Self::UnsupportedVerificationMethod { .. } => "unsupported_verification_method",
@@ -98,10 +101,35 @@ impl DidAuthVerifyError {
     /// that text goes to the log only.
     pub fn caller_detail(&self) -> String {
         match self {
-            Self::ResolverError { did, .. } => format!("DID Document resolution failed for {did}"),
+            Self::ResolverError { did, .. } | Self::ResolverRecentlyFailed { did } => {
+                format!("DID Document resolution failed for {did}")
+            }
             other => other.to_string(),
         }
     }
+
+    /// The `result` label this refusal is counted under. A refusal from the failure memory, made
+    /// without a fetch, has its own label so `resolver_error` counts real fetch failures only;
+    /// callers get the same `resolver_error` code and details for both.
+    pub fn metric_label(&self) -> &'static str {
+        match self {
+            Self::ResolverRecentlyFailed { .. } => "resolver_recently_failed",
+            other => other.code(),
+        }
+    }
+}
+
+/// Whether a surface with `config` accepts `did`: any DID when `allowed_dids` is empty, else only
+/// a listed one. The challenge, the answer's admission and the verified answer all use it.
+pub(crate) fn did_allowed(
+    config: &DidAuthAuthConfig,
+    did: &str,
+) -> bool {
+    config.allowed_dids.is_empty()
+        || config
+            .allowed_dids
+            .iter()
+            .any(|d| d.trim() == did)
 }
 
 /// A successfully verified DID Auth challenge response.
@@ -238,12 +266,7 @@ pub fn verify_challenge_response_with_doc(
         }
     }
 
-    if !config.allowed_dids.is_empty()
-        && !config
-            .allowed_dids
-            .iter()
-            .any(|d| d.trim() == request_did)
-    {
+    if !did_allowed(config, request_did) {
         return Err(DidAuthVerifyError::DidNotAllowed { did: request_did.to_string() });
     }
 
@@ -316,17 +339,24 @@ static OPEN_SURFACE_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::cons
 /// challenge there, so answers for DIDs anyone chooses never take these slots.
 static LISTED_SURFACE_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_CONCURRENT_RESOLUTIONS);
 
-static FAILED_RESOLUTIONS: std::sync::LazyLock<FailedResolutions> =
+/// DIDs that failed to resolve for answers on surfaces that accept any DID.
+static OPEN_SURFACE_FAILURES: std::sync::LazyLock<FailedResolutions> =
     std::sync::LazyLock::new(|| FailedResolutions::new(FAILED_RESOLUTION_MEMORY, MAX_REMEMBERED_FAILURES));
 
-/// The slot pool for DID Auth answers on a surface with `config`: surfaces that accept any DID
-/// share one pool, and surfaces with `allowed_dids` share another, so answers for DIDs anyone
-/// chooses cannot take every slot from surfaces that only listed DIDs reach.
-fn answer_slots(config: &DidAuthAuthConfig) -> &'static tokio::sync::Semaphore {
+/// DIDs that failed to resolve for answers on surfaces with `allowed_dids`. Kept apart, so a
+/// failure anyone can cause through a surface that accepts any DID does not refuse that DID here.
+static LISTED_SURFACE_FAILURES: std::sync::LazyLock<FailedResolutions> =
+    std::sync::LazyLock::new(|| FailedResolutions::new(FAILED_RESOLUTION_MEMORY, MAX_REMEMBERED_FAILURES));
+
+/// The slot pool and failure memory for DID Auth answers on a surface with `config`: surfaces
+/// that accept any DID share one of each, and surfaces with `allowed_dids` share another, so
+/// answers for DIDs anyone chooses can neither take every slot nor refuse a DID on surfaces that
+/// only listed DIDs reach.
+fn answer_pool(config: &DidAuthAuthConfig) -> (&'static tokio::sync::Semaphore, &'static FailedResolutions) {
     if config.allowed_dids.is_empty() {
-        &OPEN_SURFACE_SLOTS
+        (&OPEN_SURFACE_SLOTS, &OPEN_SURFACE_FAILURES)
     } else {
-        &LISTED_SURFACE_SLOTS
+        (&LISTED_SURFACE_SLOTS, &LISTED_SURFACE_FAILURES)
     }
 }
 
@@ -335,18 +365,21 @@ fn answer_slots(config: &DidAuthAuthConfig) -> &'static tokio::sync::Semaphore {
 /// until the answer is verified.
 pub struct ResolutionAdmission<'a> {
     _slot: tokio::sync::SemaphorePermit<'a>,
+    /// The failure memory of the slot's pool, where a failed resolution is remembered.
+    failed: &'a FailedResolutions,
 }
 
 impl ResolutionAdmission<'static> {
     /// Admit an answer for `did` on a surface with `config`. It is refused at once when `did`
-    /// failed to resolve moments ago, else it waits for a slot of the surface's pool
-    /// ([`answer_slots`]) and is refused as [`DidAuthVerifyError::ResolverBusy`] when none frees
+    /// failed to resolve moments ago in the surface's pool, else it waits for a slot of that pool
+    /// ([`answer_pool`]) and is refused as [`DidAuthVerifyError::ResolverBusy`] when none frees
     /// up within [`RESOLUTION_SLOT_WAIT`].
     pub async fn admit(
         did: &str,
         config: &DidAuthAuthConfig,
     ) -> Result<Self, DidAuthVerifyError> {
-        admit(did, answer_slots(config), &FAILED_RESOLUTIONS).await
+        let (slots, failed) = answer_pool(config);
+        admit(did, slots, failed).await
     }
 }
 
@@ -368,8 +401,7 @@ impl ResolutionAdmission<'_> {
                 .map_err(|e| e.to_string())?;
             serde_json::to_value(&result.doc).map_err(|e| format!("serialize: {e}"))
         };
-        let doc_json =
-            resolve_remembering_failure(request_did, &FAILED_RESOLUTIONS, RESOLUTION_TIMEOUT, resolution).await?;
+        let doc_json = resolve_remembering_failure(request_did, self.failed, RESOLUTION_TIMEOUT, resolution).await?;
         verify_challenge_response_with_doc(request_did, jws_compact, expected_challenge, config, &doc_json)
     }
 }
@@ -378,13 +410,13 @@ impl ResolutionAdmission<'_> {
 async fn admit<'a>(
     did: &str,
     slots: &'a tokio::sync::Semaphore,
-    failed: &FailedResolutions,
+    failed: &'a FailedResolutions,
 ) -> Result<ResolutionAdmission<'a>, DidAuthVerifyError> {
     refuse_recent_failure(did, failed)?;
     let slot = resolution_slot(slots).await?;
     // Another answer for this DID may have failed to resolve while this one waited for a slot.
     refuse_recent_failure(did, failed)?;
-    Ok(ResolutionAdmission { _slot: slot })
+    Ok(ResolutionAdmission { _slot: slot, failed })
 }
 
 fn refuse_recent_failure(
@@ -392,10 +424,7 @@ fn refuse_recent_failure(
     failed: &FailedResolutions,
 ) -> Result<(), DidAuthVerifyError> {
     if failed.failed_recently(did, std::time::Instant::now()) {
-        return Err(DidAuthVerifyError::ResolverError {
-            did: did.to_string(),
-            reason: "it failed to resolve moments ago".to_string(),
-        });
+        return Err(DidAuthVerifyError::ResolverRecentlyFailed { did: did.to_string() });
     }
     Ok(())
 }
@@ -417,10 +446,16 @@ async fn resolve_remembering_failure(
     })
 }
 
-/// Remember `did` as failed to resolve, as an answer whose resolution failed does.
+/// Remember `did` as failed to resolve in the pool of a surface with `config`, as an answer
+/// whose resolution failed there does.
 #[cfg(test)]
-pub(crate) fn remember_failed_resolution(did: &str) {
-    FAILED_RESOLUTIONS.remember(did, std::time::Instant::now());
+pub(crate) fn remember_failed_resolution(
+    did: &str,
+    config: &DidAuthAuthConfig,
+) {
+    answer_pool(config)
+        .1
+        .remember(did, std::time::Instant::now());
 }
 
 /// The SHA-256 digest a failed DID is remembered by.
@@ -663,6 +698,7 @@ fn extract_p256_public_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
 
     #[test]
     fn a_did_that_failed_to_resolve_is_refused_for_a_while() {
@@ -695,10 +731,12 @@ mod tests {
     async fn an_answer_is_refused_as_busy_while_every_resolution_slot_is_taken() {
         let slots = tokio::sync::Semaphore::new(1);
         let _taken = slots.acquire().await.unwrap();
+        let started = tokio::time::Instant::now();
 
         let refused = resolution_slot(&slots).await;
 
         assert!(matches!(refused, Err(DidAuthVerifyError::ResolverBusy)));
+        assert_eq!(started.elapsed(), RESOLUTION_SLOT_WAIT);
         assert_eq!(DidAuthVerifyError::ResolverBusy.code(), "resolver_busy");
     }
 
@@ -713,16 +751,40 @@ mod tests {
     }
 
     #[test]
-    fn surfaces_that_accept_any_did_and_surfaces_with_allowed_dids_use_separate_slots() {
+    fn surfaces_that_accept_any_did_and_surfaces_with_allowed_dids_use_separate_slots_and_memories() {
         let open = happy_path_config();
         let listed = DidAuthAuthConfig {
             allowed_dids: vec!["did:example:alice".to_string()],
             ..happy_path_config()
         };
+        let (open_slots, open_failed) = answer_pool(&open);
+        let (listed_slots, listed_failed) = answer_pool(&listed);
 
-        assert!(std::ptr::eq(answer_slots(&open), &OPEN_SURFACE_SLOTS));
-        assert!(std::ptr::eq(answer_slots(&listed), &LISTED_SURFACE_SLOTS));
-        assert!(!std::ptr::eq(answer_slots(&open), answer_slots(&listed)));
+        assert!(std::ptr::eq(open_slots, &OPEN_SURFACE_SLOTS));
+        assert!(std::ptr::eq(listed_slots, &LISTED_SURFACE_SLOTS));
+        assert!(std::ptr::eq(open_failed, &*OPEN_SURFACE_FAILURES));
+        assert!(std::ptr::eq(listed_failed, &*LISTED_SURFACE_FAILURES));
+    }
+
+    #[tokio::test]
+    async fn a_did_that_failed_through_a_surface_accepting_any_did_is_still_admitted_on_a_listed_one() {
+        let did = "did:web:failed-through-an-open-surface.example";
+        let open = happy_path_config();
+        let listed = DidAuthAuthConfig {
+            allowed_dids: vec![did.to_string()],
+            ..happy_path_config()
+        };
+        remember_failed_resolution(did, &open);
+
+        assert!(matches!(
+            ResolutionAdmission::admit(did, &open).await,
+            Err(DidAuthVerifyError::ResolverRecentlyFailed { .. })
+        ));
+        assert!(
+            ResolutionAdmission::admit(did, &listed)
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -742,13 +804,14 @@ mod tests {
         failed.remember("did:web:gone.example", std::time::Instant::now());
         drop(taken);
 
-        assert!(matches!(waiting.await, Err(DidAuthVerifyError::ResolverError { .. })));
+        assert!(matches!(waiting.await, Err(DidAuthVerifyError::ResolverRecentlyFailed { .. })));
         assert_eq!(slots.available_permits(), 1);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_resolution_that_gives_nothing_in_time_fails_and_is_remembered() {
         let failed = FailedResolutions::new(std::time::Duration::from_secs(60), 10);
+        let started = tokio::time::Instant::now();
 
         let resolved = resolve_remembering_failure(
             "did:web:stalls.example",
@@ -759,6 +822,7 @@ mod tests {
         .await;
 
         assert!(matches!(resolved, Err(DidAuthVerifyError::ResolverError { .. })));
+        assert_eq!(started.elapsed(), RESOLUTION_TIMEOUT);
         assert!(failed.failed_recently("did:web:stalls.example", std::time::Instant::now()));
     }
 
@@ -782,6 +846,23 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_from_the_failure_memory_is_answered_as_a_resolver_error_but_counted_apart() {
+        let remembered = DidAuthVerifyError::ResolverRecentlyFailed {
+            did: "did:web:gone.example".to_string(),
+        };
+        let fetched = DidAuthVerifyError::ResolverError {
+            did: "did:web:gone.example".to_string(),
+            reason: "not found".to_string(),
+        };
+
+        assert_eq!(remembered.code(), "resolver_error");
+        assert_eq!(remembered.caller_detail(), fetched.caller_detail());
+        assert_eq!(remembered.metric_label(), "resolver_recently_failed");
+        assert_eq!(fetched.metric_label(), "resolver_error");
+        assert_eq!(DidAuthVerifyError::ResolverBusy.metric_label(), "resolver_busy");
+    }
+
+    #[test]
     fn a_resolver_failure_is_named_to_the_caller_without_the_resolver_error_text() {
         let err = DidAuthVerifyError::ResolverError {
             did: "did:web:example.com".to_string(),
@@ -796,7 +877,6 @@ mod tests {
                 .contains("10.0.0.7")
         );
     }
-    use ed25519_dalek::{Signer, SigningKey};
 
     fn b64u(bytes: &[u8]) -> String {
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)

@@ -296,6 +296,19 @@ impl DidAuthSessionStore {
         }
     }
 
+    /// Whether a challenge is pending for `did`, without consuming it. An answer checks this
+    /// before it waits for a resolution slot; [`Self::take_pending_challenge`] still decides.
+    pub async fn has_pending_challenge(
+        &self,
+        did: &str,
+    ) -> bool {
+        self.pending_challenges
+            .read()
+            .await
+            .values()
+            .any(|p| p.did == did)
+    }
+
     /// Consume the most recently issued pending challenge for `did`. Returns
     /// the pending challenge on hit (removing it from the pending set) or
     /// `None` when no challenge is pending. Newer challenges shadow older

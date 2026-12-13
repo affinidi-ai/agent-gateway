@@ -1,6 +1,11 @@
 branch: fix/did-auth-resolution-limits
 changes:
-  added: []
+  added:
+    - timestamp: '2026-12-13T13:00:00Z'
+      title: Warn at startup about DID Auth surfaces that accept any DID
+      description: >-
+        A surface whose DID Auth has no allowed_dids, or an enabled variant whose own DID Auth
+        accepts any DID, is named in a warning at startup.
   changed: []
   fixed: []
   removed: []
@@ -11,10 +16,18 @@ changes:
         On a DID Auth surface without allowed_dids, anyone can start a sign-in for a DID they
         choose, and each answer made the gateway fetch that DID's document, so a client could
         keep the resolver busy fetching from hosts it picked. Answers on surfaces that accept any
-        DID now share 8 resolution slots, and surfaces with allowed_dids share another 8. An
-        answer that waits more than 2 seconds for a slot gets 503 and keeps its challenge, a
-        resolution that gives nothing within 10 seconds fails, and a DID that failed to resolve is
-        refused for 60 seconds without another fetch. A failed answer no longer returns the
-        resolver's error text. Such a surface, or an enabled variant whose own DID Auth accepts
-        any DID, is named in a warning at startup.
+        DID now share 8 resolution slots, and surfaces with allowed_dids share another 8. A
+        surface with allowed_dids refuses an unlisted DID's answer before it resolves anything,
+        and an answer with no pending challenge is refused before it waits for a slot. An answer
+        that waits more than 2 seconds for a slot gets 503 resolver_busy and keeps its challenge,
+        a resolution that gives nothing within 10 seconds fails, and a DID that failed to resolve
+        is refused for 60 seconds without another fetch, remembered separately for each of the
+        two pools. Such a refusal answers 502 resolver_error and is counted under the new
+        resolver_recently_failed metric label.
+    - timestamp: '2026-12-13T13:00:00Z'
+      title: Stop returning the DID resolver's error text to DID Auth callers
+      description: >-
+        A DID Auth answer whose DID failed to resolve was told the resolver's error text, which
+        can describe the hosts and addresses the gateway tried. Its details now name the DID
+        only; the full error goes to the log.
   breaking: []

@@ -15,7 +15,7 @@ use std::sync::Arc;
 use tracing::{debug, info, warn};
 
 use super::sessions::DidAuthSessionStore;
-use super::verify::{DidAuthVerifyError, ResolutionAdmission};
+use super::verify::{DidAuthVerifyError, ResolutionAdmission, did_allowed};
 use crate::observability::loggable;
 use crate::source_auth::models::DidAuthAuthConfig;
 
@@ -135,16 +135,7 @@ pub async fn challenge_handler(
             .into_response();
     }
 
-    if !state
-        .config
-        .allowed_dids
-        .is_empty()
-        && !state
-            .config
-            .allowed_dids
-            .iter()
-            .any(|d| d.trim() == req.did)
-    {
+    if !did_allowed(&state.config, &req.did) {
         warn!(did = %req.did, "DID not in allow-list");
         crate::metrics::backends::prometheus::track_didauth_authenticate(&state.surface_id, "did_not_allowed", None);
         return (
@@ -184,11 +175,27 @@ pub async fn authenticate_handler(
     info!(surface = %state.surface_id, did = %req.did, "DID Auth authentication requested");
     let start = std::time::Instant::now();
 
+    // Challenges are not tied to the surface that minted them, so a surface with `allowed_dids`
+    // refuses an unlisted DID here, before it resolves anything, as its challenge endpoint does.
+    if !did_allowed(&state.config, &req.did) {
+        let err = DidAuthVerifyError::DidNotAllowed { did: req.did.clone() };
+        return verification_refused(&state, &req.did, &err, None);
+    }
+
+    // An answer with no pending challenge cannot succeed, so it does not wait for a slot.
+    if !state
+        .session_store
+        .has_pending_challenge(&req.did)
+        .await
+    {
+        return no_pending_challenge(&state, &req.did);
+    }
+
     // Admitted before the challenge is taken, so an answer refused as busy, or for a DID that
     // failed to resolve moments ago, keeps its challenge for a retry.
     let admission = match ResolutionAdmission::admit(&req.did, &state.config).await {
         Ok(admission) => admission,
-        Err(err) => return verification_refused(&state, &req.did, &err, start.elapsed().as_secs_f64()),
+        Err(err) => return verification_refused(&state, &req.did, &err, None),
     };
 
     let challenge = match state
@@ -197,23 +204,8 @@ pub async fn authenticate_handler(
         .await
     {
         Some(c) => c,
-        None => {
-            warn!(did = %req.did, "No pending challenge found for DID");
-            crate::metrics::backends::prometheus::track_didauth_authenticate(
-                &state.surface_id,
-                "challenge_mismatch",
-                Some(start.elapsed().as_secs_f64()),
-            );
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(ErrorResponse {
-                    error: "No pending challenge for this DID".to_string(),
-                    details: Some("Call POST /authenticate/challenge first".to_string()),
-                    code: Some("challenge_mismatch".to_string()),
-                }),
-            )
-                .into_response();
-        }
+        // Another answer for this DID took the challenge while this one waited for a slot.
+        None => return no_pending_challenge(&state, &req.did),
     };
 
     if chrono::Utc::now() > challenge.expires_at {
@@ -282,26 +274,51 @@ pub async fn authenticate_handler(
             )
                 .into_response()
         }
-        Err(err) => verification_refused(&state, &req.did, &err, duration),
+        Err(err) => verification_refused(&state, &req.did, &err, Some(duration)),
     }
 }
 
-/// The answer to a DID Auth answer refused with `err`: logged with the full error, counted, and
-/// told to the caller with [`DidAuthVerifyError::caller_detail`].
+/// The answer to a DID Auth answer with no pending challenge for `did`.
+fn no_pending_challenge(
+    state: &DidAuthHandlerState,
+    did: &str,
+) -> Response {
+    warn!(did = %did, "No pending challenge found for DID");
+    crate::metrics::backends::prometheus::track_didauth_authenticate(&state.surface_id, "challenge_mismatch", None);
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(ErrorResponse {
+            error: "No pending challenge for this DID".to_string(),
+            details: Some("Call POST /authenticate/challenge first".to_string()),
+            code: Some("challenge_mismatch".to_string()),
+        }),
+    )
+        .into_response()
+}
+
+/// The answer to a DID Auth answer refused with `err`: logged with the full error, counted under
+/// [`DidAuthVerifyError::metric_label`], and told to the caller with
+/// [`DidAuthVerifyError::caller_detail`]. `duration` is `None` for a refusal before any
+/// verification work, which the duration histogram does not record.
 fn verification_refused(
     state: &DidAuthHandlerState,
     did: &str,
     err: &DidAuthVerifyError,
-    duration: f64,
+    duration: Option<f64>,
 ) -> Response {
-    warn!(
-        surface = %state.surface_id,
-        did = %did,
-        code = %err.code(),
-        error = %err,
-        "DID Auth verification failed"
-    );
-    crate::metrics::backends::prometheus::track_didauth_authenticate(&state.surface_id, err.code(), Some(duration));
+    if matches!(err, DidAuthVerifyError::ResolverBusy) {
+        // The busy refusal exists for floods, so it is not logged at WARN once per request.
+        debug!(surface = %state.surface_id, code = %err.code(), "DID Auth answer refused: resolver busy");
+    } else {
+        warn!(
+            surface = %state.surface_id,
+            did = %did,
+            code = %err.code(),
+            error = %err,
+            "DID Auth verification failed"
+        );
+    }
+    crate::metrics::backends::prometheus::track_didauth_authenticate(&state.surface_id, err.metric_label(), duration);
     (
         verify_status(err),
         Json(ErrorResponse {
@@ -327,6 +344,7 @@ fn verify_status(err: &DidAuthVerifyError) -> StatusCode {
         | DidAuthVerifyError::BadSignature => StatusCode::UNAUTHORIZED,
         DidAuthVerifyError::ResolverBusy => StatusCode::SERVICE_UNAVAILABLE,
         DidAuthVerifyError::ResolverError { .. }
+        | DidAuthVerifyError::ResolverRecentlyFailed { .. }
         | DidAuthVerifyError::VerificationMethodNotFound { .. }
         | DidAuthVerifyError::UnsupportedVerificationMethod { .. } => StatusCode::BAD_GATEWAY,
     }
@@ -398,16 +416,7 @@ mod tests {
         let did = did_key(&signing_key);
         let state = DidAuthHandlerState {
             session_store: Arc::new(DidAuthSessionStore::new()),
-            config: Arc::new(DidAuthAuthConfig {
-                extraction: crate::source_auth::models::CredentialExtraction::HttpHeader {
-                    field: "X-DID-Auth-Session".to_string(),
-                },
-                allowed_dids: vec![],
-                challenge_ttl_seconds: None,
-                session_ttl_seconds: None,
-                audience: None,
-                allowed_algorithms: vec![],
-            }),
+            config: Arc::new(any_did_config()),
             surface_id: "surface-1".to_string(),
             variant_id: None,
         };
@@ -468,7 +477,7 @@ mod tests {
             .session_store
             .create_challenge(did.clone(), 60)
             .await;
-        crate::didauth::verify::remember_failed_resolution(&did);
+        crate::didauth::verify::remember_failed_resolution(&did, &any_did_config());
         let request = AuthenticateRequest {
             challenge_response: signed_challenge(&signing_key, &did, &challenge),
             did: did.clone(),
@@ -478,6 +487,9 @@ mod tests {
         let response = authenticate_handler(State(state.clone()), Json(request)).await;
 
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let body = response_json(response).await;
+        assert_eq!(body["code"], "resolver_error");
+        assert_eq!(body["details"], format!("DID Document resolution failed for {did}"));
         assert!(
             state
                 .session_store
@@ -488,25 +500,81 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_did_auth_answer_failure_does_not_refuse_a_connection_setup_proof() {
-        crate::gateways::did_cache::init_shared_resolver()
+    async fn response_json(response: Response) -> serde_json::Value {
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
-        let signing_key = SigningKey::from_bytes(&[73u8; 32]);
-        let did = did_key(&signing_key);
-        crate::didauth::verify::remember_failed_resolution(&did);
-        let proof = signed_challenge(&signing_key, &did, "setup-challenge");
+        serde_json::from_slice(&body).unwrap()
+    }
 
-        let verified = crate::didauth::verify::verify_challenge_response(
-            &did,
-            &proof,
-            "setup-challenge",
-            &any_did_config(),
-            crate::gateways::did_cache::shared_resolver(),
-        )
-        .await;
+    #[tokio::test]
+    async fn a_listed_surface_refuses_an_unlisted_did_before_resolving_it() {
+        // The store is shared by every surface, so a challenge minted elsewhere is pending here.
+        let did = "did:web:unlisted.invalid".to_string();
+        let state = DidAuthHandlerState {
+            session_store: Arc::new(DidAuthSessionStore::new()),
+            config: Arc::new(DidAuthAuthConfig {
+                allowed_dids: vec!["did:example:listed".to_string()],
+                ..any_did_config()
+            }),
+            surface_id: "listed-surface".to_string(),
+            variant_id: None,
+        };
+        state
+            .session_store
+            .create_challenge(did.clone(), 60)
+            .await;
+        let request = AuthenticateRequest {
+            challenge_response: "a.b.c".to_string(),
+            did: did.clone(),
+            channel: None,
+        };
 
-        assert!(verified.is_ok(), "{verified:?}");
+        let response = authenticate_handler(State(state.clone()), Json(request)).await;
+
+        // A resolution of this DID would have failed with 502 `resolver_error`.
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response_json(response).await["code"], "did_not_allowed");
+        assert!(
+            state
+                .session_store
+                .has_pending_challenge(&did)
+                .await,
+            "refused before the challenge was taken"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_answer_without_a_pending_challenge_is_refused_before_it_is_admitted() {
+        let did = "did:web:no-challenge.example".to_string();
+        crate::didauth::verify::remember_failed_resolution(&did, &any_did_config());
+        let state = DidAuthHandlerState {
+            session_store: Arc::new(DidAuthSessionStore::new()),
+            config: Arc::new(any_did_config()),
+            surface_id: "surface-1".to_string(),
+            variant_id: None,
+        };
+        let request = AuthenticateRequest {
+            challenge_response: "a.b.c".to_string(),
+            did,
+            channel: None,
+        };
+
+        let response = authenticate_handler(State(state), Json(request)).await;
+
+        // Not 502 for the remembered failure, nor 503 after waiting for a slot.
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response_json(response).await["code"], "challenge_mismatch");
+    }
+
+    #[test]
+    fn a_busy_resolver_is_503_and_a_remembered_failure_502() {
+        assert_eq!(verify_status(&DidAuthVerifyError::ResolverBusy), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            verify_status(&DidAuthVerifyError::ResolverRecentlyFailed {
+                did: "did:web:gone.example".to_string()
+            }),
+            StatusCode::BAD_GATEWAY
+        );
     }
 }
