@@ -1023,8 +1023,14 @@ impl VCIssuer {
         }
     }
 
+    /// The keys the gateway's own tokens verify under: its ML-DSA-87 key alone
+    /// when it has one, since such an identity never signs tokens with the
+    /// Ed25519 `key-1`, which stays its DIDComm key; otherwise `key-1`.
     pub async fn signing_public_jwks(&self) -> Result<serde_json::Value> {
         let config = self.config.read().await;
+        if let Some(ml_dsa_87) = &config.ml_dsa_87_key {
+            return Ok(json!({ "keys": [ml_dsa_87.public_jwk(&config.ml_dsa_87_method())] }));
+        }
         let mut jwk = serde_json::to_value(&config.signing_key)?;
         if let Some(obj) = jwk.as_object_mut() {
             obj.remove("d");
@@ -1038,11 +1044,7 @@ impl VCIssuer {
             obj.entry("kid".to_string())
                 .or_insert_with(|| json!("key-1"));
         }
-        let mut keys = vec![jwk];
-        if let Some(ml_dsa_87) = &config.ml_dsa_87_key {
-            keys.push(ml_dsa_87.public_jwk(&config.ml_dsa_87_method()));
-        }
-        Ok(json!({ "keys": keys }))
+        Ok(json!({ "keys": [jwk] }))
     }
 
     /// Get the signing keys as Secrets for DID authentication
@@ -6517,6 +6519,113 @@ mod tests {
                 .is_none(),
             "it keeps signing with Ed25519 once the choice is removed"
         );
+    }
+
+    struct NoStrategies;
+
+    #[async_trait::async_trait]
+    impl crate::jwt_bearer::JwtVerificationStrategyStorage for NoStrategies {
+        async fn create(
+            &self,
+            strategy: crate::jwt_bearer::models::JwtVerificationStrategy,
+        ) -> anyhow::Result<crate::jwt_bearer::models::JwtVerificationStrategy> {
+            Ok(strategy)
+        }
+
+        async fn get(
+            &self,
+            _id: &str,
+        ) -> anyhow::Result<Option<crate::jwt_bearer::models::JwtVerificationStrategy>> {
+            Ok(None)
+        }
+
+        async fn list(&self) -> anyhow::Result<Vec<crate::jwt_bearer::models::JwtVerificationStrategy>> {
+            Ok(Vec::new())
+        }
+
+        async fn update(
+            &self,
+            strategy: crate::jwt_bearer::models::JwtVerificationStrategy,
+        ) -> anyhow::Result<crate::jwt_bearer::models::JwtVerificationStrategy> {
+            Ok(strategy)
+        }
+
+        async fn delete(
+            &self,
+            _id: &str,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// An ML-DSA-87 identity's tokens verify only under its ML-DSA-87 key: its
+    /// Ed25519 `key-1` stays its DIDComm key and signs no token as the gateway.
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn test_ml_dsa_87_gateway_tokens_verify_only_under_its_ml_dsa_87_key() {
+        use crate::identity::authority::CredentialAuthority as _;
+        use crate::sts::handlers::StsSubjectVerifier as _;
+        use base64::Engine as _;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let issuer =
+            Arc::new(ml_dsa_87_issuer(temp_dir.path(), Some(crate::config::vta::ControlKeyAlgorithm::MlDsa87)).await);
+        let jwks = issuer
+            .signing_public_jwks()
+            .await
+            .unwrap();
+        let keys = jwks["keys"]
+            .as_array()
+            .unwrap();
+        assert_eq!(keys.len(), 1, "{jwks}");
+        assert_eq!(keys[0]["kty"], "AKP");
+
+        let authority = Arc::new(crate::identity::authority::LocalCredentialAuthority::new(Arc::clone(&issuer)));
+        let gateway_did = authority
+            .issuer_did()
+            .await
+            .unwrap();
+        let verifier = crate::sts::handlers::JwtBearerSubjectVerifier::new(
+            Arc::new(crate::jwt_bearer::JwtBearerVerifier::new(Arc::new(crate::jwt_bearer::JwksClient::new()))),
+            Arc::new(NoStrategies),
+            authority,
+        );
+        let now = chrono::Utc::now().timestamp();
+        let claims = json!({ "iss": gateway_did, "sub": "user-1", "iat": now, "exp": now + 300 });
+
+        let own = issuer
+            .sign_jwt_with_gateway_key(&claims)
+            .await
+            .unwrap();
+        verifier
+            .verify_jwt(&own, None)
+            .await
+            .expect("an ML-DSA-87 token of the gateway verifies");
+
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let d = serde_json::to_value(
+            &issuer
+                .config
+                .read()
+                .await
+                .signing_key,
+        )
+        .unwrap()["d"]
+            .as_str()
+            .map(|d| b64.decode(d).unwrap())
+            .unwrap();
+        let key_1 = ed25519_dalek::SigningKey::from_bytes(&d.try_into().unwrap());
+        let input = format!(
+            "{}.{}",
+            b64.encode(json!({ "alg": "EdDSA", "typ": "JWT", "kid": "key-1" }).to_string()),
+            b64.encode(claims.to_string())
+        );
+        let signature = ed25519_dalek::Signer::sign(&key_1, input.as_bytes());
+        let ed25519 = format!("{input}.{}", b64.encode(signature.to_bytes()));
+        let refused = verifier
+            .verify_jwt(&ed25519, None)
+            .await
+            .expect_err("key-1 signs no token as an ML-DSA-87 gateway");
+        assert!(matches!(refused, crate::sts::errors::StsError::InvalidGrant(_)), "{refused:?}");
     }
 
     #[cfg(feature = "didwebvh")]

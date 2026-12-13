@@ -233,15 +233,10 @@ fn verify_ml_dsa_87(
         return Err(JwtBearerError::InvalidToken("JWT header marks members critical".to_string()));
     }
     let public_key = ml_dsa::public_key_of(jwk)?;
-    ml_dsa::verify_compact(token, &public_key)?;
-    let claims = token
-        .split('.')
-        .nth(1)
-        .and_then(|payload| {
-            base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(payload)
-                .ok()
-        })
+    let payload = ml_dsa::verify_compact(token, &public_key)?;
+    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .filter(Value::is_object)
         .ok_or_else(|| JwtBearerError::InvalidToken("JWT payload is not a JSON object".to_string()))?;

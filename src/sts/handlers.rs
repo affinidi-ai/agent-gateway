@@ -353,8 +353,14 @@ impl JwtBearerSubjectVerifier {
     }
 }
 
+/// As `public_jwks` answers: keys that cannot be read
+/// right now are a `503` with `Retry-After`.
 fn jwks_unreadable(error: anyhow::Error) -> StsError {
-    StsError::ServerError(format!("gateway jwks projection failed: {error}"))
+    tracing::warn!(target: "sts_audit", error = %error, "the gateway's own token keys could not be read");
+    StsError::TemporarilyUnavailable(
+        "the token signing keys cannot be read right now".to_string(),
+        Some(JWKS_RETRY_AFTER_SECS),
+    )
 }
 
 fn has_keys(jwks: &Value) -> bool {

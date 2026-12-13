@@ -73,19 +73,29 @@ pub fn verifies(
     affinidi_crypto::ml_dsa::verify_ml_dsa_87(public_key, signing_input, signature).is_ok()
 }
 
-/// Verify the signature of the compact JWS `token` under `public_key`.
-pub fn verify_compact(
-    token: &str,
+/// Verify the signature of the compact JWS `token` under `public_key`, and
+/// return its payload segment: a compact JWS is exactly three non-empty
+/// segments.
+pub fn verify_compact<'t>(
+    token: &'t str,
     public_key: &[u8],
-) -> JwtBearerResult<()> {
-    let (signing_input, signature) = token
-        .rsplit_once('.')
-        .ok_or_else(|| JwtBearerError::InvalidToken("JWT is not compact".to_string()))?;
+) -> JwtBearerResult<&'t str> {
+    let not_compact = || JwtBearerError::InvalidToken("JWT is not compact".to_string());
+    let mut segments = token.split('.');
+    let (Some(header), Some(payload), Some(signature), None) =
+        (segments.next(), segments.next(), segments.next(), segments.next())
+    else {
+        return Err(not_compact());
+    };
+    if header.is_empty() || payload.is_empty() || signature.is_empty() {
+        return Err(not_compact());
+    }
+    let signing_input = &token[..header.len() + 1 + payload.len()];
     let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(signature)
         .map_err(|_| JwtBearerError::InvalidToken("JWT signature is not base64url".to_string()))?;
     if verifies(public_key, signing_input.as_bytes(), &signature) {
-        Ok(())
+        Ok(payload)
     } else {
         Err(JwtBearerError::InvalidToken(format!("JWT verification failed: {ALG} signature does not verify")))
     }
@@ -182,5 +192,34 @@ mod tests {
             .unwrap();
         let forged = format!("{input}.{}", "A".repeat(6170));
         assert!(verify_compact(&forged, &public).is_err());
+    }
+
+    #[test]
+    fn test_verify_compact_refuses_anything_but_three_non_empty_segments() {
+        let (seed, public) = key(4);
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let signed_over = |input: &str| {
+            let signature = affinidi_crypto::ml_dsa::sign_ml_dsa_87(&seed, input.as_bytes()).expect("sign");
+            format!("{input}.{}", b64.encode(signature))
+        };
+        let token = sign(&seed, &json!({ "alg": ALG }), &json!({ "sub": "a" }));
+        let (header, payload) = token
+            .split_once('.')
+            .map(|(h, rest)| {
+                (
+                    h,
+                    rest.split('.')
+                        .next()
+                        .unwrap(),
+                )
+            })
+            .unwrap();
+        assert_eq!(verify_compact(&token, &public).ok(), Some(payload));
+        let four = signed_over(&format!("{header}.{payload}.X"));
+        assert!(verify_compact(&four, &public).is_err(), "H.P.X.S");
+        let two = signed_over(header);
+        assert!(verify_compact(&two, &public).is_err(), "H.S");
+        let empty_payload = signed_over(&format!("{header}."));
+        assert!(verify_compact(&empty_payload, &public).is_err(), "H..S");
     }
 }
