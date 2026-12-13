@@ -99,7 +99,7 @@ export const DidcommPqcPrompt: React.FC<DidcommPqcPromptProps> = ({
           <p className="mb-2" data-testid={`gateway-didcomm-pqc-confirm-text-${gateway.id}`}>
             This gateway's DID documents for this connection gain ML-KEM-1024 and ML-KEM-768 keys,
             which are post-quantum safe. Existing keys stay, so messages keep flowing. Peers cache
-            DID documents: another gateway sees the new keys within an hour, a mediator within 5
+            DID documents: another gateway sees the new keys within a day, a mediator within 5
             minutes.
           </p>
           <AppButton

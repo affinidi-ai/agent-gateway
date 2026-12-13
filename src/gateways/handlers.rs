@@ -4351,7 +4351,7 @@ pub async fn add_gateway_ml_kem_keys<S: GatewayStore>(
     Ok(Json(GatewayMlKemResponse {
         gateway_id: id,
         connection_points: results,
-        peer_cache_seconds: crate::gateways::did_cache::SHARED_RESOLVER_TTL_SECS,
+        peer_cache_seconds: crate::gateways::did_cache::PEER_DID_CACHE_SECS,
     }))
 }
 

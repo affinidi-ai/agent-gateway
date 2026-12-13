@@ -79,7 +79,7 @@ describe('DidcommPqcPrompt', () => {
 
     await userEvent.click(screen.getByTestId('gateway-didcomm-pqc-gw-1'));
     expect(screen.getByTestId('gateway-didcomm-pqc-confirm-text-gw-1')).toHaveTextContent(
-      /within an hour.*within 5 minutes/
+      /within a day.*within 5 minutes/
     );
     expect(mockFetch).not.toHaveBeenCalled();
 

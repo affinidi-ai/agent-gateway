@@ -176,9 +176,9 @@ pub struct ConnectionPointUpgrade {
     pub restart_error: Option<String>,
 }
 
-/// Moves every connection point in `connection_points` that can carry ML-KEM keys to them, then
-/// restarts the listener of each one upgraded so it loads the new keys, and drops its DID from
-/// this gateway's resolver cache. Returns one result per connection point tried; `None` when none
+/// Moves every connection point in `connection_points` that can carry ML-KEM keys to them, then,
+/// for each one upgraded, starts its DIDComm downgrade grace, drops its DID from this gateway's
+/// resolver cache and restarts its listener so it loads the new keys. Returns one result per connection point tried; `None` when none
 /// can carry ML-KEM keys.
 pub async fn upgrade_connection_points(
     connection_points: &[GatewayConnectionPoint],
@@ -201,6 +201,13 @@ pub async fn upgrade_connection_points(
         let result = add_ml_kem_keys(point, storage_path, log_storage).await;
         let mut restart_error = None;
         if matches!(result, Ok(Upgrade::Upgraded)) {
+            if let Some(store) = crate::gateways::peer_envelope::global()
+                && let Err(e) = store
+                    .ml_kem_keys_added(&did, chrono::Utc::now())
+                    .await
+            {
+                tracing::warn!("Classical messages to {did} may be taken for DIDComm downgrades: {e:#}");
+            }
             if let Some(resolver) = crate::gateways::did_cache::try_shared_resolver() {
                 resolver.remove(&did).await;
             }

@@ -3797,7 +3797,7 @@ fn default_limits_config_path() -> String {
 }
 
 fn default_did_cache_ttl_seconds() -> i64 {
-    86400 // 24 hours
+    crate::gateways::did_cache::DEFAULT_DID_CACHE_TTL_SECS.into()
 }
 
 fn default_did_cache_max_entries() -> usize {
