@@ -2049,7 +2049,7 @@ mod tests {
     }
 
     fn test_tls_acceptor(directory: &std::path::Path) -> tokio_rustls::TlsAcceptor {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::server::tls::install_crypto_provider();
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let cert_path = directory.join("cert.pem");
         let key_path = directory.join("key.pem");
@@ -2454,7 +2454,7 @@ mod tests {
     /// A self-signed `localhost` certificate written to `directory`, with a
     /// TLS client that trusts it.
     fn localhost_certificate(directory: &std::path::Path) -> tokio_rustls::TlsConnector {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::server::tls::install_crypto_provider();
         let key = rcgen::KeyPair::generate().unwrap();
         let certificate = rcgen::CertificateParams::new(vec!["localhost".to_string()])
             .unwrap()

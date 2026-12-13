@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use rustls::ServerConfig;
+use rustls::crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs};
 use rustls_pemfile::{certs, private_key};
 use rustls_pki_types::CertificateDer;
 use std::fs::File;
@@ -21,6 +22,33 @@ pub struct DirectClientAuth {
     pub mode: DirectClientAuthMode,
     /// Trusted CA roots used to validate client cert chains.
     pub ca_certs: Vec<CertificateDer<'static>>,
+}
+
+/// Key exchange groups in preference order: ML-KEM-1024 first, then the
+/// X25519MLKEM768 hybrid, then classical groups for peers without ML-KEM.
+fn kx_groups() -> Vec<&'static dyn SupportedKxGroup> {
+    vec![
+        aws_lc_rs::kx_group::MLKEM1024,
+        aws_lc_rs::kx_group::X25519MLKEM768,
+        aws_lc_rs::kx_group::X25519,
+        aws_lc_rs::kx_group::SECP256R1,
+        aws_lc_rs::kx_group::SECP384R1,
+    ]
+}
+
+/// The rustls crypto provider for every TLS connection the gateway terminates
+/// or originates: aws-lc-rs with [`kx_groups`].
+pub fn crypto_provider() -> CryptoProvider {
+    CryptoProvider {
+        kx_groups: kx_groups(),
+        ..aws_lc_rs::default_provider()
+    }
+}
+
+/// Installs [`crypto_provider`] as the process-wide default, used by clients
+/// built without an explicit provider (reqwest among them).
+pub fn install_crypto_provider() -> Result<(), Arc<CryptoProvider>> {
+    crypto_provider().install_default()
 }
 
 /// Load TLS certificates and private key from PEM files
@@ -61,7 +89,10 @@ pub fn load_server_config(
         .context("Failed to parse private key")?
         .ok_or_else(|| anyhow::anyhow!("No private key found in {:?}", key_path))?;
 
-    let builder = ServerConfig::builder();
+    let provider = Arc::new(crypto_provider());
+    let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .context("Failed to select TLS protocol versions")?;
     let config = match client_auth {
         None
         | Some(DirectClientAuth {
@@ -84,7 +115,8 @@ pub fn load_server_config(
                     .add(der.clone())
                     .context("Failed to add client CA certificate to root store")?;
             }
-            let verifier_builder = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots));
+            let verifier_builder =
+                rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider);
             let verifier = match mode {
                 DirectClientAuthMode::Optional => verifier_builder
                     .allow_unauthenticated()
@@ -121,9 +153,128 @@ pub fn create_client_tls_config(verify: bool) -> Result<Arc<rustls::ClientConfig
         tracing::warn!("TLS certificate verification is disabled for upstream connections");
     }
 
-    let config = rustls::ClientConfig::builder()
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(crypto_provider()))
+        .with_safe_default_protocol_versions()
+        .context("Failed to select TLS protocol versions")?
         .with_root_certificates(root_store)
         .with_no_client_auth();
 
     Ok(Arc::new(config))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::NamedGroup;
+    use rustls::pki_types::{PrivatePkcs8KeyDer, ServerName};
+
+    fn provider_with(groups: &[&'static dyn SupportedKxGroup]) -> Arc<CryptoProvider> {
+        Arc::new(CryptoProvider {
+            kx_groups: groups.to_vec(),
+            ..aws_lc_rs::default_provider()
+        })
+    }
+
+    /// Completes one handshake in memory and returns the group both sides agreed on.
+    async fn negotiated_group(
+        client_provider: Arc<CryptoProvider>,
+        server_provider: Arc<CryptoProvider>,
+    ) -> NamedGroup {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let certificate = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let server = ServerConfig::builder_with_provider(server_provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate.der().clone()], PrivatePkcs8KeyDer::from(key.serialize_der()).into())
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(certificate.der().clone())
+            .unwrap();
+        let client = rustls::ClientConfig::builder_with_provider(client_provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+        let (client_stream, server_stream) = tokio::join!(
+            connector.connect(ServerName::try_from("localhost").unwrap(), client_io),
+            acceptor.accept(server_io)
+        );
+        let client_group = client_stream
+            .unwrap()
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .unwrap()
+            .name();
+        let server_group = server_stream
+            .unwrap()
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .unwrap()
+            .name();
+        assert_eq!(client_group, server_group);
+        client_group
+    }
+
+    #[test]
+    fn provider_offers_mlkem1024_first_then_hybrid_then_classical() {
+        let names: Vec<_> = crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                NamedGroup::MLKEM1024,
+                NamedGroup::X25519MLKEM768,
+                NamedGroup::X25519,
+                NamedGroup::secp256r1,
+                NamedGroup::secp384r1,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn client_negotiates_mlkem1024_with_a_server_offering_it() {
+        let group = negotiated_group(Arc::new(crypto_provider()), Arc::new(crypto_provider())).await;
+        assert_eq!(group, NamedGroup::MLKEM1024);
+    }
+
+    #[tokio::test]
+    async fn client_falls_back_to_the_hybrid_with_a_server_offering_only_x25519mlkem768() {
+        let server = provider_with(&[aws_lc_rs::kx_group::X25519MLKEM768]);
+        let group = negotiated_group(Arc::new(crypto_provider()), server).await;
+        assert_eq!(group, NamedGroup::X25519MLKEM768);
+    }
+
+    #[tokio::test]
+    async fn client_falls_back_to_a_classical_group_with_a_classical_server() {
+        let server = provider_with(&[aws_lc_rs::kx_group::X25519, aws_lc_rs::kx_group::SECP256R1]);
+        let group = negotiated_group(Arc::new(crypto_provider()), server).await;
+        assert_eq!(group, NamedGroup::X25519);
+    }
+
+    #[tokio::test]
+    async fn server_accepts_an_x25519mlkem768_client() {
+        let client = provider_with(&[aws_lc_rs::kx_group::X25519MLKEM768, aws_lc_rs::kx_group::X25519]);
+        let group = negotiated_group(client, Arc::new(crypto_provider())).await;
+        assert_eq!(group, NamedGroup::X25519MLKEM768);
+    }
+
+    #[tokio::test]
+    async fn server_accepts_a_classical_client() {
+        let client = provider_with(&[aws_lc_rs::kx_group::SECP384R1]);
+        let group = negotiated_group(client, Arc::new(crypto_provider())).await;
+        assert_eq!(group, NamedGroup::secp384r1);
+    }
 }

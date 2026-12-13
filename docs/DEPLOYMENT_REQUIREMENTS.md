@@ -249,6 +249,10 @@ You also need:
 - **A trusted TLS certificate** for that name, on the load balancer if it terminates
   TLS, otherwise in `[tls]` in `config.toml`. A self-signed certificate works only for
   local testing; remote gateways and DID resolvers reject it.
+  The gateway's own TLS, inbound and outbound (reqwest included), prefers the post-quantum
+  key exchange ML-KEM-1024, then the hybrid X25519MLKEM768, then X25519, P-256 and P-384, so
+  a peer without ML-KEM still connects. A load balancer that terminates TLS picks its own
+  groups. Kafka, Pulsar and SMTP use their own TLS stacks and stay classical.
 - **Public DID documents.** The gateway publishes DIDs under `/.well-known/` and `/dids/`,
   which anyone verifying your agents must be able to fetch over HTTPS. See
   [Resolvable identities](CAPABILITIES.md#resolvable-identities).
