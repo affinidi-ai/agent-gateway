@@ -2439,11 +2439,9 @@ pub(crate) async fn inbound_acl_for(
     gateway_store: Option<&crate::gateways::FileSystemGatewayStore>,
 ) -> InboundAcl {
     use super::types::ConnectionPointType;
-    let recorded_peer_key = match connection_point.cp_type {
-        ConnectionPointType::OobResponder => "acceptor_secure_did",
-        ConnectionPointType::OobAcceptor => "inviter_secure_did",
-        _ => return InboundAcl::Open,
-    };
+    if !matches!(connection_point.cp_type, ConnectionPointType::OobResponder | ConnectionPointType::OobAcceptor) {
+        return InboundAcl::Open;
+    }
     let gateway_did = match gateway_store {
         Some(store) => store
             .get(&connection_point.gateway_id)
@@ -2455,12 +2453,7 @@ pub(crate) async fn inbound_acl_for(
             .filter(|did| !did.is_empty()),
         None => None,
     };
-    let recorded_peer = connection_point
-        .oob_message
-        .get(recorded_peer_key)
-        .and_then(serde_json::Value::as_str)
-        .filter(|did| !did.is_empty())
-        .map(str::to_string);
+    let recorded_peer = recorded_peer_did(connection_point).map(str::to_string);
     match recorded_peer.or(gateway_did) {
         Some(peer) => InboundAcl::Peers(vec![peer]),
         None => {
@@ -2471,6 +2464,21 @@ pub(crate) async fn inbound_acl_for(
             InboundAcl::Open
         }
     }
+}
+
+/// The peer's secure DID recorded on a paired connection point at pairing.
+pub(crate) fn recorded_peer_did(connection_point: &GatewayConnectionPoint) -> Option<&str> {
+    use super::types::ConnectionPointType;
+    let key = match connection_point.cp_type {
+        ConnectionPointType::OobResponder => "acceptor_secure_did",
+        ConnectionPointType::OobAcceptor => "inviter_secure_did",
+        _ => return None,
+    };
+    connection_point
+        .oob_message
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .filter(|did| !did.is_empty())
 }
 
 /// Whether `message` comes from the paired peer gateway: authenticated, and
@@ -3164,6 +3172,20 @@ async fn process_messages<CS: super::ConnectionPointStore + 'static>(
                 debug!("Message metadata: from={:?}, encrypted={}", metadata.encrypted_from_kid, metadata.encrypted);
                 debug!("Message.from: {:?}, Message.to: {:?}", message.from, message.to);
                 let message_sha256_hash = metadata.sha256_hash.clone();
+                if crate::gateways::peer_envelope::check_inbound(
+                    &connection_point.name,
+                    metadata
+                        .encrypted_from_kid
+                        .as_deref(),
+                    metadata.encrypted,
+                    metadata.authenticated,
+                    metadata.post_quantum,
+                )
+                .await
+                {
+                    delete_message_after_processing(client, &message_sha256_hash, &connection_point.name).await;
+                    continue;
+                }
                 let mut received_msg = received_message(connection_point, connection_point_did, &message, &metadata);
                 received_msg.pthid = message.pthid.clone();
                 stream_listener.stamp(&mut received_msg);

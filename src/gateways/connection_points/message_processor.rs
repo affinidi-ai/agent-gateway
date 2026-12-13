@@ -199,6 +199,13 @@ pub async fn init_notification_store(notification_store: Arc<crate::integrations
     info!("GW2: Global notification store initialized for integration triggers");
 }
 
+/// The global notification store, once [`init_notification_store`] has run.
+pub(crate) fn notification_store() -> Option<Arc<crate::integrations::FileSystemNotificationStore>> {
+    GLOBAL_NOTIFICATION_STORE
+        .get()
+        .cloned()
+}
+
 /// Initialize the global HTTP client for GW2, the timeout a forward to an
 /// HTTP(S) Target uses when its pinned client is built per request, and the
 /// byte cap for the Target's buffered response.

@@ -73,7 +73,7 @@ pub async fn generate_connection_point_identity_webvh(
     let p256_pub_jwk = extract_public_jwk(&p256_secret)?;
 
     // --- 4. Build DID document JSON with {SCID} placeholder ---
-    let did_document_json = serde_json::json!({
+    let mut did_document_json = serde_json::json!({
         "id": placeholder_did,
         "@context": ["https://www.w3.org/ns/did/v1"],
         "verificationMethod": [
@@ -112,6 +112,12 @@ pub async fn generate_connection_point_identity_webvh(
             }]
         }]
     });
+    let mut ml_kem_secrets = crate::identity::key_agreement::add_ml_kem_keys(
+        &mut did_document_json,
+        &placeholder_did,
+        4,
+        crate::identity::key_agreement::configured(),
+    )?;
 
     // --- 5. Create DID:webvh via shared helper ---
     let base_url = crate::identity::didwebvh::base_url_for_domain(domain);
@@ -137,7 +143,9 @@ pub async fn generate_connection_point_identity_webvh(
     ed25519_secret.id = format!("{}#key-1", final_did);
     x25519_secret.id = format!("{}#key-2", final_did);
     p256_secret.id = format!("{}#key-3", final_did);
-    let secrets = vec![ed25519_secret, x25519_secret, p256_secret];
+    crate::identity::key_agreement::repoint(&mut ml_kem_secrets, &final_did);
+    let mut secrets = vec![ed25519_secret, x25519_secret, p256_secret];
+    secrets.append(&mut ml_kem_secrets);
 
     for (i, secret) in secrets.iter().enumerate() {
         let secret_json = serde_json::to_string_pretty(secret)?;
@@ -245,6 +253,23 @@ pub async fn generate_connection_point_identity_web(
     storage_path: &std::path::Path,
     mediator_url: &str,
 ) -> Result<(String, Vec<Secret>, serde_json::Value)> {
+    generate_connection_point_identity_web_with(
+        connection_point_id,
+        domain,
+        storage_path,
+        mediator_url,
+        crate::identity::key_agreement::configured(),
+    )
+    .await
+}
+
+async fn generate_connection_point_identity_web_with(
+    connection_point_id: &str,
+    domain: &str,
+    storage_path: &std::path::Path,
+    mediator_url: &str,
+    key_agreement: crate::identity::key_agreement::KeyAgreementAlgorithm,
+) -> Result<(String, Vec<Secret>, serde_json::Value)> {
     let cp_keys_path = storage_path.join(connection_point_id);
     tokio::fs::create_dir_all(&cp_keys_path).await?;
 
@@ -263,9 +288,12 @@ pub async fn generate_connection_point_identity_web(
     e_key.id = format!("{}#key-2", did);
 
     // Build DID document
-    let did_document = build_did_web_document(&did, &[v_key.clone(), e_key.clone()], mediator_url)?;
+    let mut did_document = build_did_web_document(&did, &[v_key.clone(), e_key.clone()], mediator_url)?;
+    let mut ml_kem_secrets =
+        crate::identity::key_agreement::add_ml_kem_keys(&mut did_document, &did, 3, key_agreement)?;
 
-    let secrets = vec![v_key, e_key];
+    let mut secrets = vec![v_key, e_key];
+    secrets.append(&mut ml_kem_secrets);
 
     // Save secrets to disk
     for (i, secret) in secrets.iter().enumerate() {
@@ -2269,7 +2297,10 @@ pub async fn serve_connection_point_did_witness<P: ConnectionPointStore>(
 
 #[cfg(test)]
 mod tests {
-    use super::{generate_connection_point_identity_webvh, load_connection_point_secrets};
+    use super::{
+        generate_connection_point_identity_web_with, generate_connection_point_identity_webvh,
+        load_connection_point_secrets,
+    };
     use axum::http::StatusCode;
     use std::sync::Arc;
 
@@ -2459,6 +2490,38 @@ mod tests {
             let orig_material = serde_json::to_string(&orig.secret_material).unwrap();
             let loaded_material = serde_json::to_string(&loaded.secret_material).unwrap();
             assert_eq!(orig_material, loaded_material, "Secret {} material must round-trip through disk", i);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ml_kem_did_web_connection_point_publishes_and_reloads_its_ml_kem_keys() {
+        use crate::identity::key_agreement::{KeyAgreementAlgorithm, PQ_HYBRID_PROFILE};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cp_id = uuid::Uuid::new_v4().to_string();
+
+        let (did, secrets, doc) = generate_connection_point_identity_web_with(
+            &cp_id,
+            "example.com",
+            tmp.path(),
+            "https://mediator.example.com",
+            KeyAgreementAlgorithm::Mlkem1024,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            doc["keyAgreement"],
+            serde_json::json!([format!("{did}#key-2"), format!("{did}#key-3"), format!("{did}#key-4")])
+        );
+        assert_eq!(doc["service"][0]["serviceEndpoint"][0]["accept"][0], PQ_HYBRID_PROFILE);
+        let loaded = load_connection_point_secrets(&cp_id, tmp.path())
+            .await
+            .unwrap();
+        assert_eq!(loaded.len(), 4);
+        for (stored, reloaded) in secrets.iter().zip(&loaded) {
+            assert_eq!(stored.id, reloaded.id);
+            assert_eq!(stored.get_public_bytes(), reloaded.get_public_bytes());
         }
     }
 
