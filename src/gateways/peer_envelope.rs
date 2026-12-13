@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tracing::{error, warn};
 
-use crate::storage::filesystem::{StorableEntity, StorageBackend, cached_storage};
+use crate::storage::filesystem::{CachedFilesystemStorage, StorableEntity, cached_filesystem_storage};
 
 /// The most peer and identity pairs recorded; a new pair beyond it is not tracked.
 pub const MAX_PEER_ENVELOPE_RECORDS: usize = 10_000;
@@ -144,7 +144,8 @@ fn did_of(kid: &str) -> &str {
 
 /// The stored envelope records and the downgrade policy.
 pub struct PeerEnvelopeStore {
-    storage: Box<dyn StorageBackend<PeerEnvelope>>,
+    // Read from the cache only: a miss, as for every classical-only peer, must not rescan disk.
+    storage: CachedFilesystemStorage<PeerEnvelope>,
     refuse_downgrade: bool,
     max_records: usize,
     records: AtomicUsize,
@@ -166,7 +167,7 @@ impl PeerEnvelopeStore {
         refuse_downgrade: bool,
         max_records: usize,
     ) -> Result<Self> {
-        let storage = cached_storage(storage_dir, "peer_envelope").await?;
+        let storage = cached_filesystem_storage(storage_dir, "peer_envelope").await?;
         let records = storage
             .list_all()
             .await?
@@ -200,14 +201,13 @@ impl PeerEnvelopeStore {
         };
         if unchanged(
             self.storage
-                .get(&id)
-                .await?
+                .get_cached(&id)
                 .as_ref(),
         ) {
             return Ok(Observation::Unchanged);
         }
         let _guard = self.write.lock().await;
-        let previous = self.storage.get(&id).await?;
+        let previous = self.storage.get_cached(&id);
         let (record, observation) =
             PeerEnvelope::apply(previous.as_ref(), peer_did, recipient_did, envelope, Utc::now());
         let Some(record) = record.filter(|_| observation != Observation::Unchanged) else {
@@ -240,14 +240,13 @@ impl PeerEnvelopeStore {
     }
 
     /// The record of what `peer_did` sent `recipient_did`, if it has sent the hybrid envelope.
-    pub async fn get(
+    pub fn get(
         &self,
         peer_did: &str,
         recipient_did: &str,
-    ) -> Result<Option<PeerEnvelope>> {
+    ) -> Option<PeerEnvelope> {
         self.storage
-            .get(&record_id(did_of(peer_did), did_of(recipient_did)))
-            .await
+            .get_cached(&record_id(did_of(peer_did), did_of(recipient_did)))
     }
 
     pub fn refuses_downgrade(&self) -> bool {
@@ -516,18 +515,10 @@ mod tests {
             .unwrap();
         let record = reopened
             .get(&format!("{PEER}#key-2"), US)
-            .await
-            .unwrap()
             .unwrap();
         assert_eq!(record.downgrades, 1);
         assert_eq!(record.last_envelope, Envelope::Classical);
-        assert_eq!(
-            reopened
-                .get(PEER, other)
-                .await
-                .unwrap(),
-            None
-        );
+        assert_eq!(reopened.get(PEER, other), None);
         assert!(reopened.refuses_downgrade());
     }
 
@@ -553,13 +544,7 @@ mod tests {
                 .unwrap(),
             Observation::Unchanged
         );
-        assert_eq!(
-            store
-                .get(newcomer, US)
-                .await
-                .unwrap(),
-            None
-        );
+        assert_eq!(store.get(newcomer, US), None);
         assert_eq!(
             store
                 .observe(PEER, US, false)
@@ -567,5 +552,30 @@ mod tests {
                 .unwrap(),
             Observation::Downgrade { first: true }
         );
+    }
+
+    #[tokio::test]
+    async fn a_pair_missing_from_the_cache_is_not_read_from_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = PeerEnvelopeStore::new(tmp.path().to_path_buf(), true)
+            .await
+            .unwrap();
+        let other_node = PeerEnvelopeStore::new(tmp.path().to_path_buf(), true)
+            .await
+            .unwrap();
+        other_node
+            .observe(PEER, US, true)
+            .await
+            .unwrap();
+
+        assert_eq!(store.get(PEER, US), None, "a miss must not rescan the store");
+        assert_eq!(
+            store
+                .observe(PEER, US, false)
+                .await
+                .unwrap(),
+            Observation::Unchanged
+        );
+        assert_eq!(store.get(PEER, US), None);
     }
 }

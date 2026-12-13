@@ -274,9 +274,7 @@ async fn peer_envelope_of(
             .into_iter()
             .chain(gateway_did);
         for did in peer_dids {
-            if let Ok(Some(record)) = store
-                .get(did, &connection_point.connection_point_did)
-                .await
+            if let Some(record) = store.get(did, &connection_point.connection_point_did)
                 && latest
                     .as_ref()
                     .is_none_or(|seen| record.updated_at > seen.updated_at)
