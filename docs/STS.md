@@ -25,8 +25,8 @@ authenticates as an OAuth client, not a dashboard session.
   ID-JAG redemption (`grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`).
 - `GET /oauth2/jwks.json` — public keys for verifying issued tokens
   (`VCIssuer::signing_public_jwks`, strips the private `d`, `kid` defaults to
-  `key-1`). `503` with `Retry-After` when the signer's keys cannot be read and no earlier key is
-  published.
+  `key-1`; a gateway whose identity is ML-DSA-87 publishes only its `AKP` key). `503` with
+  `Retry-After` when the signer's keys cannot be read and no earlier key is published.
 - `GET /.well-known/oauth-authorization-server` — RFC 8414 metadata;
   `token_endpoint` / `jwks_uri` are returned as absolute URLs. The base is
   resolved in precedence order: **(1) the gateway's configured public origin** —
@@ -204,10 +204,12 @@ signer while it cannot be resolved, each only while its trust agent connection i
 use, the `[vta]` key, or the gateway's own key while a token it signed may be outstanding), a
 `did:key` whose key the gateway publishes, and a `did:webvh` one of whose methods it publishes.
 Each is verified only against the published keys of its `iss` (`CredentialAuthority::issuer_jwks_of`):
-the gateway's own keys for the gateway DID (its Ed25519 key under its bare `kid` `key-1`), the
+the gateway's own keys for the gateway DID (its Ed25519 key under its bare `kid` `key-1`, or
+only its ML-DSA-87 key on an ML-DSA-87 identity), the
 key a `did:key` is, and for a `did:webvh` the keys whose `kid` is one of its methods (`{iss}#…`).
 A token signed by any other published key is refused with `invalid_grant`, so no signer's key,
-such as a trust agent's, can sign as another signer's DID or as the gateway's;
+such as a trust agent's, can sign as another signer's DID or as the gateway's. When the
+gateway's own keys cannot be read, the request answers `503` with `Retry-After`, as the JWKS does;
 see [`TRUST_AGENT_SIGNING.md`](TRUST_AGENT_SIGNING.md#publication). Genuinely external issuers still resolve a configured strategy by `iss`
 — then required to be an actual ID-JAG — explicit `typ: oauth-id-jag+jwt`
 (`parse_jose_typ`), `aud` = this gateway, present `jti`, unexpired `exp`

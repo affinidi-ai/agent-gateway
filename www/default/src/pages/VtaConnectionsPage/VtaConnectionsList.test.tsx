@@ -213,6 +213,9 @@ describe('VtaConnectionsList', () => {
 
       await userEvent.click(prompt);
       expect(screen.getByTestId('vta-row-rotate-confirm-text')).toHaveTextContent('ML-DSA-87');
+      expect(screen.getByTestId('vta-row-rotate-confirm-text')).toHaveTextContent(
+        'grant on the trust agent does not change'
+      );
       expect(onOpen).not.toHaveBeenCalled();
       expect(onRotateKey).not.toHaveBeenCalled();
 
@@ -235,10 +238,15 @@ describe('VtaConnectionsList', () => {
       );
     });
 
-    it('offers it to a did:key connection the gateway says can move to ML-DSA-87', () => {
+    it('offers it to a did:key connection the gateway says can move to ML-DSA-87', async () => {
       renderList([{ ...classical(), control_did: null }]);
       expect(screen.getByTestId('vta-row-pqc-rotate')).toBeInTheDocument();
       expect(screen.queryByTestId('vta-row-rotate-control-key')).not.toBeInTheDocument();
+
+      await userEvent.click(screen.getByTestId('vta-row-pqc-rotate'));
+      const text = screen.getByTestId('vta-row-rotate-confirm-text');
+      expect(text).toHaveTextContent('publishes a did:webvh');
+      expect(text).toHaveTextContent('moves the grant on the trust agent');
     });
 
     it('says nothing for an ML-DSA-87 key or when the algorithm is not reported', () => {

@@ -49,7 +49,8 @@ code path; ML-DSA-87 signatures (below) are made in the gateway process too.
   credential's `@context`, and the JCS credential; `proofValue` base58btc), and tokens
   (agent identity credentials, STS access tokens, ID-JAGs, the Fabric issuer attestation) name
   `alg: ML-DSA-87` with `kid` `{did}#key-3`, the same values a trust agent's ML-DSA-87 key gives.
-  The JWKS publishes the key as an `AKP` JWK beside the Ed25519 one. Signing is done in the
+  The JWKS publishes only that key, as an `AKP` JWK: the Ed25519 `key-1` signs no token on such
+  a gateway, so an EdDSA token under it is not taken as the gateway's. Signing is done in the
   gateway with `affinidi-data-integrity` (`mldsa87-jcs-2024` named explicitly) and
   `affinidi-crypto`, since the released `vta-signing` has no ML-DSA. A peer gateway verifies
   them only from the release that verifies `mldsa87-jcs-2024` and ML-DSA-87 tokens; to serve an
@@ -150,7 +151,7 @@ DID.
 
 | Artifact | Issuer when a trust agent signs |
 | --- | --- |
-| STS access token, ID-JAG, MCP access token, payment receipt (`keys/sign-jws/0.1`, `0.3` for an ML-DSA-87 key) | `iss` is the `did:key` of the trust agent key that signed, or for an ML-DSA-87 key the `did:webvh` the key is a verification method of (see [ML-DSA-87 token keys](#ml-dsa-87-token-keys)); `kid` is that key's record id; `alg` is set by the trust agent from the key record |
+| STS access token, ID-JAG, MCP access token, payment receipt (`keys/sign-jws/0.1`, `0.3` for an ML-DSA-87 key) | `iss` is the `did:key` of the trust agent key that signed, or for an ML-DSA-87 key the `did:webvh` the key is a verification method of (see [ML-DSA-87 token keys](#ml-dsa-87-token-keys)); `kid` is that key's record id, or for an ML-DSA-87 key the `did:webvh` method that publishes it; `alg` is set by the trust agent from the key record |
 | Agent identity credential, presentation, issuer attestation (`keys/sign-document/0.1`, `0.3` for an ML-DSA-87 key) | The DID of the context it was signed in: a `did:key` or a `did:webvh` (see [Context DIDs](#context-dids)) |
 
 A `did:key` is the public key written as a DID: it resolves with no hosting, nobody can repoint
@@ -724,8 +725,9 @@ The gateway rotates the `[vta]` block's control key while it runs when it holds 
 - Behind the `did:webvh` the gateway publishes at `/vta-auth/did.jsonl`, it keeps the DID and
   replaces the key inside it with a new key of the algorithm the request names
   (`{"algorithm": "ed25519" | "mldsa87"}`), else of `control_key_algorithm` when it is set, else
-  of the current key's algorithm, so a published Ed25519 key with the setting unset keeps rotating
-  Ed25519, on demand and on schedule, until a rotation asks for ML-DSA-87. This is as for a
+  of the current key's algorithm. A scheduled rotation always keeps the current key's algorithm,
+  so it never undoes a move to ML-DSA-87 made on demand; moving between algorithms is an
+  on-demand rotation. This is as for a
   connection you added: a log entry adds the new key beside the current one, the running client
   signs in with it, the new key is saved over the old one in the key file and a log entry retires
   the old one. Both entries are signed by pre-rotated update keys. A refused sign-in puts the current key back as the only one published, and nothing
@@ -757,8 +759,9 @@ A resolver fetches at most 200 KiB of log (the `didwebvh-rs` cap), so a log allo
 rotations: about 3.5 years on a 90-day schedule, about a year on a monthly one. From 75% of the
 budget every entry written logs `did_log_nearly_full` (`vta_audit`) and the status reports
 `control_key.did_log_nearly_full: true`. A rotation, scheduled or on demand, whose entries would
-pass the budget is refused before anything is written (`409`, "log nearly full; rotate to a fresh
-DID — not yet automated"); so is a connection's. Moving the identity to a fresh DID is planned.
+pass the budget is refused before anything is written (`409`, "log nearly full; move the
+connection to a fresh DID"); so is a connection's. To keep rotating, add the connection again,
+which publishes a fresh DID, and grant that DID on the trust agent.
 
 For a `did:key`, the new key signs a short proof that it takes the access entry over, and the trust agent copies
 the entry exactly, so the grant cannot widen; signing keys, the issuer and agents' keys are
@@ -1023,10 +1026,9 @@ staying scoped to one context, which each such test names.
 - **The gateway's own keys live in its files.** Local signing is one code path, not a custody
   improvement; a KMS or HSM would plug in behind the library's `Signer` trait.
 - **Ed25519 credential proofs are `eddsa-rdfc-2022`** until every peer verifies `eddsa-jcs-2022`.
-- **An existing gateway does not move to ML-DSA-87.** An ML-DSA-87 key is minted only when the
-  gateway creates its identity; `mldsa87` on a gateway created with Ed25519 only is logged and
-  ignored. Choosing `ed25519` on a gateway with an ML-DSA-87 key stops publishing that key in
-  the JWKS at the next start, so ML-DSA-87 tokens it signed before stop verifying there.
+- **An existing gateway does not move to ML-DSA-87.** The algorithm is fixed when the identity
+  is created: a gateway set to the other algorithm refuses to start, so switching takes a new
+  gateway identity.
 - **Agent presentations stay Ed25519.** The holder proof of a presentation is made with the
   agent's own key, which the gateway mints as Ed25519, so a presentation it signs locally is
   `eddsa-rdfc-2022` whichever key signs its credentials.

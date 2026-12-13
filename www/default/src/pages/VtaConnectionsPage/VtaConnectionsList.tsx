@@ -211,9 +211,11 @@ export const VtaConnectionsList: React.FC<VtaConnectionsListProps> = ({
                     <td colSpan={6}>
                       <div className="alert alert-warning mb-0" role="alertdialog">
                         <p className="mb-2" data-testid="vta-row-rotate-confirm-text">
-                          {confirmingThis.algorithm === 'mldsa87'
-                            ? 'The gateway gives this connection a new ML-DSA-87 key, which is post-quantum safe, signs in with it, then removes the old one. The grant on the trust agent does not change. The trust agent must support ML-DSA-87 sign-in.'
-                            : "The gateway adds a new key to this connection's DID, signs in with it, then removes the old one. The DID and the grant on the trust agent do not change. The trust agent may keep accepting the old key for up to its DID cache time (60 seconds by default) afterwards."}
+                          {confirmingThis.algorithm === 'mldsa87' && !hasWebvhIdentity
+                            ? 'The gateway publishes a did:webvh for this connection with a new ML-DSA-87 key, which is post-quantum safe, moves the grant on the trust agent to it, then signs in with it. The trust agent must support ML-DSA-87 sign-in.'
+                            : confirmingThis.algorithm === 'mldsa87'
+                              ? 'The gateway gives this connection a new ML-DSA-87 key, which is post-quantum safe, signs in with it, then removes the old one. The grant on the trust agent does not change. The trust agent must support ML-DSA-87 sign-in.'
+                              : "The gateway adds a new key to this connection's DID, signs in with it, then removes the old one. The DID and the grant on the trust agent do not change. The trust agent may keep accepting the old key for up to its DID cache time (60 seconds by default) afterwards."}
                         </p>
                         <AppButton
                           variant="primary"

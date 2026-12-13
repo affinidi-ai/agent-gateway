@@ -23,8 +23,8 @@ Gateway to sign with its own keys.
 
 A control key is Ed25519 or ML-DSA-87, a post-quantum signature. A new key is Ed25519 unless
 `control_key_algorithm` asks for ML-DSA-87, since no released trust agent accepts ML-DSA-87 sign-ins
-yet. A rotation keeps the current key's algorithm (for the `[vta]` block, unless
-`control_key_algorithm` is set) unless it asks for ML-DSA-87, so
+yet. A rotation keeps the current key's algorithm (for an on-demand rotation of the `[vta]`
+block, unless `control_key_algorithm` is set) unless it asks for ML-DSA-87, so
 rotating is also how an existing Gateway moves to ML-DSA-87. ML-DSA-87 is used only behind a
 `did:webvh`: its public key is too large for a `did:key`. A Gateway with no domain to publish a
 `did:webvh` under keeps its Ed25519 key.
@@ -153,8 +153,9 @@ cannot be changed again and the connection has to be added again.
 
 The `[vta]` block's own `did:webvh`, published at `/vta-auth/did.jsonl` when its key is kept in a
 file, rotates the same way, from the **Control key** card or `POST /v1/vta/control-key/rotate`, on
-demand or on the `control_key_rotation_days` schedule, to a key of the algorithm asked for, else
-of `control_key_algorithm` when set, else of the current key's algorithm. If the trust agent
+demand or on the `control_key_rotation_days` schedule. On demand the new key is of the algorithm
+asked for, else of `control_key_algorithm` when set, else of the current key's algorithm; on the
+schedule it keeps the current key's algorithm. If the trust agent
 refuses the new key, the
 old one is put back at once and stays the only one published. The key file and the published log
 are all the state it needs: if the Gateway stops halfway, the next start keeps whichever key is in
@@ -195,4 +196,5 @@ can last up to 15 minutes.
 ## Not covered
 
 Scheduled rotation of a connection you added is not done. The `[vta]` block's `did:key` rotates
-to a new Ed25519 `did:key`; moving it to a `did:webvh` with an ML-DSA-87 key is not done yet.
+to a new Ed25519 `did:key`; to sign in with ML-DSA-87, give the gateway a `did:webvh`
+(`control_did_method = "did_webvh"`) and grant that DID on the trust agent.

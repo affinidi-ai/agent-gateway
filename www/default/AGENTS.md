@@ -3176,12 +3176,14 @@ The table reads `GET /v1/vta/connections`:
   key…" (`vta-row-rotation-status`), the last error (`vta-row-rotation-error`, also shown after
   a rollback) and **Cancel rotation** (`vta-row-rotate-cancel`, until the phase is `switched`),
   and the tab reads the connections again every 10 seconds. A `did:key` connection shows
-  none of this: its key cannot change without a new grant.
+  none of this: its key changes only by a rotation to ML-DSA-87, which moves it to a did:webvh
+  (below).
 - Under the control key line, for a key management editor, a row whose `control_key_state`
   has `pqc_rotation_available: true` and a `control_key_algorithm` present and not `mldsa87`
   (`offersPqcRotation`) shows **Rotate key to be PQC safe** (`vta-row-pqc-rotate`), a `did:key`
   connection included, since the server moves it to a `did:webvh`. It opens the row's rotate
-  confirmation, worded for ML-DSA-87, and confirming calls `onRotateKey(connection, 'mldsa87')`,
+  confirmation, worded for ML-DSA-87 (for a `did:key` connection: a `did:webvh` is published and
+  the grant moves to it), and confirming calls `onRotateKey(connection, 'mldsa87')`,
   which posts `{"algorithm": "mldsa87"}`. The server decides availability; do not re-derive it.
 - The **Rotate key to be PQC safe** line (`PqcRotatePrompt`, row and card) is a link button with
   a warning triangle in `text-warning` small text, like the "Over-privileged grant" line; never an
