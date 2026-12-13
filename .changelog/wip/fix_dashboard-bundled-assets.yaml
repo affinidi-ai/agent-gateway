@@ -1,0 +1,21 @@
+branch: fix/dashboard-bundled-assets
+changes:
+  added: []
+  changed:
+    - timestamp: '2026-12-13T19:30:00Z'
+      title: Ship the dashboard's icons, font and Bootstrap styles with the gateway
+      description: >-
+        The dashboard no longer loads Font Awesome, the Nunito font, the SB Admin 2 theme or
+        Bootstrap 5 from public CDNs. They are bundled at the versions it used, so it looks the
+        same and works on a gateway without internet access. The PNG export of a surface reads
+        its icon font from the bundle too.
+  fixed: []
+  removed: []
+  security:
+    - timestamp: '2026-12-13T19:30:00Z'
+      title: Load every dashboard script, style and font from the gateway itself
+      description: >-
+        The dashboard page loaded a script and four stylesheets from three CDNs without
+        integrity checks, so it ran whatever those hosts served. It now loads nothing from
+        another origin.
+  breaking: []
