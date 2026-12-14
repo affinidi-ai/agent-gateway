@@ -244,9 +244,13 @@ impl CopilotDirectLineBackend {
     }
 }
 
-/// The Direct Line services a proxy may send its secret to: the global service, whose regional
-/// endpoints are its subdomains, and the Azure Government service.
-const DIRECT_LINE_HOSTS: [&str; 2] = ["directline.botframework.com", "directline.botframework.azure.us"];
+/// The global Direct Line service a proxy may send its secret to. Its regional endpoints are its
+/// subdomains, such as `europe.directline.botframework.com`.
+const GLOBAL_DIRECT_LINE_HOST: &str = "directline.botframework.com";
+
+/// The Azure Government Direct Line service, which has no regional endpoints: only this exact
+/// host is accepted.
+const GOVERNMENT_DIRECT_LINE_HOST: &str = "directline.botframework.azure.us";
 
 pub(crate) const DIRECT_LINE_ENDPOINT_REQUIRED: &str = "backend.base_url must be an https URL on a Direct Line \
      service host: directline.botframework.com, one of its regional hosts, or directline.botframework.azure.us";
@@ -258,14 +262,11 @@ fn is_direct_line_endpoint(url: &url::Url) -> bool {
         && url
             .host_str()
             .is_some_and(|host| {
-                DIRECT_LINE_HOSTS
-                    .iter()
-                    .any(|service| {
-                        host == *service
-                            || host
-                                .strip_suffix(service)
-                                .is_some_and(|region| region.ends_with('.'))
-                    })
+                host == GOVERNMENT_DIRECT_LINE_HOST
+                    || host == GLOBAL_DIRECT_LINE_HOST
+                    || host
+                        .strip_suffix(GLOBAL_DIRECT_LINE_HOST)
+                        .is_some_and(|region| region.ends_with('.'))
             })
 }
 
@@ -486,6 +487,8 @@ mod tests {
             "https://botframework.com/v3/directline",
             "http://directline.botframework.com/v3/directline",
             "https://directline.botframework.com:8443/v3/directline",
+            "https://bogus.directline.botframework.azure.us/v3/directline",
+            "https://europe.directline.botframework.azure.us/v3/directline",
         ] {
             assert_eq!(validated(base_url), Err(DIRECT_LINE_ENDPOINT_REQUIRED.to_string()), "{base_url}");
             assert!(!sends_to_direct_line(base_url), "{base_url}");

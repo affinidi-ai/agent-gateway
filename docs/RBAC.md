@@ -334,11 +334,12 @@ when its scopes are explicit. Any other change, such as its name, description, s
 timeouts, needs only `a2a_proxies.edit`, so with the built-in defaults a `poweruser` can still
 edit and disable a proxy but not choose the secret it sends or where it goes. The `base_url` must
 be an `https` URL on a Direct Line service host: `directline.botframework.com`, one of its
-regional hosts such as `europe.directline.botframework.com`, or
-`directline.botframework.azure.us`. A save naming another host is refused with `400`. A proxy
-stored with another host before this rule is never sent its secret: a request through it fails
-as target unavailable, with a warning in the log, until an administrator saves it with a Direct
-Line host. `AG_ALLOW_LOCAL_A2A_PROXY`, for development only, lifts the host rule at dispatch.
+regional hosts such as `europe.directline.botframework.com`, or exactly
+`directline.botframework.azure.us`, which has no regional hosts. A save naming another host is
+refused with `400`. A proxy stored with another host before this rule is never sent its secret: a
+request through it fails as target unavailable before it is charged, with a warning in the log,
+until an administrator saves it with a Direct Line host. `AG_ALLOW_LOCAL_A2A_PROXY`, for
+development only, lifts the host rule for requests.
 
 ## Frontend use
 
