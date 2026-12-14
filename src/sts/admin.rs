@@ -56,12 +56,12 @@ pub struct StsClientRequest {
 }
 
 #[derive(Debug, Serialize)]
-struct ErrorBody {
+pub(super) struct ErrorBody {
     error: String,
 }
 
 impl ErrorBody {
-    fn json(msg: impl Into<String>) -> Json<Self> {
+    pub(super) fn json(msg: impl Into<String>) -> Json<Self> {
         Json(Self { error: msg.into() })
     }
 }
@@ -74,7 +74,7 @@ fn forbidden() -> (StatusCode, Json<ErrorBody>) {
     (StatusCode::FORBIDDEN, ErrorBody::json("Forbidden"))
 }
 
-async fn require_permission(
+pub(super) async fn require_permission(
     user_id: &str,
     storage: &PasskeyStorage,
     rbac_config: &RbacConfig,
@@ -89,11 +89,11 @@ async fn require_permission(
             unauthorized()
         })?
         .ok_or_else(|| {
-            warn!(user_id = %user_id, "STS client CRUD rejected — user not found");
+            warn!(user_id = %user_id, "STS admin request rejected — user not found");
             unauthorized()
         })?;
     if !rbac_config.has_permission(&user.role, feature) {
-        warn!(user_id = %user_id, feature = %feature.as_str(), "STS client CRUD rejected — insufficient permissions");
+        warn!(user_id = %user_id, feature = %feature.as_str(), "STS admin request rejected — insufficient permissions");
         return Err(forbidden());
     }
     if let Some(PatContext(Some(scopes))) = pat
@@ -101,7 +101,7 @@ async fn require_permission(
             .iter()
             .any(|scope| scope == feature.as_str())
     {
-        warn!(user_id = %user_id, feature = %feature.as_str(), "STS client CRUD rejected — access-token scope excludes permission");
+        warn!(user_id = %user_id, feature = %feature.as_str(), "STS admin request rejected — access-token scope excludes permission");
         return Err(forbidden());
     }
     Ok(())
@@ -148,7 +148,7 @@ fn to_client(
     }
 }
 
-fn tenant_context(context: &Option<Extension<PatTenantContext>>) -> Option<&PatTenantContext> {
+pub(super) fn tenant_context(context: &Option<Extension<PatTenantContext>>) -> Option<&PatTenantContext> {
     context
         .as_ref()
         .map(|Extension(context)| context)
@@ -615,7 +615,7 @@ pub fn create_sts_client_router(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use chrono::Utc;
     use regex::Regex;
     use tempfile::tempdir;
@@ -934,7 +934,7 @@ mod tests {
         );
     }
 
-    async fn admin_storage(temp: &tempfile::TempDir) -> PasskeyStorage {
+    pub(crate) async fn admin_storage(temp: &tempfile::TempDir) -> PasskeyStorage {
         let storage = PasskeyStorage::new(
             temp.path()
                 .join("users")

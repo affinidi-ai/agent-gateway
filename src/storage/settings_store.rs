@@ -34,6 +34,7 @@ pub const SYSTEM_ONLY_FLAGS: &[&str] = &[
     crate::gateways::agent_pay_flag::FLAG_AGENT_PAY,
     crate::policies::input_capture::FLAG_POLICY_INPUT_CAPTURE,
     crate::identity::ssi::vc_issuer::FLAG_PUBLISHED_CREDENTIAL_CONTEXTS,
+    crate::sts::workload_grant::FLAG_WORKLOAD_AUTHORIZATION_GRANTS,
 ];
 
 /// Whether `flag` is explicitly on in the system settings; false when unset or

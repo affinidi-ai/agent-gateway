@@ -292,7 +292,7 @@ fn id_jag_issue_form(
 }
 
 /// Decode (without verifying) the claims of a compact JWT / ID-JAG.
-fn token_claims(token: &str) -> Value {
+pub(crate) fn token_claims(token: &str) -> Value {
     use base64::Engine as _;
     let payload = token
         .split('.')

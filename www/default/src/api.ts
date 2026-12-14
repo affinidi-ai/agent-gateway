@@ -1573,10 +1573,11 @@ export interface McpHttpConfig {
   max_chunk_bytes?: number;
   stream_idle_timeout_secs?: number;
   stream_max_lifetime_secs?: number;
+  /** `null` in a PUT removes it; one left out is kept. */
   authorization?: {
     resource: string;
     scopes?: string[];
-  };
+  } | null;
 }
 
 /**

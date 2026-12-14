@@ -26,6 +26,12 @@ export interface RoutingConfig {
    * `outboundChannelPrefixes` can still derive them.
    */
   outbound_channel_path_prefix?: ChannelPrefix[];
+  /**
+   * The gateway's MCP issuer (`sts.mcp_issuer`) as it started with it, or `null` while it has
+   * none, when an Access Point taking its tokens answers `503`. Absent from a gateway older
+   * than the field, which says nothing either way.
+   */
+  mcp_issuer?: string | null;
 }
 
 export interface ChannelPrefix {

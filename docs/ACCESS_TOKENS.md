@@ -233,7 +233,7 @@ already `"off"`; it may choose any other level. See
 | --- | --- | --- |
 | Policy definitions, Agent Surfaces, MCP Proxies, A2A Proxies | Yes | No, including surface `PATCH` and variant writes |
 | `/v1/policy-assignments` | Yes | No |
-| JWT verification strategies, Secrets, Certificates, Credential Providers, STS clients, Mediators, Authorities, Issuers, Trust Registries, Surface Templates | Yes | No, `403` on update and delete, issuer trust-registry registration retry, and trust registry reconnect and access check |
+| JWT verification strategies, Secrets, Certificates, Credential Providers, STS clients, workload issuers, Mediators, Authorities, Issuers, Trust Registries, Surface Templates | Yes | No, `403` on update and delete, issuer trust-registry registration retry, and trust registry reconnect and access check |
 | API keys of a global Agent Surface | List and read | No, `403` on create, revoke, rotate, and delete |
 | Appliance-wide Gateway records (peer gateways) | Yes | No, `403` on update, exposure, policy, delete, issuer, and `POST /v1/gateways/{id}/approve` |
 | Integrations, their endpoints and event sets (`/v1/integrations`) | No, `403` | No, `403`; integrations describe the whole appliance, so a tenant or resource-scoped PAT can neither read nor change them, and none can be given a tenant owner |

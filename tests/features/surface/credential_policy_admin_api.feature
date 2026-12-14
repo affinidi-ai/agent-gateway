@@ -136,6 +136,12 @@ Feature: Credential rules when saving through the admin API
     Then the admin API response status is 200
     And the surface routing settings name the gateway's own https address as its base URL
 
+  Scenario: The surface routing settings say when the gateway has no MCP issuer
+    Given the operator can use the admin API and no surface is configured for route "/example"
+    When the operator reads the surface routing settings
+    Then the admin API response status is 200
+    And the surface routing settings name no MCP issuer
+
   Scenario: An authorization code provider cannot be created with a callback URL
     Given the operator can use the admin API and no surface is configured for route "/example"
     And the appliance holds the secret "provider-id-secret"

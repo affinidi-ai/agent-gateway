@@ -26,6 +26,8 @@ import {
 } from './elements/policy/status';
 import { apiKeyReferenceCanvasReason, type ApiKeyStatuses } from './elements/identity/apiKeyStatus';
 import { missingAuthorityCanvasReason } from './elements/missingAuthority';
+import { gatewayTokensCanvasReason } from './elements/gateway-tokens/canvasReason';
+import type { TokenSources } from './elements/gateway-tokens/useTokenSources';
 import type { AuthorityDids } from './elements/_shared/authorityReference';
 import { useOptionalSurfaceMeta } from './SurfaceMetaContext';
 
@@ -294,19 +296,27 @@ export interface SurfaceCanvasProps {
 }
 
 /**
- * Short reason for a node whose stored reference the gateway refuses: an Identity's blocking API
- * key, or a Trust Check or Trust Recorder entry whose Authority was deleted. The node is drawn
- * unconfigured while it has one.
+ * Short reason for a node the gateway refuses to serve as stored: an Identity's blocking API
+ * key, a Trust Check or Trust Recorder entry whose Authority was deleted, or Gateway Tokens on a
+ * gateway with no MCP issuer. The node is drawn unconfigured while it has one.
  */
 function storedReferenceReason(
   node: CanvasNode,
   apiKeyStatuses: ApiKeyStatuses | undefined,
-  authorityDids: AuthorityDids
+  authorityDids: AuthorityDids,
+  tokens: GatewayTokensView = {}
 ): string | null {
   return (
     apiKeyReferenceCanvasReason(node, apiKeyStatuses) ??
-    missingAuthorityCanvasReason(node, authorityDids)
+    missingAuthorityCanvasReason(node, authorityDids) ??
+    gatewayTokensCanvasReason(node, undefined, tokens.sources, tokens.alias)
   );
+}
+
+/** What the Gateway Tokens reason reads: who can get a token, and the variant on view. */
+interface GatewayTokensView {
+  sources?: TokenSources;
+  alias?: string;
 }
 
 /**
@@ -1001,6 +1011,16 @@ const SurfaceCanvas: React.FC<SurfaceCanvasProps> = ({
   useEffect(() => {
     authorityDidsRef.current = authorityDids;
   }, [authorityDids]);
+  const tokenSources = surfaceMeta?.tokenSources;
+  const activeVariantAlias = surfaceMeta?.activeVariantAlias;
+  const gatewayTokens = useMemo<GatewayTokensView>(
+    () => ({ sources: tokenSources, alias: activeVariantAlias }),
+    [tokenSources, activeVariantAlias]
+  );
+  const gatewayTokensRef = useRef<GatewayTokensView>({});
+  useEffect(() => {
+    gatewayTokensRef.current = gatewayTokens;
+  }, [gatewayTokens]);
   const lastSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
   // Captured on every rebuild so the surfaceSize-prop effect (driven by
   // undo/redo, where the parent reverts state.surfaceSize) can re-apply
@@ -3342,7 +3362,12 @@ const SurfaceCanvas: React.FC<SurfaceCanvasProps> = ({
             surfacePolicyIdsRef.current
           ) ||
           (!!cn &&
-            storedReferenceReason(cn, apiKeyStatusesRef.current, authorityDidsRef.current) !== null)
+            storedReferenceReason(
+              cn,
+              apiKeyStatusesRef.current,
+              authorityDidsRef.current,
+              gatewayTokensRef.current
+            ) !== null)
         );
       })
       .each(function (d) {
@@ -3544,7 +3569,12 @@ const SurfaceCanvas: React.FC<SurfaceCanvasProps> = ({
             surfacePolicyIdsRef.current
           ) ||
           (!!cn &&
-            storedReferenceReason(cn, apiKeyStatusesRef.current, authorityDidsRef.current) !== null)
+            storedReferenceReason(
+              cn,
+              apiKeyStatusesRef.current,
+              authorityDidsRef.current,
+              gatewayTokensRef.current
+            ) !== null)
         );
       })
       .append('text')
@@ -3558,7 +3588,12 @@ const SurfaceCanvas: React.FC<SurfaceCanvasProps> = ({
         const cn = nodes.find(n => n.id === d.id);
         const reason = cn
           ? getIncompleteReason(d.type, cn.config, surfacePolicyIdsRef.current, cn) ||
-            storedReferenceReason(cn, apiKeyStatusesRef.current, authorityDidsRef.current)
+            storedReferenceReason(
+              cn,
+              apiKeyStatusesRef.current,
+              authorityDidsRef.current,
+              gatewayTokensRef.current
+            )
           : null;
         if (!reason) return '';
         return reason.length > 38 ? reason.substring(0, 36) + '…' : reason;
@@ -4560,7 +4595,8 @@ const SurfaceCanvas: React.FC<SurfaceCanvasProps> = ({
       const ring = nodeG.select('.unconfigured-ring');
       const hasFeatureError = updateFeatureErrorIds.has(n.id);
       const policyMissing = policyDefinitionMissing(n, surfacePolicyIds);
-      const referenceRefused = storedReferenceReason(n, apiKeyStatuses, authorityDids) !== null;
+      const referenceRefused =
+        storedReferenceReason(n, apiKeyStatuses, authorityDids, gatewayTokens) !== null;
       const wantRing =
         (!n.configured || hasFeatureError || policyMissing || referenceRefused) &&
         n.type !== 'surface';
@@ -4629,7 +4665,7 @@ const SurfaceCanvas: React.FC<SurfaceCanvasProps> = ({
         n.type === 'surface'
           ? null
           : getIncompleteReason(n.type, n.config, surfacePolicyIds, n) ||
-            storedReferenceReason(n, apiKeyStatuses, authorityDids);
+            storedReferenceReason(n, apiKeyStatuses, authorityDids, gatewayTokens);
       if (!reason) {
         if (!reasonEl.empty()) reasonEl.remove();
       } else {
@@ -4649,7 +4685,16 @@ const SurfaceCanvas: React.FC<SurfaceCanvasProps> = ({
         }
       }
     });
-  }, [nodes, surfaceName, protocol, routingReady, surfacePolicyIds, apiKeyStatuses, authorityDids]);
+  }, [
+    nodes,
+    surfaceName,
+    protocol,
+    routingReady,
+    surfacePolicyIds,
+    apiKeyStatuses,
+    authorityDids,
+    gatewayTokens,
+  ]);
 
   // ─── Single-selection highlight ─────────────────────────────────────
   // Mirror `selectedNodeId` onto a `.node-single-selected` class so the

@@ -2241,6 +2241,25 @@ pub async fn run_axum_proxy(
                 }
             }
         };
+        // Workload issuers, whose Workload Authorization Grants the MCP issuer
+        // accepts, stored beside the STS clients.
+        let workload_issuer_store: Option<Arc<dyn crate::sts::workload_issuers::WorkloadIssuerStorage>> = {
+            let path = PathBuf::from(
+                &bootstrap_config
+                    .storage_paths
+                    .authorities,
+            )
+            .parent()
+            .map(|p| p.join("sts_workload_issuers"))
+            .unwrap_or_else(|| PathBuf::from("_storage/sts_workload_issuers"));
+            match crate::sts::workload_issuers::FileSystemWorkloadIssuerStore::new(path).await {
+                Ok(store) => Some(Arc::new(store)),
+                Err(e) => {
+                    error!("Failed to initialize the workload issuer store: {}", e);
+                    None
+                }
+            }
+        };
         if let (Some(sts_clients), Some(authorities)) = (sts_client_store.as_deref(), authority_store.as_deref())
             && !crate::server::mode::is_standby()
         {
@@ -3841,6 +3860,7 @@ pub async fn run_axum_proxy(
                 sts_client_store
                     .clone()
                     .map(|clients| clients as Arc<dyn crate::sts::store::StsClientStorage>),
+                workload_issuer_store.clone(),
             )) as Arc<dyn crate::sts::token_origin::StsTokenOrigins>),
         )
         .await?;
@@ -4014,6 +4034,7 @@ pub async fn run_axum_proxy(
             }),
             metrics_store.clone(),
             sts_client_store,
+            workload_issuer_store,
             mcp_replay,
             vta_connection_store,
             terms_manager.clone(),

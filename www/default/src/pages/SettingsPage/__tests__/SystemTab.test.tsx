@@ -32,6 +32,7 @@ describe('SystemTab feature flags', () => {
     'agent_pay_delegation',
     'policy_input_capture',
     'published_credential_contexts',
+    'workload_authorization_grants',
   ])('names the %s switch after its flag', flag => {
     renderTab();
 

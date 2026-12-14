@@ -2,7 +2,6 @@ import React, { useEffect, useState } from 'react';
 import { Form } from 'react-bootstrap';
 import { apiClient } from '../../../../api';
 import AddResourceLink from '../../../shared/AddResourceLink';
-import { useApp } from '../../../../context/AppContext';
 import InfoBanner from '../../../shared/InfoBanner';
 import type { ConfigPanelProps } from '../types';
 import { CertificateKind } from '../../../../types';
@@ -685,8 +684,32 @@ const IdentityPanel: React.FC<ConfigPanelProps> = ({
           <Form.Text className="d-block text-muted mb-2" style={{ fontSize: '11px' }}>
             {isTransitPointIdentity
               ? 'Requires JWT Bearer caller authentication on this Transit Point.'
-              : 'Requires JWT Bearer caller authentication on this surface.'}
+              : isInbound
+                ? 'Requires JWT Bearer caller authentication, or Gateway Tokens (STS/WAG), on this surface.'
+                : 'Requires JWT Bearer caller authentication on this surface.'}
           </Form.Text>
+          {isInbound && allNodes?.some(candidate => candidate.type === 'gateway-tokens') && (
+            <div
+              className="alert alert-info py-2 px-3 mb-2 small d-flex align-items-center gap-2"
+              data-testid="identity-panel-gateway-tokens-claim-hint"
+            >
+              <span className="flex-grow-1">
+                Gateway Tokens verify this surface&apos;s callers. Their tokens name the caller in{' '}
+                <code>sub</code>: one value per WAG agent, or the user an STS client acts for, so
+                each gets a DID of its own.
+              </span>
+              {config.claim !== 'sub' && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-outline-primary text-nowrap"
+                  data-testid="identity-panel-gateway-tokens-use-sub-button"
+                  onClick={() => updateField('claim', 'sub')}
+                >
+                  Use sub
+                </button>
+              )}
+            </div>
+          )}
           <label className="d-flex align-items-center gap-1">
             Namespace Claims
             <FieldHelp

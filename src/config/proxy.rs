@@ -1025,22 +1025,29 @@ fn validate_method_selection(
 }
 
 /// `from_jwt_claim` derives a DID from the caller's verified JWT. On the
-/// inbound slot it needs a `jwt_bearer` method to read, and callers of the
-/// other methods get no identity; on the protected or external slot every
-/// caller must authenticate with a JWT. A Transit Point's own `from_jwt_claim`
+/// inbound slot it needs a `jwt_bearer` method to read, or the resource token
+/// of `mcp_http.authorization`, and callers of the other methods get no
+/// identity; on the protected or external slot every caller must authenticate
+/// with a `jwt_bearer` method. A Transit Point's own `from_jwt_claim`
 /// reads its own caller's JWT instead, and is held to the Transit Point's
 /// `source_auth` when the surface is saved.
 fn validate_jwt_claim_identity(surface: &crate::config::agent_surface::AgentSurface) -> anyhow::Result<()> {
     use crate::source_auth::{ManagedIdentityConfig, SourceAuthConfig};
 
     let methods = surface.source_auth_methods();
+    let takes_resource_tokens = surface
+        .mcp_http
+        .as_ref()
+        .is_some_and(|http| http.authorization.is_some());
     if matches!(surface.inbound_identity(), Some(ManagedIdentityConfig::FromJwtClaim { .. }))
+        && !takes_resource_tokens
         && !methods
             .iter()
             .any(|method| matches!(method, SourceAuthConfig::JwtBearer(_)))
     {
         anyhow::bail!(
-            "Channel '{}': inbound from_jwt_claim identity needs a jwt_bearer source authentication method",
+            "Channel '{}': inbound from_jwt_claim identity needs a jwt_bearer source authentication method \
+             or mcp_http.authorization",
             surface.name
         );
     }
@@ -1511,6 +1518,35 @@ mod tests {
     }
 
     #[test]
+    fn inbound_from_jwt_claim_identity_reads_the_resource_token_of_mcp_http_authorization() {
+        let surface = surface_with_caller_auth(
+            serde_json::json!([]),
+            serde_json::json!({
+                "identity_slots": {"inbound": {"type": "from_jwt_claim", "claim": "sub"}},
+                "mcp_http": {"authorization": {"resource": "https://gateway.example/multi", "scopes": []}}
+            }),
+        );
+        validate_source_auth_config(&surface, None).expect("a resource token is a verified JWT to read");
+    }
+
+    #[test]
+    fn a_protected_from_jwt_claim_identity_still_needs_jwt_bearer_caller_authentication() {
+        let surface = surface_with_caller_auth(
+            serde_json::json!([]),
+            serde_json::json!({
+                "identity_slots": {"protected": {"type": "from_jwt_claim", "claim": "sub"}},
+                "mcp_http": {"authorization": {"resource": "https://gateway.example/multi", "scopes": []}}
+            }),
+        );
+        assert_eq!(
+            validate_source_auth_config(&surface, None)
+                .unwrap_err()
+                .to_string(),
+            "Channel 'multi': from_jwt_claim identity requires jwt_bearer as the only source authentication method"
+        );
+    }
+
+    #[test]
     fn inbound_from_jwt_claim_identity_needs_a_jwt_bearer_method_to_read() {
         let inbound = serde_json::json!({"identity_slots": {"inbound": {"type": "from_jwt_claim"}}});
         for methods in
@@ -1525,7 +1561,8 @@ mod tests {
                 validate_source_auth_config(&surface, None)
                     .unwrap_err()
                     .to_string(),
-                "Channel 'multi': inbound from_jwt_claim identity needs a jwt_bearer source authentication method",
+                "Channel 'multi': inbound from_jwt_claim identity needs a jwt_bearer source authentication method \
+                 or mcp_http.authorization",
                 "{methods}"
             );
         }

@@ -333,6 +333,7 @@ pub async fn create_identity_api_router(
     payments_ledger_router: Router,
     metric_store: Option<Arc<MetricsStore>>,
     sts_client_store: Option<std::sync::Arc<dyn crate::sts::store::StsClientStorage>>,
+    workload_issuer_store: Option<std::sync::Arc<dyn crate::sts::workload_issuers::WorkloadIssuerStorage>>,
     mcp_replay: Option<std::sync::Arc<crate::sts::replay::McpReplay>>,
     vta_connection_store: Option<std::sync::Arc<dyn crate::vta::connections::VtaConnectionStorage>>,
     terms_manager: Arc<crate::terms::TermsManager>,
@@ -1247,6 +1248,19 @@ pub async fn create_identity_api_router(
     {
         info!("STS client management routes registered");
         crate::sts::admin::create_sts_client_router(store, secrets_store.clone(), resource_owners.clone())
+            .layer(middleware::from_fn(crate::auth_manager::middleware::extract_user_id))
+            .layer(Extension(sess_mgr.clone()))
+            .layer(Extension(storage.clone()))
+            .layer(Extension(rbac_config.clone()))
+    } else {
+        Router::new()
+    };
+
+    // Workload issuer admin routes — administrator-gated.
+    let workload_issuer_admin_router = if let (Some(store), Some(storage), Some(sess_mgr)) =
+        (workload_issuer_store.clone(), passkey_storage_for_manager.as_ref(), session_manager_for_manager.as_ref())
+    {
+        crate::sts::workload_issuer_admin::create_workload_issuer_router(store, resource_owners.clone())
             .layer(middleware::from_fn(crate::auth_manager::middleware::extract_user_id))
             .layer(Extension(sess_mgr.clone()))
             .layer(Extension(storage.clone()))
@@ -3027,6 +3041,7 @@ pub async fn create_identity_api_router(
         sts_gateway_policy_manager,
         sts_trust_registry_listener_manager,
         resource_owners.clone(),
+        workload_issuer_store,
         crate::sts::handlers::StsConfig {
             // Advertise absolute RFC 8414 discovery URLs under the gateway's
             // configured public origin (inbound `external_urls`) rather than the
@@ -3102,6 +3117,7 @@ pub async fn create_identity_api_router(
         .merge(rbac_identity_router)
         .merge(oidc_provider_router)
         .merge(sts_admin_router)
+        .merge(workload_issuer_admin_router)
         .merge(vta_connection_admin_router)
         .merge(identity_router)
         .merge(sts_router)

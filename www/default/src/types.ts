@@ -813,6 +813,11 @@ export interface FeatureFlags {
    *  schema.affinidi.io instead of the earlier context. Default off (treated as `false` when
    *  undefined); gateways on earlier releases cannot verify credentials issued while it is on. */
   published_credential_contexts?: boolean;
+  /** Turn Workload Authorization Grants on: the Credentials page's Workload Issuers tab and
+   *  its editor, and the gateway's acceptance of grants at the MCP issuer. Default off
+   *  (treated as `false` when undefined); while off the gateway refuses grants and the
+   *  tokens already issued for them, and the workload issuer API keeps working. */
+  workload_authorization_grants?: boolean;
   /** Whether Terms enforcement and management are enabled by the appliance. */
   terms?: boolean;
 }
