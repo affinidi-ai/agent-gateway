@@ -221,6 +221,11 @@ pub async fn create_a2a_proxy<S: A2aProxyStore>(
     Ok(Json(proxy))
 }
 
+/// Held by an A2A proxy update from the read of the stored proxy to its write, so the
+/// `secrets.view` check compares the request with the backend it replaces: an update that keeps
+/// the secret and base URL cannot write back a backend another update has changed meanwhile.
+static A2A_PROXY_UPDATES: std::sync::LazyLock<tokio::sync::Mutex<()>> = std::sync::LazyLock::new(Default::default);
+
 pub async fn update_a2a_proxy<S: A2aProxyStore>(
     Extension(store): Extension<Arc<S>>,
     Extension(secrets_store): Extension<Option<Arc<dyn SecretsStore>>>,
@@ -230,6 +235,7 @@ pub async fn update_a2a_proxy<S: A2aProxyStore>(
     editor: ProxyEditor,
     Json(request): Json<UpdateA2aProxyRequest>,
 ) -> Result<Json<A2aProxy>, (StatusCode, String)> {
+    let _updating = A2A_PROXY_UPDATES.lock().await;
     let mut proxy = store
         .get(&id)
         .await
@@ -703,6 +709,141 @@ mod tests {
                 "{mode:?}"
             );
         }
+    }
+
+    /// Lets the first read of a proxy go on only when the test says so, so another update can run
+    /// between that read and the write that follows it.
+    struct ReadPausingStore {
+        inner: Arc<FileSystemA2aProxyStore>,
+        pause: tokio::sync::Mutex<Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl A2aProxyStore for ReadPausingStore {
+        async fn create(
+            &self,
+            proxy: &A2aProxy,
+        ) -> anyhow::Result<()> {
+            self.inner.create(proxy).await
+        }
+
+        async fn get(
+            &self,
+            id: &str,
+        ) -> anyhow::Result<Option<A2aProxy>> {
+            let read = self.inner.get(id).await;
+            let pause = self.pause.lock().await.take();
+            if let Some((has_read, go_on)) = pause {
+                let _ = has_read.send(());
+                let _ = go_on.await;
+            }
+            read
+        }
+
+        async fn list_all(&self) -> anyhow::Result<Vec<A2aProxy>> {
+            self.inner.list_all().await
+        }
+
+        async fn delete(
+            &self,
+            id: &str,
+        ) -> anyhow::Result<()> {
+            self.inner.delete(id).await
+        }
+
+        async fn update(
+            &self,
+            proxy: &A2aProxy,
+        ) -> anyhow::Result<()> {
+            self.inner.update(proxy).await
+        }
+    }
+
+    async fn update_in(
+        store: &Arc<ReadPausingStore>,
+        editor: ProxyEditor,
+        id: &str,
+        update: serde_json::Value,
+    ) -> Result<Json<A2aProxy>, (StatusCode, String)> {
+        let request: UpdateA2aProxyRequest = serde_json::from_value(update).expect("request");
+        update_a2a_proxy(
+            Extension(store.clone()),
+            Extension(direct_line_secrets()),
+            Path(id.to_string()),
+            None,
+            None,
+            editor,
+            Json(request),
+        )
+        .await
+    }
+
+    /// A poweruser's rename keeps the secret and base URL it read. An administrator who moves the
+    /// secret meanwhile is not undone by the rename's write: the updates run one after the other.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_save_that_keeps_the_secret_does_not_undo_a_move_made_while_it_ran() {
+        let (_dir, inner) = appliance_store().await;
+        let Json(created) = create_as(&inner, ProxyEditor::signed_in_as(UserRole::Administrator).await)
+            .await
+            .expect("created");
+        let id = created.id;
+        let (has_read, rename_has_read) = tokio::sync::oneshot::channel();
+        let (go_on, rename_goes_on) = tokio::sync::oneshot::channel();
+        let store = Arc::new(ReadPausingStore {
+            inner: inner.clone(),
+            pause: tokio::sync::Mutex::new(Some((has_read, rename_goes_on))),
+        });
+        let poweruser = ProxyEditor::signed_in_as(UserRole::PowerUser).await;
+        let administrator = ProxyEditor::signed_in_as(UserRole::Administrator).await;
+        let read_backend = serde_json::to_value(&created.backend).expect("backend");
+        let regional = "https://europe.directline.botframework.com/v3/directline";
+
+        let renaming = tokio::spawn({
+            let (store, id) = (store.clone(), id.clone());
+            async move {
+                update_in(&store, poweruser, &id, serde_json::json!({"name": "renamed", "backend": read_backend})).await
+            }
+        });
+        rename_has_read
+            .await
+            .expect("the rename has read the proxy");
+        let moving = tokio::spawn({
+            let (store, id) = (store.clone(), id.clone());
+            async move {
+                update_in(
+                    &store,
+                    administrator,
+                    &id,
+                    serde_json::json!({"backend": {"kind": "copilot_direct_line", "secret_id": "appliance-direct-line", "base_url": regional}}),
+                )
+                .await
+            }
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(200);
+        while !moving.is_finished() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        go_on
+            .send(())
+            .expect("the rename goes on");
+
+        let Json(renamed) = renaming
+            .await
+            .unwrap()
+            .expect("the rename is saved");
+        assert_eq!(renamed.backend, created.backend);
+        let Json(moved) = moving
+            .await
+            .unwrap()
+            .expect("the move is saved");
+        assert_eq!(moved.name, "renamed", "the move reads the proxy after the rename");
+        let stored = inner
+            .get(&id)
+            .await
+            .expect("get")
+            .expect("stored");
+        assert_eq!(stored.name, "renamed");
+        assert_eq!(stored.backend, backend_with("appliance-direct-line", regional), "the move stands");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

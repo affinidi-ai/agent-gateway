@@ -1320,17 +1320,7 @@ async fn persist_tenant_id(
                 .a2a_proxy_store
                 .as_ref()
                 .ok_or_else(|| unavailable(kind))?;
-            let mut resource = store
-                .get(id)
-                .await
-                .map_err(internal)?
-                .ok_or_else(|| missing(kind, id))?;
-            resource.tenant_id = tenant_id;
-            resource.updated_at = chrono::Utc::now();
-            store
-                .update(&resource)
-                .await
-                .map_err(internal)?;
+            move_a2a_proxy(store, id, tenant_id).await?;
         }
         ResourceKind::CredentialProviders => {
             let store = state
@@ -1595,6 +1585,30 @@ fn refuse_provided_mediator(mediator: &crate::mediators::types::Mediator) -> Res
     Ok(())
 }
 
+/// Give the A2A proxy `id` to `tenant_id`. A proxy whose stored settings no longer pass its checks,
+/// such as one stored with a base URL off the Direct Line hosts, is refused with `400`, as an edit
+/// of it is, until an administrator corrects it.
+async fn move_a2a_proxy(
+    store: &crate::a2a_proxies::FileSystemA2aProxyStore,
+    id: &str,
+    tenant_id: Option<String>,
+) -> Result<(), OwnershipApiError> {
+    let mut resource = store
+        .get(id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| missing(ResourceKind::A2aProxies, id))?;
+    resource.tenant_id = tenant_id;
+    resource.updated_at = chrono::Utc::now();
+    resource
+        .validate()
+        .map_err(OwnershipApiError::BadRequest)?;
+    store
+        .update(&resource)
+        .await
+        .map_err(internal)
+}
+
 fn unavailable(kind: ResourceKind) -> OwnershipApiError {
     OwnershipApiError::Internal(format!("{} store is not configured", kind))
 }
@@ -1615,6 +1629,43 @@ mod tests {
     use super::*;
     use regex::Regex;
     use std::sync::Arc;
+
+    /// A proxy stored with a base URL off the Direct Line hosts, as one saved before that rule could
+    /// be, is not moved to another tenant: the move answers `400`, not `500`, and nothing changes.
+    #[tokio::test]
+    async fn moving_an_a2a_proxy_stored_off_the_direct_line_hosts_is_a_bad_request() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stored = serde_json::json!({
+            "id": "proxy-1", "name": "worker",
+            "backend": {
+                "kind": "copilot_direct_line", "secret_id": "direct-line-secret",
+                "base_url": "https://directline.invalid/v3/directline"
+            },
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"
+        });
+        std::fs::write(
+            dir.path()
+                .join("proxy-1.json"),
+            stored.to_string(),
+        )
+        .expect("stored proxy");
+        let store = crate::a2a_proxies::FileSystemA2aProxyStore::new(dir.path().to_path_buf())
+            .await
+            .expect("store");
+
+        let refused = move_a2a_proxy(&store, "proxy-1", Some("tenant-a".to_string())).await;
+
+        assert!(
+            matches!(&refused, Err(OwnershipApiError::BadRequest(message)) if message.contains("Direct Line")),
+            "{refused:?}"
+        );
+        let kept = store
+            .get("proxy-1")
+            .await
+            .expect("get")
+            .expect("still stored");
+        assert_eq!(kept.tenant_id, None);
+    }
 
     fn edge(
         source_tenant: Option<&str>,

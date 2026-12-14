@@ -90,14 +90,14 @@ fn prepare_request_dialling(
     // A proxy stored with a base URL off the Direct Line hosts, as one saved before the host rule
     // could be, is refused here, before the request is charged. Dispatch checks it again.
     let A2aProxyBackend::CopilotDirectLine(backend) = &proxy.backend;
-    if !allow_local && !backend.sends_to_direct_line() {
+    if !may_be_sent_its_secret(backend, allow_local) {
         warn!(
             channel = channel_name,
             proxy_id = %proxy.id,
             proxy_name = %proxy.name,
-            "A2A proxy base URL is not on a Direct Line service host; the request is refused"
+            "{OFF_THE_DIRECT_LINE_HOSTS}; the request is refused"
         );
-        return Err(Box::new(jsonrpc_error(request_id, JSONRPC_TARGET_UNAVAILABLE, NOT_A_DIRECT_LINE_HOST)));
+        return Err(Box::new(jsonrpc_error(request_id, JSONRPC_TARGET_UNAVAILABLE, TARGET_UNAVAILABLE)));
     }
 
     let method = request
@@ -220,7 +220,23 @@ pub async fn send_prepared(
     }
 }
 
-const NOT_A_DIRECT_LINE_HOST: &str = "A2A proxy target is not a Direct Line service host";
+/// What a caller is told when a proxy's base URL may not be sent its secret. The reason, which says
+/// what the Target is and how it is set up, goes only to the log ([`OFF_THE_DIRECT_LINE_HOSTS`]).
+const TARGET_UNAVAILABLE: &str = "A2A proxy target is unavailable";
+
+/// Why a proxy's base URL may not be sent its secret, for the log.
+const OFF_THE_DIRECT_LINE_HOSTS: &str = "A2A proxy base URL is not an https URL on a Direct Line service host";
+
+/// Whether `backend` may be sent its secret: its base URL is an `https` URL on a Direct Line service
+/// host or, with the local dial switch on ([`allow_local_a2a_dial`]), names a local host, a loopback
+/// or private address or a `localhost` name, as a development stand-in does. The switch lets no
+/// other host through.
+fn may_be_sent_its_secret(
+    backend: &CopilotDirectLineBackend,
+    allow_local: bool,
+) -> bool {
+    backend.sends_to_direct_line() || (allow_local && crate::url_validation::is_local_url(backend.base_url.trim()))
+}
 
 #[derive(Debug)]
 enum A2aProxyRuntimeError {
@@ -233,7 +249,9 @@ enum A2aProxyRuntimeError {
 /// (case-insensitive), the A2A-proxy dial may target a loopback / private
 /// `base_url` so BDD and local development can point at a mock Direct Line
 /// server. Cloud-metadata endpoints stay blocked and redirects are still
-/// re-validated even when the hatch is on. Default off; never set in production.
+/// re-validated even when the hatch is on. A public host off the Direct Line
+/// service stays refused, and a save still needs a Direct Line service host.
+/// Default off; never set in production.
 fn allow_local_a2a_dial() -> bool {
     let value = std::env::var("AG_ALLOW_LOCAL_A2A_PROXY").ok();
     #[cfg(test)]
@@ -367,14 +385,14 @@ async fn send_via_direct_line(
     tenancy: SurfaceTenancy<'_>,
     allow_local: bool,
 ) -> Result<Vec<String>, A2aProxyRuntimeError> {
-    if !allow_local && !backend.sends_to_direct_line() {
+    if !may_be_sent_its_secret(backend, allow_local) {
         warn!(
             channel = channel_name,
             proxy_id = %proxy.id,
             proxy_name = %proxy.name,
-            "A2A proxy base URL is not on a Direct Line service host; its secret is not sent"
+            "{OFF_THE_DIRECT_LINE_HOSTS}; its secret is not sent"
         );
-        return Err(A2aProxyRuntimeError::TargetUnavailable(NOT_A_DIRECT_LINE_HOST.to_string()));
+        return Err(A2aProxyRuntimeError::TargetUnavailable(TARGET_UNAVAILABLE.to_string()));
     }
     let credential =
         resolve_direct_line_credential(proxy, backend, secrets_store, channel_name, caller, tenancy, allow_local)
@@ -1007,40 +1025,50 @@ mod tests {
                 "direct-line-value",
             )]));
 
-        let refused = send_via_direct_line(
-            &proxy,
-            &backend,
-            "hello",
-            Some(&secrets),
-            "alpha",
-            CallerAssertion::Authenticated,
-            NO_TENANT,
-            false,
-        )
-        .await;
+        for allow_local in [false, true] {
+            let refused = send_via_direct_line(
+                &proxy,
+                &backend,
+                "hello",
+                Some(&secrets),
+                "alpha",
+                CallerAssertion::Authenticated,
+                NO_TENANT,
+                allow_local,
+            )
+            .await;
 
-        assert!(
-            matches!(&refused, Err(A2aProxyRuntimeError::TargetUnavailable(message)) if message == NOT_A_DIRECT_LINE_HOST),
-            "{refused:?}"
-        );
+            assert!(
+                matches!(&refused, Err(A2aProxyRuntimeError::TargetUnavailable(message)) if message == TARGET_UNAVAILABLE),
+                "local dial switch {allow_local}: {refused:?}"
+            );
+        }
     }
 
-    /// The host rule is checked when the request is prepared, which both the direct and the Fabric
-    /// paths do before they charge it, and not only when it is sent.
-    #[tokio::test]
-    async fn a_request_through_a_proxy_off_the_direct_line_hosts_is_refused_before_it_is_charged() {
+    fn proxy_at(base_url: &str) -> A2aProxy {
         let (mut proxy, mut backend) = direct_line_proxy();
-        backend.base_url = "https://directline.invalid/v3/directline".to_string();
+        backend.base_url = base_url.to_string();
         proxy.backend = A2aProxyBackend::CopilotDirectLine(backend);
-        let body = serde_json::json!({
+        proxy
+    }
+
+    fn message_send_body() -> String {
+        serde_json::json!({
             "jsonrpc": "2.0", "id": 7, "method": "message/send",
             "params": { "message": { "parts": [{ "kind": "text", "text": "hello" }] } }
         })
-        .to_string();
+        .to_string()
+    }
 
-        let refused = prepare_request_dialling(&proxy, body.as_bytes(), "alpha", false)
+    /// The host rule is checked when the request is prepared, which both the direct and the Fabric
+    /// paths do before they charge it, and not only when it is sent. The caller is told only that
+    /// the Target is unavailable, not what it is or why.
+    #[tokio::test]
+    async fn a_request_through_a_proxy_off_the_direct_line_hosts_is_refused_when_it_is_prepared() {
+        let proxy = proxy_at("https://directline.invalid/v3/directline");
+
+        let refused = prepare_request_dialling(&proxy, message_send_body().as_bytes(), "alpha", false)
             .expect_err("a proxy off the Direct Line hosts is refused when the request is prepared");
-        let allowed_locally = prepare_request_dialling(&proxy, body.as_bytes(), "alpha", true);
 
         let refused = axum::body::to_bytes(refused.into_body(), usize::MAX)
             .await
@@ -1048,8 +1076,41 @@ mod tests {
         let refused: Value = serde_json::from_slice(&refused).unwrap();
         assert_eq!(refused["id"], 7);
         assert_eq!(refused["error"]["code"], JSONRPC_TARGET_UNAVAILABLE);
-        assert_eq!(refused["error"]["message"], NOT_A_DIRECT_LINE_HOST);
-        assert!(allowed_locally.is_ok(), "the local dial switch lifts the host rule");
+        assert_eq!(refused["error"]["message"], TARGET_UNAVAILABLE);
+        assert!(
+            !refused
+                .to_string()
+                .contains("Direct Line"),
+            "{refused}"
+        );
+    }
+
+    /// The local dial switch lets a proxy reach a local stand-in, and no other host off the Direct
+    /// Line service.
+    #[test]
+    fn the_local_dial_switch_admits_only_local_hosts_off_the_direct_line_service() {
+        let body = message_send_body();
+        for base_url in [
+            "http://127.0.0.1:9/v3/directline",
+            "http://localhost:9/v3/directline",
+            "http://10.1.2.3/v3/directline",
+            "http://[::1]:9/v3/directline",
+        ] {
+            let proxy = proxy_at(base_url);
+            assert!(prepare_request_dialling(&proxy, body.as_bytes(), "alpha", true).is_ok(), "{base_url}");
+            assert!(prepare_request_dialling(&proxy, body.as_bytes(), "alpha", false).is_err(), "{base_url}");
+        }
+        for base_url in [
+            "https://directline.invalid/v3/directline",
+            "https://example.com/v3/directline",
+            "http://203.0.113.7/v3/directline",
+            "https://directline.botframework.com.example.com/v3/directline",
+        ] {
+            let proxy = proxy_at(base_url);
+            assert!(prepare_request_dialling(&proxy, body.as_bytes(), "alpha", true).is_err(), "{base_url}");
+        }
+        let proxy = proxy_at("https://europe.directline.botframework.com/v3/directline");
+        assert!(prepare_request_dialling(&proxy, body.as_bytes(), "alpha", false).is_ok());
     }
 
     async fn credential_for(
