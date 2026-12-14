@@ -1,3 +1,4 @@
+pub mod a2a_proxy_save;
 pub mod agent_card_preview;
 pub mod agent_did;
 pub mod authority_dependencies;

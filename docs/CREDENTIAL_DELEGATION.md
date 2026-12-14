@@ -1954,7 +1954,9 @@ appliance-wide A2A Proxy that an operator published stays usable by tenant surfa
 modes, with its appliance-wide secret, as a shared bot: a tenant can neither change where it
 sends the secret nor read it. A tenant reassignment that would give a tenant proxy an
 appliance-wide Direct Line secret answers `409`, whether the proxy moves into a tenant or its
-secret becomes appliance-wide.
+secret becomes appliance-wide. Choosing the secret or the `base_url` of a proxy also needs
+`secrets.view`, and the `base_url` must be on a Direct Line service host; see
+[`RBAC.md`](RBAC.md#secrets-in-a2a-proxies).
 
 A refused Target authentication follows the usual `500 target_auth_misconfigured` (or
 `fallback`), and a `target_auth_failed` record in the VP Audit Log names the cause. A refused legacy binding records

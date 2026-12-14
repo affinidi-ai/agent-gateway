@@ -60,6 +60,10 @@ pub struct SurfaceConfigBuilder {
     pub target_base_path: Option<String>,
     pub mcp_proxy_target: Option<McpProxyTargetFixture>,
     pub a2a_proxy_target: Option<A2aProxyTargetFixture>,
+    /// The gateway runs without `AG_ALLOW_LOCAL_A2A_PROXY`, so the A2A proxy's loopback Target
+    /// service is a host outside the Direct Line service, as a proxy stored before the host rule
+    /// can be.
+    pub a2a_proxy_without_local_dial: bool,
     pub custom_metadata: Option<SurfaceCustomMetadataConfig>,
     pub credential_delegation: Option<SurfaceCredentialDelegationConfig>,
     pub oauth_provider_base_url: Option<String>,
@@ -360,6 +364,7 @@ impl Default for SurfaceConfigBuilder {
             target_base_path: None,
             mcp_proxy_target: None,
             a2a_proxy_target: None,
+            a2a_proxy_without_local_dial: false,
             protected_resource: None,
             outbound_public_origin: false,
             outbound_client_certificates: None,

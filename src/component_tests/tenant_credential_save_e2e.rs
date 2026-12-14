@@ -1016,7 +1016,7 @@ async fn a_reassignment_that_would_give_a_tenant_a2a_proxy_an_appliance_wide_sec
     let proxy = |secret_id: &str, tenant: Option<&str>| {
         json!({
             "name": secret_id, "tenant_id": tenant,
-            "backend": {"kind": "copilot_direct_line", "secret_id": secret_id, "base_url": "https://203.0.113.7/v3/directline"}
+            "backend": {"kind": "copilot_direct_line", "secret_id": secret_id, "base_url": "https://directline.botframework.com/v3/directline"}
         })
     };
     let mut ids = Vec::new();
