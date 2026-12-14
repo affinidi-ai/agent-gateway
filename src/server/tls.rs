@@ -44,13 +44,12 @@ pub fn server_crypto_provider() -> CryptoProvider {
 }
 
 /// The rustls crypto provider for TLS the gateway originates: aws-lc-rs
-/// with X25519MLKEM768, ML-KEM-1024, then classical groups.
+/// with ML-KEM-1024, X25519MLKEM768, then classical groups.
 ///
-/// rustls sends a key share only for the first group, so the widely deployed
-/// hybrid goes first to avoid a HelloRetryRequest; a server that prefers
-/// ML-KEM-1024 still selects it from the supported groups.
+/// rustls sends a key share only for the first group, so a server without
+/// ML-KEM-1024 costs one HelloRetryRequest; gateway-to-gateway TLS gets ML-KEM-1024.
 pub fn client_crypto_provider() -> CryptoProvider {
-    provider_with_kx_groups([aws_lc_rs::kx_group::X25519MLKEM768, aws_lc_rs::kx_group::MLKEM1024])
+    provider_with_kx_groups([aws_lc_rs::kx_group::MLKEM1024, aws_lc_rs::kx_group::X25519MLKEM768])
 }
 
 /// Installs [`client_crypto_provider`] as the process-wide default, used by
@@ -261,12 +260,12 @@ mod tests {
     }
 
     #[test]
-    fn client_provider_offers_hybrid_first_then_mlkem1024_then_classical() {
+    fn client_provider_offers_mlkem1024_first_then_hybrid_then_classical() {
         assert_eq!(
             group_names(&client_crypto_provider()),
             vec![
-                NamedGroup::X25519MLKEM768,
                 NamedGroup::MLKEM1024,
+                NamedGroup::X25519MLKEM768,
                 NamedGroup::X25519,
                 NamedGroup::secp256r1,
                 NamedGroup::secp384r1,
@@ -282,11 +281,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn client_negotiates_the_hybrid_with_a_hybrid_server_without_a_hello_retry() {
+    async fn client_negotiates_the_hybrid_with_a_hybrid_server_after_a_hello_retry() {
         let server = provider_with(&[aws_lc_rs::kx_group::X25519MLKEM768, aws_lc_rs::kx_group::X25519]);
         let (group, kind) = negotiated_group(Arc::new(client_crypto_provider()), server).await;
         assert_eq!(group, NamedGroup::X25519MLKEM768);
-        assert_eq!(kind, HandshakeKind::Full);
+        assert_eq!(kind, HandshakeKind::FullWithHelloRetryRequest);
     }
 
     #[tokio::test]
@@ -316,10 +315,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gateway_client_and_server_negotiate_the_hybrid_without_a_hello_retry() {
+    async fn gateway_client_and_server_negotiate_mlkem1024_without_a_hello_retry() {
         let (group, kind) =
             negotiated_group(Arc::new(client_crypto_provider()), Arc::new(server_crypto_provider())).await;
-        assert_eq!(group, NamedGroup::X25519MLKEM768);
+        assert_eq!(group, NamedGroup::MLKEM1024);
         assert_eq!(kind, HandshakeKind::Full);
     }
 

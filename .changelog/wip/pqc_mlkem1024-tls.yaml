@@ -6,10 +6,10 @@ changes:
       title: Prefer ML-KEM-1024 key exchange on the gateway's TLS connections
       description: >-
         The gateway's TLS now runs on aws-lc-rs and offers ML-KEM-1024 and the hybrid
-        X25519MLKEM768 ahead of X25519, P-256 and P-384. Its listeners and Transit Point
-        listeners list ML-KEM-1024 first; outbound HTTPS and mTLS calls list X25519MLKEM768
-        first, so most servers answer without a HelloRetryRequest, while a server that prefers
-        ML-KEM-1024 still selects it. Peers without ML-KEM fall back to a classical group, so
+        X25519MLKEM768 ahead of X25519, P-256 and P-384. Its listeners, Transit Point
+        listeners and outbound HTTPS and mTLS calls list ML-KEM-1024 first, so gateways
+        connect to each other over ML-KEM-1024; a server without it costs one
+        HelloRetryRequest. Peers without ML-KEM fall back to a classical group, so
         existing peers keep connecting. Kafka, Pulsar, SMTP and the AWS SDK keep their own TLS
         providers and group orders.
   fixed: []
