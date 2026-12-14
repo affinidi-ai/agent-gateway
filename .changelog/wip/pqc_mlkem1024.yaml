@@ -41,3 +41,6 @@ changes:
       description: >-
         The notification for a gateway connection request awaiting approval was addressed to
         no real user, so no administrator saw it. It now goes to every approved administrator.
+  removed: []
+  security: []
+  breaking: []
