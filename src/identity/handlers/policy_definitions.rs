@@ -948,14 +948,18 @@ fn validate_global_assignment(
         )));
     }
     let mut engine = regorus::Engine::new();
-    if crate::policies::policy_definitions::check_rego_complexity(&def.policy).is_err()
-        || engine
-            .add_policy(format!("validate_{}_{}", plane, assignment.policy_id), def.policy.clone())
-            .is_err()
-    {
+    let refusal = crate::policies::policy_definitions::check_rego_complexity(&def.policy)
+        .err()
+        .or_else(|| {
+            engine
+                .add_policy(format!("validate_{}_{}", plane, assignment.policy_id), def.policy.clone())
+                .err()
+                .map(|_| "it does not compile".to_string())
+        });
+    if let Some(reason) = refusal {
         return Err(AppError::InvalidInput(format!(
-            "Policy {} fails to compile; fix it or set monitor_only=true before enforcing it appliance-wide",
-            assignment.policy_id
+            "Policy {} is refused: {}; fix it or set monitor_only=true before enforcing it appliance-wide",
+            assignment.policy_id, reason
         )));
     }
     Ok(())
@@ -1067,6 +1071,22 @@ mod global_assignment_validation_tests {
         let d = def(PolicyType::Gateway, true, "this is not valid rego {{{");
         assert!(validate_global_assignment(PLANE_GATEWAY, PolicyType::Gateway, &assignment(false), &d).is_err());
         assert!(validate_global_assignment(PLANE_GATEWAY, PolicyType::Gateway, &assignment(true), &d).is_ok());
+    }
+
+    #[test]
+    fn a_refused_enforced_assignment_says_why() {
+        let oversize =
+            format!("package gateway.policy\n# {}", "x".repeat(crate::policies::policy_definitions::MAX_REGO_BYTES));
+        let d = def(PolicyType::Gateway, true, &oversize);
+        let error = validate_global_assignment(PLANE_GATEWAY, PolicyType::Gateway, &assignment(false), &d).unwrap_err();
+        let message = format!("{error:?}");
+        assert!(message.contains("p1") && message.contains("too large"), "{message}");
+        let broken = def(PolicyType::Gateway, true, "this is not valid rego {{{");
+        let message = format!(
+            "{:?}",
+            validate_global_assignment(PLANE_GATEWAY, PolicyType::Gateway, &assignment(false), &broken).unwrap_err()
+        );
+        assert!(message.contains("does not compile"), "{message}");
     }
 
     #[test]

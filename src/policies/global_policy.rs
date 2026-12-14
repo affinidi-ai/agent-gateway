@@ -391,11 +391,12 @@ impl GlobalPolicyManager {
                             });
                     }
                     Err(_) if a.monitor_only => {}
-                    Err(_) => {
+                    Err(reason) => {
                         set.broken = true;
                         error!(
                             plane = %plane,
                             policy_id = %a.policy_id,
+                            %reason,
                             "Global policy assignment failed to compile — plane fails closed (appliance-wide deny) until corrected"
                         );
                     }
