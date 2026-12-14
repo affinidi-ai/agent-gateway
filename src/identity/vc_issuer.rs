@@ -1035,7 +1035,14 @@ impl VCIssuer {
                 Ok(Some(surface)) => {
                     if let Some(tenant_id) = surface.tenant_id.as_deref()
                         && self
-                            .tenant_surface_holds(record, origin, tenant_id, &usage.channel_config_id)
+                            .tenant_surface_holds(
+                                record,
+                                record
+                                    .origin
+                                    .unwrap_or(origin),
+                                tenant_id,
+                                &usage.channel_config_id,
+                            )
                             .await
                     {
                         self.record_tenant_owner(record, tenant_id)

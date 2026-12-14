@@ -818,6 +818,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_appliance_caller_cannot_take_the_managed_record_a_tenant_surface_kept() {
+        let fixture = fixture().await;
+        let managed = identify(&fixture, IdentityOrigin::Managed, "surface-t", None).await;
+        save_surface(&fixture, "surface-t", Some("tenant-a")).await;
+        save_surface(&fixture, "surface-g", None).await;
+        let caller = identify(&fixture, IdentityOrigin::ExternalCaller, "surface-g", None).await;
+        assert_ne!(caller.did, managed.did);
+        let tenant = identify(&fixture, IdentityOrigin::Managed, "surface-t", Some("tenant-a")).await;
+        assert_eq!(tenant.did, managed.did);
+    }
+
+    #[tokio::test]
     async fn an_appliance_surface_that_already_uses_a_record_keeps_it_beside_a_tenant_surface() {
         let fixture = fixture().await;
         let shared = identify(&fixture, IdentityOrigin::Managed, "surface-g", None).await;
