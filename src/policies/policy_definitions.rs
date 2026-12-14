@@ -168,9 +168,17 @@ fn continues_expression(byte: u8) -> bool {
     is_binary_operator(byte) || matches!(byte, b'-' | b',' | b'.' | b'(' | b'[' | b'{')
 }
 
-/// Whether a line starting with `byte` continues the expression of the line before it.
-fn starts_continuation(byte: u8) -> bool {
-    is_binary_operator(byte) || matches!(byte, b'-' | b'.' | b'[')
+/// Whether a line starting with `rest` continues the expression of the line before it.
+fn starts_continuation(rest: &[u8]) -> bool {
+    is_binary_operator(rest[0]) || matches!(rest[0], b'-' | b'.' | b'[') || starts_with_membership(rest)
+}
+
+/// Whether `rest` begins with the word `in`, which the parser takes across a line break.
+fn starts_with_membership(rest: &[u8]) -> bool {
+    rest.starts_with(b"in")
+        && !rest
+            .get(2)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
 }
 
 /// Whether `byte` can end a term, so that a `[` after it indexes the term.
@@ -238,7 +246,10 @@ pub fn check_rego_complexity(policy: &str) -> Result<(), String> {
         }
         if line_break {
             line_break = false;
-            if !matches!(open.last(), Some(b'(' | b'[')) && !continues_expression(last) && !starts_continuation(byte) {
+            if !matches!(open.last(), Some(b'(' | b'['))
+                && !continues_expression(last)
+                && !starts_continuation(&bytes[i..])
+            {
                 *operators
                     .last_mut()
                     .expect("operator levels") = 0;
@@ -1659,6 +1670,7 @@ mod tests {
             format!("input{}", "\n.a".repeat(over)),
             format!("1{}", " in [1]".repeat(over)),
             format!("1{}", "\n- 1".repeat(over)),
+            format!("1{}", "\nin [1]".repeat(over)),
             format!("{}x", "not ".repeat(over)),
         ];
         for chain in chains {
