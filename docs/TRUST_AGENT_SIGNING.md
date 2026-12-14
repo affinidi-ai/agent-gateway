@@ -733,7 +733,10 @@ The gateway rotates the `[vta]` block's control key while it runs when it holds 
   the old one. Both entries are signed by pre-rotated update keys. A refused sign-in puts the current key back as the only one published, and nothing
   is retried. The key file and the log are the whole state: at start the gateway makes the log
   declare only the key in the file, which finishes or undoes a rotation a restart cut short, and
-  authenticates as that key's `#key-N`.
+  authenticates as that key's `#key-N`. A node still holding a key that another node's rotation
+  retired, such as a Standby promoted to Active, reads the key file and the fragment the log
+  declares it under when the trust agent refuses its sign-in, and signs in once more as that key;
+  it writes nothing.
 
 It is refused with `409` and the reason when the key cannot be rotated here: a key from
 `env://` or one generated at each start has nowhere to keep a new key, a `did:webvh` the

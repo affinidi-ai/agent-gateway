@@ -153,6 +153,14 @@ changes:
         agent-gateway --vta-print-control-did failed unless [vta] set auth_key_source to a file://
         path. It now prints the DID of the appliance's stored control key, the key the gateway
         signs in with by default.
+    - timestamp: '2026-12-14T12:00:00Z'
+      title: Sign in with the current key after another node rotated the [vta] did:webvh
+      description: >-
+        A gateway node that started before another node rotated the key behind the did:webvh
+        published for the [vta] block, such as a Standby later promoted to Active, held the
+        retired key, and every trust agent call failed until a restart. When the trust agent
+        refuses its sign-in it now reads the key file and the fragment the DID declares it under,
+        and signs in once more as that key, writing nothing.
   removed: []
   security:
     - timestamp: '2026-12-10T22:00:00Z'

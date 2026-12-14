@@ -2713,7 +2713,16 @@ pub async fn create_identity_api_router(
             Ok(key) => {
                 let key_path = match &key {
                     crate::vta::RotatableKey::DidKey(path) => path.clone(),
-                    crate::vta::RotatableKey::PublishedWebvh { path, .. } => path.clone(),
+                    crate::vta::RotatableKey::PublishedWebvh { path, did, auth_dir } => {
+                        client.set_key_reloader(std::sync::Arc::new(
+                            crate::vta::control_rotation::PublishedKeyReloader::new(
+                                path.clone(),
+                                did.clone(),
+                                auth_dir.clone(),
+                            ),
+                        ));
+                        path.clone()
+                    }
                 };
                 if let Some(storage) = key_path.parent() {
                     crate::vta::control_key_live::register(

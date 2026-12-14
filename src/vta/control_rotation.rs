@@ -476,6 +476,48 @@ impl super::control_key::ControlKeyReloader for StoredKeyReloader {
     }
 }
 
+/// Finds the key stored behind the `did:webvh` the gateway publishes for its
+/// `[vta]` block, named by the fragment the DID declares it under. Only reads:
+/// the Active node settles the log, and a node that started before another
+/// rotated the key signs in with the key that rotation left.
+pub struct PublishedKeyReloader {
+    control_key_path: PathBuf,
+    did: String,
+    auth_dir: PathBuf,
+}
+
+impl PublishedKeyReloader {
+    pub fn new(
+        control_key_path: PathBuf,
+        did: String,
+        auth_dir: PathBuf,
+    ) -> Self {
+        Self {
+            control_key_path,
+            did,
+            auth_dir,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl super::control_key::ControlKeyReloader for PublishedKeyReloader {
+    async fn reload(&self) -> Option<Arc<dyn SignerKeyProvider>> {
+        let _quiet = Rotating::begin(&self.control_key_path)?;
+        let key = read_key(&self.control_key_path)
+            .await
+            .ok()??;
+        let (fragment, _) = super::auth_did::declared_fragment(&self.auth_dir, &self.did, &key)
+            .await
+            .map_err(|e| tracing::warn!(target: "vta_audit", "the auth DID does not declare the stored control key: {}", e.log_detail()))
+            .ok()?;
+        let named = key
+            .with_stable_did(self.did.clone(), Some(format!("#{fragment}")))
+            .ok()?;
+        Some(Arc::new(named))
+    }
+}
+
 /// Rotate the control key while the gateway runs, through its shared `client`,
 /// which authenticates as the new DID from then on.
 ///
@@ -1029,6 +1071,69 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// A Standby that started before the Active node rotated the published
+    /// `did:webvh` still holds the retired `#key-1`. Once that is refused it
+    /// signs in with the stored key under the fragment the DID now declares.
+    #[tokio::test]
+    async fn a_standby_holding_a_retired_published_key_signs_in_with_the_stored_one() {
+        let mock = new_mock();
+        let dir = tempfile::tempdir().unwrap();
+        let url = serve(&mock).await;
+        let (path, old, did, active) = published_webvh_gateway(&mock, dir.path(), &url).await;
+        let auth_dir = super::super::auth_did::auth_did_dir(dir.path());
+        let standby = client_for(
+            &config(&url),
+            VTA,
+            old.clone()
+                .with_stable_did(did.clone(), Some("#key-1".to_string()))
+                .unwrap(),
+        )
+        .expect("client")
+        .with_key_reloader(Arc::new(PublishedKeyReloader::new(path.clone(), did.clone(), auth_dir.clone())));
+
+        rotate_published_webvh(&active, &auth_dir, &did, &path, Some(crate::config::vta::ControlKeyAlgorithm::MlDsa87))
+            .await
+            .expect("rotate");
+        mock.0
+            .lock()
+            .unwrap()
+            .refused_fragment = Some("key-1".to_string());
+
+        standby
+            .authenticate()
+            .await
+            .expect("the Standby signs in with the stored key");
+        assert_eq!(standby.control_did(), did, "the DID did not change");
+        assert_eq!(standby.control_algorithm(), crate::config::vta::ControlKeyAlgorithm::MlDsa87);
+        assert_eq!(mock.0.lock().unwrap().methods, ["key-1", "key-2", "key-2"]);
+    }
+
+    /// The reloader leaves a rotation running on this node alone: the stored
+    /// key is not offered while the rotation decides which key stays.
+    #[tokio::test]
+    async fn the_published_key_reloader_offers_nothing_while_a_rotation_runs() {
+        let mock = new_mock();
+        let dir = tempfile::tempdir().unwrap();
+        let url = serve(&mock).await;
+        let (path, _old, did, _client) = published_webvh_gateway(&mock, dir.path(), &url).await;
+        let reloader = PublishedKeyReloader::new(path.clone(), did, super::super::auth_did::auth_did_dir(dir.path()));
+        use super::super::control_key::ControlKeyReloader;
+
+        let running = Rotating::begin(&path).expect("no rotation yet");
+        assert!(
+            reloader
+                .reload()
+                .await
+                .is_none()
+        );
+        drop(running);
+        let stored = reloader
+            .reload()
+            .await
+            .expect("the stored key");
+        assert_eq!(stored.verification_method(), format!("{}#key-1", stored.did()));
     }
 
     /// A rotation whose entries would take the log past what a resolver

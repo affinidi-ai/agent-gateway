@@ -62,7 +62,7 @@ pub struct VtaRestClient {
     /// Customer-sovereign onboarding checks run after the first auth.
     onboarding: Option<OnboardingState>,
     /// Asked for a newer control key when the trust agent refuses this one.
-    key_reloader: Option<Arc<dyn ControlKeyReloader>>,
+    key_reloader: std::sync::OnceLock<Arc<dyn ControlKeyReloader>>,
     /// Treat the access token as expired this many seconds early, so a call
     /// started just before expiry does not race the VTA's own clock.
     expiry_skew: Duration,
@@ -117,7 +117,7 @@ impl VtaRestClient {
             signing_in: tokio::sync::Mutex::new(()),
             resilience: Resilience::new(max_concurrent),
             onboarding,
-            key_reloader: None,
+            key_reloader: std::sync::OnceLock::new(),
             expiry_skew: Duration::from_secs(30),
             refused: std::sync::Mutex::new(None),
             refused_sign_in_ttl: REFUSED_SIGN_IN_TTL,
@@ -127,11 +127,22 @@ impl VtaRestClient {
     /// Ask `reloader` for the stored control key when the trust agent refuses
     /// the one this client holds, and try once more if it is a different one.
     pub fn with_key_reloader(
-        mut self,
+        self,
         reloader: Arc<dyn ControlKeyReloader>,
     ) -> Self {
-        self.key_reloader = Some(reloader);
+        self.set_key_reloader(reloader);
         self
+    }
+
+    /// [`Self::with_key_reloader`] on a client already shared. Only the first
+    /// reloader set is kept; returns whether this one was.
+    pub fn set_key_reloader(
+        &self,
+        reloader: Arc<dyn ControlKeyReloader>,
+    ) -> bool {
+        self.key_reloader
+            .set(reloader)
+            .is_ok()
     }
 
     /// The carrier this client is using, for metrics and diagnostics.
@@ -247,7 +258,8 @@ impl VtaRestClient {
     /// key it belongs to.
     ///
     /// A refusal (`401`/`403`) with a reloader set asks it for the stored key; if
-    /// that is a different DID the client moves to it and tries once more. Never
+    /// that is a different key (another DID, or another fragment of the same
+    /// `did:webvh`) the client moves to it and tries once more. Never
     /// more than once, and never anything but the control key: a trust agent that
     /// still refuses is reported as it always was.
     async fn establish(&self) -> Result<(String, Arc<dyn SignerKeyProvider>), VtaError> {
@@ -257,11 +269,17 @@ impl VtaRestClient {
         else {
             return first;
         };
-        let Some(reloader) = &self.key_reloader else {
+        let Some(reloader) = self.key_reloader.get() else {
             return first;
         };
         match reloader.reload().await {
-            Some(stored) if stored.did() != self.control_did() => {
+            Some(stored)
+                if stored.verification_method()
+                    != self
+                        .current_control()
+                        .1
+                        .verification_method() =>
+            {
                 self.replace_control_key(stored)
                     .await;
                 self.establish_once().await
