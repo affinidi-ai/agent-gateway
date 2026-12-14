@@ -8,6 +8,7 @@ use crate::steps::policy_changes::client;
 use crate::world::SurfaceWorld;
 
 const POLICY_ID: &str = "bdd-policy-limits";
+const REFUSED_POLICY_ID: &str = "bdd-policy-limits-refused";
 const HEADER: &str = "package surface.policy\n\ndefault allow := false\n";
 const ORDINARY: &str = "allow if {\n    input.request.headers[\"x-a\"][0] == \"v\"\n    not input.flags.blocked\n}\n";
 
@@ -26,9 +27,12 @@ fn body_of(shape: &str) -> String {
     }
 }
 
-fn definition(rego: &str) -> Value {
+fn definition(
+    id: &str,
+    rego: &str,
+) -> Value {
     json!({
-        "id": POLICY_ID,
+        "id": id,
         "name": "BDD policy limits",
         "description": "A policy definition the gateway may refuse",
         "policy_type": "agent_surface",
@@ -51,7 +55,6 @@ async fn operator_has_created_a_policy(
     assert_eq!(response.status, 201, "creating the policy definition: {}", response.body);
 }
 
-#[given(expr = "the operator has tried to create a surface policy definition with {string}")]
 #[when(expr = "the operator creates a surface policy definition with {string}")]
 async fn operator_creates_a_policy(
     world: &mut SurfaceWorld,
@@ -60,7 +63,7 @@ async fn operator_creates_a_policy(
     let admin = client(world, None).await;
     let rego = format!("{HEADER}{}", body_of(&shape));
     let response = admin
-        .send_recorded_json(Method::POST, "/v1/policy-definitions", Some(&definition(&rego)))
+        .send_recorded_json(Method::POST, "/v1/policy-definitions", Some(&definition(POLICY_ID, &rego)))
         .await
         .expect("create the policy definition");
     world.admin_response = Some(response);
@@ -81,5 +84,20 @@ async fn operator_tests_a_draft(
         )
         .await
         .expect("test the draft policy");
+    world.admin_response = Some(response);
+}
+
+#[given(expr = "the operator has been refused a surface policy definition with {string}")]
+async fn operator_has_been_refused_a_policy(
+    world: &mut SurfaceWorld,
+    shape: String,
+) {
+    let admin = client(world, None).await;
+    let rego = format!("{HEADER}{}", body_of(&shape));
+    let response = admin
+        .send_recorded_json(Method::POST, "/v1/policy-definitions", Some(&definition(REFUSED_POLICY_ID, &rego)))
+        .await
+        .expect("create the policy definition");
+    assert_eq!(response.status, 400, "the policy definition was not refused: {}", response.body);
     world.admin_response = Some(response);
 }

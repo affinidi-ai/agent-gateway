@@ -36,6 +36,6 @@ Feature: Rego policies the gateway cannot compile safely are refused
 
   Scenario: The gateway keeps serving after a refused policy
     Given the operator has created a surface policy definition with "an ordinary rule"
-    And the operator has tried to create a surface policy definition with "chaining 600 operators in one expression"
+    And the operator has been refused a surface policy definition with "chaining 600 operators in one expression"
     When the caller sends a request to the surface path "/example/foo"
     Then the response status is 200
