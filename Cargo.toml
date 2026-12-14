@@ -125,22 +125,22 @@ vta-signing = "0.1"
 affinidi-did-resolver-cache-sdk = { version = "0.11.1", features = [
     "agent-names",
 ] }
-affinidi-messaging-sdk = "0.55.1"
+affinidi-messaging-sdk = "0.55.2"
 
-affinidi-messaging-didcomm = "0.17.2"
+affinidi-messaging-didcomm = "0.17.3"
 affinidi-tdk-common = "0.10.1"
-affinidi-did-common = "0.6.3"
+affinidi-did-common = "0.6.4"
 # Verifies `eddsa-jcs-2022` Data-Integrity proofs, which `ssi` does not implement
 # at any released version (and does not implement upstream either). `ssi` keeps
 # every other suite — see `src/identity/ssi/di_jcs.rs`. The same version as
 # `didwebvh-rs` and `trust-tasks-proof` use, so their `Signer` is this one.
 affinidi-data-integrity = { version = "0.11.0", features = ["ml-dsa"] }
 # Verifies ML-DSA-87 JWS signatures; the copy `affinidi-data-integrity` uses.
-affinidi-crypto = { version = "0.5.3", features = ["ml-dsa"] }
+affinidi-crypto = { version = "0.5.4", features = ["ml-dsa"] }
 # Supplies the `KeyType` that `affinidi-data-integrity`'s resolver trait returns.
 # Must track the version *that* crate uses (0.7.x), which is also the `Secret`
 # `affinidi-tdk-common` stores (`did-peer` still pulls a 0.4).
-affinidi-secrets-resolver = { version = "0.7.3", features = ["ml-dsa"] }
+affinidi-secrets-resolver = { version = "0.7.4", features = ["ml-dsa", "ml-kem"] }
 # Signs the Trust Tasks a trust registry reached by admin DID accepts, with the
 # same `eddsa-jcs-2022` proof the registry's own client produces. The copy
 # `affinidi-messaging-sdk` uses, sharing `affinidi-data-integrity` 0.11.
@@ -282,7 +282,7 @@ rustls-pki-types = "1"
 
 [dev-dependencies]
 # Builds the exact authentication error a mediator returns for a DID it does not admit.
-affinidi-did-authentication = "0.6.0"
+affinidi-did-authentication = "0.6.1"
 tempfile = "3.24.0"
 ts-rs = "11.0"
 cucumber = { version = "0.23", features = ["macros"] }
