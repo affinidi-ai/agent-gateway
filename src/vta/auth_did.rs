@@ -415,8 +415,9 @@ async fn after_version_time(previous: &Value) {
     }
 }
 
-/// Append an entry that makes the document declare exactly `keys` for
-/// authentication. Returns `false`, and writes nothing, when it already does.
+/// Append an entry that makes the document declare the keys `next_keys` works
+/// out, under the log lock, from the keys the log declares. Returns `false`, and
+/// writes nothing, when `next_keys` returns `None` or the keys already declared.
 ///
 /// The entry is signed by the update key the log committed to last, reveals it
 /// as the entry's only `updateKeys`, and commits to a fresh key for the next
@@ -428,7 +429,7 @@ async fn append_key_entry(
     dir: &Path,
     did: &str,
     legacy_signer: &ControlKey,
-    keys: &[DeclaredKey],
+    next_keys: impl FnOnce(Vec<DeclaredKey>) -> Result<Option<Vec<DeclaredKey>>, VtaError>,
 ) -> Result<bool, VtaError> {
     let config = |what: &str, e: String| VtaError::Config(format!("[vta] auth DID {what}: {e}"));
     let _held = lock_log(dir).await?;
@@ -441,7 +442,11 @@ async fn append_key_entry(
         .last()
         .ok_or_else(|| config("read the log", "it has no entries".to_string()))?;
 
-    if declared_keys(&raw) == keys {
+    let declared = declared_keys(&raw);
+    let Some(keys) = next_keys(declared.clone())? else {
+        return Ok(false);
+    };
+    if declared == keys {
         return Ok(false);
     }
 
@@ -511,16 +516,13 @@ const LOG_LOCK_FILE: &str = ".did_log.lock";
 
 const LOG_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Hold the log's append lock. A volume without file locks appends unlocked,
-/// as before; a holder that keeps it past the timeout refuses the append.
-async fn lock_log(dir: &Path) -> Result<Option<std::fs::File>, VtaError> {
+/// Hold the log's append lock. Without it an append is refused: two writers
+/// could each spend the update key seed the log commits to.
+async fn lock_log(dir: &Path) -> Result<std::fs::File, VtaError> {
     use crate::storage::file_lock::LockOutcome;
     match crate::storage::file_lock::lock_exclusive(&dir.join(LOG_LOCK_FILE), LOG_LOCK_TIMEOUT).await {
-        LockOutcome::Acquired(held) => Ok(Some(held)),
-        LockOutcome::Unavailable(e) => {
-            tracing::warn!(error = %format!("{e:#}"), "auth DID log lock unavailable; appending unlocked");
-            Ok(None)
-        }
+        LockOutcome::Acquired(held) => Ok(held),
+        LockOutcome::Unavailable(e) => Err(VtaError::Config(format!("[vta] auth DID log lock unavailable: {e:#}"))),
         LockOutcome::TimedOut => Err(VtaError::Config("[vta] auth DID log is locked by another gateway".to_string())),
     }
 }
@@ -579,22 +581,20 @@ pub async fn introduce_key(
     next: &ControlKey,
 ) -> Result<bool, VtaError> {
     let next_multibase = next.public_key_multibase();
-    let raw = crate::storage::did_artifacts::read_did_log_raw(dir)
-        .await
-        .map_err(|e| VtaError::Config(format!("[vta] auth DID read the log: {e}")))?
-        .unwrap_or_default();
-    let mut keys = declared_keys(&raw);
-    if keys
-        .iter()
-        .any(|k| k.multibase == next_multibase)
-    {
-        return Ok(false);
-    }
-    keys.push(DeclaredKey {
-        fragment: next_fragment.to_string(),
-        multibase: next_multibase,
-    });
-    append_key_entry(dir, did, signer, &keys).await
+    append_key_entry(dir, did, signer, |mut keys| {
+        if keys
+            .iter()
+            .any(|k| k.multibase == next_multibase)
+        {
+            return Ok(None);
+        }
+        keys.push(DeclaredKey {
+            fragment: next_fragment.to_string(),
+            multibase: next_multibase,
+        });
+        Ok(Some(keys))
+    })
+    .await
 }
 
 /// Leave only `keep_fragment` declared. Used to retire the old key and to roll
@@ -607,18 +607,17 @@ pub async fn keep_only_key(
     signer: &ControlKey,
     keep_fragment: &str,
 ) -> Result<bool, VtaError> {
-    let raw = crate::storage::did_artifacts::read_did_log_raw(dir)
-        .await
-        .map_err(|e| VtaError::Config(format!("[vta] auth DID read the log: {e}")))?
-        .unwrap_or_default();
-    let kept: Vec<DeclaredKey> = declared_keys(&raw)
-        .into_iter()
-        .filter(|k| k.fragment == keep_fragment)
-        .collect();
-    if kept.is_empty() {
-        return Err(VtaError::Config(format!("[vta] auth DID does not declare `{keep_fragment}`")));
-    }
-    append_key_entry(dir, did, signer, &kept).await
+    append_key_entry(dir, did, signer, |keys| {
+        let kept: Vec<DeclaredKey> = keys
+            .into_iter()
+            .filter(|k| k.fragment == keep_fragment)
+            .collect();
+        if kept.is_empty() {
+            return Err(VtaError::Config(format!("[vta] auth DID does not declare `{keep_fragment}`")));
+        }
+        Ok(Some(kept))
+    })
+    .await
 }
 
 /// Make the log declare only `key`, the control key stored on this host,
@@ -680,6 +679,56 @@ pub async fn adopt_at_start(
 mod tests {
     use super::*;
     use zeroize::Zeroizing;
+
+    /// An append needs the log lock: the update key seed it spends is shared,
+    /// and two writers could lose the one the log commits to.
+    #[tokio::test]
+    async fn an_append_without_the_log_lock_is_refused_and_writes_nothing() {
+        let storage = tempfile::tempdir().expect("tempdir");
+        let dir = auth_did_dir(storage.path());
+        let key = ControlKey::from_seed([31u8; 32]);
+        let did = ensure_auth_did(storage.path(), "example.com", &key)
+            .await
+            .unwrap();
+        std::fs::create_dir(dir.join(LOG_LOCK_FILE)).expect("a lock path no lock can be taken on");
+        let before = std::fs::read_to_string(dir.join("did.jsonl")).unwrap();
+
+        let refused = introduce_key(&dir, &did, &key, "key-2", &ControlKey::from_seed([32u8; 32])).await;
+
+        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(std::fs::read_to_string(dir.join("did.jsonl")).unwrap(), before);
+    }
+
+    /// Keys added together each read the log under the lock, so neither
+    /// entry drops the other's key.
+    #[tokio::test]
+    async fn keys_introduced_together_are_all_declared() {
+        let storage = tempfile::tempdir().expect("tempdir");
+        let dir = auth_did_dir(storage.path());
+        let key = ControlKey::from_seed([33u8; 32]);
+        let did = ensure_auth_did(storage.path(), "example.com", &key)
+            .await
+            .unwrap();
+
+        let (key_2, key_3) = (ControlKey::from_seed([34u8; 32]), ControlKey::from_seed([35u8; 32]));
+        let (second, third) = tokio::join!(
+            introduce_key(&dir, &did, &key, "key-2", &key_2),
+            introduce_key(&dir, &did, &key, "key-3", &key_3),
+        );
+        second.unwrap();
+        third.unwrap();
+
+        let raw = crate::storage::did_artifacts::read_did_log_raw(&dir)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut fragments: Vec<String> = declared_keys(&raw)
+            .into_iter()
+            .map(|k| k.fragment)
+            .collect();
+        fragments.sort();
+        assert_eq!(fragments, ["key-1", "key-2", "key-3"]);
+    }
 
     /// A rotation that stopped with two keys declared settles on the key the
     /// file holds: the old one if the new one was never promoted, the new one

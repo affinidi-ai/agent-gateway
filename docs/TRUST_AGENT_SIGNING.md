@@ -485,7 +485,9 @@ can no longer be changed, so its document can no longer be repaired or get a new
 
 Each file keeps every unspent seed: a write adds the next one, and a seed is removed only once an
 entry it signed is published. The gateway's own log is appended to only under the gateway DID
-lock; on a volume without file locks its repair waits for the next start or promotion.
+lock; on a volume without file locks its repair waits for the next start or promotion. A
+control key's log is appended to only under the `.did_log.lock` beside it: on a volume without
+file locks its rotation is refused.
 
 - A connection created through the API takes `"control_key_algorithm": "ed25519" | "mldsa87"`.
   Absent, it is `ed25519`. `mldsa87` for a connection that would authenticate as a `did:key`
