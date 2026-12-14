@@ -186,17 +186,20 @@ pub async fn authenticate_handler(
     }
 
     // The answer takes its DID's pending challenge before it waits for a resolution slot, so one
-    // challenge lets at most one answer wait, and an answer with none does not wait at all.
-    let challenge = match state
+    // challenge lets at most one answer wait, and an answer with none does not wait at all. Until
+    // the answer is admitted it only holds the challenge, which goes back to the store if the
+    // request ends while the answer waits, such as when its client disconnects.
+    let held = match state
         .session_store
-        .take_pending_challenge(&req.did)
+        .hold_pending_challenge(&req.did)
         .await
     {
-        Some(c) => c,
+        Some(held) => held,
         None => return no_pending_challenge(&state, &req.did),
     };
 
-    if chrono::Utc::now() > challenge.expires_at {
+    // An expired challenge does not go back.
+    if chrono::Utc::now() > held.pending().expires_at {
         crate::metrics::backends::prometheus::track_didauth_authenticate(
             &state.surface_id,
             "expired",
@@ -214,18 +217,17 @@ pub async fn authenticate_handler(
     }
 
     // An answer refused here was not checked, so it gives its challenge back and the same signed
-    // answer can be sent again. An admitted answer uses the challenge up, whatever its outcome.
+    // answer can be sent again. An admitted answer uses the challenge up, whatever its outcome, also
+    // when its request ends before the check does.
     let owner = SlotOwner::of(&state.surface_id, state.tenant_id.as_deref());
     let admission = match ResolutionAdmission::admit(&req.did, &state.config, &owner).await {
         Ok(admission) => admission,
         Err(err) => {
-            state
-                .session_store
-                .restore_pending_challenge(challenge)
-                .await;
+            held.give_back().await;
             return verification_refused(&state, &req.did, &err, None);
         }
     };
+    let challenge = held.use_up();
 
     let resolver = crate::gateways::did_cache::shared_resolver();
     let verify_result = admission
@@ -620,6 +622,70 @@ mod tests {
                 .await,
             1,
             "the busy refusal did not give the challenge back"
+        );
+
+        drop(held);
+        let retried = authenticate_handler(State(state.clone()), Json(answer())).await;
+        assert_eq!(retried.status(), StatusCode::OK);
+        let replayed = authenticate_handler(State(state.clone()), Json(answer())).await;
+        assert_eq!(replayed.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response_json(replayed).await["code"], "challenge_mismatch");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_whose_request_ends_while_it_waits_gives_its_challenge_back_for_the_same_answer() {
+        crate::gateways::did_cache::init_shared_resolver()
+            .await
+            .unwrap();
+        let signing_key = SigningKey::from_bytes(&[97u8; 32]);
+        let did = did_key(&signing_key);
+        let state = DidAuthHandlerState {
+            session_store: Arc::new(DidAuthSessionStore::new()),
+            config: Arc::new(any_did_config()),
+            surface_id: "surface-whose-waiting-answer-ends".to_string(),
+            variant_id: None,
+            tenant_id: None,
+        };
+        let held =
+            crate::didauth::verify::hold_every_slot_of_share(&SlotOwner::of(&state.surface_id, None), &state.config)
+                .await;
+        let challenge = state
+            .session_store
+            .create_challenge(did.clone(), 60)
+            .await;
+        let answer = || AuthenticateRequest {
+            challenge_response: signed_challenge(&signing_key, &did, &challenge),
+            did: did.clone(),
+            channel: None,
+        };
+
+        let waiting = tokio::spawn(authenticate_handler(State(state.clone()), Json(answer())));
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            state
+                .session_store
+                .pending_challenge_count()
+                .await,
+            0,
+            "the waiting answer holds the challenge"
+        );
+        // The client gives up, so its request, and the answer waiting for a slot, is dropped.
+        waiting.abort();
+        assert!(
+            waiting
+                .await
+                .unwrap_err()
+                .is_cancelled()
+        );
+        assert_eq!(
+            state
+                .session_store
+                .pending_challenge_count()
+                .await,
+            1,
+            "the dropped answer took its challenge with it"
         );
 
         drop(held);

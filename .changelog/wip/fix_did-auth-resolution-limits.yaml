@@ -23,7 +23,8 @@ changes:
         pending challenge, or whose challenge another answer holds, is refused at once. Each pool
         admits at most 32 answers at once, resolving or waiting, and at most 8 of one tenant or
         surface; past that, and after 2 seconds without a slot, an answer gets 503 resolver_busy
-        and its challenge is given back for the same signed answer. A resolution that gives
+        and its challenge is given back for the same signed answer, as it is when the request
+        ends while the answer waits, such as when its client disconnects. A resolution that gives
         nothing within 10 seconds fails, and a DID that failed to resolve is refused for 60
         seconds without another fetch, remembered separately for each of the two pools. Such a
         refusal answers 502 resolver_error and is counted under the new resolver_recently_failed

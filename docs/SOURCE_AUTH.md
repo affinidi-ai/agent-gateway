@@ -694,8 +694,9 @@ slot, so while it waits, another answer for that DID gets `401` `challenge_misma
 does an answer with no pending challenge. Each pool admits at most 32 answers at once, resolving or
 waiting, and at most 8 of one tenant or surface without a tenant; past that an answer gets `503`
 `resolver_busy` at once. An answer that waits more than 2 seconds for a slot gets `503` too. A `503`
-gives the challenge back, so the same signed answer can be sent again; an answer that was checked
-uses its challenge up, whatever the outcome. A resolution that gives no DID Document within 10
+gives the challenge back, so the same signed answer can be sent again, and so does an answer whose
+request ends while it waits, such as when its client disconnects. An answer admitted to resolution
+uses its challenge up, whatever the outcome, even when its request ends before the check does. A resolution that gives no DID Document within 10
 seconds fails the answer. A DID whose document failed to resolve is
 refused for 60 seconds without another fetch, and the refusal leaves the challenge in place too.
 Each pool keeps its own memory of failures, so a failure caused through a surface that accepts any
