@@ -619,6 +619,19 @@ pub async fn get_gateway_policy<S: GatewayStore>(
 }
 
 /// Update the OPA policy for a gateway
+/// A referenced definition the Rego guard refuses (stored before the guard existed) cannot be
+/// assigned: the manager would drop it, and the gateway would deny every request.
+fn refuse_over_limit_definition(
+    definition: &crate::policies::policy_definitions::PolicyDefinition
+) -> Result<(), (StatusCode, String)> {
+    crate::policies::policy_definitions::check_rego_complexity(&definition.policy).map_err(|reason| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("Policy {} is refused: {}; shorten or simplify it first", definition.id, reason),
+        )
+    })
+}
+
 pub async fn update_gateway_policy<S: GatewayStore>(
     Extension(store): Extension<std::sync::Arc<S>>,
     Extension(gateway_policy_manager): Extension<Option<Arc<crate::policies::GatewayPolicyManager>>>,
@@ -670,6 +683,7 @@ pub async fn update_gateway_policy<S: GatewayStore>(
                 ) {
                     return Err((StatusCode::BAD_REQUEST, "Policy definition is not accessible".to_string()));
                 }
+                refuse_over_limit_definition(&definition)?;
                 policy_config.policy = String::new();
             }
             None => {
@@ -710,6 +724,7 @@ pub async fn update_gateway_policy<S: GatewayStore>(
                     ) {
                         return Err((StatusCode::BAD_REQUEST, "Policy definition is not accessible".to_string()));
                     }
+                    refuse_over_limit_definition(&definition)?;
                 }
                 policy_config.policy = String::new();
             }
@@ -870,6 +885,26 @@ mod tests {
     use crate::auth::types::{UserRole, UserStatus};
     use crate::gateways::types::GatewayCreationType;
     use tempfile::TempDir;
+
+    #[test]
+    fn a_definition_over_the_rego_limits_cannot_be_assigned_to_a_gateway() {
+        use crate::policies::policy_definitions::{MAX_REGO_BYTES, PolicyDefinition};
+
+        let definition = |rego: String| -> PolicyDefinition {
+            serde_json::from_value(serde_json::json!({
+                "id": "p1", "name": "p1", "description": "", "policy_type": "gateway",
+                "policy": rego, "enabled": true, "created_at": ""
+            }))
+            .unwrap()
+        };
+        let oversize = definition(format!("package gateway.policy\n# {}", "x".repeat(MAX_REGO_BYTES)));
+        let (status, message) = refuse_over_limit_definition(&oversize).unwrap_err();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(message.contains("p1") && message.contains("too large"), "{message}");
+        assert!(
+            refuse_over_limit_definition(&definition("package gateway.policy\ndefault allow := true".into())).is_ok()
+        );
+    }
 
     #[test]
     fn a_gateway_reports_the_latest_peer_contact_of_its_connection_points() {
