@@ -25,5 +25,6 @@ changes:
       description: >-
         POST /v1/profile/avatar now answers 400 for a file whose bytes are not a PNG, JPEG, GIF
         or WebP image, whatever type it is sent as, and 413 for one over 2 MiB. Non-images were
-        stored before. A Microsoft Graph profile photo in another format, such as BMP, is no
-        longer stored.
+        stored before, and a file over the limit was answered 400. A Microsoft Graph profile photo
+        in another format, such as BMP, is skipped at sign-in; an avatar already stored from an
+        earlier sign-in is kept.

@@ -81,29 +81,57 @@ async fn operator_uploads_svg_avatar(
     upload_avatar(world, &operator, SVG_DOCUMENT, &sent_as).await;
 }
 
+/// The headers the avatar of `operator` is served with, after a `200`.
+async fn served_avatar_headers(
+    world: &mut SurfaceWorld,
+    operator: &str,
+) -> std::collections::HashMap<String, String> {
+    let profile = profile_of(world, operator).await;
+    let path = profile["avatar_path"]
+        .as_str()
+        .unwrap_or_else(|| panic!("operator '{operator}' must have an avatar: {profile}"));
+    let served = operator_client(world, operator)
+        .send_recorded_json(Method::GET, &format!("/{path}"), None::<&Value>)
+        .await
+        .unwrap_or_else(|error| panic!("reading the avatar of operator '{operator}': {error}"));
+    assert_eq!(served.status, 200, "the avatar at {path}");
+    served.headers
+}
+
 #[then(expr = "the avatar of operator {string} is served as {string}")]
 async fn avatar_is_served_as(
     world: &mut SurfaceWorld,
     operator: String,
     content_type: String,
 ) {
-    let profile = profile_of(world, &operator).await;
-    let path = profile["avatar_path"]
-        .as_str()
-        .unwrap_or_else(|| panic!("operator '{operator}' must have an avatar: {profile}"));
-    let served = operator_client(world, &operator)
-        .send_recorded_json(Method::GET, &format!("/{path}"), None::<&Value>)
-        .await
-        .unwrap_or_else(|error| panic!("reading the avatar of operator '{operator}': {error}"));
-    assert_eq!(served.status, 200, "the avatar at {path}");
+    let headers = served_avatar_headers(world, &operator).await;
     assert_eq!(
-        served
-            .headers
+        headers
             .get("content-type")
             .map(String::as_str),
         Some(content_type.as_str()),
-        "{path}"
+        "{headers:?}"
     );
+}
+
+#[then(expr = "a browser may not take the avatar of operator {string} for another type or run it")]
+async fn avatar_is_not_sniffed_or_run(
+    world: &mut SurfaceWorld,
+    operator: String,
+) {
+    let headers = served_avatar_headers(world, &operator).await;
+    assert_eq!(
+        headers
+            .get("x-content-type-options")
+            .map(String::as_str),
+        Some("nosniff"),
+        "{headers:?}"
+    );
+    let policy = headers
+        .get("content-security-policy")
+        .map(String::as_str)
+        .unwrap_or_default();
+    assert!(policy.contains("default-src 'none'") && policy.contains("sandbox"), "{headers:?}");
 }
 
 #[then(expr = "operator {string} has no avatar they uploaded")]

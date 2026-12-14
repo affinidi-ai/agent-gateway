@@ -89,4 +89,30 @@ describe('ProfilePage avatar upload', () => {
 
     await waitFor(() => expect(avatarUploads()).toHaveLength(1));
   });
+
+  it.each([
+    [400, 'Avatar must be a PNG, JPEG, GIF or WebP image'],
+    [413, 'Avatar must be 2 MiB or smaller'],
+  ])('shows why the gateway refused the upload with %i', async (status, reason) => {
+    mockedApi.fetch.mockResolvedValue({ ok: false, status, text: async () => reason });
+    const input = await openProfilePage();
+
+    await userEvent.upload(input, imageFile('me.png', 'image/png', 100));
+
+    expect(await screen.findByText(reason)).toBeInTheDocument();
+  });
+
+  it('gives no reason it was not sent for another refusal', async () => {
+    mockedApi.fetch.mockResolvedValue({
+      ok: false,
+      status: 500,
+      text: async () => 'internal detail',
+    });
+    const input = await openProfilePage();
+
+    await userEvent.upload(input, imageFile('me.png', 'image/png', 100));
+
+    expect(await screen.findByText('Failed to upload avatar')).toBeInTheDocument();
+    expect(screen.queryByText('internal detail')).not.toBeInTheDocument();
+  });
 });

@@ -7,9 +7,14 @@ Feature: An avatar is stored only as the image its bytes are
     Given operator "pete" has the "poweruser" role
 
   Scenario: An image sent under another type is stored and served as the image it is
-    When operator "pete" uploads a PNG image as their avatar, sent as "text/html"
+    When operator "pete" uploads a PNG image as their avatar, sent as "image/gif"
     Then the admin API response status is 200
     And the avatar of operator "pete" is served as "image/png"
+
+  Scenario: A browser does not take an avatar for another type or run it
+    When operator "pete" uploads a PNG image as their avatar, sent as "image/png"
+    Then the admin API response status is 200
+    And a browser may not take the avatar of operator "pete" for another type or run it
 
   Scenario: An SVG document is not stored as an avatar
     When operator "pete" uploads an SVG document as their avatar, sent as "image/png"

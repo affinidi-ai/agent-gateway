@@ -126,7 +126,15 @@ const ProfilePage: React.FC = () => {
           method: 'POST',
           body: formData,
         });
-        if (!response.ok) throw new Error('Failed to upload avatar');
+        if (!response.ok) {
+          // The gateway says why it refused the file (not an image, or too large); any other
+          // failure gets the generic message.
+          const reason =
+            response.status === 400 || response.status === 413
+              ? (await response.text()).trim()
+              : '';
+          throw new Error(reason || 'Failed to upload avatar');
+        }
         setSuccess('Avatar uploaded successfully');
         setTimeout(() => setSuccess(''), 3000);
         fetchProfile();
