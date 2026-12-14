@@ -24,6 +24,6 @@ changes:
       title: Refuse avatar uploads that are not PNG, JPEG, GIF or WebP images
       description: >-
         POST /v1/profile/avatar now answers 400 for a file whose bytes are not a PNG, JPEG, GIF
-        or WebP image, whatever type it is sent as, and 413 for one over 2 MiB. Such files were
+        or WebP image, whatever type it is sent as, and 413 for one over 2 MiB. Non-images were
         stored before. A Microsoft Graph profile photo in another format, such as BMP, is no
         longer stored.

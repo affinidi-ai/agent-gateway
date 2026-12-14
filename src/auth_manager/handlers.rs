@@ -639,12 +639,14 @@ pub async fn upload_avatar(
 
     let mut avatar_data: Option<Vec<u8>> = None;
 
+    // Every part is read, those after the avatar too, so the body limit covers the whole request:
+    // one over it is refused with 413 whichever part comes first. The first avatar part is kept.
     while let Some(field) = multipart
         .next_field()
         .await
         .map_err(|e| (e.status(), format!("Failed to read multipart field: {}", e)))?
     {
-        if field.name() == Some("avatar") {
+        if avatar_data.is_none() && field.name() == Some("avatar") {
             avatar_data = Some(
                 field
                     .bytes()
@@ -652,7 +654,6 @@ pub async fn upload_avatar(
                     .map_err(|e| (e.status(), format!("Failed to read file data: {}", e)))?
                     .to_vec(),
             );
-            break;
         }
     }
 
@@ -1331,6 +1332,52 @@ mod tests {
                     .uri("/v1/profile/avatar")
                     .header("content-type", format!("multipart/form-data; boundary={boundary}"))
                     .body(Body::from(body))
+                    .unwrap();
+                self.send(None, user_id, request)
+                    .await
+                    .0
+            }
+
+            /// Uploads a valid avatar part followed by a part of `padding` bytes, streamed in chunks
+            /// that each arrive after the reader has had to wait, as data on a socket does, so the
+            /// avatar part can be read before the rest of the body has arrived.
+            async fn upload_avatar_then_padding(
+                &self,
+                user_id: &str,
+                padding: usize,
+            ) -> StatusCode {
+                let boundary = "avatar-boundary";
+                let mut chunks: Vec<Vec<u8>> = vec![
+                    [
+                        format!(
+                            "--{boundary}\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n"
+                        )
+                        .as_bytes(),
+                        b"\x89PNG\r\n\x1a\n",
+                        format!("\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"padding\"\r\n\r\n").as_bytes(),
+                    ]
+                    .concat(),
+                ];
+                let mut left = padding;
+                while left > 0 {
+                    let chunk = left.min(64 * 1024);
+                    chunks.push(vec![b'a'; chunk]);
+                    left -= chunk;
+                }
+                chunks.push(format!("\r\n--{boundary}--\r\n").into_bytes());
+                let stream = futures::stream::unfold((chunks.into_iter(), true), |(mut chunks, first)| async move {
+                    if !first {
+                        tokio::task::yield_now().await;
+                    }
+                    chunks
+                        .next()
+                        .map(|chunk| (Ok::<_, std::io::Error>(chunk), (chunks, false)))
+                });
+                let request = Request::builder()
+                    .method("POST")
+                    .uri("/v1/profile/avatar")
+                    .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+                    .body(Body::from_stream(stream))
                     .unwrap();
                 self.send(None, user_id, request)
                     .await
@@ -2041,6 +2088,25 @@ mod tests {
             assert_eq!(over_the_limit, StatusCode::PAYLOAD_TOO_LARGE);
             assert_eq!(over_the_body_limit, StatusCode::PAYLOAD_TOO_LARGE);
             assert_eq!(at_the_limit, StatusCode::OK, "2 MiB is allowed");
+            assert_eq!(avatar_files_of(&fixture, "member-1"), ["member-1.png"]);
+        }
+
+        #[tokio::test]
+        async fn a_body_over_the_limit_is_refused_also_when_its_avatar_part_comes_first() {
+            let fixture = fixture().await;
+            fixture
+                .member("member-1", UserStatus::Approved, false)
+                .await;
+
+            let over_the_body_limit = fixture
+                .upload_avatar_then_padding("member-1", crate::auth::avatar::MAX_AVATAR_UPLOAD_BYTES)
+                .await;
+            let within_it = fixture
+                .upload_avatar_then_padding("member-1", 1024)
+                .await;
+
+            assert_eq!(over_the_body_limit, StatusCode::PAYLOAD_TOO_LARGE);
+            assert_eq!(within_it, StatusCode::OK, "a small part after the avatar is read and ignored");
             assert_eq!(avatar_files_of(&fixture, "member-1"), ["member-1.png"]);
         }
 
