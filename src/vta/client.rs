@@ -257,15 +257,16 @@ impl VtaRestClient {
     /// Open a session with the current control key and return its token with the
     /// key it belongs to.
     ///
-    /// A refusal (`401`/`403`) with a reloader set asks it for the stored key; if
+    /// A refusal (`401`, `403`, or `422`, which a trust agent answers to a proof
+    /// it cannot verify) with a reloader set asks it for the stored key; if
     /// that is a different key (another DID, or another fragment of the same
     /// `did:webvh`) the client moves to it and tries once more. Never
     /// more than once, and never anything but the control key: a trust agent that
     /// still refuses is reported as it always was.
     async fn establish(&self) -> Result<(String, Arc<dyn SignerKeyProvider>), VtaError> {
         let first = self.establish_once().await;
-        let (Err(VtaError::Http { status: 401 | 403, .. })
-        | Err(VtaError::MlDsa87SignInRefused { status: 401 | 403, .. })) = &first
+        let (Err(VtaError::Http { status: 401 | 403 | 422, .. })
+        | Err(VtaError::MlDsa87SignInRefused { status: 401 | 403 | 422, .. })) = &first
         else {
             return first;
         };

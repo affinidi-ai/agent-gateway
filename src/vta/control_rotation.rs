@@ -714,6 +714,8 @@ mod tests {
         methods: Vec<String>,
         /// A fragment the mock refuses to sign in as.
         refused_fragment: Option<String>,
+        /// The status that refusal is answered with.
+        refused_fragment_status: StatusCode,
     }
 
     /// The new subject's public key, read out of its did:key as the trust agent
@@ -793,12 +795,15 @@ mod tests {
                 .and_then(|m| m.rsplit('#').next())
                 .unwrap_or_default()
                 .to_string();
-            if !vta.allowed.contains(&issuer)
-                || vta
-                    .refused_fragment
-                    .as_deref()
-                    == Some(fragment.as_str())
+            if vta
+                .refused_fragment
+                .as_deref()
+                == Some(fragment.as_str())
             {
+                return (vta.refused_fragment_status, Json(json!({ "payload": { "code": "proofInvalid" } })))
+                    .into_response();
+            }
+            if !vta.allowed.contains(&issuer) {
                 return denied();
             }
             vta.auths.push(issuer.clone());
@@ -975,6 +980,7 @@ mod tests {
             wrong_subject: false,
             methods: Vec::new(),
             refused_fragment: None,
+            refused_fragment_status: StatusCode::FORBIDDEN,
         })))
     }
 
@@ -1078,6 +1084,12 @@ mod tests {
     /// signs in with the stored key under the fragment the DID now declares.
     #[tokio::test]
     async fn a_standby_holding_a_retired_published_key_signs_in_with_the_stored_one() {
+        for status in [StatusCode::FORBIDDEN, StatusCode::UNPROCESSABLE_ENTITY] {
+            a_standby_signs_in_with_the_stored_key_after_a_refusal_of(status).await;
+        }
+    }
+
+    async fn a_standby_signs_in_with_the_stored_key_after_a_refusal_of(status: StatusCode) {
         let mock = new_mock();
         let dir = tempfile::tempdir().unwrap();
         let url = serve(&mock).await;
@@ -1100,11 +1112,15 @@ mod tests {
             .lock()
             .unwrap()
             .refused_fragment = Some("key-1".to_string());
+        mock.0
+            .lock()
+            .unwrap()
+            .refused_fragment_status = status;
 
         standby
             .authenticate()
             .await
-            .expect("the Standby signs in with the stored key");
+            .unwrap_or_else(|e| panic!("after a {status} the Standby signs in with the stored key: {e:?}"));
         assert_eq!(standby.control_did(), did, "the DID did not change");
         assert_eq!(standby.control_algorithm(), crate::config::vta::ControlKeyAlgorithm::MlDsa87);
         assert_eq!(mock.0.lock().unwrap().methods, ["key-1", "key-2", "key-2"]);
