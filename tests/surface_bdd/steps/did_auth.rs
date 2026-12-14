@@ -2,7 +2,7 @@
 //! `did:key`, and presents the session the gateway gives it.
 
 use base64::Engine;
-use cucumber::{given, when};
+use cucumber::{given, then, when};
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{Value, json};
 
@@ -75,6 +75,15 @@ async fn post_to_surface(
     path: &str,
     body: Value,
 ) -> u16 {
+    post_to_surface_from(world, path, body, &[]).await
+}
+
+async fn post_to_surface_from(
+    world: &mut SurfaceWorld,
+    path: &str,
+    body: Value,
+    headers: &[(String, String)],
+) -> u16 {
     ensure_gateway_running(world).await;
     let url = format!(
         "http://127.0.0.1:{}{}{path}",
@@ -85,7 +94,7 @@ async fn post_to_surface(
             .gateway_port,
         world.surface_config.route
     );
-    let response = post_json(&reqwest::Client::new(), &url, &body, &[])
+    let response = post_json(&reqwest::Client::new(), &url, &body, headers)
         .await
         .expect("send the DID Auth request to the gateway");
     let status = response.status;
@@ -250,4 +259,52 @@ async fn caller_sends_a_request_with_its_session(world: &mut SurfaceWorld) {
         vec![(SESSION_HEADER.to_string(), session)],
     )
     .await;
+}
+
+#[given(expr = "the gateway allows {int} DID Auth requests a minute from each client address")]
+fn gateway_limits_did_auth_requests(
+    world: &mut SurfaceWorld,
+    requests: u32,
+) {
+    world
+        .surface_config
+        .didauth_requests_per_minute = Some(requests);
+}
+
+#[when("the caller asks the surface for another DID Auth challenge")]
+async fn caller_asks_for_another_challenge(world: &mut SurfaceWorld) {
+    let did = caller(world).did.clone();
+    post_to_surface(world, "/authenticate/challenge", json!({ "did": did })).await;
+}
+
+#[when(expr = "the caller asks the surface for a DID Auth challenge from client address {string}")]
+async fn caller_asks_from_another_address(
+    world: &mut SurfaceWorld,
+    address: String,
+) {
+    let did = caller(world).did.clone();
+    post_to_surface_from(
+        world,
+        "/authenticate/challenge",
+        json!({ "did": did }),
+        &[("x-forwarded-for".to_string(), address)],
+    )
+    .await;
+}
+
+#[then("the response asks the caller to retry after a wait")]
+fn response_asks_to_retry(world: &mut SurfaceWorld) {
+    let retry_after = world
+        .caller_response
+        .as_ref()
+        .expect("the gateway answered")
+        .headers
+        .get("retry-after")
+        .expect("a Retry-After header");
+    assert!(
+        retry_after
+            .parse::<u64>()
+            .is_ok_and(|seconds| seconds > 0),
+        "{retry_after}"
+    );
 }
