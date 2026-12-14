@@ -462,6 +462,11 @@ Full backup and restore are management operations exposed by the running Gateway
 
 See the dashboard's backup and restore controls for the running instance. Review the storage and encryption settings before relying on backups in an operational environment. Encryption at rest is a separate option: environments created by the setup targets turn it on, and a configuration from `--generate-bootstrap` has it off.
 
+A restore takes an uploaded backup of at most 64 MiB, as encrypted; a larger upload answers
+`413`. Once decrypted, the archive may hold at most 100,000 entries, 128 MiB in any one entry and
+512 MiB in all, with no entry compressed more than 200 to 1, and a manifest of at most 64 KiB.
+An archive past any of these limits answers `400` before anything is restored.
+
 ## Related Documentation
 
 - The hosted [Agent Gateway documentation](https://docs.affinidi.com/products/affinidi-trust-fabric/agent-gateway/) covers product deployment, configuration, and operator workflows.

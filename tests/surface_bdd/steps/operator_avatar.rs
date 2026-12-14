@@ -1,0 +1,122 @@
+use cucumber::{then, when};
+use reqwest::Method;
+use reqwest::multipart::{Form, Part};
+use serde_json::Value;
+
+use crate::bdd_support::admin_client::{AdminApiClient, recorded_response};
+use crate::world::SurfaceWorld;
+
+const PNG_IMAGE: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0";
+const SVG_DOCUMENT: &[u8] = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><circle r=\"1\"/></svg>";
+
+fn operator_client<'a>(
+    world: &'a SurfaceWorld,
+    operator: &str,
+) -> &'a AdminApiClient {
+    world
+        .operator_clients
+        .get(operator)
+        .unwrap_or_else(|| panic!("operator '{operator}' must have a role before uploading an avatar"))
+}
+
+async fn upload_avatar(
+    world: &mut SurfaceWorld,
+    operator: &str,
+    bytes: &'static [u8],
+    sent_as: &str,
+) {
+    let port = world
+        .infra
+        .as_ref()
+        .expect("the gateway must be running")
+        .gateway_port;
+    let token = operator_client(world, operator)
+        .session_token()
+        .unwrap_or_else(|| panic!("operator '{operator}' must be signed in"));
+    let part = Part::bytes(bytes)
+        .file_name("avatar")
+        .mime_str(sent_as)
+        .expect("the type an avatar is sent as is a media type");
+    let response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/api/v1/profile/avatar"))
+        .bearer_auth(token)
+        .multipart(Form::new().part("avatar", part))
+        .send()
+        .await
+        .unwrap_or_else(|error| panic!("uploading an avatar as operator '{operator}': {error}"));
+    world.admin_response = Some(
+        recorded_response(response)
+            .await
+            .expect("reading the avatar upload answer"),
+    );
+}
+
+async fn profile_of(
+    world: &SurfaceWorld,
+    operator: &str,
+) -> Value {
+    let profile = operator_client(world, operator)
+        .send_recorded_json(Method::GET, "/v1/profile", None::<&Value>)
+        .await
+        .unwrap_or_else(|error| panic!("reading the profile of operator '{operator}': {error}"));
+    assert_eq!(profile.status, 200, "the profile of operator '{operator}': {}", profile.body);
+    profile.body
+}
+
+#[when(expr = "operator {string} uploads a PNG image as their avatar, sent as {string}")]
+async fn operator_uploads_png_avatar(
+    world: &mut SurfaceWorld,
+    operator: String,
+    sent_as: String,
+) {
+    upload_avatar(world, &operator, PNG_IMAGE, &sent_as).await;
+}
+
+#[when(expr = "operator {string} uploads an SVG document as their avatar, sent as {string}")]
+async fn operator_uploads_svg_avatar(
+    world: &mut SurfaceWorld,
+    operator: String,
+    sent_as: String,
+) {
+    upload_avatar(world, &operator, SVG_DOCUMENT, &sent_as).await;
+}
+
+#[then(expr = "the avatar of operator {string} is served as {string}")]
+async fn avatar_is_served_as(
+    world: &mut SurfaceWorld,
+    operator: String,
+    content_type: String,
+) {
+    let profile = profile_of(world, &operator).await;
+    let path = profile["avatar_path"]
+        .as_str()
+        .unwrap_or_else(|| panic!("operator '{operator}' must have an avatar: {profile}"));
+    let served = operator_client(world, &operator)
+        .send_recorded_json(Method::GET, &format!("/{path}"), None::<&Value>)
+        .await
+        .unwrap_or_else(|error| panic!("reading the avatar of operator '{operator}': {error}"));
+    assert_eq!(served.status, 200, "the avatar at {path}");
+    assert_eq!(
+        served
+            .headers
+            .get("content-type")
+            .map(String::as_str),
+        Some(content_type.as_str()),
+        "{path}"
+    );
+}
+
+#[then(expr = "operator {string} has no avatar they uploaded")]
+async fn operator_has_no_uploaded_avatar(
+    world: &mut SurfaceWorld,
+    operator: String,
+) {
+    let profile = profile_of(world, &operator).await;
+    let user_id = profile["user_id"]
+        .as_str()
+        .expect("a profile names its user");
+    let path = profile["avatar_path"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(!path.contains(user_id), "the refused upload must not become the avatar of operator '{operator}': {path}");
+}

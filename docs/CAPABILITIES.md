@@ -642,6 +642,14 @@ The gateway integrates with the rest of an enterprise estate: OpenTelemetry for 
 logs, and traces; email and Slack for operator notifications; and webhooks for system
 integration. See [`INTEGRATIONS.md`](INTEGRATIONS.md) for the events and publishers.
 
+A user's profile avatar, uploaded to `POST /api/v1/profile/avatar` as the multipart field
+`avatar`, must be a PNG, JPEG, GIF or WebP image of at most 2 MiB. The gateway judges the type
+by the bytes the file starts with, not by the type the upload claims. Anything else, SVG and
+HTML included, is refused with `400`, and a larger file with `413`. The image is stored as
+`avatars/<user id>.png`, `.jpg`, `.gif` or `.webp`, after what it is, so it is served with that
+content type. A profile photo fetched from Microsoft Graph at a SAML sign-in is held to the same
+four image types, and one in another format is not stored.
+
 ### Surface templates
 
 New surfaces start from templates: complete starters for A2A and MCP, and partial
