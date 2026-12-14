@@ -137,25 +137,35 @@ pub struct ResponsePolicyDecision {
 
 /// Evaluate a response policy using the policy manager.
 ///
-/// Returns `Ok(decision)` indicating allow/deny.
-/// If no policy is configured or the engine is not found, allows by default.
+/// Returns the decision to allow or deny the response. An input that cannot be serialised, or
+/// a policy that cannot be evaluated, denies it (fail closed).
 pub fn evaluate_response_policy(
     policy_manager: &crate::policies::surface_manager::SurfacePolicyManager,
     policy_key: &str,
     input: ResponsePolicyInput,
 ) -> ResponsePolicyDecision {
-    let input_value = match serde_json::to_value(&input) {
+    decide_on_input(policy_manager, policy_key, serde_json::to_value(&input))
+}
+
+/// [`evaluate_response_policy`] for `input_value`, the serialised input or the error that
+/// serialising it gave.
+fn decide_on_input(
+    policy_manager: &crate::policies::surface_manager::SurfacePolicyManager,
+    policy_key: &str,
+    input_value: Result<Value, serde_json::Error>,
+) -> ResponsePolicyDecision {
+    let input_value = match input_value {
         Ok(v) => v,
         Err(e) => {
             warn!(
                 policy_key = %policy_key,
                 error = %e,
-                "Failed to serialize response policy input, allowing response"
+                "Failed to serialize response policy input, denying response (fail-closed)"
             );
             return ResponsePolicyDecision {
-                allow: true,
+                allow: false,
                 reason: None,
-                error: None,
+                error: Some(crate::observability::PolicyEvaluationError::EvaluationError),
             };
         }
     };
@@ -671,6 +681,22 @@ mod tests {
         assert!(!decision.allow, "an evaluation error fails closed");
         assert_eq!(decision.error, Some(crate::observability::PolicyEvaluationError::EvaluationError));
         assert_eq!(decision.reason, None, "engine error text must not reach audit records or callers");
+    }
+
+    #[test]
+    fn an_input_that_cannot_be_serialised_is_denied_as_an_error() {
+        let manager = manager_with(ALLOW_ALL);
+        let unserialisable = serde_json::from_str::<Value>("{").map(|_| Value::Null);
+
+        let decision = decide_on_input(&manager, "response:pol-1", unserialisable);
+
+        assert!(!decision.allow, "an input that cannot be serialised fails closed");
+        assert_eq!(decision.error, Some(crate::observability::PolicyEvaluationError::EvaluationError));
+        assert_eq!(decision.reason, None);
+        assert!(
+            decide_on_input(&manager, "response:pol-1", serde_json::to_value(minimal_input())).allow,
+            "the same policy allows a serialisable input"
+        );
     }
 
     #[test]
