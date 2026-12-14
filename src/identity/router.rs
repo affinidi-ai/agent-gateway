@@ -421,7 +421,8 @@ pub async fn create_identity_api_router(
         )
         .route("/v1/dashboard/metrics/hierarchical", get(crate::observability::get_hierarchical_metrics))
         .route("/v1/dashboard/system-metrics", get(crate::observability::get_system_metrics))
-        .route("/v1/identities/by-hash/{identity_hash}/rotations", get(crate::observability::get_identity_rotations));
+        .route("/v1/identities/by-hash/{identity_hash}/rotations", get(crate::observability::get_identity_rotations))
+        .route_layer(axum::middleware::from_fn(crate::auth_manager::middleware::require_appliance_wide));
 
     // Add WebSocket routes conditionally based on auth requirement
     info!(
