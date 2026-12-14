@@ -940,7 +940,7 @@ pub(crate) fn build_request_body(protocol: &str) -> serde_json::Value {
     }
 }
 
-async fn send_json_request_to_path_and_record(
+pub(crate) async fn send_json_request_to_path_and_record(
     world: &mut SurfaceWorld,
     path_and_query: &str,
     body: serde_json::Value,
@@ -1029,7 +1029,7 @@ pub(crate) async fn send_json_request_and_record(
     send_json_request_to_path_and_record(world, &path, body, headers).await;
 }
 
-fn build_a2a_message_send_body_with_parts(parts: Vec<serde_json::Value>) -> serde_json::Value {
+pub(crate) fn build_a2a_message_send_body_with_parts(parts: Vec<serde_json::Value>) -> serde_json::Value {
     serde_json::json!({
         "jsonrpc": "2.0",
         "id": "bdd-a2a-proxy-request",
