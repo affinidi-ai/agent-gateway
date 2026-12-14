@@ -108,6 +108,9 @@ describe('SurfacesPage status and drafts', () => {
     expect(await screen.findByTestId('surfaces-state-ready')).toHaveTextContent('Ready');
     expect(screen.getByTestId('surfaces-state-closed')).toHaveTextContent('Draft');
     expect(screen.getByTestId('surfaces-state-off')).toHaveTextContent('Disabled');
+    expect(screen.getByTestId('surfaces-state-ready')).toHaveClass('text-bg-success');
+    expect(screen.getByTestId('surfaces-state-closed')).toHaveClass('text-bg-warning');
+    expect(screen.getByTestId('surfaces-state-off')).toHaveClass('text-bg-secondary');
     expect(screen.getByRole('columnheader', { name: 'Status' })).toBeInTheDocument();
     expect(screen.getByRole('columnheader', { name: 'Transit Points' })).toHaveClass('text-nowrap');
     expect(within(screen.getByTestId('surfaces-row-off')).getAllByText('Disabled')).toHaveLength(1);
@@ -134,7 +137,7 @@ describe('SurfacesPage status and drafts', () => {
     expect(screen.queryByTestId('surfaces-note-ready')).not.toBeInTheDocument();
   });
 
-  it('lists a never-saved surface first, as Draft kept in this browser only, and continues it', async () => {
+  it('lists a never-saved surface first, as Draft with no note, and continues it', async () => {
     writeDraft(USER, neverSaved('mcp_surface_3'));
     renderPage([surface('ready')]);
 
@@ -143,9 +146,7 @@ describe('SurfacesPage status and drafts', () => {
     expect(within(row).getByText('mcp_surface_3')).toBeInTheDocument();
     expect(within(row).getByText('MCP')).toBeInTheDocument();
     expect(screen.getByTestId(`surfaces-state-${NEW_ID}`)).toHaveTextContent('Draft');
-    expect(screen.getByTestId(`surfaces-note-${NEW_ID}`)).toHaveTextContent(
-      '· Kept in this browser only'
-    );
+    expect(screen.queryByTestId(`surfaces-note-${NEW_ID}`)).not.toBeInTheDocument();
 
     fireEvent.click(row);
 

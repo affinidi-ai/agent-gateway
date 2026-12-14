@@ -340,7 +340,7 @@ test.describe('Surface drafts: a new surface', () => {
         await expectPublicAccess(page, true);
     });
 
-    test('the Surfaces list shows it first, kept in this browser only, and opens it on Enter', async ({page}) => {
+    test('the Surfaces list shows it first, as Draft with no note, and opens it on Enter', async ({page}) => {
         await mockSurfaceApi(page);
         const id = await startNewSurfaceDraft(page);
 
@@ -352,7 +352,7 @@ test.describe('Surface drafts: a new surface', () => {
             `surfaces-draft-row-${id}`,
         );
         await expect(page.getByTestId(`surfaces-state-${id}`)).toHaveText('Draft');
-        await expect(page.getByTestId(`surfaces-note-${id}`)).toHaveText('· Kept in this browser only');
+        await expect(page.getByTestId(`surfaces-note-${id}`)).toHaveCount(0);
 
         await page.getByTestId(`surfaces-draft-row-${id}`).focus();
         await page.keyboard.press('Enter');

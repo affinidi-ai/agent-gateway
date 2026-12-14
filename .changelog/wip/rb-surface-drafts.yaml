@@ -26,10 +26,10 @@ changes:
     - timestamp: '2026-12-11T00:00:00Z'
       title: Show surface status and unsaved drafts on the Surfaces list
       description: >-
-        The Surfaces list starts with a Status column showing Ready, Draft or Disabled, the same
-        state the editor header shows, followed by the number of unsaved changes this browser
-        keeps for the surface. Each surface that was never saved is listed above the others as
-        Draft, kept in this browser only, and opening it continues the draft. Sign Out first
+        The Surfaces list starts with a Status column showing Ready (green), Draft (yellow) or
+        Disabled (grey), the same badge the editor header shows, followed by the number of unsaved
+        changes this browser keeps for the surface. Each surface that was never saved is listed
+        above the others as Draft, and opening it continues the draft. Sign Out first
         warns how many unsaved drafts it deletes, then deletes them; a session that ends without
         Sign Out keeps them.
   changed: []

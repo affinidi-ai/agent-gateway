@@ -1102,8 +1102,10 @@ version until the draft is saved.
 - **Saved surfaces.** `useSurfaceDraft` (`hooks/useSurfaceDraft.ts`) drives `/surfaces/<id>`:
   - After the surface loads and the page captures its baseline, a draft kept for it is put back
     and shown in `surface-draft-banner`: "You have unsaved changes from [date, time]. They
-    aren't live yet; the gateway is still running the last saved version.", with **Discard**
-    (`surface-draft-discard-button`) and **Save and apply** (`surface-draft-save-button`).
+    aren't live yet; the gateway is still running the last saved version.", with **Discard
+    changes** (`surface-draft-discard-button`) and **Save and apply** (`surface-draft-save-button`,
+    with the header Save's `fa-save` icon on the left, a spinner while saving; `SaveIcon` in
+    `SurfaceEditorHeader.tsx`).
     Restoring does not keep the draft again, so its time stays that of the last change, and Undo
     after a restore returns to the saved surface.
   - Every change that makes the surface differ from the saved one, layout aside, is kept as it
@@ -1121,13 +1123,15 @@ version until the draft is saved.
   - A successful save deletes the draft; a failed save keeps it and shows why in
     `surface-error-alert`. Deleting the surface deletes its draft, and a draft is deleted once
     nothing differs from the saved surface.
-  - **Discard** in the banner and **Discard changes** in the header ask first
+  - **Discard changes** in the banner and in the header ask first
     (`surface-draft-discard-confirm`), then delete the draft and read the saved surface again from
-    the gateway. The question's text waits for the designer's wording.
+    the gateway. The question's confirm button repeats the button pressed (**Discard changes** or
+    **Discard my changes**, `DISCARD_CHANGES` and `DISCARD_MY_CHANGES` in `surfaceState.ts`);
+    no button is a plain "Discard". The question's text waits for the designer's wording.
   - Back (`surface-back-button`) leaves without a question and keeps the draft. The page shows no "Leave site?" dialog
     and no Undo toast, unless the browser refuses the draft, nobody is signed in with an id, or
     Target authentication waits for a secret or provider: then closing the tab asks first, and Back with changes asks the same Discard question
-    (`surface-draft-discard-confirm`), leaving only on **Discard**, as the changes are kept
+    (`surface-draft-discard-confirm`), leaving only on **Discard changes**, as the changes are kept
     nowhere else. No banner says so; its wording waits for the designer.
   - The page stays mounted when the route moves to another surface; each surface keeps its own
     draft, looked up after that surface loads.
@@ -1147,8 +1151,8 @@ version until the draft is saved.
   - No banner shows on reopening: the banner speaks of a last saved version, which a new surface
     does not have.
   - **Discard changes** asks first (`add-surface-discard-confirm`, the title "Discard changes?"
-    with no body; its wording waits for the designer), then deletes the draft and returns to
-    `/surfaces`.
+    with no body and the confirm button **Discard changes**; its wording waits for the designer),
+    then deletes the draft and returns to `/surfaces`.
 - **Editor header.** `SurfaceEditorHeader` fills the shell's `editorHeader` slot, one slim row
   above the banners and the canvas (`surface-editor-header`), so it stays with the sidebar
   collapsed and in fullscreen. It holds the only Save button; the sidebar's Manage section keeps
@@ -1157,10 +1161,14 @@ version until the draft is saved.
     (`surfaceState`, `surfaceState.ts`): **Disabled** when its status is `disabled`, **Draft**
     when its Access Point is not ready for external access (`access_point_status`), otherwise
     **Ready**. A surface never saved is **Draft**. Unsaved changes never change the badge.
+    `SurfaceStateBadge` colours it with the shared `Badge`: Ready green (`success`), Draft yellow
+    (`warning`), Disabled grey (`secondary`). The DISABLED badge beside the Surface panel's
+    **Surface enabled** switch is separate and stays amber (`text-bg-warning`), as on the other
+    edit pages.
   - "N unsaved changes" (`surface-editor-change-count`, "1 unsaved change" for one) on a saved
     surface while it differs from the saved one, then "Kept in this browser only"
     (`surface-editor-kept`) while a draft is kept. A new surface shows only "Kept in this browser
-    only" once its draft starts, no count, as on the Surfaces list. "Kept in this browser only"
+    only" once its draft starts, no count. "Kept in this browser only"
     does not show while the changes are not kept: the browser refuses the draft, nobody is
     signed in with an id, or Target authentication waits for a secret or provider.
   - **Discard changes** (`surface-editor-discard-button`) while there is something to discard,
@@ -1194,8 +1202,9 @@ version until the draft is saved.
     in place of the return banner, with the draft's changes on the canvas: "This surface changed
     since you started editing." then the designer's sentence '"Save anyway" replaces whatever
     someone else saved in the meantime.', with **Discard my changes**
-    (`surface-changed-since-discard-button`, the same Discard question) and **Save anyway**
-    (`surface-changed-since-save-button`, shown with `surfaces.edit`).
+    (`surface-changed-since-discard-button`, the same Discard question, confirmed with **Discard
+    my changes**) and **Save anyway** (`surface-changed-since-save-button`, shown with
+    `surfaces.edit`, with the same save icon as **Save and apply**).
   - Every save from the page first reads the surface again and compares it with the save the
     draft started on, or, without a kept draft, with the surface as last loaded or saved. When it
     differs nothing is sent and the same banner shows; **Save anyway** saves without the check.
@@ -1205,7 +1214,8 @@ version until the draft is saved.
     message and **Discard my changes** (`surface-deleted-since-discard-button`), and no Save
     anyway. A surface gone on open shows the page's load error with Back to Surfaces and, only for
     a `404` with a kept draft, **Discard my changes** (`surface-deleted-discard-button`). After
-    a surface is gone, Discard asks with no body, deletes the draft and returns to `/surfaces`.
+    a surface is gone, **Discard my changes** asks with no body, deletes the draft and returns to
+    `/surfaces`.
   - Who saved the surface and when is not shown: the gateway does not record it.
 - **Surfaces list.** `SurfacesPage` reads the user's drafts once when it opens (`listDrafts`).
   - The first column, **Status**, shows the saved state in the editor header's badge
@@ -1218,9 +1228,9 @@ version until the draft is saved.
   - Every row, saved or never saved, takes the focus (`tabIndex` 0) and opens on Enter while the
     row itself is focused, as on a click.
   - Each never-saved surface the user keeps (a draft with no saved fingerprint) is a row above
-    the saved ones, the most recently kept first (`surfaces-draft-row-<id>`): Draft and
-    "· Kept in this browser only", its protocol when the draft names one (`newDraftProtocol`) and
-    its name; the other columns stay empty. Clicking it opens `/surfaces/new?draft=<id>`. Only
+    the saved ones, the most recently kept first (`surfaces-draft-row-<id>`): Draft with no note,
+    its protocol when the draft names one (`newDraftProtocol`) and its name; the other columns
+    stay empty. Clicking it opens `/surfaces/new?draft=<id>`. Only
     users with `surfaces.edit` see these rows. The search matches their name, the recent
     activity filter hides them, and while any exist they show in place of the first-surface
     empty state.

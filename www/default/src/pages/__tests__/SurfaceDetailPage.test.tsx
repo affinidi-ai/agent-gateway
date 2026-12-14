@@ -1112,11 +1112,25 @@ describe('SurfaceDetailPage drafts', () => {
     expect(leavePrompted()).toBe(false);
   });
 
+  it('names the return banner buttons Discard changes and Save and apply, with the save icon', async () => {
+    await reopenWithDraft();
+
+    expect(screen.getByTestId('surface-draft-discard-button')).toHaveTextContent(
+      /^Discard changes$/
+    );
+    const save = screen.getByTestId('surface-draft-save-button');
+    expect(save).toHaveTextContent('Save and apply');
+    expect(save.innerHTML).toMatch(/^<i class="fas fa-save /);
+  });
+
   it('asks before Discard, and keeps the changes on Cancel', async () => {
     await reopenWithDraft();
 
     fireEvent.click(screen.getByTestId('surface-draft-discard-button'));
-    fireEvent.click(await screen.findByTestId('surface-draft-discard-confirm-cancel'));
+    expect(await screen.findByTestId('surface-draft-discard-confirm-confirm')).toHaveTextContent(
+      /^Discard changes$/
+    );
+    fireEvent.click(screen.getByTestId('surface-draft-discard-confirm-cancel'));
 
     expect(screen.queryByTestId('surface-draft-discard-confirm')).toBeNull();
     expect(screen.getByTestId('surface-draft-banner')).toBeInTheDocument();
@@ -1337,6 +1351,9 @@ describe('SurfaceDetailPage drafts', () => {
       expect(screen.getByTestId('surface-changed-since-save-button')).toHaveTextContent(
         'Save anyway'
       );
+      expect(screen.getByTestId('surface-changed-since-save-button').innerHTML).toMatch(
+        /^<i class="fas fa-save /
+      );
       expect(screen.queryByTestId('surface-draft-banner')).toBeNull();
       expect(screen.getByTestId('access-point-public')).toHaveTextContent('true');
       expect(screen.queryByTestId('surface-editor-discard-button')).toBeNull();
@@ -1370,7 +1387,9 @@ describe('SurfaceDetailPage drafts', () => {
       await reopenAfterTeammateSaved();
 
       fireEvent.click(screen.getByTestId('surface-changed-since-discard-button'));
-      fireEvent.click(await screen.findByTestId('surface-draft-discard-confirm-confirm'));
+      const confirm = await screen.findByTestId('surface-draft-discard-confirm-confirm');
+      expect(confirm).toHaveTextContent(/^Discard my changes$/);
+      fireEvent.click(confirm);
 
       await waitFor(() =>
         expect(screen.getByTestId('access-point-public')).toHaveTextContent('undefined')

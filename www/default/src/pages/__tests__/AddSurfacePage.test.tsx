@@ -717,7 +717,9 @@ describe('AddSurfacePage drafts', () => {
       editDescription();
 
       fireEvent.click(await screen.findByTestId('surface-editor-discard-button'));
-      fireEvent.click(await screen.findByTestId('add-surface-discard-confirm-confirm'));
+      const confirm = await screen.findByTestId('add-surface-discard-confirm-confirm');
+      expect(confirm).toHaveTextContent(/^Discard changes$/);
+      fireEvent.click(confirm);
 
       expect(await screen.findByTestId('surfaces-list')).toBeInTheDocument();
       expect(listDrafts('user-1')).toEqual([]);

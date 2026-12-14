@@ -1,6 +1,16 @@
 import React from 'react';
 import SurfaceStateBadge from './SurfaceStateBadge';
-import { KEPT_IN_THIS_BROWSER, type SurfaceState, unsavedChangesText } from './surfaceState';
+import {
+  DISCARD_CHANGES,
+  KEPT_IN_THIS_BROWSER,
+  type SurfaceState,
+  unsavedChangesText,
+} from './surfaceState';
+
+/** The icon on the left of every Save button of the surface editor, a spinner while saving. */
+export const SaveIcon: React.FC<{ saving: boolean }> = ({ saving }) => (
+  <i className={`fas ${saving ? 'fa-spinner fa-spin' : 'fa-save'} me-1`} aria-hidden="true" />
+);
 
 export interface SurfaceEditorHeaderProps {
   name: string;
@@ -56,7 +66,7 @@ const SurfaceEditorHeader: React.FC<SurfaceEditorHeaderProps> = ({
           disabled={busy}
           onClick={e => onDiscard(e.currentTarget)}
         >
-          Discard changes
+          {DISCARD_CHANGES}
         </button>
       )}
       {save && (
@@ -68,10 +78,7 @@ const SurfaceEditorHeader: React.FC<SurfaceEditorHeaderProps> = ({
           title={save.title}
           onClick={save.onClick}
         >
-          <i
-            className={`fas ${save.saving ? 'fa-spinner fa-spin' : 'fa-save'} me-1`}
-            aria-hidden="true"
-          />
+          <SaveIcon saving={save.saving} />
           Save and apply
         </button>
       )}

@@ -22,9 +22,13 @@ import { useSurfaceBuilder } from '../components/surface-builder/hooks/useSurfac
 import { useSurfaceHistory } from '../components/surface-builder/hooks/useSurfaceHistory';
 import { useSaveShortcut } from '../components/surface-builder/hooks/useSaveShortcut';
 import { useSurfaceDraft } from '../components/surface-builder/hooks/useSurfaceDraft';
-import SurfaceEditorHeader from '../components/surface-builder/SurfaceEditorHeader';
+import SurfaceEditorHeader, { SaveIcon } from '../components/surface-builder/SurfaceEditorHeader';
 import { surfaceChanges } from '../components/surface-builder/surfaceChanges';
-import { surfaceState } from '../components/surface-builder/surfaceState';
+import {
+  DISCARD_CHANGES,
+  DISCARD_MY_CHANGES,
+  surfaceState,
+} from '../components/surface-builder/surfaceState';
 import {
   configTextOf,
   readDraft,
@@ -162,6 +166,8 @@ const SurfaceDetailPage: React.FC = () => {
   const [discardAnchor, setDiscardAnchor] = useState<HTMLElement | null>(null);
   // Back asks the Discard question while this browser keeps none of the changes, then leaves.
   const [discardLeaves, setDiscardLeaves] = useState(false);
+  // The Discard question's confirm button repeats the button that opened it.
+  const [discardLabel, setDiscardLabel] = useState(DISCARD_CHANGES);
   const [error, setError] = useState<string | null>(null);
   // The last load failed because the gateway has no such surface.
   const [notFound, setNotFound] = useState(false);
@@ -1844,7 +1850,8 @@ const SurfaceDetailPage: React.FC = () => {
     wasDirtyRef.current = isDirty;
   }, [isDirty, currentSignature, DIRTY_DEBUG]);
 
-  const toggleDiscard = (anchor: HTMLElement, leaves = false) => {
+  const toggleDiscard = (anchor: HTMLElement, label = DISCARD_CHANGES, leaves = false) => {
+    setDiscardLabel(label);
     setDiscardLeaves(leaves);
     setDiscardAnchor(prev => (prev === anchor ? null : anchor));
   };
@@ -1855,7 +1862,7 @@ const SurfaceDetailPage: React.FC = () => {
   };
   const handleBack = (anchor: HTMLElement) => {
     if (draft.kept || changeCount === 0) navigate('/surfaces');
-    else toggleDiscard(anchor, true);
+    else toggleDiscard(anchor, DISCARD_CHANGES, true);
   };
   const discardConfirm = discardAnchor ? (
     <ConfirmPopover
@@ -1863,7 +1870,7 @@ const SurfaceDetailPage: React.FC = () => {
       testId="surface-draft-discard-confirm"
       icon="fa-triangle-exclamation"
       title="Discard changes?"
-      confirmLabel="Discard"
+      confirmLabel={discardLabel}
       confirmVariant="danger"
       onConfirm={discardLeaves ? leaveWithoutKeeping : handleDiscardDraft}
       onCancel={() => setDiscardAnchor(null)}
@@ -1911,9 +1918,9 @@ const SurfaceDetailPage: React.FC = () => {
               type="button"
               className="btn btn-outline-secondary"
               data-testid="surface-deleted-discard-button"
-              onClick={e => toggleDiscard(e.currentTarget)}
+              onClick={e => toggleDiscard(e.currentTarget, DISCARD_MY_CHANGES)}
             >
-              Discard my changes
+              {DISCARD_MY_CHANGES}
             </button>
           )}
         </div>
@@ -2049,9 +2056,9 @@ const SurfaceDetailPage: React.FC = () => {
                     className="btn btn-outline-secondary btn-sm"
                     data-testid="surface-deleted-since-discard-button"
                     disabled={saving || deleting}
-                    onClick={e => toggleDiscard(e.currentTarget)}
+                    onClick={e => toggleDiscard(e.currentTarget, DISCARD_MY_CHANGES)}
                   >
-                    Discard my changes
+                    {DISCARD_MY_CHANGES}
                   </button>
                 </div>
               )}
@@ -2071,9 +2078,9 @@ const SurfaceDetailPage: React.FC = () => {
                     className="btn btn-outline-secondary btn-sm"
                     data-testid="surface-changed-since-discard-button"
                     disabled={saving || deleting}
-                    onClick={e => toggleDiscard(e.currentTarget)}
+                    onClick={e => toggleDiscard(e.currentTarget, DISCARD_MY_CHANGES)}
                   >
-                    Discard my changes
+                    {DISCARD_MY_CHANGES}
                   </button>
                   {canEdit && (
                     <button
@@ -2084,6 +2091,7 @@ const SurfaceDetailPage: React.FC = () => {
                       title={saveDisabledReason}
                       onClick={handleSaveAnyway}
                     >
+                      <SaveIcon saving={saving} />
                       Save anyway
                     </button>
                   )}
@@ -2107,7 +2115,7 @@ const SurfaceDetailPage: React.FC = () => {
                     disabled={saving || deleting}
                     onClick={e => toggleDiscard(e.currentTarget)}
                   >
-                    Discard
+                    {DISCARD_CHANGES}
                   </button>
                   {canEdit && (
                     <button
@@ -2118,6 +2126,7 @@ const SurfaceDetailPage: React.FC = () => {
                       title={saveDisabledReason}
                       onClick={handleSave}
                     >
+                      <SaveIcon saving={saving} />
                       Save and apply
                     </button>
                   )}

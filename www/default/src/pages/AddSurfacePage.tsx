@@ -53,7 +53,7 @@ import { saveWarningMessages } from '../components/surface-builder/elements/paym
 import { firstMissingAuthorityNode } from '../components/surface-builder/elements/missingAuthority';
 import { useAuthorityDids } from '../components/surface-builder/hooks/useAuthorityDids';
 import SurfaceEditorHeader from '../components/surface-builder/SurfaceEditorHeader';
-import { surfaceState } from '../components/surface-builder/surfaceState';
+import { DISCARD_CHANGES, surfaceState } from '../components/surface-builder/surfaceState';
 import ConfirmPopover from '../components/shared/ConfirmPopover';
 import './SurfaceBuilder.css';
 
@@ -916,7 +916,7 @@ const AddSurfacePage: React.FC = () => {
           testId="add-surface-discard-confirm"
           icon="fa-triangle-exclamation"
           title="Discard changes?"
-          confirmLabel="Discard"
+          confirmLabel={DISCARD_CHANGES}
           confirmVariant="danger"
           onConfirm={handleDiscardDraft}
           onCancel={() => setDiscardAnchor(null)}

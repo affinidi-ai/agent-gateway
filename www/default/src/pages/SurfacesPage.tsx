@@ -13,7 +13,6 @@ import {
 } from '../components/shared/ProtocolBadge';
 import SurfaceStateBadge from '../components/surface-builder/SurfaceStateBadge';
 import {
-  KEPT_IN_THIS_BROWSER,
   type SurfaceState,
   surfaceState,
   unsavedChangesText,
@@ -381,11 +380,7 @@ const SurfaceList: React.FC<SurfaceListProps> = ({
                       {...rowOpener(() => onOpenDraft(draft))}
                     >
                       <td>
-                        <StatusCell
-                          id={draft.surfaceId}
-                          state="Draft"
-                          note={KEPT_IN_THIS_BROWSER}
-                        />
+                        <StatusCell id={draft.surfaceId} state="Draft" note={null} />
                       </td>
                       <td>
                         {protocol && knownProtocolMeta(protocol) && (

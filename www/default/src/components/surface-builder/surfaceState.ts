@@ -20,3 +20,7 @@ export function unsavedChangesText(count: number): string {
 }
 
 export const KEPT_IN_THIS_BROWSER = 'Kept in this browser only';
+
+/** The buttons that discard a draft; the Discard question's confirm button repeats the one pressed. */
+export const DISCARD_CHANGES = 'Discard changes';
+export const DISCARD_MY_CHANGES = 'Discard my changes';
