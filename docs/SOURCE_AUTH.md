@@ -678,10 +678,42 @@ sequenceDiagram
 
 | Setting | Default | Notes |
 | --- | --- | --- |
-| `allowed_dids` | empty | Empty means any DID is accepted, so a surface with it takes no binding with external consent ([`CREDENTIAL_DELEGATION.md`](CREDENTIAL_DELEGATION.md#external-consent-on-a-transit-point)) |
+| `allowed_dids` | empty | Empty means any DID is accepted, so a surface with it takes no binding with external consent ([`CREDENTIAL_DELEGATION.md`](CREDENTIAL_DELEGATION.md#external-consent-on-a-transit-point)), and the gateway names it in a `WARN` at startup, as it names each enabled variant whose own DID Auth accepts any DID |
 | `challenge_ttl_seconds` | 300 | Capped at 3600. A longer challenge widens the replay window. |
 | `session_ttl_seconds` | 86400 | Capped at 86400. A session is a bearer token. Only the first caller-authentication method mints sessions, so the cap applies to the surface's first method and to each variant's own. A save that sets a value above the cap is refused; a stored value above it still loads, is named in a `WARN` at startup, and its sessions last 86400 seconds, and a save that keeps it is accepted. |
 | `allowed_algorithms` | `["EdDSA"]` | The verifier recognises `EdDSA`, `ES256` and `ML-DSA-87` (an ML-DSA-87 verification method, as a `publicKeyMultibase` Multikey or an `AKP` JWK); a value outside that set is rejected at validation time |
+
+Each answer to `/authenticate` resolves the caller's DID. Surfaces whose DID Auth accepts any DID
+share 8 resolution slots, and surfaces with `allowed_dids` share another 8. Within each pool, the
+answers of one tenant's surfaces, or of one surface without a tenant, hold at most 2 slots at once,
+so no single tenant or surface can hold every slot of its pool. A surface with `allowed_dids`
+refuses an unlisted DID's answer with `401` `did_not_allowed` before it resolves anything, as its
+challenge endpoint does, so answers for DIDs anyone chooses cannot hold up sign-ins on surfaces
+that only listed DIDs reach. An answer takes its DID's pending challenge before it waits for a
+slot, so while it waits, another answer for that DID gets `401` `challenge_mismatch` at once, as
+does an answer with no pending challenge. Each pool admits at most 32 answers at once, resolving or
+waiting, and at most 8 of one tenant or surface without a tenant; past that an answer gets `503`
+`resolver_busy` at once. An answer that waits more than 2 seconds for a slot gets `503` too. A `503`
+gives the challenge back, so the same signed answer can be sent again, and so does an answer whose
+request ends while it waits, such as when its client disconnects. An answer admitted to resolution
+uses its challenge up, whatever the outcome, even when its request ends before the check does. A resolution that gives no DID Document within 10
+seconds fails the answer. A DID whose document failed to resolve is
+refused for 60 seconds without another fetch, and the refusal leaves the challenge in place too.
+Each pool keeps its own memory of failures, so a failure caused through a surface that accepts any
+DID does not refuse that DID on a surface with `allowed_dids`. Each memory holds up to 100,000
+failed DIDs; past that, a new failure is not remembered until older ones expire. A refusal from the
+memory answers like a resolver failure (`502`, `resolver_error`) and is counted under its own
+`result` label, `resolver_recently_failed`. A failed answer's `details` name the DID but not the
+resolver's error text, which goes to the log only. These limits apply to `/authenticate` answers;
+the DID proof checked when a connection is set up resolves without them.
+
+**Accepted risk:** the 8 slots for surfaces that accept any DID are shared by every such surface,
+variant and tenant on the gateway. A challenge costs nothing, and a fresh DID is never in the
+failure memory, so a client that keeps answers for DIDs on slow hosts in flight, through such
+surfaces of at least 4 tenants or surfaces without a tenant, can keep sign-ins on every such
+surface at `503` for as long as it does. Set `allowed_dids` on a surface whose sign-ins must stay
+available. The slots for surfaces with `allowed_dids` can be held the same way only through
+answers for slow listed DIDs of at least 4 tenants or surfaces without a tenant.
 
 `IAT_SKEW_SECONDS` is 120 ([`verify.rs`](../src/didauth/verify.rs)). A JWS is rejected
 when its `iat` is more than 120 seconds in the future. The backdating allowance is

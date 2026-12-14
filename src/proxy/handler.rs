@@ -2507,6 +2507,10 @@ async fn proxy_charged_request(
                 variant_id: state
                     .active_variant_id
                     .clone(),
+                tenant_id: state
+                    .surface
+                    .tenant_id
+                    .clone(),
             };
 
             // Route to appropriate handler based on path
