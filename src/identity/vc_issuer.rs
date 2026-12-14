@@ -944,7 +944,13 @@ impl VCIssuer {
     /// when it was created in the same role, this surface already uses it in that role, and every
     /// other surface using it belongs to the same tenant. A record a surface of another tenant or
     /// of the appliance also uses, or one the issuer cannot check, is not kept, so a takeover that
-    /// already happened does not carry over.
+    /// already happened does not carry over. A tenant surface that keeps a record is recorded as
+    /// its owner.
+    ///
+    /// A surface that has no tenant keeps the bare hash, except for a record a tenant owns, or
+    /// that a surface of a tenant would keep, when this surface does not already use it in that
+    /// role: it then gets a record of its own under the appliance-scoped hash. The tenant stays
+    /// the owner after its surface is deleted.
     pub async fn scoped_payload_hash(
         &self,
         payload_hash: String,
@@ -952,24 +958,114 @@ impl VCIssuer {
         tenant_id: Option<&str>,
         surface_id: Option<&str>,
     ) -> Result<String> {
-        let (Some(tenant_id), Some(surface_id)) = (tenant_id, surface_id) else {
-            if tenant_id.is_none()
-                && surface_id.is_some()
-                && self
-                    .tenant_surface_uses_record(&payload_hash)
-                    .await?
-            {
-                return Ok(crate::identity::identity_hash::scope_caller_hash_to_appliance(&payload_hash));
-            }
+        let Some(surface_id) = surface_id else {
             return Ok(payload_hash);
         };
-        if self
-            .tenant_surface_holds_record(&payload_hash, origin, tenant_id, surface_id)
+        let Some(record) = self
+            .identity_store
+            .find_by_hash(&payload_hash)
             .await?
+        else {
+            return Ok(match tenant_id {
+                Some(tenant_id) => {
+                    crate::identity::identity_hash::scope_caller_hash_to_tenant(&payload_hash, tenant_id)
+                }
+                None => payload_hash,
+            });
+        };
+        match tenant_id {
+            Some(tenant_id) => {
+                if self
+                    .tenant_surface_holds(&record, origin, tenant_id, surface_id)
+                    .await
+                {
+                    self.record_tenant_owner(&record, tenant_id)
+                        .await;
+                    Ok(payload_hash)
+                } else {
+                    Ok(crate::identity::identity_hash::scope_caller_hash_to_tenant(&payload_hash, tenant_id))
+                }
+            }
+            None => {
+                if self
+                    .tenant_owns_record(&record, origin, surface_id)
+                    .await
+                {
+                    Ok(crate::identity::identity_hash::scope_caller_hash_to_appliance(&payload_hash))
+                } else {
+                    Ok(payload_hash)
+                }
+            }
+        }
+    }
+
+    /// Whether a tenant keeps `record` under the bare payload hash, so that an appliance surface
+    /// that does not already use it in this role must not take it: a tenant owns it (recorded when
+    /// its surface kept it, and still so once that surface is deleted), or a surface of some tenant
+    /// would keep it. The tenant found this way is recorded as its owner.
+    async fn tenant_owns_record(
+        &self,
+        record: &AgentIdentityRecord,
+        origin: crate::identity::IdentityOrigin,
+        surface_id: &str,
+    ) -> bool {
+        if record.tenant_id.is_some() {
+            return true;
+        }
+        if record
+            .channel_usage
+            .iter()
+            .any(|usage| {
+                usage.channel_config_id == surface_id
+                    && usage
+                        .role
+                        .is_none_or(|role| role == origin)
+            })
         {
-            Ok(payload_hash)
-        } else {
-            Ok(crate::identity::identity_hash::scope_caller_hash_to_tenant(&payload_hash, tenant_id))
+            return false;
+        }
+        let Some(surfaces) = self.surface_store() else {
+            return false;
+        };
+        for usage in &record.channel_usage {
+            match surfaces
+                .get(&usage.channel_config_id)
+                .await
+            {
+                Ok(Some(surface)) => {
+                    if let Some(tenant_id) = surface.tenant_id.as_deref()
+                        && self
+                            .tenant_surface_holds(record, origin, tenant_id, &usage.channel_config_id)
+                            .await
+                    {
+                        self.record_tenant_owner(record, tenant_id)
+                            .await;
+                        return true;
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "Could not read a surface that uses a payload identity record");
+                }
+            }
+        }
+        false
+    }
+
+    async fn record_tenant_owner(
+        &self,
+        record: &AgentIdentityRecord,
+        tenant_id: &str,
+    ) {
+        if record.tenant_id.is_some() {
+            return;
+        }
+        if let Err(error) = self
+            .identity_store
+            .set_tenant_owner(&record.identity_hash, tenant_id)
+            .await
+        {
+            tracing::warn!(%error, "Could not record the tenant that owns a payload identity record");
         }
     }
 
@@ -994,63 +1090,6 @@ impl VCIssuer {
             .await
     }
 
-    /// Whether a surface of some tenant already uses the record stored under `payload_hash`. A
-    /// surface that cannot be read does not count, so a failed read never changes the identity an
-    /// appliance surface already has.
-    async fn tenant_surface_uses_record(
-        &self,
-        payload_hash: &str,
-    ) -> Result<bool> {
-        let Some(record) = self
-            .identity_store
-            .find_by_hash(payload_hash)
-            .await?
-        else {
-            return Ok(false);
-        };
-        if record
-            .channel_usage
-            .is_empty()
-        {
-            return Ok(false);
-        }
-        let Some(surfaces) = self.surface_store() else {
-            return Ok(false);
-        };
-        for usage in &record.channel_usage {
-            match surfaces
-                .get(&usage.channel_config_id)
-                .await
-            {
-                Ok(Some(surface)) if surface.tenant_id.is_some() => return Ok(true),
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::warn!(%error, "Could not read a surface that uses a payload identity record");
-                }
-            }
-        }
-        Ok(false)
-    }
-
-    async fn tenant_surface_holds_record(
-        &self,
-        payload_hash: &str,
-        origin: crate::identity::IdentityOrigin,
-        tenant_id: &str,
-        surface_id: &str,
-    ) -> Result<bool> {
-        let Some(record) = self
-            .identity_store
-            .find_by_hash(payload_hash)
-            .await?
-        else {
-            return Ok(false);
-        };
-        Ok(self
-            .tenant_surface_holds(&record, origin, tenant_id, surface_id)
-            .await)
-    }
-
     async fn tenant_surface_holds(
         &self,
         record: &AgentIdentityRecord,
@@ -1058,6 +1097,13 @@ impl VCIssuer {
         tenant_id: &str,
         surface_id: &str,
     ) -> bool {
+        if record
+            .tenant_id
+            .as_deref()
+            .is_some_and(|owner| owner != tenant_id)
+        {
+            return false;
+        }
         if record
             .origin
             .is_some_and(|created_as| created_as != origin)
@@ -2342,6 +2388,7 @@ impl VCIssuer {
                     credential_updated_at: None,
                     rotations: Vec::new(),
                     rotation_count: 0,
+                    tenant_id: None,
                 };
                 (provisioned.did, record)
             }

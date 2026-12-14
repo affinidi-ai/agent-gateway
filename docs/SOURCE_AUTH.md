@@ -2798,9 +2798,11 @@ tenant; a record also used by a surface of another tenant or of the appliance, o
 cannot check, is not kept, so the surface gets a new identity scoped to its tenant. An upstream
 answering a tenant surface over Fabric can name a DID of its own in the identity extension only
 when that surface already uses the DID as its managed agent on the same terms; any other DID is
-ignored and the response carries no agent presentation. An appliance-global surface likewise does
-not take a record a tenant's surface already uses under the bare payload hash: it gets a record
-under `SHA-256("appliance-caller|" + payload hash)` instead. Within one tenant, or among
+ignored and the response carries no agent presentation. A tenant surface that keeps a record under
+the bare payload hash is recorded as its owner (`tenant_id` on the identity record), and the tenant
+stays the owner after the surface is deleted. An appliance-global surface does not take a record a
+tenant owns, or one a tenant's surface would keep, unless it already uses the record in that role:
+it gets a record under `SHA-256("appliance-caller|" + payload hash)` instead, and keeps it. Within one tenant, or among
 appliance-global surfaces, a caller can still claim another caller's fields: a payload identity
 proves nothing about who sent it, which is why it is marked `Unverified`.
 

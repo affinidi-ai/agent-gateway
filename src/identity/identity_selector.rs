@@ -786,6 +786,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_tenant_keeps_owning_a_record_after_its_surface_is_deleted() {
+        use crate::surfaces::AgentSurfaceStore;
+        let fixture = fixture().await;
+        let legacy = identify(&fixture, IdentityOrigin::Managed, "surface-t", None).await;
+        save_surface(&fixture, "surface-t", Some("tenant-a")).await;
+        save_surface(&fixture, "surface-g", None).await;
+        let kept = identify(&fixture, IdentityOrigin::Managed, "surface-t", Some("tenant-a")).await;
+        assert_eq!(kept.did, legacy.did);
+        fixture
+            .surfaces
+            .delete("surface-t")
+            .await
+            .unwrap();
+        let appliance = identify(&fixture, IdentityOrigin::Managed, "surface-g", None).await;
+        assert_ne!(appliance.did, legacy.did);
+        let again = identify(&fixture, IdentityOrigin::Managed, "surface-g", None).await;
+        assert_eq!(again.did, appliance.did);
+    }
+
+    #[tokio::test]
+    async fn an_appliance_agent_keeps_its_did_when_a_tenant_caller_sent_its_fields() {
+        let fixture = fixture().await;
+        let managed = identify(&fixture, IdentityOrigin::Managed, "surface-g", None).await;
+        let poisoned = identify(&fixture, IdentityOrigin::ExternalCaller, "surface-t", None).await;
+        assert_eq!(poisoned.did, managed.did);
+        save_surface(&fixture, "surface-t", Some("tenant-a")).await;
+        save_surface(&fixture, "surface-g", None).await;
+        let after = identify(&fixture, IdentityOrigin::Managed, "surface-g", None).await;
+        assert_eq!(after.did, managed.did);
+    }
+
+    #[tokio::test]
+    async fn an_appliance_surface_that_already_uses_a_record_keeps_it_beside_a_tenant_surface() {
+        let fixture = fixture().await;
+        let shared = identify(&fixture, IdentityOrigin::Managed, "surface-g", None).await;
+        identify(&fixture, IdentityOrigin::Managed, "surface-t", None).await;
+        save_surface(&fixture, "surface-t", Some("tenant-a")).await;
+        save_surface(&fixture, "surface-g", None).await;
+        let appliance = identify(&fixture, IdentityOrigin::Managed, "surface-g", None).await;
+        assert_eq!(appliance.did, shared.did);
+        let tenant = identify(&fixture, IdentityOrigin::Managed, "surface-t", Some("tenant-a")).await;
+        assert_ne!(tenant.did, shared.did);
+    }
+
+    #[tokio::test]
     async fn the_scoped_hash_is_the_bare_hash_without_a_tenant_or_a_surface() {
         let fixture = fixture().await;
         for (tenant, surface) in [(None, Some("s")), (Some("t"), None), (None, None)] {

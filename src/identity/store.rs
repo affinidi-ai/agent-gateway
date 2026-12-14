@@ -77,6 +77,17 @@ pub trait IdentityStore: Send + Sync {
         Ok(None)
     }
 
+    /// Record the tenant whose surface keeps the record under the bare payload hash, unless a
+    /// tenant already owns it: an owner, once set, never changes. Returns the owner after the
+    /// call; `None` from stores without owner tracking.
+    async fn set_tenant_owner(
+        &self,
+        _identity_hash: &str,
+        _tenant_id: &str,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+
     /// Record where a managed identity comes from; see
     /// [`filesystem::AgentIdentityRecord::apply_managed_source`]. Stores without provenance
     /// tracking ignore it.

@@ -61,4 +61,5 @@ changes:
         it, keeps its DID; any other tenant surface identity whose fields matched another
         tenant's or the appliance's agent gets a new DID the next time it is seen, which DID-keyed
         policies and trust records will see. Surfaces with no tenant keep the shared hash, except
-        that one no longer takes a record a tenant's surface already uses.
+        that one no longer takes a record a tenant owns or would keep, even after that tenant's
+        surface is deleted; the identity record now names its owning tenant.
