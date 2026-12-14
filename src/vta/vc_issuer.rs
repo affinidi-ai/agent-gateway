@@ -4,7 +4,7 @@
 //! The gateway's own `LocalVcIssuer` builds the credential and signs it with
 //! the gateway-held issuer key. This builds the **same document** — through
 //! the same builder — and has the trust agent sign it with
-//! `keys/sign-document/0.1`, so the private key lives in the agent rather than
+//! `keys/sign-document`, so the private key lives in the agent rather than
 //! in this process.
 //!
 //! Why the gateway builds the credential rather than asking the agent to:
@@ -15,9 +15,10 @@
 //! the context's key and from nothing else the agent holds — in particular not
 //! from the agent's own key.
 //!
-//! The agent returns an `eddsa-jcs-2022` proof, which
-//! [`crate::identity::ssi::verifier`] verifies through
-//! `affinidi-data-integrity` — `ssi` implements no JCS cryptosuite.
+//! The agent returns an `eddsa-jcs-2022` proof from an Ed25519 key, or an
+//! `mldsa87-jcs-2024` one from an ML-DSA-87 key, which
+//! [`crate::identity::ssi::verifier`] verifies through its own JCS verifier —
+//! `ssi` implements no JCS cryptosuite.
 
 use std::sync::Arc;
 
@@ -158,6 +159,27 @@ mod tests {
         assert_eq!(vc["credentialSubject"]["name"], json!("Support bot"));
         assert_eq!(vc["type"], json!(["VerifiableCredential", "AgentIdentityCredential"]));
         assert_eq!(vta.sign_calls(), 1, "one credential is one signature");
+    }
+
+    /// A context whose `did:webvh` signs with an ML-DSA-87 key issues the same
+    /// credential with an `mldsa87-jcs-2024` proof, checked before it is released.
+    #[tokio::test]
+    async fn an_ml_dsa_87_context_issues_the_credential_with_mldsa87_jcs_2024() {
+        let vta =
+            crate::vta::context_identity::mock::MockMlDsa87ContextVta::with_did("gw/agent-1", "agent-1-issuer").await;
+        let url = vta.spawn().await;
+        let client = vta.client(&url, crate::vta::control_key::ControlKey::from_seed([7u8; 32]));
+
+        let vc = VtaVcIssuer::new(client, vta.context_id.clone())
+            .with_contexts(CredentialContexts::Published)
+            .issue(agent("did:key:zAgent"))
+            .await
+            .expect("issued");
+
+        assert_eq!(vc["issuer"], json!(vta.did()));
+        assert_eq!(vc["proof"]["verificationMethod"], json!(vta.verification_method()));
+        assert_eq!(vc["proof"]["cryptosuite"], json!("mldsa87-jcs-2024"));
+        assert_eq!(vc["credentialSubject"]["id"], json!("did:key:zAgent"));
     }
 
     /// The same builder feeds the local issuer, so the document a trust agent

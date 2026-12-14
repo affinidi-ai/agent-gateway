@@ -5622,13 +5622,20 @@ mod tests {
             connection_point_did,
             mediator_did,
             "https://mediator.example.com",
-            None,
+            Some(serde_json::json!({
+                "id": mediator_did,
+                "service": [{
+                    "id": format!("{mediator_did}#didcomm"),
+                    "type": "DIDCommMessaging",
+                    "serviceEndpoint": [{"uri": "https://mediator.example.com", "accept": ["didcomm/v2"]}],
+                }],
+            })),
             &[],
             None,
         )
         .await;
 
-        assert!(created.is_ok());
+        assert!(created.is_ok(), "{:?}", created.err());
         assert!(
             !crate::comm::didcomm::client::test_shutdowns::wait_for_shut_down(
                 connection_point_did,

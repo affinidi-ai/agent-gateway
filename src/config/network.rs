@@ -209,6 +209,14 @@ where
 pub struct DidConfig {
     /// Domain used for did:web generation
     pub domain: String,
+
+    /// The algorithm the gateway signs its own tokens, credentials and presentations with
+    /// when no trust agent signs for it. It is fixed when the gateway creates its identity:
+    /// `mldsa87` mints and publishes an ML-DSA-87 key, `ed25519` or unset does not. Set to the
+    /// other algorithm than its identity has, the gateway refuses to start; unset, it signs
+    /// with the key its identity was created with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_key_algorithm: Option<crate::config::vta::ControlKeyAlgorithm>,
 }
 
 /// WebAuthn configuration

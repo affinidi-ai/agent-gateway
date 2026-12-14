@@ -13,6 +13,7 @@
 pub mod errors;
 pub mod handlers;
 pub mod jwks;
+pub mod ml_dsa;
 pub mod models;
 pub mod router;
 pub mod storage;

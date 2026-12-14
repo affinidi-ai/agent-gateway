@@ -7,6 +7,8 @@ use ed25519_dalek::Verifier as _;
 pub enum DidVerificationKey {
     Ed25519(ed25519_dalek::VerifyingKey),
     P256(p256::ecdsa::VerifyingKey),
+    /// A raw FIPS 204 ML-DSA-87 public key.
+    MlDsa87(Vec<u8>),
 }
 
 impl DidVerificationKey {
@@ -15,6 +17,7 @@ impl DidVerificationKey {
         match self {
             Self::Ed25519(_) => "EdDSA",
             Self::P256(_) => "ES256",
+            Self::MlDsa87(_) => crate::jwt_bearer::ml_dsa::ALG,
         }
     }
 
@@ -42,6 +45,9 @@ impl DidVerificationKey {
                 key.verify(message, &signature)
                     .map_err(|_| "ES256 signature verification failed".to_string())
             }
+            Self::MlDsa87(key) => crate::jwt_bearer::ml_dsa::verifies(key, message, signature)
+                .then_some(())
+                .ok_or_else(|| "ML-DSA-87 signature verification failed".to_string()),
         }
     }
 }
@@ -54,8 +60,9 @@ impl DidVerificationKey {
 /// an error, never a fallback to another key — selecting a different key than
 /// the token names is key-purpose confusion on a multi-key document. With no
 /// `kid` the document must publish exactly one method.
-/// Supports `publicKeyJwk` (OKP/Ed25519, EC/P-256) and `publicKeyMultibase`
-/// (Ed25519 and P-256 multicodec prefixes, or a bare 32-byte Ed25519 key).
+/// Supports `publicKeyJwk` (OKP/Ed25519, EC/P-256, AKP/ML-DSA-87) and
+/// `publicKeyMultibase` (Ed25519, P-256 and ML-DSA-87 multicodec prefixes, or a
+/// bare 32-byte Ed25519 key).
 pub fn verification_key_from_did_document(
     doc: &serde_json::Value,
     kid: Option<&str>,
@@ -109,6 +116,11 @@ pub fn verification_key_from_did_document(
         },
     };
 
+    verification_key_from_method(method)
+}
+
+/// The public key of one verification method.
+pub fn verification_key_from_method(method: &serde_json::Value) -> Result<DidVerificationKey, String> {
     if let Some(jwk) = method.get("publicKeyJwk") {
         return verification_key_from_jwk(jwk);
     }
@@ -139,6 +151,13 @@ pub fn verification_key_from_jwk(jwk: &serde_json::Value) -> Result<DidVerificat
         ("OKP", "Ed25519") => {
             let x = decode_jwk_coordinate(jwk, "x")?;
             ed25519_from_bytes(&x, "JWK")
+        }
+        (crate::jwt_bearer::ml_dsa::KTY, _) => {
+            let jwk: crate::jwt_bearer::jwks::Jwk =
+                serde_json::from_value(jwk.clone()).map_err(|e| format!("Invalid ML-DSA-87 JWK: {e}"))?;
+            crate::jwt_bearer::ml_dsa::public_key_of(&jwk)
+                .map(DidVerificationKey::MlDsa87)
+                .map_err(|e| e.to_string())
         }
         ("EC", "P-256") => {
             let x = decode_jwk_coordinate(jwk, "x")?;
@@ -171,6 +190,9 @@ fn verification_key_from_multibase(multibase: &str) -> Result<DidVerificationKey
     match decoded.as_slice() {
         [0xed, 0x01, key @ ..] => ed25519_from_bytes(key, "multibase"),
         [0x80, 0x24, key @ ..] => p256_from_sec1(key, "multibase"),
+        [0x92, 0x24, key @ ..] if key.len() == crate::jwt_bearer::ml_dsa::PUBLIC_KEY_LEN => {
+            Ok(DidVerificationKey::MlDsa87(key.to_vec()))
+        }
         key if key.len() == 32 => ed25519_from_bytes(key, "multibase"),
         _ => Err("Unsupported multibase key encoding".to_string()),
     }
@@ -388,5 +410,53 @@ mod tests {
         let err = decode_multibase("mABC").unwrap_err();
 
         assert_eq!(err, "Unsupported multibase prefix: m");
+    }
+
+    #[test]
+    fn an_ml_dsa_87_multikey_is_read_as_an_ml_dsa_87_key() {
+        let (_, public) = crate::jwt_bearer::ml_dsa::test_key::key(5);
+        let mut multicodec = crate::jwt_bearer::ml_dsa::MULTICODEC.to_vec();
+        multicodec.extend_from_slice(&public);
+        let method =
+            serde_json::json!({ "publicKeyMultibase": format!("z{}", bs58::encode(&multicodec).into_string()) });
+
+        let key = verification_key_from_method(&method).unwrap();
+
+        assert_eq!(key, DidVerificationKey::MlDsa87(public));
+        assert_eq!(key.algorithm(), "ML-DSA-87");
+    }
+
+    #[test]
+    fn an_ml_dsa_87_akp_jwk_is_read_as_an_ml_dsa_87_key() {
+        let (_, public) = crate::jwt_bearer::ml_dsa::test_key::key(5);
+        let jwk = crate::jwt_bearer::ml_dsa::public_jwk(&public, "k");
+
+        assert_eq!(verification_key_from_jwk(&jwk).unwrap(), DidVerificationKey::MlDsa87(public));
+    }
+
+    #[test]
+    fn a_truncated_ml_dsa_87_multikey_is_refused() {
+        let mut multicodec = crate::jwt_bearer::ml_dsa::MULTICODEC.to_vec();
+        multicodec.extend_from_slice(&[1u8; 100]);
+        let method =
+            serde_json::json!({ "publicKeyMultibase": format!("z{}", bs58::encode(&multicodec).into_string()) });
+
+        assert!(verification_key_from_method(&method).is_err());
+    }
+
+    #[test]
+    fn an_ml_dsa_87_key_verifies_only_its_own_signature() {
+        let (seed, public) = crate::jwt_bearer::ml_dsa::test_key::key(5);
+        let signature = affinidi_crypto::ml_dsa::sign_ml_dsa_87(&seed, b"message").unwrap();
+        let key = DidVerificationKey::MlDsa87(public);
+
+        assert!(
+            key.verify(b"message", &signature)
+                .is_ok()
+        );
+        assert!(
+            key.verify(b"another message", &signature)
+                .is_err()
+        );
     }
 }

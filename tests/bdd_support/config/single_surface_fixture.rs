@@ -135,6 +135,8 @@ pub struct SurfaceConfigBuilder {
     /// The gateway logs at info level, which shows its `audit` target events and its
     /// delegation events.
     pub logs_at_info: bool,
+    /// The gateway's `did.signing_key_algorithm`; the harness pins `ed25519` when absent.
+    pub signing_key_algorithm: Option<&'static str>,
     /// The tenant that owns the surface; appliance-wide when absent.
     pub tenant_id: Option<String>,
     /// The `[credential_policy]` rules the gateway starts with set to `enforce`.
@@ -159,6 +161,8 @@ pub struct SurfaceConfigBuilder {
     pub control_key_trust_agent: Option<ControlKeyTrustAgentSetup>,
     /// `[vta] control_key_rotation_days` of that block.
     pub control_key_rotation_days: Option<u32>,
+    /// `[vta] control_key_algorithm` of that block.
+    pub control_key_algorithm: Option<&'static str>,
     /// `[vta] connection_key_switch_timeout_secs`, so a rotation the trust agent refuses rolls back quickly.
     pub connection_key_switch_timeout_secs: Option<u64>,
     /// `[vta] context_did_method = "did_webvh"` with this `context_did_hosting`: `vta_server`
@@ -399,6 +403,7 @@ impl Default for SurfaceConfigBuilder {
             audit_log_keeps_every_event: false,
             feature_flags_on: Vec::new(),
             logs_at_info: false,
+            signing_key_algorithm: None,
             tenant_id: None,
             enforced_credential_rules: Vec::new(),
             token_request_timeout_secs: None,
@@ -410,6 +415,7 @@ impl Default for SurfaceConfigBuilder {
             writes_log_directory: false,
             control_key_trust_agent: None,
             control_key_rotation_days: None,
+            control_key_algorithm: None,
             context_did_webvh_hosting: None,
             connection_key_switch_timeout_secs: None,
             serves_dashboard: false,
