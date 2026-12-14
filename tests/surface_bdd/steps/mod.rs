@@ -28,6 +28,7 @@ pub mod operator_avatar;
 pub mod passkey_sign_in_challenge;
 pub mod policy_changes;
 pub mod policy_input_capture;
+pub mod policy_limits;
 pub mod provider_token;
 pub mod request_forwarded;
 pub mod response_auth;
