@@ -97,48 +97,60 @@ fn status_for(
 
 static STATUS: RwLock<Option<ControlKeyStatus>> = RwLock::new(None);
 
-/// The control key's status, when this gateway holds one it can rotate.
-pub fn status() -> Option<ControlKeyStatus> {
-    let mut status = STATUS
+/// The status last recorded, without reading the did:webvh log.
+fn stored_status() -> Option<ControlKeyStatus> {
+    STATUS
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone()?;
+        .clone()
+}
+
+/// The control key's status, when this gateway holds one it can rotate.
+pub async fn status() -> Option<ControlKeyStatus> {
+    let mut status = stored_status()?;
     let live = live();
     let key = live
         .as_deref()
         .map(|live| &live.key);
+    let log = match key {
+        Some(super::RotatableKey::PublishedWebvh { auth_dir, .. }) => {
+            crate::storage::did_artifacts::read_did_log_raw(auth_dir)
+                .await
+                .ok()
+                .flatten()
+        }
+        Some(super::RotatableKey::DidKey(_)) | None => None,
+    };
     status.pqc_rotation_available = pqc_rotation_available(
         key,
+        log.as_deref(),
         crate::server::mode::is_standby(),
         seconds_until_allowed(status.rotated_at, Utc::now()).is_some(),
     );
-    status.did_log_nearly_full = match key {
-        Some(super::RotatableKey::PublishedWebvh { auth_dir, .. }) => {
-            crate::storage::did_artifacts::did_log_len(auth_dir)
-                .is_some_and(crate::storage::did_artifacts::log_nearly_full)
-        }
-        Some(super::RotatableKey::DidKey(_)) | None => false,
-    };
+    status.did_log_nearly_full = log
+        .as_deref()
+        .is_some_and(|raw| crate::storage::did_artifacts::log_nearly_full(raw.len()));
     Some(status)
 }
 
 /// Whether the `[vta]` block's key can be rotated to ML-DSA-87 now: a file key
 /// behind the `did:webvh` the gateway publishes, on the active node, with no
 /// rotation running, the last one at least [`MIN_MANUAL_INTERVAL`] ago, and
-/// room in its log for another key. A `did:key`, an `env://` or ephemeral key
-/// and an operator-hosted `auth_did` have no such rotation.
+/// room in its `log` for another key, so not when the log cannot be read. A
+/// `did:key`, an `env://` or ephemeral key and an operator-hosted `auth_did`
+/// have no such rotation.
 fn pqc_rotation_available(
     key: Option<&super::RotatableKey>,
+    log: Option<&str>,
     standby: bool,
     too_soon: bool,
 ) -> bool {
     match key {
-        Some(super::RotatableKey::PublishedWebvh { path, auth_dir, .. }) => {
+        Some(super::RotatableKey::PublishedWebvh { path, .. }) => {
             !standby
                 && !too_soon
                 && !control_rotation::is_rotating(path)
-                && crate::storage::did_artifacts::did_log_raw_blocking(auth_dir)
-                    .is_none_or(|raw| super::auth_did::room_for_ml_dsa_87_rotation(&raw))
+                && log.is_some_and(super::auth_did::room_for_ml_dsa_87_rotation)
         }
         Some(super::RotatableKey::DidKey(_)) | None => false,
     }
@@ -390,7 +402,7 @@ async fn perform(
         user_id = user.unwrap_or(""),
         "the gateway's control key on its trust agent was rotated",
     );
-    let next = status().and_then(|s| s.next_rotation_at);
+    let next = stored_status().and_then(|s| s.next_rotation_at);
     Ok(Report {
         previous_control_did: rotated.previous_did,
         control_did: rotated.new_did,
@@ -422,7 +434,7 @@ pub async fn rotate_now(
     precondition(crate::server::mode::is_standby(), live.is_some())?;
     let live = live.ok_or(RotateNowError::NotConfigured)?;
     if trigger == Trigger::Api
-        && let Some(seconds) = seconds_until_allowed(status().and_then(|s| s.rotated_at), Utc::now())
+        && let Some(seconds) = seconds_until_allowed(stored_status().and_then(|s| s.rotated_at), Utc::now())
     {
         return Err(RotateNowError::TooSoon(seconds));
     }
@@ -509,7 +521,7 @@ async fn schedule_loop() {
             _ = modes.recv() => {}
         }
         wait = std::time::Duration::from_secs(3600);
-        let current = status();
+        let current = stored_status();
         let connected = current.is_some();
         let due = current
             .as_ref()
@@ -667,28 +679,31 @@ mod tests {
             did: "did:webvh:Qm:gw.example:vta-auth".to_string(),
             auth_dir: PathBuf::from("/keys/vta_auth"),
         };
-        assert!(pqc_rotation_available(Some(&published), false, false));
-        assert!(!pqc_rotation_available(Some(&published), true, false), "a standby never rotates");
+        let log = Some("{}\n");
+        assert!(pqc_rotation_available(Some(&published), log, false, false));
+        assert!(!pqc_rotation_available(Some(&published), log, true, false), "a standby never rotates");
         assert!(
-            !pqc_rotation_available(Some(&published), false, true),
+            !pqc_rotation_available(Some(&published), log, false, true),
             "not while a rotation asked for now would be refused as too soon"
         );
+        assert!(
+            !pqc_rotation_available(Some(&published), None, false, false),
+            "not while the log cannot be read, since the rotation would be refused"
+        );
         let did_key = crate::vta::RotatableKey::DidKey(PathBuf::from("/keys/control"));
-        assert!(!pqc_rotation_available(Some(&did_key), false, false));
-        assert!(!pqc_rotation_available(None, false, false), "env, ephemeral and operator-hosted keys");
+        assert!(!pqc_rotation_available(Some(&did_key), None, false, false));
+        assert!(!pqc_rotation_available(None, None, false, false), "env, ephemeral and operator-hosted keys");
     }
 
     #[test]
     fn a_published_key_whose_log_has_no_room_offers_no_rotation() {
-        let dir = tempfile::tempdir().expect("tempdir");
         let line = format!("{{\"x\":\"{}\"}}\n", "a".repeat(10_000));
-        std::fs::write(dir.path().join("did.jsonl"), line.repeat(19)).unwrap();
         let published = crate::vta::RotatableKey::PublishedWebvh {
             path: PathBuf::from("/keys/pqc-offer-full-test"),
             did: "did:webvh:Qm:gw.example:vta-auth".to_string(),
-            auth_dir: dir.path().to_path_buf(),
+            auth_dir: PathBuf::from("/keys/vta_auth"),
         };
-        assert!(!pqc_rotation_available(Some(&published), false, false));
+        assert!(!pqc_rotation_available(Some(&published), Some(&line.repeat(19)), false, false));
     }
 
     #[test]

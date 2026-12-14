@@ -813,18 +813,26 @@ async fn present_one(
     state: &VtaConnectionAdminState,
     connection: VtaConnection,
 ) -> VtaConnection {
-    let algorithm = control_key_algorithm(state, &connection).await;
-    let room = published_log(state, &connection)
-        .await
-        .is_none_or(|raw| crate::vta::auth_did::room_for_ml_dsa_87_rotation(&raw));
-    present(connection, state.key_rotator.is_some() && room, algorithm)
+    let log = published_log(state, &connection).await;
+    let algorithm = control_key_algorithm(&connection, log.as_ref());
+    present(connection, state.key_rotator.is_some() && has_room(log.as_ref()), algorithm)
 }
 
-/// The log of the `did:webvh` the gateway publishes for `connection`, if any.
+/// Whether a rotation has room in the published `log`: always without one, never
+/// when it cannot be read, since the rotation would then be refused.
+fn has_room(log: Option<&Option<String>>) -> bool {
+    log.is_none_or(|raw| {
+        raw.as_deref()
+            .is_some_and(crate::vta::auth_did::room_for_ml_dsa_87_rotation)
+    })
+}
+
+/// The log of the `did:webvh` the gateway publishes for `connection`: `None`
+/// when it publishes none, `Some(None)` when the log is missing or cannot be read.
 async fn published_log(
     state: &VtaConnectionAdminState,
     connection: &VtaConnection,
-) -> Option<String> {
+) -> Option<Option<String>> {
     connection
         .control_did
         .as_deref()?
@@ -835,18 +843,21 @@ async fn published_log(
         .as_ref()?
         .dir(&connection.id)
         .ok()?;
-    crate::storage::did_artifacts::read_did_log_raw(&dir)
-        .await
-        .ok()?
+    Some(
+        crate::storage::did_artifacts::read_did_log_raw(&dir)
+            .await
+            .ok()
+            .flatten(),
+    )
 }
 
 /// The algorithm of the connection's control key, read from its public key,
 /// never from the secrets store: a `did:key` names an Ed25519 key, and a
 /// published `did:webvh` declares the key at the connection's verification
-/// method. `None` when the connection holds no key or the log cannot be read.
-async fn control_key_algorithm(
-    state: &VtaConnectionAdminState,
+/// method in `log`. `None` when the connection holds no key or the log cannot be read.
+fn control_key_algorithm(
     connection: &VtaConnection,
+    log: Option<&Option<String>>,
 ) -> Option<crate::config::vta::ControlKeyAlgorithm> {
     connection
         .control_key_ref
@@ -861,14 +872,7 @@ async fn control_key_algorithm(
     if let Some(multibase) = did.strip_prefix("did:key:") {
         return crate::vta::control_key::multikey_algorithm(multibase);
     }
-    let dir = state
-        .auth_did_publisher
-        .as_ref()?
-        .dir(&connection.id)
-        .ok()?;
-    let raw = crate::storage::did_artifacts::read_did_log_raw(&dir)
-        .await
-        .ok()??;
+    let raw = log?.as_deref()?;
     let fragment = connection
         .control_key_state
         .verification_method
@@ -877,7 +881,7 @@ async fn control_key_algorithm(
         .rsplit('#')
         .next()?
         .to_string();
-    crate::vta::auth_did::declared_keys(&raw)
+    crate::vta::auth_did::declared_keys(raw)
         .into_iter()
         .find(|key| key.fragment == fragment)
         .and_then(|key| crate::vta::control_key::multikey_algorithm(&key.multibase))
@@ -2024,7 +2028,7 @@ pub async fn vta_status(
             "context_did_hosting": config.context_did_hosting.as_str(),
             // The control key this gateway rotates with `acl/swap-key`: absent
             // unless it holds a `did:key` control key in a file.
-            "control_key": if sees_bootstrap { crate::vta::control_key_live::status() } else { None },
+            "control_key": if sees_bootstrap { crate::vta::control_key_live::status().await } else { None },
             // What this appliance signs with when nobody has said, and why
             //. Reported so "why is it signing with this?" never
             // requires reading config or code.
@@ -4274,6 +4278,15 @@ mod tests {
             "gw.example.com".to_string(),
         )));
         (state, dir)
+    }
+
+    #[test]
+    fn a_published_log_that_cannot_be_read_has_no_room_for_a_rotation() {
+        assert!(has_room(None), "a did:key connection publishes no log");
+        assert!(has_room(Some(&Some("{}\n".to_string()))));
+        assert!(!has_room(Some(&None)));
+        let full = format!("{{\"x\":\"{}\"}}\n", "a".repeat(10_000)).repeat(19);
+        assert!(!has_room(Some(&Some(full))));
     }
 
     /// The identifier the operator is asked to grant is the published
