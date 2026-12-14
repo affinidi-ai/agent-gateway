@@ -185,6 +185,7 @@ pub async fn connect_legacy_sse(
     let response = client
         .get(sse_url)
         .header(ACCEPT, CT_EVENT_STREAM)
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
         .send()
         .await?;
 
@@ -842,12 +843,58 @@ pub enum LegacySseError {
     OutsideTargetBase,
     #[error("{0}")]
     Failed(String),
+    /// The session accepted the request, then gave no answer: the upstream may
+    /// have acted on it, so it is not sent again.
+    #[error("{0}")]
+    AnswerLost(String),
+    /// The session stream came back compressed although the gateway asked for
+    /// an uncompressed one, so its events cannot be read.
+    #[error("the Legacy SSE session stream is compressed")]
+    Compressed,
 }
 
 impl From<String> for LegacySseError {
     fn from(message: String) -> Self {
         Self::Failed(message)
     }
+}
+
+/// Whether an upstream's `status` to a plain POST of the legacy `body` means a
+/// Legacy SSE server, so the request goes through a Legacy SSE session: `404`
+/// or `405` to a request ([`is_legacy_sse_request`]) outside an MCP session. A
+/// `404` in a session means the session ended and a `400` is a Streamable HTTP
+/// server refusing the message: each goes back to the caller.
+pub fn falls_back_to_legacy_sse(
+    status: u16,
+    body: &[u8],
+    in_session: bool,
+) -> bool {
+    matches!(status, 404 | 405) && !in_session && is_legacy_sse_request(body)
+}
+
+/// Whether the gateway takes a message that expects no reply (a notification or
+/// a client's answer, [`crate::mcp::validation::expects_no_reply`]) with `202`
+/// itself after the upstream refused its plain POST with `404` or `405` outside
+/// an MCP session. A Legacy SSE session is shared by every caller and gives each
+/// request its own id, so a caller's cancellation or answer naming an id would
+/// reach another caller's request: it is not posted there.
+pub fn acknowledges_for_legacy_sse(
+    status: u16,
+    body: &[u8],
+    in_session: bool,
+) -> bool {
+    matches!(status, 404 | 405) && !in_session && crate::mcp::validation::expects_no_reply(body)
+}
+
+/// Whether a legacy `body` goes through a Legacy SSE session: a JSON-RPC
+/// request, with a string `method` and an `id`.
+pub fn is_legacy_sse_request(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|message| {
+        crate::mcp::validation::is_request(&message)
+            && message
+                .get("method")
+                .is_some_and(serde_json::Value::is_string)
+    })
 }
 
 /// The key a session is cached under: `base_url`, and for a surface with Response
@@ -996,6 +1043,7 @@ impl UpstreamSseSession {
             client
                 .get(&sse_url)
                 .header(ACCEPT, CT_EVENT_STREAM)
+                .header(reqwest::header::ACCEPT_ENCODING, "identity")
                 .send()
                 .await,
             check,
@@ -1005,6 +1053,10 @@ impl UpstreamSseSession {
 
         if !response.status().is_success() {
             return Err(format!("SSE endpoint returned {}", response.status()).into());
+        }
+        // The gateway reads every event of the session, and does not decompress.
+        if crate::proxy::upstream_body::is_compressed(response.headers()) {
+            return Err(LegacySseError::Compressed);
         }
 
         let mut byte_stream = response.bytes_stream();
@@ -1274,12 +1326,11 @@ impl UpstreamSseSession {
             return Ok(String::new());
         };
         match timeout(Duration::from_secs(30), rx).await {
-            Ok(Ok(data)) if !data.is_empty() => with_caller_id(&data, caller_id),
-            Ok(Ok(_)) => Err("SSE session closed before response was received".to_string()),
-            Ok(Err(_)) => Err("SSE session closed before response".to_string()),
-            Err(_) => Err("Timeout waiting for response from upstream SSE".to_string()),
+            Ok(Ok(data)) if !data.is_empty() => with_caller_id(&data, caller_id).map_err(LegacySseError::from),
+            Ok(Ok(_)) => Err(LegacySseError::AnswerLost("SSE session closed before response was received".to_string())),
+            Ok(Err(_)) => Err(LegacySseError::AnswerLost("SSE session closed before response".to_string())),
+            Err(_) => Err(LegacySseError::AnswerLost("Timeout waiting for response from upstream SSE".to_string())),
         }
-        .map_err(LegacySseError::from)
     }
 }
 
@@ -1488,7 +1539,9 @@ pub async fn send_via_persistent_sse(
         .await
     {
         Ok(resp) => Ok(resp),
-        Err(e @ LegacySseError::Unauthenticated(_)) => Err(e),
+        Err(e @ (LegacySseError::Unauthenticated(_) | LegacySseError::AnswerLost(_) | LegacySseError::Compressed)) => {
+            Err(e)
+        }
         Err(e) if !session.is_alive() => {
             tracing::warn!(
                 channel = channel_name,
@@ -1516,6 +1569,50 @@ pub async fn send_via_persistent_sse(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The session stream is asked for uncompressed, and one compressed all the same is refused
+    /// as [`LegacySseError::Compressed`]: its events cannot be read.
+    #[tokio::test]
+    async fn a_compressed_legacy_sse_session_stream_is_refused() {
+        let asked = Arc::new(Mutex::new(None::<String>));
+        let app = axum::Router::new().route(
+            "/sse",
+            axum::routing::get({
+                let asked = asked.clone();
+                move |headers: axum::http::HeaderMap| async move {
+                    *asked.lock().await = headers
+                        .get(reqwest::header::ACCEPT_ENCODING)
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_string);
+                    (
+                        [
+                            (axum::http::header::CONTENT_TYPE, CT_EVENT_STREAM),
+                            (axum::http::header::CONTENT_ENCODING, "gzip"),
+                        ],
+                        vec![0x1f_u8, 0x8b, 0x08, 0x00],
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let outcome = UpstreamSseSession::connect(
+            &reqwest::Client::new(),
+            &format!("http://{address}"),
+            "test",
+            1024 * 1024,
+            None,
+            None,
+        )
+        .await;
+
+        assert!(matches!(outcome, Err(LegacySseError::Compressed)), "{:?}", outcome.err());
+        assert_eq!(asked.lock().await.as_deref(), Some("identity"));
+    }
 
     /// Two callers sharing an upstream session with the same JSON-RPC id each
     /// get their own response, with their own id, even when the upstream
@@ -1615,6 +1712,84 @@ mod tests {
         let (a, b) = tokio::join!(call("a"), call("b"));
         assert_eq!((&a["id"], &a["result"]["who"]), (&serde_json::json!(1), &serde_json::json!("a")), "{a}");
         assert_eq!((&b["id"], &b["result"]["who"]), (&serde_json::json!(1), &serde_json::json!("b")), "{b}");
+    }
+
+    /// A request the session accepted runs on the upstream, so when the
+    /// session dies before its answer comes back it is not posted again on a
+    /// new session: a `tools/call` would run twice.
+    #[tokio::test]
+    async fn a_request_accepted_before_the_session_died_is_not_posted_again() {
+        use axum::response::sse::Event;
+        use tokio::sync::mpsc;
+
+        let stream: Arc<Mutex<Option<mpsc::Sender<Event>>>> = Arc::new(Mutex::new(None));
+        let tool_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let opened = stream.clone();
+        let posted = stream.clone();
+        let counted = tool_calls.clone();
+        let app = axum::Router::new()
+            .route(
+                "/sse",
+                axum::routing::get(move || {
+                    let opened = opened.clone();
+                    async move {
+                        let (events, receiver) = mpsc::channel::<Event>(16);
+                        *opened.lock().await = Some(events);
+                        let endpoint = futures::stream::once(async {
+                            Event::default()
+                                .event("endpoint")
+                                .data("/messages")
+                        });
+                        Sse::new(
+                            endpoint
+                                .chain(ReceiverStream::new(receiver))
+                                .map(Ok::<_, Infallible>),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/messages",
+                axum::routing::post(move |axum::Json(request): axum::Json<serde_json::Value>| {
+                    let posted = posted.clone();
+                    let counted = counted.clone();
+                    async move {
+                        let mut stream = posted.lock().await;
+                        if request["method"] == "initialize" {
+                            let answer = serde_json::json!({"jsonrpc": "2.0", "id": request["id"], "result": {}});
+                            stream
+                                .as_ref()
+                                .unwrap()
+                                .send(Event::default().data(answer.to_string()))
+                                .await
+                                .unwrap();
+                        } else if request["method"] == "tools/call" {
+                            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            stream.take();
+                        }
+                        axum::http::StatusCode::ACCEPTED
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let body = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "pay"}});
+        let sent = send_via_persistent_sse(
+            &reqwest::Client::new(),
+            &format!("http://{address}"),
+            body.to_string().as_bytes(),
+            "test",
+            1024 * 1024,
+            None,
+            None,
+        )
+        .await;
+        assert!(sent.is_err(), "{sent:?}");
+        assert_eq!(tool_calls.load(std::sync::atomic::Ordering::SeqCst), 1, "the tool call was posted once");
     }
 
     /// Only a response answers a waiter: a server request or a string id that

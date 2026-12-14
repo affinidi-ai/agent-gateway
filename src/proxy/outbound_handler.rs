@@ -7944,18 +7944,30 @@ fn is_rpc_extended_card_request(ctx: &OutboundPipelineContext) -> bool {
             .is_some_and(crate::a2a::is_extended_agent_card_method)
 }
 
-/// An MCP Transit Point's target is asked for an uncompressed answer, whatever
-/// the agent accepts: the gateway does not decompress, so tool gating and the
+/// Whether the gateway reads a Transit Point's answer: tool gating on an MCP
+/// Transit Point, or a response policy on any.
+fn transit_reads_answer(ctx: &OutboundPipelineContext) -> bool {
+    ctx.virtual_channel.protocol == crate::config::agent_surface::TransitProtocol::Mcp
+        || ctx
+            .virtual_channel
+            .response_policy
+            .is_some()
+}
+
+/// The target of a Transit Point whose answer the gateway reads
+/// ([`transit_reads_answer`]) is asked for an uncompressed answer, whatever the
+/// agent accepts: the gateway does not decompress, so tool gating and the
 /// response checks read the body as it is sent.
 fn request_uncompressed_mcp_response(ctx: &mut OutboundPipelineContext) {
-    if ctx.virtual_channel.protocol == crate::config::agent_surface::TransitProtocol::Mcp {
+    if transit_reads_answer(ctx) {
         ctx.original_headers
             .insert(axum::http::header::ACCEPT_ENCODING, axum::http::HeaderValue::from_static("identity"));
     }
 }
 
-/// An MCP Transit Point's target, and the target of a public agent card read,
-/// are asked for an uncompressed answer ([`request_uncompressed_mcp_response`],
+/// The target of a Transit Point whose answer the gateway reads, and the target
+/// of a public agent card read, are asked for an uncompressed answer
+/// ([`request_uncompressed_mcp_response`],
 /// [`request_uncompressed_agent_card`]); one compressed all the same is
 /// refused, an agent card only when it would be rewritten. Tool gating and the
 /// response checks read the body as it is sent, and a card that cannot be
@@ -7967,9 +7979,7 @@ fn refuse_a_compressed_answer(
     let UpstreamResponse::Http(response) = upstream else {
         return Ok(());
     };
-    if ctx.virtual_channel.protocol != crate::config::agent_surface::TransitProtocol::Mcp
-        && !is_agent_card_response(&ctx.request_path, response.status())
-    {
+    if !transit_reads_answer(ctx) && !is_agent_card_response(&ctx.request_path, response.status()) {
         return Ok(());
     }
     if crate::proxy::upstream_body::is_compressed(response.headers()) {
@@ -20777,18 +20787,25 @@ mod tests {
         }
     }
 
-    /// An MCP Transit Point's target that compresses its answer although the
-    /// gateway asked for none is refused: tool gating and the response checks
-    /// read the body as it is sent, and would read none of it. Other Transit
-    /// Points pass a compressed answer on, as before.
+    /// The target of an MCP Transit Point, or of one with a response policy,
+    /// is asked for an uncompressed answer and one compressed all the same is
+    /// refused: tool gating and the response checks read the body as it is
+    /// sent, and would read none of it. Other Transit Points keep the agent's
+    /// own encoding and pass a compressed answer on, as before.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_compressed_answer_on_an_mcp_transit_point_is_refused() {
+    async fn a_compressed_answer_a_transit_point_checks_is_refused() {
         use crate::delegation_vault::grants::GrantKey;
         use crate::delegation_vault::revocation::tests::{Answer, RecordingServer};
         let key = GrantKey::owner(None, "transit-fabric", VENDOR_HOP, "fixture-vendor");
-        for (protocol, encoding, refused) in
-            [("mcp", "gzip", true), ("mcp", "identity", false), ("http", "gzip", false), ("mcp", "br, gzip", true)]
-        {
+        for (protocol, response_policy, encoding, refused) in [
+            ("mcp", false, "gzip", true),
+            ("mcp", false, "identity", false),
+            ("http", false, "gzip", false),
+            ("mcp", false, "br, gzip", true),
+            ("http", true, "gzip", true),
+            ("a2a", true, "gzip", true),
+            ("http", true, "identity", false),
+        ] {
             let authorization_server = RecordingServer::start_answering(vec![Answer::status(200)]).await;
             let vendor =
                 RecordingServer::start_answering(vec![Answer::status(200).with_header("Content-Encoding", encoding)])
@@ -20796,13 +20813,31 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let state = fixture_grant_state(directory.path(), &authorization_server, &vendor).await;
             store_grant(&state, key.clone(), "access", 3600).await;
-            let surface = fixture_surface(&vendor, "owner", protocol);
+            let mut point = vendor_transit_point(VENDOR_HOP, "fixture-vendor", "owner");
+            point["target_endpoint"] = json!(format!("{}/mcp", vendor.origin()));
+            point["protocol"] = json!(protocol);
+            if response_policy {
+                point["response_policy"] = json!({"policy_definition_id": "check-answers"});
+            }
+            let surface = transit_surface(json!([point]), json!([]));
             let mut ctx = external_grant_context(&surface, VENDOR_HOP, Some(&"a".repeat(64)));
+            ctx.original_headers
+                .insert(axum::http::header::ACCEPT_ENCODING, "gzip".parse().unwrap());
             let sent = send_with_grant(&state, &mut ctx).await;
             assert_eq!(
                 matches!(sent, Err(OutboundPipelineError::UpstreamResponseCompressed)),
                 refused,
-                "{protocol} {encoding}: {sent:?}"
+                "{protocol} {response_policy} {encoding}: {sent:?}"
+            );
+            let asked = if protocol == "mcp" || response_policy {
+                "identity"
+            } else {
+                "gzip"
+            };
+            assert_eq!(
+                ctx.original_headers[axum::http::header::ACCEPT_ENCODING],
+                asked,
+                "{protocol} {response_policy}"
             );
         }
     }

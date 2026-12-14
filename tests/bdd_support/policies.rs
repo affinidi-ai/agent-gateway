@@ -173,6 +173,20 @@ allow if {{
     )
 }
 
+pub fn build_mcp_tool_source_ip_policy(source_ip: &str) -> String {
+    let source_ip_literal = serde_json::to_string(source_ip).expect("source address should serialize");
+    format!(
+        r#"package surface.policy
+
+default allow = false
+
+allow if {{
+    input.request.source_ip == {source_ip_literal}
+}}
+"#
+    )
+}
+
 pub fn build_mcp_tool_allow_all_policy() -> String {
     "package surface.policy\n\ndefault allow = true\n".to_string()
 }

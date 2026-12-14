@@ -264,6 +264,62 @@ pub fn client_wants_sse(headers: &axum::http::HeaderMap) -> bool {
         .is_some_and(|accept| accept.contains("text/event-stream"))
 }
 
+/// Whether a JSON answer goes to the client as one SSE `message` event: it takes
+/// an event stream and not JSON. Every other client gets the JSON as it is.
+pub fn answers_as_event_stream(headers: &axum::http::HeaderMap) -> bool {
+    client_wants_sse(headers) && !client_accepts_json(headers)
+}
+
+/// Whether the client accepts a JSON answer. The most specific range that
+/// covers JSON decides, across every `Accept` field: `application/json`, then
+/// `application/*`, then `*/*`, and it accepts JSON when its quality is above
+/// zero. A client that sent no `Accept` accepts anything.
+pub fn client_accepts_json(headers: &axum::http::HeaderMap) -> bool {
+    const RANGES: [&str; 3] = ["application/json", "application/*", "*/*"];
+    let mut fields = headers
+        .get_all(axum::http::header::ACCEPT)
+        .iter()
+        .peekable();
+    if fields.peek().is_none() {
+        return true;
+    }
+    let mut accepted: [Option<bool>; 3] = [None; 3];
+    for range in fields
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+    {
+        let mut parts = range.split(';');
+        let essence = parts
+            .next()
+            .unwrap_or("")
+            .trim();
+        let Some(rank) = RANGES
+            .iter()
+            .position(|name| essence.eq_ignore_ascii_case(name))
+        else {
+            continue;
+        };
+        let refused = parts.any(|parameter| {
+            parameter
+                .split_once('=')
+                .is_some_and(|(name, value)| {
+                    name.trim()
+                        .eq_ignore_ascii_case("q")
+                        && !value
+                            .trim()
+                            .parse::<f32>()
+                            .is_ok_and(|quality| quality > 0.0)
+                })
+        });
+        accepted[rank] = Some(accepted[rank].unwrap_or(true) && !refused);
+    }
+    accepted
+        .into_iter()
+        .flatten()
+        .next()
+        .unwrap_or(false)
+}
+
 /// Extract `session_id` from query string like `?session_id=abc123`.
 pub fn extract_session_id(query: Option<&str>) -> Option<String> {
     query.and_then(|q| {
@@ -323,6 +379,36 @@ mod tests {
 
         let headers = HeaderMap::new();
         assert!(!client_wants_sse(&headers));
+    }
+
+    #[test]
+    fn a_client_accepts_json_when_some_accept_field_lists_it_with_a_non_zero_quality() {
+        use axum::http::HeaderMap;
+
+        let accepts = |fields: &[&str]| {
+            let mut headers = HeaderMap::new();
+            for field in fields {
+                headers.append("accept", field.parse().unwrap());
+            }
+            client_accepts_json(&headers)
+        };
+
+        assert!(accepts(&[]));
+        assert!(accepts(&["application/json, text/event-stream"]));
+        assert!(accepts(&["text/event-stream, application/json"]));
+        assert!(accepts(&["text/event-stream", "application/json"]));
+        assert!(accepts(&["text/event-stream, Application/JSON;charset=utf-8"]));
+        assert!(accepts(&["text/event-stream, application/json;q=0.5"]));
+        assert!(accepts(&["text/event-stream, */*"]));
+        assert!(accepts(&["text/event-stream, application/*"]));
+        assert!(!accepts(&["text/event-stream"]));
+        assert!(!accepts(&["text/event-stream, application/json;q=0"]));
+        assert!(!accepts(&["text/event-stream, application/json; q=0.0"]));
+        assert!(!accepts(&["text/event-stream, application/jsonl"]));
+        assert!(!accepts(&["text/event-stream, text/*"]));
+        assert!(!accepts(&["text/event-stream, application/json;q=0, */*;q=0.1"]));
+        assert!(!accepts(&["text/event-stream, application/json;q=NaN"]));
+        assert!(accepts(&["text/event-stream, application/*;q=0, application/json"]));
     }
 
     #[test]

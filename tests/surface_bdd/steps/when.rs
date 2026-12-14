@@ -2620,8 +2620,14 @@ async fn caller_sends_streaming_message(world: &mut SurfaceWorld) {
         .await
         .expect("the event stream ends");
     world.a2a_stream_ended = raw.is_ok();
+    let raw = raw.unwrap_or_default();
+    // A refusal the gateway answers instead of a stream is one JSON body.
+    let refusal = (!headers
+        .get("content-type")
+        .is_some_and(|value| value.starts_with("text/event-stream")))
+    .then(|| serde_json::from_str::<serde_json::Value>(&raw).ok())
+    .flatten();
     world.a2a_stream_events = raw
-        .unwrap_or_default()
         .split("\n\n")
         .map(crate::bdd_support::sse_client::parse_sse_frame)
         .filter(|(_, data)| !data.is_empty())
@@ -2630,11 +2636,13 @@ async fn caller_sends_streaming_message(world: &mut SurfaceWorld) {
     world.caller_response = Some(RecordedResponse {
         status,
         headers,
-        body: world
-            .a2a_stream_events
-            .first()
-            .cloned()
-            .unwrap_or_default(),
+        body: refusal.unwrap_or_else(|| {
+            world
+                .a2a_stream_events
+                .first()
+                .cloned()
+                .unwrap_or_default()
+        }),
     });
     record_mock_observation(world).await;
 }
@@ -4431,6 +4439,16 @@ async fn mcp_tool_call_sent(
     send_json_request_and_record(world, body, vec![]).await;
 }
 
+#[when(expr = "the caller invokes MCP tool {string} with an X-Forwarded-For of {string}")]
+async fn mcp_tool_call_with_forwarded_for(
+    world: &mut SurfaceWorld,
+    tool_name: String,
+    forwarded_for: String,
+) {
+    let body = build_mcp_tool_call_body(&tool_name, serde_json::json!({}));
+    send_json_request_and_record(world, body, vec![("x-forwarded-for".to_string(), forwarded_for)]).await;
+}
+
 /// The caller invokes `tool_name` without its arguments, which the MCP proxy
 /// refuses before it sends anything to its REST API: the scenario's tools
 /// all take a required argument.
@@ -4585,10 +4603,66 @@ async fn mcp_initialize_sent_over_streamable_http(world: &mut SurfaceWorld) {
     send_json_request_and_record(world, body, vec![("accept".to_string(), "text/event-stream".to_string())]).await;
 }
 
+#[when(expr = "the caller sends an MCP initialize request accepting {string}")]
+async fn mcp_initialize_sent_accepting(
+    world: &mut SurfaceWorld,
+    accept: String,
+) {
+    let body = build_mcp_initialize_body(serde_json::json!(4242));
+    send_json_request_and_record(world, body, vec![("accept".to_string(), accept)]).await;
+}
+
+#[when(expr = "the caller invokes MCP tool {string} accepting {string}")]
+async fn mcp_tool_call_sent_accepting(
+    world: &mut SurfaceWorld,
+    tool_name: String,
+    accept: String,
+) {
+    let body = build_mcp_tool_call_body(&tool_name, serde_json::json!({}));
+    send_json_request_and_record(world, body, vec![("accept".to_string(), accept)]).await;
+}
+
+#[when(expr = "the caller invokes MCP tool {string} accepting {string} and gzip-compressed answers")]
+async fn mcp_tool_call_sent_accepting_gzip(
+    world: &mut SurfaceWorld,
+    tool_name: String,
+    accept: String,
+) {
+    let body = build_mcp_tool_call_body(&tool_name, serde_json::json!({}));
+    let headers = vec![("accept".to_string(), accept), ("accept-encoding".to_string(), "gzip".to_string())];
+    send_json_request_and_record(world, body, headers).await;
+}
+
 #[when("the caller sends an MCP initialize request")]
 async fn mcp_initialize_sent_to_surface(world: &mut SurfaceWorld) {
     let body = build_mcp_initialize_body(serde_json::json!(4242));
     send_json_request_and_record(world, body, vec![]).await;
+}
+
+#[when(regex = r#"^the caller sends an MCP tools/list request accepting "([^"]+)"$"#)]
+async fn mcp_tools_list_sent_accepting(
+    world: &mut SurfaceWorld,
+    accept: String,
+) {
+    let body = build_mcp_list_tools_body_with_id(serde_json::json!("mcp-tools-list-alpha"));
+    send_json_request_and_record(world, body, vec![("accept".to_string(), accept)]).await;
+}
+
+#[when(expr = "the caller invokes the MCP tool {string} for city {string} accepting {string}")]
+async fn mcp_tool_call_with_city_argument_accepting(
+    world: &mut SurfaceWorld,
+    tool_name: String,
+    city: String,
+    accept: String,
+) {
+    let body = build_mcp_tool_call_body(&tool_name, serde_json::json!({ "city": city }));
+    send_json_request_and_record(world, body, vec![("accept".to_string(), accept)]).await;
+}
+
+#[when("the caller sends an MCP tools/list request accepting gzip-compressed answers")]
+async fn mcp_tools_list_sent_accepting_gzip(world: &mut SurfaceWorld) {
+    let body = build_mcp_list_tools_body_with_id(serde_json::json!("mcp-tools-list-alpha"));
+    send_json_request_and_record(world, body, vec![("accept-encoding".to_string(), "gzip".to_string())]).await;
 }
 
 #[when("the caller sends an MCP tools/list request")]
@@ -5492,6 +5566,12 @@ async fn caller_asks_mcp_surface_with_header(
 #[when("the caller sends an MCP request without a method")]
 async fn mcp_request_without_method_sent(world: &mut SurfaceWorld) {
     let body = build_mcp_request_without_method_body(serde_json::json!("mcp-missing-method"));
+    send_json_request_and_record(world, body, vec![]).await;
+}
+
+#[when("the caller answers a request from the MCP server")]
+async fn mcp_client_answer_sent(world: &mut SurfaceWorld) {
+    let body = serde_json::json!({"jsonrpc": "2.0", "id": "server-request-1", "result": {"roots": []}});
     send_json_request_and_record(world, body, vec![]).await;
 }
 
