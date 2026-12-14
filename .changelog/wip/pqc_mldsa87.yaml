@@ -161,6 +161,12 @@ changes:
         retired key, and every trust agent call failed until a restart. When the trust agent
         refuses its sign-in it now reads the key file and the fragment the DID declares it under,
         and signs in once more as that key, writing nothing.
+    - timestamp: '2026-12-14T12:00:00Z'
+      title: Say a did:key connection moved to a new did:webvh after its rotation
+      description: >-
+        Rotating a did:key trust agent connection to ML-DSA-87 publishes a did:webvh and moves the
+        grant to it, but the dashboard said the DID did not change. It now says the connection
+        signs in as a new did:webvh.
   removed: []
   security:
     - timestamp: '2026-12-10T22:00:00Z'

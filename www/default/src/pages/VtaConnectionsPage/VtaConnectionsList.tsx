@@ -7,6 +7,7 @@ import {
   canRevoke,
   canVerify,
   canRotateControlKey,
+  hasWebvhIdentity,
   isRotatingControlKey,
   isUsable,
   offersPqcRotation,
@@ -64,7 +65,7 @@ export const VtaConnectionsList: React.FC<VtaConnectionsListProps> = ({
           {connections.map(connection => {
             const presentation = presentPairing(connection.pairing.state);
             const overPrivileged = isOverPrivileged(connection.pairing);
-            const hasWebvhIdentity = (connection.control_did ?? '').startsWith('did:webvh:');
+            const signsInAsWebvh = hasWebvhIdentity(connection);
             const keyState = connection.control_key_state;
             const rotating = isRotatingControlKey(connection);
             const rotatable = canRotateKeys && canRotateControlKey(connection);
@@ -101,7 +102,7 @@ export const VtaConnectionsList: React.FC<VtaConnectionsListProps> = ({
                         context: {connection.default_context_id}
                       </div>
                     )}
-                    {hasWebvhIdentity && (
+                    {signsInAsWebvh && (
                       <div className="small text-muted mt-1" data-testid="vta-row-control-key">
                         Control key {(keyState?.verification_method ?? '#key-1').replace('#', '')}
                         {' · '}
@@ -211,7 +212,7 @@ export const VtaConnectionsList: React.FC<VtaConnectionsListProps> = ({
                     <td colSpan={6}>
                       <div className="alert alert-warning mb-0" role="alertdialog">
                         <p className="mb-2" data-testid="vta-row-rotate-confirm-text">
-                          {confirmingThis.algorithm === 'mldsa87' && !hasWebvhIdentity
+                          {confirmingThis.algorithm === 'mldsa87' && !signsInAsWebvh
                             ? 'The gateway publishes a did:webvh for this connection with a new ML-DSA-87 key, which is post-quantum safe, moves the grant on the trust agent to it, then signs in with it. The trust agent must support ML-DSA-87 sign-in.'
                             : confirmingThis.algorithm === 'mldsa87'
                               ? 'The gateway gives this connection a new ML-DSA-87 key, which is post-quantum safe, signs in with it, then removes the old one. The grant on the trust agent does not change. The trust agent must support ML-DSA-87 sign-in.'

@@ -10,6 +10,7 @@ import { DOCS_URL } from '../config/docs';
 import { VtaConnectionsList } from './VtaConnectionsPage/VtaConnectionsList';
 import { ControlKeyCard } from './VtaConnectionsPage/ControlKeyCard';
 import { StrandedAgentsError, useVtaConnections } from './VtaConnectionsPage/useVtaConnections';
+import { hasWebvhIdentity } from './VtaConnectionsPage/vtaConnectionHelpers';
 import type { ControlKeyAlgorithm, VtaConnection } from './VtaConnectionsPage/types';
 
 /** What a Verifiable Trust Agent is for, shown while none is connected. */
@@ -76,9 +77,11 @@ const TrustAgentsPage: React.FC<TrustAgentsPageProps> = ({ externalSearchTerm, o
         const outcome = await rotateControlKey(connection, algorithm);
         showToast(
           'success',
-          outcome === 'finished'
-            ? `${connection.name}: control key rotated. Its DID did not change.`
-            : `${connection.name}: control key rotation is under way.`
+          outcome === 'under_way'
+            ? `${connection.name}: control key rotation is under way.`
+            : hasWebvhIdentity(connection)
+              ? `${connection.name}: control key rotated. Its DID did not change.`
+              : `${connection.name}: control key rotated. It now signs in as a new did:webvh.`
         );
       } catch (e) {
         showToast(

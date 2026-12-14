@@ -5,8 +5,10 @@ import '@testing-library/jest-dom';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import TrustAgentsPage from '../TrustAgentsPage';
 import { apiClient } from '../../api';
+import { showToast } from '../../utils/toaster';
 
 jest.mock('../../api', () => ({ apiClient: { fetch: jest.fn() } }));
+jest.mock('../../utils/toaster', () => ({ showToast: jest.fn() }));
 let mockCanEdit = true;
 jest.mock('../../context/PermissionsContext', () => ({
   usePermissions: () => ({
@@ -197,6 +199,55 @@ describe('TrustAgentsPage', () => {
       await waitFor(() => expect(revokeCalls).toHaveLength(2));
       expect(revokeCalls[1]).toContain('agent-1');
       expect(revokeCalls[1]).not.toContain('acknowledge');
+    });
+  });
+
+  describe('the toast after a control key rotation finishes', () => {
+    const pqcReady = { control_key_algorithm: 'ed25519', pqc_rotation_available: true };
+    const rotateTo = async (connection: Record<string, unknown>) => {
+      mockFetch.mockImplementation((url: string) =>
+        Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () =>
+            Promise.resolve(
+              url.includes('/vta/status')
+                ? { enabled: false, tier: 'local', custody_claim: false, reserved_origins: [] }
+                : url.includes('/control-key/rotate')
+                  ? connection
+                  : [connection]
+            ),
+        })
+      );
+      mountTab();
+      await userEvent.click(await screen.findByTestId('vta-row-pqc-rotate'));
+      await userEvent.click(screen.getByTestId('vta-row-rotate-confirm'));
+      await waitFor(() => expect(showToast).toHaveBeenCalled());
+      return (showToast as jest.Mock).mock.calls[0];
+    };
+
+    beforeEach(() => (showToast as jest.Mock).mockReset());
+
+    it('says a did:key connection now signs in as a new did:webvh', async () => {
+      const [kind, message] = await rotateTo({
+        ...agent,
+        control_did: null,
+        control_key_state: pqcReady,
+      });
+      expect(kind).toBe('success');
+      expect(message).toBe(
+        'Production agent: control key rotated. It now signs in as a new did:webvh.'
+      );
+    });
+
+    it('says a did:webvh connection kept its DID', async () => {
+      const [kind, message] = await rotateTo({
+        ...agent,
+        control_did: 'did:webvh:QmScid:gw.example.com:vta-auth:agent-1',
+        control_key_state: pqcReady,
+      });
+      expect(kind).toBe('success');
+      expect(message).toBe('Production agent: control key rotated. Its DID did not change.');
     });
   });
 

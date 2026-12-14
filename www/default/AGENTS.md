@@ -3171,7 +3171,8 @@ The table reads `GET /v1/vta/connections`:
   connected, no rotation under way; only with `key_management.edit`). It asks first, in a row
   under the connection (`vta-row-rotate-confirm-row`, `-confirm-text`, `-confirm`, `-confirm-cancel`),
   and posts to `POST /v1/vta/connections/{id}/control-key/rotate`: `200` toasts that the key
-  rotated and the DID did not change, `202` that it is under way, any other status shows the
+  rotated and the DID did not change (for a `did:key` connection, which moves to a `did:webvh`,
+  that it now signs in as a new `did:webvh`), `202` that it is under way, any other status shows the
   gateway's message. While `control_key_state.rotation` is present the row shows "Rotating control
   key…" (`vta-row-rotation-status`), the last error (`vta-row-rotation-error`, also shown after
   a rollback) and **Cancel rotation** (`vta-row-rotate-cancel`, until the phase is `switched`),
