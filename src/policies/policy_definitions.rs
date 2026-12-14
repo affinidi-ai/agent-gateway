@@ -165,14 +165,24 @@ fn too_many_operators() -> String {
 
 /// Whether a line ending in `byte` leaves its expression open for the next line to continue.
 fn continues_expression(byte: u8) -> bool {
-    is_binary_operator(byte) || matches!(byte, b'-' | b',' | b'(' | b'[' | b'{')
+    is_binary_operator(byte) || matches!(byte, b'-' | b',' | b'.' | b'(' | b'[' | b'{')
+}
+
+/// Whether a line starting with `byte` continues the expression of the line before it.
+fn starts_continuation(byte: u8) -> bool {
+    is_binary_operator(byte) || matches!(byte, b'-' | b'.' | b'[')
+}
+
+/// Whether `byte` can end a term, so that a `[` after it indexes the term.
+fn ends_a_term(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b']' | b')' | b'}' | b'"' | b'`')
 }
 
 fn is_binary_operator(byte: u8) -> bool {
     matches!(byte, b'+' | b'*' | b'/' | b'%' | b'|' | b'&' | b'<' | b'>' | b'=' | b'!')
 }
 
-/// Count one operator at the innermost level. An enclosing level's operators stay in the total
+/// Count one operator, field access, index, `in` or `not` at the innermost level. An enclosing level's operators stay in the total
 /// while a nested one is open, so a chain cannot be split by the commas of the terms inside it.
 fn count_operator(operators: &mut [usize]) -> Result<(), String> {
     *operators
@@ -228,12 +238,13 @@ pub fn check_rego_complexity(policy: &str) -> Result<(), String> {
         }
         if line_break {
             line_break = false;
-            if !matches!(open.last(), Some(b'(' | b'[')) && !continues_expression(last) && !is_binary_operator(byte) {
+            if !matches!(open.last(), Some(b'(' | b'[')) && !continues_expression(last) && !starts_continuation(byte) {
                 *operators
                     .last_mut()
                     .expect("operator levels") = 0;
             }
         }
+        let prev = last;
         last = byte;
         if byte == b'-' {
             negations += 1;
@@ -245,6 +256,18 @@ pub fn check_rego_complexity(policy: &str) -> Result<(), String> {
             continue;
         }
         negations = 0;
+        if byte.is_ascii_alphabetic() || byte == b'_' {
+            let end = bytes[i..]
+                .iter()
+                .position(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+                .map_or(bytes.len(), |offset| i + offset);
+            if prev != b'.' && matches!(&bytes[i..end], b"in" | b"not") {
+                count_operator(&mut operators)?;
+            }
+            last = bytes[end - 1];
+            i = end;
+            continue;
+        }
         match byte {
             b'"' => {
                 i += 1;
@@ -263,6 +286,9 @@ pub fn check_rego_complexity(policy: &str) -> Result<(), String> {
                 }
             }
             b'[' | b'(' | b'{' => {
+                if byte == b'[' && ends_a_term(prev) {
+                    count_operator(&mut operators)?;
+                }
                 open.push(byte);
                 operators.push(0);
                 if open.len() > MAX_REGO_NESTING {
@@ -279,6 +305,7 @@ pub fn check_rego_complexity(policy: &str) -> Result<(), String> {
                     .last_mut()
                     .expect("operator levels") = 0
             }
+            b'.' => count_operator(&mut operators)?,
             _ if is_binary_operator(byte) => count_operator(&mut operators)?,
             _ => {}
         }
@@ -1619,6 +1646,65 @@ mod tests {
                     .expect("the chain overflowed the stack")
                     .is_ok(),
                 "operator {operator}"
+            );
+        }
+    }
+
+    #[test]
+    fn complexity_guard_counts_field_accesses_indexes_membership_negation_and_leading_minus() {
+        let over = MAX_REGO_OPERATORS + 1;
+        let chains = [
+            format!("input{}", ".a".repeat(over)),
+            format!("input{}", "[0]".repeat(over)),
+            format!("input{}", "\n.a".repeat(over)),
+            format!("1{}", " in [1]".repeat(over)),
+            format!("1{}", "\n- 1".repeat(over)),
+            format!("{}x", "not ".repeat(over)),
+        ];
+        for chain in chains {
+            let rego = format!("package surface.policy\nallow if {{ x := {chain}; x != 7 }}\n");
+            let error = check_rego_complexity(&rego).unwrap_err();
+            assert!(error.contains("too many operators"), "{error}");
+        }
+    }
+
+    #[test]
+    fn complexity_guard_accepts_ordinary_references_and_membership() {
+        let rego = "package surface.policy
+default allow := false
+allow if {
+    input.request.headers[\"x-a\"][0] == \"v\"
+    some role in input.source_auth.claims.roles
+    role in {\"admin\", \"ops\"}
+    not input.flags.blocked
+    count([1.5, 2.5]) > 1
+}
+";
+        assert_eq!(check_rego_complexity(rego), Ok(()));
+    }
+
+    #[test]
+    fn the_longest_allowed_reference_chains_compile_evaluate_and_drop_on_a_small_stack() {
+        let limit = MAX_REGO_OPERATORS - 2;
+        for chain in [format!("input{}", ".a".repeat(limit)), format!("input{}", "[0]".repeat(limit))] {
+            let rego = format!("package surface.policy\ndefault allow := false\nallow if {{ x := {chain}; x != 7 }}\n");
+            let outcome = std::thread::Builder::new()
+                .stack_size(2 * 1024 * 1024)
+                .spawn(move || {
+                    let engine = crate::policies::opa::OpaEngine::new();
+                    engine.load_policy("chain", &rego)?;
+                    let decision = engine.evaluate(serde_json::json!({}));
+                    drop(engine);
+                    decision
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                })
+                .unwrap()
+                .join();
+            assert!(
+                outcome
+                    .expect("the chain overflowed the stack")
+                    .is_ok()
             );
         }
     }

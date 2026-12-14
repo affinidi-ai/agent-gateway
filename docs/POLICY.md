@@ -224,9 +224,9 @@ Rego size and nesting: every compile site (save, simulate, assignment validation
 recompile) first refuses a policy over 128 KiB, nested deeper than 64 levels, or with more than 500
 operators chained in one expression. Each bracket and each `-` in an unbroken run of unary minus
 signs (a comment between them is whitespace) counts as a level, and the operators of one
-expression (`+ - * / % | & < > = !`) count together until a comma or semicolon at the same
-bracket level or a line break that ends a statement (a line that does not end in an operator or
-comma and whose next line does not start with one; the count of an enclosing expression stays in
+expression (`+ - * / % | & < > = !`, each `.` field access, each `[` that indexes a term, `in` and `not`) count together until a comma or semicolon at the same
+bracket level or a line break that ends a statement (a line that does not end in an operator, `.` or
+comma and whose next line does not start with an operator, `-`, `.` or `[`; the count of an enclosing expression stays in
 the total while a bracketed term inside it is open), because the Rego parser recurses without a limit on nesting and builds a
 chain `a + b + c ...` as a tree as deep as the chain is long, which evaluating and dropping the
 policy walk again; a stack overflow aborts the process. A stored policy over
