@@ -68,6 +68,73 @@ pub struct Certificate {
     pub identity_did: Option<String>,
 }
 
+/// Certificate data returned to API callers: every field of [`Certificate`] except
+/// `private_key_pem`. The private key is write-only: accepted on create and update and stored for
+/// the gateway's own use, but never sent back, so a caller who may read a certificate, a tenant
+/// token reading an appliance-wide one included, never receives the key. `has_private_key` says
+/// whether one is stored.
+#[derive(Debug, Clone, Serialize)]
+pub struct CertificateResponse {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    pub name: String,
+    pub certificate_id: String,
+    pub description: Option<String>,
+    pub tags: Vec<String>,
+    pub kind: CertificateKind,
+    pub certificate_pem: String,
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub active: bool,
+    /// Whether a private key is stored. A surface presents a client certificate only with one.
+    pub has_private_key: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity_did: Option<String>,
+}
+
+impl From<&Certificate> for CertificateResponse {
+    fn from(certificate: &Certificate) -> Self {
+        // No `..`: a field added to `Certificate` stops this compiling until it is answered here or
+        // left out on purpose, as the private key is.
+        let Certificate {
+            id,
+            tenant_id,
+            name,
+            certificate_id,
+            description,
+            tags,
+            kind,
+            certificate_pem,
+            private_key_pem,
+            expires_at,
+            created_at,
+            updated_at,
+            active,
+            identity_did,
+        } = certificate;
+        Self {
+            id: id.clone(),
+            tenant_id: tenant_id.clone(),
+            name: name.clone(),
+            certificate_id: certificate_id.clone(),
+            description: description.clone(),
+            tags: tags.clone(),
+            kind: *kind,
+            certificate_pem: certificate_pem.clone(),
+            expires_at: *expires_at,
+            created_at: *created_at,
+            updated_at: *updated_at,
+            active: *active,
+            has_private_key: private_key_pem
+                .as_deref()
+                .is_some_and(|key| !key.trim().is_empty()),
+            identity_did: identity_did.clone(),
+        }
+    }
+}
+
 /// Request to create a new certificate
 #[derive(Debug, Deserialize)]
 pub struct CreateCertificateRequest {

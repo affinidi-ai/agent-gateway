@@ -1,6 +1,6 @@
 //! HTTP handlers for certificate endpoints
 
-use super::{CertificateStore, CreateCertificateRequest, UpdateCertificateRequest};
+use super::{CertificateResponse, CertificateStore, CreateCertificateRequest, UpdateCertificateRequest};
 use axum::{
     Extension, Json,
     extract::{Path, State},
@@ -73,7 +73,7 @@ pub async fn get_certificate(
                 &certificate.id,
             ) =>
         {
-            Ok(Json(certificate))
+            Ok(Json(CertificateResponse::from(&certificate)))
         }
         Ok(Some(_)) => Err((StatusCode::NOT_FOUND, format!("Certificate not found: {id}"))),
         Ok(None) => {
@@ -106,7 +106,7 @@ pub async fn create_certificate(
         .create_with_ids(request, id, certificate_id)
         .await
     {
-        Ok(certificate) => Ok((StatusCode::CREATED, Json(certificate))),
+        Ok(certificate) => Ok((StatusCode::CREATED, Json(CertificateResponse::from(&certificate)))),
         Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e)),
     }
 }
@@ -136,7 +136,7 @@ pub async fn update_certificate(
         .update(&id, request)
         .await
     {
-        Ok(certificate) => Ok(Json(certificate)),
+        Ok(certificate) => Ok(Json(CertificateResponse::from(&certificate))),
         Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e)),
     }
 }
@@ -301,6 +301,119 @@ mod tests {
             active: None,
             identity_did: None,
         })
+    }
+
+    async fn json_body(response: axum::response::Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn no_certificate_answer_carries_its_private_key() {
+        const KEY: &str = "-----BEGIN PRIVATE KEY-----\nkey\n-----END PRIVATE KEY-----";
+        const NEW_KEY: &str = "-----BEGIN PRIVATE KEY-----\nnew key\n-----END PRIVATE KEY-----";
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn CertificateStore> = Arc::new(
+            super::super::FilesystemCertificateStore::new(dir.path().to_path_buf())
+                .await
+                .unwrap(),
+        );
+        let stored_key = async |id: &str| {
+            store
+                .get(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .private_key_pem
+        };
+        let request = CreateCertificateRequest {
+            tenant_id: None,
+            name: "Operator certificate".into(),
+            description: None,
+            tags: None,
+            kind: Default::default(),
+            certificate_pem: "pem".into(),
+            private_key_pem: Some(KEY.into()),
+            expires_at: None,
+            active: None,
+            identity_did: None,
+        };
+
+        let created = create_certificate(State(store.clone()), None, None, None, Json(request))
+            .await
+            .unwrap();
+        let created = json_body(created.into_response()).await;
+        let id = created["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let read = get_certificate(State(store.clone()), Path(id.clone()), None, None)
+            .await
+            .unwrap();
+        let read = json_body(read.into_response()).await;
+        let updated = update_certificate(State(store.clone()), Path(id.clone()), None, None, rename())
+            .await
+            .unwrap();
+        let updated = json_body(updated.into_response()).await;
+        assert_eq!(
+            stored_key(&id)
+                .await
+                .as_deref(),
+            Some(KEY),
+            "an update without a key keeps the stored one"
+        );
+        let rekey = Json(UpdateCertificateRequest {
+            private_key_pem: Some(NEW_KEY.into()),
+            ..rename().0
+        });
+        let rekeyed = update_certificate(State(store.clone()), Path(id.clone()), None, None, rekey)
+            .await
+            .unwrap();
+        let rekeyed = json_body(rekeyed.into_response()).await;
+        assert_eq!(
+            stored_key(&id)
+                .await
+                .as_deref(),
+            Some(NEW_KEY),
+            "an update with a key replaces it"
+        );
+
+        for answer in [&created, &read, &updated, &rekeyed] {
+            assert!(
+                answer
+                    .get("private_key_pem")
+                    .is_none(),
+                "{answer}"
+            );
+            assert!(
+                !answer
+                    .to_string()
+                    .contains("PRIVATE KEY"),
+                "{answer}"
+            );
+            assert_eq!(answer["certificate_pem"], "pem", "{answer}");
+            assert_eq!(answer["has_private_key"], true, "{answer}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_certificate_answer_says_when_no_private_key_is_stored() {
+        let (store, certificate, _dir) = stored_certificate(None).await;
+        let read = get_certificate(State(store.clone()), Path(certificate.id.clone()), None, None)
+            .await
+            .unwrap();
+        assert_eq!(json_body(read.into_response()).await["has_private_key"], false);
+
+        let blank = Json(UpdateCertificateRequest {
+            private_key_pem: Some(" \n".into()),
+            ..rename().0
+        });
+        let updated = update_certificate(State(store.clone()), Path(certificate.id.clone()), None, None, blank)
+            .await
+            .unwrap();
+        assert_eq!(json_body(updated.into_response()).await["has_private_key"], false, "a blank key is no key");
     }
 
     #[tokio::test]
