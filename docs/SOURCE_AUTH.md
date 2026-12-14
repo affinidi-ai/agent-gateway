@@ -681,7 +681,7 @@ sequenceDiagram
 | `allowed_dids` | empty | Empty means any DID is accepted, so a surface with it takes no binding with external consent ([`CREDENTIAL_DELEGATION.md`](CREDENTIAL_DELEGATION.md#external-consent-on-a-transit-point)) |
 | `challenge_ttl_seconds` | 300 | Capped at 3600. A longer challenge widens the replay window. |
 | `session_ttl_seconds` | 86400 | Capped at 86400. A session is a bearer token. Only the first caller-authentication method mints sessions, so the cap applies to the surface's first method and to each variant's own. A save that sets a value above the cap is refused; a stored value above it still loads, is named in a `WARN` at startup, and its sessions last 86400 seconds, and a save that keeps it is accepted. |
-| `allowed_algorithms` | `["EdDSA"]` | The verifier recognises `EdDSA` and `ES256`; a value outside that set is rejected at validation time |
+| `allowed_algorithms` | `["EdDSA"]` | The verifier recognises `EdDSA`, `ES256` and `ML-DSA-87` (an ML-DSA-87 verification method, as a `publicKeyMultibase` Multikey or an `AKP` JWK); a value outside that set is rejected at validation time |
 
 `IAT_SKEW_SECONDS` is 120 ([`verify.rs`](../src/didauth/verify.rs)). A JWS is rejected
 when its `iat` is more than 120 seconds in the future. The backdating allowance is
@@ -1865,7 +1865,8 @@ keyed in its low-S form, since its high-S twin verifies too.
 Only a proof format whose signature has one encoding can be keyed, so a presentation is admitted
 only when every proof on it is in one of these formats:
 
-- `eddsa-rdfc-2022` and `eddsa-jcs-2022` (`DataIntegrityProof`), `Ed25519Signature2020`;
+- `eddsa-rdfc-2022`, `eddsa-jcs-2022` and `mldsa87-jcs-2024` (`DataIntegrityProof`),
+  `Ed25519Signature2020`;
 - `Ed25519Signature2018` with an `EdDSA` or `ES256` JWS, and `JsonWebSignature2020` with `EdDSA`,
   `ES256` or `ES256K`;
 - `ecdsa-rdfc-2019` and `ecdsa-jcs-2019` (P-256);
@@ -2611,6 +2612,44 @@ identity the body asserts. It ignores `caller_bound` too, so the DIDs a Transit 
 its callers' credentials read back as versions of the Managed Agent. Before rolling back, switch
 every Transit Point with its own `from_jwt_claim` to another identity mode, or turn its identity
 injection off.
+
+### Transit Point identity from its transit token
+
+A Transit Point's own `managed_identity` can present a fixed identity, written in the
+configuration, instead of reading one from the request:
+
+```json
+{ "type": "from_transit_token", "fields": { "name": "Agent MCP Client", "version": "1.0.0" } }
+```
+
+Every caller holding the Transit Point's transit token is presented to the destination with these
+fields. The gateway derives the managed agent's DID from the fields, so the same fields always give
+the same DID while the identity hash pepper is unchanged (see
+[Identity hash pepper](#identity-hash-pepper)), as for the other credential-derived modes. The request payload is never read, so a request with
+no identity metadata is served. The identity counts as `unverified` in policy input: it is fixed by
+configuration, not proven by the request.
+
+One identity applies to every holder of any valid transit token of the Transit Point; callers
+are not told apart. The identity hash also covers the surface's tenant, so the same fields on
+Transit Points of different tenants give different DIDs, while Transit Points of one tenant (and a
+surface with no tenant) that set the same fields share one.
+
+The fixed identity rides in an A2A message, so it is presented on requests that carry one. An A2A
+request with no message, such as `tasks/get` or `tasks/cancel`, is forwarded without it, as for
+every managed identity mode.
+
+A save is refused unless the Transit Point sets `require_transit_token` and `fields` has at
+least one entry, each with a plain name (not empty, not padded with whitespace, not
+`credential_type`) and no NUL character in a name or a value; the same checks run on each variant's Transit Points. The mode is for a Transit Point's own `managed_identity`; a save that sets it on the
+inbound, protected or external slot is refused. The identity schema and rules are not applied to
+the fixed fields. A stored Transit Point that sets the mode without `require_transit_token` (a
+file edited by hand) refuses every request with `500` instead of presenting the identity to
+callers that hold no token; the response is the generic `Caller identity could not be resolved`
+and the gateway log names the Transit Point and the missing setting.
+
+Before rolling back to a release without `from_transit_token`, change or remove this identity on
+every base and variant Transit Point. The earlier release cannot deserialize this mode and skips
+the entire surface, so neither its Access Point nor its Transit Points are served.
 
 ### `from_jwt_claim`
 

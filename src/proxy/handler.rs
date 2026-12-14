@@ -32,8 +32,13 @@ use crate::{channel_debug, channel_error, channel_info, channel_warn};
 mod a2a_stream;
 pub(crate) mod agent_card;
 pub(crate) mod agent_pay_gate;
+mod policy_refusal;
 mod response_policy;
 pub(crate) mod surface_payment;
+
+use policy_refusal::{
+    gateway_policy_refusal, legacy_sse_message, surface_policy_refusal, surface_policy_refusal_plain_on_legacy_sse,
+};
 
 use response_policy::{
     DirectRequest, DirectResponsePolicy, DirectToolsListRequest, direct_caller_identity, filter_direct_tools_list,
@@ -1568,9 +1573,9 @@ fn inject_did_headers(
 
 /// Handle agent card requests - intercept and potentially modify
 pub async fn handle_agent_card(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(state): State<ProxyState>,
     headers: HeaderMap,
+    source_addr: &str,
     trace_id: &str,
 ) -> Result<Response, Response> {
     if let Some(response) = surface_payment::legacy_payment_unavailable(&state.surface, false) {
@@ -1578,28 +1583,13 @@ pub async fn handle_agent_card(
     }
     let channel_name = state.surface.name.clone();
 
-    // Extract source address (client IP) - prefer x-forwarded-for if present, otherwise use socket address
-    let addr_string = addr.ip().to_string();
-    let source_addr = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| {
-            s.split(',')
-                .next()
-                .unwrap_or("")
-                .trim()
-        })
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&addr_string)
-        .to_string();
-
     info!(
         surface = %channel_name,
         "Intercepting /.well-known/agent-card.json request"
     );
 
     let card =
-        agent_card::build_public_card(&state, &headers, &source_addr, agent_card::CardMode::Serve, Some(trace_id))
+        agent_card::build_public_card(&state, &headers, source_addr, agent_card::CardMode::Serve, Some(trace_id))
             .await
             .map_err(|failure| failure.response)?;
 
@@ -2463,26 +2453,18 @@ async fn proxy_charged_request(
             .await;
     }
 
-    // Extract source address (client IP) - prefer x-forwarded-for if present, otherwise use socket address
-    let addr_string = addr.ip().to_string();
-    let source_addr = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| {
-            s.split(',')
-                .next()
-                .unwrap_or("")
-                .trim()
-        })
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&addr_string)
-        .to_string();
+    // The client address `resolve_client_ip_layer` resolved: `X-Forwarded-For` counts only from a
+    // peer in `client_ip.trusted_proxies`, else the TCP peer.
+    let client_ip = req
+        .extensions()
+        .get::<crate::source_auth::client_ip::ClientIp>()
+        .map_or(addr.ip(), |client| client.0);
+    let source_addr = client_ip.to_string();
 
     if crate::proxy::paths::is_well_known_agent_card_path(uri.path()) {
-        let response =
-            match handle_agent_card(ConnectInfo(addr), State(state.clone()), headers.clone(), &trace_id).await {
-                Ok(response) | Err(response) => response,
-            };
+        let response = match handle_agent_card(State(state.clone()), headers.clone(), &source_addr, &trace_id).await {
+            Ok(response) | Err(response) => response,
+        };
         connection_guard
             .decrement()
             .await;
@@ -2595,12 +2577,7 @@ async fn proxy_charged_request(
         trace_id: Some(&trace_id),
         via_fabric: false,
     };
-    // The resolved client address (trusted proxies only), else the TCP peer.
-    let client_ip = Some(
-        req.extensions()
-            .get::<crate::source_auth::client_ip::ClientIp>()
-            .map_or(addr.ip(), |client| client.0),
-    );
+    let client_ip = Some(client_ip);
     let protected_resource = match crate::protocols::protected_resource::access_point_protected_resource(
         &state.surface,
         state
@@ -3286,7 +3263,7 @@ async fn proxy_charged_request(
         .as_ref()
         .filter(|request| request.method == "subscriptions/listen")
     {
-        let caller = crate::mcp::subscriptions::listen_caller(authenticated_identity.as_ref(), &addr.ip().to_string());
+        let caller = crate::mcp::subscriptions::listen_caller(authenticated_identity.as_ref(), &source_addr);
         let Some(slot) =
             crate::mcp::subscriptions::ListenSlots::global().acquire(&listen_surface_key(&state.surface), &caller)
         else {
@@ -3528,10 +3505,11 @@ async fn proxy_charged_request(
                 .get("error")
                 .is_some())
     {
+        let mut resolved = false;
         if let Some(session_id) = validated_mcp_session_id.as_deref()
             && let Some((elicit_id, result)) = crate::mcp::elicitation::try_parse_elicitation_response(&envelope)
         {
-            let resolved = crate::mcp::elicitation::global_pending_elicitation_registry()
+            resolved = crate::mcp::elicitation::global_pending_elicitation_registry()
                 .resolve(config_id, session_id, &elicit_id, result)
                 .await;
             channel_info!(
@@ -3542,10 +3520,14 @@ async fn proxy_charged_request(
                 resolved
             );
         }
-        connection_guard
-            .decrement()
-            .await;
-        return Ok(axum::http::StatusCode::ACCEPTED.into_response());
+        // An answer to another request of the MCP server's goes on to it, as an
+        // HTTP Target's own; a `proxy://` or `fabric://` Target has no use for it.
+        if resolved || !crate::config::agent_surface::endpoint_is_http_url(&state.surface.target.endpoint) {
+            connection_guard
+                .decrement()
+                .await;
+            return Ok(axum::http::StatusCode::ACCEPTED.into_response());
+        }
     }
 
     // ── Capture MCP context for OPA input (early, before gateway OPA) ──────
@@ -3742,6 +3724,7 @@ async fn proxy_charged_request(
     // caller; the gateway caller rule (`caller_deny`) runs after identity
     // resolution and sees the caller, but not trust check results.
     let mut trust_check_results: Option<crate::trust_registry_verification::TrustCheckResultsContext> = None;
+    let legacy_sse_message = legacy_sse_message(&state.surface, &method, &uri, modern_request.is_some());
 
     // ── Appliance-wide (global) gateway policy ───────────────────────────────
     // Enforced deny-overrides ahead of the per-gateway policy on every direct
@@ -3794,7 +3777,12 @@ async fn proxy_charged_request(
             connection_guard
                 .decrement()
                 .await;
-            return Err(create_error_response(StatusCode::FORBIDDEN, "Request blocked by appliance-wide policy"));
+            return Err(gateway_policy_refusal(
+                &state.surface,
+                &body_bytes,
+                crate::policies::APPLIANCE_POLICY_REFUSAL,
+                legacy_sse_message,
+            ));
         }
     }
 
@@ -3877,7 +3865,12 @@ async fn proxy_charged_request(
                 connection_guard
                     .decrement()
                     .await;
-                return Err(create_error_response(StatusCode::FORBIDDEN, "Request blocked by gateway policy"));
+                return Err(gateway_policy_refusal(
+                    &state.surface,
+                    &body_bytes,
+                    crate::policies::GATEWAY_POLICY_REFUSAL,
+                    legacy_sse_message,
+                ));
             }
             Err(e) => {
                 channel_warn!(config_id, "Gateway policy evaluation error (denying request): {}", e);
@@ -3901,7 +3894,12 @@ async fn proxy_charged_request(
                 connection_guard
                     .decrement()
                     .await;
-                return Err(create_error_response(StatusCode::FORBIDDEN, "Request blocked by gateway policy"));
+                return Err(gateway_policy_refusal(
+                    &state.surface,
+                    &body_bytes,
+                    crate::policies::GATEWAY_POLICY_REFUSAL,
+                    legacy_sse_message,
+                ));
             }
         }
     }
@@ -4308,6 +4306,7 @@ async fn proxy_charged_request(
                     mcp_continuations: mcp_continuations.clone(),
                     payment: payment.as_ref(),
                     agent_context: agent_context.as_ref(),
+                    legacy_sse_message,
                 },
             ))
             .await;
@@ -4581,6 +4580,7 @@ async fn proxy_charged_request(
                 mcp_continuations,
                 payment: payment.as_ref(),
                 agent_context: agent_context.as_ref(),
+                legacy_sse_message,
             },
         ))
         .await;
@@ -4889,6 +4889,7 @@ async fn proxy_charged_request(
                 mcp_context.as_ref(),
                 payment_context.as_ref(),
                 &trace_id,
+                legacy_sse_message,
             )
             .await
             {
@@ -4949,6 +4950,7 @@ async fn proxy_charged_request(
                 mcp_context.as_ref(),
                 payment_context.as_ref(),
                 &trace_id,
+                legacy_sse_message,
             )
             .await
             {
@@ -5041,7 +5043,7 @@ async fn proxy_charged_request(
         }
 
         // POST with Accept: text/event-stream → Streamable HTTP
-        if method == "POST" && crate::mcp::sse_server::client_wants_sse(&headers) && !body_bytes.is_empty() {
+        if method == "POST" && crate::mcp::sse_server::answers_as_event_stream(&headers) && !body_bytes.is_empty() {
             // Enforce inbound + surface OPA policies
             let policy_input = match evaluate_mcp_proxy_opa_policies(
                 &state,
@@ -5055,6 +5057,7 @@ async fn proxy_charged_request(
                 mcp_context.as_ref(),
                 payment_context.as_ref(),
                 &trace_id,
+                legacy_sse_message,
             )
             .await
             {
@@ -5186,6 +5189,7 @@ async fn proxy_charged_request(
                 mcp_context.as_ref(),
                 payment_context.as_ref(),
                 &trace_id,
+                legacy_sse_message,
             )
             .await
             {
@@ -5386,8 +5390,10 @@ async fn proxy_charged_request(
             }
         }
 
-        // Check if this request should be handled locally or forwarded
-        if modern_request.is_none() {
+        // Check if this request should be handled locally or forwarded. A
+        // notification or a client's answer expects no reply from the gateway,
+        // so it goes on to the MCP server, whose status reaches the caller.
+        if modern_request.is_none() && !crate::mcp::validation::expects_no_reply(&body_bytes) {
             match crate::mcp::handle_mcp_request(&state, &body_bytes, &channel_name).await {
                 Ok(json_rpc_response) => {
                     // Successfully handled MCP request locally (shouldn't happen in current design)
@@ -5853,7 +5859,11 @@ async fn proxy_charged_request(
             return Err(refuse_presentation(&audit_facts));
         }
         Err(e) => {
-            warn!(channel = channel_name, error = %e, "Identity binding VP present but invalid");
+            warn!(
+                channel = channel_name,
+                error = %crate::audit::request_events::capped_identity_binding_detail(&e.to_string()),
+                "Identity binding VP present but invalid"
+            );
             None // Continue without binding context — OPA can decide
         }
     };
@@ -5940,7 +5950,7 @@ async fn proxy_charged_request(
         connection_guard
             .decrement()
             .await;
-        return Err(create_error_response(StatusCode::FORBIDDEN, refusal.message()));
+        return Err(gateway_policy_refusal(&state.surface, &body_bytes, refusal.message(), legacy_sse_message));
     }
 
     // ── Identity binding VP: minted later ────────────────────────────────
@@ -6324,13 +6334,12 @@ async fn proxy_charged_request(
             connection_guard
                 .decrement()
                 .await;
-            return Err(axum::response::Response::builder()
-                .status(axum::http::StatusCode::FORBIDDEN)
-                .header("Content-Type", "application/json")
-                .body(axum::body::Body::from(
-                    r#"{"error":"Forbidden","message":"Agent trust policy denied the request"}"#,
-                ))
-                .unwrap());
+            return Err(surface_policy_refusal_plain_on_legacy_sse(
+                &state.surface,
+                &body_bytes,
+                None,
+                legacy_sse_message,
+            ));
         };
         let (inbound_policy_name, inbound_policy_version, inbound_policy_hash) = policy_manager
             .resolve_policy_decision_evidence(inbound_policy_def_id)
@@ -6383,19 +6392,15 @@ async fn proxy_charged_request(
                 connection_guard
                     .decrement()
                     .await;
-                if crate::mcp::is_tools_call_request(&body_bytes) {
-                    return Err(crate::mcp::build_tools_call_policy_denied_response(
-                        &body_bytes,
-                        decision.reason.as_deref(),
-                    ));
-                }
-                return Err(axum::response::Response::builder()
-                    .status(axum::http::StatusCode::FORBIDDEN)
-                    .header("Content-Type", "application/json")
-                    .body(axum::body::Body::from(
-                        r#"{"error":"Forbidden","message":"Agent trust policy denied the request"}"#,
-                    ))
-                    .unwrap());
+                return Err(surface_policy_refusal(
+                    &state.surface,
+                    &body_bytes,
+                    decision
+                        .authored_reason
+                        .as_deref(),
+                    crate::policies::SURFACE_POLICY_REFUSAL,
+                    legacy_sse_message,
+                ));
             }
             Err(e) => {
                 channel_warn!(
@@ -6423,19 +6428,13 @@ async fn proxy_charged_request(
                 connection_guard
                     .decrement()
                     .await;
-                if crate::mcp::is_tools_call_request(&body_bytes) {
-                    return Err(crate::mcp::build_tools_call_policy_denied_response(
-                        &body_bytes,
-                        Some("policy evaluation error"),
-                    ));
-                }
-                return Err(axum::response::Response::builder()
-                    .status(axum::http::StatusCode::FORBIDDEN)
-                    .header("Content-Type", "application/json")
-                    .body(axum::body::Body::from(
-                        r#"{"error":"Forbidden","message":"Agent trust policy denied the request"}"#,
-                    ))
-                    .unwrap());
+                return Err(surface_policy_refusal(
+                    &state.surface,
+                    &body_bytes,
+                    None,
+                    crate::policies::SURFACE_POLICY_REFUSAL,
+                    legacy_sse_message,
+                ));
             }
         }
     }
@@ -6495,10 +6494,12 @@ async fn proxy_charged_request(
             connection_guard
                 .decrement()
                 .await;
-            if crate::mcp::is_tools_call_request(&body_bytes) {
-                return Err(crate::mcp::build_tools_call_policy_denied_response(&body_bytes, gd.reason.as_deref()));
-            }
-            return Err(create_error_response(StatusCode::FORBIDDEN, "Request blocked by appliance-wide policy"));
+            return Err(gateway_policy_refusal(
+                &state.surface,
+                &body_bytes,
+                crate::policies::APPLIANCE_POLICY_REFUSAL,
+                legacy_sse_message,
+            ));
         }
     }
 
@@ -6568,19 +6569,13 @@ async fn proxy_charged_request(
             connection_guard
                 .decrement()
                 .await;
-            if crate::mcp::is_tools_call_request(&body_bytes) {
-                return Err(crate::mcp::build_tools_call_policy_denied_response(
-                    &body_bytes,
-                    Some("no policy is loaded for this channel"),
-                ));
-            }
-            return Err(axum::response::Response::builder()
-                .status(axum::http::StatusCode::FORBIDDEN)
-                .header("Content-Type", "application/json")
-                .body(axum::body::Body::from(
-                    r#"{"error":"Forbidden","message":"OPA policy enforcement is enabled but no policy is loaded for this channel"}"#,
-                ))
-                .unwrap());
+            return Err(surface_policy_refusal(
+                &state.surface,
+                &body_bytes,
+                None,
+                "OPA policy enforcement is enabled but no policy is loaded for this channel",
+                legacy_sse_message,
+            ));
         };
         let channel_opa_def_id = state
             .surface
@@ -6636,19 +6631,15 @@ async fn proxy_charged_request(
                 connection_guard
                     .decrement()
                     .await;
-                if crate::mcp::is_tools_call_request(&body_bytes) {
-                    return Err(crate::mcp::build_tools_call_policy_denied_response(
-                        &body_bytes,
-                        decision.reason.as_deref(),
-                    ));
-                }
-                return Err(axum::response::Response::builder()
-                    .status(axum::http::StatusCode::FORBIDDEN)
-                    .header("Content-Type", "application/json")
-                    .body(axum::body::Body::from(
-                        r#"{"error":"Forbidden","message":"Agent trust policy denied the request"}"#,
-                    ))
-                    .unwrap());
+                return Err(surface_policy_refusal(
+                    &state.surface,
+                    &body_bytes,
+                    decision
+                        .authored_reason
+                        .as_deref(),
+                    crate::policies::SURFACE_POLICY_REFUSAL,
+                    legacy_sse_message,
+                ));
             }
             Err(e) => {
                 channel_warn!(config_id_str, "Surface-level OPA policy evaluation error (denying request): {}", e);
@@ -6672,19 +6663,13 @@ async fn proxy_charged_request(
                 connection_guard
                     .decrement()
                     .await;
-                if crate::mcp::is_tools_call_request(&body_bytes) {
-                    return Err(crate::mcp::build_tools_call_policy_denied_response(
-                        &body_bytes,
-                        Some("policy evaluation error"),
-                    ));
-                }
-                return Err(axum::response::Response::builder()
-                    .status(axum::http::StatusCode::FORBIDDEN)
-                    .header("Content-Type", "application/json")
-                    .body(axum::body::Body::from(
-                        r#"{"error":"Forbidden","message":"Agent trust policy denied the request"}"#,
-                    ))
-                    .unwrap());
+                return Err(surface_policy_refusal(
+                    &state.surface,
+                    &body_bytes,
+                    None,
+                    crate::policies::SURFACE_POLICY_REFUSAL,
+                    legacy_sse_message,
+                ));
             }
         }
     }
@@ -7170,14 +7155,30 @@ async fn proxy_charged_request(
         .request(method.clone(), &target_url)
         .body(body_bytes.clone());
 
+    // An MCP answer is read, gated and may be reframed, and one a response
+    // policy or extension inspection checks is read too. The gateway does not
+    // decompress, so such a Target is asked for an uncompressed answer.
+    let reads_answer = state
+        .surface
+        .channel_protocol()
+        == crate::config::ChannelProtocol::Mcp
+        || response_policy.is_some()
+        || (state
+            .config
+            .extension_inspection
+            .enabled
+            && state
+                .identity_rules_engine
+                .is_some());
+    let asks_for_identity = bound_target || reads_answer;
     // Copy headers (excluding hop-by-hop headers, content-length, host,
     // and the source-auth credential header which must not leak upstream)
     for (key, value) in headers.iter() {
-        if forwards_header(key.as_str()) {
+        if forwards_header(key.as_str()) && !(asks_for_identity && key == axum::http::header::ACCEPT_ENCODING) {
             upstream_req = upstream_req.header(key.as_str(), value.as_bytes());
         }
     }
-    if bound_target {
+    if asks_for_identity {
         upstream_req = upstream_req.header(reqwest::header::ACCEPT_ENCODING, "identity");
     }
 
@@ -7369,15 +7370,7 @@ async fn proxy_charged_request(
                 Ok(modified_bytes) => {
                     info!(channel = channel_name, did = %context.did(), "DID:webvh identity injected into MCP _meta");
                     body_bytes = modified_bytes;
-                    upstream_req = forward_client
-                        .request(method.clone(), &target_url)
-                        .body(body_bytes.clone());
-                    for (key, value) in headers.iter() {
-                        if forwards_header(key.as_str()) {
-                            upstream_req = upstream_req.header(key.as_str(), value.as_bytes());
-                        }
-                    }
-                    upstream_req = with_onward_trace_headers(upstream_req, &onward);
+                    upstream_req = upstream_req.body(body_bytes.clone());
                 }
                 Err(e) => {
                     warn!(channel = channel_name, error = %e, "Failed to inject DID:webvh identity into MCP _meta, using original body");
@@ -8869,15 +8862,15 @@ async fn proxy_charged_request(
     drop(_process_span.enter());
 
     // ── SSE fallback for MCP channels (Legacy SSE upstreams) ───────────────
-    // Legacy SSE servers reject direct POST to '/' with 400/404/405.
-    // When that happens, retry the JSON-RPC body through a persistent SSE
-    // session (GET /sse → session → POST /mcp/messages).
-    // Only trigger for the channel root path — NOT for /sse or /messages
-    // paths which are part of Legacy SSE transport itself.
+    // A legacy POST to an HTTP Target, outside the Legacy SSE transport's own
+    // `/sse` and `/messages` paths, may go through a persistent Legacy SSE
+    // session (GET /sse → session → POST messages) when the Target refused it
+    // as a Legacy SSE-only server does: `falls_back_to_legacy_sse` and
+    // `acknowledges_for_legacy_sse` say when.
     let request_path = uri.path();
     let is_sse_transport_path =
         request_path.ends_with("/sse") || request_path.contains("/messages") || request_path.contains("/mcp/messages");
-    if state
+    let legacy_sse_eligible = state
         .surface
         .channel_protocol()
         == crate::config::ChannelProtocol::Mcp
@@ -8894,12 +8887,28 @@ async fn proxy_charged_request(
             .target
             .endpoint
             .starts_with("proxy://")
-        && !bound_target
-        && matches!(
+        && !bound_target;
+    if legacy_sse_eligible
+        && crate::mcp::sse_transport::acknowledges_for_legacy_sse(
             upstream_response
                 .status()
                 .as_u16(),
-            400 | 404 | 405
+            &body_bytes,
+            headers.contains_key("mcp-session-id"),
+        )
+    {
+        connection_guard
+            .decrement()
+            .await;
+        return Ok(StatusCode::ACCEPTED.into_response());
+    }
+    if legacy_sse_eligible
+        && crate::mcp::sse_transport::falls_back_to_legacy_sse(
+            upstream_response
+                .status()
+                .as_u16(),
+            &body_bytes,
+            headers.contains_key("mcp-session-id"),
         )
     {
         let sse_status = upstream_response.status();
@@ -8981,6 +8990,10 @@ async fn proxy_charged_request(
                 connection_guard
                     .decrement()
                     .await;
+                // Only a request reaches the session; an empty answer is no answer to give.
+                if json_response.is_empty() {
+                    return Ok(StatusCode::ACCEPTED.into_response());
+                }
                 let json_response = if !crate::mcp::is_tools_list_request(&body_bytes) {
                     json_response
                 } else {
@@ -9030,9 +9043,16 @@ async fn proxy_charged_request(
                 {
                     return Err(refusal);
                 }
+                // The session's answer follows the caller's `Accept`, as a plain POST's does: one
+                // SSE event only for a caller that takes an event stream and not JSON.
+                let (content_type, json_response) = if crate::mcp::sse_server::answers_as_event_stream(&headers) {
+                    ("text/event-stream", crate::mcp::sse_server::wrap_json_as_sse_event(&json_response))
+                } else {
+                    ("application/json", json_response)
+                };
                 return Ok(axum::response::Response::builder()
                     .status(StatusCode::OK)
-                    .header("Content-Type", "application/json")
+                    .header("Content-Type", content_type)
                     .body(axum::body::Body::from(json_response))
                     .unwrap());
             }
@@ -9042,12 +9062,39 @@ async fn proxy_charged_request(
                     .await;
                 return Ok(crate::proxy::response_auth::refuse(failure, &audit_facts, &body_bytes));
             }
+            Err(crate::mcp::sse_transport::LegacySseError::Compressed) => {
+                warn!(surface = %channel_name, "The Legacy SSE session stream is compressed although none was accepted");
+                connection_guard
+                    .decrement()
+                    .await;
+                return Ok(upstream_body_failure_response(
+                    &state.surface,
+                    &crate::proxy::upstream_body::UpstreamBodyError::Compressed,
+                    &body_bytes,
+                ));
+            }
             Err(crate::mcp::sse_transport::LegacySseError::OutsideTargetBase) => {
                 crate::proxy::credential_destination::refuse_outside_base(&audit_facts, None, None);
                 connection_guard
                     .decrement()
                     .await;
                 return Ok(TargetAuthFailure::PathRefused.response_for(&state.surface, &body_bytes));
+            }
+            Err(crate::mcp::sse_transport::LegacySseError::AnswerLost(reason)) => {
+                warn!(
+                    surface = %channel_name,
+                    error = %reason,
+                    "The Legacy SSE session accepted the request but its answer was lost; not sending it again"
+                );
+                connection_guard
+                    .decrement()
+                    .await;
+                return Ok(target_unreachable_response(
+                    &state.surface,
+                    StatusCode::BAD_GATEWAY,
+                    &body_bytes,
+                    LEGACY_SSE_ANSWER_LOST,
+                ));
             }
             Err(e) => {
                 warn!(
@@ -9091,9 +9138,9 @@ async fn proxy_charged_request(
             .a2a
             .timeout_seconds,
     );
-    let (status, response_headers, response_body) = 'acquire_body: {
+    let (status, response_headers, response_body, upstream_answered_sse) = 'acquire_body: {
         let Some(upstream_response) = legacy_upstream else {
-            break 'acquire_body (StatusCode::OK, HeaderMap::new(), bytes::Bytes::new());
+            break 'acquire_body (StatusCode::OK, HeaderMap::new(), bytes::Bytes::new(), false);
         };
         if state
             .surface
@@ -9107,6 +9154,20 @@ async fn proxy_charged_request(
                 .unwrap_or("");
 
             if crate::mcp::sse_transport::is_sse_content_type(upstream_ct) {
+                // The gateway asked for an uncompressed answer and reads every
+                // event, so a compressed event stream is refused before any of it
+                // reaches the caller.
+                if crate::proxy::upstream_body::is_compressed(upstream_response.headers()) {
+                    warn!(channel = channel_name, "Upstream MCP event stream is compressed although none was accepted");
+                    connection_guard
+                        .decrement()
+                        .await;
+                    return Err(upstream_body_failure_response(
+                        &state.surface,
+                        &crate::proxy::upstream_body::UpstreamBodyError::Compressed,
+                        &body_bytes,
+                    ));
+                }
                 if crate::mcp::is_tools_list_request(&body_bytes) {
                     info!(
                         channel = channel_name,
@@ -9124,10 +9185,11 @@ async fn proxy_charged_request(
                         reqwest::header::CONTENT_TYPE,
                         reqwest::header::HeaderValue::from_static("application/json"),
                     );
-                    match crate::mcp::sse_transport::consume_sse_response(upstream_response, &body_bytes, body_limits)
-                        .await
-                    {
-                        Ok(json) => break 'acquire_body (sse_status, sse_headers, bytes::Bytes::from(json)),
+                    let buffered =
+                        crate::mcp::sse_transport::consume_sse_response(upstream_response, &body_bytes, body_limits)
+                            .await;
+                    match buffered {
+                        Ok(json) => break 'acquire_body (sse_status, sse_headers, bytes::Bytes::from(json), true),
                         Err(e) => {
                             warn!(channel = channel_name, error = %e, "Failed to buffer SSE tools/list response");
                             connection_guard
@@ -9208,12 +9270,16 @@ async fn proxy_charged_request(
         let is_agent_card_fetch = crate::proxy::paths::is_well_known_agent_card_path(uri.path())
             || is_rest_extended_card_request
             || extended_card_rpc_id.is_some();
+        // Every event of an A2A stream is parsed, so a compressed stream is
+        // not: it takes the buffered read below, which refuses it as
+        // compressed when the gateway asked for an uncompressed answer.
         if is_a2a_surface
             && !is_agent_card_fetch
             && upstream_response
                 .status()
                 .is_success()
             && crate::a2a::streaming::is_event_stream(upstream_response.headers())
+            && !crate::proxy::upstream_body::is_compressed(upstream_response.headers())
         {
             info!(
                 channel = channel_name,
@@ -9277,25 +9343,28 @@ async fn proxy_charged_request(
         let response_headers = upstream_response
             .headers()
             .clone();
-        let response_body = crate::proxy::upstream_body::read_bounded(upstream_response, body_limits)
-            .await
-            .map_err(|e| {
-                error!(channel = channel_name, error = %e, "Failed to read upstream response");
+        let read = if reads_answer || is_a2a_stream_request {
+            crate::proxy::upstream_body::read_bounded_uncompressed(upstream_response, body_limits).await
+        } else {
+            crate::proxy::upstream_body::read_bounded(upstream_response, body_limits).await
+        };
+        let response_body = read.map_err(|e| {
+            error!(channel = channel_name, error = %e, "Failed to read upstream response");
 
-                // Track error (connection guard will handle decrement)
-                if let (Some(task_monitor), Some(task_id)) = (&state.task_monitor, &state.task_id) {
-                    let task_id = task_id.clone();
-                    let monitor = task_monitor.clone();
-                    tokio::spawn(async move {
-                        monitor
-                            .increment_errors(&task_id)
-                            .await;
-                    });
-                }
+            // Track error (connection guard will handle decrement)
+            if let (Some(task_monitor), Some(task_id)) = (&state.task_monitor, &state.task_id) {
+                let task_id = task_id.clone();
+                let monitor = task_monitor.clone();
+                tokio::spawn(async move {
+                    monitor
+                        .increment_errors(&task_id)
+                        .await;
+                });
+            }
 
-                upstream_body_failure_response(&state.surface, &e, &body_bytes)
-            })?;
-        (status, response_headers, response_body)
+            upstream_body_failure_response(&state.surface, &e, &body_bytes)
+        })?;
+        (status, response_headers, response_body, false)
     };
 
     let mut modern_receipt_headers = HeaderMap::new();
@@ -9535,10 +9604,7 @@ async fn proxy_charged_request(
                 .await
                 .map_err(|e| {
                     error!(channel = channel_name, error = %e, "Failed to inject identity credential into agent card");
-                    create_error_response(
-                        StatusCode::BAD_GATEWAY,
-                        &format!("Agent card identity credential injection failed: {}", e),
-                    )
+                    create_error_response(StatusCode::BAD_GATEWAY, "Agent card identity credential injection failed")
                 })?;
                 bytes::Bytes::from(serde_json::to_vec(&card).map_err(|e| {
                     create_error_response(
@@ -10273,15 +10339,14 @@ async fn proxy_charged_request(
             // ── MCP Streamable HTTP: wrap JSON-RPC response as SSE event ────────────
         }
 
-        // If this is an MCP channel, the request was a POST that advertised
-        // `Accept: text/event-stream`, and the upstream returned application/json,
-        // wrap the body as a single SSE `message` event so Streamable-HTTP clients
-        // (e.g. Microsoft Copilot Studio) get the response shape they expect.
-        //
-        // Also synthesize an `Mcp-Session-Id` header on `initialize` responses —
-        // the gateway runs in stateless session mode, so the ID is not validated
-        // on subsequent requests, but Copilot Studio requires the header to be
-        // present on the initial response.
+        // An MCP POST whose client accepts an event stream and that the
+        // upstream answered with JSON: an `initialize` answer gets an
+        // `Mcp-Session-Id` when the upstream sent none (the gateway runs in
+        // stateless session mode, so the id is not validated later) and the
+        // client's capabilities are recorded under the session id. The answer
+        // stays JSON for a client that accepts JSON, and is sent as one SSE
+        // `message` event to a client that accepts only an event stream, or
+        // when the upstream itself answered with one (a buffered `tools/list`).
         let client_wants_streamable_sse = state
             .surface
             .channel_protocol()
@@ -10312,6 +10377,7 @@ async fn proxy_charged_request(
             Some(with_receipt) => bytes::Bytes::from(with_receipt),
             None => response_body,
         };
+        let wraps_as_sse = upstream_answered_sse || crate::mcp::sse_server::answers_as_event_stream(&headers);
         let (response_body, sse_override_content_type, mcp_session_id) = if client_wants_streamable_sse
             && status.is_success()
             && upstream_is_json
@@ -10319,13 +10385,6 @@ async fn proxy_charged_request(
         {
             // Detect MCP `initialize` response so we can mint a session id.
             let parsed = serde_json::from_slice::<serde_json::Value>(&response_body).ok();
-
-            let compact_body = match &parsed {
-                Some(v) => {
-                    serde_json::to_string(v).unwrap_or_else(|_| String::from_utf8_lossy(&response_body).into_owned())
-                }
-                None => String::from_utf8_lossy(&response_body).into_owned(),
-            };
 
             let is_initialize = parsed
                 .as_ref()
@@ -10395,14 +10454,23 @@ async fn proxy_charged_request(
                 None
             };
 
-            let sse_body = crate::mcp::sse_server::wrap_json_as_sse_event(&compact_body);
-            channel_info!(
-                config_id,
-                "📦 MCP Streamable HTTP: wrapping JSON-RPC response as SSE (initialize={}, body_len={})",
-                is_initialize,
-                sse_body.len()
-            );
-            (bytes::Bytes::from(sse_body), Some("text/event-stream"), session_id)
+            if !wraps_as_sse {
+                (response_body, None, session_id)
+            } else {
+                let compact_body = match &parsed {
+                    Some(v) => serde_json::to_string(v)
+                        .unwrap_or_else(|_| String::from_utf8_lossy(&response_body).into_owned()),
+                    None => String::from_utf8_lossy(&response_body).into_owned(),
+                };
+                let sse_body = crate::mcp::sse_server::wrap_json_as_sse_event(&compact_body);
+                channel_info!(
+                    config_id,
+                    "📦 MCP Streamable HTTP: wrapping JSON-RPC response as SSE (initialize={}, body_len={})",
+                    is_initialize,
+                    sse_body.len()
+                );
+                (bytes::Bytes::from(sse_body), Some("text/event-stream"), session_id)
+            }
         } else {
             (response_body, None, None)
         };
@@ -11152,6 +11220,10 @@ fn upstream_body_failure_response(
 }
 
 const TARGET_UNREACHABLE: &str = "target_unreachable";
+/// The detail of a request a Legacy SSE session accepted and never answered: it
+/// may have run, so it is not sent again.
+pub(crate) const LEGACY_SSE_ANSWER_LOST: &str =
+    "The Target accepted the request but its answer was lost; it was not sent again";
 const TARGET_UNAVAILABLE: &str = "Target unavailable";
 
 /// The answer to a request whose Target, or the peer gateway of a `fabric://` route, could
@@ -11654,8 +11726,8 @@ impl GatewayCallerRefusal {
     /// The refusal a gateway deny of the same plane answers with.
     pub(crate) fn message(&self) -> &'static str {
         match self {
-            Self::Appliance => "Request blocked by appliance-wide policy",
-            Self::Gateway => "Request blocked by gateway policy",
+            Self::Appliance => crate::policies::APPLIANCE_POLICY_REFUSAL,
+            Self::Gateway => crate::policies::GATEWAY_POLICY_REFUSAL,
         }
     }
 }
@@ -12132,6 +12204,9 @@ struct FabricSend<'a> {
     mcp_continuations: Option<Arc<crate::mcp::continuations::config::ContinuationRuntime>>,
     payment: Option<&'a agent_pay_gate::Intake>,
     agent_context: Option<&'a crate::surface_context::AgentContext>,
+    /// Whether the request is a message POST on a Legacy SSE session this gateway holds, whose
+    /// policy refusals keep the answers that transport carried before.
+    legacy_sse_message: bool,
 }
 
 /// Handle requests through the fabric:// protocol by forwarding via gateway
@@ -12183,6 +12258,7 @@ async fn handle_fabric_request_inner(
         mcp_continuations,
         payment,
         agent_context,
+        legacy_sse_message,
     } = request;
     let egress_trace_id = outgoing_trace
         .trace_id()
@@ -12374,7 +12450,11 @@ async fn handle_fabric_request_inner(
             }));
         }
         Err(e) => {
-            channel_warn!(config_id, "Identity binding VP present but invalid error={}", e);
+            channel_warn!(
+                config_id,
+                "Identity binding VP present but invalid error={}",
+                crate::audit::request_events::capped_identity_binding_detail(&e.to_string())
+            );
             None
         }
     };
@@ -12729,7 +12809,7 @@ async fn handle_fabric_request_inner(
         connection_guard
             .decrement()
             .await;
-        return Err(create_error_response(StatusCode::FORBIDDEN, refusal.message()));
+        return Err(gateway_policy_refusal(&state.surface, &body_bytes, refusal.message(), legacy_sse_message));
     }
 
     // Access-Point Inbound OPA Policy check (fabric:// path).
@@ -12837,13 +12917,12 @@ async fn handle_fabric_request_inner(
             connection_guard
                 .decrement()
                 .await;
-            return Err(axum::response::Response::builder()
-                .status(axum::http::StatusCode::FORBIDDEN)
-                .header("Content-Type", "application/json")
-                .body(axum::body::Body::from(
-                    r#"{"error":"Forbidden","message":"Agent trust policy denied the request"}"#,
-                ))
-                .unwrap());
+            return Err(surface_policy_refusal_plain_on_legacy_sse(
+                &state.surface,
+                &body_bytes,
+                None,
+                legacy_sse_message,
+            ));
         };
         let (inbound_policy_name, inbound_policy_version, inbound_policy_hash) = policy_manager
             .resolve_policy_decision_evidence(inbound_policy_def_id)
@@ -12896,19 +12975,15 @@ async fn handle_fabric_request_inner(
                 connection_guard
                     .decrement()
                     .await;
-                if crate::mcp::is_tools_call_request(&body_bytes) {
-                    return Err(crate::mcp::build_tools_call_policy_denied_response(
-                        &body_bytes,
-                        decision.reason.as_deref(),
-                    ));
-                }
-                return Err(axum::response::Response::builder()
-                    .status(axum::http::StatusCode::FORBIDDEN)
-                    .header("Content-Type", "application/json")
-                    .body(axum::body::Body::from(
-                        r#"{"error":"Forbidden","message":"Agent trust policy denied the request"}"#,
-                    ))
-                    .unwrap());
+                return Err(surface_policy_refusal(
+                    &state.surface,
+                    &body_bytes,
+                    decision
+                        .authored_reason
+                        .as_deref(),
+                    crate::policies::SURFACE_POLICY_REFUSAL,
+                    legacy_sse_message,
+                ));
             }
             Err(e) => {
                 channel_warn!(
@@ -12936,19 +13011,13 @@ async fn handle_fabric_request_inner(
                 connection_guard
                     .decrement()
                     .await;
-                if crate::mcp::is_tools_call_request(&body_bytes) {
-                    return Err(crate::mcp::build_tools_call_policy_denied_response(
-                        &body_bytes,
-                        Some("policy evaluation error"),
-                    ));
-                }
-                return Err(axum::response::Response::builder()
-                    .status(axum::http::StatusCode::FORBIDDEN)
-                    .header("Content-Type", "application/json")
-                    .body(axum::body::Body::from(
-                        r#"{"error":"Forbidden","message":"Agent trust policy denied the request"}"#,
-                    ))
-                    .unwrap());
+                return Err(surface_policy_refusal(
+                    &state.surface,
+                    &body_bytes,
+                    None,
+                    crate::policies::SURFACE_POLICY_REFUSAL,
+                    legacy_sse_message,
+                ));
             }
         }
     }
@@ -13131,13 +13200,14 @@ async fn handle_fabric_request_inner(
                     connection_guard
                         .decrement()
                         .await;
-                    return Err(axum::response::Response::builder()
-                        .status(axum::http::StatusCode::FORBIDDEN)
-                        .header("Content-Type", "application/json")
-                        .body(axum::body::Body::from(
-                            r#"{"error":"Forbidden","message":"Agent trust policy denied the request"}"#,
-                        ))
-                        .unwrap());
+                    return Err(surface_policy_refusal_plain_on_legacy_sse(
+                        &state.surface,
+                        &body_bytes,
+                        decision
+                            .authored_reason
+                            .as_deref(),
+                        legacy_sse_message,
+                    ));
                 }
                 Err(e) => {
                     channel_warn!(config_id_str, "Surface-level OPA policy evaluation error (denying request): {}", e);
@@ -13160,13 +13230,12 @@ async fn handle_fabric_request_inner(
                     connection_guard
                         .decrement()
                         .await;
-                    return Err(axum::response::Response::builder()
-                        .status(axum::http::StatusCode::FORBIDDEN)
-                        .header("Content-Type", "application/json")
-                        .body(axum::body::Body::from(
-                            r#"{"error":"Forbidden","message":"Agent trust policy denied the request"}"#,
-                        ))
-                        .unwrap());
+                    return Err(surface_policy_refusal_plain_on_legacy_sse(
+                        &state.surface,
+                        &body_bytes,
+                        None,
+                        legacy_sse_message,
+                    ));
                 }
             }
         }
@@ -15215,7 +15284,7 @@ async fn handle_fabric_request_inner(
                                 .await;
                             return Err(create_error_response(
                                 StatusCode::BAD_GATEWAY,
-                                &format!("Agent card identity credential injection failed: {}", e),
+                                "Agent card identity credential injection failed",
                             ));
                         }
                         serde_json::to_string(&card).unwrap_or(response_body)
@@ -16653,26 +16722,8 @@ async fn evaluate_mcp_proxy_opa_policies(
     mcp_context: Option<&crate::surface_context::McpContext>,
     payment_context: Option<&crate::surface_context::PaymentContext>,
     trace_id: &str,
+    legacy_sse_message: bool,
 ) -> Result<crate::surface_context::PolicyInput, Response> {
-    /// Build a deny response for the MCP proxy OPA gate. For `tools/call`
-    /// requests, returns a JSON-RPC error (HTTP 200); for everything else,
-    /// returns HTTP 403 with a JSON error body.
-    fn mcp_proxy_deny_response(
-        body_bytes: &[u8],
-        reason: Option<&str>,
-        message: &str,
-    ) -> Response {
-        if crate::mcp::is_tools_call_request(body_bytes) {
-            crate::mcp::build_tools_call_policy_denied_response(body_bytes, reason)
-        } else {
-            axum::response::Response::builder()
-                .status(axum::http::StatusCode::FORBIDDEN)
-                .header("Content-Type", "application/json")
-                .body(axum::body::Body::from(format!(r#"{{"error":"Forbidden","message":"{}"}}"#, message)))
-                .unwrap()
-        }
-    }
-
     let mut policy_input = crate::surface_context::PolicyInput::new(
         method,
         uri.path(),
@@ -16793,7 +16844,13 @@ async fn evaluate_mcp_proxy_opa_policies(
                 identity: authenticated_identity,
                 ..Default::default()
             });
-            return Err(mcp_proxy_deny_response(body_bytes, None, "Agent trust policy denied the request"));
+            return Err(surface_policy_refusal(
+                &state.surface,
+                body_bytes,
+                None,
+                crate::policies::SURFACE_POLICY_REFUSAL,
+                legacy_sse_message,
+            ));
         };
         let (inbound_policy_name, inbound_policy_version, inbound_policy_hash) = policy_manager
             .resolve_policy_decision_evidence(inbound_policy_def_id)
@@ -16841,10 +16898,14 @@ async fn evaluate_mcp_proxy_opa_policies(
                     identity: authenticated_identity,
                     ..Default::default()
                 });
-                return Err(mcp_proxy_deny_response(
+                return Err(surface_policy_refusal(
+                    &state.surface,
                     body_bytes,
-                    decision.reason.as_deref(),
-                    "Agent trust policy denied the request",
+                    decision
+                        .authored_reason
+                        .as_deref(),
+                    crate::policies::SURFACE_POLICY_REFUSAL,
+                    legacy_sse_message,
                 ));
             }
             Err(e) => {
@@ -16869,10 +16930,12 @@ async fn evaluate_mcp_proxy_opa_policies(
                     identity: authenticated_identity,
                     ..Default::default()
                 });
-                return Err(mcp_proxy_deny_response(
+                return Err(surface_policy_refusal(
+                    &state.surface,
                     body_bytes,
-                    Some("policy evaluation error"),
-                    "Agent trust policy denied the request",
+                    None,
+                    crate::policies::SURFACE_POLICY_REFUSAL,
+                    legacy_sse_message,
                 ));
             }
         }
@@ -16914,10 +16977,12 @@ async fn evaluate_mcp_proxy_opa_policies(
                 identity: authenticated_identity,
                 ..Default::default()
             });
-            return Err(mcp_proxy_deny_response(
+            return Err(surface_policy_refusal(
+                &state.surface,
                 body_bytes,
-                Some("no policy is loaded for this channel"),
+                None,
                 "OPA policy enforcement is enabled but no policy is loaded for this channel",
+                legacy_sse_message,
             ));
         };
         let channel_opa_def_id = state
@@ -16969,10 +17034,14 @@ async fn evaluate_mcp_proxy_opa_policies(
                     identity: authenticated_identity,
                     ..Default::default()
                 });
-                return Err(mcp_proxy_deny_response(
+                return Err(surface_policy_refusal(
+                    &state.surface,
                     body_bytes,
-                    decision.reason.as_deref(),
-                    "Agent trust policy denied the request",
+                    decision
+                        .authored_reason
+                        .as_deref(),
+                    crate::policies::SURFACE_POLICY_REFUSAL,
+                    legacy_sse_message,
                 ));
             }
             Err(e) => {
@@ -16993,10 +17062,12 @@ async fn evaluate_mcp_proxy_opa_policies(
                     identity: authenticated_identity,
                     ..Default::default()
                 });
-                return Err(mcp_proxy_deny_response(
+                return Err(surface_policy_refusal(
+                    &state.surface,
                     body_bytes,
-                    Some("policy evaluation error"),
-                    "Agent trust policy denied the request",
+                    None,
+                    crate::policies::SURFACE_POLICY_REFUSAL,
+                    legacy_sse_message,
                 ));
             }
         }
@@ -20919,10 +20990,11 @@ allow if {
         assert_eq!(with(&[HeaderValue::from_bytes("café".as_bytes()).unwrap()]), Err("not visible ASCII"));
     }
 
-    /// When a JSON `initialize` result is wrapped as SSE, the client gets
-    /// exactly one `Mcp-Session-Id`: the upstream's when it sent one, else a
-    /// gateway id. Client capabilities are recorded under that id, per surface.
-    async fn initialize_wrapped_as_sse_returns_one_session_id(state: &crate::state::ProxyState) {
+    /// When a JSON `initialize` result goes to a client that accepts an event
+    /// stream, it stays JSON and the client gets exactly one `Mcp-Session-Id`:
+    /// the upstream's when it sent one, else a gateway id. Client capabilities
+    /// are recorded under that id, per surface.
+    async fn initialize_for_an_event_stream_client_returns_one_session_id(state: &crate::state::ProxyState) {
         use axum::response::IntoResponse;
         use serde_json::json;
 
@@ -20992,7 +21064,7 @@ allow if {
                     .headers()
                     .get("content-type")
                     .and_then(|value| value.to_str().ok()),
-                Some("text/event-stream"),
+                Some("application/json"),
                 "{surface_id}"
             );
             let ids: Vec<String> = response
@@ -23505,7 +23577,7 @@ allow if {
         access_point_router_refuses_a_variant_it_cannot_resolve(&state).await;
         mounted_access_point_uses_the_direct_access_point_policy(&state).await;
         direct_access_point_caps_legacy_initialize(&state).await;
-        initialize_wrapped_as_sse_returns_one_session_id(&state).await;
+        initialize_for_an_event_stream_client_returns_one_session_id(&state).await;
         reused_upstream_session_id_turns_elicitation_off(&state).await;
         access_point_admission_rejects_every_negative_case(&state).await;
         access_point_refuses_methods_and_bodies_outside_post(&state).await;
@@ -26400,6 +26472,7 @@ allow if {
                 None,
                 None,
                 "trace-mcp-proxy",
+                false,
             )
             .await
             .unwrap()
@@ -28537,11 +28610,8 @@ allow if {
         let (status, body) =
             legacy_item_call(&state, surface.clone(), &signed, "legacy-refused-proof", serde_json::json!({})).await;
         assert_eq!(status, axum::http::StatusCode::OK, "{body}");
-        let event_data = body
-            .lines()
-            .find_map(|line| line.strip_prefix("data:"))
-            .unwrap_or_else(|| panic!("the answer is one SSE message event: {body}"));
-        let message = serde_json::from_str::<serde_json::Value>(event_data.trim()).unwrap()["error"]["message"]
+        let message = serde_json::from_str::<serde_json::Value>(&body)
+            .unwrap_or_else(|_| panic!("the answer is one JSON-RPC message: {body}"))["error"]["message"]
             .as_str()
             .unwrap_or_default()
             .to_string();
@@ -29654,6 +29724,7 @@ mod fabric_send_tests {
                 mcp_continuations: None,
                 payment: None,
                 agent_context: None,
+                legacy_sse_message: false,
             },
         ))
         .await;
@@ -29741,6 +29812,7 @@ mod fabric_send_tests {
                 mcp_continuations: None,
                 payment: None,
                 agent_context: None,
+                legacy_sse_message: false,
             },
         )))
         .await;
@@ -29855,6 +29927,7 @@ mod fabric_send_tests {
                 mcp_continuations: None,
                 payment: None,
                 agent_context: None,
+                legacy_sse_message: false,
             },
         ))
         .await;
@@ -31399,6 +31472,7 @@ mod fabric_send_tests {
                 mcp_continuations: None,
                 payment: None,
                 agent_context: None,
+                legacy_sse_message: false,
             },
         )))
         .await
@@ -31475,6 +31549,7 @@ mod fabric_send_tests {
                 mcp_continuations: None,
                 payment: None,
                 agent_context: None,
+                legacy_sse_message: false,
             },
         )))
         .await;
@@ -31539,6 +31614,7 @@ mod fabric_send_tests {
                 mcp_continuations: None,
                 payment: None,
                 agent_context: None,
+                legacy_sse_message: false,
             },
         )))
         .await;
@@ -31714,6 +31790,7 @@ mod fabric_send_tests {
                 mcp_continuations: None,
                 payment: None,
                 agent_context: None,
+                legacy_sse_message: false,
             },
         ))
         .await;
@@ -31809,6 +31886,7 @@ mod fabric_send_tests {
                 mcp_continuations: None,
                 payment: None,
                 agent_context: None,
+                legacy_sse_message: false,
             },
         ))
         .await;
@@ -31871,6 +31949,7 @@ mod fabric_send_tests {
                 mcp_continuations: None,
                 payment: None,
                 agent_context: None,
+                legacy_sse_message: false,
             },
         )
         .await;
@@ -31983,6 +32062,7 @@ mod fabric_send_tests {
                 mcp_continuations: None,
                 payment: None,
                 agent_context: None,
+                legacy_sse_message: false,
             },
         )))
         .await;
@@ -33104,7 +33184,8 @@ mod fabric_send_tests {
 
         let (status, _, body) =
             answer(post(&peer.state, "https://gateway.example/mcp", &tool_call("free_tool"), None).await).await;
-        assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "a request that is not chargeable is denied: {body}");
+        assert_eq!(status, axum::http::StatusCode::OK, "a request that is not chargeable is denied: {body}");
+        assert_eq!(body["error"]["message"], "Tool 'free_tool' is not allowed by policy");
         assert_eq!(gate.calls(), 0);
 
         let (status, _, body) =
@@ -33507,6 +33588,7 @@ mod fabric_send_tests {
                 mcp_continuations: None,
                 payment: None,
                 agent_context: None,
+                legacy_sse_message: false,
             },
         ))
         .await;
@@ -33695,6 +33777,7 @@ mod fabric_send_tests {
                     mcp_continuations: None,
                     payment: None,
                     agent_context: None,
+                    legacy_sse_message: false,
                 },
             ))
             .await;

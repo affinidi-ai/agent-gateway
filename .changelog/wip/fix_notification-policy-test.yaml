@@ -1,0 +1,16 @@
+branch: fix/notification-policy-test
+changes:
+  added: []
+  changed: []
+  fixed:
+    - timestamp: '2026-12-11T12:00:00Z'
+      title: Test that a direct MCP notification meets the surface policy
+      description: >-
+        A unit test still expected a direct notifications/cancelled to be answered 204 before the
+        surface policy ran. MCP notifications are now forwarded to the MCP server and meet the
+        gateway and surface policies, so a policy that denies them answers with its MCP error. The
+        test now checks that, and that a tools/call without an id is still answered 204 before the
+        policy.
+  removed: []
+  security: []
+  breaking: []

@@ -195,10 +195,22 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
 
 ## Surface Builder
 
-- The palette offers the A2A Transit Point only on A2A and AP2 surfaces and the MCP Transit
-  Point only on MCP surfaces (`protocols` on the node definition); a DIDComm surface, or one
-  with no protocol yet, is offered neither. Transit Points already on a surface keep
-  rendering and editing.
+- The palette offers the A2A Transit Point and the MCP Transit Point on A2A, AP2 and MCP
+  surfaces alike (`protocols` on the node definition), so one surface can hold both; a
+  DIDComm surface, or one with no protocol yet, is offered neither. A Transit Point's
+  protocol is its target's, not the surface's, and Save refuses one that disagrees with a
+  target that fixes a protocol (a `proxy://` MCP Proxy target needs MCP; `fabric://` and
+  HTTP(S) targets fix none; a Transit Point does not forward to an `a2a-proxy://` target, so Save refuses one). Transit Points already on a surface keep rendering and editing.
+  Metadata Extraction, Extension Validation, Extension Rules and MCP Tool Gating stay offered
+  by the surface's protocol: they act on the surface's own Access Point and Target, not on a
+  Transit Point.
+- A Transit Point's Agent Identity offers **From transit token (fixed identity)**
+  (`from_transit_token`) whatever its caller authentication: a key/value editor for the fixed
+  `fields` the Transit Point presents to every holder of its transit token, saved under
+  `managed_identity.fields`. The panel keeps them as ordered rows (`transit_fields`, name and
+  value pairs), so a repeated name stays visible and is marked rather than merged. It is
+  incomplete until it has a field, every field has its own name (saved without surrounding whitespace) and none is `credential_type`,
+  and the gateway refuses a save unless the Transit Point also requires a transit token. It is not offered on the inbound, protected or external slots.
 - Sidebars may include small, legible configuration controls. Move dense editors,
   repeated rows, long lists, JSON and schema editors, and advanced controls into an
   element `FullscreenPanel`. When fullscreen is used, keep the sidebar focused on counts
@@ -3132,7 +3144,8 @@ sign as (`[vta] context_did_method`) is not shown on the tab; `GET /v1/vta/statu
 inventory report it.
 
 The tab shows no signing tier banner. Above the card, while `control_key` of `GET /v1/vta/status`
-is present (the gateway holds a rotatable `did:key` control key for a `[vta]` connection), the
+is present (the gateway holds a rotatable control key in a file for its `[vta]` connection: a
+`did:key`, or the key of the `did:webvh` it publishes), the
 **Control key** card (`ControlKeyCard`, `data-testid="vta-control-key"`) shows the key this
 gateway signs in to its trust agent with (shortened, full value in the `title`, with a copy
 button: `vta-control-key-did`), when it was last rotated or "Never rotated"
@@ -3142,7 +3155,12 @@ absent. **Rotate control key** (`vta-control-key-rotate`) is shown only with
 `key_management.edit`. It asks first (an inline confirmation, `vta-control-key-confirm` /
 `-cancel`) and then posts to `POST /v1/vta/control-key/rotate`; a `429` reads "Try again in N
 minutes" from `Retry-After`, any other refusal shows the gateway's message, and a success toasts
-the new DID and reloads. The card says rotation changes no signing key; keep that true.
+the new DID and reloads. The card says rotation changes no signing key; keep that true. Under the
+DID, while `control_key.pqc_rotation_available` is `true` and `control_key.control_key_algorithm`
+is present and not `mldsa87` (`offersPqcRotation`), a key management editor sees **Rotate key to
+be PQC safe** (`vta-control-key-pqc-rotate`), which opens the same inline confirmation, worded for
+ML-DSA-87, and is hidden while it is open; confirming posts `{"algorithm": "mldsa87"}`. The plain
+button posts no body.
 
 The table reads `GET /v1/vta/connections`:
 
@@ -3153,12 +3171,24 @@ The table reads `GET /v1/vta/connections`:
   connected, no rotation under way; only with `key_management.edit`). It asks first, in a row
   under the connection (`vta-row-rotate-confirm-row`, `-confirm-text`, `-confirm`, `-confirm-cancel`),
   and posts to `POST /v1/vta/connections/{id}/control-key/rotate`: `200` toasts that the key
-  rotated and the DID did not change, `202` that it is under way, any other status shows the
+  rotated and the DID did not change (for a `did:key` connection, which moves to a `did:webvh`,
+  that it now signs in as a new `did:webvh`), `202` that it is under way, any other status shows the
   gateway's message. While `control_key_state.rotation` is present the row shows "Rotating control
   key…" (`vta-row-rotation-status`), the last error (`vta-row-rotation-error`, also shown after
   a rollback) and **Cancel rotation** (`vta-row-rotate-cancel`, until the phase is `switched`),
   and the tab reads the connections again every 10 seconds. A `did:key` connection shows
-  none of this: its key cannot change without a new grant.
+  none of this: its key changes only by a rotation to ML-DSA-87, which moves it to a did:webvh
+  (below).
+- Under the control key line, for a key management editor, a row whose `control_key_state`
+  has `pqc_rotation_available: true` and a `control_key_algorithm` present and not `mldsa87`
+  (`offersPqcRotation`) shows **Rotate key to be PQC safe** (`vta-row-pqc-rotate`), a `did:key`
+  connection included, since the server moves it to a `did:webvh`. It opens the row's rotate
+  confirmation, worded for ML-DSA-87 (for a `did:key` connection: a `did:webvh` is published and
+  the grant moves to it), and confirming calls `onRotateKey(connection, 'mldsa87')`,
+  which posts `{"algorithm": "mldsa87"}`. The server decides availability; do not re-derive it.
+- The **Rotate key to be PQC safe** line (`PqcRotatePrompt`, row and card) is a link button with
+  a warning triangle in `text-warning` small text, like the "Over-privileged grant" line; never an
+  amber `alert-warning` box.
 - The `vta-bootstrap` record is the `[vta]` configuration block's; the backend reports its
   pairing state, and the tab offers no Revoke on it (`canRevoke`) or Verify (`canVerify`), since
   the server refuses both. It has no row rotate button either: its control key is rotated from
@@ -3187,8 +3217,9 @@ with the shared navigation test ids (`wizard-next`, `wizard-back`, `wizard-cance
    `-endpoint-input`, `-did-input`, `-context-input`, all required: the grant is scoped to the one
    context, so it is asked for up front). **Create and pair** posts the connection (always over
    HTTPS) and puts no key material in the form; a refusal shows in `wizard-trust-agent-error`.
-2. **Grant Access** (`wizard-step-grant`) shows the `vta acl create` command to run on your own
-   agent. It grants the `initiator` role in that one context with four capabilities, never
+2. **Grant Access** (`wizard-step-grant`) shows the `pnm acl create` command to run against your
+   own agent, and says to run it with `pnm` 0.58.0 or later against a VTA at 0.79.0 or later, the
+   first releases with `context-create`. It grants the `initiator` role in that one context with four capabilities, never
    administration, and the copy names them: `context-create`, `key-mint`, `sign-jws` and
    `sign-document`. No copy calls the grant "sign-only": Verify says it checks the grant covers
    one context without administration, and an over-privileged grant is told to re-grant the
@@ -3305,7 +3336,7 @@ and Description, then the **Connection Method** (`trust-registry-transport-selec
 **Connection point invitation (OOB URL)**, the default, shows the required **OOB Invitation URL**;
 **Admin DID** shows **Registry DID** (`trust-registry-registry-did-input`) and **Mediator DID**
 (`trust-registry-mediator-did-input`) instead, each a two-row field that shows a long DID whole and
-takes no line breaks, and each required to be a `did:web` or `did:peer` (`isDid` in `utils/did.ts`,
+takes no line breaks, and each required to be a `did:web`, `did:webvh` or `did:peer` (`isDid` in `utils/did.ts`,
 then the method), as the gateway requires. A problem shows in
 `trust-registry-details-error`. The create request (`apiClient.createTrustRegistry`) sends only the
 fields of the chosen transport (`createTrustRegistryBody` in

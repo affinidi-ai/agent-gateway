@@ -223,6 +223,7 @@ enum SetupFailure {
 async fn connect_new_identity(
     listener_mgr: &TrustRegistryListenerManager,
     trust_registry: &TrustRegistry,
+    route: Option<super::communication::VettedRoute>,
 ) -> Result<super::communication::RegistryConnectionInfo, SetupError> {
     match trust_registry.transport {
         RegistryTransportKind::ConnectionPoint => Ok(listener_mgr
@@ -244,7 +245,13 @@ async fn connect_new_identity(
                 .into());
             };
             listener_mgr
-                .connect_admin_did_and_wait(&trust_registry.id, registry_did, mediator_did, &trust_registry.did_method)
+                .connect_admin_did_and_wait(
+                    &trust_registry.id,
+                    registry_did,
+                    mediator_did,
+                    &trust_registry.did_method,
+                    route,
+                )
                 .await
         }
     }
@@ -258,10 +265,11 @@ async fn set_up_and_save<S: TrustRegistryStore + 'static>(
     store: &Arc<S>,
     listener_mgr: &Arc<TrustRegistryListenerManager>,
     trust_registry: &TrustRegistry,
+    route: Option<super::communication::VettedRoute>,
 ) -> Result<TrustRegistry, SetupFailure> {
     let (store, listener_mgr, registry) = (store.clone(), listener_mgr.clone(), trust_registry.clone());
     tokio::spawn(async move {
-        let connection_info = match connect_new_identity(&listener_mgr, &registry).await {
+        let connection_info = match connect_new_identity(&listener_mgr, &registry, route).await {
             Ok(connection_info) => connection_info,
             Err(SetupError { error, kept }) => {
                 if let Some(kept) = kept
@@ -464,7 +472,7 @@ pub async fn create_trust_registry<S: TrustRegistryStore + 'static>(
         let (status, message) = standby_refusal();
         return Err(refuse(status, message));
     }
-    if trust_registry.transport == RegistryTransportKind::AdminDid
+    let route = if trust_registry.transport == RegistryTransportKind::AdminDid
         && let (Some(registry_did), Some(mediator_did)) = (
             trust_registry
                 .registry_did
@@ -472,15 +480,19 @@ pub async fn create_trust_registry<S: TrustRegistryStore + 'static>(
             trust_registry
                 .mediator_did
                 .as_deref(),
-        )
-    {
-        super::communication::vet_mediator_did(mediator_did)
+        ) {
+        let mediator = super::communication::vet_mediator_did(mediator_did, None)
             .await
             .map_err(|_| refuse(StatusCode::BAD_REQUEST, format!("mediator_did: {MEDIATOR_REFUSED}")))?;
-        super::communication::vet_registry_did(registry_did, mediator_did)
+        let registry = super::communication::vet_registry_did(registry_did, mediator_did, None)
             .await
             .map_err(|_| refuse(StatusCode::BAD_REQUEST, format!("registry_did: {REGISTRY_DID_REFUSED}")))?;
-    }
+        let route = super::communication::VettedRoute::new(mediator_did, mediator, registry_did, registry);
+        trust_registry.vetted_did_versions = route.versions.clone();
+        Some(route)
+    } else {
+        None
+    };
 
     // Store the trust registry first
     store
@@ -489,7 +501,7 @@ pub async fn create_trust_registry<S: TrustRegistryStore + 'static>(
         .map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to store trust registry: {}", e)))?;
 
     if let Some(Extension(listener_mgr)) = listener_manager {
-        match set_up_and_save(&store, &listener_mgr, &trust_registry).await {
+        match set_up_and_save(&store, &listener_mgr, &trust_registry, route).await {
             Ok(saved) => {
                 trust_registry = saved;
 
@@ -910,6 +922,15 @@ pub async fn reconnect_trust_registry<S: TrustRegistryStore + 'static>(
         })?
         .ok_or_else(|| (StatusCode::NOT_FOUND, "Trust registry not found".to_string()))?;
 
+    if current.awaits_confirmation() {
+        let probing = listener_mgr.clone();
+        tokio::spawn(async move {
+            probing
+                .confirm_reconnected(&id)
+                .await
+        });
+    }
+
     Ok(Json(current))
 }
 
@@ -921,7 +942,7 @@ async fn complete_setup<S: TrustRegistryStore + 'static>(
     listener_mgr: &Arc<TrustRegistryListenerManager>,
     trust_registry: &TrustRegistry,
 ) -> Result<Json<TrustRegistry>, (StatusCode, String)> {
-    set_up_and_save(store, listener_mgr, trust_registry)
+    set_up_and_save(store, listener_mgr, trust_registry, None)
         .await
         .map(Json)
         .map_err(|failure| match failure {
@@ -1588,6 +1609,24 @@ mod tests {
     }
 
     #[test]
+    fn only_a_connecting_connection_point_the_registry_approved_awaits_confirmation() {
+        use TrustRegistryConnectionStatus::*;
+        let registry = |transport, status, approved| {
+            let mut tr = TrustRegistry::new("r".into(), String::new(), String::new(), DidMethod::Peer);
+            tr.transport = transport;
+            tr.connection_status = status;
+            tr.registry_approved = approved;
+            tr
+        };
+        assert!(registry(RegistryTransportKind::ConnectionPoint, Connecting, true).awaits_confirmation());
+        assert!(!registry(RegistryTransportKind::ConnectionPoint, Connecting, false).awaits_confirmation());
+        for status in [Connected, AwaitingApproval, Failed] {
+            assert!(!registry(RegistryTransportKind::ConnectionPoint, status, true).awaits_confirmation());
+        }
+        assert!(!registry(RegistryTransportKind::AdminDid, Connecting, true).awaits_confirmation());
+    }
+
+    #[test]
     fn a_successful_reconnect_moves_only_a_failed_registry_to_connecting() {
         for (before, after) in [
             (TrustRegistryConnectionStatus::Failed, Some(TrustRegistryConnectionStatus::Connecting)),
@@ -2118,6 +2157,175 @@ mod tests {
                 .is_empty(),
             "nothing is stored"
         );
+    }
+
+    async fn stored_connection_point_registry(
+        status: TrustRegistryConnectionStatus,
+        approved: bool,
+    ) -> (
+        Arc<super::super::FileSystemTrustRegistryStore>,
+        TrustRegistry,
+        Arc<TrustRegistryListenerManager>,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            super::super::FileSystemTrustRegistryStore::new(dir.path().to_path_buf())
+                .await
+                .unwrap(),
+        );
+        let mut registry = TrustRegistry::new(
+            "Connection point registry".into(),
+            String::new(),
+            "https://registry.example/oob".into(),
+            DidMethod::Peer,
+        );
+        registry.our_did = Some(format!("did:example:gateway-{}", registry.id));
+        registry.registry_did = Some("did:example:registry".into());
+        registry.mediator_did = Some("did:example:mediator".into());
+        registry.connection_status = status;
+        registry.registry_approved = approved;
+        store
+            .create(&registry)
+            .await
+            .unwrap();
+        let manager = TrustRegistryListenerManager::with_retry_policy(
+            "example.com".into(),
+            dir.path().join("keys"),
+            None,
+            crate::comm::connection_health::ReconnectPolicy::default(),
+        );
+        manager
+            .set_store(store.clone())
+            .await;
+        (store, registry, manager, dir)
+    }
+
+    const LIST_RECORDS_RESPONSE: &str = "https://affinidi.com/didcomm/protocols/tr-admin/1.0/list-records/response";
+
+    async fn probe_with_reply(
+        status: TrustRegistryConnectionStatus,
+        approved: bool,
+        reply: (&'static str, serde_json::Value),
+    ) -> TrustRegistryConnectionStatus {
+        let (store, registry, manager, _dir) = stored_connection_point_registry(status, approved).await;
+        crate::trust_registries::test_builds::install(
+            &registry.id,
+            vec![crate::trust_registries::test_builds::Outcome::Connect],
+        );
+        crate::trust_registries::test_builds::script_replies(&registry.id, vec![reply]);
+
+        manager
+            .confirm_reconnected(&registry.id)
+            .await;
+        store
+            .get(&registry.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .connection_status
+    }
+
+    fn list_records_reply() -> (&'static str, serde_json::Value) {
+        (LIST_RECORDS_RESPONSE, serde_json::json!({ "count": 0, "records": [], "capped": false }))
+    }
+
+    #[tokio::test]
+    async fn a_probe_is_retried_until_the_registry_answers() {
+        let (store, registry, manager, _dir) =
+            stored_connection_point_registry(TrustRegistryConnectionStatus::Connecting, true).await;
+        crate::trust_registries::test_builds::install(
+            &registry.id,
+            vec![crate::trust_registries::test_builds::Outcome::Connect],
+        );
+        let refusal = (PROBLEM_REPORT, serde_json::json!({ "code": "e.p.limits.queue.peer", "comment": "busy" }));
+        crate::trust_registries::test_builds::script_replies(&registry.id, vec![refusal, list_records_reply()]);
+
+        manager
+            .confirm_reconnected(&registry.id)
+            .await;
+
+        assert_eq!(crate::trust_registries::test_builds::sent(&registry.id).len(), 2, "answered on the second try");
+        let stored = store
+            .get(&registry.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.connection_status, TrustRegistryConnectionStatus::Connected);
+    }
+
+    #[tokio::test]
+    async fn a_probe_stops_after_three_unanswered_attempts() {
+        let refusal = (PROBLEM_REPORT, serde_json::json!({ "code": "e.p.limits.queue.peer", "comment": "busy" }));
+        let (store, registry, manager, _dir) =
+            stored_connection_point_registry(TrustRegistryConnectionStatus::Connecting, true).await;
+        crate::trust_registries::test_builds::install(
+            &registry.id,
+            vec![crate::trust_registries::test_builds::Outcome::Connect],
+        );
+        crate::trust_registries::test_builds::script_replies(&registry.id, vec![refusal]);
+
+        manager
+            .confirm_reconnected(&registry.id)
+            .await;
+
+        assert_eq!(crate::trust_registries::test_builds::sent(&registry.id).len(), 3);
+        let stored = store
+            .get(&registry.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.connection_status, TrustRegistryConnectionStatus::Connecting);
+    }
+
+    #[tokio::test]
+    async fn no_probe_is_sent_for_a_registry_that_does_not_await_confirmation() {
+        for (status, approved) in [
+            (TrustRegistryConnectionStatus::Connecting, false),
+            (TrustRegistryConnectionStatus::Failed, true),
+            (TrustRegistryConnectionStatus::Connected, true),
+        ] {
+            let (_store, registry, manager, _dir) = stored_connection_point_registry(status, approved).await;
+            crate::trust_registries::test_builds::script_replies(&registry.id, vec![list_records_reply()]);
+
+            manager
+                .confirm_reconnected(&registry.id)
+                .await;
+
+            assert!(crate::trust_registries::test_builds::sent(&registry.id).is_empty(), "nothing is sent");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_probe_the_registry_answers_moves_an_approved_connecting_connection_point_to_connected() {
+        let status = probe_with_reply(TrustRegistryConnectionStatus::Connecting, true, list_records_reply()).await;
+
+        assert_eq!(status, TrustRegistryConnectionStatus::Connected);
+    }
+
+    #[tokio::test]
+    async fn a_probe_the_registry_answers_does_not_move_a_connection_point_it_never_approved() {
+        let status = probe_with_reply(TrustRegistryConnectionStatus::Connecting, false, list_records_reply()).await;
+
+        assert_eq!(status, TrustRegistryConnectionStatus::Connecting);
+    }
+
+    #[tokio::test]
+    async fn a_probe_the_registry_refuses_keeps_an_approved_connecting_connection_point_connecting() {
+        let refusal = (PROBLEM_REPORT, serde_json::json!({ "code": "e.p.rejected", "comment": "no" }));
+
+        let status = probe_with_reply(TrustRegistryConnectionStatus::Connecting, true, refusal).await;
+
+        assert_eq!(status, TrustRegistryConnectionStatus::Connecting);
+    }
+
+    #[tokio::test]
+    async fn a_probe_answer_that_cannot_be_read_keeps_an_approved_connecting_connection_point_connecting() {
+        let unreadable = (LIST_RECORDS_RESPONSE, serde_json::json!({ "records": "not a list" }));
+
+        let status = probe_with_reply(TrustRegistryConnectionStatus::Connecting, true, unreadable).await;
+
+        assert_eq!(status, TrustRegistryConnectionStatus::Connecting);
     }
 
     #[tokio::test]

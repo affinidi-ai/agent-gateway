@@ -35,7 +35,7 @@ const connected = {
   keys: { active: { key_id: 'key-1' } },
 };
 const grantCommand =
-  'vta acl create --did did:webvh:gw:localhost%3A8080:vta-auth:agent-1 --role initiator --contexts gateway --capabilities context-create,key-mint,sign-jws,sign-document --label agent-gateway';
+  'pnm acl create --did did:webvh:gw:localhost%3A8080:vta-auth:agent-1 --role initiator --contexts gateway --capabilities context-create,key-mint,sign-jws,sign-document --label agent-gateway';
 
 type Handler = (init?: { method?: string; body?: string }) => unknown;
 let handlers: Record<string, Handler>;
@@ -155,6 +155,9 @@ describe('ConnectTrustAgentWizardPage', () => {
       expect(grantStep).toHaveTextContent(capability);
     }
     expect(grantStep).toHaveTextContent('It does not grant administration.');
+    expect(grantStep).toHaveTextContent(
+      'Run this once with pnm 0.58.0 or later, against your own VTA at 0.79.0 or later.'
+    );
     expect(grantStep).not.toHaveTextContent(/enough to sign|sign-only/);
     expect(screen.getByTestId('wizard-progress-step-grant')).toHaveAttribute(
       'aria-current',

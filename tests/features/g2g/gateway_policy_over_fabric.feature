@@ -75,6 +75,30 @@ Feature: Gateway-level policies control fabric callers
     And the response says "Agent trust policy denied the request: listing tools is not allowed"
     And MCP server "bravo" did not receive a forwarded MCP request
 
+  Scenario: An MCP caller refused by the sending gateway's own surface policy gets an MCP error with the reason
+    Given a fabric with 2 gateways
+    And gateway 2 has an MCP surface "alpha" targeting MCP server "bravo"
+    And gateway 1 has an MCP surface "charlie" forwarding over fabric to gateway 2 surface "alpha"
+    And surface "charlie" has a request policy that denies all requests with reason "listing tools is not allowed"
+    When the caller asks gateway 1 MCP surface "charlie" for available tools
+    Then the response status is 403
+    And the MCP response is a JSON-RPC error with code -32001
+    And the MCP response id matches the request id
+    And the response says "Agent trust policy denied the request: listing tools is not allowed"
+    And MCP server "bravo" did not receive a forwarded MCP request
+
+  Scenario: A tool call refused by the sending gateway's own surface policy gets the tool policy error with the reason
+    Given a fabric with 2 gateways
+    And gateway 2 has an MCP surface "alpha" targeting MCP server "bravo"
+    And gateway 1 has an MCP surface "charlie" forwarding over fabric to gateway 2 surface "alpha"
+    And surface "charlie" has a request policy that denies all requests with reason "tool calls are not allowed"
+    When the caller invokes MCP tool "get_news" through gateway 1 surface "charlie"
+    Then the response status is 200
+    And the MCP response is a JSON-RPC error with code -32001
+    And the MCP response id matches the request id
+    And the response says "Tool 'get_news' is not allowed by policy: tool calls are not allowed"
+    And MCP server "bravo" did not receive a forwarded MCP request
+
   Scenario: Gateway-level policy rejects gateway 3 when only gateway 1 is allowed
     Given a fabric with 3 gateways
     And gateway 2 has an MCP surface "alpha" targeting MCP server "bravo"

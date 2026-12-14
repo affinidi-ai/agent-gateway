@@ -72,6 +72,44 @@ describe('IdentityPanel on a Transit Point', () => {
     fetchMock.mockResolvedValue({ ok: true, json: async () => [] });
   });
 
+  it('offers From transit token whatever the caller authentication, and edits its fields', () => {
+    const updateField = mountPanel(undefined, {
+      type: 'from_transit_token',
+      transit_fields: [['name', 'agent']],
+    });
+    expect(option('From transit token (fixed identity)')).toBeEnabled();
+    fireEvent.change(screen.getByTestId('identity-panel-transit-token-field-value-0'), {
+      target: { value: 'agent-2' },
+    });
+    expect(updateField).toHaveBeenCalledWith('transit_fields', [['name', 'agent-2']]);
+    fireEvent.click(screen.getByTestId('identity-panel-transit-token-field-add'));
+    expect(updateField).toHaveBeenLastCalledWith('transit_fields', [
+      ['name', 'agent'],
+      ['', ''],
+    ]);
+    fireEvent.click(screen.getByTestId('identity-panel-transit-token-field-remove-0'));
+    expect(updateField).toHaveBeenLastCalledWith('transit_fields', []);
+  });
+
+  it('keeps two rows with one name and marks the repeat instead of merging them', () => {
+    const updateField = mountPanel(undefined, {
+      type: 'from_transit_token',
+      transit_fields: [
+        ['name', 'a'],
+        ['name', 'b'],
+      ],
+    });
+    expect(screen.queryByTestId('identity-panel-transit-token-field-duplicate-0')).toBeNull();
+    expect(screen.getByTestId('identity-panel-transit-token-field-duplicate-1')).toBeVisible();
+    fireEvent.change(screen.getByTestId('identity-panel-transit-token-field-key-1'), {
+      target: { value: 'name2' },
+    });
+    expect(updateField).toHaveBeenCalledWith('transit_fields', [
+      ['name', 'a'],
+      ['name2', 'b'],
+    ]);
+  });
+
   it.each([
     ['an API key', apiKeyCaller],
     ['an API Key Provider', providerCaller],

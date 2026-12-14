@@ -299,6 +299,53 @@ async fn mcp_server_serves_only_legacy_sse(
         .await;
 }
 
+#[given(expr = "MCP server {string} serves only Legacy SSE and compresses its session stream even when not asked")]
+async fn mcp_server_serves_only_compressed_legacy_sse(
+    world: &mut SurfaceWorld,
+    name: String,
+) {
+    world
+        .actors
+        .expect_target_kind(&name, TargetActorKind::McpServer);
+    ensure_gateway_running(world).await;
+    world
+        .mock_for_target(&name)
+        .serve_compressed_legacy_sse("/messages")
+        .await;
+}
+
+#[then(expr = "MCP server {string} was asked for its Legacy SSE session stream with header {string} {string}")]
+async fn mcp_server_session_stream_asked_with_header(
+    world: &mut SurfaceWorld,
+    name: String,
+    header: String,
+    expected: String,
+) {
+    let requests = world
+        .mock_for_target(&name)
+        .requests()
+        .await;
+    let opened = requests
+        .iter()
+        .find(|request| {
+            request.method == "GET"
+                && request
+                    .path_and_query
+                    .split('?')
+                    .next()
+                    .is_some_and(|path| path.ends_with("/sse"))
+        })
+        .unwrap_or_else(|| panic!("MCP server {name} received no GET of its Legacy SSE session stream"));
+    assert_eq!(
+        opened
+            .headers
+            .get(&header.to_ascii_lowercase())
+            .map(String::as_str),
+        Some(expected.as_str()),
+        "MCP server {name}'s session stream request"
+    );
+}
+
 #[then(expr = "MCP server {string} received no request at path {string}")]
 async fn mcp_server_received_no_request_at_path(
     world: &mut SurfaceWorld,

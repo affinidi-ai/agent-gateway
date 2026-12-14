@@ -85,7 +85,7 @@ folder prune "${inc}/alone-aaa" none
 # punctuation when sorting, such as glibc's en_US.UTF-8, so this case runs
 # under that locale where one is installed (CI's Ubuntu). macOS locales keep
 # each crate's folders together, so there the case only documents the rule.
-glibc_locale=$(locale -a 2>/dev/null | grep -i -m 1 -x -E 'en_US\.utf-?8' || true)
+glibc_locale=$(grep -i -m 1 -x -E 'en_US\.utf-?8' < <(locale -a 2>/dev/null) || true)
 folder prune "${inc}/pre-aaa"
 folder prune "${inc}/pre_a-aaa" "${STALE}"
 folder prune "${inc}/pre-bbb" "${STALE}"

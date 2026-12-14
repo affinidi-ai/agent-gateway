@@ -173,6 +173,20 @@ allow if {{
     )
 }
 
+pub fn build_mcp_tool_source_ip_policy(source_ip: &str) -> String {
+    let source_ip_literal = serde_json::to_string(source_ip).expect("source address should serialize");
+    format!(
+        r#"package surface.policy
+
+default allow = false
+
+allow if {{
+    input.request.source_ip == {source_ip_literal}
+}}
+"#
+    )
+}
+
 pub fn build_mcp_tool_allow_all_policy() -> String {
     "package surface.policy\n\ndefault allow = true\n".to_string()
 }
@@ -183,6 +197,10 @@ pub fn build_mcp_tool_deny_all_policy() -> String {
 
 pub fn build_gateway_deny_all_policy() -> String {
     "package gateway.policy\n\ndefault allow := false\n".to_string()
+}
+
+pub fn build_gateway_deny_all_with_reason_policy(reason: &str) -> String {
+    format!("package gateway.policy\n\ndefault allow := false\n\ndeny_reason := {}\n", serde_json::json!(reason))
 }
 
 /// Gateway-level policy that denies callers whose source authentication failed.

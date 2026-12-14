@@ -104,7 +104,9 @@ issuers, trust registries, and Connection Points each at their own path. Each do
 carries the verification methods and service endpoints another system needs to check a
 signature. The gateway's DID and managed agent DIDs list the Multikey that signs their
 credentials and presentations (`#key-2`) under `assertionMethod` and `authentication`, so strict
-Data Integrity verifiers accept them. An agent's presentations claim `authentication`, the proof
+Data Integrity verifiers accept them. A gateway whose identity was created with ML-DSA-87 lists
+only its ML-DSA-87 key (`#key-3`) under `assertionMethod`, and `#key-2` under `authentication`
+(see [Local signing](TRUST_AGENT_SIGNING.md#local-signing)). An agent's presentations claim `authentication`, the proof
 purpose presentations conventionally claim, once its `did:webvh` DID log lists the key there, and
 `assertionMethod` before; a legacy `did:web` agent keeps claiming `assertionMethod`. An agent DID
 that got the key listed by a repair claims `authentication` only 65 minutes after that version: the
@@ -113,13 +115,15 @@ plus a margin for clock differences; a
 DID that listed it from its first version claims it at once. A gateway whose published DID document leaves the Multikey out of
 either adds it when it starts Active, or when a Standby node is promoted (see
 [Server mode](CONFIGURATION_RELOAD.md#server-mode)): a `did:webvh` DID gets a new log
-version signed with the gateway key, so the DID and its earlier versions stay as they are, and a
+version signed with the update key its log committed to (see
+[Update keys and pre-rotation](TRUST_AGENT_SIGNING.md#update-keys-and-pre-rotation)), so the DID and its earlier versions stay as they are, and a
 `did:web` DID gets its document rewritten. Each managed agent DID is repaired the same way at
 those times, with a new log version signed by the agent's own key; an agent DID document that
 does not publish the Multikey gets it published too, as the agent key it already holds, and an
 agent document that lacks either relationship gets it. No key is created or replaced: the new
 version and the stored `did.json` differ from what they held only by the Multikey added to
-`assertionMethod` and `authentication`. A gateway document that lacks either relationship, and
+`assertionMethod` and `authentication`, or to `authentication` alone for a gateway whose identity
+was created with ML-DSA-87. A gateway document that lacks either relationship, and
 any document that publishes another key as its own `#key-2` or publishes `#key-2` more than once,
 is left as it is; a stored `did.json` that is missing or does not parse is written again from the
 latest log version. A log that does not verify, or whose latest version
@@ -300,17 +304,34 @@ A request carries only the fields of its transport; any other field, a missing o
 that is not a DID is refused with `400` before anything is stored. TRQP queries are the same on
 both transports.
 
-A `connection_point` connection moves from Connecting to Awaiting approval to Connected only on
-setup messages sent by that registry's own DID, and never moves back. A rejection from the
-registry or its mediator marks the connection Failed, and it stays Failed until an operator
-reconnects it. Messages about the connection from any other sender are ignored. An `admin_did`
+A `connection_point` connection moves from Connecting to Awaiting approval to Connected on setup
+messages sent by that registry's own DID, and never moves back on them. The gateway records that
+the registry approved it (`registry_approved` in the registry's response). When the registry's
+reader starts, a Connected registry stored before that record existed is marked, trusting its
+stored status. A rejection sent by the registry's own DID withdraws the approval; a refusal the
+registry's mediator relays, such as a queue limit, does not.
+
+A reconnect does not repeat the setup messages. After a reconnect from the API, and when the
+gateway starts, a connection that shows Connecting and was approved is sent a tr-admin request, a
+read of one record, and becomes Connected when the registry answers it. An unanswered request is
+sent again after 10 and 30 seconds, and no more once the record changes or three have gone
+unanswered. A public trust query
+does not count, because the registry answers it whether or not it approved this connection. A
+connection the registry never approved, or whose approval was withdrawn, stays as it is, and so
+does a registry that got stuck at Connecting before this record existed: it becomes Connected when
+the registry approves again, or when the connection is created again.
+A rejection from the registry or its mediator marks the connection Failed, and it stays Failed
+until an operator reconnects it. Messages about the connection from any other sender are ignored.
+An `admin_did`
 connection ignores setup messages: only an access check moves it to Connected.
 
-An `admin_did` registry's `registry_did` and `mediator_did` must each be a `did:web` or
-`did:peer`; a `did:web` with a port (`did:web:registry.example%3A8443`) is read from that
-port. The mediator's document must list a DIDComm endpoint, and every endpoint it lists
-must be an address the strict egress policy allows; each DIDComm endpoint the registry's
-document lists must be the mediator DID or such an address (see
+An `admin_did` registry's `registry_did` and `mediator_did` must each be a `did:web`,
+`did:webvh` or `did:peer`, and a DID rather than a DID URL (no path, query or fragment); a `did:web` with a port (`did:web:registry.example%3A8443`) is read
+from that port. A `did:webvh`'s log is fetched like a `did:web` document and must verify, and a
+deactivated `did:webvh` is refused. A `did:web` document is read up to 256 KiB and a
+`did:webvh`'s log or witness proofs up to 200 KiB. The mediator's document must list a DIDComm endpoint, and
+every endpoint it lists must be an address the strict egress policy allows; each DIDComm
+endpoint the registry's document lists must be the mediator DID or such an address (see
 [`POLICY.md`](POLICY.md#trust-registry-mediators)). Otherwise the request is refused with `400`
 (`mediator_did: …` or `registry_did: …`) and nothing is stored. The checks run again whenever
 the connection is built.
@@ -539,7 +560,10 @@ limit on `/api/saml/login` is off by default: set `login_throttle.enabled` to `t
 `Retry-After` past that. With SAML sign-in, signing out leaves the identity provider session
 in place ([`saml.json`](CONFIGURATION_REFERENCE.md#samljson)).
 
-The SAML, OIDC and CLI login limits count by client IP, taken from the TCP connection.
+The SAML, OIDC and CLI login limits count by client IP, taken from the TCP connection. An MCP
+tool policy's `input.request.source_ip`, the source address of connection metrics and of an agent
+card fetch, and the `subscriptions/listen` limit of a caller without an identity use the same
+client IP.
 `X-Forwarded-For` is only read when the connection comes from an address in
 `client_ip.trusted_proxies` (`gateway.json`), and then from the right, skipping trusted hops.
 Every listed proxy must append the address it saw to `X-Forwarded-For`, or overwrite the

@@ -17,7 +17,7 @@ use super::client::VtaRestClient;
 use super::control_key_schedule::{self, Decision, Schedule};
 use super::control_rotation::{self, RotateLiveError};
 use super::error::VtaError;
-use crate::config::vta::VtaConfig;
+use crate::config::vta::{ControlKeyAlgorithm, VtaConfig};
 
 /// Where the rotation record is kept, beside the control key.
 pub const RECORD_FILE: &str = "vta_control_key_rotation.json";
@@ -57,6 +57,8 @@ async fn save_record(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ControlKeyStatus {
     pub control_did: String,
+    /// The algorithm of the key the gateway signs in with now.
+    pub control_key_algorithm: ControlKeyAlgorithm,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rotated_at: Option<DateTime<Utc>>,
     /// Absent when automatic rotation is off.
@@ -64,15 +66,23 @@ pub struct ControlKeyStatus {
     pub next_rotation_at: Option<DateTime<Utc>>,
     /// Days between automatic rotations; `0` is off.
     pub rotation_days: u32,
+    /// Whether a rotation to ML-DSA-87 can be attempted now. Derived when the
+    /// status is read; never stored.
+    pub pqc_rotation_available: bool,
+    /// Whether the published `did:webvh` log has used 75% of what a resolver
+    /// fetches. Derived when the status is read; never stored.
+    pub did_log_nearly_full: bool,
 }
 
 fn status_for(
     record: &Record,
     config: &VtaConfig,
     control_did: String,
+    control_key_algorithm: ControlKeyAlgorithm,
 ) -> ControlKeyStatus {
     ControlKeyStatus {
         control_did,
+        control_key_algorithm,
         rotated_at: record.rotated_at,
         next_rotation_at: control_key_schedule::next_due(
             record.rotated_at,
@@ -80,17 +90,70 @@ fn status_for(
             config.control_key_rotation_days,
         ),
         rotation_days: config.control_key_rotation_days,
+        pqc_rotation_available: false,
+        did_log_nearly_full: false,
     }
 }
 
 static STATUS: RwLock<Option<ControlKeyStatus>> = RwLock::new(None);
 
-/// The control key's status, when this gateway holds one it can rotate.
-pub fn status() -> Option<ControlKeyStatus> {
+/// The status last recorded, without reading the did:webvh log.
+fn stored_status() -> Option<ControlKeyStatus> {
     STATUS
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone()
+}
+
+/// The control key's status, when this gateway holds one it can rotate.
+pub async fn status() -> Option<ControlKeyStatus> {
+    let mut status = stored_status()?;
+    let live = live();
+    let key = live
+        .as_deref()
+        .map(|live| &live.key);
+    let log = match key {
+        Some(super::RotatableKey::PublishedWebvh { auth_dir, .. }) => {
+            crate::storage::did_artifacts::read_did_log_raw(auth_dir)
+                .await
+                .ok()
+                .flatten()
+        }
+        Some(super::RotatableKey::DidKey(_)) | None => None,
+    };
+    status.pqc_rotation_available = pqc_rotation_available(
+        key,
+        log.as_deref(),
+        crate::server::mode::is_standby(),
+        seconds_until_allowed(status.rotated_at, Utc::now()).is_some(),
+    );
+    status.did_log_nearly_full = log
+        .as_deref()
+        .is_some_and(|raw| crate::storage::did_artifacts::log_nearly_full(raw.len()));
+    Some(status)
+}
+
+/// Whether the `[vta]` block's key can be rotated to ML-DSA-87 now: a file key
+/// behind the `did:webvh` the gateway publishes, on the active node, with no
+/// rotation running, the last one at least [`MIN_MANUAL_INTERVAL`] ago, and
+/// room in its `log` for another key, so not when the log cannot be read. A
+/// `did:key`, an `env://` or ephemeral key and an operator-hosted `auth_did`
+/// have no such rotation.
+fn pqc_rotation_available(
+    key: Option<&super::RotatableKey>,
+    log: Option<&str>,
+    standby: bool,
+    too_soon: bool,
+) -> bool {
+    match key {
+        Some(super::RotatableKey::PublishedWebvh { path, .. }) => {
+            !standby
+                && !too_soon
+                && !control_rotation::is_rotating(path)
+                && log.is_some_and(super::auth_did::room_for_ml_dsa_87_rotation)
+        }
+        Some(super::RotatableKey::DidKey(_)) | None => false,
+    }
 }
 
 fn set_status(status: Option<ControlKeyStatus>) {
@@ -99,12 +162,24 @@ fn set_status(status: Option<ControlKeyStatus>) {
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = status;
 }
 
-/// What the gateway needs to rotate: the running client, the `[vta]` block, and
-/// where the key material is kept.
+/// What the gateway needs to rotate: the running client, the `[vta]` block, the
+/// key and where its rotation record is kept.
 pub struct Live {
     client: Arc<VtaRestClient>,
     config: VtaConfig,
     storage: PathBuf,
+    key: super::RotatableKey,
+}
+
+/// Why the `[vta]` block's control key cannot be rotated, when it cannot.
+static UNROTATABLE: RwLock<Option<&'static str>> = RwLock::new(None);
+
+/// Remember why the `[vta]` block's control key cannot be rotated, so a request
+/// to rotate it says so.
+pub fn register_unrotatable(reason: &'static str) {
+    *UNROTATABLE
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(reason);
 }
 
 static LIVE: RwLock<Option<Arc<Live>>> = RwLock::new(None);
@@ -122,6 +197,7 @@ pub async fn register(
     client: Arc<VtaRestClient>,
     config: VtaConfig,
     storage: PathBuf,
+    key: super::RotatableKey,
 ) {
     let record = match load_record(&storage).await {
         Some(record) => record,
@@ -136,10 +212,10 @@ pub async fn register(
             record
         }
     };
-    set_status(Some(status_for(&record, &config, client.control_did())));
+    set_status(Some(status_for(&record, &config, client.control_did(), client.control_algorithm())));
     *LIVE
         .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(Live { client, config, storage }));
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(Live { client, config, storage, key }));
 }
 
 /// The shortest time between two rotations asked for by a person.
@@ -179,6 +255,8 @@ impl Trigger {
 pub enum RotateNowError {
     /// This gateway holds no control key it can rotate.
     NotConfigured,
+    /// The `[vta]` block's control key cannot be rotated here, for this reason.
+    CannotRotate(&'static str),
     /// A standby gateway never rotates: the active one owns the key.
     Standby,
     /// Another rotation is running.
@@ -193,6 +271,8 @@ pub enum RotateNowError {
 pub struct Report {
     pub previous_control_did: String,
     pub control_did: String,
+    pub previous_algorithm: ControlKeyAlgorithm,
+    pub algorithm: ControlKeyAlgorithm,
     pub rotated_at: DateTime<Utc>,
     pub next_rotation_at: Option<DateTime<Utc>>,
 }
@@ -220,13 +300,14 @@ async fn record_rotation(
     storage: &Path,
     config: &VtaConfig,
     rotated: &control_rotation::Rotated,
+    algorithm: ControlKeyAlgorithm,
     now: DateTime<Utc>,
 ) -> Result<(), String> {
     let mut record = load_record(storage)
         .await
         .unwrap_or(Record { since: now, rotated_at: None });
     record.rotated_at = Some(now);
-    set_status(Some(status_for(&record, config, rotated.new_did.clone())));
+    set_status(Some(status_for(&record, config, rotated.new_did.clone(), algorithm)));
 
     // Written before the client signs in as the new DID, so the onboarding check
     // finds the record already current instead of flagging an off-schedule change.
@@ -244,25 +325,67 @@ async fn record_rotation(
     save_record(storage, &record).await
 }
 
+/// The algorithm a rotation of the published `did:webvh` key mints. A manual
+/// one takes the one asked for, else an explicit `control_key_algorithm`; a
+/// scheduled one, and a manual one with neither, gets `None`, which keeps the
+/// current key's, so a schedule never moves a key the operator chose.
+fn published_rotation_algorithm(
+    trigger: Trigger,
+    requested: Option<ControlKeyAlgorithm>,
+    config: &VtaConfig,
+) -> Option<ControlKeyAlgorithm> {
+    match trigger {
+        Trigger::Schedule => None,
+        Trigger::Api => requested.or(config.control_key_algorithm),
+    }
+}
+
+/// The `did:key` `[vta]` rotates with `acl/swap-key` stays Ed25519.
+const DID_KEY_STAYS_ED25519: &str =
+    "the [vta] block's control key is a did:key, which rotates only to another Ed25519 key";
+
 async fn perform(
     live: &Live,
     trigger: Trigger,
     user: Option<&str>,
+    algorithm: Option<ControlKeyAlgorithm>,
 ) -> Result<Report, RotateNowError> {
     let vta_did = live
         .config
         .vta_did
         .as_deref()
         .ok_or(RotateNowError::NotConfigured)?;
-    let key_path = super::rotatable_control_key_path(&live.config).ok_or(RotateNowError::NotConfigured)?;
-    let rotated = control_rotation::rotate_live(&live.client, &live.config, vta_did, &key_path)
-        .await
-        .map_err(|e| match e {
-            RotateLiveError::InProgress => RotateNowError::InProgress,
-            RotateLiveError::Failed(e) => RotateNowError::Failed(e),
-        })?;
+    let previous_algorithm = live
+        .client
+        .control_algorithm();
+    let rotated = match &live.key {
+        super::RotatableKey::DidKey(_) if algorithm == Some(ControlKeyAlgorithm::MlDsa87) => {
+            return Err(RotateNowError::CannotRotate(DID_KEY_STAYS_ED25519));
+        }
+        super::RotatableKey::DidKey(key_path) => {
+            control_rotation::rotate_live(&live.client, &live.config, vta_did, key_path).await
+        }
+        super::RotatableKey::PublishedWebvh { path, did, auth_dir } => {
+            let algorithm = published_rotation_algorithm(trigger, algorithm, &live.config);
+            control_rotation::rotate_published_webvh(&live.client, auth_dir, did, path, algorithm).await
+        }
+    }
+    .map_err(|e| match e {
+        RotateLiveError::InProgress => RotateNowError::InProgress,
+        RotateLiveError::LogFull => RotateNowError::CannotRotate(super::auth_did::LOG_NEARLY_FULL),
+        RotateLiveError::Failed(e) => RotateNowError::Failed(e),
+    })?;
     let now = Utc::now();
-    if let Err(e) = record_rotation(&live.storage, &live.config, &rotated, now).await {
+    if let Err(e) = record_rotation(
+        &live.storage,
+        &live.config,
+        &rotated,
+        live.client
+            .control_algorithm(),
+        now,
+    )
+    .await
+    {
         tracing::error!(
             target: "vta_audit",
             event = "vta_control_key_record_failed",
@@ -279,29 +402,43 @@ async fn perform(
         user_id = user.unwrap_or(""),
         "the gateway's control key on its trust agent was rotated",
     );
-    let next = status().and_then(|s| s.next_rotation_at);
+    let next = stored_status().and_then(|s| s.next_rotation_at);
     Ok(Report {
         previous_control_did: rotated.previous_did,
         control_did: rotated.new_did,
+        previous_algorithm,
+        algorithm: live
+            .client
+            .control_algorithm(),
         rotated_at: now,
         next_rotation_at: next,
     })
 }
 
-/// Rotate the control key now.
+/// Rotate the control key now, to a key of `algorithm`, or else of the
+/// configured `control_key_algorithm`; a scheduled rotation keeps the current
+/// key's algorithm.
 pub async fn rotate_now(
     trigger: Trigger,
     user: Option<&str>,
+    algorithm: Option<ControlKeyAlgorithm>,
 ) -> Result<Report, RotateNowError> {
     let live = live();
+    if live.is_none()
+        && let Some(reason) = *UNROTATABLE
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    {
+        return Err(RotateNowError::CannotRotate(reason));
+    }
     precondition(crate::server::mode::is_standby(), live.is_some())?;
     let live = live.ok_or(RotateNowError::NotConfigured)?;
     if trigger == Trigger::Api
-        && let Some(seconds) = seconds_until_allowed(status().and_then(|s| s.rotated_at), Utc::now())
+        && let Some(seconds) = seconds_until_allowed(stored_status().and_then(|s| s.rotated_at), Utc::now())
     {
         return Err(RotateNowError::TooSoon(seconds));
     }
-    let result = perform(&live, trigger, user).await;
+    let result = perform(&live, trigger, user, algorithm).await;
     if let Err(e) = &result {
         tracing::warn!(
             target: "vta_audit",
@@ -317,6 +454,7 @@ pub async fn rotate_now(
 fn describe(error: &RotateNowError) -> String {
     match error {
         RotateNowError::NotConfigured => "no control key this gateway can rotate".to_string(),
+        RotateNowError::CannotRotate(reason) => (*reason).to_string(),
         RotateNowError::Standby => "this gateway is on standby".to_string(),
         RotateNowError::InProgress => "another rotation is running".to_string(),
         RotateNowError::TooSoon(seconds) => format!("the last rotation was too recent; retry in {seconds}s"),
@@ -383,7 +521,7 @@ async fn schedule_loop() {
             _ = modes.recv() => {}
         }
         wait = std::time::Duration::from_secs(3600);
-        let current = status();
+        let current = stored_status();
         let connected = current.is_some();
         let due = current
             .as_ref()
@@ -393,7 +531,7 @@ async fn schedule_loop() {
             .map(|s| control_key_schedule::jitter(&s.control_did))
             .unwrap_or_default();
         tick(&mut schedule, Utc::now(), due, jitter, crate::server::mode::is_standby(), connected, || {
-            rotate_now(Trigger::Schedule, None)
+            rotate_now(Trigger::Schedule, None, None)
         })
         .await;
     }
@@ -412,6 +550,8 @@ mod tests {
         Report {
             previous_control_did: "did:key:z6MkOld".to_string(),
             control_did: "did:key:z6MkNew".to_string(),
+            previous_algorithm: ControlKeyAlgorithm::Ed25519,
+            algorithm: ControlKeyAlgorithm::Ed25519,
             rotated_at: at(90),
             next_rotation_at: Some(at(180)),
         }
@@ -435,7 +575,8 @@ mod tests {
     #[test]
     fn the_status_counts_the_next_rotation_from_the_last_one_or_else_from_when_the_key_was_first_held() {
         let never = Record { since: at(0), rotated_at: None };
-        let status = status_for(&never, &config_with_days(30), "did:key:z6MkA".to_string());
+        let status =
+            status_for(&never, &config_with_days(30), "did:key:z6MkA".to_string(), ControlKeyAlgorithm::Ed25519);
         assert_eq!(status.control_did, "did:key:z6MkA");
         assert_eq!(status.rotated_at, None);
         assert_eq!(status.next_rotation_at, Some(at(30)));
@@ -446,9 +587,18 @@ mod tests {
             rotated_at: Some(at(10)),
         };
         assert_eq!(
-            status_for(&rotated, &config_with_days(30), "did:key:z6MkB".to_string()).next_rotation_at,
+            status_for(&rotated, &config_with_days(30), "did:key:z6MkB".to_string(), ControlKeyAlgorithm::Ed25519)
+                .next_rotation_at,
             Some(at(40))
         );
+    }
+
+    #[test]
+    fn the_status_names_the_control_key_algorithm_in_lowercase() {
+        let never = Record { since: at(0), rotated_at: None };
+        let status =
+            status_for(&never, &config_with_days(30), "did:key:z6MkA".to_string(), ControlKeyAlgorithm::Ed25519);
+        assert_eq!(serde_json::to_value(&status).unwrap()["control_key_algorithm"], "ed25519");
     }
 
     #[test]
@@ -457,7 +607,8 @@ mod tests {
             since: at(0),
             rotated_at: Some(at(10)),
         };
-        let status = status_for(&record, &config_with_days(0), "did:key:z6MkA".to_string());
+        let status =
+            status_for(&record, &config_with_days(0), "did:key:z6MkA".to_string(), ControlKeyAlgorithm::Ed25519);
         assert_eq!(status.next_rotation_at, None);
         assert_eq!(status.rotation_days, 0);
         assert_eq!(status.rotated_at, Some(at(10)));
@@ -474,7 +625,7 @@ mod tests {
             new_did: "did:key:z6MkNew".to_string(),
         };
 
-        record_rotation(dir.path(), &config_with_days(30), &rotated, at(20))
+        record_rotation(dir.path(), &config_with_days(30), &rotated, ControlKeyAlgorithm::Ed25519, at(20))
             .await
             .expect("record");
 
@@ -494,6 +645,65 @@ mod tests {
     async fn a_missing_record_reads_as_none() {
         let dir = tempfile::tempdir().expect("tempdir");
         assert_eq!(load_record(dir.path()).await, None);
+    }
+
+    #[test]
+    fn a_published_key_rotates_to_the_requested_then_the_set_then_its_own_algorithm() {
+        let unset = config_with_days(30);
+        assert_eq!(unset.control_key_algorithm, None);
+        assert_eq!(published_rotation_algorithm(Trigger::Api, None, &unset), None, "keeps the current key's algorithm");
+        let mut set = config_with_days(30);
+        set.control_key_algorithm = Some(ControlKeyAlgorithm::MlDsa87);
+        assert_eq!(published_rotation_algorithm(Trigger::Api, None, &set), Some(ControlKeyAlgorithm::MlDsa87));
+        assert_eq!(
+            published_rotation_algorithm(Trigger::Api, Some(ControlKeyAlgorithm::Ed25519), &set),
+            Some(ControlKeyAlgorithm::Ed25519)
+        );
+    }
+
+    #[test]
+    fn a_scheduled_rotation_keeps_the_current_keys_algorithm_whatever_is_set() {
+        let mut set = config_with_days(30);
+        set.control_key_algorithm = Some(ControlKeyAlgorithm::Ed25519);
+        assert_eq!(
+            published_rotation_algorithm(Trigger::Schedule, None, &set),
+            None,
+            "an ML-DSA-87 key chosen in the dashboard is not turned back into Ed25519"
+        );
+    }
+
+    #[test]
+    fn only_a_published_did_webvh_key_on_the_active_node_offers_a_rotation_to_ml_dsa_87() {
+        let published = crate::vta::RotatableKey::PublishedWebvh {
+            path: PathBuf::from("/keys/pqc-offer-test"),
+            did: "did:webvh:Qm:gw.example:vta-auth".to_string(),
+            auth_dir: PathBuf::from("/keys/vta_auth"),
+        };
+        let log = Some("{}\n");
+        assert!(pqc_rotation_available(Some(&published), log, false, false));
+        assert!(!pqc_rotation_available(Some(&published), log, true, false), "a standby never rotates");
+        assert!(
+            !pqc_rotation_available(Some(&published), log, false, true),
+            "not while a rotation asked for now would be refused as too soon"
+        );
+        assert!(
+            !pqc_rotation_available(Some(&published), None, false, false),
+            "not while the log cannot be read, since the rotation would be refused"
+        );
+        let did_key = crate::vta::RotatableKey::DidKey(PathBuf::from("/keys/control"));
+        assert!(!pqc_rotation_available(Some(&did_key), None, false, false));
+        assert!(!pqc_rotation_available(None, None, false, false), "env, ephemeral and operator-hosted keys");
+    }
+
+    #[test]
+    fn a_published_key_whose_log_has_no_room_offers_no_rotation() {
+        let line = format!("{{\"x\":\"{}\"}}\n", "a".repeat(10_000));
+        let published = crate::vta::RotatableKey::PublishedWebvh {
+            path: PathBuf::from("/keys/pqc-offer-full-test"),
+            did: "did:webvh:Qm:gw.example:vta-auth".to_string(),
+            auth_dir: PathBuf::from("/keys/vta_auth"),
+        };
+        assert!(!pqc_rotation_available(Some(&published), Some(&line.repeat(19)), false, false));
     }
 
     #[test]

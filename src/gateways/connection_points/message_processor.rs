@@ -2076,8 +2076,8 @@ async fn extract_caller_identity_inbound(
                                 presentation_rejected = true;
                                 channel_warn!(
                                     config_id,
-                                    "✗ GW2: VP verification FAILED: {:#} - request carries no caller identity",
-                                    e
+                                    "✗ GW2: VP verification FAILED: {} - request carries no caller identity",
+                                    crate::audit::request_events::capped_identity_binding_detail(&format!("{e:#}"))
                                 );
                             }
                         }
@@ -2091,7 +2091,7 @@ async fn extract_caller_identity_inbound(
                         channel_warn!(
                             config_id,
                             "⚠ GW2: Ignoring DID claim from credential extension without a verified VP: {}",
-                            did
+                            crate::audit::request_events::capped_identity_binding_detail(did)
                         );
                         if let Some(vc_issuer) = vc_issuer {
                             let identity_store = vc_issuer.get_identity_store();
@@ -2185,8 +2185,8 @@ async fn extract_caller_identity_inbound(
                                 presentation_rejected = true;
                                 channel_warn!(
                                     config_id,
-                                    "✗ GW2: Binding VP verification FAILED: {:#} - request carries no caller identity",
-                                    e
+                                    "✗ GW2: Binding VP verification FAILED: {} - request carries no caller identity",
+                                    crate::audit::request_events::capped_identity_binding_detail(&format!("{e:#}"))
                                 );
                             }
                         }
@@ -2388,8 +2388,8 @@ async fn extract_caller_identity_inbound(
                             presentation_rejected = true;
                             channel_warn!(
                                 config_id,
-                                "✗ GW2: VP verification FAILED (from _meta): {:#} - request carries no caller identity",
-                                e
+                                "✗ GW2: VP verification FAILED (from _meta): {} - request carries no caller identity",
+                                crate::audit::request_events::capped_identity_binding_detail(&format!("{e:#}"))
                             );
                             if let Some(did) = credential_ext
                                 .get("did")
@@ -3105,7 +3105,19 @@ async fn enrich_and_evaluate_surface_policies(
             trace_id: binding_trace_id.as_deref(),
             via_fabric: true,
         };
-        crate::observability::identity_binding_audit::audit_extraction(&binding_facts, None, &binding_result);
+        // A presentation travels in the request body, so a bodiless GET or HEAD,
+        // such as an agent-card fetch at whatever card location the sending
+        // gateway asks for, and a DIDComm message record no identity binding.
+        let bodiless_read = (method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD"))
+            && original_caller_body.is_empty();
+        let expects_presentation = matches!(
+            surface.channel_protocol(),
+            crate::config::ChannelProtocol::A2a | crate::config::ChannelProtocol::Ap2
+        ) && !is_agent_card_request
+            && !bodiless_read;
+        if expects_presentation {
+            crate::observability::identity_binding_audit::audit_extraction(&binding_facts, None, &binding_result);
+        }
         if let Err(crate::protocols::extensions::BindingVpError {
             refusal: Some(crate::identity::ssi::vp_replay::PresentationRefusal::Receiver(refusal)),
             ..
@@ -3151,7 +3163,11 @@ async fn enrich_and_evaluate_surface_policies(
                 binding
             }
             Err(e) => {
-                channel_warn!(config_id, "GW2: Identity binding VP present but invalid: {}", e);
+                channel_warn!(
+                    config_id,
+                    "GW2: Identity binding VP present but invalid: {}",
+                    crate::audit::request_events::capped_identity_binding_detail(&e.to_string())
+                );
                 None
             }
         }
@@ -3635,6 +3651,18 @@ fn fabric_mcp_headers(headers: Option<&serde_json::Map<String, Value>>) -> Resul
     }
 
     Ok(result)
+}
+
+/// The answer to a request a Legacy SSE session accepted and never answered:
+/// `502`, and the request is not sent again, since it may have run.
+fn legacy_sse_answer_lost() -> ProcessingResult {
+    ProcessingResult::RequiresResponse {
+        response_type: MessageType::ForwardResponse.to_string(),
+        response_body: serde_json::json!({
+            "status": 502,
+            "body": serde_json::json!({"error": crate::proxy::handler::LEGACY_SSE_ANSWER_LOST}).to_string(),
+        }),
+    }
 }
 
 fn fabric_legacy_session_evidence(
@@ -7227,9 +7255,9 @@ async fn process_charged_forward_request(
         .dispatched(gate_receipt.as_ref().map(|(receipt, _)| receipt))
         .await;
 
-    // MCP shortcut: if we already have a persistent SSE session to this upstream
-    // (established during a previous request that got 400), use it directly
-    // instead of trying a plain POST that we know will fail.
+    // Every request tries the plain POST first, as on the direct path, so a
+    // 400 or a 404 for an ended session reaches the caller; the Legacy SSE
+    // fallback below reuses a kept session.
     let legacy_sse_check = crate::mcp::sse_transport::ResponseCheck {
         surface: &surface,
         secrets: response_secrets.as_ref(),
@@ -7239,91 +7267,8 @@ async fn process_charged_forward_request(
     let legacy_sse_credential_base =
         crate::proxy::credential_delegation::carries_delegated_meta_field(&surface, &body_bytes, &sender_meta_fields)
             .then_some(surface.target_endpoint());
-    let mut sse_reuse_attempted = false;
-    if surface_protocol == crate::config::ChannelProtocol::Mcp && modern_request.is_none() && !body_bytes.is_empty() {
-        // Check if a persistent session already exists (cheap read lock check)
-        let has_session = {
-            let sessions = crate::mcp::sse_transport::UPSTREAM_SSE_SESSIONS
-                .sessions
-                .read()
-                .await;
-            sessions.contains_key(&crate::mcp::sse_transport::session_key(&target_url, Some(legacy_sse_check)))
-        };
-
-        if has_session {
-            sse_reuse_attempted = true;
-            channel_info!(config_id, "GW2: Reusing persistent SSE session for {}", loggable::url(&target_url));
-            let response_start = std::time::Instant::now();
-
-            match crate::mcp::sse_transport::send_via_persistent_sse(
-                &client,
-                &target_url,
-                &body_bytes,
-                channel_id,
-                fabric_max_response_bytes(),
-                Some(legacy_sse_check),
-                legacy_sse_credential_base,
-            )
-            .await
-            {
-                Ok(json_response) if !json_response.is_empty() => {
-                    channel_info!(config_id, "GW2: Persistent SSE session succeeded (reuse)");
-                    let mut json_response = tools_list_gate.apply(json_response);
-                    if let Some(policy) = response_policy.as_ref()
-                        && let Some(refusal) =
-                            policy.refusal_of_buffered(200, &mut json_response, Some("application/json")).await
-                    {
-                        return refusal;
-                    }
-                    let response_time_ms = response_start.elapsed().as_millis() as u64;
-                    let response_bytes = json_response.len() as u64;
-
-                    return ProcessingResult::RequiresResponse {
-                        response_type: MessageType::ForwardResponse.to_string(),
-                        response_body: serde_json::json!({
-                            "status": 200,
-                            "body": json_response,
-                            "headers": {
-                                "content-type": "application/json"
-                            },
-                            "metrics": {
-                                "request_bytes": request_bytes,
-                                "response_bytes": response_bytes,
-                                "latency_ms": response_time_ms,
-                            }
-                        }),
-                    };
-                }
-                Ok(_) => {
-                    return ProcessingResult::RequiresResponse {
-                        response_type: MessageType::ForwardResponse.to_string(),
-                        response_body: serde_json::json!({
-                            "status": 202,
-                            "body": "",
-                        }),
-                    };
-                }
-                Err(crate::mcp::sse_transport::LegacySseError::OutsideTargetBase) => {
-                    if let Some((receipt, _)) = gate_receipt.as_ref() {
-                        receipt.revoke();
-                    }
-                    return refuse_legacy_sse_outside_base(&audit_facts);
-                }
-                Err(crate::mcp::sse_transport::LegacySseError::Unauthenticated(failure)) => {
-                    return axum_response_to_forward_result(crate::proxy::response_auth::refuse(
-                        failure,
-                        &audit_facts,
-                        &body_bytes,
-                    ))
-                    .await;
-                }
-                Err(e) => {
-                    channel_warn!(config_id, "GW2: Persistent SSE session (reuse) failed: {}", e);
-                    // Fall through to try plain POST as the session may have expired
-                }
-            }
-        }
-    }
+    let in_legacy_session = fabric_legacy_session_evidence(headers.as_ref())
+        != crate::mcp::request_validation::LegacySessionEvidence::Absent;
 
     let mut response = if let Some(request) = modern_request.as_ref()
         && let Some(proxy) = modern_proxy.as_ref()
@@ -7410,14 +7355,30 @@ async fn process_charged_forward_request(
                 .as_ref()
                 .map_or(status, |(answered, _)| *answered);
 
-            // MCP Legacy SSE fallback: if the upstream rejects a plain POST
-            // (400/404/405), it likely only supports Legacy SSE transport.
-            // Retry by connecting via GET /sse, obtaining a session endpoint,
-            // and posting the JSON-RPC body to that endpoint.
-            if surface_protocol == crate::config::ChannelProtocol::Mcp
-                && modern_request.is_none()
-                && !body_bytes.is_empty()
-                && matches!(status, 400 | 404 | 405)
+            // MCP Legacy SSE fallback: an upstream that refuses a plain POST of a
+            // request with 404/405 outside an MCP session likely only supports the
+            // Legacy SSE transport. Retry by connecting via GET /sse, obtaining a
+            // session endpoint, and posting the request to that endpoint. A
+            // notification or answer refused that way is taken with 202 instead.
+            let legacy_sse_eligible =
+                surface_protocol == crate::config::ChannelProtocol::Mcp && modern_request.is_none();
+            if legacy_sse_eligible
+                && crate::mcp::sse_transport::acknowledges_for_legacy_sse(
+                    status,
+                    &body_bytes,
+                    in_legacy_session,
+                )
+            {
+                return ProcessingResult::RequiresResponse {
+                    response_type: MessageType::ForwardResponse.to_string(),
+                    response_body: serde_json::json!({
+                        "status": 202,
+                        "body": "",
+                    }),
+                };
+            }
+            if legacy_sse_eligible
+                && crate::mcp::sse_transport::falls_back_to_legacy_sse(status, &body_bytes, in_legacy_session)
             {
                 channel_info!(
                     config_id,
@@ -7468,8 +7429,8 @@ async fn process_charged_forward_request(
                         };
                     }
                     Ok(_) => {
-                        // Empty response (notification) — success with no body
-                        channel_info!(config_id, "GW2: Persistent SSE session succeeded (notification, no response)");
+                        // Only a request reaches the session; an empty answer is no answer to give.
+                        channel_info!(config_id, "GW2: Persistent SSE session succeeded with no response");
                         return ProcessingResult::RequiresResponse {
                             response_type: MessageType::ForwardResponse.to_string(),
                             response_body: serde_json::json!({
@@ -7479,6 +7440,11 @@ async fn process_charged_forward_request(
                         };
                     }
                     Err(crate::mcp::sse_transport::LegacySseError::OutsideTargetBase) => {
+                        // The Target refused the plain POST with 404 or 405 and the
+                        // session endpoint was refused before posting: nothing ran.
+                        if let Some((receipt, _)) = gate_receipt.as_ref() {
+                            receipt.revoke();
+                        }
                         return refuse_legacy_sse_outside_base(&audit_facts);
                     }
                     Err(crate::mcp::sse_transport::LegacySseError::Unauthenticated(failure)) => {
@@ -7488,6 +7454,21 @@ async fn process_charged_forward_request(
                             &body_bytes,
                         ))
                         .await;
+                    }
+                    Err(crate::mcp::sse_transport::LegacySseError::AnswerLost(reason)) => {
+                        channel_warn!(config_id, "GW2: Persistent SSE session lost the answer: {}", reason);
+                        return legacy_sse_answer_lost();
+                    }
+                    Err(crate::mcp::sse_transport::LegacySseError::Compressed) => {
+                        channel_warn!(config_id, "GW2: Legacy SSE session stream is compressed although none was accepted");
+                        // The Target refused the plain POST with 404 or 405 and the
+                        // session could not be read, so nothing was posted to it.
+                        if let Some((receipt, _)) = gate_receipt.as_ref() {
+                            receipt.revoke();
+                        }
+                        return ForwardRefusal::from(crate::proxy::upstream_body::UpstreamBodyError::Compressed)
+                            .into_forward_response()
+                            .await;
                     }
                     Err(e) => {
                         channel_warn!(config_id, "GW2: Persistent SSE session also failed: {}", e);
@@ -8669,7 +8650,7 @@ async fn process_charged_forward_request(
             Box::pin(process_response(response_body, response_headers)).await
         }
         Err(e) => {
-            if e.is_connect() && !sse_reuse_attempted {
+            if e.is_connect() {
                 crate::proxy::handler::give_back(gate_receipt.as_ref().map(|(receipt, _)| receipt), &admitted);
             }
             let e = e.without_url();
@@ -11284,6 +11265,133 @@ mod tests {
                 .await),
         };
         (result, decisions)
+    }
+
+    /// Runs the Fabric surface-policy stage on a request without a presentation,
+    /// on a surface with no policy, and returns the identity bindings it recorded.
+    async fn recorded_identity_bindings(
+        surface: &crate::config::agent_surface::AgentSurface,
+        method: &str,
+        path: &str,
+    ) -> Vec<crate::delegation_vault::audit::DelegationAuditAction> {
+        let peer_issuers = crate::gateways::types::PeerIssuers {
+            attested: None,
+            trusted: Vec::new(),
+        };
+        let body: &'static [u8] = if method == "GET" || method == "HEAD" {
+            b""
+        } else {
+            GATED_BODY
+        };
+        let (_, events) = crate::audit::producer::capture(Box::pin(enrich_and_evaluate_surface_policies(
+            None,
+            None,
+            surface,
+            "gated",
+            "gated",
+            method,
+            path,
+            &bytes::Bytes::from_static(body),
+            None,
+            Some("did:web:peer.example".into()),
+            None,
+            None,
+            crate::surface_context::IdentityVerification::Unverified,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &peer_issuers,
+            None,
+            RECEIVING_CONNECTION_POINT_DID,
+            &mut Default::default(),
+            None,
+            &mut None,
+        )))
+        .await;
+        events
+            .into_iter()
+            .map(|event| event.event)
+            .filter(|event| {
+                matches!(
+                    event,
+                    crate::delegation_vault::audit::DelegationAuditAction::IdentityBindingVerified { .. }
+                        | crate::delegation_vault::audit::DelegationAuditAction::IdentityBindingFailed { .. }
+                )
+            })
+            .collect()
+    }
+
+    fn surface_speaking(protocol: &str) -> crate::config::agent_surface::AgentSurface {
+        serde_json::from_value(serde_json::json!({
+            "surface_id": "gated", "name": "gated",
+            "access_point": {"listen_address": "https://gateway.example", "route": "/gated", "protocol": protocol},
+            "target": {"endpoint": "https://agent.example"}
+        }))
+        .unwrap()
+    }
+
+    fn assert_absent(recorded: &[crate::delegation_vault::audit::DelegationAuditAction]) {
+        match recorded {
+            [crate::delegation_vault::audit::DelegationAuditAction::IdentityBindingFailed { outcome, .. }] => {
+                assert_eq!(*outcome, crate::audit::events::IdentityBindingFailure::Absent);
+            }
+            other => panic!("expected one absent identity binding, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_a2a_request_without_a_presentation_received_over_fabric_is_recorded_as_absent() {
+        assert_absent(&recorded_identity_bindings(&surface_speaking("a2a"), "POST", "/rpc").await);
+    }
+
+    #[tokio::test]
+    async fn an_ap2_request_without_a_presentation_received_over_fabric_is_recorded_as_absent() {
+        assert_absent(&recorded_identity_bindings(&surface_speaking("ap2"), "POST", "/rpc").await);
+    }
+
+    #[tokio::test]
+    async fn an_agent_card_fetch_received_over_fabric_records_no_identity_binding() {
+        let recorded =
+            recorded_identity_bindings(&surface_speaking("a2a"), "GET", "/.well-known/agent-card.json").await;
+
+        assert!(recorded.is_empty(), "{recorded:?}");
+    }
+
+    #[tokio::test]
+    async fn an_agent_card_fetch_at_a_configured_card_location_received_over_fabric_records_no_identity_binding() {
+        let surface: crate::config::agent_surface::AgentSurface = serde_json::from_value(serde_json::json!({
+            "surface_id": "gated", "name": "gated",
+            "access_point": {
+                "listen_address": "https://gateway.example", "route": "/gated", "protocol": "a2a",
+                "agent_card_path": "/cards/alpha"
+            },
+            "target": {"endpoint": "https://agent.example"}
+        }))
+        .unwrap();
+        for method in ["GET", "HEAD"] {
+            let recorded = recorded_identity_bindings(&surface, method, "/cards/alpha").await;
+
+            assert!(recorded.is_empty(), "{method}: {recorded:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_card_fetch_at_a_card_location_set_only_by_the_sending_gateway_records_no_identity_binding() {
+        for method in ["GET", "HEAD"] {
+            let recorded = recorded_identity_bindings(&surface_speaking("a2a"), method, "/cards/alpha").await;
+
+            assert!(recorded.is_empty(), "{method}: {recorded:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_didcomm_request_received_over_fabric_records_no_identity_binding() {
+        let recorded = recorded_identity_bindings(&surface_speaking("didcomm"), "POST", "/rpc").await;
+
+        assert!(recorded.is_empty(), "{recorded:?}");
     }
 
     /// Runs the Fabric surface-policy stage, which verifies the request's

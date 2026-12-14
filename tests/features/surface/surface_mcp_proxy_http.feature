@@ -82,6 +82,12 @@ Feature: Routing through a proxy:// MCP target
       | Legacy SSE      |
       | Streamable HTTP |
 
+  Scenario: A tool call that accepts JSON and event streams gets JSON from a proxy:// MCP target
+    When the caller invokes the MCP tool "get_weather" for city "Paris" accepting "application/json, text/event-stream"
+    Then the response status is 200
+    And the response content type is "application/json"
+    And the MCP tool result matches REST API "bravo" response
+
   # ── MCP tool gating on proxy:// targets ────────────────────────────────
 
   Scenario: A tool the surface gates out is hidden from tools/list on a proxy:// MCP target
@@ -145,7 +151,10 @@ Feature: Routing through a proxy:// MCP target
   Scenario: A gateway caller rule refuses a 2026-07-28 tool call on a proxy:// MCP target from a caller without a verified identity
     Given an appliance-wide gateway policy "BDD appliance-wide caller rule" has a caller rule that refuses a caller without a verified identity
     When the caller invokes the MCP tool "get_weather" for city "Paris" using protocol version "2026-07-28"
-    Then the response status is 403
+    Then the response status is 200
+    And the MCP response is a JSON-RPC error with code -32001
+    And the response says "Tool 'get_weather' is not allowed by policy"
+    And the response does not say "caller identity not proven"
     And REST API "bravo" was not called
 
   Scenario: A gateway caller rule does not judge a tool call of an MCP session revision on a proxy:// MCP target

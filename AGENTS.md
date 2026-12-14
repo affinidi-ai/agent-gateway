@@ -179,9 +179,17 @@ Builder_ in
 [`www/default/AGENTS.md`](www/default/AGENTS.md#surface-builder) and
 [`docs/SOURCE_AUTH.md`](docs/SOURCE_AUTH.md#workload-binding-caller-claims).
 
-The Surface Builder palette offers the A2A Transit Point only on A2A and AP2 surfaces and the MCP
-Transit Point only on MCP surfaces; existing Transit Points stay editable; see _Surface Builder_ in
+The Surface Builder palette offers the A2A Transit Point and the MCP Transit Point on A2A, AP2 and
+MCP surfaces alike, so one surface can hold both; a Transit Point's protocol is its target's, and
+a save refuses one that disagrees with a `proxy://` MCP Proxy target, and any `a2a-proxy://` target; existing Transit
+Points stay editable; see _Surface Builder_ in
 [`www/default/AGENTS.md`](www/default/AGENTS.md#surface-builder).
+
+A Transit Point's Agent Identity offers **From transit token (fixed identity)**, a fixed set of
+identity fields presented to every holder of the Transit Point's transit token, which needs
+`require_transit_token`; see _Surface Builder_ in
+[`www/default/AGENTS.md`](www/default/AGENTS.md#surface-builder) and
+[`docs/SOURCE_AUTH.md`](docs/SOURCE_AUTH.md#transit-point-identity-from-its-transit-token).
 
 The Surface Builder labels an Access Point's URL **Entry point URL**, with a copy button in the
 Access Point panel and on the canvas, and names a new surface `<protocol>_surface_<n>`; see
@@ -217,10 +225,14 @@ no signing tier banner. The tab's Control key card, shown while `GET /v1/vta/sta
 reports a `control_key`, shows the key the gateway signs in to its trust agent with, when it was
 last rotated and when it is next due, and a Rotate control key button for key management editors.
 A connection added by hand with a `did:webvh` identity has a Rotate control key action on its
-row, with a rotation-under-way state and Cancel. **Revoke** needs `vta_connections.delete`: the
+row, with a rotation-under-way state and Cancel. Both, and a `did:key` connection's row, show key
+management editors a warning line, **Rotate key to be PQC safe**, while the gateway reports `pqc_rotation_available` and a
+`control_key_algorithm` other than `mldsa87`; it opens the rotate confirmation and rotates with
+`{"algorithm": "mldsa87"}`. **Revoke** needs `vta_connections.delete`: the
 first click arms it with a toast, the next sends it, and a `409` naming what stops signing needs
 one more click to acknowledge. The connect wizard's grant step names the four capabilities the
-grant gives, never "sign-only", and its **Done** waits for the signing key to be minted. The
+grant gives, never "sign-only", and says to run its `pnm acl create` command with `pnm` 0.58.0 or
+later against a VTA at 0.79.0 or later; its **Done** waits for the signing key to be minted. The
 gateway-wide default is **Settings → Security → Gateway signing**, editable only with both
 `settings.edit` and `key_management.edit`, follows the `[vta]` configuration block while that is
 enabled and nothing is chosen, and is saved only after a confirmation dialog that lists what

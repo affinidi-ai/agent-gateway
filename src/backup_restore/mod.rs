@@ -80,13 +80,14 @@ pub fn build_full_zip(storage_root: &std::path::Path) -> anyhow::Result<Vec<u8>>
     build_zip(storage_root, false, None, None)
 }
 
-/// Build a portable ZIP of the `_storage` directory. Whole-file `.json.enc` blobs
-/// are decrypted to plaintext and renamed `id.json` so the archive does not depend
-/// on this node's encryption key (KEK); any residual field-level `ENC[...]` value in
-/// a `.json` file is also flattened. The whole archive is BEK-encrypted afterwards by
-/// the caller. A `.json.enc` that cannot be decrypted (no/wrong key) is kept verbatim
-/// with a warning — the export never aborts and never drops data. Non-`.json`/`.enc`
-/// files are copied byte-for-byte, so with encryption disabled this is identical to
+/// Build a portable ZIP of the `_storage` directory. Whole-file `.enc` blobs (records
+/// such as `id.json.enc` and secret files such as `update_keys.enc`) are decrypted to
+/// plaintext and lose their `.enc`, so the archive does not depend on this node's
+/// encryption key (KEK); any residual field-level `ENC[...]` value in a `.json` file
+/// is also flattened. The whole archive is BEK-encrypted afterwards by the caller. A
+/// `.enc` that cannot be decrypted (no/wrong key) is kept verbatim with a warning —
+/// the export never aborts and never drops data. Other files are copied
+/// byte-for-byte, so with encryption disabled this is identical to
 /// [`build_full_zip`].
 pub fn build_portable_zip(
     storage_root: &std::path::Path,
@@ -178,12 +179,14 @@ fn build_zip(
                 }
                 if normalize {
                     // An encrypted sibling is authoritative: when it can be decrypted,
-                    // skip the raw plaintext `.json` so the archive carries one plaintext
+                    // skip the raw plaintext file so the archive carries one plaintext
                     // entry rather than a duplicate.
-                    if decrypt_service.is_some() && relative_str.ends_with(".json") {
+                    if !relative_str.ends_with(".enc") {
                         let mut enc_sibling = path.clone().into_os_string();
                         enc_sibling.push(".enc");
-                        if std::path::Path::new(&enc_sibling).exists() {
+                        if std::fs::read(&enc_sibling)
+                            .is_ok_and(|bytes| normalize::decrypts_whole_file(decrypt_service, &bytes))
+                        {
                             continue;
                         }
                     }
@@ -1576,6 +1579,52 @@ mod tests {
         assert_eq!(decrypted, plaintext.as_bytes());
     }
 
+    /// The update keys beside a `did:webvh` log are a whole-file secret, not a
+    /// `.json` record. A portable backup taken under one encryption key, restored
+    /// where that key is not, still lets the log take its next entry.
+    #[tokio::test]
+    async fn a_portable_restore_under_another_key_keeps_the_did_log_updatable() {
+        use crate::encryption::{EncryptionService, KeySource};
+        use crate::vta::control_key::ControlKey;
+
+        let source = TempDir::new().unwrap();
+        let storage_root = source.path().join("_storage");
+        fs::create_dir_all(&storage_root).unwrap();
+        let key = ControlKey::generate();
+        let did = crate::vta::auth_did::ensure_auth_did(&storage_root, "gw.example", &key)
+            .await
+            .unwrap();
+        let auth_dir = crate::vta::auth_did::auth_did_dir(&storage_root);
+        let service = EncryptionService::new(KeySource::Raw { key: [5u8; 32] }).unwrap();
+        let plaintext = fs::read_to_string(auth_dir.join("update_keys")).unwrap();
+        let envelope = service
+            .encrypt_string(plaintext)
+            .unwrap();
+        fs::write(auth_dir.join("update_keys.enc"), envelope).unwrap();
+        fs::remove_file(auth_dir.join("update_keys")).unwrap();
+
+        let zip_bytes = build_zip(&storage_root, true, Some(&service), None).expect("portable zip");
+        assert!(
+            zip_entries(&zip_bytes)
+                .iter()
+                .all(|(_, body)| !body.starts_with(b"ENC[")),
+            "no archive entry may be an ENC[...] envelope"
+        );
+
+        let target = TempDir::new().unwrap();
+        extract_zip_bytes_to_dir(&zip_bytes, target.path()).expect("restore");
+        let restored_dir = crate::vta::auth_did::auth_did_dir(target.path());
+        let next = ControlKey::generate_for(crate::config::vta::ControlKeyAlgorithm::MlDsa87);
+        crate::vta::auth_did::introduce_key(&restored_dir, &did, &key, "key-2", &next)
+            .await
+            .expect("the restored log takes its next entry");
+        let raw = crate::storage::did_artifacts::read_did_log_raw(&restored_dir)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(crate::vta::auth_did::declared_keys(&raw).len(), 2);
+    }
+
     #[test]
     fn portable_zip_skips_raw_json_when_decryptable_enc_sibling_present() {
         use crate::encryption::{EncryptionService, KeySource};
@@ -1604,6 +1653,31 @@ mod tests {
 
         assert_eq!(json_entries.len(), 1, "exactly one identity/x.json entry: {entries:?}");
         assert_eq!(json_entries[0].1, canonical.as_bytes(), "decrypted record wins over stale plaintext");
+    }
+
+    #[test]
+    fn portable_zip_keeps_plaintext_beside_an_enc_sibling_it_cannot_decrypt() {
+        use crate::encryption::{EncryptionService, KeySource};
+
+        let dir = TempDir::new().unwrap();
+        let storage_root = dir.path().join("_storage");
+        fs::create_dir_all(&storage_root).unwrap();
+        let other_key = EncryptionService::new(KeySource::Raw { key: [8u8; 32] }).unwrap();
+        let envelope = other_key
+            .encrypt_string("seed-under-another-key".to_string())
+            .unwrap();
+        fs::write(storage_root.join("update_keys"), "readable-seed").unwrap();
+        fs::write(storage_root.join("update_keys.enc"), envelope.as_bytes()).unwrap();
+
+        let service = EncryptionService::new(KeySource::Raw { key: [7u8; 32] }).unwrap();
+        let zip_bytes = build_zip(&storage_root, true, Some(&service), None).expect("portable zip");
+        let entries = zip_entries(&zip_bytes);
+
+        let plaintext = entries
+            .iter()
+            .find(|(n, _)| n == "update_keys")
+            .unwrap_or_else(|| panic!("the readable plaintext is kept: {entries:?}"));
+        assert_eq!(plaintext.1, b"readable-seed");
     }
 
     #[test]

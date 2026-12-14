@@ -1,0 +1,39 @@
+branch: fix-vta-new-v
+changes:
+  added: []
+  changed: []
+  fixed:
+    - timestamp: '2026-12-08T08:44:21Z'
+      title: Print the trust agent grant as a pnm command operators can run
+      description: >-
+        The gateway printed the trust agent grant as a `vta acl create` or `vta import-did` command,
+        but `vta` is the trust agent's server binary, so an operator running it from their own machine
+        got "command not found". The connect wizard, the gateway log and pairing errors now print
+        `pnm acl create`, and the wizard says it needs `pnm` 0.58.0 or later against a VTA at 0.79.0 or
+        later, the first releases that know the `context-create` capability.
+    - timestamp: '2026-12-08T08:44:21Z'
+      title: Name the task and the oldest supported VTA when a trust agent is too old
+      description: >-
+        A trust agent older than VTA 0.67.0 refuses `keys/list/0.2` with `unsupportedVersion`, and the
+        gateway logged only "VTA returned HTTP 422 (unsupportedVersion)", first as a warning that it was
+        issuing anyway. The gateway now logs, as an error, the task the trust agent does not serve and the
+        versions it serves instead, and says which side to upgrade when the versions show it: the oldest
+        VTA release that works when the trust agent serves only older versions, or the gateway when it
+        serves only newer ones. The minimum releases are
+        documented: VTA 0.79.0 with `pnm` 0.58.0, and VTA 0.84.0 for `did:webvh` context DIDs, the first
+        release that refuses to sign a forged log entry with a DID's update key.
+  removed: []
+  security:
+    - timestamp: '2026-12-08T08:44:21Z'
+      title: Keep trust agent details out of the agent card's error response
+      description: >-
+        When the gateway could not put the identity credential on an agent card, the `502` it answered
+        carried the internal error, including the trust agent context's name. The response now says only
+        that the injection failed, and the detail stays in the gateway log.
+    - timestamp: '2026-12-08T10:30:00Z'
+      title: Update serde_json to 1.0.157 for RUSTSEC-2026-0649, 0650 and 0659
+      description: >-
+        serde_json 1.0.154 could overflow the stack parsing a deeply nested value from untrusted input,
+        skipped JSON validation when deserializing a RawValue from a map, and could produce a non-UTF-8
+        error message for a bool map key. 1.0.157 fixes all three.
+  breaking: []

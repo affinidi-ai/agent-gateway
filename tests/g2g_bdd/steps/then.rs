@@ -773,13 +773,7 @@ fn is_presentation_received_on_answer(event: &Value) -> bool {
 /// An identity binding the calling gateway recorded for a Fabric answer; its
 /// own request-side bindings are not marked as received over Fabric.
 fn is_identity_binding_for_answer(event: &Value) -> bool {
-    event["via_fabric"] == true
-        && (event["event"]
-            .get("identity_binding_verified")
-            .is_some()
-            || event["event"]
-                .get("identity_binding_failed")
-                .is_some())
+    event["via_fabric"] == true && is_identity_binding(event)
 }
 
 #[then(expr = "the VP Audit Log of gateway {int} records the identity presentation received on the answer")]
@@ -851,6 +845,55 @@ async fn vp_audit_log_records_no_presentation_received_on_answer(
         !found,
         "expected gateway {gateway} to record no identity presentation received on the answer, got {events:?}"
     );
+}
+
+/// The `vp_injected` record of a presentation a gateway received on a Fabric
+/// request and verified.
+fn is_presentation_received_on_request(event: &Value) -> bool {
+    event["event"] == "vp_injected" && event["detail"] == "request_path_fabric_received"
+}
+
+/// Any identity binding record, verified or failed.
+fn is_identity_binding(event: &Value) -> bool {
+    event["event"]
+        .get("identity_binding_verified")
+        .is_some()
+        || event["event"]
+            .get("identity_binding_failed")
+            .is_some()
+}
+
+#[then(expr = "the VP Audit Log of gateway {int} records the identity presentation received on the request")]
+async fn vp_audit_log_records_presentation_received_on_request(
+    world: &mut G2gWorld,
+    gateway: usize,
+) {
+    let (found, events) = world
+        .harness()
+        .gw(gateway)
+        .admin
+        .wait_for_audit_event(is_presentation_received_on_request)
+        .await
+        .unwrap_or_else(|error| panic!("the VP Audit Log of gateway {gateway} must be readable: {error:#}"));
+    assert!(
+        found,
+        "expected gateway {gateway} to record the identity presentation received on the request, got {events:?}"
+    );
+}
+
+#[then(expr = "the VP Audit Log of gateway {int} records no identity binding for the request")]
+async fn vp_audit_log_records_no_identity_binding_for_request(
+    world: &mut G2gWorld,
+    gateway: usize,
+) {
+    let (found, events) = world
+        .harness()
+        .gw(gateway)
+        .admin
+        .wait_for_audit_event(is_identity_binding)
+        .await
+        .unwrap_or_else(|error| panic!("the VP Audit Log of gateway {gateway} must be readable: {error:#}"));
+    assert!(!found, "expected gateway {gateway} to record no identity binding for the request, got {events:?}");
 }
 
 #[then(expr = "the VP Audit Log of gateway {int} records no identity binding for the answer")]

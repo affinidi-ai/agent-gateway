@@ -347,19 +347,14 @@ pub async fn inspect_message_extensions(
         let meta_field = meta_field_str;
         info!(channel = ctx.channel_name, meta_field = %meta_field, "Identity extraction enabled, looking for identity in _meta field");
 
-        let meta = metadata.as_ref();
-        if let Some(meta) = meta {
+        if metadata.is_some() {
             info!(channel = ctx.channel_name, meta_field = %meta_field, "_meta field found in request");
-            if let Some(agent_identity) = meta.get(crate::mcp::meta::canonical_key(meta_field)) {
+            if let Some(wrapped_identity) = metadata
+                .as_ref()
+                .and_then(|meta| meta.get(crate::mcp::meta::canonical_key(meta_field)))
+                .map(|payload| crate::proxy::backend_identity::wrap_mcp_identity(payload.clone(), meta_field))
+            {
                 info!(channel = ctx.channel_name, meta_field = %meta_field, "Found identity in MCP request");
-
-                // Wrap the identity in an object with the field name to match the schema structure
-                // Schema expects: { "agentIdentity": { ... } }
-                // We extracted: { ... } from _meta.agentIdentity
-                // So we need to re-wrap it
-                let wrapped_identity = serde_json::json!({
-                    meta_field: agent_identity
-                });
 
                 // Validate against rules engine if configured
                 if let Some(engine) = ctx.rules_engine {
@@ -1138,7 +1133,7 @@ async fn resolve_inbound_credential_identity(
         Err(e) => {
             warn!(
                 channel = channel_name,
-                error = %e,
+                error = %crate::audit::request_events::capped_identity_binding_detail(&e.to_string()),
                 "✗ A2A inbound VP verification failed; request carries no caller identity"
             );
             CredentialResolution::Rejected
@@ -1371,7 +1366,7 @@ async fn verify_identity_binding_presentation(
         Err(e) => {
             warn!(
                 channel = channel_name,
-                error = %e,
+                error = %crate::audit::request_events::capped_identity_binding_detail(&e.to_string()),
                 "Identity binding VP verification FAILED"
             );
             if *receivers != crate::identity::ExpectedReceivers::Unchecked {
@@ -1439,8 +1434,8 @@ pub async fn identity_binding_from_verified(
     {
         warn!(
             channel = channel_name,
-            holder = %agent_did,
-            subject = %subject,
+            holder = %crate::audit::request_events::capped_identity_binding_detail(&agent_did),
+            subject = %crate::audit::request_events::capped_identity_binding_detail(subject),
             "Identity binding VP holder does not match credential subject"
         );
         return Err(format!(
@@ -1464,7 +1459,7 @@ pub async fn identity_binding_from_verified(
         BindingIssuerDecision::Unanchored => {
             warn!(
                 channel = channel_name,
-                issuer = %issuer,
+                issuer = %crate::audit::request_events::capped_identity_binding_detail(&issuer),
                 "Identity binding VP issuer has no trust anchor; binding surfaced as unverified"
             );
             false
@@ -1472,7 +1467,7 @@ pub async fn identity_binding_from_verified(
         BindingIssuerDecision::Reject => {
             warn!(
                 channel = channel_name,
-                issuer = %issuer,
+                issuer = %crate::audit::request_events::capped_identity_binding_detail(&issuer),
                 "Identity binding VP issuer is not a trusted gateway"
             );
             return Err(format!("identity binding VP issuer '{}' is not a trusted gateway", issuer).into());

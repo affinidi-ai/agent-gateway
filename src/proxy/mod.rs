@@ -183,6 +183,7 @@ pub fn compile_identity_engines_from_managed_identity(
         // pre-known `Bound` DID and never needs the issuer.
         crate::source_auth::ManagedIdentityConfig::FromMtls { .. }
         | crate::source_auth::ManagedIdentityConfig::FromApiKey { .. }
+        | crate::source_auth::ManagedIdentityConfig::FromTransitToken { .. }
         | crate::source_auth::ManagedIdentityConfig::FromJwtClaim { .. } => {
             let selector = match vc_issuer {
                 Some(issuer) => {

@@ -592,8 +592,11 @@ fetch, public or extended, on an Access Point or a Transit Point, is forwarded w
 answered with `502`. A direct fetch names the reason (`Upstream response is compressed`); over
 Fabric an Access Point's caller gets `Upstream error: 502 Bad Gateway`, the receiving gateway's
 status. Other A2A requests on a direct path keep the caller's `Accept-Encoding`, and their
-compressed answers pass through unchanged, except streaming methods and requests to a Target that
-binds a grant, which ask for `identity` too; over Fabric the sending gateway asks for an
+compressed answers pass through unchanged, except streaming methods, requests to a Target that
+binds a grant, and requests on a surface whose response policy or extension inspection reads the
+answer, which ask for `identity` too; on such a surface a buffered answer compressed all the same
+is answered with `502` (`Upstream response is compressed`), and so is an event stream compressed
+all the same on such a surface or for a streaming method; over Fabric the sending gateway asks for an
 uncompressed answer on every buffered request and the receiving gateway on every request it
 forwards, framed streams included (see [`FABRIC.md`](FABRIC.md#fabric-receive-pipeline)).
 
@@ -726,6 +729,8 @@ stream ends when the Target's does, so a terminal state (`TASK_STATE_COMPLETED`,
 (`TASK_STATE_INPUT_REQUIRED`, `TASK_STATE_AUTH_REQUIRED`) reaches the caller as the Target sent it,
 and a clean end adds nothing. For a streaming method the Gateway asks the Target for an uncompressed
 body (`Accept-Encoding: identity`) and sends the call once, whatever the surface's `retry` policy.
+An event stream compressed all the same is not parsed: the caller gets `502` (`Upstream response is
+compressed`).
 The Target must send its response headers within the request timeout, or the caller gets HTTP `504`,
 and the call is bounded by `[a2a] stream_max_lifetime_secs` on top of the request timeout; the
 stream's own limits are in [Upstream Response Bounds](#upstream-response-bounds).
@@ -899,6 +904,30 @@ Not covered: the gRPC and HTTP+JSON bindings, which the gateway does not serve; 
 Target; push notification delivery, which the test agents do not declare; and callers the
 gateway authenticates, since the suite sends no credentials.
 
+## Transit Point protocol
+
+A Transit Point's `protocol` (`a2a`, `ap2`, `mcp` or `http`) is the protocol of its destination,
+whatever protocol its surface speaks, and one surface can hold Transit Points of different
+protocols. Agent Identity and policy input read the managed agent's request body as that protocol
+writes it: `params._meta` (or top-level `_meta`) for MCP, `message.metadata` and the identity
+extension for A2A and AP2. Workload Binding reads the transit token and the caller's credential,
+not the body. The Access Point and a Transit Point read an MCP identity through the same
+functions; an A2A identity is read by the same extension rules on each. An MCP identity schema is
+written under the identity's meta field (`properties.agentIdentity`), as the Access Point reads
+it; a schema written at the top level fails with `422` and a message saying to move it under the
+meta field.
+
+A Transit Point whose destination fixes a protocol must speak it: a `proxy://` MCP Proxy
+destination needs `mcp`. A save with another protocol is refused with `400`, naming the Transit
+Point, its protocol and the destination. A Transit Point does not forward to an A2A proxy, so a
+save with an `a2a-proxy://` destination is refused with `400` whatever its protocol. A `fabric://` or HTTP(S) destination does not reveal its
+protocol, so the configured one is trusted there and a request whose body speaks another protocol
+is refused with `422` at runtime. The check runs when a surface is saved, not when a stored one
+is loaded, so a stored mismatch is refused at its next save.
+
+Response policy input still carries the surface's protocol in `SurfaceContext.protocol`, whatever
+a Transit Point speaks.
+
 ## Target Credential Scope
 
 A Target credential (`target.auth`, or a Transit Point's `target_auth`), and any delegated
@@ -1044,6 +1073,40 @@ does not, and must end within `request_secs`.
 
 Not bounded here: `fabric://` legs.
 
+## MCP Answer Format
+
+On the session revisions, an MCP Access Point keeps the format the MCP server chose. A successful
+JSON answer to a `POST` stays `application/json` for a caller whose `Accept` takes JSON: across
+every `Accept` field, the most specific of `application/json`, `application/*` and `*/*` that the
+caller lists has a quality above zero, or there is no `Accept` at all. It is sent as one SSE
+`message` event only to a caller whose first `Accept` field lists `text/event-stream` and that
+does not take JSON, and when the MCP server answered a `tools/list` as an event stream, which the
+Gateway buffers for tool gating. The same holds for the answers of an MCP proxy on a `proxy://`
+Target. An `initialize` answer to a caller whose first `Accept` field lists `text/event-stream`
+gets an `Mcp-Session-Id` when the MCP server sent none, whatever its format.
+
+A direct MCP Access Point reads every answer it buffers, so it asks the MCP server for an
+uncompressed one: `Accept-Encoding: identity` in place of the caller's value. A buffered answer
+whose `Content-Encoding` names anything but `identity` all the same is refused with `502`
+"Upstream response is compressed", rather than passed on with a body and framing that do not match,
+and so is such an event stream, before any of it reaches the caller.
+
+An MCP server that serves only the Legacy SSE transport refuses a plain `POST` with `404` or `405`.
+The Gateway then sends the message through a Legacy SSE session it opens itself (`GET /sse`), on
+the direct path and on Fabric receive, but only a request (a `method` and an `id`) that carries
+no `Mcp-Session-Id`. Every request tries the plain `POST` first, a kept session included, so the
+rule holds for each one. The session stream is asked for `Accept-Encoding: identity`, and one
+compressed all the same is refused with `502` (`Upstream response is compressed`). That session is shared by every caller of the surface and gives each request
+its own id, so a notification or a client's answer refused that way is taken with `202` and not
+posted on it, where a cancellation or an answer naming an id would reach another caller's
+request. The session's answer, a `tools/list` included, follows the caller's `Accept` as a
+plain `POST`'s JSON answer does: JSON for a caller that takes JSON, one SSE `message` event for
+one whose first `Accept` field lists `text/event-stream` and that does not take JSON. A `404` to
+a message in a session means the session ended and a `400` is a
+Streamable HTTP server refusing the message, so each reaches the caller as the MCP server sent
+it. A request the session accepted is not sent again when the session ends before its answer
+comes, since it may already have run: the caller gets `502`.
+
 ## MCP Validation Boundary
 
 The session revisions `2024-11-05`, `2025-03-26`, `2025-06-18` and `2025-11-25` are active on
@@ -1073,6 +1136,7 @@ Harness section of [`MCP_METADATA.md`](MCP_METADATA.md).
 | Modern POST body with duplicate keys, keys differing only in case, or a case-variant field the gateway reads | HTTP `400`, `-32600` (legacy: HTTP `200`, `-32600`) |
 | PUT, PATCH or an extension method on an Access Point, Transit Point or Fabric receive | HTTP `405`, `Allow: POST, GET, DELETE, HEAD, OPTIONS` |
 | A body on any method but POST, on an Access Point, Transit Point or Fabric receive | HTTP `400`, `-32600` |
+| Legacy notification, or a client's answer to a request from the MCP server, to an HTTP Target | Forwarded; the MCP server's status, normally `202`, reaches the caller, except a `404` or `405` outside a session from a Legacy SSE-only server, which the Gateway answers `202` without posting the message on its shared session. A method other than `notifications/…` sent without an `id` is no notification: the Gateway answers it `204` and does not forward it. An answer to the Gateway's own `elicitation/create` is taken with `202` and not forwarded. Over a `fabric://` Target the sending Gateway answers a notification `204` itself and does not send it to the peer; a `proxy://` MCP Proxy answers it itself |
 | Legacy `initialize` asking for a session revision | Forwarded unchanged, so the upstream negotiates the revision |
 | Legacy `initialize` asking for a revision the endpoint does not serve | Forwarded asking for `2024-11-05`, so the session settles on a revision the endpoint serves |
 

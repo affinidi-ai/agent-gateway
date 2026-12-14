@@ -398,10 +398,7 @@ async fn inject_identity_credential(
                 slot: crate::proxy::card_preview::CardIdentitySlot::ProtectedIdentity,
                 error: crate::proxy::card_preview::CardIdentityError::CredentialInjectionFailed,
             },
-            create_error_response(
-                StatusCode::BAD_GATEWAY,
-                &format!("Agent card identity credential injection failed: {}", e),
-            ),
+            create_error_response(StatusCode::BAD_GATEWAY, "Agent card identity credential injection failed"),
         )
     })
 }

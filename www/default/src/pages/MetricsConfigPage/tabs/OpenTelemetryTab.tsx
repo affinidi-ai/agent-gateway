@@ -603,8 +603,8 @@ const OpenTelemetryTab: React.FC<OpenTelemetryTabProps> = ({ config, updateConfi
                   />
                   <small className="form-text text-muted">
                     {promAuthEnabled
-                      ? 'Leave empty to keep the current password. The password is stored as a bcrypt hash.'
-                      : 'Required. The password is stored as a bcrypt hash.'}
+                      ? 'Leave empty to keep the current password. A new one needs at least 12 characters. The password is stored as a bcrypt hash.'
+                      : 'Required. At least 12 characters. The password is stored as a bcrypt hash.'}
                   </small>
                 </div>
                 <span

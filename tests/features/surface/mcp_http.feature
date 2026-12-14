@@ -89,10 +89,17 @@ Feature: HTTP MCP surface forwarding
     And the MCP response id matches the request id
     And MCP server "bravo" was not called
 
-  Scenario: MCP notifications are acknowledged without reaching the MCP server
+  Scenario: An MCP notification reaches the MCP server, and the server's status reaches the caller
+    Given MCP server "bravo" accepts messages without an answer
     When the caller sends an MCP notification
-    Then the response status is 204
-    And MCP server "bravo" was not called
+    Then the response status is 202
+    And MCP server "bravo" received MCP method "notifications/initialized"
+
+  Scenario: A client's answer to a request from the MCP server reaches the MCP server
+    Given MCP server "bravo" accepts messages without an answer
+    When the caller answers a request from the MCP server
+    Then the response status is 202
+    And MCP server "bravo" received the original MCP request body
 
   Scenario: Unsupported modern MCP requests do not enter legacy processing
     Given the VP Audit Log keeps every audit event
@@ -171,6 +178,13 @@ Feature: HTTP MCP surface forwarding
     Given the MCP surface enforces a wildcard default tool policy that allows all tools
     And MCP server "bravo" supports tool invocation
     When the caller invokes MCP tool "any_tool"
+    Then the response status is 200
+    And MCP server "bravo" received MCP method "tools/call"
+
+  Scenario: A tool policy sees the connecting address, not an X-Forwarded-For from an untrusted peer
+    Given the MCP surface enforces a wildcard default tool policy that allows only source address "127.0.0.1"
+    And MCP server "bravo" supports tool invocation
+    When the caller invokes MCP tool "get_news" with an X-Forwarded-For of "203.0.113.9"
     Then the response status is 200
     And MCP server "bravo" received MCP method "tools/call"
 

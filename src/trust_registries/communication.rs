@@ -15,7 +15,7 @@ use affinidi_tdk_common::secrets_resolver::secrets::Secret;
 use reqwest::Method;
 use reqwest::header::{ACCEPT, HeaderMap, HeaderValue};
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
@@ -60,6 +60,13 @@ const WS_READY_RETRY_DELAY: Duration = Duration::from_millis(300);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Longest wait for a build requested by a manual, startup or promotion reconnect.
 const RECONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// When a reconnected connection point that waits for confirmation is probed:
+/// at once, then twice more while the mediator may still be busy.
+#[cfg(not(test))]
+const CONFIRMATION_DELAYS: [Duration; 3] = [Duration::ZERO, Duration::from_secs(10), Duration::from_secs(30)];
+#[cfg(test)]
+const CONFIRMATION_DELAYS: [Duration; 3] = [Duration::ZERO; 3];
 /// Longest a build may run, covering the first-call repeat on a listed mediator;
 /// a build still running then is aborted and fails, and the clients it has not
 /// installed are shut down.
@@ -642,10 +649,13 @@ enum BuildPlan {
     /// By addressing the registry's DID through its mediator under a new
     /// identity, which the registry's operator lists as an admin.
     /// An identity it creates is handed to `kept` when its client then fails.
+    /// `route` is the route as vetted just before, when it was; otherwise the
+    /// build vets it.
     AdminDid {
         registry_did: String,
         mediator_did: String,
         did_method: DidMethod,
+        route: Option<VettedRoute>,
         extras: oneshot::Sender<SetupExtras>,
         kept: oneshot::Sender<KeptIdentity>,
     },
@@ -1045,6 +1055,7 @@ impl TrustRegistryListenerManager {
         };
 
         let mut reconnected = 0usize;
+        let mut awaiting_confirmation = Vec::new();
         for tr in registries {
             if !matches!(
                 tr.connection_status,
@@ -1083,10 +1094,20 @@ impl TrustRegistryListenerManager {
                 Ok(_) => {
                     info!("🔗 Trust registry: reconnected to '{}'", tr.id);
                     reconnected += 1;
+                    if tr.awaits_confirmation() {
+                        awaiting_confirmation.push(tr.id.clone());
+                    }
                 }
                 Err(e) => warn!("Trust registry: reconnect failed for '{}': {}", tr.id, e),
             }
         }
+
+        futures::future::join_all(
+            awaiting_confirmation
+                .iter()
+                .map(|id| self.confirm_reconnected(id)),
+        )
+        .await;
 
         reconnected
     }
@@ -1173,13 +1194,15 @@ impl TrustRegistryListenerManager {
     /// per-registry identity, without a setup message: the registry admits the
     /// identity once its operator lists it in `ADMIN_DIDS`. Refused on a
     /// Standby node or for a deleted registry, as an OOB acceptance is. When the
-    /// identity was created but its client failed, the error keeps it.
+    /// identity was created but its client failed, the error keeps it. A `route`
+    /// vetted just before is used as it is; without one, the route is vetted.
     pub async fn connect_admin_did_and_wait(
         &self,
         trust_registry_id: &str,
         registry_did: &str,
         mediator_did: &str,
         did_method: &DidMethod,
+        route: Option<VettedRoute>,
     ) -> Result<RegistryConnectionInfo, SetupError> {
         let (extras, setup) = oneshot::channel();
         let (kept, mut kept_identity) = oneshot::channel();
@@ -1187,6 +1210,7 @@ impl TrustRegistryListenerManager {
             registry_did: registry_did.to_string(),
             mediator_did: mediator_did.to_string(),
             did_method: did_method.clone(),
+            route,
             extras,
             kept,
         };
@@ -1406,12 +1430,14 @@ impl TrustRegistryListenerManager {
     /// install. Nothing is sent to the registry: whether it admits the identity
     /// is checked with [`Self::check_admin_access`]. When the client fails, the
     /// identity is handed to `kept`.
+    #[allow(clippy::too_many_arguments)]
     async fn connect_admin_did(
         &self,
         trust_registry_id: &str,
         registry_did: &str,
         mediator_did: &str,
         did_method: &DidMethod,
+        route: Option<VettedRoute>,
         kept: oneshot::Sender<KeptIdentity>,
         clients: &BuildClients,
     ) -> Result<(TrustRegistryConnection, SetupExtras), TrustRegistryError> {
@@ -1459,7 +1485,16 @@ impl TrustRegistryListenerManager {
             mediator_did = %mediator_did,
             "Connecting to trust registry by admin DID"
         );
-        let route = vet_admin_did_route(registry_did, mediator_did).await?;
+        let route = match route {
+            Some(route) => route,
+            None => {
+                let vetted = self
+                    .stored_vetted_versions(trust_registry_id)
+                    .await?;
+                self.vet_route(trust_registry_id, registry_did, mediator_did, &vetted)
+                    .await?
+            }
+        };
 
         let (our_did, secrets, did_doc) = generate_trust_registry_identity(
             trust_registry_id,
@@ -1622,7 +1657,7 @@ impl TrustRegistryListenerManager {
 
         let route = if registry.transport == RegistryTransportKind::AdminDid {
             Some(
-                vet_admin_did_route(registry_did, mediator_did)
+                self.vet_route(&registry.id, registry_did, mediator_did, &registry.vetted_did_versions)
                     .await
                     .map_err(BuildFailure::retry)?,
             )
@@ -1669,6 +1704,69 @@ impl TrustRegistryListenerManager {
             .ok();
 
         Ok(connection(client, transport))
+    }
+
+    /// Vet the route of the registry `trust_registry_id` against the did:webvh
+    /// versions vetted for it before, `vetted`, and record the versions vetted now.
+    async fn vet_route(
+        &self,
+        trust_registry_id: &str,
+        registry_did: &str,
+        mediator_did: &str,
+        vetted: &BTreeMap<String, String>,
+    ) -> Result<VettedRoute, TrustRegistryError> {
+        let route = vet_admin_did_route(registry_did, mediator_did, vetted).await?;
+        if route.versions != *vetted {
+            self.record_vetted_versions(trust_registry_id, &route.versions)
+                .await;
+        }
+        Ok(route)
+    }
+
+    /// The did:webvh versions last vetted for the stored registry
+    /// `trust_registry_id`: none without a store or a record, refused when the
+    /// store cannot be read.
+    async fn stored_vetted_versions(
+        &self,
+        trust_registry_id: &str,
+    ) -> Result<BTreeMap<String, String>, TrustRegistryError> {
+        let Some(store) = self.store().await else {
+            return Ok(BTreeMap::new());
+        };
+        store
+            .get(trust_registry_id)
+            .await
+            .map(|registry| {
+                registry
+                    .map(|registry| registry.vetted_did_versions)
+                    .unwrap_or_default()
+            })
+            .map_err(|e| {
+                warn!(trust_registry_id = %trust_registry_id, error = %e, "Reading the did:webvh versions vetted failed");
+                TrustRegistryError::ConnectionError("the trust registry's record could not be read".to_string())
+            })
+    }
+
+    /// Raise the stored registry's vetted did:webvh versions to `versions`. A
+    /// failed write is logged: the versions vetted before stay in force.
+    async fn record_vetted_versions(
+        &self,
+        trust_registry_id: &str,
+        versions: &BTreeMap<String, String>,
+    ) {
+        let Some(store) = self.store().await else {
+            return;
+        };
+        let versions = versions.clone();
+        let raised = store
+            .modify(
+                trust_registry_id,
+                Box::new(move |registry| raise_vetted_versions(&mut registry.vetted_did_versions, versions)),
+            )
+            .await;
+        if let Err(e) = raised {
+            warn!(trust_registry_id = %trust_registry_id, error = %e, "Recording the did:webvh versions vetted failed");
+        }
     }
 
     /// Load a stored registry's DIDComm keys and the DID document to pre-cache.
@@ -2108,6 +2206,82 @@ impl TrustRegistryListenerManager {
         .await
     }
 
+    /// After a reconnect, probe an approved connection point that shows
+    /// Connecting until the registry answers and it is marked Connected, or the
+    /// attempts in [`CONFIRMATION_DELAYS`] run out. It stops as soon as the
+    /// record no longer waits for confirmation (confirmed, failed again,
+    /// deleted), or the node is no longer active.
+    pub async fn confirm_reconnected(
+        &self,
+        trust_registry_id: &str,
+    ) {
+        for delay in CONFIRMATION_DELAYS {
+            tokio::time::sleep(delay).await;
+            if !self.is_active()
+                || !self
+                    .awaits_confirmation(trust_registry_id)
+                    .await
+            {
+                return;
+            }
+            if self
+                .probe_connection(trust_registry_id)
+                .await
+            {
+                return;
+            }
+        }
+        debug!("Trust registry '{}' did not answer a probe after a reconnect; it stays Connecting", trust_registry_id);
+    }
+
+    async fn awaits_confirmation(
+        &self,
+        trust_registry_id: &str,
+    ) -> bool {
+        let store = self
+            .store
+            .read()
+            .await
+            .clone();
+        let Some(store) = store else {
+            return false;
+        };
+        matches!(store.get(trust_registry_id).await, Ok(Some(tr)) if tr.awaits_confirmation())
+    }
+
+    /// Ask the registry for one record over its stored connection, a tr-admin
+    /// request only an approved connection is served, and confirm the
+    /// connection when the answer is read. Returns whether it was answered.
+    async fn probe_connection(
+        &self,
+        trust_registry_id: &str,
+    ) -> bool {
+        let page = RecordPage { cursor: None, limit: Some(1) };
+        match self
+            .list_records_page(RegistryAddress::Stored(trust_registry_id), page, self.default_timeout)
+            .await
+        {
+            Ok(_) => {
+                let store = self
+                    .store
+                    .read()
+                    .await
+                    .clone();
+                let ws_state = self
+                    .ws_state
+                    .read()
+                    .await
+                    .clone();
+                super::reader::confirm_connected_after_probe(trust_registry_id, &store, &ws_state).await;
+                true
+            }
+            Err(e) => {
+                debug!(error = ?e, "Trust registry '{}' did not answer the probe after a reconnect", trust_registry_id);
+                false
+            }
+        }
+    }
+
     async fn list_records_page(
         &self,
         registry: RegistryAddress<'_>,
@@ -2380,12 +2554,13 @@ impl TrustRegistryListenerManager {
                     registry_did,
                     mediator_did,
                     did_method,
+                    route,
                     extras,
                     kept,
                 },
             ) => {
                 let (connection, setup) = self
-                    .connect_admin_did(id, &registry_did, &mediator_did, &did_method, kept, &clients)
+                    .connect_admin_did(id, &registry_did, &mediator_did, &did_method, route, kept, &clients)
                     .await
                     .map_err(BuildFailure::fatal)?;
                 (connection, Some((extras, setup)))
@@ -3224,50 +3399,118 @@ pub(crate) const MEDIATOR_REFUSED: &str = "the mediator DID must resolve to DIDC
 /// What a refused registry DID is told. The reason is logged instead.
 pub(crate) const REGISTRY_DID_REFUSED: &str = "the registry DID must resolve, and be reached through the mediator DID";
 
+/// A vetted DID's document and, for a did:webvh, the version (`versionId`) vetted.
+pub(crate) type VettedDid = (serde_json::Value, Option<String>);
+
 /// The DID documents of a registry reached by admin DID and of its mediator,
 /// as vetted. Its client is built with both cached, so the messaging SDK does
 /// not fetch either document itself.
 pub(crate) struct VettedRoute {
     pub(crate) mediator: serde_json::Value,
     pub(crate) registry: serde_json::Value,
+    /// The did:webvh versions vetted, by DID.
+    pub(crate) versions: BTreeMap<String, String>,
+}
+
+impl VettedRoute {
+    /// The route through `mediator_did`, vetted as `mediator`, to `registry_did`,
+    /// vetted as `registry`.
+    pub(crate) fn new(
+        mediator_did: &str,
+        mediator: VettedDid,
+        registry_did: &str,
+        registry: VettedDid,
+    ) -> Self {
+        let (mediator, mediator_version) = mediator;
+        let (registry, registry_version) = registry;
+        let versions = [(mediator_did, mediator_version), (registry_did, registry_version)]
+            .into_iter()
+            .filter_map(|(did, version)| Some((did.to_string(), version?)))
+            .collect();
+        Self { mediator, registry, versions }
+    }
 }
 
 /// Vet the mediator and the registry of a registry reached by admin DID, as
-/// [`vet_mediator_did`] and [`vet_registry_did`] do.
+/// [`vet_mediator_did`] and [`vet_registry_did`] do, each did:webvh held to the
+/// version `vetted` names for it.
 pub(crate) async fn vet_admin_did_route(
     registry_did: &str,
     mediator_did: &str,
+    vetted: &BTreeMap<String, String>,
 ) -> Result<VettedRoute, TrustRegistryError> {
-    Ok(VettedRoute {
-        mediator: vet_mediator_did(mediator_did).await?,
-        registry: vet_registry_did(registry_did, mediator_did).await?,
-    })
+    let mediator = vet_mediator_did(
+        mediator_did,
+        vetted
+            .get(mediator_did)
+            .map(String::as_str),
+    )
+    .await?;
+    let registry = vet_registry_did(
+        registry_did,
+        mediator_did,
+        vetted
+            .get(registry_did)
+            .map(String::as_str),
+    )
+    .await?;
+    Ok(VettedRoute::new(mediator_did, mediator, registry_did, registry))
 }
 
-/// The DID document of `mediator_did`, refused unless it is a did:web or
-/// did:peer whose document lists a DIDComm endpoint, and every endpoint it
+/// Raise each DID's version in `vetted` to the one in `versions`, never to an
+/// earlier one: two builds that vet at once may finish in either order.
+fn raise_vetted_versions(
+    vetted: &mut BTreeMap<String, String>,
+    versions: BTreeMap<String, String>,
+) {
+    let number = |version: &str| -> u64 {
+        version
+            .split_once('-')
+            .and_then(|(number, _)| number.parse().ok())
+            .unwrap_or(0)
+    };
+    for (did, version) in versions {
+        if vetted
+            .get(&did)
+            .is_none_or(|current| number(&version) >= number(current))
+        {
+            vetted.insert(did, version);
+        }
+    }
+}
+
+/// The DID document of `mediator_did`, refused unless it is a did:web, did:webvh
+/// or did:peer whose document lists a DIDComm endpoint, and every endpoint it
 /// lists is an address the strict egress policy allows. The messaging SDK
 /// connects to those endpoints itself, so they are vetted before it is handed
 /// the DID. `AG_ALLOW_LOCAL_OOB` lifts the address check for local development,
-/// as it does for OOB invitations.
-pub(crate) async fn vet_mediator_did(mediator_did: &str) -> Result<serde_json::Value, TrustRegistryError> {
-    vet_mediator_did_inner(mediator_did, skip_outbound_url_validation(), bdd_egress_allowlist().as_deref()).await
+/// as it does for OOB invitations. A did:webvh's log must hold the version
+/// `vetted`, when given.
+pub(crate) async fn vet_mediator_did(
+    mediator_did: &str,
+    vetted: Option<&str>,
+) -> Result<VettedDid, TrustRegistryError> {
+    vet_mediator_did_inner(mediator_did, skip_outbound_url_validation(), bdd_egress_allowlist().as_deref(), vetted)
+        .await
 }
 
-/// The DID document of `registry_did`, refused unless it is a did:web or
-/// did:peer, and each DIDComm endpoint it lists is `mediator_did` or an address
+/// The DID document of `registry_did`, refused unless it is a did:web, did:webvh
+/// or did:peer, and each DIDComm endpoint it lists is `mediator_did` or an address
 /// the strict egress policy allows. A message to the registry is routed by its
 /// document, so an endpoint naming another DID would have the messaging SDK
-/// resolve that DID outside the egress guard.
+/// resolve that DID outside the egress guard. A did:webvh's log must hold the
+/// version `vetted`, when given.
 pub(crate) async fn vet_registry_did(
     registry_did: &str,
     mediator_did: &str,
-) -> Result<serde_json::Value, TrustRegistryError> {
+    vetted: Option<&str>,
+) -> Result<VettedDid, TrustRegistryError> {
     vet_registry_did_inner(
         registry_did,
         mediator_did,
         skip_outbound_url_validation(),
         bdd_egress_allowlist().as_deref(),
+        vetted,
     )
     .await
 }
@@ -3276,12 +3519,13 @@ async fn vet_mediator_did_inner(
     mediator_did: &str,
     skip_guard: bool,
     exact_allowlist: Option<&str>,
-) -> Result<serde_json::Value, TrustRegistryError> {
+    vetted: Option<&str>,
+) -> Result<VettedDid, TrustRegistryError> {
     let refused = |reason: String| {
         warn!(mediator_did = %mediator_did, reason = ?reason, "Mediator DID refused");
         TrustRegistryError::ConnectionError(MEDIATOR_REFUSED.to_string())
     };
-    let document = resolve_for_vetting(mediator_did, skip_guard, exact_allowlist)
+    let (document, version) = resolve_for_vetting(mediator_did, skip_guard, exact_allowlist, vetted)
         .await
         .map_err(refused)?;
     let endpoints = didcomm_service_endpoints(&document);
@@ -3295,7 +3539,7 @@ async fn vet_mediator_did_inner(
                 .map_err(refused)?;
         }
     }
-    Ok(document)
+    Ok((document, version))
 }
 
 async fn vet_registry_did_inner(
@@ -3303,12 +3547,13 @@ async fn vet_registry_did_inner(
     mediator_did: &str,
     skip_guard: bool,
     exact_allowlist: Option<&str>,
-) -> Result<serde_json::Value, TrustRegistryError> {
+    vetted: Option<&str>,
+) -> Result<VettedDid, TrustRegistryError> {
     let refused = |reason: String| {
         warn!(registry_did = %registry_did, reason = ?reason, "Registry DID refused");
         TrustRegistryError::ConnectionError(REGISTRY_DID_REFUSED.to_string())
     };
-    let document = resolve_for_vetting(registry_did, skip_guard, exact_allowlist)
+    let (document, version) = resolve_for_vetting(registry_did, skip_guard, exact_allowlist, vetted)
         .await
         .map_err(refused)?;
     for endpoint in didcomm_service_endpoints(&document) {
@@ -3326,25 +3571,51 @@ async fn vet_registry_did_inner(
                 .map_err(refused)?;
         }
     }
-    Ok(document)
+    Ok((document, version))
 }
 
-/// The document of a did:web, fetched through the strict egress guard, or of a
-/// did:peer, read from the DID itself. No other method is resolved.
+/// The document of a did:web or a did:webvh, fetched through the strict egress
+/// guard (a did:webvh's log verified first), or of a did:peer, read from the DID
+/// itself. No other method is resolved.
 async fn resolve_for_vetting(
     did: &str,
     skip_guard: bool,
     exact_allowlist: Option<&str>,
-) -> Result<serde_json::Value, String> {
-    if did.starts_with("did:web:") {
+    vetted: Option<&str>,
+) -> Result<VettedDid, String> {
+    tokio::time::timeout(DID_RESOLUTION_TIMEOUT, resolve_any_for_vetting(did, skip_guard, exact_allowlist, vetted))
+        .await
+        .map_err(|_| format!("it was not resolved within {} s", DID_RESOLUTION_TIMEOUT.as_secs()))?
+}
+
+/// How long resolving one registry or mediator DID may take: its fetches, redirects and
+/// verification together.
+const DID_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn resolve_any_for_vetting(
+    did: &str,
+    skip_guard: bool,
+    exact_allowlist: Option<&str>,
+    vetted: Option<&str>,
+) -> Result<VettedDid, String> {
+    #[cfg(feature = "didwebvh")]
+    if did.starts_with("did:webvh:") {
+        return resolve_did_webvh_document_inner(did, skip_guard, exact_allowlist, vetted)
+            .await
+            .map(|(document, version)| (document, Some(version)));
+    }
+    #[cfg(not(feature = "didwebvh"))]
+    let _ = vetted;
+    let document = if did.starts_with("did:web:") {
         resolve_did_web_document_inner(did, skip_guard, exact_allowlist)
             .await
             .map_err(|e| e.to_string())
     } else if did.starts_with("did:peer:") {
         resolve_did_peer_document(did).map_err(|e| e.to_string())
     } else {
-        Err("only did:web and did:peer DIDs are resolved".to_string())
-    }
+        Err(format!("only {} is resolved", super::transport::ADMIN_DID_METHODS))
+    }?;
+    Ok((document, None))
 }
 
 /// Refuse a DIDComm endpoint unless it is an `http`, `https`, `ws` or `wss`
@@ -3516,6 +3787,27 @@ fn did_web_document_url(did: &str) -> String {
     }
 }
 
+/// The most of a did:web document the gateway reads.
+const MAX_DID_DOCUMENT_BYTES: usize = 256 * 1024;
+
+/// The most of a did:webvh's log or witness proofs the gateway reads: the limit didwebvh-rs's
+/// own resolver applies, so a log the DIDComm SDK can resolve is never refused here.
+#[cfg(feature = "didwebvh")]
+const MAX_DID_WEBVH_FILE_BYTES: usize = didwebvh_rs::resolve::DEFAULT_MAX_RESPONSE_BYTES as usize;
+
+/// The body of a DID file answered by a host the DID names, refused once it passes `max_bytes`
+/// or the short request timeout.
+async fn read_did_file(
+    response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<bytes::Bytes, String> {
+    let limits =
+        crate::proxy::upstream_body::UpstreamBodyLimits::new(max_bytes, None, crate::http_client::SHORT_TIMEOUT_SECS);
+    crate::proxy::upstream_body::read_bounded(response, limits)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Resolve a did:web to its DID document via HTTPS.
 async fn resolve_did_web_document(did: &str) -> Result<serde_json::Value, TrustRegistryError> {
     resolve_did_web_document_inner(did, skip_outbound_url_validation(), bdd_egress_allowlist().as_deref()).await
@@ -3542,10 +3834,139 @@ async fn resolve_did_web_document_inner(
         )));
     }
 
-    response
-        .json()
+    let body = read_did_file(response, MAX_DID_DOCUMENT_BYTES)
         .await
+        .map_err(|e| {
+            TrustRegistryError::ConnectionError(format!("Failed to read DID document for '{}': {}", did, e))
+        })?;
+    serde_json::from_slice(&body)
         .map_err(|e| TrustRegistryError::ConnectionError(format!("Failed to parse DID document for '{}': {}", did, e)))
+}
+
+/// The most witnesses a did:webvh's log may name in any entry. Verifying a log checks each
+/// witness's proofs against every earlier entry, so the work grows with entries times witnesses.
+#[cfg(feature = "didwebvh")]
+const MAX_DID_WEBVH_WITNESSES: usize = 16;
+
+/// How many did:webvh logs are verified at once, each on a blocking thread. A
+/// verification outlives a resolution that timed out, so this bounds the CPU
+/// they can take together.
+#[cfg(feature = "didwebvh")]
+static DID_WEBVH_VERIFICATIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+/// The current document of a did:webvh. Its log (and its witness proofs, when
+/// the log names witnesses) is fetched through the strict egress guard, as a
+/// did:web's document is, then verified with didwebvh-rs on a blocking thread:
+/// the SCID, the hash chain, every entry's proof and authorisation, and the
+/// witness threshold. A log naming more than [`MAX_DID_WEBVH_WITNESSES`]
+/// witnesses, a log that does not hold the version `vetted` (the one vetted
+/// last, when there was one), a deactivated DID and a document whose `id` is not
+/// `did` are refused. Returns the document and the version it is at.
+#[cfg(feature = "didwebvh")]
+async fn resolve_did_webvh_document_inner(
+    did: &str,
+    skip_guard: bool,
+    exact_allowlist: Option<&str>,
+    vetted: Option<&str>,
+) -> Result<(serde_json::Value, String), String> {
+    use didwebvh_rs::DIDWebVHState;
+    use didwebvh_rs::prelude::LogEntryMethods;
+
+    let url = didwebvh_rs::url::WebVHURL::parse_did_url(did).map_err(|e| format!("not a did:webvh: {e}"))?;
+    let log = fetch_did_webvh_file(&url, "did.jsonl", skip_guard, exact_allowlist).await?;
+    let entries = DIDWebVHState::parse_log_entries(&log).map_err(|e| format!("its log does not parse: {e}"))?;
+    let witnesses = entries
+        .iter()
+        .filter_map(|entry| {
+            entry
+                .log_entry
+                .get_parameters()
+                .witness
+        })
+        .filter_map(|witness| {
+            witness
+                .witnesses()
+                .map(<[_]>::len)
+        })
+        .max()
+        .unwrap_or(0);
+    if witnesses > MAX_DID_WEBVH_WITNESSES {
+        return Err(format!("its log names {witnesses} witnesses, more than {MAX_DID_WEBVH_WITNESSES}"));
+    }
+    if let Some(vetted) = vetted
+        && !entries.iter().any(|entry| {
+            entry
+                .log_entry
+                .get_version_id()
+                == vetted
+        })
+    {
+        return Err(format!("its log does not hold version {vetted}, the last one vetted"));
+    }
+    let witness_proofs = if DIDWebVHState::needs_witness_proofs(&entries) {
+        Some(fetch_did_webvh_file(&url, "did-witness.json", skip_guard, exact_allowlist).await?)
+    } else {
+        None
+    };
+    let permit = DID_WEBVH_VERIFICATIONS
+        .acquire()
+        .await
+        .map_err(|e| format!("its log could not be verified: {e}"))?;
+    let requested = did.to_string();
+    let (document, deactivated, version) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        tokio::runtime::Handle::current().block_on(async move {
+            let mut state = DIDWebVHState::default();
+            let (entry, metadata) = state
+                .resolve_log(&requested, &log, witness_proofs.as_deref())
+                .await
+                .map_err(|e| format!("its log does not verify: {e}"))?;
+            let document = entry
+                .get_did_document()
+                .map_err(|e| format!("its document cannot be read: {e}"))?;
+            Ok::<_, String>((document, metadata.deactivated, metadata.version_id))
+        })
+    })
+    .await
+    .map_err(|e| format!("its log could not be verified: {e}"))??;
+    if deactivated {
+        return Err("it is deactivated".to_string());
+    }
+    if document
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        != Some(did)
+    {
+        return Err("its document names another DID".to_string());
+    }
+    Ok((document, version))
+}
+
+/// One file of a did:webvh (`did.jsonl`, `did-witness.json`), fetched through
+/// the strict egress guard and read up to [`MAX_DID_WEBVH_FILE_BYTES`].
+#[cfg(feature = "didwebvh")]
+async fn fetch_did_webvh_file(
+    url: &didwebvh_rs::url::WebVHURL,
+    file: &str,
+    skip_guard: bool,
+    exact_allowlist: Option<&str>,
+) -> Result<String, String> {
+    let policy = if skip_guard || exact_allowlist.is_some() {
+        didwebvh_rs::prelude::HostPolicy::AllowPrivate
+    } else {
+        didwebvh_rs::prelude::HostPolicy::PublicOnly
+    };
+    let file_url = url
+        .get_fetch_url(file, policy)
+        .map_err(|e| format!("no URL for its {file}: {e}"))?;
+    let response = guarded_oob_get_inner(file_url.as_str(), false, skip_guard, exact_allowlist).await?;
+    if !response.status().is_success() {
+        return Err(format!("its {file} was answered with status {}", response.status()));
+    }
+    let body = read_did_file(response, MAX_DID_WEBVH_FILE_BYTES)
+        .await
+        .map_err(|e| format!("its {file} could not be read: {e}"))?;
+    String::from_utf8(body.to_vec()).map_err(|_| format!("its {file} is not UTF-8"))
 }
 
 /// Resolve a did:peer to its DID document (self-describing, no network call).
@@ -4811,7 +5232,7 @@ mod tests {
         for endpoint in
             ["http://169.254.169.254/latest", "wss://127.0.0.1:7037/ws", "https://10.0.0.5", "ftp://mediator.example"]
         {
-            match vet_mediator_did_inner(&peer_mediator(endpoint), false, None).await {
+            match vet_mediator_did_inner(&peer_mediator(endpoint), false, None, None).await {
                 Err(TrustRegistryError::ConnectionError(reason)) => {
                     assert_eq!(reason, MEDIATOR_REFUSED, "for {endpoint}")
                 }
@@ -4823,7 +5244,7 @@ mod tests {
     #[tokio::test]
     async fn a_mediator_at_a_public_address_is_accepted() {
         for endpoint in ["https://1.2.3.4/", "wss://1.2.3.4/ws"] {
-            let document = vet_mediator_did_inner(&peer_mediator(endpoint), false, None)
+            let (document, _) = vet_mediator_did_inner(&peer_mediator(endpoint), false, None, None)
                 .await
                 .unwrap_or_else(|e| panic!("{endpoint} is public: {e:?}"));
             assert_eq!(didcomm_service_endpoints(&document), vec![endpoint.to_string()], "the vetted document");
@@ -4835,7 +5256,7 @@ mod tests {
         let mediator = peer_mediator("https://1.2.3.4/");
         for endpoint in [mediator.clone(), format!("{mediator}#didcomm"), "https://1.2.3.4/registry".to_string()] {
             let registry = peer_mediator(&endpoint);
-            let document = vet_registry_did_inner(&registry, &mediator, false, None)
+            let (document, _) = vet_registry_did_inner(&registry, &mediator, false, None, None)
                 .await
                 .unwrap_or_else(|e| panic!("{endpoint} is allowed: {e:?}"));
             assert_eq!(didcomm_service_endpoints(&document), vec![endpoint], "the vetted document");
@@ -4851,7 +5272,7 @@ mod tests {
             ("http://169.254.169.254/latest", false),
             ("ftp://registry.example", false),
         ] {
-            match vet_registry_did_inner(&peer_mediator(endpoint), &mediator, skip_guard, None).await {
+            match vet_registry_did_inner(&peer_mediator(endpoint), &mediator, skip_guard, None, None).await {
                 Err(TrustRegistryError::ConnectionError(reason)) => {
                     assert_eq!(reason, REGISTRY_DID_REFUSED, "for {endpoint}")
                 }
@@ -4861,7 +5282,7 @@ mod tests {
         let key = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
         assert!(
             matches!(
-                vet_registry_did_inner(key, &mediator, true, None).await,
+                vet_registry_did_inner(key, &mediator, true, None, None).await,
                 Err(TrustRegistryError::ConnectionError(_))
             ),
             "a did:key is never resolved"
@@ -4872,7 +5293,10 @@ mod tests {
     async fn a_mediator_did_of_another_method_or_without_an_endpoint_is_refused() {
         for did in ["did:example:mediator", "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"] {
             assert!(
-                matches!(vet_mediator_did_inner(did, false, None).await, Err(TrustRegistryError::ConnectionError(_))),
+                matches!(
+                    vet_mediator_did_inner(did, false, None, None).await,
+                    Err(TrustRegistryError::ConnectionError(_))
+                ),
                 "{did}"
             );
         }
@@ -4880,9 +5304,448 @@ mod tests {
 
     #[tokio::test]
     async fn local_development_lifts_the_mediator_address_check() {
-        vet_mediator_did_inner(&peer_mediator("http://127.0.0.1:7037"), true, None)
+        vet_mediator_did_inner(&peer_mediator("http://127.0.0.1:7037"), true, None, None)
             .await
             .expect("AG_ALLOW_LOCAL_OOB admits a local mediator");
+    }
+
+    /// A did:webvh hosted at `listener`'s port on this machine, whose document
+    /// lists `endpoint` as its DIDComm endpoint: the DID, its one-entry log and
+    /// its update key.
+    #[cfg(feature = "didwebvh")]
+    async fn local_did_webvh(
+        listener: &TcpListener,
+        endpoint: &str,
+    ) -> (String, String, didwebvh_rs::prelude::Secret) {
+        let (did, log, update_key, _) = local_did_webvh_with_witnesses(listener, endpoint, &[]).await;
+        (did, log, update_key)
+    }
+
+    /// [`local_did_webvh`] whose log names `witnesses` (threshold 1), when any, and
+    /// their proofs for the entry, as `did-witness.json` would serve them (`[]`
+    /// when it names none).
+    #[cfg(feature = "didwebvh")]
+    async fn local_did_webvh_with_witnesses(
+        listener: &TcpListener,
+        endpoint: &str,
+        witnesses: &[(String, didwebvh_rs::prelude::Secret)],
+    ) -> (String, String, didwebvh_rs::prelude::Secret, String) {
+        use didwebvh_rs::prelude::{CreateDIDConfig, KeyType, Parameters, create_did, generate_did_key};
+        use didwebvh_rs::witness::{Witness, Witnesses};
+
+        let port = listener
+            .local_addr()
+            .unwrap()
+            .port();
+        let (_, update_key) = generate_did_key(KeyType::Ed25519).unwrap();
+        let witness = (!witnesses.is_empty()).then(|| {
+            std::sync::Arc::new(Witnesses::Value {
+                threshold: 1,
+                witnesses: witnesses
+                    .iter()
+                    .map(|(_, key)| Witness {
+                        id: didwebvh_rs::Multibase::new(
+                            key.get_public_keymultibase()
+                                .unwrap(),
+                        ),
+                    })
+                    .collect(),
+            })
+        });
+        let parameters = Parameters {
+            update_keys: Some(std::sync::Arc::new(vec![didwebvh_rs::Multibase::new(
+                update_key
+                    .get_public_keymultibase()
+                    .unwrap(),
+            )])),
+            witness,
+            ..Default::default()
+        };
+        let document = json!({
+            "@context": ["https://www.w3.org/ns/did/v1"],
+            "id": "{DID}",
+            "service": [{ "id": "{DID}#didcomm", "type": "DIDCommMessaging", "serviceEndpoint": [{ "uri": endpoint }] }],
+        });
+        let mut config = CreateDIDConfig::builder()
+            .address(format!("http://localhost:{port}/"))
+            .authorization_key(update_key.clone())
+            .did_document(document)
+            .parameters(parameters)
+            // A minute ago, so an entry a test adds now has a later versionTime.
+            .version_time((chrono::Utc::now() - chrono::Duration::minutes(1)).fixed_offset());
+        for (witness_did, witness_key) in witnesses {
+            config = config.witness_secret(witness_did.clone(), witness_key.clone());
+        }
+        let created = create_did(config.build().unwrap())
+            .await
+            .unwrap();
+        let log = serde_json::to_string(created.log_entry()).unwrap();
+        let witness_proofs = serde_json::to_string(created.witness_proofs()).unwrap();
+        (created.did().to_string(), log, update_key, witness_proofs)
+    }
+
+    /// A witness: its did:key and its signing key.
+    #[cfg(feature = "didwebvh")]
+    fn new_witness() -> (String, didwebvh_rs::prelude::Secret) {
+        didwebvh_rs::prelude::generate_did_key(didwebvh_rs::prelude::KeyType::Ed25519).unwrap()
+    }
+
+    /// Serves `log` as the answer to every request to `listener`.
+    #[cfg(feature = "didwebvh")]
+    fn serve_did_log(
+        listener: TcpListener,
+        log: String,
+    ) {
+        serve_every_request(listener, format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{log}", log.len()));
+    }
+
+    /// Serves `log` at `did.jsonl`, and `witness_proofs`, when given, at
+    /// `did-witness.json`. Any other request is answered `404`.
+    #[cfg(feature = "didwebvh")]
+    fn serve_did_webvh_files(
+        listener: TcpListener,
+        log: String,
+        witness_proofs: Option<String>,
+    ) {
+        const NOT_FOUND: &str = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let ok = |body: &str| {
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+        };
+        let log = ok(&log);
+        let witness_proofs = witness_proofs.map(|proofs| ok(&proofs));
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = [0u8; 2048];
+                let read = sock
+                    .read(&mut buf)
+                    .await
+                    .unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..read]);
+                let path = request
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default();
+                let response = if path.ends_with("/did.jsonl") {
+                    log.as_str()
+                } else if path.ends_with("/did-witness.json") {
+                    witness_proofs
+                        .as_deref()
+                        .unwrap_or(NOT_FOUND)
+                } else {
+                    NOT_FOUND
+                };
+                let _ = sock
+                    .write_all(response.as_bytes())
+                    .await;
+                let _ = sock.flush().await;
+            }
+        });
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn a_witnessed_did_webvh_is_vetted_with_its_witness_proofs() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let (did, log, _, witness_proofs) =
+            local_did_webvh_with_witnesses(&listener, "https://1.2.3.4/", &[new_witness()]).await;
+        assert!(log.contains("\"witness\""), "the log names its witness");
+        serve_did_webvh_files(listener, log, Some(witness_proofs));
+
+        let (document, _) = vet_mediator_did_inner(&did, true, None, None)
+            .await
+            .expect("a witnessed did:webvh whose witness proofs meet the threshold is accepted");
+        assert_eq!(didcomm_service_endpoints(&document), vec!["https://1.2.3.4/".to_string()]);
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn a_witnessed_did_webvh_without_its_witness_proofs_is_refused() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let (did, log, _, _) = local_did_webvh_with_witnesses(&listener, "https://1.2.3.4/", &[new_witness()]).await;
+        serve_did_webvh_files(listener, log, None);
+
+        match resolve_did_webvh_document_inner(&did, true, None, None).await {
+            Err(reason) => assert!(reason.contains("did-witness.json") && reason.contains("404"), "{reason}"),
+            Ok(_) => panic!("a witnessed log without its did-witness.json must be refused"),
+        }
+        match vet_mediator_did_inner(&did, true, None, None).await {
+            Err(TrustRegistryError::ConnectionError(reason)) => assert_eq!(reason, MEDIATOR_REFUSED),
+            other => panic!("a witnessed log without its did-witness.json must be refused, got {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn a_witnessed_did_webvh_with_another_entrys_witness_proofs_is_refused() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let witness = [new_witness()];
+        let (did, log, _, _) = local_did_webvh_with_witnesses(&listener, "https://1.2.3.4/", &witness).await;
+        let other = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let (_, _, _, other_proofs) = local_did_webvh_with_witnesses(&other, "https://1.2.3.4/", &witness).await;
+        serve_did_webvh_files(listener, log, Some(other_proofs));
+
+        match resolve_did_webvh_document_inner(&did, true, None, None).await {
+            Err(reason) => assert!(reason.starts_with("its log does not verify"), "{reason}"),
+            Ok(_) => panic!("witness proofs for another entry must not meet the threshold"),
+        }
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn a_did_webvh_log_over_the_size_limit_is_refused() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let (did, log, _) = local_did_webvh(&listener, "https://1.2.3.4/").await;
+        serve_did_log(listener, format!("{log}{}", "\n".repeat(MAX_DID_WEBVH_FILE_BYTES)));
+
+        match resolve_did_webvh_document_inner(&did, true, None, None).await {
+            Err(reason) => assert!(reason.contains(&format!("exceeds {MAX_DID_WEBVH_FILE_BYTES} bytes")), "{reason}"),
+            Ok(_) => panic!("a log over the size limit must be refused"),
+        }
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn a_did_webvh_log_naming_too_many_witnesses_is_refused_unverified() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let witnesses: Vec<_> = (0..=MAX_DID_WEBVH_WITNESSES)
+            .map(|_| new_witness())
+            .collect();
+        let (did, log, _, witness_proofs) =
+            local_did_webvh_with_witnesses(&listener, "https://1.2.3.4/", &witnesses).await;
+        serve_did_webvh_files(listener, log, Some(witness_proofs));
+
+        match resolve_did_webvh_document_inner(&did, true, None, None).await {
+            Err(reason) => assert_eq!(
+                reason,
+                format!("its log names {} witnesses, more than {MAX_DID_WEBVH_WITNESSES}", MAX_DID_WEBVH_WITNESSES + 1)
+            ),
+            Ok(_) => panic!("a log naming more witnesses than the limit must be refused"),
+        }
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn a_did_webvh_whose_document_names_another_did_is_refused() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let (did, log, _) = local_did_webvh(&listener, "https://1.2.3.4/").await;
+        serve_did_log(listener, log);
+
+        let another = format!("{did}:whois");
+        match resolve_did_webvh_document_inner(&another, true, None, None).await {
+            Err(reason) => assert_eq!(reason, "its document names another DID"),
+            Ok((document, _)) => panic!("{another} resolved to {}", document["id"]),
+        }
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn a_did_webvh_mediator_is_vetted_from_its_verified_log() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let (did, log, _) = local_did_webvh(&listener, "https://1.2.3.4/").await;
+        serve_did_log(listener, log);
+
+        let (document, _) = vet_mediator_did_inner(&did, true, None, None)
+            .await
+            .expect("a did:webvh mediator whose log verifies is accepted");
+        assert_eq!(document["id"], json!(did));
+        assert_eq!(didcomm_service_endpoints(&document), vec!["https://1.2.3.4/".to_string()]);
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn a_did_webvh_registry_reached_through_its_did_webvh_mediator_is_accepted() {
+        let mediator = "did:webvh:QmcBJSvnNLxCApSvnkYXDwYeTt7iDT7CVyz7z3tZgP5HBe:mediator.example";
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let (registry, log, _) = local_did_webvh(&listener, mediator).await;
+        serve_did_log(listener, log);
+
+        let (document, _) = vet_registry_did_inner(&registry, mediator, true, None, None)
+            .await
+            .expect("a registry reached through the mediator DID is accepted");
+        assert_eq!(didcomm_service_endpoints(&document), vec![mediator.to_string()]);
+        let another = "did:webvh:QmcBJSvnNLxCApSvnkYXDwYeTt7iDT7CVyz7z3tZgP5HBe:other-mediator.example";
+        match vet_registry_did_inner(&registry, another, true, None, None).await {
+            Err(TrustRegistryError::ConnectionError(reason)) => assert_eq!(reason, REGISTRY_DID_REFUSED),
+            other => panic!("a registry reached through another mediator must be refused, got {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn a_did_webvh_whose_log_does_not_verify_is_refused() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let (did, log, _) = local_did_webvh(&listener, "https://1.2.3.4/").await;
+        serve_did_log(listener, log.replace("https://1.2.3.4/", "https://5.6.7.8/"));
+
+        match vet_mediator_did_inner(&did, true, None, None).await {
+            Err(TrustRegistryError::ConnectionError(reason)) => assert_eq!(reason, MEDIATOR_REFUSED),
+            other => panic!("a tampered log must be refused, got {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn a_deactivated_did_webvh_is_refused() {
+        use didwebvh_rs::prelude::{UpdateDIDConfig, update_did};
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let (did, log, update_key) = local_did_webvh(&listener, "https://1.2.3.4/").await;
+        let mut state = didwebvh_rs::DIDWebVHState::default();
+        state
+            .resolve_log(&did, &log, None)
+            .await
+            .unwrap();
+        let deactivation = update_did(
+            UpdateDIDConfig::builder()
+                .state(state)
+                .signing_key(update_key)
+                .deactivate(true)
+                .build()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let log = format!("{log}\n{}", serde_json::to_string(deactivation.log_entry()).unwrap());
+        serve_did_log(listener, log);
+
+        match resolve_did_webvh_document_inner(&did, true, None, None).await {
+            Err(reason) => assert_eq!(reason, "it is deactivated"),
+            Ok(_) => panic!("a deactivated did:webvh must be refused"),
+        }
+        match vet_mediator_did_inner(&did, true, None, None).await {
+            Err(TrustRegistryError::ConnectionError(reason)) => assert_eq!(reason, MEDIATOR_REFUSED),
+            other => panic!("a deactivated did:webvh must be refused, got {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn a_did_webvh_log_without_the_version_last_vetted_is_refused() {
+        use didwebvh_rs::prelude::{UpdateDIDConfig, update_did};
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let (did, first, update_key) = local_did_webvh(&listener, "https://1.2.3.4/").await;
+        let first_version = serde_json::from_str::<serde_json::Value>(&first).unwrap()["versionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut state = didwebvh_rs::DIDWebVHState::default();
+        state
+            .resolve_log(&did, &first, None)
+            .await
+            .unwrap();
+        let update = update_did(
+            UpdateDIDConfig::builder()
+                .state(state)
+                .signing_key(update_key)
+                .ttl(60)
+                .build()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let latest = format!("{first}\n{}", serde_json::to_string(update.log_entry()).unwrap());
+        tokio::spawn(async move {
+            for log in [latest, first] {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let response =
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{log}", log.len());
+                let _ = sock
+                    .write_all(response.as_bytes())
+                    .await;
+            }
+        });
+
+        let (_, version) = resolve_did_webvh_document_inner(&did, true, None, Some(&first_version))
+            .await
+            .expect("a log that holds the version vetted last, and goes on from it, is accepted");
+        assert!(version.starts_with("2-"), "{version}");
+
+        match resolve_did_webvh_document_inner(&did, true, None, Some(&version)).await {
+            Err(reason) => assert_eq!(reason, format!("its log does not hold version {version}, the last one vetted")),
+            Ok(_) => panic!("a log that ends before the version vetted last must be refused"),
+        }
+    }
+
+    #[test]
+    fn vetted_did_versions_are_raised_and_never_lowered() {
+        let mut vetted = BTreeMap::from([
+            ("did:webvh:a".to_string(), "10-x".to_string()),
+            ("did:webvh:b".to_string(), "1-y".to_string()),
+        ]);
+        raise_vetted_versions(
+            &mut vetted,
+            BTreeMap::from([
+                ("did:webvh:a".to_string(), "9-older".to_string()),
+                ("did:webvh:b".to_string(), "2-z".to_string()),
+                ("did:webvh:c".to_string(), "1-w".to_string()),
+            ]),
+        );
+        assert_eq!(
+            vetted,
+            BTreeMap::from([
+                ("did:webvh:a".to_string(), "10-x".to_string()),
+                ("did:webvh:b".to_string(), "2-z".to_string()),
+                ("did:webvh:c".to_string(), "1-w".to_string()),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_vetted_route_keeps_the_did_webvh_versions_only() {
+        let route = VettedRoute::new(
+            "did:webvh:Qm:mediator.example",
+            (json!({}), Some("3-m".to_string())),
+            "did:web:registry.example",
+            (json!({}), None),
+        );
+        assert_eq!(route.versions, BTreeMap::from([("did:webvh:Qm:mediator.example".to_string(), "3-m".to_string())]));
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn a_did_webvh_on_an_internal_address_is_refused_by_the_egress_guard() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let (did, log, _) = local_did_webvh(&listener, "https://1.2.3.4/").await;
+        serve_did_log(listener, log);
+
+        match vet_mediator_did_inner(&did, false, None, None).await {
+            Err(TrustRegistryError::ConnectionError(reason)) => assert_eq!(reason, MEDIATOR_REFUSED),
+            other => panic!("a did:webvh on this machine must be refused without AG_ALLOW_LOCAL_OOB, got {other:?}"),
+        }
     }
 
     #[test]
@@ -6150,6 +7013,16 @@ mod tests {
             .await
             .unwrap();
         let addr = listener.local_addr().unwrap();
+        serve_every_request(listener, response);
+        addr
+    }
+
+    /// Answers every request to `listener` with `response`. Loops for reuse.
+    fn serve_every_request(
+        listener: TcpListener,
+        response: impl Into<std::sync::Arc<str>>,
+    ) {
+        let response: std::sync::Arc<str> = response.into();
         tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else {
@@ -6163,7 +7036,45 @@ mod tests {
                 let _ = sock.flush().await;
             }
         });
-        addr
+    }
+
+    /// The answer to a GET of a server on this machine that answers `response`.
+    async fn answer_from(response: String) -> reqwest::Response {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        serve_every_request(listener, response);
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://{address}/did.json"))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_did_document_over_the_size_limit_is_refused() {
+        let over = "x".repeat(MAX_DID_DOCUMENT_BYTES + 1);
+        let declared = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{over}", over.len());
+        let chunked =
+            format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{over}\r\n0\r\n\r\n", over.len());
+        for response in [declared, chunked] {
+            let refusal = read_did_file(answer_from(response).await, MAX_DID_DOCUMENT_BYTES)
+                .await
+                .expect_err("a document over the limit is refused");
+            assert!(refusal.contains(&format!("exceeds {MAX_DID_DOCUMENT_BYTES} bytes")), "{refusal}");
+        }
+
+        let at_limit = "x".repeat(MAX_DID_DOCUMENT_BYTES);
+        let answer =
+            answer_from(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{at_limit}", at_limit.len())).await;
+        let body = read_did_file(answer, MAX_DID_DOCUMENT_BYTES)
+            .await
+            .expect("a document at the limit is read");
+        assert_eq!(body.len(), MAX_DID_DOCUMENT_BYTES);
     }
 
     #[tokio::test]

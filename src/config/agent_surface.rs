@@ -3725,6 +3725,25 @@ pub enum TrustCheckValidationError {
         #[source]
         source: HeaderMetadataMappingValidationError,
     },
+    #[error(
+        "transit point '{alias}' speaks {protocol} but its target {target_endpoint} is an MCP proxy; \
+         set the Transit Point protocol to mcp"
+    )]
+    TransitPointProtocolMismatch { alias: String, protocol: TransitProtocol, target_endpoint: String },
+    #[error(
+        "transit point '{alias}' cannot target {target_endpoint}: a Transit Point does not forward to an A2A \
+         proxy; point it at the agent's https:// or fabric:// address instead"
+    )]
+    TransitPointA2aProxyTarget { alias: String, target_endpoint: String },
+    #[error(
+        "transit point '{alias}' takes its identity from its transit token, so require_transit_token \
+         must be true and its fields must have plain names (not empty, padded or credential_type) and no NUL characters in names or values"
+    )]
+    TransitPointTransitTokenIdentityInvalid { alias: String },
+    #[error(
+        "identity_slots.{slot} cannot take its identity from a transit token; only a Transit Point's own managed_identity can"
+    )]
+    TransitTokenIdentityOutsideTransitPoint { slot: &'static str },
     #[error("transit point '{alias}' header metadata mapping is invalid: {source}")]
     TransitPointHeaderMetadataMappingInvalid {
         alias: String,
@@ -3921,6 +3940,8 @@ impl AgentSurface {
         self.target.validate()?;
         self.target
             .validate_a2a_proxy_reference(&self.access_point.protocol)?;
+        self.validate_transit_protocols_match_targets()?;
+        self.validate_transit_token_identities()?;
         self.validate_transit_header_metadata_mappings()?;
         self.validate_transit_trust_checks()?;
         for variant in &self.variants {
@@ -3950,6 +3971,15 @@ impl AgentSurface {
             if let Err(source) = resolved
                 .target
                 .validate_a2a_proxy_reference(&resolved.access_point.protocol)
+            {
+                return Err(TrustCheckValidationError::VariantInvalid {
+                    alias: variant.alias.clone(),
+                    source: Box::new(source),
+                });
+            }
+            if let Err(source) = resolved
+                .validate_transit_protocols_match_targets()
+                .and_then(|()| resolved.validate_transit_token_identities())
             {
                 return Err(TrustCheckValidationError::VariantInvalid {
                     alias: variant.alias.clone(),
@@ -4573,6 +4603,55 @@ impl AgentSurface {
                 if let super::types::CredentialInjection::Meta { field } = &binding.inject_as {
                     crate::mcp::meta::validate_operator_key(field, context).map_err(|error| error.to_string())?;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_transit_token_identities(&self) -> Result<(), TrustCheckValidationError> {
+        for (slot, identity) in [
+            ("inbound", &self.identity_slots.inbound),
+            ("protected", &self.identity_slots.protected),
+            ("external", &self.identity_slots.external),
+        ] {
+            if matches!(identity, Some(crate::source_auth::ManagedIdentityConfig::FromTransitToken { .. })) {
+                return Err(TrustCheckValidationError::TransitTokenIdentityOutsideTransitPoint { slot });
+            }
+        }
+        let Some(transit) = &self.transit else {
+            return Ok(());
+        };
+        for tp in &transit.points {
+            if let Some(crate::source_auth::ManagedIdentityConfig::FromTransitToken { fields }) = &tp.managed_identity
+                && (!tp.require_transit_token
+                    || !crate::source_auth::ManagedIdentityConfig::transit_token_fields_are_valid(fields))
+            {
+                return Err(TrustCheckValidationError::TransitPointTransitTokenIdentityInvalid {
+                    alias: tp.alias.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_transit_protocols_match_targets(&self) -> Result<(), TrustCheckValidationError> {
+        let Some(transit) = &self.transit else {
+            return Ok(());
+        };
+        for tp in &transit.points {
+            let endpoint = tp.target_endpoint.trim();
+            if endpoint.starts_with(A2A_PROXY_ENDPOINT_PREFIX) {
+                return Err(TrustCheckValidationError::TransitPointA2aProxyTarget {
+                    alias: tp.alias.clone(),
+                    target_endpoint: tp.target_endpoint.clone(),
+                });
+            }
+            if endpoint.starts_with("proxy://") && tp.protocol != TransitProtocol::Mcp {
+                return Err(TrustCheckValidationError::TransitPointProtocolMismatch {
+                    alias: tp.alias.clone(),
+                    protocol: tp.protocol.clone(),
+                    target_endpoint: tp.target_endpoint.clone(),
+                });
             }
         }
         Ok(())
@@ -5725,6 +5804,150 @@ mod tests {
         // The MCP metadata rules apply only where a Transit Point speaks MCP.
         assert_eq!(surface("a2a", custom).validate_mcp_metadata(), Ok(()));
         assert_eq!(surface("a2a", identity).validate_mcp_metadata(), Ok(()));
+    }
+
+    #[test]
+    fn transit_point_protocol_must_match_a_target_that_fixes_one() {
+        use serde_json::json;
+        let surface = |protocol: &str, endpoint: &str| -> super::AgentSurface {
+            serde_json::from_value(json!({
+                "name": "test", "access_point": {"listen_address": "127.0.0.1:8080", "route": "/agent", "protocol": "a2a"},
+                "target": {"endpoint": "http://127.0.0.1:8081"},
+                "transit": {"points": [{"alias": "partner", "protocol": protocol, "target_endpoint": endpoint}]}
+            }))
+            .unwrap()
+        };
+
+        for (protocol, endpoint) in [
+            ("mcp", "proxy://tools"),
+            ("mcp", "http://127.0.0.1:8082"),
+            ("a2a", "http://127.0.0.1:8082"),
+            ("a2a", "fabric://peer/surface"),
+            ("mcp", "fabric://peer/surface"),
+            ("http", "http://127.0.0.1:8082"),
+        ] {
+            assert!(
+                surface(protocol, endpoint)
+                    .validate_transit_protocols_match_targets()
+                    .is_ok(),
+                "{protocol} to {endpoint}"
+            );
+        }
+
+        let error = surface("a2a", "proxy://tools")
+            .validate_transit_protocols_match_targets()
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "transit point 'partner' speaks a2a but its target proxy://tools is an MCP proxy; set the Transit Point protocol to mcp"
+        );
+        assert!(
+            surface("http", "proxy://tools")
+                .validate_transit_protocols_match_targets()
+                .is_err()
+        );
+        assert!(
+            surface("a2a", "proxy://tools")
+                .validate()
+                .is_err()
+        );
+
+        for protocol in ["a2a", "ap2", "mcp", "http"] {
+            let error = surface(protocol, "a2a-proxy://worker")
+                .validate_transit_protocols_match_targets()
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                error,
+                "transit point 'partner' cannot target a2a-proxy://worker: a Transit Point does not forward to an A2A \
+                 proxy; point it at the agent's https:// or fabric:// address instead",
+                "{protocol}"
+            );
+            assert!(
+                surface(protocol, "a2a-proxy://worker")
+                    .validate()
+                    .is_err(),
+                "{protocol}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_transit_token_identity_needs_a_transit_token_and_fields() {
+        use serde_json::json;
+        let surface = |require_transit_token: bool, managed_identity: serde_json::Value| -> super::AgentSurface {
+            serde_json::from_value(json!({
+                "name": "test", "access_point": {"listen_address": "127.0.0.1:8080", "route": "/agent", "protocol": "a2a"},
+                "target": {"endpoint": "http://127.0.0.1:8081"},
+                "transit": {"points": [{
+                    "alias": "partner", "protocol": "mcp", "target_endpoint": "http://127.0.0.1:8082",
+                    "require_transit_token": require_transit_token, "managed_identity": managed_identity
+                }]}
+            }))
+            .unwrap()
+        };
+        let bound_json =
+            || json!({"type": "from_transit_token", "fields": {"name": "Agent MCP Client", "version": "1.0.0"}});
+        let bound = bound_json();
+
+        assert!(
+            surface(true, bound.clone())
+                .validate_transit_token_identities()
+                .is_ok()
+        );
+        assert!(
+            surface(false, json!({"type": "from_api_key"}))
+                .validate_transit_token_identities()
+                .is_ok()
+        );
+        let expected = "transit point 'partner' takes its identity from its transit token, so require_transit_token must be true and its fields must have plain names (not empty, padded or credential_type) and no NUL characters in names or values";
+        assert_eq!(
+            surface(false, bound)
+                .validate_transit_token_identities()
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
+        assert_eq!(
+            surface(true, json!({"type": "from_transit_token", "fields": {}}))
+                .validate_transit_token_identities()
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
+        assert_eq!(
+            surface(true, json!({"type": "from_transit_token", "fields": {"credential_type": "api_key"}}))
+                .validate_transit_token_identities()
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
+
+        for name in ["", " name", "name "] {
+            assert_eq!(
+                surface(true, json!({"type": "from_transit_token", "fields": {name: "x"}}))
+                    .validate_transit_token_identities()
+                    .unwrap_err()
+                    .to_string(),
+                expected,
+                "field name {name:?}"
+            );
+        }
+
+        let mut slotted = surface(true, bound_json());
+        slotted
+            .identity_slots
+            .protected = Some(crate::source_auth::ManagedIdentityConfig::FromTransitToken {
+            fields: [("name".to_string(), "agent".to_string())].into(),
+        });
+        assert_eq!(
+            slotted
+                .validate_transit_token_identities()
+                .unwrap_err()
+                .to_string(),
+            "identity_slots.protected cannot take its identity from a transit token; only a Transit Point's own managed_identity can"
+        );
     }
 
     #[test]

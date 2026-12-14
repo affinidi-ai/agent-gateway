@@ -317,7 +317,15 @@ async fn async_main() -> Result<()> {
         .context("Failed to initialize storage encryption")?;
 
     if args.vta_print_control_did {
-        let key_path = vta::rotatable_control_key_path(&bootstrap_config.vta)
+        let vta_config = vta::with_default_control_key_source(
+            bootstrap_config.vta.clone(),
+            std::path::Path::new(
+                &bootstrap_config
+                    .storage_paths
+                    .vc_keys,
+            ),
+        );
+        let key_path = vta::rotatable_control_key_path(&vta_config)
             .ok_or_else(|| anyhow::anyhow!("[vta] holds no did:key control key in a file"))?;
         match vta::control_rotation::stored_control_did(&key_path)
             .await

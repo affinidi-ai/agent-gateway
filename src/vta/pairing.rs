@@ -525,10 +525,9 @@ mod tests {
             let err = record
                 .last_error
                 .expect("the operator must be told why");
-            // The corrective command must be the one the CLI actually accepts:
-            // `import-did` takes no `--capabilities`, so printing it here would
-            // hand the operator something they cannot run.
-            assert!(err.contains("vta acl create"), "the error must be actionable: {err}");
+            // The corrective command must be one the operator can run: `pnm`,
+            // since `vta` is the trust agent's own server binary.
+            assert!(err.contains("pnm acl create"), "the error must be actionable: {err}");
             // What was actually granted is recorded so the operator can see it.
             assert_eq!(record.granted_role.as_deref(), Some(bad.role.as_str()));
         }

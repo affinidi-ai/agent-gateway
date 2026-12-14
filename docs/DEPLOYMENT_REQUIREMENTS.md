@@ -80,7 +80,11 @@ under `_storage/`. Losing that folder loses the appliance, so mount it on a pers
 writable volume. Keep the folder name `_storage`: backups and restores look for it. Set every `[storage_paths]` key in `config.toml` to an absolute path
 inside that folder, except `backup_restore`. Put `backup_restore` on persistent, writable
 storage next to `_storage`, never inside it: a restore empties `_storage`. A full backup
-covers `_storage` except `logs/` and `system_metrics/`. Back up `config.toml`,
+covers `_storage` except `logs/` and `system_metrics/`, including the `update_keys` secret
+beside each trust agent control `did:webvh` log and beside the gateway's own `did:webvh` log in
+the `[storage_paths] vc_keys` folder, the only keys that can update those DIDs: losing one means
+the connection has to be added again, or the gateway DID can no longer be changed (see
+[Update keys and pre-rotation](TRUST_AGENT_SIGNING.md#update-keys-and-pre-rotation)). Back up `config.toml`,
 `gateway.json`, the other configuration files and the TLS certificates separately. See
 [Locating the files](CONFIGURATION_REFERENCE.md#locating-the-files). Where
 `[storage_paths] vc_keys` points, the gateway creates its transit token key and its login
@@ -201,7 +205,8 @@ you open any listener:
   failed client logins through the balancer locks every STS client out for
   `lockout_secs`. The passkey, SAML and CLI login limits, when enabled, share one budget the
   same way, and so does the OIDC sign-in limit, which is always on: every person signing in
-  through the balancer spends the balancer address's one budget and lockout. The
+  through the balancer spends the balancer address's one budget and lockout, and an MCP tool
+  policy that reads `input.request.source_ip` sees the balancer's address for every caller. The
   balancer must append the caller's address to `X-Forwarded-For` or overwrite it, and set
   or strip `X-Forwarded-Host` and `X-Forwarded-Proto` rather than pass a caller's through.
 - **Register the first administrator before anyone else can reach the gateway.** With

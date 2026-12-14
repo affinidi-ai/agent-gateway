@@ -1,0 +1,23 @@
+branch: fix/tr-connecting-to-connected-on-answer
+changes:
+  added: []
+  changed: []
+  fixed:
+    - timestamp: '2026-12-07T00:00:00Z'
+      title: Show a reconnected Trust Registry as Connected once it answers queries
+      description: >-
+        After a failed Connection Point connection was reconnected, the registry
+        stayed Connecting although it worked, because the registry does not repeat
+        its setup approval. The gateway now records that the registry approved the
+        connection (registry_approved). After a reconnect from the API, and when
+        the gateway starts, it reads one record from an approved Connecting
+        registry, up to three times, and marks it Connected when the registry
+        answers. A rejection
+        from the registry's own DID withdraws the approval. A registry the
+        operator never approved, or one that got stuck at Connecting before this
+        release, stays as it is until the registry approves again or the
+        Connection Point is created again. A Connected registry stored before this
+        release is marked when its reader starts.
+  removed: []
+  security: []
+  breaking: []

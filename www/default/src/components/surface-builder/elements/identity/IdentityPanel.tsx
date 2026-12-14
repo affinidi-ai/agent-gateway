@@ -38,6 +38,7 @@ type ExtractionType =
   | 'from_api_key'
   | 'from_mtls'
   | 'static'
+  | 'from_transit_token'
   | 'from_jwt_claim';
 
 type ExtractionTypeOption = {
@@ -51,6 +52,7 @@ const TYPE_OPTIONS: ExtractionTypeOption[] = [
   { value: 'from_api_key', label: 'From API Key' },
   { value: 'from_jwt_claim', label: 'From JWT Claims' },
   { value: 'static', label: 'Static DID', disabled: true },
+  { value: 'from_transit_token', label: 'From transit token (fixed identity)', disabled: true },
   { value: 'from_mtls', label: 'From mTLS certificate', disabled: true },
 ];
 
@@ -62,15 +64,93 @@ const typeOptionsForPlacement = (
   TYPE_OPTIONS.map(option => ({
     ...option,
     disabled:
-      (option.disabled && !(isTransitPointIdentity && option.value === 'from_mtls')) ||
+      (option.disabled &&
+        !(
+          isTransitPointIdentity &&
+          (option.value === 'from_mtls' || option.value === 'from_transit_token')
+        )) ||
       (isTransitPointIdentity &&
         option.value !== 'from_payload' &&
+        option.value !== 'from_transit_token' &&
         !transitPointCallerAllows(option.value, transitSourceAuth)) ||
       // MA → AP response leg: the key picker lists API keys issued to callers, and none of
       // them identifies the Managed Agent.
       (isProtectedIdentity && option.value === 'from_api_key') ||
       undefined,
   }));
+
+const TransitTokenFieldsEditor: React.FC<{
+  fields: [string, string][];
+  onChange: (fields: [string, string][]) => void;
+}> = ({ fields, onChange }) => {
+  const names = fields.map(([key]) => key.trim());
+  const duplicated = (index: number) => !!names[index] && names.indexOf(names[index]) !== index;
+  return (
+    <div className="config-section" data-testid="identity-panel-transit-token-fields">
+      <label>Identity fields</label>
+      <Form.Text className="d-block text-muted mb-2" style={{ fontSize: '11px' }}>
+        Every caller holding this Transit Point's transit token is presented to the destination with
+        these fields. Requires a transit token on this Transit Point. The request payload is not
+        read.
+      </Form.Text>
+      {fields.map(([key, value], index) => (
+        <div key={index} className="mb-2">
+          <div className="d-flex gap-2">
+            <Form.Control
+              size="sm"
+              type="text"
+              placeholder="name"
+              aria-label={`Identity field ${index + 1} name`}
+              data-testid={`identity-panel-transit-token-field-key-${index}`}
+              isInvalid={duplicated(index)}
+              value={key}
+              onChange={e =>
+                onChange(fields.map((row, i) => (i === index ? [e.target.value, row[1]] : row)))
+              }
+            />
+            <Form.Control
+              size="sm"
+              type="text"
+              placeholder="value"
+              aria-label={`Identity field ${index + 1} value`}
+              data-testid={`identity-panel-transit-token-field-value-${index}`}
+              value={value}
+              onChange={e =>
+                onChange(fields.map((row, i) => (i === index ? [row[0], e.target.value] : row)))
+              }
+            />
+            <button
+              type="button"
+              className="btn btn-sm btn-outline-secondary"
+              aria-label={`Remove identity field ${index + 1}`}
+              data-testid={`identity-panel-transit-token-field-remove-${index}`}
+              onClick={() => onChange(fields.filter((_, i) => i !== index))}
+            >
+              Remove
+            </button>
+          </div>
+          {duplicated(index) && (
+            <div
+              className="text-danger"
+              style={{ fontSize: '11px' }}
+              data-testid={`identity-panel-transit-token-field-duplicate-${index}`}
+            >
+              Another field already has this name.
+            </div>
+          )}
+        </div>
+      ))}
+      <button
+        type="button"
+        className="btn btn-sm btn-outline-secondary"
+        data-testid="identity-panel-transit-token-field-add"
+        onClick={() => onChange([...fields, ['', '']])}
+      >
+        Add field
+      </button>
+    </div>
+  );
+};
 
 const TRANSIT_POINT_UNAVAILABLE: { type: ExtractionType; testId: string; reason: string }[] = [
   {
@@ -583,6 +663,13 @@ const IdentityPanel: React.FC<ConfigPanelProps> = ({
             onChange={e => updateField('static_did', e.target.value)}
           />
         </div>
+      )}
+
+      {extractionType === 'from_transit_token' && (
+        <TransitTokenFieldsEditor
+          fields={Array.isArray(config.transit_fields) ? config.transit_fields : []}
+          onChange={fields => updateField('transit_fields', fields)}
+        />
       )}
 
       {extractionType === 'from_jwt_claim' && (

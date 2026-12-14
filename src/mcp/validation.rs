@@ -33,7 +33,6 @@ pub fn is_notification(body: &JsonValue) -> bool {
 }
 
 /// Check if this is an MCP request (has id field)
-#[allow(dead_code)]
 pub fn is_request(body: &JsonValue) -> bool {
     body.get("id").is_some() && body.get("method").is_some()
 }
@@ -42,6 +41,26 @@ pub fn is_request(body: &JsonValue) -> bool {
 #[allow(dead_code)]
 pub fn is_response(body: &JsonValue) -> bool {
     body.get("id").is_some() && (body.get("result").is_some() || body.get("error").is_some())
+}
+
+/// Whether a legacy JSON-RPC `body` is a notification (a `notifications/…`
+/// method and no `id`) or a client's answer (`result` or `error`, no `method`):
+/// a message that expects no reply. Any other method without an `id`, such as a
+/// `tools/call`, is not one: it is charged and checked as a request would be.
+pub fn expects_no_reply(body: &[u8]) -> bool {
+    serde_json::from_slice::<JsonValue>(body).is_ok_and(|message| message_expects_no_reply(&message))
+}
+
+/// [`expects_no_reply`] for a message that is already parsed.
+pub fn message_expects_no_reply(message: &JsonValue) -> bool {
+    let has_method = message
+        .get("method")
+        .is_some();
+    let notification_method = message
+        .get("method")
+        .and_then(JsonValue::as_str)
+        .is_some_and(|method| method.starts_with("notifications/"));
+    message.is_object() && ((notification_method && is_notification(message)) || (!has_method && is_response(message)))
 }
 
 /// Validate MCP response for required identity fields
@@ -307,6 +326,25 @@ pub async fn inject_vp_into_mcp_request(
 
 #[cfg(test)]
 mod tests {
+    /// Only a `notifications/…` method without an `id`, or an answer with no `method` at all,
+    /// expects no reply: a message with a `method` of any type is checked and charged as a
+    /// request would be.
+    #[test]
+    fn only_a_notification_or_a_methodless_answer_expects_no_reply() {
+        for (body, expected) in [
+            (r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, true),
+            (r#"{"jsonrpc":"2.0","id":1,"result":{}}"#, true),
+            (r#"{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"no"}}"#, true),
+            (r#"{"jsonrpc":"2.0","method":"tools/call"}"#, false),
+            (r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}"#, false),
+            (r#"{"jsonrpc":"2.0","id":1,"method":123,"result":{}}"#, false),
+            (r#"{"jsonrpc":"2.0","id":1,"method":null,"result":{}}"#, false),
+            ("not json", false),
+        ] {
+            assert_eq!(super::expects_no_reply(body.as_bytes()), expected, "{body}");
+        }
+    }
+
     #[tokio::test]
     async fn canonical_request_injection_preserves_metadata_and_proof() {
         let (issuer, _temporary, did) = issuer_with_did().await;
