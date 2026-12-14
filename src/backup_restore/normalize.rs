@@ -36,19 +36,20 @@ pub(crate) fn normalize_file_for_backup(
 /// Decide the ZIP entry (name + bytes) for one storage file on the portable-backup
 /// export path.
 ///
-/// - A whole-file `*.json.enc` blob is decrypted to plaintext and re-nested under the
-///   same name with `.enc` stripped (`id.json.enc` -> `id.json`), so the archive
-///   contains no encrypted files. If it cannot be decrypted (no/wrong key, corrupt),
-///   the blob is kept **verbatim under its original `.json.enc` name** with a warning
-///   — the export never aborts and never drops data (R4 policy B).
+/// - A whole-file `*.enc` blob (a `*.json.enc` record or a secret file such as
+///   `update_keys.enc`) is decrypted to plaintext and re-nested under the same name
+///   with `.enc` stripped (`id.json.enc` -> `id.json`), so the archive contains no
+///   encrypted files. If it cannot be decrypted (no/wrong key, corrupt), the blob is
+///   kept **verbatim under its original `.enc` name** with a warning — the export
+///   never aborts and never drops data (R4 policy B).
 /// - A `.json` file still has any residual field-level `ENC[...]` value flattened.
-/// - Any other file (including other `*.enc`) is copied byte-for-byte.
+/// - Any other file is copied byte-for-byte.
 pub(crate) fn backup_entry_for_file(
     relative_path: &str,
     bytes: &[u8],
     service: Option<&EncryptionService>,
 ) -> (String, Vec<u8>) {
-    if relative_path.ends_with(".json.enc") {
+    if relative_path.ends_with(".enc") {
         return match decrypt_whole_file(service, bytes) {
             Some(plaintext) => {
                 let stripped = relative_path
@@ -70,6 +71,14 @@ pub(crate) fn backup_entry_for_file(
 
     let content = normalize_file_for_backup(relative_path, bytes, service);
     (relative_path.to_string(), content)
+}
+
+/// Whether `bytes`, a whole-file `ENC[...]` envelope, decrypts under `service`.
+pub(crate) fn decrypts_whole_file(
+    service: Option<&EncryptionService>,
+    bytes: &[u8],
+) -> bool {
+    decrypt_whole_file(service, bytes).is_some()
 }
 
 /// Decrypt a whole-file `ENC[...]` envelope to its plaintext bytes. Returns `None`
@@ -298,6 +307,30 @@ mod tests {
         let (name, out) = backup_entry_for_file("identity/x.json.enc", envelope.as_bytes(), Some(&service));
         assert_eq!(name, "identity/x.json");
         assert_eq!(out, plaintext.as_bytes());
+    }
+
+    #[test]
+    fn whole_file_secret_that_is_not_json_is_decrypted_and_loses_its_enc_suffix() {
+        use crate::encryption::{EncryptionService, KeySource};
+
+        let service = EncryptionService::new(KeySource::Raw { key: [9u8; 32] }).unwrap();
+        let plaintext = "00112233\n44556677\n";
+        let envelope = service
+            .encrypt_string(plaintext.to_string())
+            .unwrap();
+
+        let (name, out) =
+            backup_entry_for_file("vc_keys/vta_auth/update_keys.enc", envelope.as_bytes(), Some(&service));
+        assert_eq!(name, "vc_keys/vta_auth/update_keys");
+        assert_eq!(out, plaintext.as_bytes());
+    }
+
+    #[test]
+    fn undecryptable_whole_file_secret_is_kept_verbatim_under_enc_name() {
+        let input = b"ENC[v1:not-decryptable]";
+        let (name, out) = backup_entry_for_file("vc_keys/vta_auth/update_keys.enc", input, None);
+        assert_eq!(name, "vc_keys/vta_auth/update_keys.enc");
+        assert_eq!(out, input.to_vec());
     }
 
     #[test]

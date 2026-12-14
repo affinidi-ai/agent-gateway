@@ -603,8 +603,21 @@ impl McpResourceServerConfig {
         {
             return Err(ResourceTokenError::Invalid);
         }
-        let jose = jsonwebtoken::decode_header(token).map_err(|_| ResourceTokenError::Invalid)?;
-        if jose.typ.as_deref() != Some("at+jwt") || jose.alg != jsonwebtoken::Algorithm::EdDSA {
+        let jose = token
+            .split('.')
+            .next()
+            .and_then(|header| base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, header).ok())
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .ok_or(ResourceTokenError::Invalid)?;
+        let alg = jose
+            .get("alg")
+            .and_then(Value::as_str);
+        if jose
+            .get("typ")
+            .and_then(Value::as_str)
+            != Some("at+jwt")
+            || !matches!(alg, Some("EdDSA" | crate::jwt_bearer::ml_dsa::ALG))
+        {
             return Err(ResourceTokenError::Invalid);
         }
         let strategy = crate::sts::handlers::gateway_self_trust_strategy(&profile.issuer, jwks)
@@ -943,6 +956,68 @@ mod tests {
             assert_eq!(
                 config
                     .verify_token(&headers, &profile, &jwks, keys.clone(), None)
+                    .await,
+                Err(ResourceTokenError::Invalid)
+            );
+        }
+    }
+
+    /// A resource token the trust agent signs with an ML-DSA-87 key is
+    /// accepted under that key's AKP JWK, and its `Authorization` header stays
+    /// within the default MCP header budget; one naming another algorithm for
+    /// that key, or with a forged signature, is refused.
+    #[tokio::test]
+    async fn ml_dsa_87_resource_tokens_verify_and_fit_the_default_header_budget() {
+        use crate::jwt_bearer::ml_dsa::test_key::{key, sign};
+
+        let (seed, public) = key(5);
+        let (forger, _) = key(6);
+        let issuer = "https://gateway.example/oauth2/mcp";
+        let kid =
+            "did:webvh:QmXq4bS5uXbYvXqU8fJyZpWJ8xKfSPLqZ4oD7wWZ8bWbUP:gateway.example.com:vta-issuer:orders#key-0";
+        let jwks = json!({ "keys": [crate::jwt_bearer::ml_dsa::public_jwk(&public, kid)] });
+        let keys = std::sync::Arc::new(crate::jwt_bearer::JwksClient::new());
+        let config = McpResourceServerConfig {
+            resource: "https://gateway.example/mcp/".into(),
+            scopes: vec!["read".into()],
+        };
+        let profile = McpIssuerProfile { issuer: issuer.into() };
+        let claims = json!({
+            "iss": issuer, "sub": "did:example:user", "aud": config.resource, "client_id": "alpha",
+            "exp": chrono::Utc::now().timestamp() + 300, "iat": chrono::Utc::now().timestamp(),
+            "jti": uuid::Uuid::new_v4().to_string(), "scope": "read",
+        });
+        let header = |alg: &str| json!({ "alg": alg, "typ": "at+jwt", "kid": kid });
+        let bearer = |token: &str| {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(header::AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {token}")).unwrap());
+            headers
+        };
+
+        let token = sign(&seed, &header("ML-DSA-87"), &claims);
+        let headers = bearer(&token);
+        let identity = config
+            .verify_token(&headers, &profile, &jwks, keys.clone(), None)
+            .await
+            .expect("an ML-DSA-87 resource token verifies");
+        assert_eq!(identity.jwt_claims().unwrap()["sub"], "did:example:user");
+        let limits = crate::mcp::modern_http::HttpLimits::from(&crate::config::McpHttpConfig::default());
+        assert!(token.len() < 8 * 1024, "an ML-DSA-87 token is about 7 KB: {}", token.len());
+        assert!(
+            crate::mcp::modern_http::validate_header_budget(&headers, limits).is_ok(),
+            "the token fits the default {} byte MCP header budget",
+            limits.max_header_bytes
+        );
+
+        for refused in [
+            sign(&seed, &header("EdDSA"), &claims),
+            sign(&seed, &header("ML-DSA-65"), &claims),
+            sign(&seed, &header("none"), &claims),
+            sign(&forger, &header("ML-DSA-87"), &claims),
+        ] {
+            assert_eq!(
+                config
+                    .verify_token(&bearer(&refused), &profile, &jwks, keys.clone(), None)
                     .await,
                 Err(ResourceTokenError::Invalid)
             );

@@ -22,7 +22,7 @@ pub const ISSUER_ATTESTATION_LIFETIME_SECS: i64 = 300;
 /// Tolerated clock skew for `iat` in the future.
 const IAT_SKEW_SECS: i64 = 60;
 
-const SUPPORTED_ALGS: [&str; 2] = ["EdDSA", "ES256"];
+const SUPPORTED_ALGS: [&str; 3] = ["EdDSA", "ES256", crate::jwt_bearer::ml_dsa::ALG];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IssuerAttestationClaims {
@@ -649,5 +649,77 @@ mod tests {
         let result = verify_issuer_attestation_with_document("not.a.jwt.at.all", expected(), &a.document);
 
         assert!(matches!(result, Err(IssuerAttestationError::Malformed(_))), "{result:?}");
+    }
+
+    const GW_PQ: &str = "did:webvh:QmScid:gw-a.example";
+
+    fn ml_dsa_87_document(public: &[u8]) -> serde_json::Value {
+        let mut multicodec = crate::jwt_bearer::ml_dsa::MULTICODEC.to_vec();
+        multicodec.extend_from_slice(public);
+        serde_json::json!({
+            "id": GW_PQ,
+            "verificationMethod": [{
+                "id": format!("{GW_PQ}#key-0"), "type": "Multikey", "controller": GW_PQ,
+                "publicKeyMultibase": format!("z{}", bs58::encode(&multicodec).into_string()),
+            }]
+        })
+    }
+
+    fn ml_dsa_87_attestation(seed: &[u8; 32]) -> String {
+        crate::jwt_bearer::ml_dsa::test_key::sign(
+            seed,
+            &serde_json::json!({ "alg": "ML-DSA-87", "typ": ISSUER_ATTESTATION_TYP, "kid": format!("{GW_PQ}#key-0") }),
+            &serde_json::to_value(IssuerAttestationClaims::new(GW_PQ, CP_A, CP_B, NONCE)).unwrap(),
+        )
+    }
+
+    #[test]
+    fn an_ml_dsa_87_attestation_verifies_under_the_issuers_did_webvh() {
+        let (seed, public) = crate::jwt_bearer::ml_dsa::test_key::key(3);
+
+        let result = verify_issuer_attestation_with_document(
+            &ml_dsa_87_attestation(&seed),
+            expected(),
+            &ml_dsa_87_document(&public),
+        );
+
+        assert_eq!(result, Ok(GW_PQ.to_string()));
+    }
+
+    #[test]
+    fn an_ml_dsa_87_attestation_another_key_signed_is_rejected() {
+        let (_, public) = crate::jwt_bearer::ml_dsa::test_key::key(3);
+        let (forger, _) = crate::jwt_bearer::ml_dsa::test_key::key(4);
+
+        let result = verify_issuer_attestation_with_document(
+            &ml_dsa_87_attestation(&forger),
+            expected(),
+            &ml_dsa_87_document(&public),
+        );
+
+        assert_eq!(result, Err(IssuerAttestationError::InvalidSignature));
+    }
+
+    #[test]
+    fn an_eddsa_header_over_an_ml_dsa_87_key_is_rejected() {
+        let (_, public) = crate::jwt_bearer::ml_dsa::test_key::key(3);
+        let jwt = raw_jwt(
+            serde_json::json!({ "alg": "EdDSA", "typ": ISSUER_ATTESTATION_TYP }),
+            &IssuerAttestationClaims::new(GW_PQ, CP_A, CP_B, NONCE),
+        );
+
+        let result = verify_issuer_attestation_with_document(&jwt, expected(), &ml_dsa_87_document(&public));
+
+        assert_eq!(result, Err(IssuerAttestationError::InvalidSignature));
+    }
+
+    #[test]
+    fn an_ml_dsa_87_header_over_an_ed25519_key_is_rejected() {
+        let a = issuer(GW_A);
+        let jwt = raw_jwt(serde_json::json!({ "alg": "ML-DSA-87", "typ": ISSUER_ATTESTATION_TYP }), &claims_for(&a));
+
+        let result = verify_issuer_attestation_with_document(&jwt, expected(), &a.document);
+
+        assert_eq!(result, Err(IssuerAttestationError::InvalidSignature));
     }
 }

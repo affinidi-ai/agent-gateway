@@ -245,6 +245,8 @@ pub struct SurfaceWorld {
     /// Client certificates the scenario stored through the admin API, by scenario name: the
     /// stored certificate id.
     pub client_certificates: HashMap<String, String>,
+    /// Every certificate answer of the admin API in the scenario, with the method that got it.
+    pub certificate_answers: Vec<(String, serde_json::Value)>,
     /// Certificates the scenario generated, with their keys, by scenario name.
     pub tls_certificates: HashMap<String, MockTls>,
     /// The certificate the managed agent serves https with, when it does.
@@ -366,6 +368,7 @@ impl SurfaceWorld {
             sign_in_event: None,
             sign_in_record: None,
             client_certificates: HashMap::new(),
+            certificate_answers: Vec::new(),
             tls_certificates: HashMap::new(),
             managed_agent_tls: None,
             presented_identity_extensions: HashMap::new(),

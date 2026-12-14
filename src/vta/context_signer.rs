@@ -153,4 +153,50 @@ mod tests {
                 .is_err()
         );
     }
+
+    /// An ML-DSA-87 context signs the issuer attestation as its `did:webvh`, and
+    /// a peer that resolves that DID accepts it.
+    #[tokio::test]
+    async fn an_ml_dsa_87_context_signs_an_attestation_a_peer_accepts() {
+        use crate::gateways::issuer_attestation::{
+            ExpectedAttestation, ISSUER_ATTESTATION_TYP, IssuerAttestationClaims,
+            verify_issuer_attestation_with_document,
+        };
+        use crate::vta::context_identity::mock::MockMlDsa87ContextVta;
+
+        let vta = MockMlDsa87ContextVta::with_did("gw", "gw-issuer-mldsa87").await;
+        let url = vta.spawn().await;
+        let control = ControlKey::ml_dsa_87_from_seeds([5u8; 32], [6u8; 32]);
+        let signer = VtaContextSigner::new(vta.client(&url, control), "gw".to_string());
+        let issuer_did = signer
+            .issuer_did()
+            .await
+            .expect("the context's DID");
+        assert_eq!(issuer_did, vta.did());
+
+        let claims = IssuerAttestationClaims::new(issuer_did.clone(), "did:peer:cp", "did:web:peer.example", "n-1");
+        let jws = signer
+            .sign_typ(&serde_json::to_value(&claims).unwrap(), ISSUER_ATTESTATION_TYP)
+            .await
+            .expect("signed as the context");
+        let document = json!({
+            "id": issuer_did,
+            "verificationMethod": [{
+                "id": vta.verification_method(), "type": "Multikey", "controller": vta.did(),
+                "publicKeyMultibase": vta.public_key(),
+            }],
+        });
+
+        let verified = verify_issuer_attestation_with_document(
+            &jws,
+            ExpectedAttestation {
+                sub: "did:peer:cp",
+                aud: "did:web:peer.example",
+                nonce: "n-1",
+            },
+            &document,
+        );
+
+        assert_eq!(verified, Ok(vta.did()));
+    }
 }

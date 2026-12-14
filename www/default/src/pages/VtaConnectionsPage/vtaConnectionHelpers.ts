@@ -1,4 +1,10 @@
-import type { PairingRecord, PairingState, VtaConnection, VtaTransport } from './types';
+import type {
+  ControlKeyAlgorithm,
+  PairingRecord,
+  PairingState,
+  VtaConnection,
+  VtaTransport,
+} from './types';
 
 /** Visual treatment for a pairing state. */
 export interface PairingPresentation {
@@ -63,6 +69,11 @@ export function canVerify(connection: VtaConnection): boolean {
   return connection.id !== BOOTSTRAP_CONNECTION_ID;
 }
 
+/** Whether the connection signs in to its trust agent as a `did:webvh`, rather than a `did:key`. */
+export function hasWebvhIdentity(connection: VtaConnection): boolean {
+  return (connection.control_did ?? '').startsWith('did:webvh:');
+}
+
 /**
  * Whether the control key can be rotated from here: a connection the operator
  * added whose control identity is a `did:webvh`, which keeps its identifier when
@@ -73,8 +84,22 @@ export function canRotateControlKey(connection: VtaConnection): boolean {
     connection.id !== BOOTSTRAP_CONNECTION_ID &&
     connection.enabled &&
     connection.pairing.state === 'connected' &&
-    (connection.control_did ?? '').startsWith('did:webvh:') &&
+    hasWebvhIdentity(connection) &&
     !connection.control_key_state?.rotation
+  );
+}
+
+/**
+ * Whether to offer rotating a control key to ML-DSA-87: the gateway says the
+ * rotation can be attempted now and reports a key that is not ML-DSA-87.
+ */
+export function offersPqcRotation(
+  key: { pqc_rotation_available?: boolean; control_key_algorithm?: ControlKeyAlgorithm } | undefined
+): boolean {
+  return (
+    key?.pqc_rotation_available === true &&
+    key.control_key_algorithm !== undefined &&
+    key.control_key_algorithm !== 'mldsa87'
   );
 }
 

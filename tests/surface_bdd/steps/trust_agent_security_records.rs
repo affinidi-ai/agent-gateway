@@ -84,7 +84,7 @@ async fn tenant_token_was_refused_revoking_connection(
 }
 
 /// Waits for a VP Audit Log record of `category` that `matches`, and returns it.
-async fn security_record(
+pub(crate) async fn security_record(
     world: &mut SurfaceWorld,
     category: &str,
     matches: impl Fn(&Value) -> bool,

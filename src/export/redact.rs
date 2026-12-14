@@ -52,6 +52,7 @@ const SECRET_KEYS: &[&str] = &[
     "api_key_secret_id",
     "auth_header",
     "password",
+    "prometheus_auth_password_hash",
     "private_key",
     "private_key_pem",
     "oob_message",
@@ -243,6 +244,22 @@ pub fn redact_text(content: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_prometheus_password_hash_is_redacted_from_settings() {
+        let hash = bcrypt::hash("scrape-password", 4).expect("hashes");
+        let mut val = serde_json::json!({
+            "prometheus_auth_enabled": true,
+            "prometheus_auth_password_hash": hash,
+            "refresh_interval_seconds": 5
+        });
+
+        redact_json(&mut val);
+
+        assert_eq!(val["prometheus_auth_password_hash"], "[REDACTED-SECRET]");
+        assert_eq!(val["prometheus_auth_enabled"], true);
+        assert_eq!(val["refresh_interval_seconds"], 5);
+    }
     use serde_json::json;
 
     #[test]

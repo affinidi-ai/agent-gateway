@@ -4505,6 +4505,7 @@ mod tests {
         let signing_key = crate::identity::test_helpers::test_signing_key();
 
         let config = Arc::new(RwLock::new(VCIssuerConfig {
+            ml_dsa_87_key: None,
             storage_path: "".into(),
             proxy_did: "did:web:gateway.example.com".to_string(),
             signing_key,

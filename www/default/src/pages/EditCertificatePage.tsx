@@ -16,7 +16,6 @@ interface Certificate {
   name: string;
   description?: string;
   certificate_pem: string;
-  private_key_pem?: string;
   active: boolean;
   kind?: CertificateKind;
   expires_at?: string;
@@ -41,7 +40,6 @@ const EditCertificatePage: React.FC = () => {
     name: '',
     description: '',
     certificate_data: '',
-    private_key_pem: '',
     active: true,
     kind: 'server_leaf' as CertificateKind,
     expires_at: '',
@@ -107,7 +105,6 @@ const EditCertificatePage: React.FC = () => {
         name: cert.name,
         description: cert.description || '',
         certificate_data: cert.certificate_pem,
-        private_key_pem: cert.private_key_pem || '',
         active: cert.active,
         kind: cert.kind ?? 'server_leaf',
         expires_at: cert.expires_at ? cert.expires_at.split('T')[0] : '', // Format for date input
@@ -148,7 +145,6 @@ const EditCertificatePage: React.FC = () => {
         name: formData.name,
         description: formData.description || undefined,
         certificate_pem: formData.certificate_data,
-        private_key_pem: formData.private_key_pem || undefined,
         active: formData.active,
         kind: formData.kind,
         expires_at: formData.expires_at || undefined,

@@ -44,6 +44,18 @@ async fn trust_agent_that_knows_a_webvh_gateway(world: &mut SurfaceWorld) {
     trust_agent(world, Behaviour::Accepting, "did_webvh").await;
 }
 
+#[given("the gateway is set to mint ML-DSA-87 control keys")]
+async fn gateway_mints_ml_dsa_87_control_keys(world: &mut SurfaceWorld) {
+    world
+        .surface_config
+        .control_key_algorithm = Some("mldsa87");
+}
+
+#[given("the trust agent does not take a new key inside the gateway's did:webvh")]
+async fn trust_agent_does_not_take_a_new_key(world: &mut SurfaceWorld) {
+    agent(world).refuse_fragment("key-2");
+}
+
 #[given(expr = "the gateway is set to rotate its control key every {int} days")]
 async fn gateway_rotates_every_days(
     world: &mut SurfaceWorld,
@@ -77,6 +89,23 @@ async fn operator_lists_trust_agent_connections(world: &mut SurfaceWorld) {
 #[when("the operator rotates the control key")]
 async fn operator_rotates_the_control_key(world: &mut SurfaceWorld) {
     let response = send(world, Method::POST, "/v1/vta/control-key/rotate", None).await;
+    world.admin_response = Some(response);
+}
+
+#[when("the operator rotates the control key to ML-DSA-87")]
+async fn operator_rotates_the_control_key_to_ml_dsa_87(world: &mut SurfaceWorld) {
+    let body = serde_json::json!({ "algorithm": "mldsa87" });
+    let response = send(world, Method::POST, "/v1/vta/control-key/rotate", Some(&body)).await;
+    world.admin_response = Some(response);
+}
+
+#[when(expr = "the operator rotates the control key to algorithm {string}")]
+async fn operator_rotates_the_control_key_to_algorithm(
+    world: &mut SurfaceWorld,
+    algorithm: String,
+) {
+    let body = serde_json::json!({ "algorithm": algorithm });
+    let response = send(world, Method::POST, "/v1/vta/control-key/rotate", Some(&body)).await;
     world.admin_response = Some(response);
 }
 
@@ -156,6 +185,28 @@ async fn trust_agent_refused_no_sign_in(world: &mut SurfaceWorld) {
     assert_eq!(agent(world).refused_sign_ins(), 0, "the gateway signed in as a key that no longer holds the entry");
 }
 
+#[then("the status offers a rotation to ML-DSA-87")]
+async fn status_offers_a_rotation_to_ml_dsa_87(world: &mut SurfaceWorld) {
+    assert_eq!(status(world)["control_key"]["pqc_rotation_available"], true, "{}", status(world));
+}
+
+#[then("the trust agent was asked to move nothing")]
+async fn trust_agent_was_asked_to_move_nothing(world: &mut SurfaceWorld) {
+    assert!(
+        agent(world)
+            .swaps()
+            .is_empty(),
+        "{:?}",
+        agent(world).swaps()
+    );
+}
+
+#[then("the status does not offer a rotation to ML-DSA-87")]
+async fn status_does_not_offer_a_rotation_to_ml_dsa_87(world: &mut SurfaceWorld) {
+    let response = send(world, Method::GET, "/v1/vta/status", None).await;
+    assert_eq!(response.body["control_key"]["pqc_rotation_available"], false, "{}", response.body);
+}
+
 #[then("the status shows the control key was rotated just now")]
 async fn status_shows_rotated_just_now(world: &mut SurfaceWorld) {
     let control_key = &status(world)["control_key"];
@@ -165,6 +216,15 @@ async fn status_shows_rotated_just_now(world: &mut SurfaceWorld) {
     let rotated = chrono::DateTime::parse_from_rfc3339(rotated).expect("an RFC 3339 time");
     let age = chrono::Utc::now().signed_duration_since(rotated);
     assert!(age < chrono::Duration::minutes(1) && age > chrono::Duration::minutes(-1), "{age}");
+}
+
+#[then(expr = "the status names the control key's algorithm as {string}")]
+async fn status_names_control_key_algorithm(
+    world: &mut SurfaceWorld,
+    algorithm: String,
+) {
+    let control_key = &status(world)["control_key"];
+    assert_eq!(control_key["control_key_algorithm"], algorithm.as_str(), "{control_key}");
 }
 
 #[then(expr = "the next rotation is due in {int} days")]
@@ -213,4 +273,209 @@ async fn rotation_is_told_to_wait(world: &mut SurfaceWorld) {
         .parse()
         .expect("seconds");
     assert!((1..=600).contains(&wait), "{wait}");
+}
+
+/// The `(fragment, publicKeyMultibase)` of every key the gateway's published
+/// `[vta]` auth DID declares for authentication now.
+async fn published_keys(world: &SurfaceWorld) -> Vec<(String, String)> {
+    let port = world
+        .infra
+        .as_ref()
+        .expect("the gateway is running")
+        .gateway_port;
+    let log = reqwest::get(format!("http://127.0.0.1:{port}/vta-auth/did.jsonl"))
+        .await
+        .expect("the log is served")
+        .text()
+        .await
+        .expect("a log");
+    let last: serde_json::Value = serde_json::from_str(
+        log.lines()
+            .rfind(|l| !l.trim().is_empty())
+            .expect("an entry"),
+    )
+    .expect("an entry");
+    let authenticating: Vec<&str> = last["state"]["authentication"]
+        .as_array()
+        .expect("authentication")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    last["state"]["verificationMethod"]
+        .as_array()
+        .expect("verificationMethod")
+        .iter()
+        .filter(|m| {
+            m["id"]
+                .as_str()
+                .is_some_and(|id| authenticating.contains(&id))
+        })
+        .map(|m| {
+            (
+                m["id"]
+                    .as_str()
+                    .and_then(|id| id.rsplit('#').next())
+                    .unwrap_or_default()
+                    .to_string(),
+                m["publicKeyMultibase"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            )
+        })
+        .collect()
+}
+
+fn is_ml_dsa_87(multibase: &str) -> bool {
+    use affinidi_secrets_resolver::multicodec::{ML_DSA_87_PUB, MultiEncoded};
+    multibase::decode(multibase)
+        .ok()
+        .and_then(|(_, bytes)| {
+            MultiEncoded::new(&bytes)
+                .ok()
+                .map(|key| key.codec() == ML_DSA_87_PUB)
+        })
+        .unwrap_or(false)
+}
+
+/// The `did.jsonl` under a `vta_auth` folder somewhere below `dir`.
+fn published_log_path(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    for entry in std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+    {
+        let path = entry.path();
+        if path.ends_with("vta_auth/did.jsonl") {
+            return Some(path);
+        }
+        if path.is_dir()
+            && let Some(found) = published_log_path(&path)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+#[given("the gateway's published did:webvh log is nearly full")]
+async fn published_log_is_nearly_full(world: &mut SurfaceWorld) {
+    crate::steps::when::ensure_gateway_running(world).await;
+    let base = world
+        .infra
+        .as_ref()
+        .expect("the gateway is running")
+        ._temp_dir
+        .path()
+        .to_path_buf();
+    let path = published_log_path(&base).expect("the gateway publishes a did:webvh log");
+    let len = std::fs::metadata(&path)
+        .expect("the log")
+        .len() as usize;
+    let mut log = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .expect("open the log");
+    std::io::Write::write_all(
+        &mut log,
+        "\n".repeat(200_000usize.saturating_sub(len))
+            .as_bytes(),
+    )
+    .expect("pad the log");
+}
+
+#[then("the gateway's did:webvh still declares only its first key")]
+async fn declares_only_its_first_key(world: &mut SurfaceWorld) {
+    let keys = published_keys(world).await;
+    assert_eq!(
+        keys.iter()
+            .map(|(f, _)| f.as_str())
+            .collect::<Vec<_>>(),
+        ["key-1"]
+    );
+}
+
+#[then("the rotation says the did:webvh log is nearly full")]
+async fn rotation_says_log_nearly_full(world: &mut SurfaceWorld) {
+    let body = rotation(world);
+    assert!(
+        body.to_string()
+            .contains("log nearly full"),
+        "{body}"
+    );
+}
+
+#[then("the gateway keeps its did:webvh")]
+async fn keeps_its_did_webvh(world: &mut SurfaceWorld) {
+    let body = rotation(world);
+    let did = body["control_did"]
+        .as_str()
+        .expect("the control DID");
+    assert!(did.starts_with("did:webvh:"), "{body}");
+    assert_eq!(body["previous_control_did"], did, "{body}");
+    let agent = agent(world);
+    assert_eq!(
+        agent
+            .gateway_entry()
+            .as_deref(),
+        Some(did)
+    );
+    assert!(agent.swaps().is_empty(), "the access entry did not move");
+}
+
+#[then("the gateway's did:webvh declares only a new ML-DSA-87 key, which the trust agent took")]
+async fn declares_only_a_new_ml_dsa_87_key(world: &mut SurfaceWorld) {
+    let keys = published_keys(world).await;
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    assert_eq!(keys[0].0, "key-2", "{keys:?}");
+    assert!(is_ml_dsa_87(&keys[0].1), "{keys:?}");
+    assert_eq!(
+        agent(world)
+            .signed_in_as()
+            .last()
+            .map(String::as_str),
+        Some("key-2")
+    );
+}
+
+#[then("the gateway's did:webvh still declares only its first key, and the trust agent took no other")]
+async fn still_declares_only_its_first_key(world: &mut SurfaceWorld) {
+    let keys = published_keys(world).await;
+    assert_eq!(
+        keys.iter()
+            .map(|(f, _)| f.as_str())
+            .collect::<Vec<_>>(),
+        ["key-1"]
+    );
+    let status = send(world, Method::GET, "/v1/vta/status", None).await;
+    let did = status.body["control_key"]["control_did"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a control DID in {}", status.body))
+        .to_string();
+    let agent = agent(world);
+    assert_eq!(
+        agent
+            .gateway_entry()
+            .as_deref()
+            .unwrap_or(did.as_str()),
+        did
+    );
+    assert!(agent.refused_sign_ins() > 0, "the new key was tried");
+    assert!(
+        !agent
+            .signed_in_as()
+            .contains(&"key-2".to_string())
+    );
+}
+
+#[then(expr = "the VP Audit Log records the control key rotated from {string} to {string}")]
+async fn audit_log_records_the_rotation_algorithms(
+    world: &mut SurfaceWorld,
+    previous: String,
+    current: String,
+) {
+    crate::steps::trust_agent_security_records::security_record(world, "trust_agent_control_key_rotated", |rotated| {
+        rotated["previous_control_key_algorithm"] == previous.as_str()
+            && rotated["control_key_algorithm"] == current.as_str()
+    })
+    .await;
 }

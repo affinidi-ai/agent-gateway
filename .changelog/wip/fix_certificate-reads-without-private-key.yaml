@@ -1,0 +1,22 @@
+branch: fix/certificate-reads-without-private-key
+changes:
+  added:
+    - timestamp: '2026-12-13T01:45:00Z'
+      title: Say in certificate API answers whether a private key is stored
+      description: >-
+        Reading, creating or updating a certificate now answers has_private_key, true when a
+        non-blank private key is stored. Answers no longer carry the key itself, so this is how
+        an operator sees whether a client certificate can be presented to a managed agent.
+  changed: []
+  fixed: []
+  removed: []
+  security:
+    - timestamp: '2026-12-12T15:00:00Z'
+      title: Keep certificate private keys out of certificate API answers
+      description: >-
+        Reading, creating or updating a certificate returned its private key, so any caller
+        allowed to read certificates, a tenant token reading an appliance-wide certificate
+        included, received the key. The private key is now write-only: it is accepted on create
+        and update and kept for the gateway's own use, but no certificate answer carries it.
+        Saving a certificate from the dashboard keeps its stored key.
+  breaking: []

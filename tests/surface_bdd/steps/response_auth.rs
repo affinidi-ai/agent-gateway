@@ -108,7 +108,36 @@ async fn store_certificate(
     world
         .client_certificates
         .insert(name.to_string(), id.clone());
+    world
+        .certificate_answers
+        .push(("POST".to_string(), response.body));
     id
+}
+
+/// Sends `body` to the stored certificate `name` through the admin API, expects 200 and keeps the
+/// answer among the scenario's certificate answers.
+async fn certificate_request(
+    world: &mut SurfaceWorld,
+    method: reqwest::Method,
+    name: &str,
+    body: Option<&Value>,
+) {
+    let id = world
+        .client_certificates
+        .get(name)
+        .unwrap_or_else(|| panic!("certificate {name:?} must have been stored"))
+        .clone();
+    let response = world
+        .admin_client
+        .as_ref()
+        .expect("admin client must exist")
+        .send_recorded_json(method.clone(), &format!("/api/v1/certificates/{id}"), body)
+        .await
+        .unwrap_or_else(|error| panic!("{method} certificate {name:?} through the admin API: {error}"));
+    assert_eq!(response.status, 200, "{method} certificate {name:?}: {}", response.body);
+    world
+        .certificate_answers
+        .push((method.to_string(), response.body));
 }
 
 /// Saves `response_auth` as the stored surface's `target.response_auth` through the admin API.
@@ -213,4 +242,64 @@ async fn no_managed_agent_identity_is_issued(world: &mut SurfaceWorld) {
         .await
         .unwrap_or_else(|error| panic!("reading the Identities dashboard: {error:#}"));
     assert!(managed.is_empty(), "expected no Managed Agent identity, observed: {managed:?}");
+}
+
+#[given(expr = "the operator has read certificate {string}")]
+async fn operator_has_read_certificate(
+    world: &mut SurfaceWorld,
+    name: String,
+) {
+    certificate_request(world, reqwest::Method::GET, &name, None).await;
+}
+
+#[given(expr = "the operator has renamed certificate {string} without sending its key")]
+async fn operator_has_renamed_certificate_without_its_key(
+    world: &mut SurfaceWorld,
+    name: String,
+) {
+    let rename = json!({ "name": format!("{name} renamed") });
+    certificate_request(world, reqwest::Method::PUT, &name, Some(&rename)).await;
+}
+
+#[then("no certificate answer carried a private key")]
+fn no_certificate_answer_carried_a_private_key(world: &mut SurfaceWorld) {
+    let mut methods: Vec<&str> = world
+        .certificate_answers
+        .iter()
+        .map(|(method, _)| method.as_str())
+        .collect();
+    methods.sort_unstable();
+    methods.dedup();
+    assert_eq!(methods, ["GET", "POST", "PUT"], "the scenario reads create, read and update answers");
+    for (method, answer) in &world.certificate_answers {
+        assert!(
+            answer
+                .get("private_key_pem")
+                .is_none(),
+            "the {method} answer carries a private key: {answer}"
+        );
+        assert!(
+            !answer
+                .to_string()
+                .contains("PRIVATE KEY"),
+            "the {method} answer carries key material: {answer}"
+        );
+    }
+}
+
+#[then(expr = "every answer for certificate {string} says a private key is stored")]
+fn every_answer_for_certificate_says_a_key_is_stored(
+    world: &mut SurfaceWorld,
+    name: String,
+) {
+    let id = &world.client_certificates[&name];
+    let answers: Vec<&(String, Value)> = world
+        .certificate_answers
+        .iter()
+        .filter(|(_, answer)| answer["id"] == id.as_str())
+        .collect();
+    assert!(!answers.is_empty(), "no answer for certificate {name:?}");
+    for (method, answer) in answers {
+        assert_eq!(answer["has_private_key"], true, "the {method} answer for {name:?}: {answer}");
+    }
 }
