@@ -13,7 +13,8 @@ import {
   showUndoToast,
 } from '../../utils/toaster';
 import { DraftOwnerProvider } from '../../context/DraftOwnerContext';
-import { listDrafts, type SurfaceDraft } from '../../utils/surfaceDrafts';
+import { listDrafts, writeDraft, type SurfaceDraft } from '../../utils/surfaceDrafts';
+import { runNavGuard } from '../../utils/navGuard';
 
 jest.mock('../../utils/toaster', () => ({
   ...jest.requireActual('../../utils/toaster'),
@@ -109,6 +110,10 @@ function MockSurfaceFormShell(props: any) {
       </button>
       <button onClick={() => props.setJsonOverride('{ "name": ')}>Type unfinished config</button>
       <output data-testid="config-text">{props.jsonOverride ?? ''}</output>
+      <output data-testid="config-error">{props.jsonError ?? ''}</output>
+      <output data-testid="node-types">
+        {props.builder.state.nodes.map((n: any) => n.type).join(',')}
+      </output>
       <output data-testid="access-point-notice">{props.accessPointNotice ?? ''}</output>
       {props.editorHeader}
       {props.manageActions}
@@ -486,6 +491,7 @@ describe('AddSurfacePage drafts', () => {
               }
             />
             <Route path="/surfaces" element={<output data-testid="surfaces-list" />} />
+            <Route path="/secrets" element={<output data-testid="secrets-page" />} />
           </Routes>
         </MemoryRouter>
       </DraftOwnerProvider>
@@ -662,6 +668,83 @@ describe('AddSurfacePage drafts', () => {
     renderDraftPage(`/surfaces/new?draft=${draft.surfaceId}`);
 
     await waitFor(() => expect(screen.getByTestId('config-text')).toHaveTextContent('{ "name":'));
+    // The reason it does not apply comes back with it, so Save stays blocked.
+    expect(screen.getByTestId('config-error')).not.toBeEmptyDOMElement();
+  });
+
+  it('restores a draft whose Transit Points share a listen path, for the operator to correct', async () => {
+    const id = '11111111-1111-4111-8111-111111111111';
+    const point = (alias: string) => ({
+      id: `tp-${alias}`,
+      alias,
+      protocol: 'a2a',
+      target_endpoint: `https://${alias}.example`,
+      listen_address: 'https://gw.example',
+      listen_path: '/out/same',
+    });
+    writeDraft('user-1', {
+      surfaceId: id,
+      name: 'clash',
+      snapshot: JSON.stringify({
+        payload: {
+          access_point: {
+            listen_address: 'https://gw.example',
+            route: '/agents/a',
+            protocol: 'a2a',
+          },
+          target: { endpoint: 'https://agent.example' },
+          transit: { points: [point('crm'), point('erp')] },
+        },
+        customName: 'clash',
+      }),
+      savedFingerprint: null,
+      changeCount: 0,
+      keptAt: '2026-12-14T09:00:00.000Z',
+    });
+
+    renderDraftPage(`/surfaces/new?draft=${id}`);
+
+    await waitFor(() =>
+      expect(
+        screen.getByTestId('node-types').textContent?.match(/transit-point-a2a/g)
+      ).toHaveLength(2)
+    );
+    expect(screen.getByTestId('name')).toHaveTextContent(/^clash$/);
+  });
+
+  it('asks before a sidebar link when the browser refuses the draft, and goes there on Discard', async () => {
+    jest.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('QuotaExceededError');
+    });
+    renderDraftPage();
+    await routeSeeded();
+    editDescription();
+    await waitFor(() => expect(isDirty()).toBe(true));
+    const link = document.createElement('a');
+    document.body.appendChild(link);
+
+    let allowed = true;
+    act(() => {
+      allowed = runNavGuard({ to: '/secrets', anchor: link });
+    });
+
+    expect(allowed).toBe(false);
+    expect(await screen.findByTestId('add-surface-discard-confirm-confirm')).toHaveTextContent(
+      /^Discard changes$/
+    );
+    fireEvent.click(screen.getByTestId('add-surface-discard-confirm-confirm'));
+    expect(await screen.findByTestId('secrets-page')).toBeInTheDocument();
+    link.remove();
+  });
+
+  it('follows a sidebar link without a question while the draft is kept', async () => {
+    renderDraftPage();
+    await routeSeeded();
+    editDescription();
+    await waitFor(() => expect(listDrafts('user-1')).toHaveLength(1));
+
+    expect(runNavGuard({ to: '/secrets', anchor: document.body })).toBe(true);
+    expect(screen.queryByTestId('add-surface-discard-confirm')).toBeNull();
   });
 
   it('starts a new surface, with the picker, from the draft address of another user', async () => {

@@ -17,7 +17,8 @@ import { useSaveShortcut } from '../components/surface-builder/hooks/useSaveShor
 import { useSurfaceDraft } from '../components/surface-builder/hooks/useSurfaceDraft';
 import { useDraftOwner } from '../context/DraftOwnerContext';
 import { configTextOf, readDraft, withConfigText } from '../utils/surfaceDrafts';
-import { hasPendingTargetAuth } from '../components/surface-builder/elements/targetAuthPending';
+import { hasPendingCredential } from '../components/surface-builder/elements/pendingCredential';
+import { applyConfigText } from '../components/surface-builder/configText';
 import { withoutNodePositions } from '../utils/surfaceDirtySignature';
 import SurfaceFormShell, {
   type SurfaceFormView,
@@ -153,6 +154,8 @@ const AddSurfacePage: React.FC = () => {
 
   const [saving, setSaving] = useState(false);
   const [discardAnchor, setDiscardAnchor] = useState<HTMLElement | null>(null);
+  // Where Discard changes leaves for: the list, or the sidebar link that asked first.
+  const [discardLeaveTo, setDiscardLeaveTo] = useState('/surfaces');
   const [error, setError] = useState<string | null>(null);
   const [hasAttemptedSave, setHasAttemptedSave] = useState(false);
   const surfacePolicyLoadState = useSurfacePolicyDefinitions();
@@ -270,9 +273,11 @@ const AddSurfacePage: React.FC = () => {
    * kept again while the page navigates away.
    */
   const leavingRef = useRef(false);
-  // Set from `useSurfaceDraft` and after `applyJsonPayloadToCanvas`, both declared further down.
+  // Set from `useSurfaceDraft`, `applyJsonPayloadToCanvas` and `putPayloadOnCanvas`, declared
+  // further down.
   const deleteDraftRef = useRef<() => void>(() => {});
   const applyPayloadRef = useRef<(payload: unknown) => string | null>(() => null);
+  const restorePayloadRef = useRef<(payload: unknown) => string | null>(() => null);
   const builder = useSurfaceBuilder<CreateBuilderState>(
     {
       nodes: [
@@ -604,7 +609,7 @@ const AddSurfacePage: React.FC = () => {
     hasChanges,
     capture: () =>
       withConfigText(JSON.stringify({ payload: buildSurfacePayload(), customName }), jsonOverride),
-    holdBack: hasPendingTargetAuth(builder.state.nodes),
+    holdBack: hasPendingCredential(builder.state.nodes),
     restore: snapshot => {
       try {
         const kept = JSON.parse(snapshot) as {
@@ -614,9 +619,12 @@ const AddSurfacePage: React.FC = () => {
         if (!kept.payload || typeof kept.payload !== 'object') return;
         // The name is put back as typed, or left to follow the protocol when it was generated.
         const { name: _name, ...payload } = kept.payload;
-        applyPayloadRef.current(payload);
+        restorePayloadRef.current(payload);
         setName(typeof kept.customName === 'string' ? kept.customName : null);
-        setJsonOverride(configTextOf(snapshot));
+        const text = configTextOf(snapshot);
+        const textError = text === null ? null : applyConfigText(text, applyPayloadRef.current);
+        setJsonOverride(textError === null ? null : text);
+        setJsonError(textError);
       } catch {
         // Not a snapshot this page wrote: the surface starts as new.
       }
@@ -627,15 +635,21 @@ const AddSurfacePage: React.FC = () => {
         setSearchParams({ draft: surfaceId }, { replace: true });
       }
     },
+    onLeaveUnkept: (to, anchor) => askDiscard(anchor, to),
   });
   deleteDraftRef.current = draft.deleteDraft;
+
+  const askDiscard = (anchor: HTMLElement, leaveTo = '/surfaces') => {
+    setDiscardLeaveTo(leaveTo);
+    setDiscardAnchor(prev => (prev === anchor ? null : anchor));
+  };
 
   // A surface never saved has no saved version to return to: its draft is deleted.
   const handleDiscardDraft = () => {
     setDiscardAnchor(null);
     leavingRef.current = true;
     draft.deleteDraft();
-    navigate('/surfaces');
+    navigate(discardLeaveTo);
   };
 
   useSaveShortcut(() => {
@@ -657,22 +671,11 @@ const AddSurfacePage: React.FC = () => {
   );
 
   /**
-   * Live-apply a user-pasted/edited AgentSurface payload from the
-   * Config tab to the wizard canvas. Returns `null` on success or an
-   * error string surfaced inline by the editor.
-   *
-   * Mirrors SurfaceDetailPage's helper but uses the wizard's flat
-   * (variant-less) state: rebuild nodes via `nodesFromSurface` then
-   * replace canvas state and meta in one shot.
+   * Puts a payload on the canvas as it is. A restored draft comes this way, without the Config
+   * import checks, so a draft whose listeners clash comes back for the operator to correct.
    */
-  const applyJsonPayloadToCanvas = useCallback(
+  const putPayloadOnCanvas = useCallback(
     (payload: any): string | null => {
-      if (!payload || typeof payload !== 'object') return 'Payload must be a JSON object';
-      if (!payload.access_point || typeof payload.access_point !== 'object') {
-        return 'Payload is missing an access_point';
-      }
-      const dupErr = findDuplicateListenerRoutes(payload);
-      if (dupErr) return dupErr;
       try {
         const hydration = hydrateSurfaceCanvas(payload as AgentSurface);
         const rebuilt = hydration.nodes;
@@ -723,6 +726,29 @@ const AddSurfacePage: React.FC = () => {
       return null;
     },
     [builder, setTypedName]
+  );
+  restorePayloadRef.current = putPayloadOnCanvas;
+
+  /**
+   * Live-apply a user-pasted/edited AgentSurface payload from the
+   * Config tab to the wizard canvas. Returns `null` on success or an
+   * error string surfaced inline by the editor.
+   *
+   * Mirrors SurfaceDetailPage's helper but uses the wizard's flat
+   * (variant-less) state: rebuild nodes via `nodesFromSurface` then
+   * replace canvas state and meta in one shot.
+   */
+  const applyJsonPayloadToCanvas = useCallback(
+    (payload: any): string | null => {
+      if (!payload || typeof payload !== 'object') return 'Payload must be a JSON object';
+      if (!payload.access_point || typeof payload.access_point !== 'object') {
+        return 'Payload is missing an access_point';
+      }
+      const dupErr = findDuplicateListenerRoutes(payload);
+      if (dupErr) return dupErr;
+      return putPayloadOnCanvas(payload);
+    },
+    [putPayloadOnCanvas]
   );
   applyPayloadRef.current = applyJsonPayloadToCanvas;
 
@@ -976,11 +1002,7 @@ const AddSurfacePage: React.FC = () => {
             changeCount={0}
             kept={draft.hasDraft && draft.kept}
             busy={saving}
-            onDiscard={
-              draft.hasDraft
-                ? anchor => setDiscardAnchor(prev => (prev === anchor ? null : anchor))
-                : undefined
-            }
+            onDiscard={draft.hasDraft ? anchor => askDiscard(anchor) : undefined}
             save={{
               testId: 'add-surface-create-button',
               onClick: handleCreate,
@@ -999,7 +1021,7 @@ const AddSurfacePage: React.FC = () => {
               onClick={e => {
                 // While this browser keeps none of the changes, Back asks the Discard question.
                 if (draft.kept || !hasChanges()) navigate('/surfaces');
-                else setDiscardAnchor(e.currentTarget);
+                else askDiscard(e.currentTarget);
               }}
               disabled={saving}
               title="Back to surfaces"

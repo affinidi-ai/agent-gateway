@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AgentSurface } from '../../../api';
+import { setNavGuard } from '../../../utils/navGuard';
 import {
   deleteDraft as removeStoredDraft,
   readDraft,
@@ -40,6 +41,11 @@ export interface UseSurfaceDraftOptions {
   changeCount?: number;
   /** Called after each change is kept. */
   onKept?: () => void;
+  /**
+   * Called instead of following a sidebar link while the changes are not kept, so the page can
+   * ask before leaving: `to` is where the link goes, `anchor` the link clicked.
+   */
+  onLeaveUnkept?: (to: string, anchor: HTMLElement) => void;
 }
 
 export interface UseSurfaceDraftResult {
@@ -69,8 +75,8 @@ export interface UseSurfaceDraftResult {
  * draft, which then keeps every change until the surface is created or the draft is discarded,
  * even when the changes are undone.
  *
- * When the browser refuses the draft, or while `holdBack` is set, `kept` is false and closing the
- * tab asks first, as the changes are kept nowhere else.
+ * When the browser refuses the draft, or while `holdBack` is set, `kept` is false: closing the tab
+ * asks first, and a sidebar link goes to `onLeaveUnkept`, as the changes are kept nowhere else.
  */
 export function useSurfaceDraft(options: UseSurfaceDraftOptions): UseSurfaceDraftResult {
   const { owner, surfaceId, saved, loading, busy, signature } = options;
@@ -184,7 +190,8 @@ export function useSurfaceDraft(options: UseSurfaceDraftOptions): UseSurfaceDraf
 
   const kept = owner !== null && !writeFailed && !holdBack;
 
-  // Changes kept nowhere: closing the tab asks first, as before drafts.
+  // Changes kept nowhere: closing the tab asks first, as before drafts, and a sidebar link asks
+  // the page.
   useEffect(() => {
     if (kept) return;
     const handler = (event: BeforeUnloadEvent) => {
@@ -193,7 +200,16 @@ export function useSurfaceDraft(options: UseSurfaceDraftOptions): UseSurfaceDraf
       event.returnValue = '';
     };
     window.addEventListener('beforeunload', handler);
-    return () => window.removeEventListener('beforeunload', handler);
+    setNavGuard(({ to, anchor }) => {
+      const { hasChanges, onLeaveUnkept } = latest.current;
+      if (!onLeaveUnkept || !hasChanges()) return true;
+      onLeaveUnkept(to, anchor);
+      return false;
+    });
+    return () => {
+      window.removeEventListener('beforeunload', handler);
+      setNavGuard(null);
+    };
   }, [kept]);
 
   const deleteDraft = useCallback(() => {

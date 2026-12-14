@@ -25,6 +25,7 @@ import type { ApiKeyStatuses } from './elements/identity/apiKeyStatus';
 import type { SurfacePolicyDefinitionLoadState } from './elements/policy/status';
 import type { AccessPointNotice } from './elements/access-point/readiness';
 import { hasPolicyDefinitionReference, policyDefinitionsWarning } from './elements/policy/status';
+import { applyConfigText } from './configText';
 
 export type SurfaceFormMode = 'create' | 'edit';
 export type SurfaceFormView =
@@ -598,27 +599,15 @@ const SurfaceFormShell: React.FC<SurfaceFormShellProps> = ({
                 onChange={e => {
                   const v = e.target.value;
                   setJsonOverride(v);
-                  let parsed: any;
-                  try {
-                    parsed = JSON.parse(v);
-                  } catch (err: any) {
-                    setJsonError(err?.message || 'Invalid JSON');
-                    return;
-                  }
-                  // Hand off to the page so the canvas can re-hydrate
-                  // from the parsed payload. A semantic-error string
-                  // from the page (e.g. missing access_point) surfaces
-                  // the same way as a parse error.
-                  const semanticErr = onApplyJsonPayload ? onApplyJsonPayload(parsed) : null;
-                  if (semanticErr) {
-                    setJsonError(semanticErr);
-                    return;
-                  }
-                  setJsonError(null);
+                  // The page re-hydrates the canvas from the parsed payload. A
+                  // semantic-error string from the page (e.g. missing access_point)
+                  // surfaces the same way as a parse error.
+                  const error = applyConfigText(v, onApplyJsonPayload);
+                  setJsonError(error);
                   // Drop the buffered text on a successful apply so the
                   // textarea re-syncs to the canonical pretty-printed
                   // payload built from the now-updated canvas.
-                  setJsonOverride(null);
+                  if (error === null) setJsonOverride(null);
                 }}
                 disabled={!canEdit}
               />

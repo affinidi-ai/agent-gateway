@@ -1,10 +1,11 @@
-import { hasPendingTargetAuth } from '../targetAuthPending';
+import { hasPendingCredential } from '../pendingCredential';
+import { EMPTY_TRANSIT_CREDENTIALS } from '../_shared/TransitCredentialBindingSection';
 import type { CanvasNode } from '../types';
 
 const node = (type: string, config: Record<string, unknown>) =>
   ({ id: type, type, config }) as unknown as CanvasNode;
 
-describe('hasPendingTargetAuth', () => {
+describe('hasPendingCredential', () => {
   it.each([
     ['a Managed Agent with no secret picked', node('target', { target_auth_enabled: true })],
     [
@@ -12,8 +13,14 @@ describe('hasPendingTargetAuth', () => {
       node('target', { target_auth_enabled: true, target_auth_source: 'provider' }),
     ],
     ['a Transit Point with no secret picked', node('transit-point-a2a', { auth_type: 'bearer' })],
+    [
+      'a Transit Point credential binding with no provider picked',
+      node('transit-point-mcp', {
+        transit_credentials: { ...EMPTY_TRANSIT_CREDENTIALS, scopes: 'read write' },
+      }),
+    ],
   ])('is true for %s', (_name, pending) => {
-    expect(hasPendingTargetAuth([node('access-point', {}), pending])).toBe(true);
+    expect(hasPendingCredential([node('access-point', {}), pending])).toBe(true);
   });
 
   it.each([
@@ -28,8 +35,24 @@ describe('hasPendingTargetAuth', () => {
     ],
     ['a Transit Point set to none', node('transit-point-mcp', { auth_type: 'none' })],
     ['a Transit Point whose form was never edited', node('transit-point-mcp', {})],
+    [
+      'a Transit Point credential binding with its provider picked',
+      node('transit-point-mcp', {
+        transit_credentials: { ...EMPTY_TRANSIT_CREDENTIALS, credential_provider_id: 'cp-1' },
+      }),
+    ],
+    [
+      'a stored Transit Point credential binding',
+      node('transit-point-a2a', {
+        transit_credentials: { credential_provider_id: 'cp-1', scopes: ['read'] },
+      }),
+    ],
+    [
+      'a Transit Point credential binding switched off',
+      node('transit-point-a2a', { transit_credentials: null }),
+    ],
     ['another element', node('custom-metadata', { auth_type: 'bearer' })],
   ])('is false for %s', (_name, settled) => {
-    expect(hasPendingTargetAuth([settled])).toBe(false);
+    expect(hasPendingCredential([settled])).toBe(false);
   });
 });

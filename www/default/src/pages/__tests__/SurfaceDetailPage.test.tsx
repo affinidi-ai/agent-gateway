@@ -20,6 +20,7 @@ import {
   writeDraft,
 } from '../../utils/surfaceDrafts';
 import { formatDateTime } from '../../utils/stringUtils';
+import { runNavGuard } from '../../utils/navGuard';
 
 jest.mock('../../utils/toaster', () => ({
   ...jest.requireActual('../../utils/toaster'),
@@ -126,6 +127,7 @@ function MockSurfaceFormShell(props: any) {
         Turn off Target authentication
       </button>
       <output data-testid="config-text">{props.jsonOverride ?? ''}</output>
+      <output data-testid="config-error">{props.jsonError ?? ''}</output>
       <output data-testid="access-point-route-suffix">
         {String(accessPoint()?.config?.route_suffix)}
       </output>
@@ -989,6 +991,7 @@ describe('SurfaceDetailPage drafts', () => {
               }
             />
             <Route path="/surfaces" element={<output data-testid="surfaces-list" />} />
+            <Route path="/secrets" element={<output data-testid="secrets-page" />} />
           </Routes>
         </MemoryRouter>
       </DraftOwnerProvider>
@@ -1314,6 +1317,42 @@ describe('SurfaceDetailPage drafts', () => {
     renderDraftPage();
 
     await waitFor(() => expect(screen.getByTestId('config-text')).toHaveTextContent('{ "name":'));
+    // The reason it does not apply comes back with it, so Save sends nothing.
+    expect(screen.getByTestId('config-error')).not.toBeEmptyDOMElement();
+    const updateSurface = jest.spyOn(apiClient, 'updateSurface').mockResolvedValue(surface);
+    fireEvent.click(screen.getByTestId('surface-draft-save-button'));
+    await act(() => new Promise<void>(resolve => setTimeout(resolve, 0)));
+    expect(updateSurface).not.toHaveBeenCalled();
+    expect(readDraft('user-1', 's1')).not.toBeNull();
+  });
+
+  it('asks before a sidebar link while nothing is kept, and goes there on Discard', async () => {
+    renderDraftPage(null);
+    fireEvent.click(await screen.findByText('Turn on Public access'));
+    await waitFor(() => expect(leavePrompted()).toBe(true));
+    const link = document.createElement('a');
+    document.body.appendChild(link);
+
+    let allowed = true;
+    act(() => {
+      allowed = runNavGuard({ to: '/secrets', anchor: link });
+    });
+
+    expect(allowed).toBe(false);
+    expect(await screen.findByTestId('surface-draft-discard-confirm-confirm')).toHaveTextContent(
+      /^Discard changes$/
+    );
+    fireEvent.click(screen.getByTestId('surface-draft-discard-confirm-confirm'));
+    expect(await screen.findByTestId('secrets-page')).toBeInTheDocument();
+    link.remove();
+  });
+
+  it('follows a sidebar link without a question while the changes are kept', async () => {
+    renderDraftPage();
+    await editAndKeep();
+
+    expect(runNavGuard({ to: '/secrets', anchor: document.body })).toBe(true);
+    expect(screen.queryByTestId('surface-draft-discard-confirm')).toBeNull();
   });
 
   describe('saved or deleted since editing started', () => {

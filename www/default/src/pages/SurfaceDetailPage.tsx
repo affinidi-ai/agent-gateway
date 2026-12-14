@@ -35,7 +35,8 @@ import {
   savedSurfaceFingerprint,
   withConfigText,
 } from '../utils/surfaceDrafts';
-import { hasPendingTargetAuth } from '../components/surface-builder/elements/targetAuthPending';
+import { hasPendingCredential } from '../components/surface-builder/elements/pendingCredential';
+import { applyConfigText } from '../components/surface-builder/configText';
 import { useDraftOwner } from '../context/DraftOwnerContext';
 import { formatDateTime } from '../utils/stringUtils';
 import SurfaceFormShell, {
@@ -164,8 +165,9 @@ const SurfaceDetailPage: React.FC = () => {
   const [deleting, setDeleting] = useState(false);
   const [deleteAnchor, setDeleteAnchor] = useState<HTMLElement | null>(null);
   const [discardAnchor, setDiscardAnchor] = useState<HTMLElement | null>(null);
-  // Back asks the Discard question while this browser keeps none of the changes, then leaves.
-  const [discardLeaves, setDiscardLeaves] = useState(false);
+  // Back and the sidebar ask the Discard question while this browser keeps none of the changes,
+  // then leave for this address.
+  const [discardLeaveTo, setDiscardLeaveTo] = useState<string | null>(null);
   // The Discard question's confirm button repeats the button that opened it.
   const [discardLabel, setDiscardLabel] = useState(DISCARD_CHANGES);
   const [error, setError] = useState<string | null>(null);
@@ -1756,15 +1758,19 @@ const SurfaceDetailPage: React.FC = () => {
     signature: currentSignature,
     hasChanges: hasChangesToKeep,
     capture: () => withConfigText(captureSnapshot(), jsonOverride),
-    holdBack: hasPendingTargetAuth(builder.state.nodes),
+    holdBack: hasPendingCredential(builder.state.nodes),
     restore: snapshot => {
       applyRef.current(snapshot);
-      setJsonOverride(configTextOf(snapshot));
+      const text = configTextOf(snapshot);
+      const textError = text === null ? null : applyConfigText(text, applyJsonPayloadToCanvas);
+      setJsonOverride(textError === null ? null : text);
+      setJsonError(textError);
       // Undo after a restore goes back to the saved surface, and Redo returns the draft.
       scheduleSnap('commit');
     },
     name,
     changeCount,
+    onLeaveUnkept: (to, anchor) => toggleDiscard(anchor, DISCARD_CHANGES, to),
   });
   deleteDraftRef.current = draft.deleteDraft;
   draftStartedOnRef.current = draft.startedOn;
@@ -1850,19 +1856,24 @@ const SurfaceDetailPage: React.FC = () => {
     wasDirtyRef.current = isDirty;
   }, [isDirty, currentSignature, DIRTY_DEBUG]);
 
-  const toggleDiscard = (anchor: HTMLElement, label = DISCARD_CHANGES, leaves = false) => {
+  // `leaveTo` is where to go once the changes are discarded; without it the page stays.
+  const toggleDiscard = (
+    anchor: HTMLElement,
+    label = DISCARD_CHANGES,
+    leaveTo: string | null = null
+  ) => {
     setDiscardLabel(label);
-    setDiscardLeaves(leaves);
+    setDiscardLeaveTo(leaveTo);
     setDiscardAnchor(prev => (prev === anchor ? null : anchor));
   };
-  const leaveWithoutKeeping = () => {
+  const leaveWithoutKeeping = (to: string) => {
     setDiscardAnchor(null);
     deleteDraftRef.current();
-    navigate('/surfaces');
+    navigate(to);
   };
   const handleBack = (anchor: HTMLElement) => {
     if (draft.kept || changeCount === 0) navigate('/surfaces');
-    else toggleDiscard(anchor, DISCARD_CHANGES, true);
+    else toggleDiscard(anchor, DISCARD_CHANGES, '/surfaces');
   };
   const discardConfirm = discardAnchor ? (
     <ConfirmPopover
@@ -1872,7 +1883,9 @@ const SurfaceDetailPage: React.FC = () => {
       title="Discard changes?"
       confirmLabel={discardLabel}
       confirmVariant="danger"
-      onConfirm={discardLeaves ? leaveWithoutKeeping : handleDiscardDraft}
+      onConfirm={
+        discardLeaveTo === null ? handleDiscardDraft : () => leaveWithoutKeeping(discardLeaveTo)
+      }
       onCancel={() => setDiscardAnchor(null)}
     >
       {surface && savedSince?.kind !== 'deleted' ? (
