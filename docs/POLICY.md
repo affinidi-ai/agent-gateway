@@ -1813,7 +1813,7 @@ rule](#gateway-caller-rule) decision, absent otherwise). See
 and the request was denied (fail closed), except a response policy's `no_policy_manager` on a
 buffered answer, which was delivered unchecked (see the response policy paragraph under
 [Caller in Transit Point policy input](#caller-in-transit-point-policy-input)); `deny_reason` is then `evaluation_error` (the Rego
-raised an error), `no_policy_manager` (no policy engine is available) or
+raised an error, or a response policy's input could not be serialised), `no_policy_manager` (no policy engine is available) or
 `policy_not_compiled` (OPA is enabled for the surface but no compiled policy is loaded). These
 are recorded on the gateway, gateway caller rule, access-point inbound, surface and MCP tool
 policies on the direct, Fabric and MCP-proxy paths, on the transit-point gateway, surface and per-transit-point policies,
