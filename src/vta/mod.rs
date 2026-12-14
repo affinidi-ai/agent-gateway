@@ -366,9 +366,9 @@ fn onboarding_record_path(config: &VtaConfig) -> Option<std::path::PathBuf> {
 async fn build_control_key(config: &VtaConfig) -> Result<Arc<dyn SignerKeyProvider>, VtaError> {
     let key = build_control_key_material(config, appliance_control_key_algorithm(config)).await?;
     // A stable identifier is applied *after* the key is sourced, because the
-    // two are independent by design: the key rotates, the identifier does not
-    //. Nothing here can rewrite the DID document — the update key
-    // that could lives off this host.
+    // two are independent by design: the key rotates, the identifier does not.
+    // Nothing here rewrites the DID document; only `auth_did` appends to a log
+    // the gateway publishes.
     let Some(auth_did) = config.auth_did.as_deref() else {
         return Ok(Arc::new(key.identified()?));
     };

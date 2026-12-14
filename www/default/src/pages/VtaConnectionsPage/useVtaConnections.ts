@@ -38,7 +38,10 @@ export interface VtaConnectionsState {
   provisionKey: (connection: VtaConnection) => Promise<VtaConnection>;
   revoke: (connection: VtaConnection, acknowledgeStrandedAgents?: boolean) => Promise<void>;
   /** Resolves `finished` for a `200` and `under_way` for a `202`; throws with the gateway's message otherwise. */
-  rotateControlKey: (connection: VtaConnection) => Promise<'finished' | 'under_way'>;
+  rotateControlKey: (
+    connection: VtaConnection,
+    algorithm?: ControlKeyAlgorithm
+  ) => Promise<'finished' | 'under_way'>;
   cancelControlKeyRotation: (connection: VtaConnection) => Promise<void>;
 }
 

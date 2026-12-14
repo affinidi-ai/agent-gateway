@@ -6,7 +6,8 @@ Feature: The gateway signs with its own ML-DSA-87 key
   eddsa-rdfc-2022 proofs and EdDSA tokens. Its DID document lists only the key that signs its
   credentials under assertionMethod, so a verifier that wants a proof per algorithm listed there
   accepts their single proof. Every version of its DID log commits to the next
-  update key, and none is signed by a key the DID publishes.
+  update key, and none is signed by a key the DID publishes. The algorithm is fixed when the
+  gateway creates its identity: started again set to the other one, it refuses to start.
 
   Scenario: Gateway signs locally with ML-DSA-87
     Given the gateway signs with its own "mldsa87" key
@@ -81,3 +82,9 @@ Feature: The gateway signs with its own ML-DSA-87 key
     Given the gateway signs with its own "mldsa87" key
     When a verifier reads the gateway's published token keys
     Then the published token keys are ML-DSA-87 keys only
+
+  Scenario: A gateway set to ML-DSA-87 after creating an Ed25519 identity refuses to start
+    Given the gateway signs with its own "ed25519" key
+    And the gateway has created its identity
+    When the gateway is started again set to sign with its own "mldsa87" key
+    Then the gateway refuses to start, naming "this gateway's identity was created with Ed25519"

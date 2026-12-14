@@ -30,7 +30,11 @@ changes:
         signing in as the did:key first. The [vta] block's control key behind the did:webvh the
         gateway publishes can now be rotated too, on demand or on its schedule; a standby
         gateway sharing its storage only reads that DID's log at start and leaves a cut-short
-        rotation to the active one. A gateway with no domain to publish under keeps its Ed25519
+        rotation to the active one. A node still holding a key another node retired, such as a
+        Standby later promoted, reads the key file and the fragment the DID declares it under
+        when the trust agent refuses its sign-in with 401, 403 or 422, and signs in once more,
+        writing nothing. The dashboard says a did:key connection rotated to ML-DSA-87 now signs
+        in as a new did:webvh. A gateway with no domain to publish under keeps its Ed25519
         key, and a [vta] key from env:// or generated at each start is refused with the reason.
     - timestamp: '2026-12-11T15:30:00Z'
       title: Keep control-key did:webvh logs within what a resolver fetches
@@ -153,20 +157,15 @@ changes:
         agent-gateway --vta-print-control-did failed unless [vta] set auth_key_source to a file://
         path. It now prints the DID of the appliance's stored control key, the key the gateway
         signs in with by default.
-    - timestamp: '2026-12-14T12:00:00Z'
-      title: Sign in with the current key after another node rotated the [vta] did:webvh
+    - timestamp: '2026-12-14T14:00:00Z'
+      title: Keep did:webvh update keys usable after a portable backup is restored
       description: >-
-        A gateway node that started before another node rotated the key behind the did:webvh
-        published for the [vta] block, such as a Standby later promoted to Active, held the
-        retired key, and every trust agent call failed until a restart. When the trust agent
-        refuses its sign-in it now reads the key file and the fragment the DID declares it under,
-        and signs in once more as that key, writing nothing.
-    - timestamp: '2026-12-14T12:00:00Z'
-      title: Say a did:key connection moved to a new did:webvh after its rotation
-      description: >-
-        Rotating a did:key trust agent connection to ML-DSA-87 publishes a did:webvh and moves the
-        grant to it, but the dashboard said the DID did not change. It now says the connection
-        signs in as a new did:webvh.
+        A portable backup decrypted only encrypted .json records and copied other encrypted
+        files as they were, so the update keys beside each did:webvh log, and the [vta] control
+        key, stayed encrypted under the old node's key. Restored where that key is not, no log
+        could take another entry and every control key rotation failed. The backup now
+        decrypts every whole-file encrypted secret, and the restored node encrypts it again
+        with its own key.
   removed: []
   security:
     - timestamp: '2026-12-10T22:00:00Z'
@@ -179,7 +178,9 @@ changes:
         owner-only and encrypted at rest, before the entry committing to it is published, and
         after each published entry only the seed it commits to is kept. The update_keys file is
         the only key that can update that DID, so keep it in backups. Logs written before turn
-        pre-rotation on at their next entry.
+        pre-rotation on at their next entry. An entry is appended only under the .did_log.lock
+        beside the log, so two gateways sharing it cannot both spend the same seed; on a volume
+        without file locks a rotation is refused.
     - timestamp: '2026-12-11T12:00:00Z'
       title: Pre-rotate the update keys of the gateway's own did:webvh log
       description: >-
@@ -205,14 +206,17 @@ changes:
         whose key the gateway publishes was checked against every published key, so one
         signer's key, such as a trust agent's, could sign as another signer's DID or as the
         gateway. It now verifies only under the keys of the issuer it claims and is refused
-        with invalid_grant otherwise. Tokens already issued keep verifying.
+        with invalid_grant otherwise. A token claiming the MCP issuer, which is not a DID, is
+        still checked against every key the gateway publishes. Tokens already issued keep
+        verifying.
     - timestamp: '2026-12-11T21:10:00Z'
       title: Keep fresh key seeds and did:webvh update key seeds in zeroized memory
       description: >-
         New control key, ML-DSA-87 and did:webvh update key seeds were drawn into a plain
         array before they were wrapped, and the update key that signs a did:webvh log entry
         went through a JSON private key. Seeds are now filled in place in zeroizing memory,
-        and the log signer is built from the seed directly, so no unwiped copy is left behind.
+        and the log signer is built from the seed directly. A connection's control key is then
+        saved to the secrets store, which holds it as it holds every other secret.
   breaking:
     - timestamp: '2026-12-11T13:30:00Z'
       title: Answer 503 with Retry-After when the token signing keys cannot be read

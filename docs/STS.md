@@ -208,7 +208,10 @@ the gateway's own keys for the gateway DID (its Ed25519 key under its bare `kid`
 only its ML-DSA-87 key on an ML-DSA-87 identity), the
 key a `did:key` is, and for a `did:webvh` the keys whose `kid` is one of its methods (`{iss}#…`).
 A token signed by any other published key is refused with `invalid_grant`, so no signer's key,
-such as a trust agent's, can sign as another signer's DID or as the gateway's. When the
+such as a trust agent's, can sign as another signer's DID or as the gateway's. A token whose
+`iss` is the MCP issuer profile's `issuer` is the exception: that issuer is not a DID and names
+no key of its own, so it is verified against every key the gateway publishes, all of them its
+own. When the
 gateway's own keys cannot be read, the request answers `503` with `Retry-After`, as the JWKS does;
 see [`TRUST_AGENT_SIGNING.md`](TRUST_AGENT_SIGNING.md#publication). Genuinely external issuers still resolve a configured strategy by `iss`
 — then required to be an actual ID-JAG — explicit `typ: oauth-id-jag+jwt`

@@ -338,6 +338,72 @@ fn is_ml_dsa_87(multibase: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// The `did.jsonl` under a `vta_auth` folder somewhere below `dir`.
+fn published_log_path(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    for entry in std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+    {
+        let path = entry.path();
+        if path.ends_with("vta_auth/did.jsonl") {
+            return Some(path);
+        }
+        if path.is_dir()
+            && let Some(found) = published_log_path(&path)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+#[given("the gateway's published did:webvh log is nearly full")]
+async fn published_log_is_nearly_full(world: &mut SurfaceWorld) {
+    crate::steps::when::ensure_gateway_running(world).await;
+    let base = world
+        .infra
+        .as_ref()
+        .expect("the gateway is running")
+        ._temp_dir
+        .path()
+        .to_path_buf();
+    let path = published_log_path(&base).expect("the gateway publishes a did:webvh log");
+    let len = std::fs::metadata(&path)
+        .expect("the log")
+        .len() as usize;
+    let mut log = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .expect("open the log");
+    std::io::Write::write_all(
+        &mut log,
+        "\n".repeat(200_000usize.saturating_sub(len))
+            .as_bytes(),
+    )
+    .expect("pad the log");
+}
+
+#[then("the gateway's did:webvh still declares only its first key")]
+async fn declares_only_its_first_key(world: &mut SurfaceWorld) {
+    let keys = published_keys(world).await;
+    assert_eq!(
+        keys.iter()
+            .map(|(f, _)| f.as_str())
+            .collect::<Vec<_>>(),
+        ["key-1"]
+    );
+}
+
+#[then("the rotation says the did:webvh log is nearly full")]
+async fn rotation_says_log_nearly_full(world: &mut SurfaceWorld) {
+    let body = rotation(world);
+    assert!(
+        body.to_string()
+            .contains("log nearly full"),
+        "{body}"
+    );
+}
+
 #[then("the gateway keeps its did:webvh")]
 async fn keeps_its_did_webvh(world: &mut SurfaceWorld) {
     let body = rotation(world);

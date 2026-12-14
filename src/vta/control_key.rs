@@ -309,8 +309,9 @@ impl ControlKey {
     /// the audit trail and the relationship all survive a rotation.
     ///
     /// The signing key is unchanged — only what the auth proof *calls itself*
-    /// changes. The update key that can re-point verification methods stays
-    /// off this host; nothing here can rewrite the DID document.
+    /// changes. Nothing here rewrites the DID document: its update keys are on
+    /// this host only for a `did:webvh` the gateway publishes, and only
+    /// [`auth_did`](crate::vta::auth_did) appends to that log.
     ///
     /// `verification_method` must be a method id declared by that DID document
     /// for this key. Absent, `<did>#key-1` is assumed, which is what the VTA's

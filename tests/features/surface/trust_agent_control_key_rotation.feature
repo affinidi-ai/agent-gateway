@@ -91,6 +91,15 @@ Feature: The gateway rotates the control key it uses with its trust agent
     Then the admin API response status is 502
     And the gateway's did:webvh still declares only its first key, and the trust agent took no other
 
+  Scenario: A rotation that would overfill the published did:webvh log is refused before anything is written
+    Given a trust agent that knows the gateway by its published did:webvh
+    And the gateway's published did:webvh log is nearly full
+    When the operator rotates the control key to ML-DSA-87
+    Then the admin API response status is 409
+    And the rotation says the did:webvh log is nearly full
+    And the gateway's did:webvh still declares only its first key
+    And the trust agent was asked to move nothing
+
   Scenario: A rotation that names an unknown algorithm is refused
     Given a trust agent that knows the gateway by its published did:webvh
     When the operator rotates the control key to algorithm "rsa"

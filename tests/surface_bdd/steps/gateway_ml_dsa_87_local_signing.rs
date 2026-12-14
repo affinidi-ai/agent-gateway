@@ -1,5 +1,5 @@
 use base64::Engine;
-use cucumber::{given, then};
+use cucumber::{given, then, when};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha512};
 
@@ -89,6 +89,43 @@ fn gateway_signs_with_its_own_key(
         "ed25519" => "ed25519",
         other => panic!("no signing key algorithm {other:?}"),
     });
+}
+
+#[given("the gateway has created its identity")]
+async fn gateway_has_created_its_identity(world: &mut SurfaceWorld) {
+    world
+        .surface_config
+        .keeps_gateway_log = true;
+    ensure_gateway_running(world).await;
+}
+
+#[when(expr = "the gateway is started again set to sign with its own {string} key")]
+async fn gateway_started_again_with_its_own_key(
+    world: &mut SurfaceWorld,
+    algorithm: String,
+) {
+    let infra = world
+        .infra
+        .as_mut()
+        .expect("the gateway has run");
+    infra.gateway.stop();
+    let base = infra
+        ._temp_dir
+        .path()
+        .to_path_buf();
+    crate::bdd_support::config::single_surface_writer::set_signing_key_algorithm(&base, &algorithm);
+    let mut gateway = crate::bdd_support::gateway_process::GatewayProcess::start_surface_logged_with_env(
+        &base.join("config.toml"),
+        &base,
+        &Default::default(),
+    );
+    infra.startup_exit = Some(
+        gateway
+            .wait_for_exit(std::time::Duration::from_secs(60))
+            .await
+            .unwrap_or_else(|error| panic!("the gateway did not refuse to start: {error}")),
+    );
+    infra.gateway = gateway;
 }
 
 #[then(expr = "the credential MCP server {string} received verifies under the gateway DID's ML-DSA-87 key")]

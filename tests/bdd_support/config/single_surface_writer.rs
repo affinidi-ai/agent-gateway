@@ -986,6 +986,16 @@ pub fn add_gateway_prefixes(
     }
 }
 
+/// Sets `did.signing_key_algorithm` in `gateway.json`, for a gateway started again.
+pub fn set_signing_key_algorithm(
+    base_dir: &Path,
+    algorithm: &str,
+) {
+    edit_gateway_json(base_dir, |gateway| {
+        gateway["did"]["signing_key_algorithm"] = serde_json::json!(algorithm);
+    });
+}
+
 fn edit_gateway_json(
     base_dir: &Path,
     edit: impl FnOnce(&mut serde_json::Value),
