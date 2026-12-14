@@ -5372,7 +5372,7 @@ mod tests {
             .did_document(document)
             .parameters(parameters)
             // A minute ago, so an entry a test adds now has a later versionTime.
-            .version_time((chrono::Utc::now() - chrono::Duration::minutes(1)).fixed_offset());
+            .version_time(std::time::SystemTime::from(chrono::Utc::now() - chrono::Duration::minutes(1)));
         for (witness_did, witness_key) in witnesses {
             config = config.witness_secret(witness_did.clone(), witness_key.clone());
         }
