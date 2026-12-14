@@ -56,7 +56,8 @@ changes:
         managed and caller alike, under a hash scoped to its tenant, so they no longer match
         another tenant's or the appliance's agents. This covers callers, upstream responses, a
         Transit Point's outbound identity and the Entra identity of an A2A Proxy, and an upstream
-        can no longer name another tenant's DID in a Fabric response. A record the surface already
+        can no longer name a tenant's DID in a Fabric response of an appliance surface, or another
+        tenant's DID in one of a tenant surface. A record the surface already
         holds in the same role, with no surface of another tenant or of the appliance also using
         it, keeps its DID; any other tenant surface identity whose fields matched another
         tenant's or the appliance's agent gets a new DID the next time it is seen, which DID-keyed

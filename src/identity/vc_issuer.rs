@@ -1090,6 +1090,28 @@ impl VCIssuer {
             .await
     }
 
+    /// Whether an appliance-wide surface may take `did`, which an upstream named in a Fabric response, as its
+    /// managed agent: any DID but one a tenant owns.
+    pub async fn appliance_surface_may_assert_did(
+        &self,
+        did: &str,
+        surface_id: &str,
+    ) -> bool {
+        match self
+            .identity_store
+            .find_by_did(did)
+            .await
+        {
+            Ok(Some(record)) => {
+                !self
+                    .tenant_owns_record(&record, crate::identity::IdentityOrigin::Managed, surface_id)
+                    .await
+            }
+            Ok(None) => true,
+            Err(_) => false,
+        }
+    }
+
     async fn tenant_surface_holds(
         &self,
         record: &AgentIdentityRecord,

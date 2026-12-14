@@ -936,4 +936,31 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn an_upstream_on_an_appliance_surface_cannot_name_a_did_a_tenant_owns() {
+        let fixture = fixture().await;
+        save_surface(&fixture, "surface-t", Some("tenant-a")).await;
+        save_surface(&fixture, "surface-g", None).await;
+        save_surface(&fixture, "surface-h", None).await;
+        let issuer = fixture
+            .selector
+            .get_vc_issuer();
+        let tenant = identify(&fixture, IdentityOrigin::Managed, "surface-t", Some("tenant-a")).await;
+        let own = identify(&fixture, IdentityOrigin::Managed, "surface-g", None).await;
+        let other_appliance = identify(&fixture, IdentityOrigin::Managed, "surface-h", None).await;
+        assert!(
+            !issuer
+                .appliance_surface_may_assert_did(&tenant.did, "surface-g")
+                .await
+        );
+        for did in [&own.did, &other_appliance.did, "did:web:unknown.example"] {
+            assert!(
+                issuer
+                    .appliance_surface_may_assert_did(did, "surface-g")
+                    .await,
+                "{did}"
+            );
+        }
+    }
 }

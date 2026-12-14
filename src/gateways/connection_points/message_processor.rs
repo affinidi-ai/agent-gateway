@@ -8164,6 +8164,11 @@ async fn process_charged_forward_request(
                                     surface.config_id(),
                                     GLOBAL_VC_ISSUER.get(),
                                 ) {
+                                    (None, Some(surface_id), Some(issuer)) => {
+                                        issuer
+                                            .appliance_surface_may_assert_did(did, surface_id)
+                                            .await
+                                    }
                                     (None, _, _) => true,
                                     (Some(tenant_id), Some(surface_id), Some(issuer)) => {
                                         issuer
