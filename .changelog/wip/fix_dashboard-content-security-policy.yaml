@@ -5,9 +5,9 @@ changes:
       title: Log the dashboard's Content-Security-Policy violation reports
       description: >-
         POST /api/v1/csp-reports takes a browser's report of something the dashboard's
-        Content-Security-Policy blocked, without a session, and logs it at warn on the
-        csp_report target: the directive, the blocked URL and the page, each cut short and
-        without its query. At most 30 reports a minute are logged.
+        Content-Security-Policy blocked, without a session, and logs each violation in it at
+        warn on the csp_report target: the directive, the blocked URL and the page, each cut
+        short and without its query. At most 30 violations a minute are logged.
   changed: []
   fixed: []
   removed: []

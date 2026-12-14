@@ -201,22 +201,75 @@ async fn browser_reports_a_violation(
     blocked: String,
     directive: String,
 ) {
-    ensure_gateway_running(world).await;
-    let port = world
-        .infra
-        .as_ref()
-        .expect("the gateway must be running")
-        .gateway_port;
+    let port = running_gateway_port(world).await;
     let report = serde_json::json!({"csp-report": {
         "document-uri": format!("http://127.0.0.1:{port}/settings/general"),
         "effective-directive": directive,
         "violated-directive": directive,
         "blocked-uri": blocked,
     }});
+    send_csp_report(
+        world,
+        "application/csp-report",
+        report
+            .to_string()
+            .into_bytes(),
+    )
+    .await;
+}
+
+#[when(
+    expr = "a browser delivers a report of another type, then violations blocking {string} and {string}, in one Reporting API batch"
+)]
+async fn browser_delivers_a_reporting_api_batch(
+    world: &mut SurfaceWorld,
+    first: String,
+    second: String,
+) {
+    let port = running_gateway_port(world).await;
+    let document = format!("http://127.0.0.1:{port}/settings/general");
+    let violation = |blocked: &str| {
+        serde_json::json!({"type": "csp-violation", "url": document, "body": {
+            "documentURL": document, "effectiveDirective": "script-src-elem", "blockedURL": blocked,
+        }})
+    };
+    let batch = serde_json::json!([
+        {"type": "deprecation", "url": document, "body": {"id": "an-old-api"}},
+        violation(&first),
+        violation(&second),
+    ]);
+    send_csp_report(world, "application/reports+json", batch.to_string().into_bytes()).await;
+}
+
+#[when(expr = "a caller sends a report body of {int} KiB")]
+async fn caller_sends_a_report_body_of(
+    world: &mut SurfaceWorld,
+    kib: usize,
+) {
+    running_gateway_port(world).await;
+    send_csp_report(world, "application/csp-report", vec![b' '; kib * 1024]).await;
+}
+
+async fn running_gateway_port(world: &mut SurfaceWorld) -> u16 {
+    ensure_gateway_running(world).await;
+    world
+        .infra
+        .as_ref()
+        .expect("the gateway must be running")
+        .gateway_port
+}
+
+/// POST `body` to the gateway's report path as a browser would, and record the answer.
+async fn send_csp_report(
+    world: &mut SurfaceWorld,
+    content_type: &str,
+    body: Vec<u8>,
+) {
+    let port = running_gateway_port(world).await;
     let response = reqwest::Client::new()
         .post(format!("http://127.0.0.1:{port}/api/v1/csp-reports"))
-        .header("content-type", "application/csp-report")
-        .body(report.to_string())
+        .header("content-type", content_type)
+        .body(body)
         .send()
         .await
         .unwrap_or_else(|error| panic!("POST /api/v1/csp-reports: {error}"));

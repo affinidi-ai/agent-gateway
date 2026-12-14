@@ -20,3 +20,13 @@ Feature: Dashboard pages load only from the gateway
     When a browser reports that the Content-Security-Policy blocked "https://cdn.example/lib.js" under "script-src-elem"
     Then the report is answered with 204
     And the gateway log has a warning containing "Dashboard Content-Security-Policy violation"
+
+  Scenario: Each violation in a browser's Reporting API batch is logged
+    When a browser delivers a report of another type, then violations blocking "https://one.example/a.js" and "https://two.example/b.js", in one Reporting API batch
+    Then the report is answered with 204
+    And the gateway log has a warning containing "https://one.example/a.js"
+    And the gateway log has a warning containing "https://two.example/b.js"
+
+  Scenario: A report body over 16 KiB is answered like any other report
+    When a caller sends a report body of 17 KiB
+    Then the report is answered with 204
