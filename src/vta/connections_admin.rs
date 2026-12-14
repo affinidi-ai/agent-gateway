@@ -559,7 +559,7 @@ async fn follow_key_rotation(
         ) {
             moved(&mut current.default_signing);
             let saved = match settings.update(current) {
-                Ok(()) => settings.save().await,
+                Ok(_) => settings.save().await,
                 Err(e) => Err(e),
             };
             if let Err(e) = saved {
