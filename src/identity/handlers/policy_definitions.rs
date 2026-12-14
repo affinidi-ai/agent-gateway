@@ -938,6 +938,12 @@ fn validate_global_assignment(
             assignment.policy_id, def.policy_type, plane, expected_type
         )));
     }
+    if let Err(reason) = crate::policies::policy_definitions::check_rego_complexity(&def.policy) {
+        return Err(AppError::InvalidInput(format!(
+            "Policy {} is refused: {}; shorten or simplify it before assigning it appliance-wide",
+            assignment.policy_id, reason
+        )));
+    }
     if assignment.monitor_only {
         return Ok(());
     }
@@ -948,18 +954,13 @@ fn validate_global_assignment(
         )));
     }
     let mut engine = regorus::Engine::new();
-    let refusal = crate::policies::policy_definitions::check_rego_complexity(&def.policy)
-        .err()
-        .or_else(|| {
-            engine
-                .add_policy(format!("validate_{}_{}", plane, assignment.policy_id), def.policy.clone())
-                .err()
-                .map(|_| "it does not compile".to_string())
-        });
-    if let Some(reason) = refusal {
+    if engine
+        .add_policy(format!("validate_{}_{}", plane, assignment.policy_id), def.policy.clone())
+        .is_err()
+    {
         return Err(AppError::InvalidInput(format!(
-            "Policy {} is refused: {}; fix it or set monitor_only=true before enforcing it appliance-wide",
-            assignment.policy_id, reason
+            "Policy {} is refused: it does not compile; fix it or set monitor_only=true before enforcing it appliance-wide",
+            assignment.policy_id
         )));
     }
     Ok(())
@@ -1087,6 +1088,21 @@ mod global_assignment_validation_tests {
             validate_global_assignment(PLANE_GATEWAY, PolicyType::Gateway, &assignment(false), &broken).unwrap_err()
         );
         assert!(message.contains("does not compile"), "{message}");
+    }
+
+    #[test]
+    fn a_monitor_only_assignment_of_a_policy_over_the_limits_is_refused() {
+        let oversize =
+            format!("package gateway.policy\n# {}", "x".repeat(crate::policies::policy_definitions::MAX_REGO_BYTES));
+        let d = def(PolicyType::Gateway, false, &oversize);
+        let message = format!(
+            "{:?}",
+            validate_global_assignment(PLANE_GATEWAY, PolicyType::Gateway, &assignment(true), &d).unwrap_err()
+        );
+        assert!(message.contains("p1") && message.contains("too large"), "{message}");
+        assert!(!message.contains("monitor_only"), "{message}");
+        let broken = def(PolicyType::Gateway, true, "this is not valid rego {{{");
+        assert!(validate_global_assignment(PLANE_GATEWAY, PolicyType::Gateway, &assignment(true), &broken).is_ok());
     }
 
     #[test]

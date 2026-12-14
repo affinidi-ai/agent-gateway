@@ -378,7 +378,7 @@ per-object policy** at the inbound PEPs (fabric gateway + fabric surface in
 paths the surface global runs on every request, even when the surface's own OPA is
 disabled or the path is a public discovery endpoint). Each
 `GlobalAssignment` supports `monitor_only` (evaluated + audited with version/hash,
-never blocking) for safe rollout; the set is **fail-closed** (a broken-to-compile
+never blocking) for safe rollout, though an assignment of a policy over the Rego size and nesting limits is refused in monitor-only mode too, since it would never compile and so never be evaluated; the set is **fail-closed** (a broken-to-compile
 or missing enforced member denies that plane, monitor-only exempt) and recompiles
 live when a referenced definition is edited. Deleting a definition removes it from
 every plane's global assignments (`global_policies/global.json`). `GET
