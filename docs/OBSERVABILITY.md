@@ -519,11 +519,13 @@ reads at most 16 KiB and answers `204` whatever the body holds, a longer one inc
 each violation in a report it can read, in the `report-uri` or the Reporting API format, as one
 `WARN` event on the `csp_report` target: every `csp-violation` of a Reporting API batch is logged,
 and its reports of other types are skipped. At most 30 violations a minute are logged across all
-callers; the rest are dropped.
+callers. The first one over that limit logs one notice for the minute, so dropped reports show in
+the log; the rest of that minute's reports are dropped without being read.
 
 | Event | Fields |
 | --- | --- |
 | `Dashboard Content-Security-Policy violation` | `directive` (the effective directive), `blocked` (the blocked URL, or `inline` or `eval`), `document` (the page) |
+| `Dashboard Content-Security-Policy reports over the limit are not logged until the next minute` | `limit` (30). Logged once a minute, for the first report over the limit |
 
 Each field is cut at 256 characters, without control characters or Unicode line and paragraph
 separators, and loses its query and fragment, so a token in a URL is not logged.

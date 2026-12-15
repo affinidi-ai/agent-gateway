@@ -138,23 +138,64 @@ impl MinuteLimit {
         &self,
         minute: u64,
     ) -> bool {
+        self.admit(minute) == Admission::Admitted
+    }
+
+    /// Counts one report in `minute`. The count goes one past [`REPORTS_PER_MINUTE`], for the
+    /// first report the limit refuses, and stops there.
+    fn admit(
+        &self,
+        minute: u64,
+    ) -> Admission {
         let minute = minute.min(u64::from(u32::MAX));
-        self.minute_and_count
+        let counted = self
+            .minute_and_count
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
                 let (current, count) = (state >> 32, state & u64::from(u32::MAX));
                 if minute > current {
                     Some((minute << 32) | 1)
-                } else if count < REPORTS_PER_MINUTE {
+                } else if count <= REPORTS_PER_MINUTE {
                     Some(state + 1)
                 } else {
                     None
                 }
-            })
-            .is_ok()
+            });
+        match counted {
+            Ok(before) if minute > before >> 32 || before & u64::from(u32::MAX) < REPORTS_PER_MINUTE => {
+                Admission::Admitted
+            }
+            Ok(_) => Admission::FirstRefused,
+            Err(_) => Admission::Refused,
+        }
+    }
+
+    /// Whether `minute` has refused a report already, so no report in it is logged.
+    fn is_spent(
+        &self,
+        minute: u64,
+    ) -> bool {
+        let state = self
+            .minute_and_count
+            .load(Ordering::Relaxed);
+        minute.min(u64::from(u32::MAX)) <= state >> 32 && state & u64::from(u32::MAX) > REPORTS_PER_MINUTE
     }
 }
 
+/// What [`MinuteLimit::admit`] decided for one report.
+#[derive(Debug, PartialEq, Eq)]
+enum Admission {
+    Admitted,
+    /// The first report the minute's limit refuses: it logs [`OVER_THE_LIMIT`].
+    FirstRefused,
+    Refused,
+}
+
 static LOGGED_REPORTS: MinuteLimit = MinuteLimit::new();
+
+/// Logged once a minute, for the first report over [`REPORTS_PER_MINUTE`], so dropped reports
+/// are not silent.
+const OVER_THE_LIMIT: &str =
+    "Dashboard Content-Security-Policy reports over the limit are not logged until the next minute";
 
 /// `POST /v1/csp-reports`: logs each violation in a browser's report of what the dashboard's
 /// Content-Security-Policy blocked ([`Violation::all_in`]) at warn on the `csp_report` target, at
@@ -173,23 +214,31 @@ pub async fn receive_csp_report(body: Result<Bytes, BytesRejection>) -> StatusCo
 }
 
 /// Log each violation in `body` that `limit` admits in `minute`, and none after the first it
-/// refuses.
+/// refuses. The first refusal in a minute logs [`OVER_THE_LIMIT`]; after it, a body is not read
+/// until the next minute.
 fn log_violations(
     body: &[u8],
     limit: &MinuteLimit,
     minute: u64,
 ) {
+    if limit.is_spent(minute) {
+        return;
+    }
     for violation in Violation::all_in(body) {
-        if !limit.admits(minute) {
-            break;
+        match limit.admit(minute) {
+            Admission::Admitted => tracing::warn!(
+                target: "csp_report",
+                directive = %violation.directive,
+                blocked = %violation.blocked,
+                document = %violation.document,
+                "Dashboard Content-Security-Policy violation"
+            ),
+            Admission::FirstRefused => {
+                tracing::warn!(target: "csp_report", limit = REPORTS_PER_MINUTE, "{OVER_THE_LIMIT}");
+                break;
+            }
+            Admission::Refused => break,
         }
-        tracing::warn!(
-            target: "csp_report",
-            directive = %violation.directive,
-            blocked = %violation.blocked,
-            document = %violation.document,
-            "Dashboard Content-Security-Policy violation"
-        );
     }
 }
 
@@ -328,6 +377,45 @@ mod tests {
             text.matches("Dashboard Content-Security-Policy violation")
                 .count(),
             3,
+            "{text}"
+        );
+    }
+
+    /// Reports dropped once the minute's limit is reached are not silent: the first refused one
+    /// logs one notice, the rest of that minute log nothing, and the next minute logs again.
+    #[test]
+    fn the_first_report_over_the_minute_limit_logs_one_notice() {
+        let limit = MinuteLimit::new();
+        for _ in 0..REPORTS_PER_MINUTE {
+            assert!(limit.admits(7));
+        }
+        let logs = FormattedLogs::capture();
+
+        log_violations(BATCH, &limit, 7);
+        log_violations(BATCH, &limit, 7);
+
+        let text = logs.text();
+        assert_eq!(
+            text.matches(OVER_THE_LIMIT)
+                .count(),
+            1,
+            "{text}"
+        );
+        assert!(!text.contains("Dashboard Content-Security-Policy violation"), "{text}");
+
+        log_violations(BATCH, &limit, 8);
+
+        let text = logs.text();
+        assert_eq!(
+            text.matches(OVER_THE_LIMIT)
+                .count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(
+            text.matches("Dashboard Content-Security-Policy violation")
+                .count(),
+            2,
             "{text}"
         );
     }
