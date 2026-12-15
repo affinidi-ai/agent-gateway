@@ -272,10 +272,11 @@ pub fn check_rego_complexity(policy: &str) -> Result<(), String> {
                 .iter()
                 .position(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
                 .map_or(bytes.len(), |offset| i + offset);
+            last = bytes[end - 1];
             if prev != b'.' && matches!(&bytes[i..end], b"in" | b"not") {
                 count_operator(&mut operators)?;
+                last = b'+';
             }
-            last = bytes[end - 1];
             i = end;
             continue;
         }
@@ -1671,6 +1672,7 @@ mod tests {
             format!("1{}", " in [1]".repeat(over)),
             format!("1{}", "\n- 1".repeat(over)),
             format!("1{}", "\nin [1]".repeat(over)),
+            format!("1 in{}\n[1]", " \n1 in".repeat(over)),
             format!("{}x", "not ".repeat(over)),
         ];
         for chain in chains {
