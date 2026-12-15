@@ -114,6 +114,11 @@ VENV_OWNED = { [ -O "$(VENV)" ] && [ -O "$(VENV)/bin" ] && ! git ls-files --erro
 VENV_FOREIGN = { [ -d "$(VENV)/bin" ] && ! $(VENV_OWNED); }
 VENV_HAS_YAML = { $(VENV_OWNED) && [ -x "$(VENV)/bin/python3" ] && "$(VENV)/bin/python3" -c 'import yaml' >/dev/null 2>&1; }
 VENV_ISOLATED = "$(VENV)/bin/python3" -c 'import sys; sys.exit(sys.prefix == sys.base_prefix)' >/dev/null 2>&1
+# The python3 on PATH is the one in a $(VENV) that VENV_OWNED refuses, as in a
+# shell that activated it, so falling back to it would run the refused interpreter.
+PATH_PY_REFUSED = { $(VENV_FOREIGN) && path_py="$$(command -v python3)" && [ "$$(CDPATH= cd -P -- "$${path_py%/*}" && pwd -P)" = "$$(CDPATH= cd -P -- "$(VENV)/bin" && pwd -P)" ]; }
+PATH_PY_REFUSED_MSG = The python3 on PATH is in $(VENV), which is not owned by you or is tracked by git, so nothing was run
+PATH_PY_GUARD = if $(PATH_PY_REFUSED); then echo "$(RED)❌ $(PATH_PY_REFUSED_MSG). Remove it with 'rm -rf $(VENV)' and take it off PATH, then run 'make install-python-deps'.$(NC)"; exit 1; fi
 PYTHON_REQUIREMENTS := .github/scripts/requirements.txt
 COVERAGE_THRESHOLD ?= 37
 WWW_DIR ?= www/default
@@ -194,6 +199,11 @@ install-python-deps: ## Install the Python packages the changelog tooling needs,
 	@if ! command -v python3 >/dev/null 2>&1; then \
 		echo "$(YELLOW)⚠️  python3 not found, skipping. 'make lint-changelog' will not work.$(NC)"; \
 		echo "$(YELLOW)   Install it (brew install python3), then re-run 'make install-python-deps'.$(NC)"; \
+		exit 0; \
+	fi; \
+	if $(PATH_PY_REFUSED); then \
+		echo "$(YELLOW)⚠️  $(PATH_PY_REFUSED_MSG).$(NC)"; \
+		echo "$(YELLOW)   Remove it with 'rm -rf $(VENV)' and take it off PATH, then re-run 'make install-python-deps'.$(NC)"; \
 		exit 0; \
 	fi; \
 	if ! python3 -c 'import ensurepip' >/dev/null 2>&1; then \
@@ -337,7 +347,7 @@ install-deps: ## Install all local development dependencies (macOS)
 	$(MAKE) install-python-deps || python_ok=0; \
 	if ! $(VENV_HAS_YAML); then \
 		venv_ok=0; \
-		if ! python3 -c 'import yaml' >/dev/null 2>&1; then python_ok=0; fi; \
+		if $(PATH_PY_REFUSED) || ! python3 -c 'import yaml' >/dev/null 2>&1; then python_ok=0; fi; \
 	fi; \
 	brew_ok=1; \
 	brew install $(DEPS) || { \
@@ -373,7 +383,9 @@ install-deps: ## Install all local development dependencies (macOS)
 	fi; \
 	kept=0; \
 	foreign=0; \
-	if ! command -v python3 >/dev/null 2>&1 || ! python3 -c 'import ensurepip' >/dev/null 2>&1; then :; \
+	if ! command -v python3 >/dev/null 2>&1; then :; \
+	elif $(PATH_PY_REFUSED); then foreign=1; \
+	elif ! python3 -c 'import ensurepip' >/dev/null 2>&1; then :; \
 	elif $(VENV_FOREIGN); then foreign=1; \
 	elif { [ -e "$(VENV)" ] || [ -L "$(VENV)" ]; } && ! "$(VENV)/bin/python3" -c 'import sys' >/dev/null 2>&1; then kept=1; fi; \
 	if [ "$$python_ok" = 0 ] && [ "$$kept" = 1 ]; then \
@@ -736,7 +748,8 @@ shellcheck: ## Lint all Bash scripts with ShellCheck (fails on warnings)
 
 lint-changelog: ## Validate changelog fragments like CI, requiring the current branch's fragment (needs PyYAML: run 'make install-python-deps')
 	@echo "$(BLUE)📝 Validating changelog fragments...$(NC)"
-	@if $(VENV_HAS_YAML); then py="$(VENV)/bin/python3"; else py="python3"; fi; \
+	@$(PATH_PY_GUARD); \
+	if $(VENV_HAS_YAML); then py="$(VENV)/bin/python3"; else py="python3"; fi; \
 	command -v "$$py" >/dev/null 2>&1 || { \
 		echo "$(RED)❌ python3 not found. Install it (brew install python3), then run 'make install-python-deps'$(NC)"; \
 		exit 1; \
@@ -912,6 +925,7 @@ ci-gherkin: ## CI job gherkin: the linter's self-test, then the feature files an
 	@python3 scripts/bdd-gherkin.py --lint
 
 ci-changelog: ## CI job changelog: validator tests, fragment check, and a committed fragment for this branch against CI_BASE
+	@$(PATH_PY_GUARD)
 	@$(CHANGELOG_PY) -m unittest discover -s .github/scripts -p 'test_*.py'
 	@$(CHANGELOG_PY) .github/scripts/changelog.py check
 	@$(MAKE) --no-print-directory lint-changelog

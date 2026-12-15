@@ -122,13 +122,13 @@ case_git() { # case, git arguments...
     "${ENV_BIN}" -i "${ENVS[@]}" git -C "${TEMP_DIR}/${name}/repo" "$@"
 }
 
-run_case() { # name, expected exit status, target, STUB_*=value or make arguments...
+run_case() { # name, expected exit status, target, STUB_*=value, PATH=value or make arguments...
     local name=$1 want=$2 target=$3 rc=0 args=()
     shift 3
     case_env "${name}"
     for arg in "$@"; do
         case "${arg}" in
-            STUB_*) ENVS+=("${arg}") ;;
+            STUB_* | PATH=*) ENVS+=("${arg}") ;;
             *) args+=("${arg}") ;;
         esac
     done
@@ -436,6 +436,10 @@ run_case changelog-venv 0 install-python-deps
 run_case changelog-venv 0 lint-changelog
 called changelog-venv "venv-python3 .github/scripts/changelog.py check"
 not_called changelog-venv "python3 .github/scripts/changelog.py"
+: >"${TEMP_DIR}/changelog-venv.calls"
+run_case changelog-venv 0 lint-changelog "PATH=${TEMP_DIR}/changelog-venv/repo/.venv/bin:${TEMP_DIR}/changelog-venv/bin:${TOOLS}"
+called changelog-venv "venv-python3 .github/scripts/changelog.py check"
+said changelog-venv "✅ Changelog fragments are valid!"
 
 setup changelog-branch
 committed changelog-branch -b feat/thing
@@ -530,6 +534,31 @@ not_called venv-tracked "venv-python3"
 run_case venv-tracked 2 python-deps-lock
 said venv-tracked ".venv is not owned by you or is tracked by git, so nothing in it was run."
 not_called venv-tracked "venv-python3"
+
+setup venv-activated
+run_case venv-activated 0 install-python-deps
+case_git venv-activated add .venv
+committed venv-activated -B main
+activated="PATH=${TEMP_DIR}/venv-activated/repo/.venv/bin:${TEMP_DIR}/venv-activated/bin:${TOOLS}"
+refused="The python3 on PATH is in .venv, which is not owned by you or is tracked by git, so nothing was run."
+for target in lint-changelog ci-changelog; do
+    : >"${TEMP_DIR}/venv-activated.calls"
+    run_case venv-activated 2 "${target}" "${activated}" STUB_SYS_YAML=1
+    said venv-activated "${refused} Remove it with 'rm -rf .venv' and take it off PATH, then run 'make install-python-deps'."
+    not_said venv-activated "✅ Changelog fragments are valid!"
+    not_called venv-activated "venv-python3"
+done
+: >"${TEMP_DIR}/venv-activated.calls"
+run_case venv-activated 0 install-python-deps "${activated}"
+said venv-activated "${refused}"
+said venv-activated "Remove it with 'rm -rf .venv' and take it off PATH, then re-run 'make install-python-deps'."
+not_called venv-activated "venv-python3"
+: >"${TEMP_DIR}/venv-activated.calls"
+run_case venv-activated 0 install-deps "${activated}"
+said venv-activated "${refused}"
+said venv-activated "Python dependencies were NOT installed: .venv is not owned by you or is tracked by git, so nothing in it was run."
+not_said venv-activated "falls back to the python3 on PATH"
+not_called venv-activated "venv-python3"
 
 if [ "${failures}" -ne 0 ]; then
     echo "❌ setup targets: ${failures} check(s) failed" >&2
