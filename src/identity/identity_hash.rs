@@ -1,11 +1,10 @@
 //! Shared identity hash computation utilities
 //!
 //! This module provides canonical hash computation for agent identities.
-//! The same hash algorithm is used by:
-//! - `IdentitySelector` for A2A/outbound channel identity extraction
-//! - `onboard` handler for agent self-registration
-//!
-//! This ensures consistent identity hashing across both flows.
+//! Agent onboarding, identities extracted from request payloads and identities read from
+//! presented credentials share this hash, so the same fields name the same identity across them.
+//! `POST /v1/identity/issue` hashes its fields with `filesystem::calculate_identity_hash`
+//! instead, and a transit token identity's hash also covers its surface's tenant.
 
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;

@@ -52,7 +52,6 @@ const PUBLIC_PATH_PREFIXES: &[&str] = &[
     "/didcomm",                  // DIDComm protocol endpoints
     "/onboard/",                 // Agent onboarding (external access)
     "/agents-api/v1/verify-jwt", // JWT verification is read-only and safe to expose
-    "/agents-api/v1/onboard",    // Agent onboarding (self-registration)
     "/.well-known/",             // DID resolution / well-known
     "/connection-points/",       // DID web resolution for connection points
     "/dids/",                    // DID:webvh log serving
@@ -864,6 +863,7 @@ mod tests {
             .route("/v1/onboard/create-temp-surface", get(ok_handler))
             .route("/v1/gateway/config", get(ok_handler))
             .route("/agents-api/v1/sign-jwt", get(ok_handler))
+            .route("/agents-api/v1/onboard", get(ok_handler))
             // Public routes
             .route("/auth/register/start", get(ok_handler))
             .route("/auth/login/start", get(ok_handler))
@@ -890,7 +890,6 @@ mod tests {
             .route("/didcomm/ws", get(ok_handler))
             .route("/internal/test-support/auth/login", get(ok_handler))
             .route("/onboard/uuid1/rpc", get(ok_handler))
-            .route("/agents-api/v1/onboard", get(ok_handler))
             .route("/agents-api/v1/verify-jwt", get(ok_handler))
             .route("/.well-known/did.json", get(ok_handler))
             .route("/connection-points/cp1/did.json", get(ok_handler))
@@ -1081,6 +1080,7 @@ mod tests {
             "/v1/onboard/create-temp-surface",
             "/v1/gateway/config",
             "/agents-api/v1/sign-jwt",
+            "/agents-api/v1/onboard",
         ];
 
         for path in &protected_paths {
@@ -1176,7 +1176,6 @@ mod tests {
             "/didcomm/ws",
             "/internal/test-support/auth/login",
             "/onboard/uuid1/rpc",
-            "/agents-api/v1/onboard",
             "/agents-api/v1/verify-jwt",
             "/.well-known/did.json",
             "/connection-points/cp1/did.json",

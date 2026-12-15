@@ -1728,6 +1728,11 @@ A rule that derives the managed agent's DID. `ManagedIdentityConfig`
 ([`models.rs`](../src/source_auth/models.rs)) has five modes. It is set per identity
 slot on the surface, and a Transit Point may override it for its own outbound leg.
 
+Surfaces issue identities for their agents and callers through these rules. No management endpoint
+issues an agent identity without the `identity.issue` permission, which only administrators hold
+by default; `POST /v1/identity/issue` and `POST /agents-api/v1/onboard` both need it, from a
+session or a management token.
+
 | Mode | Derives the DID from | Counts in policy as |
 | --- | --- | --- |
 | `payload_extraction` | A field in the request payload metadata. Also accepted on the wire as `from_payload`. | `unverified` |
