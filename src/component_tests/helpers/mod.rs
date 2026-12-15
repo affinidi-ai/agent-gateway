@@ -81,7 +81,7 @@ static RUSTLS: OnceLock<()> = OnceLock::new();
 fn ensure_rustls() {
     RUSTLS.get_or_init(|| {
         // Ignore "already installed" errors in case the binary was also started.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::server::tls::install_crypto_provider();
     });
 }
 

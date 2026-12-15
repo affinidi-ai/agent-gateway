@@ -155,11 +155,8 @@ fn main() -> Result<()> {
 async fn async_main() -> Result<()> {
     // Note: Can't log here yet - logging not initialized
 
-    // Initialize rustls crypto provider (ring backend)
-    // This must be done before any TLS operations
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .map_err(|_| anyhow::anyhow!("Failed to install rustls crypto provider"))?;
+    // Must run before any TLS operation.
+    server::tls::install_crypto_provider().map_err(|_| anyhow::anyhow!("Failed to install rustls crypto provider"))?;
 
     // Initialize dashboard start time
     observability::init_start_time();

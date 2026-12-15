@@ -21,13 +21,12 @@ tokio-util = "0.7.18"
 hyper = { version = "1.8.1", features = ["full"] }
 http-body-util = "0.1.3"
 
-# TLS support - using ring instead of aws-lc for faster builds
+# TLS support - aws-lc-rs for ML-KEM key exchange
 tokio-rustls = { version = "0.26.4", default-features = false, features = [
-    "ring",
+    "aws-lc-rs",
 ] }
-# Below 0.23.48, which deprecates the ring provider this binary uses.
-rustls = { version = ">=0.23.46, <0.23.48", default-features = false, features = [
-    "ring",
+rustls = { version = "0.23.47", default-features = false, features = [
+    "aws-lc-rs",
     "tls12",
 ] }
 rustls-pemfile = "2.2.0"
@@ -275,7 +274,7 @@ hkdf = "0.12"
 x509-parser = "0.18"
 ipnet = { version = "2.11", features = ["serde"] }
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = [
-    "ring",
+    "aws-lc-rs",
     "std",
 ] }
 rustls-pki-types = "1"

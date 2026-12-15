@@ -249,6 +249,13 @@ You also need:
 - **A trusted TLS certificate** for that name, on the load balancer if it terminates
   TLS, otherwise in `[tls]` in `config.toml`. A self-signed certificate works only for
   local testing; remote gateways and DID resolvers reject it.
+  The gateway's own TLS offers the post-quantum key exchanges ML-KEM-1024 and the hybrid
+  X25519MLKEM768 ahead of X25519, P-256 and P-384, so a peer without ML-KEM still connects.
+  Its listeners and its outbound calls (reqwest included) list ML-KEM-1024 first, so
+  gateway-to-gateway TLS uses ML-KEM-1024; a server without it costs one HelloRetryRequest
+  before the hybrid or a classical group is chosen. A load balancer that terminates TLS
+  picks its own groups. Kafka, Pulsar, SMTP and the AWS SDK (`aws-smithy-http-client`, rustls's default groups, no ML-KEM-1024) use
+  their own TLS providers.
 - **Public DID documents.** The gateway publishes DIDs under `/.well-known/` and `/dids/`,
   which anyone verifying your agents must be able to fetch over HTTPS. See
   [Resolvable identities](CAPABILITIES.md#resolvable-identities).
