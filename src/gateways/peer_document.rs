@@ -68,11 +68,12 @@ pub fn opts_in_to_pq_hybrid(document: &Document) -> bool {
     recipient_ml_kem_key(document, &document.find_key_agreement(None)).is_some()
 }
 
-/// Whether the persistent `cache` or the `shared` resolver holds a document of `did` that does
-/// not opt in to the hybrid envelope.
+/// Whether the persistent `cache`, the `shared` resolver or any of `clients`' resolvers holds a
+/// document of `did` that does not opt in to the hybrid envelope.
 async fn holds_classical(
     cache: &DIDCache,
     shared: Option<&DIDCacheClient>,
+    clients: &[Arc<TDKSharedState>],
     did: &str,
 ) -> bool {
     if cache
@@ -82,14 +83,25 @@ async fn holds_classical(
     {
         return true;
     }
-    let Some(shared) = shared else {
-        return false;
-    };
-    shared
-        .get_cache()
-        .get(&DIDCacheClient::hash_did(did))
-        .await
-        .is_some_and(|document| !opts_in_to_pq_hybrid(&document))
+    let key = DIDCacheClient::hash_did(did);
+    let resolvers = shared
+        .map(DIDCacheClient::get_cache)
+        .into_iter()
+        .chain(clients.iter().map(|client| {
+            client
+                .did_resolver()
+                .get_cache()
+        }));
+    for resolver in resolvers {
+        if resolver
+            .get(&key)
+            .await
+            .is_some_and(|document| !opts_in_to_pq_hybrid(&document))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Called for an authenticated hybrid post-quantum message from `peer_did` that the receiving
@@ -101,7 +113,13 @@ pub async fn on_post_quantum_from(peer_did: &str) {
     };
     let cache = manager.get_did_cache();
     let shared = crate::gateways::did_cache::try_shared_resolver().map(Arc::as_ref);
-    if !holds_classical(&cache, shared, peer_did).await || !REFRESHES.acquire(peer_did, Instant::now()) {
+    let mut clients = manager.tdk_states().await;
+    if let Some(registries) =
+        crate::gateways::connection_points::message_processor::get_trust_registry_listener_manager()
+    {
+        clients.extend(registries.tdk_states().await);
+    }
+    if !holds_classical(&cache, shared, &clients, peer_did).await || !REFRESHES.acquire(peer_did, Instant::now()) {
         return;
     }
     let peer_did = peer_did.to_string();
@@ -113,12 +131,6 @@ pub async fn on_post_quantum_from(peer_did: &str) {
                 return;
             }
         };
-        let mut clients = manager.tdk_states().await;
-        if let Some(registries) =
-            crate::gateways::connection_points::message_processor::get_trust_registry_listener_manager()
-        {
-            clients.extend(registries.tdk_states().await);
-        }
         replace_where_cached(&clients, &peer_did, &document).await;
         info!(
             peer = %peer_did,
@@ -220,17 +232,55 @@ mod tests {
         .await
         .unwrap();
 
-        assert!(!holds_classical(&cache, None, PEER).await, "nothing cached");
+        assert!(!holds_classical(&cache, None, &[], PEER).await, "nothing cached");
         cache
             .store(PEER.to_string(), document(KeyAgreementAlgorithm::Mlkem1024), true)
             .await
             .unwrap();
-        assert!(!holds_classical(&cache, None, PEER).await, "post-quantum document cached");
+        assert!(!holds_classical(&cache, None, &[], PEER).await, "post-quantum document cached");
         cache
             .store(PEER.to_string(), document(KeyAgreementAlgorithm::X25519), true)
             .await
             .unwrap();
-        assert!(holds_classical(&cache, None, PEER).await, "classical document cached");
+        assert!(holds_classical(&cache, None, &[], PEER).await, "classical document cached");
+    }
+
+    #[tokio::test]
+    async fn a_classical_document_in_a_client_resolver_needs_a_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::gateways::did_cache::init_shared_resolver()
+            .await
+            .unwrap();
+        let cache = DIDCache::new(crate::gateways::did_cache::DIDCacheConfig {
+            storage_path: dir
+                .path()
+                .to_string_lossy()
+                .to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let client = Arc::new(
+            TDKSharedState::new(crate::gateways::did_cache::headless_tdk_config().unwrap())
+                .await
+                .unwrap(),
+        );
+        let clients = [Arc::clone(&client)];
+        let key = DIDCacheClient::hash_did(PEER);
+
+        assert!(!holds_classical(&cache, None, &clients, PEER).await, "nothing cached");
+        client
+            .did_resolver()
+            .get_cache()
+            .insert(key, document(KeyAgreementAlgorithm::Mlkem1024))
+            .await;
+        assert!(!holds_classical(&cache, None, &clients, PEER).await, "post-quantum copy in the client");
+        client
+            .did_resolver()
+            .get_cache()
+            .insert(key, document(KeyAgreementAlgorithm::X25519))
+            .await;
+        assert!(holds_classical(&cache, None, &clients, PEER).await, "classical copy in the client");
     }
 
     #[tokio::test]

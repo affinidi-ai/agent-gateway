@@ -57,7 +57,7 @@ helper.
 A peer packs the hybrid post-quantum envelope only when its own DID document opts in to it (an
 ML-KEM `keyAgreement` key and the `didcomm/v2;env=pq-hybrid` accept profile). So when an authenticated
 post-quantum message, request or reply, comes from a known peer (see [Downgrade detection](#downgrade-detection)) whose document the gateway
-holds in its DID cache or shared resolver without that opt-in, the peer has just added ML-KEM keys:
+holds in its DID cache, the shared resolver or a client's resolver without that opt-in, the peer has just added ML-KEM keys:
 the gateway re-resolves the document, replaces it in the DID cache (memory and disk), the shared
 resolver and every connection point and trust registry client that holds it, and from then on
 encrypts to the peer post-quantum. It re-resolves one peer at most once a minute; if resolution
