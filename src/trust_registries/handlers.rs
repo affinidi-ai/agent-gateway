@@ -911,6 +911,7 @@ pub async fn reconnect_trust_registry<S: TrustRegistryStore + 'static>(
                     status_after_reconnect(trust_registry.transport, &trust_registry.connection_status)
                 {
                     trust_registry.connection_status = status;
+                    trust_registry.failure_kind = None;
                     trust_registry.updated_at = chrono::Utc::now();
                 }
             }),
@@ -969,31 +970,40 @@ fn status_after_access_check(listed: bool) -> TrustRegistryConnectionStatus {
 
 /// The answer to an access check that got no verdict: 409 when the registry's
 /// connection is marked Failed or signs as another DID, so it must be
-/// reconnected first; 502 naming the code when the registry refused the check
-/// for another reason; 504 when it did not answer; 502 when it could not be
-/// reached. The registry's own message is logged, never returned.
+/// reconnected first; 502 naming the code when the registry or its mediator
+/// refused the check for another reason; 504 when it did not answer; 502 when
+/// it could not be reached. The refusal's own message is logged, never returned.
 fn access_check_failure(error: &TrustRegistryError) -> (StatusCode, String) {
     match error {
         TrustRegistryError::NoConnection(_) | TrustRegistryError::NotFound(_) => {
             (StatusCode::CONFLICT, "The trust registry's connection must be reconnected first".to_string())
         }
         TrustRegistryError::ProblemReport(code, _) => {
-            let code = Some(code.as_str())
-                .filter(|code| {
-                    !code.is_empty()
-                        && code.len() <= 128
-                        && code
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || ":/._-".contains(c))
-                })
-                .unwrap_or("unknown");
-            (StatusCode::BAD_GATEWAY, format!("The trust registry refused the access check ({code})"))
+            (StatusCode::BAD_GATEWAY, format!("The trust registry refused the access check ({})", printable_code(code)))
         }
+        TrustRegistryError::MediatorRefusal(code, _) => (
+            StatusCode::BAD_GATEWAY,
+            format!("The trust registry's mediator refused the access check ({})", printable_code(code)),
+        ),
         TrustRegistryError::Timeout(_) => {
             (StatusCode::GATEWAY_TIMEOUT, "The trust registry did not answer the access check".to_string())
         }
         _ => (StatusCode::BAD_GATEWAY, "The trust registry could not be reached for the access check".to_string()),
     }
+}
+
+/// A peer's refusal code as it may be shown to a user: up to 128 characters of
+/// letters, digits and `:/._-`, otherwise `unknown`.
+fn printable_code(code: &str) -> &str {
+    Some(code)
+        .filter(|code| {
+            !code.is_empty()
+                && code.len() <= 128
+                && code
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || ":/._-".contains(c))
+        })
+        .unwrap_or("unknown")
 }
 
 /// Ask a registry reached by admin DID whether it lists the gateway's DID, with
@@ -2464,6 +2474,11 @@ mod tests {
                 E::ProblemReport("bad code\n<script>".into(), String::new()),
                 StatusCode::BAD_GATEWAY,
                 "The trust registry refused the access check (unknown)",
+            ),
+            (
+                E::MediatorRefusal("e.p.me.unauthorized".into(), "secret detail".into()),
+                StatusCode::BAD_GATEWAY,
+                "The trust registry's mediator refused the access check (e.p.me.unauthorized)",
             ),
             (
                 E::Timeout("30s".into()),

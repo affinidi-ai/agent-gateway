@@ -70,13 +70,12 @@ pub(crate) async fn run(
             Ok(None) => {
                 // Timeout or a transient disconnect. The SDK reconnects the
                 // socket in the background; re-check the connection and retry.
+                connection.liveness.forget();
                 continue;
             }
             Err(e) => {
                 warn!("TR reader: stream error for '{}': {:?}", trust_registry_id, e);
-                connection
-                    .fail_all_waiters()
-                    .await;
+                stream_lost(&connection).await;
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         }
@@ -96,6 +95,15 @@ pub(crate) async fn run(
     info!("TR reader: stopped for '{}'", trust_registry_id);
 }
 
+/// Fail the queries waiting on `connection` and have the next one check its
+/// websocket, which the SDK reconnects in the background.
+async fn stream_lost(connection: &TrustRegistryConnection) {
+    connection
+        .fail_all_waiters()
+        .await;
+    connection.liveness.forget();
+}
+
 /// Route one inbound message: demux query responses by `thid`, otherwise drive
 /// connection-setup status transitions.
 async fn handle_message(
@@ -104,6 +112,7 @@ async fn handle_message(
     store: &Option<Arc<dyn TrustRegistryStore>>,
     ws_state: &Option<WsState>,
 ) {
+    connection.liveness.heard();
     let thid = message
         .thid
         .clone()
@@ -158,6 +167,7 @@ async fn handle_message(
             let result = PollResult {
                 msg_type: message.typ.clone(),
                 body: message.body.clone(),
+                from_mediator: false,
             };
             if !connection
                 .deliver_response(&thid, result)
@@ -297,9 +307,37 @@ async fn handle_refusal(
     store: &Option<Arc<dyn TrustRegistryStore>>,
     ws_state: &Option<WsState>,
 ) {
+    let (code, comment) = refusal_reason(message, refusal);
+    if is_warning(&code) {
+        if code == DUPLICATE_CHANNEL {
+            connection.liveness.forget();
+        }
+        warn!(
+            code = ?for_log(&code, 128),
+            comment = ?for_log(&comment, 256),
+            "TR reader: warning for '{}', keeping its status and its queries",
+            connection.trust_registry_id
+        );
+        return;
+    }
+    if let Some(reason) = mediator_limit(message, refusal) {
+        crate::metrics::backends::prometheus::track_trust_registry_mediator_limited(
+            &connection.trust_registry_id,
+            reason,
+        );
+        warn!(
+            code = ?for_log(&code, 128),
+            reason,
+            "TR reader: the mediator could not deliver traffic to trust registry '{}'; its trust checks may \
+             fail until that clears. {}",
+            connection.trust_registry_id,
+            mediator_hint(reason)
+        );
+    }
     let result = PollResult {
         msg_type: message.typ.clone(),
         body: message.body.clone(),
+        from_mediator: !sent_by_registry(connection, message.from.as_deref()),
     };
     for query_thread in std::iter::once(thid).chain(named_threads(refusal)) {
         if connection
@@ -321,8 +359,15 @@ async fn handle_refusal(
         );
         return;
     }
+    if is_transient(message, refusal) && is_connected(connection, store).await {
+        debug!(
+            comment = ?for_log(&comment, 256),
+            "TR reader: passing refusal for '{}', keeping its status",
+            connection.trust_registry_id
+        );
+        return;
+    }
     // Not a reply to a query → the registry rejected the gateway.
-    let (code, comment) = refusal_reason(message, refusal);
     let from_registry = sent_by_registry(connection, message.from.as_deref());
     error!(
         code = ?for_log(&code, 128),
@@ -335,6 +380,111 @@ async fn handle_refusal(
         withdraw_approval(connection, store).await;
     }
     update_status(&connection.trust_registry_id, TrustRegistryConnectionStatus::Failed, store, ws_state).await;
+}
+
+/// Whether a refusal reports a passing transport condition rather than the
+/// registry turning the gateway away: a DIDComm warning (`w.` sorter, such as
+/// the mediator closing a superseded websocket), or any refusal
+/// [`mediator_limit`] gives a reason for.
+fn is_transient(
+    message: &DIDCommMessage,
+    refusal: Option<&TrustTaskRefusal>,
+) -> bool {
+    let (code, _) = refusal_reason(message, refusal);
+    is_warning(&code) || mediator_limit(message, refusal).is_some()
+}
+
+/// A DIDComm warning (`w.` sorter) refuses nothing, whatever the status.
+fn is_warning(code: &str) -> bool {
+    code.starts_with("w.")
+}
+
+/// The mediator's descriptor for a message it dropped after its forwarding retries ran out.
+const FORWARDING_ABANDONED: &str = "me.res.forwarding.abandoned";
+
+/// The mediator's descriptor for a forward it refused because its forwarding queue is full.
+const FORWARDING_QUEUE_LIMIT: &str = "me.res.forwarding.queue.limit";
+
+/// The mediator's descriptor for a message it refused because its storage is full.
+const STORAGE_FULL: &str = "me.res.storage.full";
+
+/// The descriptor for a DID the mediator could not resolve, such as the next
+/// hop of a forward.
+const DID_RESOLVE: &str = "did.resolve";
+
+/// Whether problem code `code` (`sorter.scope.descriptor`) carries `descriptor`.
+fn has_descriptor(
+    code: &str,
+    descriptor: &str,
+) -> bool {
+    code.split_once('.')
+        .and_then(|(_, rest)| rest.split_once('.'))
+        .is_some_and(|(_, rest)| rest == descriptor || rest.starts_with(&format!("{descriptor}.")))
+}
+
+/// The mediator's warning on a websocket it closes because another one for the
+/// same DID replaced it.
+const DUPLICATE_CHANNEL: &str = "w.websocket.duplicate-channel";
+
+/// Whether the registry is Connected. Only a working connection can wait out
+/// a refused message: before approval, a refused setup is never answered.
+async fn is_connected(
+    connection: &TrustRegistryConnection,
+    store: &Option<Arc<dyn TrustRegistryStore>>,
+) -> bool {
+    let Some(store) = store else {
+        return true;
+    };
+    may_wait_out(
+        store
+            .get(&connection.trust_registry_id)
+            .await,
+    )
+}
+
+/// Whether a registry read as `read` waits out a passing refusal: it is
+/// Connected, or its record cannot be read just now, which says nothing about
+/// the connection.
+fn may_wait_out(read: anyhow::Result<Option<TrustRegistry>>) -> bool {
+    match read {
+        Ok(Some(registry)) => registry.connection_status == TrustRegistryConnectionStatus::Connected,
+        Ok(None) => false,
+        Err(_) => true,
+    }
+}
+
+/// Why the mediator limited the connection, as a metric label, when a refusal
+/// reports a mediator limit or another condition on the mediator's side that
+/// reconnecting would not change, rather than a warning or a rejection.
+fn mediator_limit(
+    message: &DIDCommMessage,
+    refusal: Option<&TrustTaskRefusal>,
+) -> Option<&'static str> {
+    let (code, _) = refusal_reason(message, refusal);
+    if code.contains(".limits.queue") || has_descriptor(&code, FORWARDING_QUEUE_LIMIT) {
+        Some("queue_full")
+    } else if code.contains(".limits.") {
+        Some("rate_limited")
+    } else if has_descriptor(&code, FORWARDING_ABANDONED) {
+        Some("forward_abandoned")
+    } else if has_descriptor(&code, STORAGE_FULL) {
+        Some("storage_full")
+    } else if has_descriptor(&code, DID_RESOLVE) {
+        Some("did_resolve")
+    } else if refusal.is_some_and(|refusal| refusal.retryable) {
+        Some("retryable")
+    } else {
+        None
+    }
+}
+
+/// What an operator checks on the mediator for a [`mediator_limit`] reason.
+fn mediator_hint(reason: &str) -> &'static str {
+    match reason {
+        "storage_full" => "The mediator's storage is full and needs its operator",
+        "did_resolve" => "The mediator could not resolve a DID; check its DID resolver",
+        _ => "Check the mediator's rate and queue limits",
+    }
 }
 
 /// The threads a `trust-task-error` names in its own correlators: its
@@ -466,6 +616,9 @@ async fn update_status(
     let applied = new_status.clone();
     let change = Box::new(move |tr: &mut TrustRegistry| {
         if may_move(&tr.connection_status, &new_status) {
+            if new_status == TrustRegistryConnectionStatus::Failed {
+                tr.failure_kind = Some(crate::trust_registries::types::FailureKind::Rejected);
+            }
             if new_status == TrustRegistryConnectionStatus::Connected {
                 tr.registry_approved = true;
             }
@@ -538,6 +691,7 @@ mod tests {
             transport: crate::trust_registries::transport::RegistryTransport::ConnectionPoint,
             client: crate::trust_registries::test_builds::offline_client().await,
             response_waiters: Arc::new(Mutex::new(HashMap::new())),
+            liveness: Default::default(),
         };
         (connection, Some(Arc::new(store) as Arc<dyn TrustRegistryStore>), dir)
     }
@@ -1070,6 +1224,324 @@ mod tests {
         }
     }
 
+    fn problem_report_coded(
+        code: &str,
+        from: &str,
+    ) -> DIDCommMessage {
+        DIDCommMessage::build(
+            uuid::Uuid::new_v4().to_string(),
+            MSG_TYPE_PROBLEM_REPORT.to_string(),
+            serde_json::json!({ "code": code, "comment": "transient" }),
+        )
+        .thid(uuid::Uuid::new_v4().to_string())
+        .from(from.to_string())
+        .finalize()
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_channel_warning_from_the_mediator_keeps_a_connected_registry() {
+        let (connection, store, _dir) = registry_with(TrustRegistryConnectionStatus::Connected).await;
+        let mediator = connection
+            .mediator_did
+            .clone();
+
+        handle_message(problem_report_coded("w.websocket.duplicate-channel", &mediator), &connection, &store, &None)
+            .await;
+
+        assert_eq!(status_of(&store, &connection).await, TrustRegistryConnectionStatus::Connected);
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_channel_warning_makes_the_next_query_check_the_websocket() {
+        let (connection, store, _dir) = registry_with(TrustRegistryConnectionStatus::Connected).await;
+        let mediator = connection
+            .mediator_did
+            .clone();
+        connection.liveness.heard();
+
+        handle_message(problem_report_coded("w.websocket.duplicate-channel", &mediator), &connection, &store, &None)
+            .await;
+
+        assert!(
+            !connection
+                .liveness
+                .heard_within(Duration::from_secs(3600)),
+            "the mediator closes the socket it sends this warning on"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_warning_on_a_query_thread_is_not_that_query_answer() {
+        let (connection, store, _dir) = registry_with(TrustRegistryConnectionStatus::Connected).await;
+        let mediator = connection
+            .mediator_did
+            .clone();
+        connection.liveness.heard();
+        let thread = super::super::communication::new_request_thread();
+        let (waiter, mut answer) = tokio::sync::oneshot::channel();
+        connection
+            .response_waiters
+            .lock()
+            .await
+            .insert(thread.clone(), waiter);
+        let mut warning = problem_report_coded("w.websocket.duplicate-channel", &mediator);
+        warning.thid = Some(thread);
+
+        handle_message(warning, &connection, &store, &None).await;
+
+        assert!(answer.try_recv().is_err(), "the query still waits for its own answer");
+        assert!(
+            !connection
+                .liveness
+                .heard_within(Duration::from_secs(3600)),
+            "the mediator closes the socket it sends this warning on"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stream_error_makes_the_next_query_check_the_websocket() {
+        let (connection, _store, _dir) = registry_with(TrustRegistryConnectionStatus::Connected).await;
+        connection.liveness.heard();
+
+        stream_lost(&connection).await;
+
+        assert!(
+            !connection
+                .liveness
+                .heard_within(Duration::from_secs(3600))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_warning_before_the_setup_is_approved_keeps_the_status() {
+        for status in [TrustRegistryConnectionStatus::Connecting, TrustRegistryConnectionStatus::AwaitingApproval] {
+            let (connection, store, _dir) = registry_with(status.clone()).await;
+            let mediator = connection
+                .mediator_did
+                .clone();
+
+            handle_message(
+                problem_report_coded("w.websocket.duplicate-channel", &mediator),
+                &connection,
+                &store,
+                &None,
+            )
+            .await;
+
+            assert_eq!(status_of(&store, &connection).await, status, "a warning refuses nothing");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn any_message_the_websocket_delivers_marks_the_connection_heard_from() {
+        let (connection, store, _dir) = registry_with(TrustRegistryConnectionStatus::Connected).await;
+        let quiet = Duration::from_secs(3600);
+        tokio::time::advance(quiet).await;
+        assert!(
+            !connection
+                .liveness
+                .heard_within(quiet)
+        );
+
+        handle_message(sent_by(problem_report("thid-anything"), Some(STRANGER)), &connection, &store, &None).await;
+
+        assert!(
+            connection
+                .liveness
+                .heard_within(Duration::from_secs(1))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_mediator_limit_is_counted_for_the_registry_it_limits() {
+        let (connection, store, _dir) = registry_with(TrustRegistryConnectionStatus::Connected).await;
+        let mediator = connection
+            .mediator_did
+            .clone();
+        let counted = |reason: &str| {
+            crate::metrics::backends::prometheus::TRUST_REGISTRY_MEDIATOR_LIMITED
+                .with_label_values(&[
+                    connection
+                        .trust_registry_id
+                        .as_str(),
+                    reason,
+                ])
+                .get()
+        };
+
+        handle_message(problem_report_coded("e.p.limits.queue.peer", &mediator), &connection, &store, &None).await;
+        handle_message(problem_report_coded("e.p.limits.rate", &mediator), &connection, &store, &None).await;
+        handle_message(problem_report_coded("e.p.me.res.forwarding.abandoned", &mediator), &connection, &store, &None)
+            .await;
+
+        assert_eq!(counted("queue_full"), 1);
+        assert_eq!(counted("rate_limited"), 1);
+        assert_eq!(counted("forward_abandoned"), 1);
+    }
+
+    const MEDIATOR_SIDE_CODES: [(&str, &str); 3] = [
+        ("e.p.me.res.forwarding.queue.limit", "queue_full"),
+        ("e.m.me.res.storage.full", "storage_full"),
+        ("e.p.did.resolve", "did_resolve"),
+    ];
+
+    #[tokio::test]
+    async fn a_full_forwarding_queue_full_storage_or_an_unresolved_did_is_counted_with_its_reason() {
+        for (code, reason) in MEDIATOR_SIDE_CODES {
+            let (connection, store, _dir) = registry_with(TrustRegistryConnectionStatus::Connected).await;
+            let mediator = connection
+                .mediator_did
+                .clone();
+
+            handle_message(problem_report_coded(code, &mediator), &connection, &store, &None).await;
+
+            assert_eq!(
+                crate::metrics::backends::prometheus::TRUST_REGISTRY_MEDIATOR_LIMITED
+                    .with_label_values(&[
+                        connection
+                            .trust_registry_id
+                            .as_str(),
+                        reason,
+                    ])
+                    .get(),
+                1,
+                "{code}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_full_forwarding_queue_full_storage_or_an_unresolved_did_keeps_a_connected_registry() {
+        for (code, _) in MEDIATOR_SIDE_CODES {
+            let (connection, store, _dir) = registry_with(TrustRegistryConnectionStatus::Connected).await;
+            let mediator = connection
+                .mediator_did
+                .clone();
+
+            handle_message(problem_report_coded(code, &mediator), &connection, &store, &None).await;
+
+            assert_eq!(status_of(&store, &connection).await, TrustRegistryConnectionStatus::Connected, "{code}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unresolved_did_before_the_setup_is_approved_marks_the_registry_failed() {
+        let (connection, store, _dir) = registry_with(TrustRegistryConnectionStatus::Connecting).await;
+        let mediator = connection
+            .mediator_did
+            .clone();
+
+        handle_message(problem_report_coded("e.p.did.resolve", &mediator), &connection, &store, &None).await;
+
+        assert_eq!(status_of(&store, &connection).await, TrustRegistryConnectionStatus::Failed);
+    }
+
+    #[test]
+    fn a_descriptor_matches_whole_segments_after_the_sorter_and_scope() {
+        assert!(has_descriptor("e.p.did.resolve", DID_RESOLVE));
+        assert!(has_descriptor("e.m.me.res.storage.full", STORAGE_FULL));
+        assert!(has_descriptor("e.p.me.res.storage.full.disk", STORAGE_FULL));
+        assert!(!has_descriptor("e.p.me.res.storage.fullness", STORAGE_FULL));
+        assert!(!has_descriptor("e.p.xdid.resolve", DID_RESOLVE));
+        assert!(!has_descriptor("e.p.trust.did.resolve", DID_RESOLVE));
+        assert!(!has_descriptor("did.resolve", DID_RESOLVE));
+    }
+
+    #[test]
+    fn a_registry_whose_record_cannot_be_read_waits_out_a_passing_refusal() {
+        assert!(may_wait_out(Err(anyhow::anyhow!("store briefly unreadable"))));
+        assert!(!may_wait_out(Ok(None)), "a deleted registry has nothing to keep");
+    }
+
+    #[tokio::test]
+    async fn a_limit_refusal_from_the_mediator_or_the_registry_keeps_a_connected_registry() {
+        for code in ["e.p.limits.queue.peer", "e.p.limits.rate"] {
+            for from in ["did:example:mediator", REGISTRY] {
+                let (connection, store, _dir) = registry_with(TrustRegistryConnectionStatus::Connected).await;
+
+                handle_message(problem_report_coded(code, from), &connection, &store, &None).await;
+
+                assert_eq!(
+                    status_of(&store, &connection).await,
+                    TrustRegistryConnectionStatus::Connected,
+                    "{code} from {from}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_passing_refusal_before_the_setup_is_approved_marks_the_registry_failed() {
+        for status in [TrustRegistryConnectionStatus::Connecting, TrustRegistryConnectionStatus::AwaitingApproval] {
+            let (connection, store, _dir) = registry_with(status.clone()).await;
+            let mediator = connection
+                .mediator_did
+                .clone();
+
+            handle_message(problem_report_coded("e.p.limits.queue.peer", &mediator), &connection, &store, &None).await;
+
+            assert_eq!(
+                status_of(&store, &connection).await,
+                TrustRegistryConnectionStatus::Failed,
+                "a setup refused while {status:?} is never approved, so the operator must reconnect"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_forward_the_mediator_abandoned_keeps_a_connected_registry() {
+        let (connection, store, _dir) = registry_with(TrustRegistryConnectionStatus::Connected).await;
+        let mediator = connection
+            .mediator_did
+            .clone();
+
+        handle_message(problem_report_coded("e.p.me.res.forwarding.abandoned", &mediator), &connection, &store, &None)
+            .await;
+
+        assert_eq!(status_of(&store, &connection).await, TrustRegistryConnectionStatus::Connected);
+    }
+
+    #[tokio::test]
+    async fn a_forward_the_next_hop_refused_marks_the_registry_failed() {
+        for code in ["e.p.me.res.forwarding.refused", "e.p.me.res.forwarding.endpoint-not-permitted"] {
+            let (connection, store, _dir) = registry_with(TrustRegistryConnectionStatus::Connected).await;
+            let mediator = connection
+                .mediator_did
+                .clone();
+
+            handle_message(problem_report_coded(code, &mediator), &connection, &store, &None).await;
+
+            assert_eq!(status_of(&store, &connection).await, TrustRegistryConnectionStatus::Failed, "{code}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retryable_trust_task_error_keeps_a_connected_registry() {
+        let (connection, store, _dir) = registry_with(TrustRegistryConnectionStatus::Connected).await;
+        let mut refusal = trust_task_error("thid-transient");
+        refusal.body["payload"]["retryable"] = serde_json::json!(true);
+
+        handle_message(refusal, &connection, &store, &None).await;
+
+        assert_eq!(status_of(&store, &connection).await, TrustRegistryConnectionStatus::Connected);
+    }
+
+    #[test]
+    fn only_warnings_limits_and_retryable_refusals_are_transient() {
+        let report = |code: &str| problem_report_coded(code, REGISTRY);
+        assert!(is_transient(&report("w.websocket.duplicate-channel"), None));
+        assert!(is_transient(&report("e.p.limits.queue.peer"), None));
+        assert!(!is_transient(&report("e.p.rejected"), None));
+        assert!(!is_transient(&report("e.p.msg.forbidden"), None));
+        assert!(!is_transient(&report("waiting"), None), "a code is a warning only by its `w.` sorter");
+
+        let document = trust_task_error("thid");
+        let mut refusal = TrustTaskRefusal::from_document(&document.body).expect("a trust-task-error");
+        assert!(!is_transient(&document, Some(&refusal)));
+        refusal.retryable = true;
+        assert!(is_transient(&document, Some(&refusal)));
+    }
+
     #[tokio::test]
     async fn a_refusal_from_another_sender_or_none_keeps_the_status() {
         for from in [Some(STRANGER), None] {
@@ -1196,6 +1668,49 @@ mod tests {
                 .body,
             serde_json::json!({ "recognized": true })
         );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_delivered_to_a_query_says_whether_the_mediator_sent_it() {
+        let (connection, store, _dir) = registry_with(TrustRegistryConnectionStatus::Connected).await;
+        let mediator = connection
+            .mediator_did
+            .clone();
+        let mut from_mediator = awaiting(&connection, "thid-mediator").await;
+        let mut from_registry = awaiting(&connection, "thid-registry").await;
+
+        handle_message(sent_by(problem_report("thid-mediator"), Some(&mediator)), &connection, &store, &None).await;
+        handle_message(problem_report("thid-registry"), &connection, &store, &None).await;
+
+        assert!(
+            from_mediator
+                .try_recv()
+                .unwrap()
+                .from_mediator
+        );
+        assert!(
+            !from_registry
+                .try_recv()
+                .unwrap()
+                .from_mediator
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rejection_records_why_the_registry_failed() {
+        let (connection, store, _dir) = registry_with(TrustRegistryConnectionStatus::Connected).await;
+
+        handle_message(problem_report("registry-thread-1"), &connection, &store, &None).await;
+
+        let stored = store
+            .as_ref()
+            .expect("store")
+            .get(&connection.trust_registry_id)
+            .await
+            .expect("get")
+            .expect("stored");
+        assert_eq!(stored.connection_status, TrustRegistryConnectionStatus::Failed);
+        assert_eq!(stored.failure_kind, Some(crate::trust_registries::types::FailureKind::Rejected));
     }
 
     #[tokio::test]

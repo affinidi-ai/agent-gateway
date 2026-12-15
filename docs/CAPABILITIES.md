@@ -320,10 +320,57 @@ does not count, because the registry answers it whether or not it approved this 
 connection the registry never approved, or whose approval was withdrawn, stays as it is, and so
 does a registry that got stuck at Connecting before this record existed: it becomes Connected when
 the registry approves again, or when the connection is created again.
+
 A rejection from the registry or its mediator marks the connection Failed, and it stays Failed
-until an operator reconnects it. Messages about the connection from any other sender are ignored.
-An `admin_did`
-connection ignores setup messages: only an access check moves it to Connected.
+until an operator reconnects it. A DIDComm warning (a code starting `w.`, such as the mediator closing a websocket
+another one replaced) is never a rejection or a query's answer, and leaves the status as it is. On a Connected
+registry a report of a passing condition is not a rejection either and leaves it Connected: a
+mediator limit (a code containing `.limits.`, such as a full queue), a full forwarding queue
+(`me.res.forwarding.queue.limit`), a message the mediator dropped after its forwarding retries
+(`e.p.me.res.forwarding.abandoned`), full mediator storage (`me.res.storage.full`), a DID the
+mediator could not resolve (`did.resolve`), or a Trust Tasks refusal marked `retryable`. Before
+the setup is approved such a report marks it Failed, since a refused setup is never answered. Messages about the connection from any other sender are
+ignored. An `admin_did` connection ignores setup messages: only an access check moves it to
+Connected.
+
+A query checks its connection with a status request before sending when nothing has been heard
+on the connection's websocket yet, when it has delivered nothing for 30 seconds, when its
+stream failed or disconnected, when an earlier query could not be forwarded or timed out with
+nothing delivered since it was sent, or after the mediator warned that it closed the websocket
+for a duplicate one; while answers keep arriving it sends at once. A connection that turns out
+stale is rebuilt once per query, or moved to a replacement another build already installed. A
+rebuild closes the stale connection once the registry's keys are loaded, before it opens the
+new websocket. When a rebuild fails, the background retry under `[reconnect_policy]` rebuilds
+it. Until that retry is due a query starts no rebuild of its own: it fails at once as
+`TRUST_REGISTRY_UNREACHABLE`, naming when the next attempt is. A stale connection a rebuild
+failed before closing stays installed, and the retry keeps it, ending the backoff, when its
+websocket has delivered something within the last 30 seconds. Each rebuild opens a new
+mediator websocket, so this keeps a mediator that throttles new websockets from refusing the
+gateway for as long as traffic lasts. While the mediator limits a Connected registry it stays
+Connected; see the mediator limit metric in [`OBSERVABILITY.md`](OBSERVABILITY.md#trust-registry-mediator-limit-metric).
+
+When a query finds a Connected or Connecting registry's connection dead and cannot rebuild it,
+the registry is marked Failed for a temporary reason (`failure_kind: "temporary"` on the record)
+and the gateway retries it in the background by the reconnect policy's backoff. While an attempt
+runs the registry shows Connecting, after a failed attempt Failed again, and once a connection is
+built, or the installed one has recovered by itself, Connected, with no reconnect needed. Queries
+meanwhile fail at once with "temporarily unavailable; retrying automatically". A registry Failed
+by a rejection (`failure_kind: "rejected"`), or Failed with no recorded kind, is not retried and
+stays Failed until an operator reconnects it; a background attempt that cannot be retried makes a
+temporary failure a rejection. A connection is found dead only when its websocket has delivered
+nothing for 30 seconds, or since a query it left unanswered, and a status check to the mediator
+also gets no answer. Unanswered queries alone never mark a registry Failed: under mediator
+throttling they are common while the websocket still delivers, and the mediator limit metric
+shows them.
+
+A refusal answering a query keeps the code `TRUST_REGISTRY_PROBLEM_REPORT` whether the registry
+or its mediator sent it; the detail of one from the mediator starts with "mediator refused". The
+`trust check: error` log line names where a failed query failed in `failure_layer`: `gateway`
+when no answer came back (`TRUST_REGISTRY_UNREACHABLE`, `QUERY_FAILED`, `QUERY_TIMEOUT`),
+`mediator` when the registry's mediator refused it, and `trust_registry` when the registry refused
+it or its answer could not be read (`TRUST_REGISTRY_PARSE_ERROR`). Other failures, which send no
+query, leave it empty. An access check the mediator refuses answers `502` naming the mediator
+and its code.
 
 An `admin_did` registry's `registry_did` and `mediator_did` must each be a `did:web`,
 `did:webvh` or `did:peer`, and a DID rather than a DID URL (no path, query or fragment); a `did:web` with a port (`did:web:registry.example%3A8443`) is read

@@ -912,6 +912,65 @@ allow if {
     ));
 }
 
+#[given(
+    expr = "the surface has a policy that denies unless every caller Trust Check succeeded, with deny reason {string}"
+)]
+fn surface_has_policy_denying_unless_caller_trust_checks_ok_with_reason(
+    world: &mut SurfaceWorld,
+    reason: String,
+) {
+    let policy_id = format!("bdd-trust-check-deny-with-reason-{}", uuid::Uuid::new_v4());
+    let rego = format!(
+        r#"package surface.policy
+
+default allow := false
+
+allow if {{
+    count([r | r := input.trust_check_results.caller[_]; r.ok == false]) == 0
+}}
+
+deny_reason := {reason:?} if not allow
+"#
+    );
+    world
+        .surface_config
+        .request_policy = Some(PolicyDefinitionFixture::new(
+        policy_id,
+        "BDD surface policy: deny with a reason unless every caller Trust Check succeeded",
+        &rego,
+    ));
+}
+
+#[given(
+    "the surface has a policy that lets a request through when a caller Trust Check got no answer from its trust registry"
+)]
+fn surface_has_policy_allowing_unanswered_caller_trust_checks(world: &mut SurfaceWorld) {
+    let policy_id = format!("bdd-trust-check-continue-on-error-{}", uuid::Uuid::new_v4());
+    let rego = r#"package surface.policy
+
+default allow := false
+
+unanswered := {"TRUST_REGISTRY_UNREACHABLE", "QUERY_FAILED", "QUERY_TIMEOUT"}
+
+passes(r) if r.ok
+
+passes(r) if r.error.code in unanswered
+
+allow if {
+    every r in input.trust_check_results.caller {
+        passes(r)
+    }
+}
+"#;
+    world
+        .surface_config
+        .request_policy = Some(PolicyDefinitionFixture::new(
+        policy_id,
+        "BDD surface policy: let a request through when its trust registry did not answer",
+        rego,
+    ));
+}
+
 #[given(expr = "surface {string} derives inbound identity from mapped A2A metadata fields {string} and {string}")]
 async fn surface_derives_inbound_identity_from_mapped_a2a_metadata(
     world: &mut SurfaceWorld,

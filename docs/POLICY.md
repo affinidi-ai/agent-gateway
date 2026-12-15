@@ -25,7 +25,16 @@ There are exactly two policy planes — **Gateway** (appliance-to-appliance) and
 request reached over Fabric, and an Access Point or surface policy refusing a single MCP JSON-RPC
 request on any path send their deny reason to the caller, so it must not include `input` data the
 caller should not see. A gateway policy's `deny_reason` never reaches a caller, on the
-direct path or over Fabric; it is recorded in the audit only. A gateway policy may also define
+direct path or over Fabric; it is recorded in the audit only. When a surface or Transit Point
+policy refuses a request without a `deny_reason` of its own and a Trust Check of that request got
+no answer from its trust registry (`TRUST_REGISTRY_UNREACHABLE`, `QUERY_FAILED` or
+`QUERY_TIMEOUT`), the caller is told "trust registry could not be reached (`<code>`)", with the
+code only and never the check's detail, in the place the policy's `deny_reason` would take. On
+the direct and MCP proxy paths a single MCP JSON-RPC request gets it after "Agent trust policy
+denied the request: " in its MCP error (a `tools/call` on a Legacy SSE session in the tool
+policy error), and any other request in the `403` message after "Agent trust policy denied the
+request: "; on the outbound path it follows "Request blocked by surface policy: ". A policy's
+own `deny_reason` still wins. A gateway policy may also define
 `data.gateway.policy.caller_deny`, evaluated once the caller's identity is resolved; see
 [Gateway caller rule](#gateway-caller-rule).
 

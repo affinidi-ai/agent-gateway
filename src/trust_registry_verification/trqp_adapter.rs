@@ -182,6 +182,7 @@ fn map_error(err: TrustRegistryError) -> TrqpClientError {
         | TrustRegistryError::Unsupported(msg) => TrqpClientError::QueryFailed(msg),
         TrustRegistryError::ParseError(msg) => TrqpClientError::ParseError(msg),
         TrustRegistryError::ProblemReport(code, message) => TrqpClientError::ProblemReport { code, message },
+        TrustRegistryError::MediatorRefusal(code, message) => TrqpClientError::MediatorRefusal { code, message },
     }
 }
 
@@ -209,6 +210,17 @@ mod tests {
         match map_error(TrustRegistryError::ParseError("bad json".into())) {
             TrqpClientError::ParseError(msg) => assert_eq!(msg, "bad json"),
             other => panic!("expected ParseError, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn map_error_keeps_a_mediator_refusal_apart_from_the_registrys() {
+        match map_error(TrustRegistryError::MediatorRefusal("w.m.me.res.storage.busy".into(), "later".into())) {
+            TrqpClientError::MediatorRefusal { code, message } => {
+                assert_eq!(code, "w.m.me.res.storage.busy");
+                assert_eq!(message, "later");
+            }
+            other => panic!("expected MediatorRefusal, got {:?}", other),
         }
     }
 

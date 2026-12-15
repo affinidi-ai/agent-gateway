@@ -145,6 +145,7 @@ pub(crate) fn script_replies(
         .map(|(msg_type, body)| crate::comm::didcomm::trust_registry::PollResult {
             msg_type: msg_type.to_string(),
             body,
+            from_mediator: false,
         })
         .collect();
     scripted().insert(

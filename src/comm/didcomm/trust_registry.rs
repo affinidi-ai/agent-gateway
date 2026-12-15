@@ -7,6 +7,8 @@ use super::client::DIDCommClient;
 pub struct PollResult {
     pub msg_type: String,
     pub body: serde_json::Value,
+    /// The registry's mediator sent it, not the registry.
+    pub from_mediator: bool,
 }
 
 /// Pack a DIDComm message and forward it via the mediator.

@@ -174,6 +174,7 @@ fn authority_not_found(
         error_code: Some(AUTHORITY_NOT_FOUND),
         error_detail: Some(&detail),
         latency_ms: 0,
+        refused_by_mediator: false,
     });
     synthesize_failure(element, AUTHORITY_NOT_FOUND, detail)
 }

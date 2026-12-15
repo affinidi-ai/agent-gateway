@@ -223,8 +223,10 @@ pub(crate) enum OutboundPipelineError {
     #[error("Request blocked by gateway policy")]
     GatewayPolicyError(crate::observability::PolicyEvaluationError),
 
+    /// The surface's outbound policy denied the request; the caller is told
+    /// only that a trust registry could not be reached, when that is why.
     #[error("Request blocked by surface policy")]
-    SurfacePolicyDenied,
+    SurfacePolicyDenied { reason: Option<String> },
 
     /// The Transit Point's own policy denied the request; the caller is told
     /// the policy's `deny_reason` when it set one.
@@ -429,7 +431,7 @@ impl OutboundPipelineError {
 
             Self::GatewayPolicyDenied
             | Self::GatewayPolicyError(_)
-            | Self::SurfacePolicyDenied
+            | Self::SurfacePolicyDenied { .. }
             | Self::TransitPointPolicyDenied { .. }
             | Self::SurfacePolicyError(_)
             | Self::TransitPointResponsePolicyDenied
@@ -582,7 +584,8 @@ impl IntoResponse for OutboundPipelineError {
         ) {
             return crate::protocols::no_transit_point_response();
         }
-        if let Self::TransitPointPolicyDenied { reason: Some(reason) } = &self
+        if let Self::TransitPointPolicyDenied { reason: Some(reason) }
+        | Self::SurfacePolicyDenied { reason: Some(reason) } = &self
             && !reason.is_empty()
         {
             return create_error_response(self.status_code(), &format!("{self}: {reason}"));
@@ -4604,7 +4607,13 @@ async fn step_surface_opa_policy(
         Ok(decision) => {
             audit.record(false, decision.reason.as_deref());
             warn!(request_id = %ctx.trace_id, "Outbound channel OPA policy denied");
-            return Err(OutboundPipelineError::SurfacePolicyDenied);
+            return Err(OutboundPipelineError::SurfacePolicyDenied {
+                reason: crate::trust_registry_verification::trust_check_element::unreachable_registry_reason(
+                    decision.reason.as_deref(),
+                    ctx.trust_check_results
+                        .as_ref(),
+                ),
+            });
         }
         Err(e) => {
             let error = crate::observability::PolicyEvaluationError::EvaluationError;
@@ -4752,10 +4761,17 @@ async fn step_transit_point_opa_policy(
                 alias = %ctx.virtual_channel.alias,
                 "Per-transit-point OPA policy denied"
             );
+            let unreachable = crate::trust_registry_verification::trust_check_element::unreachable_registry_reason(
+                decision.reason.as_deref(),
+                ctx.trust_check_results
+                    .as_ref(),
+            );
             return Err(OutboundPipelineError::TransitPointPolicyDenied {
-                reason: decision
-                    .reason
-                    .filter(|reason| reason != crate::policies::opa::DEFAULT_DENY_REASON),
+                reason: unreachable.or_else(|| {
+                    decision
+                        .reason
+                        .filter(|reason| reason != crate::policies::opa::DEFAULT_DENY_REASON)
+                }),
             });
         }
         Err(e) => {
@@ -25798,6 +25814,30 @@ mod tests {
         );
         assert_eq!(detail(None).await, "Request blocked by surface policy");
         assert_eq!(detail(Some("")).await, "Request blocked by surface policy");
+    }
+
+    #[tokio::test]
+    async fn a_surface_policy_deny_tells_the_caller_a_trust_registry_could_not_be_reached() {
+        async fn detail(reason: Option<&str>) -> serde_json::Value {
+            let response = OutboundPipelineError::SurfacePolicyDenied {
+                reason: reason.map(str::to_string),
+            }
+            .into_response();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            let body: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            body["detail"].clone()
+        }
+
+        assert_eq!(
+            detail(Some("trust registry could not be reached (QUERY_TIMEOUT)")).await,
+            "Request blocked by surface policy: trust registry could not be reached (QUERY_TIMEOUT)"
+        );
+        assert_eq!(detail(None).await, "Request blocked by surface policy");
     }
 
     /// A Transit Point records the call it refuses at the hop limit as a

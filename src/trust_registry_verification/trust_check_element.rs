@@ -467,6 +467,39 @@ pub struct TrustCheckResultsContext {
     pub managed_agent: Vec<TrustCheckResult>,
 }
 
+/// Trust Check codes for a query its trust registry never answered.
+const UNANSWERED_CODES: [&str; 3] = [
+    super::trust_check_executor::TRUST_REGISTRY_UNREACHABLE,
+    super::trust_check_executor::QUERY_FAILED,
+    super::trust_check_executor::QUERY_TIMEOUT,
+];
+
+/// The reason a caller is told when a policy refuses it without a reason of its
+/// own (none, or [`crate::policies::opa::DEFAULT_DENY_REASON`]) and a Trust
+/// Check of the request got no answer from its trust registry: "trust registry
+/// could not be reached (`<code>`)". Only the code is given, never the
+/// check's detail. `None` when the policy gave a reason or every check was
+/// answered.
+pub fn unreachable_registry_reason(
+    policy_reason: Option<&str>,
+    results: Option<&TrustCheckResultsContext>,
+) -> Option<String> {
+    let policy_gave_reason =
+        policy_reason.is_some_and(|reason| !reason.is_empty() && reason != crate::policies::opa::DEFAULT_DENY_REASON);
+    if policy_gave_reason {
+        return None;
+    }
+    let results = results?;
+    results
+        .caller
+        .iter()
+        .chain(&results.target)
+        .chain(&results.managed_agent)
+        .filter_map(|result| result.error.as_ref())
+        .find(|error| UNANSWERED_CODES.contains(&error.code.as_str()))
+        .map(|error| format!("trust registry could not be reached ({})", error.code))
+}
+
 /// Placement-derived leg label. Threaded from the runtime call site to the
 /// audit/observability layer; never persisted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1011,6 +1044,99 @@ mod tests {
                 ("authority-recognised", "did:web:authority-b"),
                 ("single", "did:a")
             ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod unreachable_registry_reason_tests {
+    use super::*;
+
+    fn result(error: Option<(&str, &str)>) -> TrustCheckResult {
+        TrustCheckResult {
+            id: "check".to_string(),
+            trust_registry_id: "tr-a".to_string(),
+            query_type: TrqpQueryType::Recognition,
+            ok: error.is_none(),
+            error: error.map(|(code, message)| TrustCheckError {
+                code: code.to_string(),
+                message: message.to_string(),
+            }),
+            name: None,
+            authority_id: None,
+            entity_id: None,
+            action: "is".to_string(),
+            resource: "ownedAgent".to_string(),
+            query_resolved: true,
+        }
+    }
+
+    fn caller_results(errors: &[Option<(&str, &str)>]) -> TrustCheckResultsContext {
+        TrustCheckResultsContext {
+            caller: errors
+                .iter()
+                .map(|error| result(*error))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_refusal_without_a_reason_names_the_check_that_got_no_answer() {
+        for code in ["TRUST_REGISTRY_UNREACHABLE", "QUERY_FAILED", "QUERY_TIMEOUT"] {
+            let results = caller_results(&[None, Some((code, "internal detail"))]);
+
+            assert_eq!(
+                unreachable_registry_reason(None, Some(&results)),
+                Some(format!("trust registry could not be reached ({code})"))
+            );
+        }
+    }
+
+    #[test]
+    fn the_default_deny_reason_counts_as_no_reason() {
+        let results = caller_results(&[Some(("TRUST_REGISTRY_UNREACHABLE", "detail"))]);
+
+        assert_eq!(
+            unreachable_registry_reason(Some(crate::policies::opa::DEFAULT_DENY_REASON), Some(&results)),
+            Some("trust registry could not be reached (TRUST_REGISTRY_UNREACHABLE)".to_string())
+        );
+    }
+
+    #[test]
+    fn a_reason_the_policy_gave_wins() {
+        let results = caller_results(&[Some(("TRUST_REGISTRY_UNREACHABLE", "detail"))]);
+
+        assert_eq!(unreachable_registry_reason(Some("caller is not trusted"), Some(&results)), None);
+    }
+
+    #[test]
+    fn checks_that_were_answered_give_no_reason() {
+        let answered =
+            caller_results(&[None, Some(("NOT_RECOGNIZED", "no")), Some(("TRUST_REGISTRY_PROBLEM_REPORT", "x"))]);
+
+        assert_eq!(unreachable_registry_reason(None, Some(&answered)), None);
+        assert_eq!(unreachable_registry_reason(None, None), None);
+    }
+
+    #[test]
+    fn a_target_or_managed_agent_check_without_an_answer_counts_too() {
+        let target = TrustCheckResultsContext {
+            target: vec![result(Some(("QUERY_TIMEOUT", "slow")))],
+            ..Default::default()
+        };
+        let managed_agent = TrustCheckResultsContext {
+            managed_agent: vec![result(Some(("QUERY_FAILED", "send")))],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            unreachable_registry_reason(None, Some(&target)),
+            Some("trust registry could not be reached (QUERY_TIMEOUT)".to_string())
+        );
+        assert_eq!(
+            unreachable_registry_reason(None, Some(&managed_agent)),
+            Some("trust registry could not be reached (QUERY_FAILED)".to_string())
         );
     }
 }

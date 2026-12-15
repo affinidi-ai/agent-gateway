@@ -32,6 +32,17 @@ pub enum TrustRegistryConnectionStatus {
     Failed,
 }
 
+/// Why a registry is Failed: for a reason that clears by itself, which the
+/// gateway retries in the background, or because it was rejected, which needs a
+/// manual reconnect. A Failed registry with no recorded kind is treated as
+/// rejected.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureKind {
+    Temporary,
+    Rejected,
+}
+
 /// Represents a trust registry record
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrustRegistry {
@@ -99,6 +110,10 @@ pub struct TrustRegistry {
     /// Connection status of the trust registry
     pub connection_status: TrustRegistryConnectionStatus,
 
+    /// Why the registry is Failed, while it is
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_kind: Option<FailureKind>,
+
     /// Whether the registry itself has approved a connection point's setup
     /// message. Set by `setup/approved`, cleared by a rejection the registry's
     /// own DID sends; a record stored before it existed reads as not approved.
@@ -148,6 +163,7 @@ impl TrustRegistry {
             vetted_did_versions: BTreeMap::new(),
             did_method,
             connection_status: TrustRegistryConnectionStatus::Connecting,
+            failure_kind: None,
             registry_approved: false,
             status: TrustRegistryStatus::Active,
             created_at: now,

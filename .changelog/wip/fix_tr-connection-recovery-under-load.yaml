@@ -1,0 +1,74 @@
+branch: fix/tr-connection-recovery-under-load
+changes:
+  added:
+    - timestamp: '2026-12-08T14:00:00Z'
+      title: Show when a mediator's limits are failing a trust registry's checks
+      description: >-
+        A new Prometheus counter, agent_gateway_trust_registry_mediator_limited_total, labelled
+        by trust registry and reason (queue_full, rate_limited, forward_abandoned, storage_full,
+        did_resolve, retryable, forward_timeout), counts each time the mediator limits or cannot
+        deliver to a trust registry connection, and each is logged as a warning that says what
+        to check on the mediator. The registry stays Connected through these, so this is how an
+        operator sees that trust checks fail because of the mediator rather than the registry.
+  changed: []
+  fixed:
+    - timestamp: '2026-12-08T02:00:00Z'
+      title: ⭐ Keep a trust registry connected when its mediator reports a passing condition
+      description: >-
+        A mediator warning, such as a websocket closed because another replaced it, no longer
+        marks a trust registry Failed, and neither do a mediator limit such as a full queue or a
+        full forwarding queue (me.res.forwarding.queue.limit), a message the mediator dropped
+        after its forwarding retries, full mediator storage (me.res.storage.full), a DID the
+        mediator could not resolve (did.resolve), or a Trust Tasks refusal marked retryable once
+        the registry is Connected. Under busy traffic these left the registry Failed until an
+        operator reconnected it, and every trust check answered TRUST_REGISTRY_UNREACHABLE
+        meanwhile, although reconnecting changes none of them. A rejection from the registry or
+        its mediator, and such a refusal before the setup is approved, still marks it Failed.
+    - timestamp: '2026-12-08T02:00:00Z'
+      title: Stop rebuilding a busy trust registry connection on every slow status check
+      description: >-
+        A trust registry query now checks its connection with a status request only on a new
+        connection, after its websocket has been quiet for 30 seconds, failed or was closed for a
+        duplicate, or after a query could not be forwarded or timed out with nothing delivered
+        since it was sent, instead of before every query.
+        Under load the check added mediator traffic and, when it timed out after 3 seconds,
+        tore down a working connection, so each burst of trust checks rebuilt the connection
+        again and again.
+    - timestamp: '2026-12-08T02:00:00Z'
+      title: Wait out the reconnect backoff instead of rebuilding on every trust check
+      description: >-
+        After a trust registry connection fails to rebuild, no query starts another rebuild
+        until the background retry is due: a query that finds the connection stale fails at
+        once as TRUST_REGISTRY_UNREACHABLE, naming when the next attempt is, and the background
+        retry replaces the stale connection. Every rebuild opened a new mediator websocket,
+        which kept a throttling mediator refusing the gateway for as long as traffic lasted.
+    - timestamp: '2026-12-08T08:00:00Z'
+      title: ⭐ Recover a trust registry connection by itself after a temporary failure
+      description: >-
+        A trust registry marked Failed stayed Failed until someone reconnected it by hand, even
+        when the cause was a mediator unreachable for a few minutes. When a registry's websocket
+        goes silent, a status check gets no answer and the connection cannot be rebuilt, the
+        registry is now marked Failed for a temporary reason and retried in the background with
+        the reconnect backoff: it shows Connecting during each attempt, Failed between attempts,
+        and Connected again once a connection is built or the old one recovers. Queries meanwhile
+        say the registry is retrying automatically. A registry rejected by the registry or its
+        mediator still needs a reconnect.
+    - timestamp: '2026-12-08T12:00:00Z'
+      title: Say whether the gateway, the mediator or the registry failed a trust check
+      description: >-
+        A trust check that failed was logged with only its error code, and a refusal from the
+        trust registry's mediator looked like one from the registry. The `trust check: error` log
+        line now carries `failure_layer` (`gateway`, `mediator` or `trust_registry`), the detail
+        of a mediator's refusal says the mediator refused, and an access check the mediator
+        refuses names the mediator. Error codes seen by policies are unchanged.
+    - timestamp: '2026-12-08T13:00:00Z'
+      title: Tell a refused caller when a trust registry could not be reached
+      description: >-
+        A caller refused by a surface policy because a trust check got no answer saw only "Agent
+        trust policy denied the request", or a generic tool refusal, with nothing pointing at the
+        trust registry. When the policy gives no deny reason of its own, the caller is now told
+        "trust registry could not be reached" with the trust check's code, never its detail, on
+        the direct, MCP proxy and outbound paths. A policy's own deny reason still wins.
+  removed: []
+  security: []
+  breaking: []

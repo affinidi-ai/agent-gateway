@@ -183,6 +183,9 @@ pub enum TrqpClientError {
     /// problem-report code; `message` is the registry-supplied description.
     #[error("trqp problem report [{code}]: {message}")]
     ProblemReport { code: String, message: String },
+    /// The registry's mediator refused the query, so the registry never answered it.
+    #[error("mediator refusal [{code}]: {message}")]
+    MediatorRefusal { code: String, message: String },
     /// Registry response was delivered but could not be parsed.
     #[error("trqp parse error: {0}")]
     ParseError(String),
@@ -267,6 +270,7 @@ async fn execute_one<C: TrqpClient + ?Sized>(
                 error_code: Some(TEMPLATE_RESOLUTION_FAILED),
                 error_detail: Some(&detail),
                 latency_ms: 0,
+                refused_by_mediator: false,
             });
             return result;
         }
@@ -289,6 +293,7 @@ async fn execute_one<C: TrqpClient + ?Sized>(
         .as_millis()
         .min(u128::from(u64::MAX)) as u64;
 
+    let refused_by_mediator = matches!(outcome, Ok(Err(TrqpClientError::MediatorRefusal { .. })));
     let (result, error_code): (TrustCheckResult, Option<&'static str>) = match outcome {
         Ok(Ok(TrqpOutcome::Allowed)) => (
             TrustCheckResult {
@@ -323,6 +328,15 @@ async fn execute_one<C: TrqpClient + ?Sized>(
             resolved_failure(elem, &resolved, TRUST_REGISTRY_PROBLEM_REPORT, format!("[{}] {}", code, message)),
             Some(TRUST_REGISTRY_PROBLEM_REPORT),
         ),
+        Ok(Err(TrqpClientError::MediatorRefusal { code, message })) => (
+            resolved_failure(
+                elem,
+                &resolved,
+                TRUST_REGISTRY_PROBLEM_REPORT,
+                format!("mediator refused [{}] {}", code, message),
+            ),
+            Some(TRUST_REGISTRY_PROBLEM_REPORT),
+        ),
         Ok(Err(TrqpClientError::ParseError(detail))) => {
             (resolved_failure(elem, &resolved, TRUST_REGISTRY_PARSE_ERROR, detail), Some(TRUST_REGISTRY_PARSE_ERROR))
         }
@@ -350,6 +364,7 @@ async fn execute_one<C: TrqpClient + ?Sized>(
         error_code,
         error_detail,
         latency_ms,
+        refused_by_mediator,
     });
     result
 }
@@ -476,6 +491,7 @@ pub fn synthesize_unavailable<'o>(
                 error_code: Some(code),
                 error_detail: Some(detail),
                 latency_ms: 0,
+                refused_by_mediator: false,
             });
             synthesize_failure(elem, code, detail.to_string())
         })
@@ -786,6 +802,44 @@ mod tests {
         assert!(
             err.message
                 .contains("decryption failed")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_mediator_refusal_keeps_the_problem_report_code_and_is_logged_as_the_mediators() {
+        let (_guard, events) = crate::observability::trust_check_audit::test_support::capture_until_dropped();
+        let elements = vec![elem("e-mediator", "tr-a", Some(5))];
+        let client = MockClient::new(vec![Programmed::Error(TrqpClientError::MediatorRefusal {
+            code: "w.m.me.res.storage.busy".to_string(),
+            message: "try again later".to_string(),
+        })]);
+        let input = ctx();
+        let results =
+            execute_list("surf", TrustCheckLeg::Caller, &elements, &ExecutionContext { input: &input }, &client).await;
+
+        let err = results[0]
+            .error
+            .as_ref()
+            .expect("error expected");
+        assert_eq!(err.code, TRUST_REGISTRY_PROBLEM_REPORT);
+        assert!(
+            err.message
+                .contains("w.m.me.res.storage.busy"),
+            "{}",
+            err.message
+        );
+        let events = events
+            .lock()
+            .expect("events lock");
+        let event = events
+            .iter()
+            .find(|e| {
+                crate::observability::trust_check_audit::test_support::field(e, "element_id") == Some("e-mediator")
+            })
+            .expect("the trust check is logged");
+        assert_eq!(
+            crate::observability::trust_check_audit::test_support::field(event, "failure_layer"),
+            Some("mediator")
         );
     }
 
