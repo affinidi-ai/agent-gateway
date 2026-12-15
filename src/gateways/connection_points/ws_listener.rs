@@ -4959,15 +4959,12 @@ async fn handle_oob_connection_setup_as_inviter<CS: super::ConnectionPointStore 
         info!("📬 Creating notification for administrators...");
 
         if let Some(notif_store) = notification_store {
-            use crate::integrations::types::{Notification, NotificationStatus, NotificationType};
+            use crate::integrations::types::{Notification, NotificationType};
 
-            let notification_id = uuid::Uuid::new_v4().to_string();
-            let notification = Notification {
-                id: notification_id,
-                user_id: "system".to_string(),
-                notification_type: NotificationType::System,
-                title: "New Gateway Connection Request".to_string(),
-                message: format!(
+            let notification = Notification::new(
+                NotificationType::System,
+                "New Gateway Connection Request".to_string(),
+                format!(
                     "A new gateway connection request requires approval.\n\n\
                     Gateway: {}\n\
                     DID: {}\n\
@@ -4979,17 +4976,14 @@ async fn handle_oob_connection_setup_as_inviter<CS: super::ConnectionPointStore 
                         .min(50)],
                     connection_point.name
                 ),
-                metadata: serde_json::json!({
+                serde_json::json!({
                     "gateway_id": gateway.id,
                     "gateway_did": acceptor_secure_did,
                     "connection_point_id": connection_point.id,
                     "connection_point_name": connection_point.name,
                     "action_required": "approval"
                 }),
-                status: NotificationStatus::New,
-                created_at: chrono::Utc::now(),
-                updated_at: chrono::Utc::now(),
-            };
+            );
 
             match notif_store
                 .notify_administrators(&notification)
@@ -4997,7 +4991,6 @@ async fn handle_oob_connection_setup_as_inviter<CS: super::ConnectionPointStore 
             {
                 Ok(_) => {
                     info!("✓ System notification created for administrators");
-                    info!("  Notification ID: {}", notification.id);
                     info!("  Gateway: {}", gateway.name);
                 }
                 Err(e) => {
