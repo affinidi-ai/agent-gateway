@@ -34,9 +34,9 @@ changes:
     - timestamp: '2026-12-14T20:13:00Z'
       title: Save A2A proxy updates one at a time
       description: >-
-        A2A proxy updates now run one after the other, from the read of the stored proxy to its
-        write, so the secrets.view check always compares an update with the secret and base URL
-        it replaces.
+        A2A proxy updates, and moves of a proxy to another tenant, now run one after the other,
+        from the read of the stored proxy to its write, so the secrets.view check always compares
+        an update with the secret and base URL it replaces, and neither undoes the other.
     - timestamp: '2026-12-14T20:13:00Z'
       title: Serve avatar files so a browser neither sniffs nor runs them
       description: >-

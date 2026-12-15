@@ -221,10 +221,15 @@ pub async fn create_a2a_proxy<S: A2aProxyStore>(
     Ok(Json(proxy))
 }
 
-/// Held by an A2A proxy update from the read of the stored proxy to its write, so the
-/// `secrets.view` check compares the request with the backend it replaces: an update that keeps
-/// the secret and base URL cannot write back a backend another update has changed meanwhile.
+/// Held by an A2A proxy update, and by a move of a proxy to another tenant, from the read of the
+/// stored proxy to its write ([`hold_a2a_proxy_updates`]), so the `secrets.view` check compares the
+/// request with the backend it replaces, and neither writes back what the other changed meanwhile.
 static A2A_PROXY_UPDATES: std::sync::LazyLock<tokio::sync::Mutex<()>> = std::sync::LazyLock::new(Default::default);
+
+/// Hold [`A2A_PROXY_UPDATES`] until the guard is dropped.
+pub(crate) async fn hold_a2a_proxy_updates() -> tokio::sync::MutexGuard<'static, ()> {
+    A2A_PROXY_UPDATES.lock().await
+}
 
 pub async fn update_a2a_proxy<S: A2aProxyStore>(
     Extension(store): Extension<Arc<S>>,
@@ -235,7 +240,7 @@ pub async fn update_a2a_proxy<S: A2aProxyStore>(
     editor: ProxyEditor,
     Json(request): Json<UpdateA2aProxyRequest>,
 ) -> Result<Json<A2aProxy>, (StatusCode, String)> {
-    let _updating = A2A_PROXY_UPDATES.lock().await;
+    let _updating = hold_a2a_proxy_updates().await;
     let mut proxy = store
         .get(&id)
         .await

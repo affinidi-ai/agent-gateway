@@ -1585,14 +1585,16 @@ fn refuse_provided_mediator(mediator: &crate::mediators::types::Mediator) -> Res
     Ok(())
 }
 
-/// Give the A2A proxy `id` to `tenant_id`. A proxy whose stored settings no longer pass its checks,
-/// such as one stored with a base URL off the Direct Line hosts, is refused with `400`, as an edit
-/// of it is, until an administrator corrects it.
+/// Give the A2A proxy `id` to `tenant_id`, holding the A2A proxy update lock from the read to the
+/// write, so an edit made meanwhile is neither undone by the move nor undoes it. A proxy whose
+/// stored settings no longer pass its checks, such as one stored with a base URL off the Direct
+/// Line hosts, is refused with `400`, as an edit of it is, until an administrator corrects it.
 async fn move_a2a_proxy(
     store: &crate::a2a_proxies::FileSystemA2aProxyStore,
     id: &str,
     tenant_id: Option<String>,
 ) -> Result<(), OwnershipApiError> {
+    let _updating = crate::a2a_proxies::handlers::hold_a2a_proxy_updates().await;
     let mut resource = store
         .get(id)
         .await
@@ -1629,6 +1631,52 @@ mod tests {
     use super::*;
     use regex::Regex;
     use std::sync::Arc;
+
+    /// A move waits while an A2A proxy update holds the lock, so neither writes back an older copy
+    /// of what the other changed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn moving_an_a2a_proxy_waits_for_an_update_in_progress() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stored = serde_json::json!({
+            "id": "proxy-1", "name": "worker",
+            "backend": {"kind": "copilot_direct_line", "secret_id": "direct-line-secret"},
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"
+        });
+        std::fs::write(
+            dir.path()
+                .join("proxy-1.json"),
+            stored.to_string(),
+        )
+        .expect("stored proxy");
+        let store = Arc::new(
+            crate::a2a_proxies::FileSystemA2aProxyStore::new(dir.path().to_path_buf())
+                .await
+                .expect("store"),
+        );
+        let updating = crate::a2a_proxies::handlers::hold_a2a_proxy_updates().await;
+
+        let moving = tokio::spawn({
+            let store = store.clone();
+            async move { move_a2a_proxy(&store, "proxy-1", Some("tenant-a".to_string())).await }
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(200);
+        while tokio::time::Instant::now() < deadline {
+            assert!(!moving.is_finished(), "the move waits for the update that holds the lock");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        drop(updating);
+
+        moving
+            .await
+            .unwrap()
+            .expect("and moves the proxy once it ends");
+        let moved = store
+            .get("proxy-1")
+            .await
+            .expect("get")
+            .expect("stored");
+        assert_eq!(moved.tenant_id.as_deref(), Some("tenant-a"));
+    }
 
     /// A proxy stored with a base URL off the Direct Line hosts, as one saved before that rule could
     /// be, is not moved to another tenant: the move answers `400`, not `500`, and nothing changes.
