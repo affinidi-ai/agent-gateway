@@ -29,6 +29,7 @@ pub mod passkey_sign_in_challenge;
 pub mod policy_changes;
 pub mod policy_input_capture;
 pub mod provider_token;
+pub mod remote_gateway_seed;
 pub mod request_forwarded;
 pub mod response_auth;
 pub mod saml_sign_in;

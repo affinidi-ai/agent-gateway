@@ -1157,6 +1157,18 @@ fn admin_api_response_status_is(
     assert_status_with_body(response.status, expected, &response.body, "admin API response");
 }
 
+#[then(expr = "the admin API response body contains {string}")]
+fn admin_api_response_body_contains(
+    world: &mut SurfaceWorld,
+    text: String,
+) {
+    let body = &get_admin_response(world).body;
+    let body = body
+        .as_str()
+        .map_or_else(|| body.to_string(), str::to_string);
+    assert!(body.contains(&text), "the response body lacks {text:?}: {body}");
+}
+
 #[then(expr = "the surface lookup response status is {int}")]
 fn surface_lookup_response_status_is(
     world: &mut SurfaceWorld,
