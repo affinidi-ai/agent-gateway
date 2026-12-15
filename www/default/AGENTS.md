@@ -66,6 +66,15 @@ Applies to:
     and new tabs reach the proxy and return 404. Agent endpoints default to `/agents/<surface-name>`,
     so `/agents` in particular is never a dashboard route. Add every new top-level route to
     `SPA_RESERVED_TOP_LEVEL` in `src/proxy/paths.rs`.
+12. Third-party styles, fonts and scripts ship with the dashboard, never from a CDN.
+    `public/index.html` links the SB Admin 2 theme first
+    (`public/dashboard/vendor/sb-admin-2`, byte for byte its npm 4.1.4 release, with its licence,
+    copied as is so the build does not rewrite it). `src/styles/vendor.css` imports Font Awesome,
+    the Nunito font and Bootstrap 5, in that order, and `src/index.tsx` imports it and the
+    Bootstrap 5 script first. The production build keeps those styles in one `vendor-styles`
+    stylesheet (`craco.config.js`), so Bootstrap 5 still applies after SB Admin 2.
+    `src/indexHtml.test.ts` fails on any `href` or `src` in `public/index.html` that names another
+    origin.
 
 ## Toasts
 
@@ -3334,7 +3343,8 @@ sign as (`[vta] context_did_method`) is not shown on the tab; `GET /v1/vta/statu
 inventory report it.
 
 The tab shows no signing tier banner. Above the card, while `control_key` of `GET /v1/vta/status`
-is present (the gateway holds a rotatable `did:key` control key for a `[vta]` connection), the
+is present (the gateway holds a rotatable control key in a file for its `[vta]` connection: a
+`did:key`, or the key of the `did:webvh` it publishes), the
 **Control key** card (`ControlKeyCard`, `data-testid="vta-control-key"`) shows the key this
 gateway signs in to its trust agent with (shortened, full value in the `title`, with a copy
 button: `vta-control-key-did`), when it was last rotated or "Never rotated"
@@ -3344,7 +3354,12 @@ absent. **Rotate control key** (`vta-control-key-rotate`) is shown only with
 `key_management.edit`. It asks first (an inline confirmation, `vta-control-key-confirm` /
 `-cancel`) and then posts to `POST /v1/vta/control-key/rotate`; a `429` reads "Try again in N
 minutes" from `Retry-After`, any other refusal shows the gateway's message, and a success toasts
-the new DID and reloads. The card says rotation changes no signing key; keep that true.
+the new DID and reloads. The card says rotation changes no signing key; keep that true. Under the
+DID, while `control_key.pqc_rotation_available` is `true` and `control_key.control_key_algorithm`
+is present and not `mldsa87` (`offersPqcRotation`), a key management editor sees **Rotate key to
+be PQC safe** (`vta-control-key-pqc-rotate`), which opens the same inline confirmation, worded for
+ML-DSA-87, and is hidden while it is open; confirming posts `{"algorithm": "mldsa87"}`. The plain
+button posts no body.
 
 The table reads `GET /v1/vta/connections`:
 
@@ -3355,12 +3370,24 @@ The table reads `GET /v1/vta/connections`:
   connected, no rotation under way; only with `key_management.edit`). It asks first, in a row
   under the connection (`vta-row-rotate-confirm-row`, `-confirm-text`, `-confirm`, `-confirm-cancel`),
   and posts to `POST /v1/vta/connections/{id}/control-key/rotate`: `200` toasts that the key
-  rotated and the DID did not change, `202` that it is under way, any other status shows the
+  rotated and the DID did not change (for a `did:key` connection, which moves to a `did:webvh`,
+  that it now signs in as a new `did:webvh`), `202` that it is under way, any other status shows the
   gateway's message. While `control_key_state.rotation` is present the row shows "Rotating control
   key…" (`vta-row-rotation-status`), the last error (`vta-row-rotation-error`, also shown after
   a rollback) and **Cancel rotation** (`vta-row-rotate-cancel`, until the phase is `switched`),
   and the tab reads the connections again every 10 seconds. A `did:key` connection shows
-  none of this: its key cannot change without a new grant.
+  none of this: its key changes only by a rotation to ML-DSA-87, which moves it to a did:webvh
+  (below).
+- Under the control key line, for a key management editor, a row whose `control_key_state`
+  has `pqc_rotation_available: true` and a `control_key_algorithm` present and not `mldsa87`
+  (`offersPqcRotation`) shows **Rotate key to be PQC safe** (`vta-row-pqc-rotate`), a `did:key`
+  connection included, since the server moves it to a `did:webvh`. It opens the row's rotate
+  confirmation, worded for ML-DSA-87 (for a `did:key` connection: a `did:webvh` is published and
+  the grant moves to it), and confirming calls `onRotateKey(connection, 'mldsa87')`,
+  which posts `{"algorithm": "mldsa87"}`. The server decides availability; do not re-derive it.
+- The **Rotate key to be PQC safe** line (`PqcRotatePrompt`, row and card) is a link button with
+  a warning triangle in `text-warning` small text, like the "Over-privileged grant" line; never an
+  amber `alert-warning` box.
 - The `vta-bootstrap` record is the `[vta]` configuration block's; the backend reports its
   pairing state, and the tab offers no Revoke on it (`canRevoke`) or Verify (`canVerify`), since
   the server refuses both. It has no row rotate button either: its control key is rotated from

@@ -253,8 +253,8 @@ boots Active; a Standby node and a configuration reload revoke none (see
 [Provider keys when a surface goes live](SOURCE_AUTH.md#provider-keys-when-a-surface-goes-live)).
 
 The gateway DID log is shared storage too, so only an Active node adds the gateway signing key
-to the gateway DID document's `assertionMethod` and `authentication` when the document leaves it
-out: a node that boots Active does it at startup, and a Standby node in the background once it
+to the gateway DID document's `assertionMethod` and `authentication` (`authentication` alone for
+an ML-DSA-87 identity) when the document leaves it out: a node that boots Active does it at startup, and a Standby node in the background once it
 becomes Active and admits traffic, since signing does not wait for the document (see [Resolvable
 identities](CAPABILITIES.md#resolvable-identities)). After that repair the same Active node
 brings the `/v1/resolve` index up to the gateway DID log; a Standby node writes neither. After
@@ -271,8 +271,9 @@ repair and the index update run under the gateway DID lock in the `vc_keys` fold
 [Storage](DEPLOYMENT_REQUIREMENTS.md#storage)), so two nodes Active at once, as during a
 failover, make them one after the other and the second finds nothing left to do. A node that
 waits more than 5 seconds for the lock leaves the repair and the index to the node holding it
-and to its own next start or promotion; one on a volume without file locks makes both without
-the lock.
+and to its own next start or promotion; one on a volume without file locks updates the index
+without the lock and leaves the repair to its next start or promotion, since the gateway DID log,
+signed with pre-rotated update keys, is only appended to under the lock.
 
 The managed agent DID logs in the identities folder are shared the same way. Right after the
 gateway DID repair, the Active node lists each agent's signing key under `assertionMethod` and

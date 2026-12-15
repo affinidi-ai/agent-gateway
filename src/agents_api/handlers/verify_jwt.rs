@@ -536,6 +536,7 @@ impl SignatureVerifier {
         Ok(match get_public_key_for_did(state, did, kid).await? {
             DidVerificationKey::Ed25519(key) => Self::EdDSA(key),
             DidVerificationKey::P256(key) => Self::ES256(key),
+            DidVerificationKey::MlDsa87(_) => return Err("ML-DSA-87 keys are not supported here".to_string()),
         })
     }
 
@@ -669,6 +670,7 @@ mod tests {
         let verifier = match verification_key_from_did_document(&doc, parsed.kid())? {
             DidVerificationKey::Ed25519(key) => SignatureVerifier::EdDSA(key),
             DidVerificationKey::P256(key) => SignatureVerifier::ES256(key),
+            DidVerificationKey::MlDsa87(_) => return Err("ML-DSA-87 keys are not supported here".to_string()),
         };
         verifier.verify(
             parsed

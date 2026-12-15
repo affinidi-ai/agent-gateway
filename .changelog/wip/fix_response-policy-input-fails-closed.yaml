@@ -1,0 +1,14 @@
+branch: fix/response-policy-input-fails-closed
+changes:
+  added: []
+  changed: []
+  fixed: []
+  removed: []
+  security:
+    - timestamp: '2026-12-13T21:00:00Z'
+      title: Deny a response whose response policy input cannot be serialised
+      description: >-
+        When the input of a response policy could not be serialised, the gateway allowed the
+        response without evaluating the policy. It now denies it and records the decision as
+        error (evaluation_error), as it does when the policy cannot be evaluated.
+  breaking: []

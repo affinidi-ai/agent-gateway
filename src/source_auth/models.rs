@@ -131,7 +131,7 @@ impl DidAuthAuthConfig {
 
     /// Every `alg` value the JWS verifier recognises. Config values outside
     /// this set are rejected at validation time.
-    pub const SUPPORTED_ALGORITHMS: &'static [&'static str] = &["EdDSA", "ES256"];
+    pub const SUPPORTED_ALGORITHMS: &'static [&'static str] = &["EdDSA", "ES256", crate::jwt_bearer::ml_dsa::ALG];
 
     /// Effective challenge TTL, applying the default when unset.
     pub fn effective_challenge_ttl_seconds(&self) -> u64 {

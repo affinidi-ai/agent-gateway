@@ -214,13 +214,13 @@ impl AdminDidSigner {
         secrets: &[Secret],
     ) -> Result<Self, TrustRegistryError> {
         let key_id = format!("{did}#key-1");
-        secrets
+        let secret = secrets
             .iter()
             .find(|secret| secret.id == key_id && secret.get_key_type() == KeyType::Ed25519)
-            .map(|secret| Self { key: Arc::new(secret.clone()) })
             .ok_or_else(|| {
                 TrustRegistryError::ConnectionError(format!("the identity {did} has no Ed25519 authentication key"))
-            })
+            })?;
+        Ok(Self { key: Arc::new(secret.clone()) })
     }
 
     async fn sign(

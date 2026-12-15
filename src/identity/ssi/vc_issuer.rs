@@ -194,10 +194,19 @@ impl LocalVcSigner {
         credential: Value,
     ) -> Result<Value> {
         // Read config at signing time for current values
-        let config = self.config.read().await;
-        let signing_key = config.signing_key.clone();
-        let issuer_did = config.proxy_did.clone();
-        drop(config);
+        let config = self
+            .config
+            .read()
+            .await
+            .clone();
+        if let Some(ml_dsa_87) = &config.ml_dsa_87_key {
+            let options = affinidi_data_integrity::SignOptions::new().with_proof_purpose("assertionMethod");
+            return Ok(ml_dsa_87
+                .sign_document(credential, &config.ml_dsa_87_method(), options)
+                .await?);
+        }
+        let signing_key = config.signing_key;
+        let issuer_did = config.proxy_did;
 
         // Parse as SSI v2 credential
         let vc: vc::v2::SpecializedJsonCredential =
@@ -310,6 +319,7 @@ mod tests {
     fn create_test_config() -> VCIssuerConfig {
         let signing_key = crate::identity::test_helpers::test_signing_key();
         VCIssuerConfig {
+            ml_dsa_87_key: None,
             storage_path: "".into(),
             proxy_did: "did:web:gateway.example.com".to_string(),
             signing_key,

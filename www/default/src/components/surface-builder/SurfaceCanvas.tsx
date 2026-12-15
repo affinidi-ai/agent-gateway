@@ -1,5 +1,6 @@
 import React, { useRef, useEffect, useCallback, useMemo, useState } from 'react';
 import * as d3 from 'd3';
+import faSolidWoff2 from '@fortawesome/fontawesome-free/webfonts/fa-solid-900.woff2';
 import { registry as _registry } from './elements';
 import { buildSurfaceContext } from './elements/surfaceContext';
 import type { SurfaceNodeType } from './nodeTypes';
@@ -407,7 +408,7 @@ const NODE_COLORS: Record<SurfaceNodeType, string> = buildRecord(
 
 const NODE_ICONS: Record<SurfaceNodeType, string> = buildRecord(t => _registry.get(t)?.icon, '');
 
-// Cached base64 data: URL for the Font Awesome solid woff2. Used by PNG
+// Cached base64 data: URL for the bundled Font Awesome solid woff2. Used by PNG
 // export so the FA glyphs drawn as <text> in the canvas SVG render in the
 // exported PNG (the browser cannot reach external @font-face declarations
 // when rasterizing an SVG via Image + data URL). Resolved lazily on first
@@ -417,10 +418,7 @@ function fetchFontAwesomeSolidDataUrl(): Promise<string | null> {
   if (_faSolidDataUrlPromise) return _faSolidDataUrlPromise;
   _faSolidDataUrlPromise = (async () => {
     try {
-      const resp = await fetch(
-        'https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/webfonts/fa-solid-900.woff2',
-        { mode: 'cors' }
-      );
+      const resp = await fetch(faSolidWoff2);
       if (!resp.ok) return null;
       const buf = await resp.arrayBuffer();
       let binary = '';

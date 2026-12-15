@@ -1173,6 +1173,18 @@ fn ignored_transit_token_max_lifetime(
 mod tests {
     use super::*;
 
+    #[test]
+    fn did_auth_accepts_ml_dsa_87_and_still_refuses_an_unknown_algorithm() {
+        assert!(validate_allowed_algorithms(&["EdDSA".to_string(), "ML-DSA-87".to_string()], "s").is_ok());
+        let refused = validate_allowed_algorithms(&["HS256".to_string()], "s").unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("'HS256' is unsupported"),
+            "{refused}"
+        );
+    }
+
     pub(super) fn surface_with_caller_auth(
         methods: serde_json::Value,
         extra: serde_json::Value,
