@@ -1803,6 +1803,21 @@ clock. A proof with `expires` but no `created` is bounded only by its `expires`,
 in the last 7 minutes before it expires. The gateway mints its own presentations with `created`
 and a 5 minute lifetime.
 
+Before it canonicalises a presentation or credential signed in an RDF-canonicalised format
+(`eddsa-rdfc-2022` and the other `ssi` formats; not the JCS ones), the gateway runs the same
+canonicalisation on each graph `ssi` builds for it, counting its steps: the document without its
+proofs, which for a presentation holds its credentials, once for each proof `ssi` checks, and each
+proof's configuration on its own.
+Canonicalisation tells apart blank nodes that look alike by trying the orderings of their relations,
+so its work grows with the factorial of how many there are, and its work also grows with the size
+of what it hashes. A step is one statement or 64 bytes hashed. One presentation,
+its credentials included, may take 10,000 steps; one that would take more is refused before `ssi`
+canonicalises it, like a bad signature. A presentation the gateway signs takes none, and one with 16
+delegation credentials for different providers about 700. Credentials that share a nested object of
+many properties cost more: 2 delegation credentials for one provider with the same 3 scopes, or 8
+with the same 2, exceed the budget. Canonicalisation may go at most 32 levels deep. A document
+that names a blank node with the `_:c14n` prefix is refused too.
+
 The receiver check has no exception for an issuer. A presentation from the peer's own issuer and
 one from an issuer the operator trusts for the connection (`trusted_issuer_dids`, see
 [`FABRIC.md`](FABRIC.md#peer-issuer-dids)) must both name the receiving Connection Point DID, and

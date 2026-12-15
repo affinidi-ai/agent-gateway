@@ -238,6 +238,8 @@ pub struct SurfaceWorld {
     pub other_passkey: Option<SoftPasskey>,
     /// How long the last passkey registration finish took to be answered.
     pub registration_answer_time: Option<std::time::Duration>,
+    /// How long the last request carrying a caller presentation took to be answered.
+    pub presentation_answer_time: Option<std::time::Duration>,
     /// The event payload a sign-in step last found on the Redis stream.
     pub sign_in_event: Option<serde_json::Value>,
     /// The payload with Agent Watch's record content a sign-in step last found on the stream.
@@ -365,6 +367,7 @@ impl SurfaceWorld {
             sign_in_challenge_credentials: Vec::new(),
             other_passkey: None,
             registration_answer_time: None,
+            presentation_answer_time: None,
             sign_in_event: None,
             sign_in_record: None,
             client_certificates: HashMap::new(),

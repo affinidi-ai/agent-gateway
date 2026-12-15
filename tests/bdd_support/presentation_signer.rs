@@ -106,13 +106,29 @@ impl SigningKey {
         times: ProofTimes,
         domain: Option<&str>,
     ) -> Value {
-        let presentation = json!({
+        self.sign_presentation_carrying(suite, credentials, times, domain, None)
+            .await
+    }
+
+    /// A [`Self::sign_presentation_in`] that carries `property`, a name and its value, when given.
+    async fn sign_presentation_carrying(
+        &self,
+        suite: AnySuite,
+        credentials: Vec<Value>,
+        times: ProofTimes,
+        domain: Option<&str>,
+        property: Option<(&str, Value)>,
+    ) -> Value {
+        let mut presentation = json!({
             "@context": [CREDENTIALS_V2],
             "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
             "type": ["VerifiablePresentation"],
             "holder": self.did,
             "verifiableCredential": credentials,
         });
+        if let Some((name, value)) = property {
+            presentation[name] = value;
+        }
         let presentation: vc::v2::syntax::JsonPresentation =
             serde_json::from_value(presentation).expect("the presentation is a v2 presentation");
         let (methods, signer, mut options) = self.signing_parts(ProofPurpose::Authentication);
@@ -390,6 +406,28 @@ impl PresentationSigner {
             .await
     }
 
+    /// A [`Self::present_own_credential_addressed_to`] that also carries `property`, a name and its
+    /// value, under the presentation's signature.
+    pub async fn present_own_credential_with_property_addressed_to(
+        &self,
+        domain: &str,
+        property: (&str, Value),
+    ) -> Value {
+        let credential = self
+            .signer
+            .sign_credential(&self.signer.did)
+            .await;
+        self.signer
+            .sign_presentation_carrying(
+                AnySuite::EdDsaRdfc2022,
+                vec![credential],
+                ProofTimes::ExpiresIn(Duration::minutes(5)),
+                Some(domain),
+                Some(property),
+            )
+            .await
+    }
+
     /// A [`Self::present_own_credential_addressed_to`] whose proof is in `eddsa-2022`, a format
     /// outside the list the gateway keys.
     pub async fn present_own_credential_in_eddsa_2022_addressed_to(
@@ -448,4 +486,32 @@ impl PresentationSigner {
             .sign_presentation_for(vec![credential], ProofTimes::ExpiresIn(Duration::minutes(5)), Some(receiver))
             .await
     }
+}
+
+/// `count` blank nodes, `_:b0` onwards, each linked to every other, so none can be told apart by
+/// the statements that mention it.
+pub fn indistinguishable_blank_nodes(count: usize) -> Value {
+    Value::Array(
+        (0..count)
+            .map(|i| {
+                json!({
+                    "@id": format!("_:b{i}"),
+                    "https://vocab.example/link": (0..count)
+                        .filter(|j| *j != i)
+                        .map(|j| json!({ "@id": format!("_:b{j}") }))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect(),
+    )
+}
+
+/// A statement of its own for each of the blank nodes `_:b0` to `_:b{count-1}`, which tells them
+/// apart.
+pub fn blank_node_tags(count: usize) -> Value {
+    Value::Array(
+        (0..count)
+            .map(|i| json!({ "@id": format!("_:b{i}"), "https://vocab.example/tag": i.to_string() }))
+            .collect(),
+    )
 }

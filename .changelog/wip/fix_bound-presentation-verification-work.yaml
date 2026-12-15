@@ -1,0 +1,21 @@
+branch: fix/bound-presentation-verification-work
+changes:
+  added: []
+  changed: []
+  fixed: []
+  removed: []
+  security:
+    - timestamp: '2026-12-15T16:00:00Z'
+      title: ⭐ Bound the work of canonicalising a caller's presentation
+      description: >-
+        RDF canonicalisation tells apart blank nodes that look alike by trying
+        every ordering of their relations, so a small crafted presentation
+        could take unbounded time and memory before its signature was
+        checked, on every path that verifies presentations. The gateway now
+        runs the same canonicalisation first on each graph canonicalised for
+        a presentation or credential signed in an RDF-canonicalised format,
+        counting its steps and the bytes it hashes, and refuses a
+        presentation that would take more than 10,000 steps, like a bad
+        signature. It also refuses a document that names a blank node like a
+        canonical label. Presentations the gateway signs take no steps.
+  breaking: []

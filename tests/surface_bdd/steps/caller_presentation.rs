@@ -4,7 +4,9 @@ use serde_json::{Value, json};
 use crate::bdd_support::actors::TargetActorKind;
 use crate::bdd_support::json_rpc::build_mcp_tool_call_with_meta;
 use crate::bdd_support::mock_server::MockResponse;
-use crate::bdd_support::presentation_signer::{PresentationSigner, ProofTimes};
+use crate::bdd_support::presentation_signer::{
+    PresentationSigner, ProofTimes, blank_node_tags, indistinguishable_blank_nodes,
+};
 use crate::steps::when::send_json_request_and_record;
 use crate::world::{RequestPolicyFixture, SurfaceWorld};
 
@@ -537,6 +539,92 @@ async fn caller_sends_presentation_created_ahead(
         )
         .await;
     send_presentation(world, presentation, vec![]).await;
+}
+
+#[when(
+    expr = "the caller sends a request with a presentation carrying {int} unsigned blank nodes that cannot be told apart, of a credential it issued itself"
+)]
+async fn caller_sends_presentation_with_indistinguishable_blank_nodes(
+    world: &mut SurfaceWorld,
+    count: usize,
+) {
+    let receiver = access_point_origin(world).await;
+    let mut presentation = presentation_signer(world)
+        .present_own_credential_addressed_to(&receiver)
+        .await;
+    presentation["https://vocab.example/nodes"] = indistinguishable_blank_nodes(count);
+    send_timed_presentation(world, presentation).await;
+}
+
+#[when(
+    expr = "the caller sends a request with a presentation carrying {int} unsigned blank nodes that only its proof tells apart, of a credential it issued itself"
+)]
+async fn caller_sends_presentation_with_blank_nodes_told_apart_by_its_proof(
+    world: &mut SurfaceWorld,
+    count: usize,
+) {
+    let receiver = access_point_origin(world).await;
+    let mut presentation = presentation_signer(world)
+        .present_own_credential_addressed_to(&receiver)
+        .await;
+    presentation["https://vocab.example/nodes"] = indistinguishable_blank_nodes(count);
+    let proof = match &mut presentation["proof"] {
+        Value::Array(proofs) => &mut proofs[0],
+        proof => proof,
+    };
+    proof["https://vocab.example/tags"] = blank_node_tags(count);
+    send_timed_presentation(world, presentation).await;
+}
+
+#[when(
+    expr = "the caller sends a request with a presentation signed over {int} blank nodes that cannot be told apart, of a credential it issued itself"
+)]
+async fn caller_sends_signed_presentation_with_indistinguishable_blank_nodes(
+    world: &mut SurfaceWorld,
+    count: usize,
+) {
+    let receiver = access_point_origin(world).await;
+    let presentation = presentation_signer(world)
+        .present_own_credential_with_property_addressed_to(
+            &receiver,
+            ("https://vocab.example/nodes", indistinguishable_blank_nodes(count)),
+        )
+        .await;
+    send_timed_presentation(world, presentation).await;
+}
+
+#[when(
+    expr = "the caller sends a request with a presentation signed over a blank node named like a canonical label, of a credential it issued itself"
+)]
+async fn caller_sends_signed_presentation_naming_a_canonical_label(world: &mut SurfaceWorld) {
+    let receiver = access_point_origin(world).await;
+    let presentation = presentation_signer(world)
+        .present_own_credential_with_property_addressed_to(
+            &receiver,
+            ("https://vocab.example/node", json!({ "@id": "_:c14n0", "https://vocab.example/tag": "a" })),
+        )
+        .await;
+    send_timed_presentation(world, presentation).await;
+}
+
+async fn send_timed_presentation(
+    world: &mut SurfaceWorld,
+    presentation: Value,
+) {
+    let sent = std::time::Instant::now();
+    send_presentation(world, presentation, vec![]).await;
+    world.presentation_answer_time = Some(sent.elapsed());
+}
+
+#[then(expr = "the gateway answered the presentation within {int} second(s)")]
+fn gateway_answered_presentation_within(
+    world: &mut SurfaceWorld,
+    seconds: u64,
+) {
+    let answered = world
+        .presentation_answer_time
+        .expect("a request with a caller presentation was sent");
+    assert!(answered <= std::time::Duration::from_secs(seconds), "the presentation was answered after {answered:?}");
 }
 
 /// The receivers named in the proof `domain` of the presentation each request carried to the Target.

@@ -1,0 +1,41 @@
+Feature: Caller presentation canonicalisation
+  Before it canonicalises a caller's presentation in an RDF-canonicalised proof format, the
+  gateway runs the same canonicalisation on each graph it canonicalises, counting its steps: the
+  presentation without its proofs, each proof on its own, and each credential it carries. The
+  refused presentations below carry blank nodes added after they were signed, so what shows the
+  bound is that the refusal comes at once.
+  Canonicalisation has to try every ordering of blank nodes it cannot tell apart, so a
+  presentation that would take more steps than the gateway allows is refused at once, like a bad
+  signature, and the request carries no caller identity. A presentation that names a blank node
+  like a label canonicalisation issues is refused the same way. A statement in the proof does not tell
+  apart blank nodes outside it, since the two are canonicalised apart.
+
+  Background:
+    Given an A2A surface targeting managed agent "bravo"
+    And the surface has managed identity enabled
+    And managed agent "bravo" response contains the agent-identity extension
+    And the surface has a request policy that requires a verified caller identity
+    And the caller's DID document lists its key for assertions and authentication
+
+  Scenario: A presentation with a few blank nodes that cannot be told apart gives a verified caller identity
+    When the caller sends a request with a presentation signed over 4 blank nodes that cannot be told apart, of a credential it issued itself
+    Then the response status is 200
+    And managed agent "bravo" received the forwarded request
+    And the gateway answered the presentation within 2 seconds
+
+  Scenario: A presentation with more blank nodes that cannot be told apart than the gateway accepts is refused at once
+    When the caller sends a request with a presentation carrying 8 unsigned blank nodes that cannot be told apart, of a credential it issued itself
+    Then the response status is 403
+    And managed agent "bravo" was not called
+    And the gateway answered the presentation within 2 seconds
+
+  Scenario: Blank nodes that only the presentation's proof tells apart are refused at once
+    When the caller sends a request with a presentation carrying 8 unsigned blank nodes that only its proof tells apart, of a credential it issued itself
+    Then the response status is 403
+    And managed agent "bravo" was not called
+    And the gateway answered the presentation within 2 seconds
+
+  Scenario: A presentation that names a blank node like a canonical label is refused
+    When the caller sends a request with a presentation signed over a blank node named like a canonical label, of a credential it issued itself
+    Then the response status is 403
+    And managed agent "bravo" was not called
