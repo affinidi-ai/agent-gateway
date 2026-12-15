@@ -26,6 +26,12 @@ pub const MAX_PEER_ENVELOPE_RECORDS: usize = 10_000;
 /// The least time between two administrator alerts for one pair.
 const ALERT_INTERVAL: chrono::Duration = chrono::Duration::hours(1);
 
+/// The longest sender DID shown in a notification's text.
+const NOTIFICATION_DID_CHARS: usize = 50;
+
+/// The longest sender DID kept in notification metadata and log fields.
+const RECORDED_DID_CHARS: usize = 256;
+
 /// The envelope a message arrived in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -154,6 +160,16 @@ fn record_id(
     hasher.update([0]);
     hasher.update(recipient_did.as_bytes());
     hex::encode(hasher.finalize())
+}
+
+/// `did` cut to at most `max` characters.
+fn capped(
+    did: &str,
+    max: usize,
+) -> &str {
+    did.char_indices()
+        .nth(max)
+        .map_or(did, |(end, _)| &did[..end])
 }
 
 /// The DID of a key id: the part before any fragment.
@@ -386,7 +402,7 @@ async fn check_inbound_in(
         Ok(observation) => observation,
         Err(e) => {
             let refused = store.refuses_downgrade() && !post_quantum;
-            error!(receiver, peer = peer_did, refused, error = %e, "Recording the DIDComm envelope of a peer failed");
+            error!(receiver, peer = capped(peer_did, RECORDED_DID_CHARS), refused, error = %e, "Recording the DIDComm envelope of a peer failed");
             return refused;
         }
     };
@@ -396,7 +412,7 @@ async fn check_inbound_in(
     let refused = store.refuses_downgrade();
     warn!(
         receiver,
-        peer = peer_did,
+        peer = capped(peer_did, RECORDED_DID_CHARS),
         refused,
         "DIDComm downgrade: a classical message from a peer that has used the post-quantum envelope"
     );
@@ -423,10 +439,11 @@ async fn alert(
         crate::integrations::types::NotificationType::System,
         "DIDComm downgrade from a peer".to_string(),
         format!(
-            "{receiver} received a classical DIDComm message from {peer_did}, which has sent post-quantum messages \
-             to it before. {action}"
+            "{receiver} received a classical DIDComm message from {}, which has sent post-quantum messages \
+             to it before. {action}",
+            capped(peer_did, NOTIFICATION_DID_CHARS)
         ),
-        serde_json::json!({ "peer_did": peer_did, "receiver": receiver, "refused": refused }),
+        serde_json::json!({ "peer_did": capped(peer_did, RECORDED_DID_CHARS), "receiver": receiver, "refused": refused }),
     );
     if let Err(e) = notifications
         .notify_administrators(&notification)
@@ -582,6 +599,14 @@ mod tests {
         let record = record.unwrap();
         assert_eq!(record.downgrades, 1);
         assert_eq!(record.post_quantum_since, Some(at(0)));
+    }
+
+    #[test]
+    fn a_did_is_cut_to_a_number_of_characters() {
+        assert_eq!(capped("did:web:example.com", 256), "did:web:example.com");
+        assert_eq!(capped("did:web:example.com", 7), "did:web");
+        assert_eq!(capped("did:web:ü.example", 9), "did:web:ü");
+        assert_eq!(capped("", 3), "");
     }
 
     #[test]
