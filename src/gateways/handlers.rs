@@ -4281,7 +4281,9 @@ pub struct GatewayMlKemResponse {
 }
 
 /// Publishes ML-KEM-1024 and ML-KEM-768 key agreement keys in the `did:web` and `did:webvh`
-/// documents of a gateway's connection points. `422` when none of them can carry them.
+/// documents of a gateway's connection points. `422` when none of them can carry them. When every
+/// connection point tried failed, the status is `409` if all were busy and `500` otherwise, with
+/// the same body.
 pub async fn add_gateway_ml_kem_keys<S: GatewayStore>(
     Extension(store): Extension<Arc<S>>,
     Extension(cp_store): Extension<Option<Arc<crate::gateways::FileSystemConnectionPointStore>>>,
@@ -4294,7 +4296,7 @@ pub async fn add_gateway_ml_kem_keys<S: GatewayStore>(
     role_scope: Option<Extension<GatewayRoleScope>>,
     context: Option<Extension<PatTenantContext>>,
     scope: Option<Extension<PatResourceScope>>,
-) -> Result<Json<GatewayMlKemResponse>, (StatusCode, String)> {
+) -> Result<(StatusCode, Json<GatewayMlKemResponse>), (StatusCode, String)> {
     #[cfg(not(feature = "didwebvh"))]
     let log_storage: Option<std::sync::Arc<dyn crate::storage::DidLogStorage>> = None;
 
@@ -4351,19 +4353,24 @@ pub async fn add_gateway_ml_kem_keys<S: GatewayStore>(
     .ok_or_else(|| {
         (
             StatusCode::UNPROCESSABLE_ENTITY,
-            "This connection uses did:peer or did:key identities, which cannot carry ML-KEM keys; it needs a did:webvh domain. Connect the gateway again with did:webvh.".to_string(),
+            "ML-KEM is not yet supported for did:peer and did:key connection points, which this connection uses. Connecting with a did:webvh domain is the way to get it today.".to_string(),
         )
     })?;
 
-    Ok(Json(GatewayMlKemResponse {
-        gateway_id: id,
-        connection_points: results,
-        peer_cache_seconds: crate::gateways::did_cache::peer_did_cache_secs(
-            bootstrap_config
-                .did_cache
-                .ttl_seconds,
-        ),
-    }))
+    let status =
+        crate::gateways::connection_points::key_agreement_upgrade::failure_status(&results).unwrap_or(StatusCode::OK);
+    Ok((
+        status,
+        Json(GatewayMlKemResponse {
+            gateway_id: id,
+            connection_points: results,
+            peer_cache_seconds: crate::gateways::did_cache::peer_did_cache_secs(
+                bootstrap_config
+                    .did_cache
+                    .ttl_seconds,
+            ),
+        }),
+    ))
 }
 
 /// Load a remote gateway the caller may manage, for the issuer endpoints.

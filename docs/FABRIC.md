@@ -630,20 +630,29 @@ connection point that is `unchanged` whose running listener holds no ML-KEM keys
 follow-up (grace start, only if none is recorded, DID cache drop, listener restart), and the
 update runs to its end even when the client disconnects. A did:webvh whose new log version
 was appended but whose did:web form or DID log storage could not be updated is reported in
-`publish_error`: the outcome is still `upgraded`, a second run finds the log already updated and
-changes nothing, and peers reading the did:web form see classical keys until it is published by
-hand. Classical keys stay, so peers keep working meanwhile.
+`publish_error`: the outcome is still `upgraded`, and peers reading the did:web form or the log
+storage see classical keys until they are refreshed. Sending the request again republishes those
+copies from the log (the did:web form when it does not publish ML-KEM-1024, the log storage when it
+holds fewer entries than the log) and answers `unchanged` with a `publish_error` while one still
+cannot be written. If the downgrade grace start could not be saved, `grace_error` says so: peers
+whose caches still hold the earlier document may be taken for downgrades. Classical keys stay, so
+peers keep working meanwhile.
 
 The request answers `400` for this gateway's own record, `404` for an unknown gateway, `403`
 outside the token's scope, `503` on a Standby node (or without a connection point store) and `422`
-for a gateway without connection points.
+for a gateway without connection points. When every connection point it tried failed it answers
+`409` if all were busy with another update and `500` otherwise, with the same body, so a client
+reads each point's `error`.
 
-did:peer and did:key cannot carry ML-KEM keys. A gateway with only those answers `422`; it needs
-a new pairing on a did:webvh domain.
+ML-KEM is not yet supported for did:peer and did:key connection points; connecting with a
+did:webvh domain is the way to get it today. A gateway with only those answers `422`. On a gateway
+with other connection points they are listed in the result with an `error` saying so, and do not
+make the request fail.
 
 `GET /v1/gateways` and `GET /v1/gateways/{id}` carry `didcomm_key_agreement` on a remote
 gateway with connection points: `classical` while any of them can still move,
-`post_quantum` once all that can have, `needs_webvh_domain` when none can.
+`needs_webvh_domain` (ML-KEM not yet supported there) while any is on did:peer or did:key and none
+is classical, `post_quantum` once all are.
 
 Peers read the new keys from their DID resolver caches. A gateway with peer document refresh (see
 [DIDComm listener](#didcomm-listener)) re-resolves the document on the first post-quantum message
@@ -658,6 +667,9 @@ So for `peer_cache_seconds` after the update (in the answer: the longer of a day
 it is neither alerted nor refused under `did.refuse_didcomm_downgrade`, and not counted. The update
 time is stored with the peer envelope records, so the grace outlasts a restart. An older peer that
 sets a longer `did_cache.ttl_seconds` than this gateway can still be taken for a downgrade after it.
+During the grace, classical messages to the updated identity are not checked from any peer,
+including peers that already sent post-quantum messages, because a peer whose DID caches disagree
+sends both.
 
 ## Pausing for mediator access
 

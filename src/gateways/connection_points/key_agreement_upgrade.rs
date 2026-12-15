@@ -1,7 +1,7 @@
 //! Moves an existing connection point's DIDComm identity to ML-KEM key agreement: a new
 //! `did:webvh` log version, or a new `did:web` document, publishes an ML-KEM-1024 and an
-//! ML-KEM-768 key beside the classical keys, which classical peers keep using. `did:peer` and
-//! `did:key` identities cannot be updated and stay classical.
+//! ML-KEM-768 key beside the classical keys, which classical peers keep using. ML-KEM is not yet
+//! supported for `did:peer` and `did:key` identities, which stay classical.
 
 use std::path::{Path, PathBuf};
 
@@ -25,19 +25,20 @@ const LISTENER_RESTART_TIMEOUT: std::time::Duration = std::time::Duration::from_
 pub enum KeyAgreementPosture {
     PostQuantum,
     Classical,
-    /// A `did:peer` or `did:key` identity, which only a new `did:webvh` identity can replace.
+    /// A `did:peer` or `did:key` identity, for which ML-KEM is not yet supported.
     NeedsWebvhDomain,
 }
 
 /// A gateway's posture from its connection points': classical while any of them can still move,
-/// post-quantum once all that can have, `None` without connection points.
+/// then unsupported while any cannot carry ML-KEM, post-quantum only when all do, `None` without
+/// connection points.
 pub fn gateway_posture(postures: impl IntoIterator<Item = KeyAgreementPosture>) -> Option<KeyAgreementPosture> {
     postures
         .into_iter()
         .min_by_key(|posture| match posture {
             KeyAgreementPosture::Classical => 0,
-            KeyAgreementPosture::PostQuantum => 1,
-            KeyAgreementPosture::NeedsWebvhDomain => 2,
+            KeyAgreementPosture::NeedsWebvhDomain => 1,
+            KeyAgreementPosture::PostQuantum => 2,
         })
 }
 
@@ -51,7 +52,9 @@ pub enum Upgrade {
 
 #[derive(Debug, thiserror::Error)]
 pub enum UpgradeError {
-    #[error("{0} cannot carry ML-KEM keys; it needs a did:webvh domain")]
+    #[error(
+        "{0} is a did:peer or did:key connection point, for which ML-KEM is not yet supported; connecting with a did:webvh domain is the way to get it today"
+    )]
     NeedsWebvhDomain(String),
     #[error("another update of {0} is in progress")]
     Busy(String),
@@ -180,6 +183,42 @@ pub struct ConnectionPointUpgrade {
     /// classical there until it is published by hand.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub publish_error: Option<String>,
+    /// Why the start of the downgrade grace was not recorded after an upgrade: peers whose caches
+    /// still hold the earlier document may be taken for downgrading.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grace_error: Option<String>,
+    #[serde(skip)]
+    failure: Option<FailureKind>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureKind {
+    Unsupported,
+    Busy,
+    Other,
+}
+
+/// The status for an update in which every connection point that was tried failed: `409` when
+/// all were busy, `500` otherwise; `None` when any succeeded or none was tried.
+pub fn failure_status(results: &[ConnectionPointUpgrade]) -> Option<axum::http::StatusCode> {
+    let mut tried = results
+        .iter()
+        .filter(|result| result.failure != Some(FailureKind::Unsupported))
+        .peekable();
+    tried.peek()?;
+    let mut busy = true;
+    for result in tried {
+        match result.failure {
+            None => return None,
+            Some(FailureKind::Busy) => {}
+            Some(FailureKind::Other | FailureKind::Unsupported) => busy = false,
+        }
+    }
+    Some(if busy {
+        axum::http::StatusCode::CONFLICT
+    } else {
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+    })
 }
 
 /// Whether a connection point's listener must pick up its published ML-KEM keys: it was just
@@ -206,31 +245,44 @@ fn failure_message(error: &UpgradeError) -> String {
 /// Moves every connection point in `connection_points` that can carry ML-KEM keys to them, then,
 /// for each one upgraded, or already upgraded but with a listener that holds no ML-KEM keys,
 /// starts its DIDComm downgrade grace (once), drops its DID from this gateway's resolver cache
-/// and restarts its listener so it loads the keys. Returns one result per connection point tried;
-/// `None` when none can carry ML-KEM keys.
+/// and restarts its listener so it loads the keys. Returns one result per connection point, those
+/// that cannot carry ML-KEM keys with an `error`; `None` when none can.
 pub async fn upgrade_connection_points(
     connection_points: &[GatewayConnectionPoint],
     storage_path: &Path,
     log_storage: Option<&std::sync::Arc<dyn crate::storage::DidLogStorage>>,
     listener_manager: Option<&super::ws_listener::ConnectionPointListenerManager>,
 ) -> Option<Vec<ConnectionPointUpgrade>> {
-    let upgradable: Vec<_> = connection_points
+    if connection_points
         .iter()
-        .filter(|point| !cannot_carry_ml_kem(point))
-        .collect();
-    if upgradable.is_empty() {
+        .all(cannot_carry_ml_kem)
+    {
         return None;
     }
-    let mut results = Vec::with_capacity(upgradable.len());
-    for point in upgradable {
+    let mut results = Vec::with_capacity(connection_points.len());
+    for point in connection_points {
         let did = point
             .connection_point_did
             .clone();
+        if cannot_carry_ml_kem(point) {
+            results.push(ConnectionPointUpgrade {
+                connection_point_id: point.id.clone(),
+                error: Some(failure_message(&UpgradeError::NeedsWebvhDomain(did.clone()))),
+                did,
+                outcome: None,
+                restart_error: None,
+                publish_error: None,
+                grace_error: None,
+                failure: Some(FailureKind::Unsupported),
+            });
+            continue;
+        }
         let (result, publish_error) = match add_ml_kem_keys(point, storage_path, log_storage).await {
             Ok((outcome, publish_error)) => (Ok(outcome), publish_error),
             Err(e) => (Err(e), None),
         };
         let mut restart_error = None;
+        let mut grace_error = None;
         let listener_has_ml_kem = match listener_manager {
             Some(manager) => manager
                 .get_listener(&point.id)
@@ -253,6 +305,7 @@ pub async fn upgrade_connection_points(
                     .await
             {
                 tracing::warn!("Classical messages to {did} may be taken for DIDComm downgrades: {e:#}");
+                grace_error = Some("the downgrade grace start was not recorded".to_string());
             }
             if let Some(resolver) = crate::gateways::did_cache::try_shared_resolver() {
                 resolver.remove(&did).await;
@@ -267,11 +320,15 @@ pub async fn upgrade_connection_points(
                 restart_error = Some("the listener did not restart".to_string());
             }
         }
-        let (outcome, error) = match result {
-            Ok(outcome) => (Some(outcome), None),
+        let (outcome, error, failure) = match result {
+            Ok(outcome) => (Some(outcome), None, None),
             Err(e) => {
                 tracing::warn!("Could not add ML-KEM keys to connection point {}: {e:#}", point.id);
-                (None, Some(failure_message(&e)))
+                let kind = match e {
+                    UpgradeError::Busy(_) => FailureKind::Busy,
+                    UpgradeError::NeedsWebvhDomain(_) | UpgradeError::Failed(_) => FailureKind::Other,
+                };
+                (None, Some(failure_message(&e)), Some(kind))
             }
         };
         results.push(ConnectionPointUpgrade {
@@ -281,6 +338,8 @@ pub async fn upgrade_connection_points(
             error,
             restart_error,
             publish_error,
+            grace_error,
+            failure,
         });
     }
     Some(results)
@@ -316,7 +375,7 @@ async fn upgrade_webvh(
     did: &str,
     log_storage: Option<&std::sync::Arc<dyn crate::storage::DidLogStorage>>,
 ) -> Result<(Upgrade, Option<String>)> {
-    use crate::identity::didwebvh::handlers::{build_signing_secret, build_webvh_state, generate_parallel_did_web};
+    use crate::identity::didwebvh::handlers::{build_signing_secret, build_webvh_state};
     use crate::identity::didwebvh::signing_key_repair::{latest_entry, log_entries, wait_before_next_version};
     use affinidi_tdk_common::secrets_resolver::secrets::SecretMaterial;
 
@@ -333,7 +392,8 @@ async fn upgrade_webvh(
         .cloned()
         .context("DID log entry has no state")?;
     if publishes_ml_kem_1024(&document) {
-        return Ok((Upgrade::Unchanged, None));
+        let publish_errors = refresh_copies(dir, did, &document, &entries, log_storage).await;
+        return Ok((Upgrade::Unchanged, join_errors(publish_errors)));
     }
     let existing = stored_secrets_without_strays(dir, &document).await?;
     let update_key = match existing
@@ -374,26 +434,79 @@ async fn upgrade_webvh(
         return Err(e);
     }
 
+    let publish_errors = refresh_copies(dir, did, &entry_state(&entry_json)?, &entries, log_storage).await;
+    Ok((Upgrade::Upgraded, join_errors(publish_errors)))
+}
+
+#[cfg(feature = "didwebvh")]
+fn entry_state(entry_json: &str) -> Result<Value> {
+    let mut entry: Value = serde_json::from_str(entry_json)?;
+    entry
+        .get_mut("state")
+        .map(Value::take)
+        .context("DID log entry has no state")
+}
+
+#[cfg(feature = "didwebvh")]
+fn join_errors(errors: Vec<String>) -> Option<String> {
+    (!errors.is_empty()).then(|| errors.join("; "))
+}
+
+/// Brings the copies of a did:webvh log that peers read up to its latest version `state`: the
+/// did:web form (`did.json`) when it does not publish ML-KEM-1024, and the DID log storage when
+/// it holds fewer entries than the log. Returns a fixed message per copy that could not be
+/// refreshed.
+#[cfg(feature = "didwebvh")]
+async fn refresh_copies(
+    dir: &Path,
+    did: &str,
+    state: &Value,
+    entries: &[String],
+    log_storage: Option<&std::sync::Arc<dyn crate::storage::DidLogStorage>>,
+) -> Vec<String> {
+    use crate::identity::didwebvh::handlers::generate_parallel_did_web;
+
     let mut publish_errors = Vec::new();
-    let entry: Value = serde_json::from_str(&entry_json)?;
-    if let Some(scid) = did.split(':').nth(2) {
-        let parallel = generate_parallel_did_web(&entry["state"], did, scid);
-        if let Err(e) =
-            crate::storage::did_artifacts::write_did_document(dir, &serde_json::to_string_pretty(&parallel)?).await
-        {
+    let web_form_current = crate::storage::did_artifacts::read_did_document(dir)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .is_some_and(|form| publishes_ml_kem_1024(&form));
+    if !web_form_current && let Some(scid) = did.split(':').nth(2) {
+        let parallel = generate_parallel_did_web(state, did, scid);
+        let written = match serde_json::to_string_pretty(&parallel) {
+            Ok(json) => crate::storage::did_artifacts::write_did_document(dir, &json).await,
+            Err(e) => Err(e.into()),
+        };
+        if let Err(e) = written {
             tracing::warn!("Could not refresh the did:web form of {did}: {e:#}");
             publish_errors.push("the did:web form was not refreshed".to_string());
         }
     }
-    if let Some(storage) = log_storage
-        && let Err(e) = storage
-            .append_raw(did, &entry_json)
-            .await
-    {
-        tracing::warn!("Could not add the new version of {did} to the DID log storage: {e:#}");
-        publish_errors.push("the DID log storage was not updated".to_string());
+    if let Some(storage) = log_storage {
+        let stored = storage
+            .load_all_raw(did)
+            .await;
+        let replaced = match stored {
+            Ok(stored) if stored.len() >= entries.len() => Ok(()),
+            Ok(_) => {
+                let lines: Vec<&str> = entries
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                storage
+                    .replace_raw(did, &lines)
+                    .await
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(e) = replaced {
+            tracing::warn!("Could not add the new version of {did} to the DID log storage: {e:#}");
+            publish_errors.push("the DID log storage was not updated".to_string());
+        }
     }
-    Ok((Upgrade::Upgraded, (!publish_errors.is_empty()).then(|| publish_errors.join("; "))))
+    publish_errors
 }
 
 /// One past the highest `#key-N` fragment in `document`.
@@ -636,7 +749,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_gateway_is_upgraded_one_connection_point_at_a_time_skipping_did_peer() {
+    async fn a_gateway_is_upgraded_one_connection_point_at_a_time_listing_did_peer_as_unsupported() {
         let storage = tempfile::tempdir().unwrap();
         let web = web_connection_point(storage.path()).await;
         let peer = connection_point("peer-1", "did:peer:2.peer", ConnectionPointDidMethod::Peer);
@@ -646,12 +759,63 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(results.len(), 2);
+        assert_eq!(results.len(), 3);
         assert_eq!(results[0].connection_point_id, web.id);
         assert_eq!(results[0].outcome, Some(Upgrade::Upgraded));
-        assert_eq!(results[1].connection_point_id, "broken-1");
+        assert_eq!(results[1].connection_point_id, "peer-1");
         assert!(results[1].outcome.is_none());
-        assert_eq!(results[1].error.as_deref(), Some("the ML-KEM keys could not be added"));
+        assert_eq!(results[1].error, Some(UpgradeError::NeedsWebvhDomain("did:peer:2.peer".to_string()).to_string()));
+        assert!(
+            results[1]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("ML-KEM is not yet supported")
+        );
+        assert_eq!(results[2].connection_point_id, "broken-1");
+        assert!(results[2].outcome.is_none());
+        assert_eq!(results[2].error.as_deref(), Some("the ML-KEM keys could not be added"));
+        assert_eq!(failure_status(&results), None);
+    }
+
+    fn failed(failure: FailureKind) -> ConnectionPointUpgrade {
+        ConnectionPointUpgrade {
+            connection_point_id: "cp".to_string(),
+            did: "did:web:example.com".to_string(),
+            outcome: None,
+            error: Some("failed".to_string()),
+            restart_error: None,
+            publish_error: None,
+            grace_error: None,
+            failure: Some(failure),
+        }
+    }
+
+    fn done() -> ConnectionPointUpgrade {
+        ConnectionPointUpgrade {
+            outcome: Some(Upgrade::Upgraded),
+            error: None,
+            failure: None,
+            ..failed(FailureKind::Other)
+        }
+    }
+
+    #[test]
+    fn a_failed_update_has_a_status_only_when_every_tried_connection_point_failed() {
+        use axum::http::StatusCode;
+
+        assert_eq!(failure_status(&[]), None);
+        assert_eq!(failure_status(&[done(), failed(FailureKind::Other)]), None);
+        assert_eq!(failure_status(&[failed(FailureKind::Unsupported)]), None);
+        assert_eq!(failure_status(&[failed(FailureKind::Busy), failed(FailureKind::Busy)]), Some(StatusCode::CONFLICT));
+        assert_eq!(
+            failure_status(&[failed(FailureKind::Busy), failed(FailureKind::Other)]),
+            Some(StatusCode::INTERNAL_SERVER_ERROR)
+        );
+        assert_eq!(
+            failure_status(&[failed(FailureKind::Unsupported), failed(FailureKind::Busy)]),
+            Some(StatusCode::CONFLICT)
+        );
     }
 
     #[test]
@@ -698,10 +862,12 @@ mod tests {
     }
 
     #[test]
-    fn a_gateway_is_classical_while_any_connection_point_can_still_move() {
+    fn a_gateway_is_post_quantum_only_when_no_connection_point_is_classical_or_unsupported() {
         use KeyAgreementPosture::*;
         assert_eq!(gateway_posture([PostQuantum, NeedsWebvhDomain, Classical]), Some(Classical));
-        assert_eq!(gateway_posture([NeedsWebvhDomain, PostQuantum]), Some(PostQuantum));
+        assert_eq!(gateway_posture([NeedsWebvhDomain, PostQuantum]), Some(NeedsWebvhDomain));
+        assert_eq!(gateway_posture([PostQuantum, PostQuantum]), Some(PostQuantum));
+        assert_eq!(gateway_posture([NeedsWebvhDomain, Classical]), Some(Classical));
         assert_eq!(gateway_posture([NeedsWebvhDomain]), Some(NeedsWebvhDomain));
         assert_eq!(gateway_posture([]), None);
     }
@@ -807,6 +973,129 @@ mod tests {
                 .publish_error
                 .as_deref(),
             Some("the did:web form was not refreshed")
+        );
+    }
+
+    #[cfg(feature = "didwebvh")]
+    async fn upgraded_webvh_point(storage: &Path) -> GatewayConnectionPoint {
+        use crate::gateways::connection_points::handlers::generate_connection_point_identity_webvh;
+
+        let id = uuid::Uuid::new_v4().to_string();
+        let (did, _, _) = generate_connection_point_identity_webvh(
+            &id,
+            "example.com",
+            storage,
+            "https://mediator.example.com",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        connection_point(&id, &did, ConnectionPointDidMethod::Webvh)
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn a_retry_republishes_a_did_web_form_that_stayed_classical() {
+        let storage = tempfile::tempdir().unwrap();
+        let point = upgraded_webvh_point(storage.path()).await;
+        let did_json = storage
+            .path()
+            .join(&point.id)
+            .join("did.json");
+        tokio::fs::remove_file(&did_json)
+            .await
+            .unwrap();
+        tokio::fs::create_dir(&did_json)
+            .await
+            .unwrap();
+        let first = upgrade_connection_points(std::slice::from_ref(&point), storage.path(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(first[0].outcome, Some(Upgrade::Upgraded));
+        assert_eq!(
+            first[0]
+                .publish_error
+                .as_deref(),
+            Some("the did:web form was not refreshed")
+        );
+
+        let still_blocked = upgrade_connection_points(std::slice::from_ref(&point), storage.path(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(still_blocked[0].outcome, Some(Upgrade::Unchanged));
+        assert_eq!(
+            still_blocked[0]
+                .publish_error
+                .as_deref(),
+            Some("the did:web form was not refreshed")
+        );
+
+        tokio::fs::remove_dir(&did_json)
+            .await
+            .unwrap();
+        let retry = upgrade_connection_points(std::slice::from_ref(&point), storage.path(), None, None)
+            .await
+            .unwrap();
+
+        assert_eq!(retry[0].outcome, Some(Upgrade::Unchanged));
+        assert_eq!(retry[0].publish_error, None);
+        assert!(publishes_ml_kem_1024(&load_did_json(storage.path(), &point).await));
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn a_retry_adds_the_missing_log_versions_to_the_did_log_storage() {
+        use crate::identity::didwebvh::signing_key_repair::log_entries;
+        use crate::storage::DidLogStorage;
+
+        let storage = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let log_storage: std::sync::Arc<dyn DidLogStorage> =
+            std::sync::Arc::new(crate::storage::FileDidLogStorage::new(logs.path()));
+        let point = upgraded_webvh_point(storage.path()).await;
+        let did = &point.connection_point_did;
+        let first = log_entries(
+            &crate::storage::did_artifacts::read_did_log_raw(&storage.path().join(&point.id))
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        log_storage
+            .replace_raw(did, &[first[0].as_str()])
+            .await
+            .unwrap();
+        let (outcome, publish_error) = add_ml_kem_keys(&point, storage.path(), None)
+            .await
+            .unwrap();
+        assert_eq!((outcome, publish_error), (Upgrade::Upgraded, None));
+        assert_eq!(
+            log_storage
+                .load_all_raw(did)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let retry = add_ml_kem_keys(&point, storage.path(), Some(&log_storage))
+            .await
+            .unwrap();
+
+        assert_eq!(retry, (Upgrade::Unchanged, None));
+        assert_eq!(
+            log_storage
+                .load_all_raw(did)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            add_ml_kem_keys(&point, storage.path(), Some(&log_storage))
+                .await
+                .unwrap(),
+            (Upgrade::Unchanged, None)
         );
     }
 }

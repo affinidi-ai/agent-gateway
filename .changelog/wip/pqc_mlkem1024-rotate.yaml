@@ -8,14 +8,19 @@ changes:
         the did:web and did:webvh documents of a remote gateway's connection points, with the
         pq-hybrid profile, through a new did:webvh log version or did:web document. The gateway
         list shows didcomm_key_agreement, and the dashboard offers Make DIDComm PQC safe, or
-        says a did:peer connection needs a did:webvh domain. Peers that refresh a document on a
+        says ML-KEM is not yet supported for did:peer and did:key connection points, where a
+        did:webvh domain is the way to get it today. A gateway with such a point is not reported
+        post_quantum, and the request lists it with an error. When every connection point fails
+        the request answers 409 if all were busy and 500 otherwise, with the same body. Peers that refresh a document on a
         post-quantum message switch at once; for peer_cache_seconds after the update (a day, or
         did_cache.ttl_seconds if longer), while older peers may still use their cached classical
         documents, a classical message to an updated connection point is not taken for a
         DIDComm downgrade.
         A did:webvh whose did:web form or DID log storage could not be updated after the new
-        log version is reported in publish_error, and the dashboard says so. Sending the request
-        again repairs a connection point whose listener did not pick up the keys, and the update
+        log version is reported in publish_error, and the dashboard says so; sending the request
+        again republishes them. A downgrade grace start that could not be saved is reported in
+        grace_error. Sending the request
+        again also repairs a connection point whose listener did not pick up the keys, and the update
         finishes even when the client disconnects. Failures are reported with short fixed
         messages that carry no storage paths.
   changed: []
