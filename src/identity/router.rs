@@ -697,7 +697,11 @@ pub async fn create_identity_api_router(
             Router::new()
                 .route("/v1/profile", get(crate::auth_manager::handlers::get_profile))
                 .route("/v1/profile", put(crate::auth_manager::handlers::update_profile))
-                .route("/v1/profile/avatar", post(crate::auth_manager::handlers::upload_avatar))
+                .route(
+                    "/v1/profile/avatar",
+                    post(crate::auth_manager::handlers::upload_avatar)
+                        .layer(crate::auth_manager::handlers::avatar_body_limit()),
+                )
                 .route("/v1/permissions", get(crate::auth_manager::permissions::get_permissions))
                 .route("/v1/token-info", get(crate::auth_manager::permissions::get_token_info))
                 .layer(middleware::from_fn(crate::auth_manager::middleware::extract_user_id))
@@ -2380,10 +2384,11 @@ pub async fn create_identity_api_router(
                     delete(
                         crate::a2a_proxies::handlers::delete_a2a_proxy::<crate::a2a_proxies::FileSystemA2aProxyStore>,
                     )
-                    .layer(require_feature(s, r, Feature::A2aProxiesDelete)),
+                    .layer(require_feature(s.clone(), r.clone(), Feature::A2aProxiesDelete)),
                 )
                 .layer(Extension(store))
                 .layer(Extension(secrets_store.clone()))
+                .layer(Extension(crate::auth_manager::middleware::RbacGuard::new(s, r)))
         } else {
             build_a2a_proxy_router_unauthenticated(store, secrets_store.clone())
         }

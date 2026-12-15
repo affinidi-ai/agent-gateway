@@ -406,7 +406,7 @@ mod tests {
                     .as_str()
                     .expect("a purpose"),
             )
-            .with_created(created);
+            .with_created(std::time::SystemTime::from(created));
 
         let proof = DataIntegrityProof::sign(&vector["document"], &signer, options)
             .await

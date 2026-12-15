@@ -217,6 +217,27 @@ pub struct DidConfig {
     /// with the key its identity was created with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signing_key_algorithm: Option<crate::config::vta::ControlKeyAlgorithm>,
+
+    /// The DIDComm key agreement a new `did:web` or `did:webvh` connection point or trust
+    /// registry DID publishes. `mlkem1024` adds ML-KEM-1024 and ML-KEM-768 keys beside X25519 and
+    /// accepts the hybrid post-quantum envelope; existing DIDs and `did:peer` keep their keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_agreement_algorithm: Option<KeyAgreementAlgorithm>,
+
+    /// Refuse, instead of only alerting on, a classical DIDComm message from a peer that has
+    /// sent the hybrid post-quantum envelope before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refuse_didcomm_downgrade: bool,
+}
+
+/// The key agreement new DIDComm identities publish.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KeyAgreementAlgorithm {
+    #[default]
+    X25519,
+    /// X25519 plus ML-KEM-1024 and ML-KEM-768 under the `didcomm/v2;env=pq-hybrid` profile.
+    Mlkem1024,
 }
 
 /// WebAuthn configuration

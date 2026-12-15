@@ -1,10 +1,14 @@
+use axum::extract::FromRequestParts;
+use axum::http::request::Parts;
 use axum::{Extension, Json, extract::Path, http::StatusCode};
 use std::sync::Arc;
 
 use super::A2aProxyStore;
 use super::types::{A2aProxy, A2aProxyBackend, CreateA2aProxyRequest, UpdateA2aProxyRequest};
+use crate::auth_manager::middleware::{AuthGuardOk, RbacGuard, caller_allows};
 use crate::auth_manager::pat::{PatContext, PatResourceScope};
 use crate::config::credential_policy::RuleMode;
+use crate::rbac::Feature;
 use crate::secrets::SecretsStore;
 use crate::tenancy::{
     PatTenantContext, ResourceKind, breaks_tenant_isolation, can_access, can_mutate, can_reference_with_rule,
@@ -21,6 +25,66 @@ fn resource_scope(scope: &Option<Extension<PatResourceScope>>) -> Option<&PatRes
     scope
         .as_ref()
         .map(|Extension(scope)| scope)
+}
+
+pub(crate) const SECRET_CHOICE_FORBIDDEN: &str =
+    "choosing the secret an A2A proxy sends, or where it sends it, requires the secrets.view permission";
+
+/// The management caller of an A2A proxy save, as the session and access-token middleware
+/// describe it. A proxy sends its secret to its base URL on every request, so a save that
+/// chooses the secret or the base URL asks this caller for `secrets.view` on top of
+/// `a2a_proxies.edit`.
+pub struct ProxyEditor {
+    guard: Option<RbacGuard>,
+    user_id: Option<String>,
+    pat: Option<PatContext>,
+    #[cfg(test)]
+    _users: Option<Arc<tempfile::TempDir>>,
+}
+
+impl ProxyEditor {
+    /// Refuses the save, with `403`, unless the caller may choose the secret a proxy sends and
+    /// where it sends it. A request without an RBAC guard or an authenticated user may not.
+    async fn require_secret_choice(
+        &self,
+        proxy_id: &str,
+    ) -> Result<(), (StatusCode, String)> {
+        if caller_allows(self.guard.as_ref(), self.user_id.as_deref(), self.pat.as_ref(), &Feature::SecretsView).await {
+            return Ok(());
+        }
+        tracing::warn!(
+            user_id = ?self.user_id,
+            proxy_id = %proxy_id,
+            "A2A proxy save refused: choosing its secret or base URL needs secrets.view"
+        );
+        Err((StatusCode::FORBIDDEN, SECRET_CHOICE_FORBIDDEN.to_string()))
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for ProxyEditor {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Self {
+            guard: parts
+                .extensions
+                .get::<RbacGuard>()
+                .cloned(),
+            user_id: parts
+                .extensions
+                .get::<AuthGuardOk>()
+                .map(|AuthGuardOk(user_id)| user_id.clone()),
+            pat: parts
+                .extensions
+                .get::<PatContext>()
+                .cloned(),
+            #[cfg(test)]
+            _users: None,
+        })
+    }
 }
 
 /// Does `backend` send the secret `previous` named to the same base URL?
@@ -124,6 +188,7 @@ pub async fn create_a2a_proxy<S: A2aProxyStore>(
     pat: Option<Extension<PatContext>>,
     context: Option<Extension<PatTenantContext>>,
     scope: Option<Extension<PatResourceScope>>,
+    editor: ProxyEditor,
     Json(mut request): Json<CreateA2aProxyRequest>,
 ) -> Result<Json<A2aProxy>, (StatusCode, String)> {
     request.tenant_id = tenant_for_create(request.tenant_id.take(), pat.is_some(), tenant_context(&context))
@@ -136,6 +201,9 @@ pub async fn create_a2a_proxy<S: A2aProxyStore>(
     if !scope_allows_resource(resource_scope(&scope), tenant_context(&context), ResourceKind::A2aProxies, &proxy.id) {
         return Err((StatusCode::FORBIDDEN, "A2A Proxy is outside this token's permitted scope".into()));
     }
+    editor
+        .require_secret_choice(&proxy.id)
+        .await?;
     proxy.agent_identity = request.agent_identity;
     let _bindings = crate::identity::handlers::surface_grants::hold_provider_bindings().await;
     validate_backend_secret(secrets_store.as_ref(), proxy.tenant_id.as_deref(), &proxy.backend, None, &context, &scope)
@@ -159,6 +227,7 @@ pub async fn update_a2a_proxy<S: A2aProxyStore>(
     Path(id): Path<String>,
     context: Option<Extension<PatTenantContext>>,
     scope: Option<Extension<PatResourceScope>>,
+    editor: ProxyEditor,
     Json(request): Json<UpdateA2aProxyRequest>,
 ) -> Result<Json<A2aProxy>, (StatusCode, String)> {
     let mut proxy = store
@@ -195,6 +264,11 @@ pub async fn update_a2a_proxy<S: A2aProxyStore>(
         proxy.agent_identity = agent_identity;
     }
     proxy.updated_at = chrono::Utc::now();
+    if !keeps_secret_destination(&previous_backend, &proxy.backend) {
+        editor
+            .require_secret_choice(&proxy.id)
+            .await?;
+    }
 
     let _bindings = crate::identity::handlers::surface_grants::hold_provider_bindings().await;
     validate_backend_secret(
@@ -257,6 +331,7 @@ mod tests {
         A2aProxyBackend, CopilotDirectLineBackend, DEFAULT_DIRECT_LINE_BASE_URL, DEFAULT_DIRECT_LINE_MAX_POLL_ATTEMPTS,
         DEFAULT_DIRECT_LINE_POLL_INTERVAL_MS, DEFAULT_DIRECT_LINE_TIMEOUT_SECS, DirectLineCredentialMode,
     };
+    use crate::auth::types::UserRole;
     use crate::config::agent_surface::AgentSurface;
     use crate::surfaces::{AgentSurfaceStore, FileSystemAgentSurfaceStore};
 
@@ -324,10 +399,19 @@ mod tests {
     ) -> Result<Json<A2aProxy>, (StatusCode, String)> {
         let request: CreateA2aProxyRequest = serde_json::from_value(serde_json::json!({
             "name": "worker",
-            "backend": {"kind": "copilot_direct_line", "secret_id": secret_id, "base_url": "https://203.0.113.7/v3/directline"}
+            "backend": {"kind": "copilot_direct_line", "secret_id": secret_id, "base_url": DEFAULT_DIRECT_LINE_BASE_URL}
         }))
         .expect("request");
-        create_a2a_proxy(Extension(store.clone()), Extension(secrets), None, tenant_a(), None, Json(request)).await
+        create_a2a_proxy(
+            Extension(store.clone()),
+            Extension(secrets),
+            None,
+            tenant_a(),
+            None,
+            ProxyEditor::signed_in_as(UserRole::Administrator).await,
+            Json(request),
+        )
+        .await
     }
 
     async fn stored_tenant_a_proxy(
@@ -360,6 +444,7 @@ mod tests {
             Path(id.to_string()),
             tenant_a(),
             None,
+            ProxyEditor::signed_in_as(UserRole::Administrator).await,
             Json(request),
         )
         .await
@@ -368,6 +453,216 @@ mod tests {
     fn refused(result: Result<Json<A2aProxy>, (StatusCode, String)>) {
         let error = result.expect_err("refused");
         assert_eq!(error, (StatusCode::BAD_REQUEST, "A2A proxy secret is not accessible".to_string()));
+    }
+
+    impl ProxyEditor {
+        /// A signed-in user of `role`, under the default permissions, with no access token.
+        async fn signed_in_as(role: UserRole) -> Self {
+            Self::with_token(role, None).await
+        }
+
+        /// A user of `role` calling with an access token limited to `scopes`, if any.
+        async fn with_token(
+            role: UserRole,
+            scopes: Option<&[&str]>,
+        ) -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let users = dir.path().join("users");
+            std::fs::create_dir_all(&users).expect("users dir");
+            let now = chrono::Utc::now();
+            let user = serde_json::json!({
+                "user_id": "editor", "username": "editor", "passkeys": [], "role": role,
+                "status": "approved", "created_at": now, "updated_at": now
+            });
+            std::fs::write(users.join("editor.json"), user.to_string()).expect("user");
+            let storage = crate::auth::storage::PasskeyStorage::new(
+                users
+                    .to_string_lossy()
+                    .into_owned(),
+                dir.path()
+                    .join("avatars")
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+            .await
+            .expect("users");
+            Self {
+                guard: Some(RbacGuard::new(Arc::new(storage), Arc::new(crate::rbac::RbacConfig::default()))),
+                user_id: Some("editor".to_string()),
+                pat: scopes.map(|scopes| {
+                    PatContext(Some(
+                        scopes
+                            .iter()
+                            .map(|scope| scope.to_string())
+                            .collect(),
+                    ))
+                }),
+                _users: Some(Arc::new(dir)),
+            }
+        }
+    }
+
+    async fn appliance_store() -> (tempfile::TempDir, Arc<FileSystemA2aProxyStore>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(
+            FileSystemA2aProxyStore::new(dir.path().to_path_buf())
+                .await
+                .expect("store"),
+        );
+        (dir, store)
+    }
+
+    async fn create_as(
+        store: &Arc<FileSystemA2aProxyStore>,
+        editor: ProxyEditor,
+    ) -> Result<Json<A2aProxy>, (StatusCode, String)> {
+        let request: CreateA2aProxyRequest = serde_json::from_value(serde_json::json!({
+            "name": "worker",
+            "backend": {"kind": "copilot_direct_line", "secret_id": "appliance-direct-line"}
+        }))
+        .expect("request");
+        create_a2a_proxy(
+            Extension(store.clone()),
+            Extension(direct_line_secrets()),
+            None,
+            None,
+            None,
+            editor,
+            Json(request),
+        )
+        .await
+    }
+
+    async fn update_as(
+        store: &Arc<FileSystemA2aProxyStore>,
+        editor: ProxyEditor,
+        id: &str,
+        update: serde_json::Value,
+    ) -> Result<Json<A2aProxy>, (StatusCode, String)> {
+        let request: UpdateA2aProxyRequest = serde_json::from_value(update).expect("request");
+        update_a2a_proxy(
+            Extension(store.clone()),
+            Extension(direct_line_secrets()),
+            Path(id.to_string()),
+            None,
+            None,
+            editor,
+            Json(request),
+        )
+        .await
+    }
+
+    fn forbidden(result: Result<Json<A2aProxy>, (StatusCode, String)>) {
+        let error = result.expect_err("refused");
+        assert_eq!(error, (StatusCode::FORBIDDEN, SECRET_CHOICE_FORBIDDEN.to_string()));
+    }
+
+    #[tokio::test]
+    async fn creating_a_proxy_needs_secrets_view() {
+        let (_dir, store) = appliance_store().await;
+        forbidden(create_as(&store, ProxyEditor::signed_in_as(UserRole::PowerUser).await).await);
+        forbidden(
+            create_as(&store, ProxyEditor::with_token(UserRole::Administrator, Some(&["a2a_proxies.edit"])).await)
+                .await,
+        );
+        forbidden(
+            create_as(
+                &store,
+                ProxyEditor {
+                    guard: None,
+                    user_id: Some("editor".to_string()),
+                    pat: None,
+                    _users: None,
+                },
+            )
+            .await,
+        );
+        assert!(
+            store
+                .list_all()
+                .await
+                .expect("list")
+                .is_empty(),
+            "a refused create stores nothing"
+        );
+
+        let Json(by_administrator) = create_as(&store, ProxyEditor::signed_in_as(UserRole::Administrator).await)
+            .await
+            .expect("an administrator holds secrets.view");
+        let Json(by_token) = create_as(
+            &store,
+            ProxyEditor::with_token(UserRole::Administrator, Some(&["a2a_proxies.edit", "secrets.view"])).await,
+        )
+        .await
+        .expect("a token whose scopes name secrets.view");
+        for created in [by_administrator, by_token] {
+            assert_eq!(created.backend, backend_with("appliance-direct-line", DEFAULT_DIRECT_LINE_BASE_URL));
+        }
+        assert_eq!(
+            store
+                .list_all()
+                .await
+                .expect("list")
+                .len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn without_secrets_view_a_proxy_can_be_edited_but_not_where_its_secret_goes() {
+        let (_dir, store) = appliance_store().await;
+        let Json(created) = create_as(&store, ProxyEditor::signed_in_as(UserRole::Administrator).await)
+            .await
+            .expect("created");
+        let id = created.id;
+        let backend = serde_json::to_value(&created.backend).expect("backend");
+        let poweruser = || ProxyEditor::signed_in_as(UserRole::PowerUser);
+
+        let Json(renamed) = update_as(
+            &store,
+            poweruser().await,
+            &id,
+            serde_json::json!({"name": "renamed", "description": "changed", "status": "disabled", "backend": backend}),
+        )
+        .await
+        .expect("a save that keeps the secret and base URL");
+        assert_eq!((renamed.name.as_str(), renamed.description.as_str()), ("renamed", "changed"));
+
+        let regional = "https://europe.directline.botframework.com/v3/directline";
+        forbidden(
+            update_as(
+                &store,
+                poweruser().await,
+                &id,
+                serde_json::json!({"backend": {"kind": "copilot_direct_line", "secret_id": "appliance-direct-line", "base_url": regional}}),
+            )
+            .await,
+        );
+        forbidden(
+            update_as(
+                &store,
+                poweruser().await,
+                &id,
+                serde_json::json!({"backend": {"kind": "copilot_direct_line", "secret_id": "tenant-a-direct-line"}}),
+            )
+            .await,
+        );
+        let kept = store
+            .get(&id)
+            .await
+            .expect("get")
+            .expect("stored");
+        assert_eq!(kept.backend, created.backend, "a refused save changes nothing");
+
+        let Json(moved) = update_as(
+            &store,
+            ProxyEditor::signed_in_as(UserRole::Administrator).await,
+            &id,
+            serde_json::json!({"backend": {"kind": "copilot_direct_line", "secret_id": "appliance-direct-line", "base_url": regional}}),
+        )
+        .await
+        .expect("an administrator may move the secret to a regional Direct Line host");
+        assert_eq!(moved.backend, backend_with("appliance-direct-line", regional));
     }
 
     #[tokio::test]
@@ -528,7 +823,7 @@ mod tests {
                 update_for_tenant_a(
                     &store,
                     &id,
-                    serde_json::json!({"backend": {"kind": "copilot_direct_line", "secret_id": "appliance-direct-line", "base_url": "https://203.0.113.7/v3/directline"}}),
+                    serde_json::json!({"backend": {"kind": "copilot_direct_line", "secret_id": "appliance-direct-line", "base_url": "https://europe.directline.botframework.com/v3/directline"}}),
                 )
                 .await,
             );
@@ -593,6 +888,7 @@ mod tests {
             Path(id.clone()),
             tenant(),
             open_scope(),
+            ProxyEditor::signed_in_as(UserRole::Administrator).await,
             Json(request),
         )
         .await
@@ -647,6 +943,7 @@ mod tests {
             Path(id.clone()),
             tenant(),
             None,
+            ProxyEditor::signed_in_as(UserRole::Administrator).await,
             Json(request),
         )
         .await
@@ -786,6 +1083,7 @@ mod tests {
             Path(id.clone()),
             None,
             None,
+            ProxyEditor::signed_in_as(UserRole::Administrator).await,
             Json(UpdateA2aProxyRequest {
                 name: Some("worker-renamed".to_string()),
                 description: Some("after".to_string()),

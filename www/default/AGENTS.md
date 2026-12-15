@@ -66,6 +66,15 @@ Applies to:
     and new tabs reach the proxy and return 404. Agent endpoints default to `/agents/<surface-name>`,
     so `/agents` in particular is never a dashboard route. Add every new top-level route to
     `SPA_RESERVED_TOP_LEVEL` in `src/proxy/paths.rs`.
+12. Third-party styles, fonts and scripts ship with the dashboard, never from a CDN.
+    `public/index.html` links the SB Admin 2 theme first
+    (`public/dashboard/vendor/sb-admin-2`, byte for byte its npm 4.1.4 release, with its licence,
+    copied as is so the build does not rewrite it). `src/styles/vendor.css` imports Font Awesome,
+    the Nunito font and Bootstrap 5, in that order, and `src/index.tsx` imports it and the
+    Bootstrap 5 script first. The production build keeps those styles in one `vendor-styles`
+    stylesheet (`craco.config.js`), so Bootstrap 5 still applies after SB Admin 2.
+    `src/indexHtml.test.ts` fails on any `href` or `src` in `public/index.html` that names another
+    origin.
 
 ## Toasts
 
@@ -192,6 +201,15 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
 - A signed-out user on `/cli-consent` gets the login page, which returns to the CLI authorize
   path built from the consent query (`loginNextTarget`), so a SAML or OIDC sign-in continues the
   flow.
+
+## Profile page
+
+The avatar picker on `/profile` (`pages/ProfilePage.tsx`) offers only PNG, JPEG, GIF and WebP
+files (its `accept` lists those four types) and refuses another type, or a file over 2 MB, before
+it uploads, with "Please select a PNG, JPEG, GIF or WebP image" or "Image size must be 2 MB or
+less". Its help text reads "Max size: 2 MB. Formats: PNG, JPEG, GIF, WebP". These match the
+gateway, which judges an avatar by its bytes and refuses anything else with `400` and a file over
+2 MiB with `413` (`POST /v1/profile/avatar`), so change both together.
 
 ## Surface Builder
 

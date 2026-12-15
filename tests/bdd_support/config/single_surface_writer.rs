@@ -921,6 +921,11 @@ fn write_single_surface_config_inner(
             gateway["did"]["signing_key_algorithm"] = serde_json::json!(algorithm);
         });
     }
+    if let Some(algorithm) = surface_config.key_agreement_algorithm {
+        edit_gateway_json(base_dir, |gateway| {
+            gateway["did"]["key_agreement_algorithm"] = serde_json::json!(algorithm);
+        });
+    }
     if !surface_config
         .network_cors
         .is_empty()

@@ -20,7 +20,8 @@ interface UserProfile {
   avatar_path?: string;
 }
 
-const MAX_AVATAR_SIZE = 5 * 1024 * 1024;
+const MAX_AVATAR_SIZE = 2 * 1024 * 1024;
+const AVATAR_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
 
 const ProfilePage: React.FC = () => {
   const navigate = useNavigate();
@@ -101,12 +102,12 @@ const ProfilePage: React.FC = () => {
       const file = e.target.files?.[0];
       if (!file) return;
 
-      if (!file.type.startsWith('image/')) {
-        setError('Please select an image file');
+      if (!AVATAR_TYPES.includes(file.type)) {
+        setError('Please select a PNG, JPEG, GIF or WebP image');
         return;
       }
       if (file.size > MAX_AVATAR_SIZE) {
-        setError('Image size must be less than 5MB');
+        setError('Image size must be 2 MB or less');
         return;
       }
 
@@ -214,13 +215,13 @@ const ProfilePage: React.FC = () => {
                     <input
                       id="avatar-upload"
                       type="file"
-                      accept="image/*"
+                      accept={AVATAR_TYPES.join(',')}
                       onChange={handleAvatarChange}
                       disabled={uploading}
                       style={{ display: 'none' }}
                     />
                     <p className="text-muted small mt-2">
-                      Max size: 5MB. Formats: JPG, PNG, GIF, WebP
+                      Max size: 2 MB. Formats: PNG, JPEG, GIF, WebP
                     </p>
                   </div>
                 </div>

@@ -2536,6 +2536,24 @@ fn a2a_surface_exists_for_route_targeting_a2a_proxy(
         .register_surface_with_target(&surface_name, "a2a", Some(&world.surface_config.route), None);
 }
 
+#[given(expr = "A2A proxy {string} was stored with a base URL outside the Direct Line service")]
+fn a2a_proxy_was_stored_outside_the_direct_line_service(
+    world: &mut SurfaceWorld,
+    proxy_name: String,
+) {
+    let proxy = world
+        .surface_config
+        .a2a_proxy_target
+        .as_ref()
+        .unwrap_or_else(|| panic!("A2A proxy '{proxy_name}' must be configured first"));
+    assert_eq!(proxy.proxy_id, proxy_name, "the proxy name must match the configured A2A proxy");
+    // Its base URL is the loopback Target service, which is outside the Direct Line service once
+    // the gateway's local dial switch is off.
+    world
+        .surface_config
+        .a2a_proxy_without_local_dial = true;
+}
+
 #[given(expr = "A2A proxy {string} is disabled")]
 fn a2a_proxy_is_disabled(
     world: &mut SurfaceWorld,

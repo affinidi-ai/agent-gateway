@@ -155,11 +155,8 @@ fn main() -> Result<()> {
 async fn async_main() -> Result<()> {
     // Note: Can't log here yet - logging not initialized
 
-    // Initialize rustls crypto provider (ring backend)
-    // This must be done before any TLS operations
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .map_err(|_| anyhow::anyhow!("Failed to install rustls crypto provider"))?;
+    // Must run before any TLS operation.
+    server::tls::install_crypto_provider().map_err(|_| anyhow::anyhow!("Failed to install rustls crypto provider"))?;
 
     // Initialize dashboard start time
     observability::init_start_time();
@@ -507,6 +504,7 @@ async fn async_main() -> Result<()> {
         }
     } else {
         config::log_legacy_access_point_notices(&config.surfaces);
+        config::log_open_did_auth_warnings(&config.surfaces);
     }
 
     // Print ASCII art banner (always to terminal and logs)
@@ -986,6 +984,7 @@ async fn load_surfaces(bootstrap: &BootstrapConfig) -> Result<Vec<crate::config:
     config::log_additional_source_auth_method_notices(&channels);
     config::log_unchecked_audience_warnings(&channels);
     config::log_legacy_access_point_notices(&channels);
+    config::log_open_did_auth_warnings(&channels);
     surfaces::clear_dangling_default_variants(&store, &mut channels).await?;
     surfaces::carry_over_a2a_settings(&store, &mut channels, !crate::server::mode::is_standby(), || {
         surfaces::RetiredA2aSwitches::read(bootstrap)

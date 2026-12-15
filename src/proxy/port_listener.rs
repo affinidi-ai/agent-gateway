@@ -322,7 +322,7 @@ mod tests {
     /// A server configuration for a self-signed `localhost` certificate, and
     /// a client that trusts it.
     fn localhost_tls() -> (Arc<ServerConfig>, tokio_rustls::TlsConnector) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::server::tls::install_crypto_provider();
         let key = rcgen::KeyPair::generate().unwrap();
         let certificate = rcgen::CertificateParams::new(vec!["localhost".to_string()])
             .unwrap()
