@@ -618,7 +618,6 @@ pub async fn get_gateway_policy<S: GatewayStore>(
     }))
 }
 
-/// Update the OPA policy for a gateway
 /// A referenced definition the Rego guard refuses (stored before the guard existed) cannot be
 /// assigned: the manager would drop it, and the gateway would deny every request.
 fn refuse_over_limit_definition(
@@ -632,6 +631,7 @@ fn refuse_over_limit_definition(
     })
 }
 
+/// Update the OPA policy for a gateway
 pub async fn update_gateway_policy<S: GatewayStore>(
     Extension(store): Extension<std::sync::Arc<S>>,
     Extension(gateway_policy_manager): Extension<Option<Arc<crate::policies::GatewayPolicyManager>>>,
