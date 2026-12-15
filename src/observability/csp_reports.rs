@@ -1,5 +1,6 @@
 //! Content-Security-Policy violation reports the dashboard's browsers send.
 
+use crate::observability::loggable::untrusted;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::body::Bytes;
@@ -229,9 +230,9 @@ fn log_violations(
         match limit.admit(minute) {
             Admission::Admitted => tracing::warn!(
                 target: "csp_report",
-                directive = %violation.directive,
-                blocked = %violation.blocked,
-                document = %violation.document,
+                directive = %untrusted(&violation.directive),
+                blocked = %untrusted(&violation.blocked),
+                document = %untrusted(&violation.document),
                 "Dashboard Content-Security-Policy violation"
             ),
             Admission::FirstRefused => {
@@ -368,17 +369,38 @@ mod tests {
             1,
             "{text}"
         );
-        assert!(text.contains("blocked=https://one.example/a.js"), "{text}");
+        assert!(text.contains(r#"blocked="https://one.example/a.js""#), "{text}");
 
         log_violations(BATCH, &limit, 8);
 
         let text = logs.text();
-        assert!(text.contains("blocked=https://two.example/b.png"), "{text}");
+        assert!(text.contains(r#"blocked="https://two.example/b.png""#), "{text}");
         assert_eq!(
             text.matches("Dashboard Content-Security-Policy violation")
                 .count(),
             3,
             "{text}"
+        );
+    }
+
+    /// A report's fields are logged as quoted tokens, so a value with spaces, `=` or quotes cannot
+    /// read as another field of the log line.
+    #[test]
+    fn each_logged_field_is_one_quoted_token() {
+        let body = br#"{"csp-report": {"effective-directive": "img-src document=https://forged.example",
+            "blocked-uri": "inline", "document-uri": "https://gw.example/\"x\""}}"#;
+        let logs = FormattedLogs::capture();
+
+        log_violations(body, &MinuteLimit::new(), 7);
+
+        let text = logs.text();
+        assert!(text.contains(r#"directive="img-src document=https://forged.example""#), "{text}");
+        assert!(text.contains(r#"document="https://gw.example/\"x\"""#), "{text}");
+        assert_eq!(
+            text.matches(r#"document=""#)
+                .count(),
+            1,
+            "only the real field starts a value: {text}"
         );
     }
 

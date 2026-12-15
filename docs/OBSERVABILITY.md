@@ -528,7 +528,8 @@ the log; the rest of that minute's reports are dropped without being read.
 | `Dashboard Content-Security-Policy reports over the limit are not logged until the next minute` | `limit` (30). Logged once a minute, for the first report over the limit |
 
 Each field is cut at 256 characters, without control characters or Unicode line and paragraph
-separators, and loses its query and fragment, so a token in a URL is not logged.
+separators, and loses its query and fragment, so a token in a URL is not logged. It is logged as
+one quoted token with its quotes and backslashes escaped, so a value cannot read as another field.
 
 ## Proof purpose metric
 
